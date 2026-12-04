@@ -622,6 +622,12 @@ impl Tracker {
     pub fn configuration(&self) -> &Configuration {
         &self.configuration
     }
+    /// Marks or clears voter `member` as a non-electable witness in the active configuration.
+    pub(crate) fn set_witness(&mut self, member: NodeId, witness: bool) -> Result<bool> {
+        self.configuration
+            .set_witness(member, witness)
+            .map_err(Error::from)
+    }
     fn find(&self, member: NodeId) -> std::result::Result<usize, usize> {
         self.progress
             .binary_search_by_key(&member, |(member, _)| *member)

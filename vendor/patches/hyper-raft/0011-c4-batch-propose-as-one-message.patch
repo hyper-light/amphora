@@ -2,10 +2,10 @@ Subject: C4 batch propose as one message
 Why: A leader's batch of writes (Amphora replication.md, Decision (C4)) went out as one MsgPropose per write, so each follower took one MsgAppend and one log write per entry; RawNode::propose_batch and Replica::propose_batch propose the batch's entries as one message, which Raft::propose already appends whole at consecutive indexes or refuses whole, so the leader sends each follower whose window holds the batch one append carrying it, each append held to max_size_per_msg and entries_per_message, and each follower writes what it takes in one flush; additive, the one-entry propose unchanged
 
 diff --git a/crates/hyper-durable/src/replica.rs b/crates/hyper-durable/src/replica.rs
-index 67ffe474050849d7f4af3c0f8fdefa5f180f40e7..b537de15c90ffeb4bdde370b82646fe4962fdedd 100644
+index 8aba601f54a449424062ff8f0add647f96381ac5..e34f9f6ccc6192fc1c13a4a8177afd3457894ac6 100644
 --- a/crates/hyper-durable/src/replica.rs
 +++ b/crates/hyper-durable/src/replica.rs
-@@ -1225,6 +1225,27 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+@@ -1347,6 +1347,27 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
          })
      }
  
@@ -34,12 +34,12 @@ index 67ffe474050849d7f4af3c0f8fdefa5f180f40e7..b537de15c90ffeb4bdde370b82646fe4
      pub fn propose_fast(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<u64, ReplicaError> {
          self.guarded(|r| {
 diff --git a/crates/hyper-durable/tests/shell.rs b/crates/hyper-durable/tests/shell.rs
-index 008c26aafd502ccb2fe6f86e0d31bbedb6d99c13..eecd35e96666ec27ab55fde79125b7a2f447eb8d 100644
+index 4236694f6bdd4a556d8a5876b0cb514417dd9e2d..2c0384fd5de389cc55a93e82e181a52515aaa50e 100644
 --- a/crates/hyper-durable/tests/shell.rs
 +++ b/crates/hyper-durable/tests/shell.rs
-@@ -2734,3 +2734,63 @@ fn the_quorum_patience_reaches_the_core_and_an_overflow_is_refused() {
-     ));
-     assert_eq!(r.core().raft.quorum_patience(), 9);
+@@ -3570,3 +3570,63 @@ fn witness_conf_change_snapshot_and_compact_reopen_preserve_configuration() {
+             .is_err()
+     );
  }
 +
 +/// Amphora's C4 (its replication.md, "Decision (C4)"): a batch proposed as one message is made
@@ -102,10 +102,10 @@ index 008c26aafd502ccb2fe6f86e0d31bbedb6d99c13..eecd35e96666ec27ab55fde79125b7a2
 +    assert_eq!(r.core().raft.log().last_index().unwrap(), last + 3);
 +}
 diff --git a/crates/hyper-raft/src/node.rs b/crates/hyper-raft/src/node.rs
-index 1b3c185cc2aff4f7f22d04771966d52e933c3ea8..f03b69e105ac80545ddd62b7c89be8904d9b0846 100644
+index eac5d8e12d66bb7186cbe31dc41998613b4c8f6e..299faa604d5dad30d396b305114ff2a969804fe6 100644
 --- a/crates/hyper-raft/src/node.rs
 +++ b/crates/hyper-raft/src/node.rs
-@@ -736,6 +736,31 @@ impl<S: Storage> RawNode<S> {
+@@ -757,6 +757,31 @@ impl<S: Storage> RawNode<S> {
              raft.step(message)
          })
      }
@@ -138,12 +138,12 @@ index 1b3c185cc2aff4f7f22d04771966d52e933c3ea8..f03b69e105ac80545ddd62b7c89be890
      /// for.
      pub fn propose_fast(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<u64> {
 diff --git a/crates/hyper-raft/src/tests.rs b/crates/hyper-raft/src/tests.rs
-index 47cb35a9c6e337fd128d21b0718101a63797c2cb..cba6b0792085c6b9975af5d33df4863ec4531ca8 100644
+index b0e48ff8a8a71d1bc5a91a7d9acba33f7617ece9..f7ce592ef84d83ec56edb70f161250b552529b79 100644
 --- a/crates/hyper-raft/src/tests.rs
 +++ b/crates/hyper-raft/src/tests.rs
-@@ -5235,3 +5235,76 @@ fn a_quieted_member_drops_its_promise_once_its_disk_holds_what_it_answered_for()
-     assert!(node.held_settled());
-     assert_eq!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
+@@ -5608,3 +5608,76 @@ fn witness_is_skipped_by_hand_over_and_hand_leadership_on() {
+         "expected deferred wake past t0 when only witness is trusted, got {next_wake:?}"
+     );
  }
 +
 +/// Amphora's C4 (its replication.md, "Decision (C4)"): a batch proposed as one message appends

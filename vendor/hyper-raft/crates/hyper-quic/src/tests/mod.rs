@@ -1863,6 +1863,93 @@ fn data_blocked_retransmit() {
     );
 }
 
+/// A lost packet that carried a stream's STREAM_DATA_BLOCKED, the record of which its space keeps
+/// beside its packets (VENDORED.md §49), sends the frame again.
+#[test]
+fn stream_data_blocked_retransmit() {
+    let _guard = subscribe();
+    let server = ServerConfig {
+        transport: TransportConfig {
+            stream_receive_window: 10u32.into(),
+            ..TransportConfig::default()
+        },
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(
+        pair.client_send(client_ch, s)
+            .write(b"0123456789ab")
+            .unwrap(),
+        10
+    );
+    assert_matches!(
+        pair.client_send(client_ch, s).write(b"c"),
+        Err(WriteError::Blocked)
+    );
+    pair.drive_client();
+    pair.server.inbound.clear(); // Lose the packet carrying the frame
+    pair.drive();
+
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .frame_tx
+            .stream_data_blocked
+            > 1
+    );
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_rx
+            .stream_data_blocked
+            > 0
+    );
+}
+
+/// A lost packet that carried the receiver's credit, MAX_DATA and a stream's MAX_STREAM_DATA,
+/// recorded inline and by its space (VENDORED.md §49), sends both again, and the sender, held
+/// at the old limits until then, finishes what it writes.
+#[test]
+fn credit_retransmit() {
+    let _guard = subscribe();
+    let server = ServerConfig {
+        transport: TransportConfig {
+            stream_receive_window: 10u32.into(),
+            receive_window: 10u32.into(),
+            ..TransportConfig::default()
+        },
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(
+        pair.client_send(client_ch, s).write(b"0123456789").unwrap(),
+        10
+    );
+    pair.drive();
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes.len() == 10);
+    let _ = chunks.finalize();
+    pair.drive_server();
+    pair.client.inbound.clear(); // Lose the packet carrying the credit
+    pair.drive();
+
+    let stats = pair.server_conn_mut(server_ch).stats();
+    assert!(stats.frame_tx.max_data > 1, "{:?}", stats.frame_tx);
+    assert!(stats.frame_tx.max_stream_data > 1, "{:?}", stats.frame_tx);
+    assert_eq!(
+        pair.client_send(client_ch, s).write(b"0123456789").unwrap(),
+        10
+    );
+}
+
 #[test]
 fn key_update_simple() {
     let _guard = subscribe();
@@ -5176,4 +5263,85 @@ fn preferred_address() {
 
     let mut pair = Pair::new(EndpointConfig::default(), server_config);
     pair.connect();
+}
+
+/// A handshake's progress moves only as it advances (patch Q35): the server's grows as it reads
+/// the ClientHello and installs keys, again as the client acknowledges its flight and sends its
+/// own, and not at all for the ClientHello's datagram delivered again or a PING answered.
+#[test]
+fn a_handshakes_progress_moves_with_new_crypto_and_keys_alone() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    let hello = pair.server.inbound.front().unwrap().clone();
+    pair.drive_server();
+    let server_ch = *pair.server.connections.keys().next().unwrap();
+    let read_hello = pair.server_conn_mut(server_ch).handshake_progress();
+    assert!(
+        read_hello > 0,
+        "its ClientHello read and its keys installed"
+    );
+
+    pair.server.inbound.push_back(hello);
+    pair.drive_server();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).handshake_progress(),
+        read_hello,
+        "the same datagram again"
+    );
+
+    pair.drive();
+    let done = pair.server_conn_mut(server_ch).handshake_progress();
+    assert!(
+        done > read_hello,
+        "its flight acknowledged and the client's read"
+    );
+    assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).handshake_progress(),
+        done,
+        "a PING answered"
+    );
+}
+
+/// Both ends read the idle timeout they negotiated once the handshake is done (patch Q34): the
+/// lesser of the two `max_idle_timeout`s (RFC 9000 §10.1), the other side's where one side has
+/// none, and none where neither has one (§18.2).
+#[test]
+fn both_ends_read_the_idle_timeout_they_negotiated() {
+    let _guard = subscribe();
+    for (server_ms, client_ms, negotiated_ms) in [
+        (Some(10_000u32), Some(100_000u32), Some(10_000u64)),
+        (Some(100_000), Some(10_000), Some(10_000)),
+        (None, Some(4_000), Some(4_000)),
+        (Some(4_000), None, Some(4_000)),
+        (None, None, None),
+    ] {
+        let mut server_config = server_config();
+        let mut client_config = client_config();
+        server_config
+            .transport
+            .max_idle_timeout(server_ms.map(|ms| VarInt::from_u32(ms).into()));
+        client_config
+            .transport
+            .max_idle_timeout(client_ms.map(|ms| VarInt::from_u32(ms).into()));
+        let mut pair = Pair::new(Default::default(), server_config);
+        let (client_ch, server_ch) = pair.connect_with(client_config);
+        pair.drive();
+        let negotiated = negotiated_ms.map(Duration::from_millis);
+        assert_eq!(
+            pair.client_conn_mut(client_ch).idle_timeout(),
+            negotiated,
+            "{server_ms:?} {client_ms:?}"
+        );
+        assert_eq!(
+            pair.server_conn_mut(server_ch).idle_timeout(),
+            negotiated,
+            "{server_ms:?} {client_ms:?}"
+        );
+    }
 }

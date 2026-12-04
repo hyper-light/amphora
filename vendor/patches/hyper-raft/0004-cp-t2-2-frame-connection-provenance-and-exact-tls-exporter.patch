@@ -2,11 +2,11 @@ Subject: CP-T2.2 frame connection provenance and exact TLS exporter
 Why: Authenticate queued control frames by their actual transport epoch rather than a certificate-stable peer replacement, retaining the existing connection owner and wire protocol
 
 diff --git a/crates/hyper-transport/src/endpoint.rs b/crates/hyper-transport/src/endpoint.rs
-index 02865bb3a70485fbf765830109fce73cf016651d..aa8ccfe81fb637eb572774db896a90208763d1f7 100644
+index 977c8fdc690bec95762f13159aecb77249740966..bea6a887484efde327527fe35d67ca950abeaf76 100644
 --- a/crates/hyper-transport/src/endpoint.rs
 +++ b/crates/hyper-transport/src/endpoint.rs
-@@ -1768,14 +1768,36 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C,
-         Ok(conn.epoch)
+@@ -1875,14 +1875,36 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C,
+         ))
      }
  
 +    /// Keying material from exactly the live connection named by `peer` and `epoch`.
@@ -44,7 +44,7 @@ index 02865bb3a70485fbf765830109fce73cf016651d..aa8ccfe81fb637eb572774db896a9020
      }
  
      /// What the path to `peer` measures now.
-@@ -5122,6 +5144,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+@@ -5270,6 +5292,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
                  self.events.push_back(Waiting {
                      event: Event::Frame {
                          peer,
@@ -53,10 +53,10 @@ index 02865bb3a70485fbf765830109fce73cf016651d..aa8ccfe81fb637eb572774db896a9020
                          kind,
                          frame,
 diff --git a/crates/hyper-transport/src/lib.rs b/crates/hyper-transport/src/lib.rs
-index fe6011f89c2537b4723537c3fffa513f41f58386..31b7dbd77b91105234676ea860b247ec5944a831 100644
+index ad26ff927ccea885e8416299a7fa559eb178737a..ada6ebe49bcd713e0b53e5aaafb949bc2c5acaca 100644
 --- a/crates/hyper-transport/src/lib.rs
 +++ b/crates/hyper-transport/src/lib.rs
-@@ -262,6 +262,8 @@ pub enum Event<C: Classes> {
+@@ -264,6 +264,8 @@ pub enum Event<C: Classes> {
      Frame {
          /// The peer.
          peer: PeerId,
@@ -65,7 +65,7 @@ index fe6011f89c2537b4723537c3fffa513f41f58386..31b7dbd77b91105234676ea860b247ec
          /// The lane.
          lane: LaneId,
          /// The frame's kind.
-@@ -368,12 +370,13 @@ impl<C: Classes> Debug for Event<C> {
+@@ -370,12 +372,13 @@ impl<C: Classes> Debug for Event<C> {
              }
              Self::Frame {
                  peer,

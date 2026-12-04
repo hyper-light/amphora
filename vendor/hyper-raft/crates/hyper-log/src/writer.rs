@@ -395,17 +395,38 @@ pub(crate) fn sweep_read(state: &State, p: &Params) -> Result<SweepRead, LogErro
     })
 }
 
-/// Lays copies of every live piece of the swept frames into the payload.
+/// Checks that every skipped corrupt record in a swept frame belongs only to a removed or
+/// damaged group (or one holding zero live pieces in `slot`), never a live group with pieces in
+/// the swept tail segment.
+fn check_swept_corrupt(state: &State, slot: u32, corrupt: &[u128]) -> Result<(), LogError> {
+    for &group in corrupt {
+        if state
+            .groups
+            .get(&group)
+            .is_some_and(|g| g.pieces().any(|(place, _)| place.slot == slot))
+        {
+            return Err(LogError::Damaged(
+                "a live group's record in the swept tail is corrupt",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Lays copies of every live piece of the swept frames into the payload, verifying before any
+/// tail-advancing frame is written that no live group's un-removed record in the swept segment
+/// was corrupt and every live piece of `read.slot` was copied.
 pub(crate) fn sweep(
     state: &State,
     p: &Params,
     read: &SweepRead,
-    frames: &[crate::device::Swept],
+    swept: &crate::device::SweptSegment,
     payload: &mut Payload,
     records: &mut u32,
 ) -> Result<Sweep, LogError> {
+    check_swept_corrupt(state, read.slot, &swept.active_corrupt)?;
     let mut moved = Vec::new();
-    for frame in frames {
+    for frame in &swept.frames {
         let copies = live_copies(state, read.slot, frame.base, &frame.records);
         for copy in &copies {
             let placed = format::put(payload, &copy.record(), p.tag)
@@ -416,6 +437,10 @@ pub(crate) fn sweep(
         if payload.len() > p.frame_room {
             return Err(LogError::Damaged("a tail's live pieces outgrow a frame"));
         }
+    }
+    let expected = state.live.of(read.slot).0;
+    if u64::try_from(moved.len()) != Ok(expected) {
+        return Err(LogError::Damaged("a swept tail still holds a live piece"));
     }
     Ok(Sweep {
         slot: read.slot,

@@ -772,6 +772,26 @@ pub enum Owned {
     },
 }
 
+/// One group-scoped record skipped during quarantining decode because its inner entry
+/// checksum failed while the outer frame and record length framing remained intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorruptRecord {
+    /// The group whose record failed its inner checksum.
+    pub group: u128,
+    /// The first failing entry or proposal index within the record.
+    pub index: u64,
+}
+
+/// The records of a verified frame's payload decoded under per-group quarantine: valid records in
+/// order, and any group-scoped records whose inner entry CRC failed while outer framing held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedRecords {
+    /// Records that decoded and verified cleanly.
+    pub records: Vec<Owned>,
+    /// Group-scoped records skipped for inner entry-CRC failure.
+    pub corrupt: Vec<CorruptRecord>,
+}
+
 /// The records of a verified frame's payload, in order; `None` if any does not decode or
 /// an entry's CRC fails.
 pub fn records(payload: &[u8], count: u32) -> Option<Vec<Owned>> {
@@ -787,6 +807,85 @@ pub fn records(payload: &[u8], count: u32) -> Option<Vec<Owned>> {
         return None;
     }
     Some(out)
+}
+
+/// Companion decoder for [`crate::Log::open_quarantining`]: walks a frame payload whose outer
+/// header, frame CRC, and (when sealed) frame MAC have already verified cleanly.
+///
+/// Any structural or framing error (unknown record kind, truncated field, count past remaining
+/// bytes, trailing leftover bytes) returns `None` so recovery fails closed. Only when a
+/// group-scoped `Entries`, `Relocated`, or `Proposal` record has intact outer length framing and
+/// fails its inner [`entry_crc`] is that record skipped and reported in [`DecodedRecords::corrupt`],
+/// preserving all sibling groups' records in the same frame.
+pub fn records_quarantining(payload: &[u8], count: u32) -> Option<DecodedRecords> {
+    let steps = records_quarantining_in_order(payload, count)?;
+    let mut out = Vec::new();
+    let mut corrupt = Vec::new();
+    for step in steps {
+        match step {
+            Ok(decoded) => out.push(decoded),
+            Err(bad) => corrupt.push(bad),
+        }
+    }
+    Some(DecodedRecords {
+        records: out,
+        corrupt,
+    })
+}
+
+/// Decodes a verified frame's payload in exact record order under per-group quarantine: each
+/// element is either a decoded [`Owned`] record or a skipped [`CorruptRecord`], preserving
+/// intra-frame ordering between corrupt records and subsequent [`Owned::Removed`] records.
+/// Structural/framing errors return `None` so callers fail closed.
+pub(crate) fn records_quarantining_in_order(
+    payload: &[u8],
+    count: u32,
+) -> Option<Vec<Result<Owned, CorruptRecord>>> {
+    let mut r = Reader::new(payload);
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let at = r.position();
+        let kind = r.u8()?;
+        let group = r.u128()?;
+        out.push(record_quarantining(&mut r, kind, group, at)?);
+    }
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Decodes one record under per-group quarantine: `None` on framing error (caller fails closed),
+/// `Some(Err(CorruptRecord))` when outer framing holds and inner `entry_crc` failed.
+fn record_quarantining(
+    r: &mut Reader<'_>,
+    kind: u8,
+    group: u128,
+    at: usize,
+) -> Option<Result<Owned, CorruptRecord>> {
+    match kind {
+        ENTRIES | RELOCATED => {
+            let first = r.u64()?;
+            match decoded_entries_quarantining(r, group, first)? {
+                Ok(entries) if kind == ENTRIES => Some(Ok(Owned::Entries {
+                    group,
+                    first,
+                    entries,
+                })),
+                Ok(entries) => Some(Ok(Owned::Relocated {
+                    group,
+                    first,
+                    entries,
+                })),
+                Err(index) => Some(Err(CorruptRecord { group, index })),
+            }
+        }
+        PROPOSAL => match proposal_quarantining(r, group)? {
+            Ok(proposal) => Some(Ok(Owned::Proposal { group, proposal })),
+            Err(index) => Some(Err(CorruptRecord { group, index })),
+        },
+        _ => record(r, kind, group, at).map(Ok),
+    }
 }
 
 /// The fields of one record of `kind` and `group` that starts at `at`.
@@ -889,6 +988,48 @@ fn decoded_entries(r: &mut Reader<'_>, group: u128, first: u64) -> Option<Vec<De
     Some(entries)
 }
 
+/// An entries record's count and entries decoded under per-group quarantine: returns `None` on
+/// any framing error (truncated entry or count past remaining bytes), `Some(Err(index))` if outer
+/// framing held across all entries and entry `index` was the first to fail its CRC, or
+/// `Some(Ok(entries))` when every entry verified.
+fn decoded_entries_quarantining(
+    r: &mut Reader<'_>,
+    group: u128,
+    first: u64,
+) -> Option<Result<Vec<Decoded>, u64>> {
+    let n = r.u32()?;
+    let count = usize::try_from(n).ok()?;
+    if count > r.remaining() / ENTRY_HEADER_LEN {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut bad: Option<u64> = None;
+    for i in 0..u64::from(n) {
+        let index = first.checked_add(i)?;
+        let at = r.position();
+        let term = r.u64()?;
+        let (crc, bytes) = take_bytes(r)?;
+        if entry_crc(group, index, term, bytes) != crc {
+            bad.get_or_insert(index);
+            entries.clear();
+            continue;
+        }
+        if bad.is_none() {
+            entries.push(Decoded {
+                at,
+                index,
+                term,
+                crc,
+                bytes: bytes.to_vec(),
+            });
+        }
+    }
+    Some(match bad {
+        Some(index) => Err(index),
+        None => Ok(entries),
+    })
+}
+
 /// A proposal record's fields, verified by its CRC.
 fn proposal(r: &mut Reader<'_>, group: u128) -> Option<Decoded> {
     let at = r.position();
@@ -905,6 +1046,25 @@ fn proposal(r: &mut Reader<'_>, group: u128) -> Option<Decoded> {
         crc,
         bytes: bytes.to_vec(),
     })
+}
+
+/// A proposal record's fields decoded under per-group quarantine: `None` on framing truncation,
+/// `Some(Err(index))` if outer framing held and inner `entry_crc` failed.
+fn proposal_quarantining(r: &mut Reader<'_>, group: u128) -> Option<Result<Decoded, u64>> {
+    let at = r.position();
+    let index = r.u64()?;
+    let term = r.u64()?;
+    let (crc, bytes) = take_bytes(r)?;
+    if entry_crc(group, index, term, bytes) != crc {
+        return Some(Err(index));
+    }
+    Some(Ok(Decoded {
+        at,
+        index,
+        term,
+        crc,
+        bytes: bytes.to_vec(),
+    }))
 }
 
 /// An entry's length, CRC and bytes.
@@ -1511,6 +1671,96 @@ mod tests {
             bad[i / 8] ^= 1 << (i % 8);
             assert_eq!(Persist::decode(&bad), None, "bit {i}");
         }
+    }
+
+    #[test]
+    fn records_quarantining_skips_corrupt_group_and_fails_closed_on_framing() {
+        let mut payload = Writer::with_capacity(256);
+        let laid = [
+            Record::HardState {
+                group: 1,
+                state: HardState {
+                    term: 4,
+                    vote: 2,
+                    commit: 1,
+                    held: None,
+                },
+            },
+            Record::Entries {
+                group: 2,
+                first: 1,
+                entries: &[(4, b"alpha".as_slice()), (4, b"beta".as_slice())],
+            },
+            Record::Proposal {
+                group: 3,
+                index: 7,
+                term: 4,
+                bytes: b"prop",
+            },
+            Record::Entries {
+                group: 4,
+                first: 1,
+                entries: &[(4, b"ok".as_slice())],
+            },
+        ];
+        let mut placed = Vec::new();
+        for rec in &laid {
+            placed.push(put(&mut payload, rec, 0).unwrap());
+        }
+        let mut bytes = payload.into_vec();
+        // Flip one payload byte inside group 2's second entry (index 2) and group 3's proposal
+        // (index 7), keeping outer record length framing completely intact.
+        let Placed::Entries(ref g2_entries) = placed[1] else {
+            panic!("expected entries placement");
+        };
+        let g2_second_payload = g2_entries[1].1 + ENTRY_HEADER_LEN;
+        bytes[g2_second_payload] ^= 0x55;
+        let Placed::Record(g3_prop_at) = placed[2] else {
+            panic!("expected proposal placement");
+        };
+        let g3_payload = g3_prop_at + PROPOSAL_FIELDS_LEN;
+        bytes[g3_payload] ^= 0xaa;
+
+        // Strict decoder rejects the whole frame.
+        assert!(records(&bytes, 4).is_none());
+
+        // Quarantining decoder isolates groups 2 and 3 while preserving sibling groups 1 and 4.
+        let decoded = records_quarantining(&bytes, 4).unwrap();
+        assert_eq!(
+            decoded.corrupt,
+            vec![
+                CorruptRecord { group: 2, index: 2 },
+                CorruptRecord { group: 3, index: 7 },
+            ]
+        );
+        assert_eq!(decoded.records.len(), 2);
+        assert!(matches!(
+            decoded.records[0],
+            Owned::HardState {
+                group: 1,
+                state: HardState {
+                    term: 4,
+                    vote: 2,
+                    commit: 1,
+                    held: None,
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            decoded.records[1],
+            Owned::Entries {
+                group: 4,
+                first: 1,
+                ..
+            }
+        ));
+
+        // Any outer framing error (truncation or trailing bytes) strictly returns None.
+        assert!(records_quarantining(&bytes[..bytes.len() - 1], 4).is_none());
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(records_quarantining(&extra, 4).is_none());
     }
 
     fn record() -> impl Strategy<Value = (u8, u128, u64, Vec<(u64, Vec<u8>)>)> {

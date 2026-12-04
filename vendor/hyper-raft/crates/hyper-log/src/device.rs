@@ -357,7 +357,7 @@ pub(crate) enum Completion {
         /// The confirmation's write and flush, timed.
         timing: Timing,
     },
-    Sweep(Result<Vec<Swept>, LogError>),
+    Sweep(Result<SweptSegment, LogError>),
     /// A piece of a fill ahead written, flushed with the slot's last piece, or failed.
     Fill {
         result: Result<(), LogError>,
@@ -368,7 +368,15 @@ pub(crate) enum Completion {
     Looked,
 }
 
-/// One verified frame of a swept tail: the file offset of its payload and its records.
+/// What a sweep read from the tail segment: its verified frames in order, plus any group IDs
+/// that still have an un-removed inner `entry_crc`-corrupt record in this segment after
+/// replay-order [`Owned::Removed`] clearing.
+pub(crate) struct SweptSegment {
+    pub(crate) frames: Vec<Swept>,
+    pub(crate) active_corrupt: Vec<u128>,
+}
+
+/// One verified frame of a swept tail: the file offset of its payload and its decoded records.
 pub(crate) struct Swept {
     pub(crate) base: u64,
     pub(crate) records: Vec<Owned>,
@@ -479,6 +487,10 @@ pub(crate) struct Device<F> {
     /// A confirmation is made durable the first way alone, whatever the costs measured: under
     /// `Waits::Told`, whose caller decides every operation the device makes.
     steady: bool,
+    /// Opened via [`crate::Log::open_quarantining`]: sweeps skip inner `entry_crc`-corrupt records
+    /// of already-quarantined groups inside verified frames while still failing closed on any
+    /// framing error or unmoved live piece.
+    quarantining: bool,
 }
 
 /// A running mean of nanoseconds, of every sample since the log opened: no constant weighs them.
@@ -538,6 +550,7 @@ impl<F: BlockFile> Device<F> {
             mac: None,
             costs: Costs::default(),
             steady: false,
+            quarantining: false,
         }
     }
 
@@ -545,6 +558,13 @@ impl<F: BlockFile> Device<F> {
     /// never by what it measured, so its operations follow from its frames alone.
     pub(crate) fn steady(mut self, steady: bool) -> Self {
         self.steady = steady;
+        self
+    }
+
+    /// Enables quarantining record decode during segment sweeps when opened via
+    /// [`crate::Log::open_quarantining`].
+    pub(crate) fn quarantining(mut self, quarantining: bool) -> Self {
+        self.quarantining = quarantining;
         self
     }
 
@@ -1020,14 +1040,15 @@ impl<F: BlockFile> Device<F> {
 
     /// The verified frames of `segment` from `offset` to its end `end`, read through a window of
     /// a segment: nothing writes the tail while it is swept.
-    fn sweep(&self, segment: Segment, offset: u64, end: u64) -> Result<Vec<Swept>, LogError> {
+    fn sweep(&self, segment: Segment, offset: u64, end: u64) -> Result<SweptSegment, LogError> {
         let mut reader = Reader::new(
             &self.file,
             self.file.layout_block(),
             self.segment_bytes,
             self.mac.clone(),
         )?;
-        let mut out = Vec::new();
+        let mut frames = Vec::new();
+        let mut active_corrupt = Vec::new();
         let mut offset = offset;
         loop {
             let (header, bytes, padded) = match reader.frame_at(segment, offset, end)? {
@@ -1040,64 +1061,150 @@ impl<F: BlockFile> Device<F> {
             let body = bytes
                 .get(FRAME_HEADER_LEN..header.mac_at().unwrap_or(0))
                 .ok_or(LogError::Damaged("a frame shorter than its header says"))?;
-            let records = format::records(body, header.records)
-                .ok_or(LogError::Damaged("a verified frame does not decode"))?;
+            let records = self.decode_swept_frame(body, header.records, &mut active_corrupt)?;
             let base = offset
                 .checked_add(FRAME_HEADER_BYTES)
                 .ok_or(LogError::Damaged("an offset past u64"))?;
-            out.push(Swept { base, records });
+            frames.push(Swept { base, records });
             offset = offset
                 .checked_add(padded)
                 .ok_or(LogError::Damaged("an offset past u64"))?;
         }
-        Ok(out)
+        Ok(SweptSegment {
+            frames,
+            active_corrupt,
+        })
+    }
+
+    /// Decodes one verified frame during a tail sweep, maintaining segment-wide replay-order
+    /// `active_corrupt` under quarantining so an [`Owned::Removed`] clears prior corrupt records
+    /// for that group while preserving any corruption occurring after removal.
+    fn decode_swept_frame(
+        &self,
+        body: &[u8],
+        count: u32,
+        active_corrupt: &mut Vec<u128>,
+    ) -> Result<Vec<Owned>, LogError> {
+        if !self.quarantining {
+            return format::records(body, count)
+                .ok_or(LogError::Damaged("a verified frame does not decode"));
+        }
+        let steps = format::records_quarantining_in_order(body, count)
+            .ok_or(LogError::Damaged("a verified frame does not decode"))?;
+        let mut records = Vec::with_capacity(steps.len());
+        for step in steps {
+            match step {
+                Err(bad) => {
+                    if !active_corrupt.contains(&bad.group) {
+                        active_corrupt.push(bad.group);
+                    }
+                }
+                Ok(Owned::Removed { group }) => {
+                    active_corrupt.retain(|&g| g != group);
+                    records.push(Owned::Removed { group });
+                }
+                Ok(record) => records.push(record),
+            }
+        }
+        Ok(records)
     }
 
     /// Reads each run in one read, and copies each entry that verifies as the one asked for
-    /// into the caller's reservation.
-    fn read(&mut self, mut reads: Reads) -> Reads {
-        let runs = std::mem::take(&mut reads.runs);
-        let wanted = std::mem::take(&mut reads.wanted);
-        for run in &runs {
-            let entries = run
-                .first
-                .checked_add(run.count)
-                .and_then(|end| wanted.get(run.first..end))
-                .unwrap_or_default();
-            if let Err(e) = self.read_run(&mut reads, run, entries) {
-                reads.result = Err(e);
-                break;
-            }
+    /// into the caller's reservation: a log whose file has no second handle, or whose caller decides
+    /// every operation of its device (`Waits::Told`), reads on its device ([`Fetcher`]).
+    fn read(&mut self, reads: Reads) -> Reads {
+        read_runs(&self.file, &mut self.pool, reads)
+    }
+}
+
+/// Reads each run of `reads` from `file` in one read, buffers from `pool`, and copies each entry
+/// that verifies as the one asked for into the caller's reservation; one that does not is a miss,
+/// for the owner to look up again where its group now holds it (`owner::read`).
+fn read_runs<F: BlockFile>(file: &F, pool: &mut Pool, mut reads: Reads) -> Reads {
+    let runs = std::mem::take(&mut reads.runs);
+    let wanted = std::mem::take(&mut reads.wanted);
+    for run in &runs {
+        let entries = run
+            .first
+            .checked_add(run.count)
+            .and_then(|end| wanted.get(run.first..end))
+            .unwrap_or_default();
+        if let Err(e) = read_run(file, pool, &mut reads, run, entries) {
+            reads.result = Err(e);
+            break;
         }
-        reads.runs = runs;
-        reads.wanted = wanted;
-        reads
+    }
+    reads.runs = runs;
+    reads.wanted = wanted;
+    reads
+}
+
+fn read_run<F: BlockFile>(
+    file: &F,
+    pool: &mut Pool,
+    reads: &mut Reads,
+    run: &Run,
+    entries: &[Wanted],
+) -> Result<(), LogError> {
+    let size = usize::try_from(run.end.saturating_sub(run.begin))
+        .map_err(|_| LogError::Damaged("a read past usize"))?;
+    let mut buf = pool.take(size).map_err(|e| LogError::Disk(e.into()))?;
+    let read = buf
+        .set_len(size)
+        .map_err(|e| LogError::Disk(e.into()))
+        .and_then(|()| {
+            file.read_exact_at(buf.as_mut_slice(), run.begin)
+                .map_err(LogError::from)
+        });
+    if read.is_ok() {
+        for wanted in entries {
+            take_entry(reads, buf.as_slice(), run.begin, *wanted, run.slot);
+        }
+    }
+    pool.give(buf);
+    read
+}
+
+/// Where a log reads entries back from its file off its device: a second handle to the file
+/// (`BlockFile::try_clone`) and buffers of its own, on a thread of the log's own
+/// ([`Fetcher::serve`]).
+///
+/// A read of entries asks nothing of the file but offsets that hold what was written there: the
+/// log is append-only, so the blocks of an entry are written once, by its frame, and written again
+/// only once a sweep has moved what they hold and its slot is reused. A frame and its record are
+/// laid out in blocks of their own (`BlockFile::layout_block`), so no write the device makes while
+/// the read is out touches the blocks an entry it reads lies in, and an entry's CRC covers its
+/// group, index, term and bytes (`format::entry_slice`): one read where a sweep's reuse of its slot
+/// has written since does not verify, and is looked up again where its group now holds it, as one a
+/// sweep moved since its place was taken always was (`owner::read`). On the device a read was its
+/// one job, and the frame behind it waited for the read (`ORIGIN.md`, 2026-11-07).
+pub(crate) struct Fetcher<F> {
+    file: F,
+    pool: Pool,
+}
+
+impl<F: BlockFile> Fetcher<F> {
+    pub(crate) fn new(file: F, pool: Pool) -> Self {
+        Self { file, pool }
     }
 
-    fn read_run(
-        &mut self,
-        reads: &mut Reads,
-        run: &Run,
-        entries: &[Wanted],
-    ) -> Result<(), LogError> {
-        let size = usize::try_from(run.end.saturating_sub(run.begin))
-            .map_err(|_| LogError::Damaged("a read past usize"))?;
-        let mut buf = self.pool.take(size).map_err(|e| LogError::Disk(e.into()))?;
-        let read = buf
-            .set_len(size)
-            .map_err(|e| LogError::Disk(e.into()))
-            .and_then(|()| {
-                self.file
-                    .read_exact_at(buf.as_mut_slice(), run.begin)
-                    .map_err(LogError::from)
-            });
-        if read.is_ok() {
-            for wanted in entries {
-                take_entry(reads, buf.as_slice(), run.begin, *wanted, run.slot);
+    /// Does the reads the owner sends, one at a time, and sends each back through the owner's
+    /// inbox, as a completion that comes without the device does (`Message::Done`): the inbox wakes
+    /// the owner. The reads are the file's caller's code, done inside an unwind boundary; one that
+    /// unwinds fails its fetch. It ends once the owner has gone.
+    pub(crate) fn serve(mut self, requests: &Receiver<Reads>, inbox: &SyncSender<Message<F>>) {
+        while let Ok(reads) = requests.recv() {
+            let group = reads.group;
+            let read = crate::unwind::contained(|| read_runs(&self.file, &mut self.pool, reads))
+                .unwrap_or_else(|| Reads {
+                    group,
+                    result: Err(unwound("a file operation unwound")),
+                    ..Reads::none()
+                });
+            if inbox.send(Message::Done(Completion::Read(read))).is_err() {
+                return;
             }
         }
-        self.pool.give(buf);
-        read
     }
 }
 

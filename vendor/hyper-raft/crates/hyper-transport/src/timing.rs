@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use hyper_timing::ExchangeRtt;
+pub use hyper_timing::backoff::spread;
 
 /// The largest doubling a shift can apply to a `u64` tail. focal capped the doublings at six; note
 /// 32 excludes that cap (T40): the caller's budget bounds the wait, so the estimate only stops
@@ -41,25 +42,6 @@ impl PeerTiming {
         let factor = 1u64.checked_shl(self.abandoned)?;
         Some(Duration::from_nanos(tail.saturating_mul(factor)))
     }
-}
-
-/// One past the largest draw: what a draw is measured against.
-const DRAWS: u128 = 1 << 64;
-
-/// A pause spread by equal jitter (focal's F64): drawn uniformly between half of `delay` and the
-/// whole of it from `random`, sixty-four random bits. Half the pause is kept whole because the
-/// pause has a meaning of its own (an unreachable peer is not dialed again before its cooldown);
-/// the other half is the spread, so peers that lost one node at once do not retry it in step.
-pub fn spread(delay: Duration, random: u64) -> Duration {
-    let half = delay.checked_div(2).unwrap_or(Duration::ZERO);
-    let drawn = half
-        .as_nanos()
-        .saturating_mul(u128::from(random))
-        .checked_div(DRAWS)
-        .unwrap_or(0);
-    half.saturating_add(Duration::from_nanos(
-        u64::try_from(drawn).unwrap_or(u64::MAX),
-    ))
 }
 
 #[cfg(test)]

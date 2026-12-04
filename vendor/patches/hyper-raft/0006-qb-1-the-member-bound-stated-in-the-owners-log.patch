@@ -2,10 +2,10 @@ Subject: QB.1 the member bound stated in the owner's log
 Why: hyper-raft stops a member handed a configuration past the members it was opened for, so a group's bound has to grow with it: Amphora states the bound in its log (lane constants-21), and the core raises its own as it takes an entry that states one (Raft::state_members), before the change behind it takes effect, and when an owner's image states a larger one (Replica::grow_members)
 
 diff --git a/crates/hyper-durable/src/replica.rs b/crates/hyper-durable/src/replica.rs
-index 42b8b414ca173ec0483d5d5d4e0c9599099e226f..20ba16f1b3a94a42e97f131bad6ee5d1d21278c5 100644
+index 37fc11af7b878513f3177365b4603b0940e0317e..769b5ac7de1e6e49d086650f83c47e1eee5381ae 100644
 --- a/crates/hyper-durable/src/replica.rs
 +++ b/crates/hyper-durable/src/replica.rs
-@@ -707,6 +707,12 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+@@ -795,6 +795,12 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
          self.quiet = quiet;
      }
  
@@ -36,10 +36,10 @@ index b9d5d2ac34c0288252cef9708ab5f92c2b0275fe..8862ef8d648e36e223862f15e6ebec7a
      pub fn is_empty(&self) -> bool {
          self.slots.is_empty()
 diff --git a/crates/hyper-raft/src/lib.rs b/crates/hyper-raft/src/lib.rs
-index 1630ac51c95ed5929f9d14451f2173110b187a26..7d6e15e7eb32bfd24a7ab92dc00c5126d4f2a4b9 100644
+index 4aecbb2f5cd97869fbf54d8961a97f100141a15e..a5b3ee7ffcc4d757aa29840fdf55639d98835db8 100644
 --- a/crates/hyper-raft/src/lib.rs
 +++ b/crates/hyper-raft/src/lib.rs
-@@ -56,7 +56,7 @@ pub use node::{Kept, LightReady, RawNode, Ready, SnapshotStatus, ToPersist};
+@@ -58,7 +58,7 @@ pub use node::{Kept, LightReady, RawNode, Ready, SnapshotStatus, ToPersist};
  pub use quorum::{Quorum, Tally};
  pub use raft::{
      Ahead, CampaignState, CommitStats, Config, Elections, FastStats, Fates, HeartbeatAnswers,
@@ -49,7 +49,7 @@ index 1630ac51c95ed5929f9d14451f2173110b187a26..7d6e15e7eb32bfd24a7ab92dc00c5126
  pub use read::ReadState;
  pub use storage::{InitialState, Storage};
 diff --git a/crates/hyper-raft/src/progress.rs b/crates/hyper-raft/src/progress.rs
-index 27ac5f9d907827bbb7f8d1e3e2b95012f78e6137..67bd072c2aba49c4ffd829a981b40655873ac055 100644
+index e55437bf2b0b4d7229b877d897b1166507dc0247..995087b654fbb780f159d929ffedb35b3f511760 100644
 --- a/crates/hyper-raft/src/progress.rs
 +++ b/crates/hyper-raft/src/progress.rs
 @@ -606,6 +606,10 @@ impl Tracker {
@@ -64,10 +64,10 @@ index 27ac5f9d907827bbb7f8d1e3e2b95012f78e6137..67bd072c2aba49c4ffd829a981b40655
      /// join: its fixed bytes and `max_size_per_msg` of entries.
      pub fn set_page(&mut self, max_size_per_msg: u64) {
 diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
-index 4baa0af2c48605001223dff83915b9254b5ee830..493c154146d0c2a2ce686eccbd2f366e8673c464 100644
+index bc932ca0bb852c19e5e55da470cbaaae3415a3c2..82d87cb080c6ff5f624cf667aef7f4f155c5feee 100644
 --- a/crates/hyper-raft/src/raft.rs
 +++ b/crates/hyper-raft/src/raft.rs
-@@ -326,6 +326,31 @@ pub struct Config {
+@@ -335,6 +335,31 @@ pub struct Config {
      pub seed: u64,
      /// The bounds of what grows.
      pub limits: Limits,
@@ -99,15 +99,15 @@ index 4baa0af2c48605001223dff83915b9254b5ee830..493c154146d0c2a2ce686eccbd2f366e
  }
  impl Config {
      /// The member `id` with `raft-rs` 0.7's defaults (its `Config::default`:
-@@ -360,6 +385,7 @@ impl Config {
-             incarnation: 0,
+@@ -371,6 +396,7 @@ impl Config {
+             forbid_even_quorum_shrink: false,
              seed: id,
              limits,
 +            stated_members: None,
          }
      }
      /// Whether the settings describe a member that can run: an identity, an
-@@ -1493,6 +1519,22 @@ impl<S: Storage> Raft<S> {
+@@ -1508,6 +1534,22 @@ impl<S: Storage> Raft<S> {
      pub fn config(&self) -> &Config {
          &self.config
      }
@@ -130,7 +130,7 @@ index 4baa0af2c48605001223dff83915b9254b5ee830..493c154146d0c2a2ce686eccbd2f366e
      /// This member's identity.
      pub fn id(&self) -> NodeId {
          self.id
-@@ -4645,10 +4687,18 @@ impl<S: Storage> Raft<S> {
+@@ -4738,10 +4780,18 @@ impl<S: Storage> Raft<S> {
              renewed: Vec::new(),
              error: None,
          };
@@ -149,7 +149,7 @@ index 4baa0af2c48605001223dff83915b9254b5ee830..493c154146d0c2a2ce686eccbd2f366e
                  fold.entry(start, entry).is_err_and(|error| {
                      fold.error = Some(error);
                      true
-@@ -4658,6 +4708,7 @@ impl<S: Storage> Raft<S> {
+@@ -4751,6 +4801,7 @@ impl<S: Storage> Raft<S> {
          if let Some(error) = fold.error {
              return Err(error);
          }

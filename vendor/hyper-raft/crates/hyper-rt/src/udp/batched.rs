@@ -27,7 +27,7 @@
 //! [`RECEIVE_BYTES`] on Linux, one elsewhere, reserved when the socket is made.
 
 use core::cell::Cell;
-use core::net::{Ipv4Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 #[cfg(target_os = "linux")]
 use super::linux;
@@ -146,6 +146,11 @@ impl IoStats {
 pub struct Arrival {
     /// The address it came from.
     pub from: SocketAddr,
+    /// The local address it was sent to, where the kernel tells it (Linux's and macOS's
+    /// `IP_PKTINFO` and `IPV6_PKTINFO`): on a socket bound to the unspecified address, the one of
+    /// the host's addresses its sender reached. An answer goes back from it
+    /// ([`Batched::send_segments_from`]).
+    pub to: Option<IpAddr>,
     /// When it arrived, nanoseconds on the shard's clock: the kernel's receive stamp where there is one,
     /// else when it was read.
     pub at_ns: u64,
@@ -165,6 +170,13 @@ pub struct Taken {
     pub messages: usize,
     /// Their payload bytes.
     pub bytes: usize,
+    /// Whether it took every datagram queued when it began: it emptied the socket, reached one
+    /// the kernel stamped after `began_ns`, or took the bytes the socket counted queued where the
+    /// count covers every queued datagram ([`UdpSocket::queued_bytes`]; not Linux's, the next
+    /// one's). Not when it reached its bound on calls first: what it left had come before it
+    /// began. An owner that judges its timers at `began_ns` judges them after every datagram
+    /// that arrived by then only when each of its sockets' receives was whole.
+    pub whole: bool,
 }
 
 /// How [`Batched::receive_queued`] ended.
@@ -254,7 +266,7 @@ impl Ring {
                 what: "datagram receive buffers",
                 bound,
             })?;
-        buffers.push(zeroed(RECEIVE_BYTES)?);
+        buffers.push(unwritten(RECEIVE_BYTES)?);
         Ok(Self {
             batch: io.batch,
             bound,
@@ -355,7 +367,7 @@ impl Ring {
         (self.drains >= held && most < held).then_some(most)
     }
 
-    /// Holds `buffers` buffers (within one and its bound): those it adds allocated and zeroed here,
+    /// Holds `buffers` buffers (within one and its bound): those it adds allocated here, unwritten,
     /// fallibly, all of them or none (`Capacity`); those it lets go, the last it added. Either way
     /// the drains it served are forgotten, and it wants nothing until those to come say so.
     pub fn resize(&mut self, buffers: usize) -> Result<(), RtError> {
@@ -367,7 +379,7 @@ impl Ring {
             return Ok(());
         }
         for _ in held..buffers {
-            match zeroed(RECEIVE_BYTES) {
+            match unwritten(RECEIVE_BYTES) {
                 Ok(buffer) => self.buffers.push(buffer),
                 Err(error) => {
                     self.buffers.truncate(held);
@@ -445,6 +457,9 @@ pub struct Batched {
     stats: IoStats,
     /// The latest arrival handed over: none after it arrived before it.
     latest_ns: u64,
+    /// Whether the Linux or macOS socket supplies each datagram's local address ([`Arrival::to`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    local_addresses: bool,
     #[cfg(target_os = "linux")]
     linux: Linux,
     #[cfg(target_os = "macos")]
@@ -472,8 +487,15 @@ impl std::fmt::Debug for Batched {
     }
 }
 
-/// A zeroed buffer of `len` bytes, refused `Capacity` when the allocator has no room for it.
-fn zeroed(len: usize) -> Result<Vec<u8>, RtError> {
+/// A receive buffer with room for `len` bytes and none written, refused `Capacity` when the
+/// allocator has no room for it.
+///
+/// On Linux the kernel writes what it receives into the room and the buffer's length is set to
+/// what it wrote (`linux::receive`), so nothing else touches it: zeroed as it was made, every page
+/// of a ring's growth was faulted in for bytes nothing reads (16 a buffer; mantle's ledger counted
+/// a ring growing 15 buffers an operation through a native PUT of 8 MiB). A receive through a call
+/// that takes an initialised slice zeroes it first, once ([`written`]).
+fn unwritten(len: usize) -> Result<Vec<u8>, RtError> {
     let mut buffer = Vec::new();
     buffer
         .try_reserve_exact(len)
@@ -481,8 +503,17 @@ fn zeroed(len: usize) -> Result<Vec<u8>, RtError> {
             what: "datagram receive buffer bytes",
             bound: len,
         })?;
-    buffer.resize(len, 0);
     Ok(buffer)
+}
+
+/// `buffer`'s whole room as a slice to receive into, zeroed past what was written the first time a
+/// call that takes an initialised slice receives into it (macOS's `recvmsg`, the portable receive).
+fn written(buffer: &mut Vec<u8>) -> &mut [u8] {
+    let room = buffer.capacity();
+    if buffer.len() < room {
+        buffer.resize(room, 0);
+    }
+    buffer
 }
 
 /// The shard's clock now.
@@ -490,14 +521,21 @@ fn shard_now() -> Result<u64, RtError> {
     registry::with_current(|context| context.now_ns()).ok_or(RtError::NotOnShardThread)
 }
 
-/// The arrival handed over for a datagram from `from` read at `now_ns` with the kernel's `stamp_ns`, if
-/// any (both on the shard's clock): within the read's time and no earlier than `latest_ns`, which it
-/// advances.
-fn arrival(latest_ns: &mut u64, from: SocketAddr, stamp_ns: Option<u64>, now_ns: u64) -> Arrival {
+/// The arrival handed over for a datagram from `from` (to local address `to`, where known) read at
+/// `now_ns` with the kernel's `stamp_ns`, if any (both on the shard's clock): within the read's
+/// time and no earlier than `latest_ns`, which it advances.
+fn arrival(
+    latest_ns: &mut u64,
+    from: SocketAddr,
+    to: Option<IpAddr>,
+    stamp_ns: Option<u64>,
+    now_ns: u64,
+) -> Arrival {
     let at_ns = stamp_ns.unwrap_or(now_ns).min(now_ns).max(*latest_ns);
     *latest_ns = at_ns;
     Arrival {
         from,
+        to,
         at_ns,
         kernel: stamp_ns.is_some(),
         read_ns: now_ns.max(at_ns),
@@ -600,6 +638,11 @@ impl Batched {
             )
         )]
         let mut stats = IoStats::default();
+        // Whether the kernel tells each datagram's local address (Linux, macOS).
+        #[cfg(target_os = "linux")]
+        let local_addresses = raw.is_some_and(linux::enable_local_addresses);
+        #[cfg(target_os = "macos")]
+        let local_addresses = raw.is_some_and(macos::enable_local_addresses);
         #[cfg(target_os = "linux")]
         let (linux, buffer_count) = {
             if let Some(fd) = raw {
@@ -643,7 +686,7 @@ impl Batched {
                 bound: buffer_count,
             })?;
         for _ in 0..buffer_count {
-            buffers.push(zeroed(RECEIVE_BYTES)?);
+            buffers.push(unwritten(RECEIVE_BYTES)?);
         }
         Ok(Self {
             udp,
@@ -655,6 +698,8 @@ impl Batched {
             buffers,
             stats,
             latest_ns: 0,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            local_addresses,
             #[cfg(target_os = "linux")]
             linux,
             #[cfg(target_os = "macos")]
@@ -830,6 +875,21 @@ impl Batched {
     /// message, or returns, or marks an astray report (once a datagram), or switches segmentation
     /// off (once), so it ends within three passes a datagram and two.
     pub fn send_segments(&mut self, to: SocketAddr, bytes: &[u8], segment: usize) -> usize {
+        self.send_segments_from(to, None, bytes, segment)
+    }
+
+    /// [`Batched::send_segments`] from the local address `source` where it is given: the one the
+    /// peer reached this socket at ([`Arrival::to`]), so a socket bound to the unspecified address
+    /// on a host with more than one answers from it, not from whichever its route names. Where the
+    /// kernel cannot be told (no `IP_PKTINFO`, the simulation fabric) the send goes as
+    /// [`Batched::send_segments`] would.
+    pub fn send_segments_from(
+        &mut self,
+        to: SocketAddr,
+        source: Option<IpAddr>,
+        bytes: &[u8],
+        segment: usize,
+    ) -> usize {
         let segment = segment.clamp(1, RECEIVE_BYTES);
         let total = bytes.len().div_ceil(segment);
         if total == 0 || (self.pending() && self.send() == Sent::Blocked) {
@@ -849,7 +909,7 @@ impl Batched {
             let Some(message) = bytes.get(from..to_byte) else {
                 break;
             };
-            match self.send_message(to, message, segment) {
+            match self.send_message(to, source, message, segment) {
                 SendStep::Took(_) => {
                     done = done.saturating_add(count);
                     self.stats.sent = self.stats.sent.saturating_add(as_u64(count));
@@ -884,12 +944,19 @@ impl Batched {
     /// One message of `bytes` to `to`, segmented into datagrams of `segment` bytes where it holds
     /// more than one.
     #[cfg(target_os = "linux")]
-    fn send_message(&mut self, to: SocketAddr, bytes: &[u8], segment: usize) -> SendStep {
+    fn send_message(
+        &mut self,
+        to: SocketAddr,
+        from: Option<IpAddr>,
+        bytes: &[u8],
+        segment: usize,
+    ) -> SendStep {
         let Inner::Real { socket } = &self.udp.inner else {
             return self.send_message_portable(to, bytes);
         };
         let fd = socket.raw_id();
-        match linux::send_one(fd, to, bytes, segment, &mut self.linux.send) {
+        let from = from.filter(|_| self.local_addresses);
+        match linux::send_one(fd, to, from, bytes, segment, &mut self.linux.send) {
             Ok(()) => SendStep::Took(1),
             Err(failed) => match failed.error.raw_os_error() {
                 Some(libc::EAGAIN | libc::EINTR) => SendStep::NotNow,
@@ -910,8 +977,55 @@ impl Batched {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn send_message(&mut self, to: SocketAddr, bytes: &[u8], _segment: usize) -> SendStep {
+    #[cfg(target_os = "macos")]
+    fn send_message(
+        &mut self,
+        to: SocketAddr,
+        from: Option<IpAddr>,
+        bytes: &[u8],
+        _segment: usize,
+    ) -> SendStep {
+        let (Inner::Real { socket }, Some(from)) =
+            (&self.udp.inner, from.filter(|_| self.local_addresses))
+        else {
+            return self.send_message_portable(to, bytes);
+        };
+        // Darwin rejects msg_name on a connected datagram socket (EISCONN). Preserve
+        // source selection on that path and let the kernel use the connected destination.
+        let destination = match self.udp.peer {
+            Some(peer) if peer == to => None,
+            Some(_) => return SendStep::Refused(1),
+            None => Some(to),
+        };
+        match macos::send_from(socket.raw_id(), destination, from, bytes) {
+            Ok(_) => SendStep::Took(1),
+            Err(error) => match error.raw_os_error() {
+                Some(libc::EAGAIN | libc::ENOBUFS)
+                    if crate::netsys::source_payload_room(socket)
+                        .is_ok_and(|room| bytes.len() > usize::from(room)) =>
+                {
+                    SendStep::Refused(1)
+                }
+                Some(libc::EAGAIN | libc::EINTR | libc::ENOBUFS) => SendStep::NotNow,
+                Some(
+                    libc::ECONNREFUSED | libc::ECONNRESET | libc::EHOSTUNREACH | libc::ENETUNREACH,
+                ) => {
+                    self.stats.astray = self.stats.astray.saturating_add(1);
+                    SendStep::Astray(1)
+                }
+                _ => SendStep::Refused(1),
+            },
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn send_message(
+        &mut self,
+        to: SocketAddr,
+        _from: Option<IpAddr>,
+        bytes: &[u8],
+        _segment: usize,
+    ) -> SendStep {
         self.send_message_portable(to, bytes)
     }
 
@@ -1051,6 +1165,7 @@ impl Batched {
         } else {
             Some(self.udp.queued_bytes()?)
         };
+        let counts_every = self.udp.queued_bytes_counts_every();
         let past = Cell::new(false);
         let bytes_taken = Cell::new(0usize);
         let mut handed = |arrival: Arrival, bytes: &mut [u8]| {
@@ -1093,6 +1208,9 @@ impl Batched {
             }
         }
         taken.bytes = bytes_taken.get();
+        taken.whole = ended == Queued::Emptied
+            || past.get()
+            || (counts_every && held.is_some_and(|held| taken.bytes >= held));
         self.stats.received = self.stats.received.saturating_add(as_u64(taken.datagrams));
         Ok((taken, ended))
     }
@@ -1202,7 +1320,7 @@ impl Batched {
                 .stamp
                 .zip(carry)
                 .and_then(|(stamp, carry)| carry.carry(stamp));
-            let arrived = arrival(latest_ns, taken.from, stamp, now_ns);
+            let arrived = arrival(latest_ns, taken.from, taken.to, stamp, now_ns);
             match taken.segment {
                 Some(size) => {
                     for datagram in bytes.chunks_mut(size) {
@@ -1228,14 +1346,19 @@ impl Batched {
         &mut self,
         deliver: &mut impl FnMut(Arrival, &mut [u8]),
     ) -> Result<ReceiveStep, RtError> {
-        let (Inner::Real { socket }, Some(mach)) = (&self.udp.inner, self.mach) else {
+        // recvmsg reads what the kernel tells: its stamp, the local address, or both.
+        let Inner::Real { socket } = &self.udp.inner else {
             return self.receive_portable(deliver);
         };
+        if self.mach.is_none() && !self.local_addresses {
+            return self.receive_portable(deliver);
+        }
+        let mach = self.mach;
         let fd = socket.raw_id();
         let Some(buffer) = self.buffers.first_mut() else {
             return Ok(ReceiveStep::Empty);
         };
-        let taken = match macos::receive(fd, buffer) {
+        let taken = match macos::receive(fd, written(buffer)) {
             Ok(taken) => taken,
             Err(error) => return receive_failed("recvmsg", &error),
         };
@@ -1245,12 +1368,13 @@ impl Batched {
         };
         // The stamps' clock first, then the shard's (as on Linux). The stamp is in the kernel's ticks
         // and the reading in the process's, which a translated process does not share (`macos`).
-        let ticks_now = mach.now_ticks();
+        let ticks_now = mach.map(|mach| mach.now_ticks());
         let now_ns = shard_now()?;
         let stamp = taken
             .stamp
-            .map(|ticks| now_ns.saturating_sub(mach.age_ns(ticks_now, ticks)));
-        let arrived = arrival(&mut self.latest_ns, taken.from, stamp, now_ns);
+            .zip(mach.zip(ticks_now))
+            .map(|(ticks, (mach, now))| now_ns.saturating_sub(mach.age_ns(now, ticks)));
+        let arrived = arrival(&mut self.latest_ns, taken.from, taken.to, stamp, now_ns);
         let Some(bytes) = buffer.get_mut(..taken.length) else {
             return Ok(ReceiveStep::Skipped);
         };
@@ -1279,11 +1403,11 @@ impl Batched {
             return Ok(ReceiveStep::Empty);
         };
         let astray_before = self.udp.astray_reports();
-        match self.udp.recv_once(buffer)? {
+        match self.udp.recv_once(written(buffer))? {
             Outcome::Done((length, from)) => {
                 self.stats.receive_calls = self.stats.receive_calls.saturating_add(1);
                 let now_ns = shard_now()?;
-                let arrived = arrival(&mut self.latest_ns, from, None, now_ns);
+                let arrived = arrival(&mut self.latest_ns, from, None, None, now_ns);
                 let Some(bytes) = buffer.get_mut(..length) else {
                     return Ok(ReceiveStep::Skipped);
                 };

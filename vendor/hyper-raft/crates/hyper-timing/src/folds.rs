@@ -298,6 +298,11 @@ impl Exposure {
         self.failures = self.failures.saturating_add(1);
     }
 
+    /// Exact accumulated node time, for persisting this evidence alongside its failure count.
+    pub const fn node_time(&self) -> Duration {
+        self.exposure
+    }
+
     /// The failures counted.
     pub const fn failures(&self) -> u64 {
         self.failures
@@ -505,5 +510,25 @@ mod tests {
                 .is_some_and(|mtbf| mtbf < Duration::from_nanos(1))
         );
         assert_eq!(Exposure::of(Duration::ZERO, 7).mtbf(), None);
+    }
+
+    /// `Exposure::node_time` returns the exact accumulated node time so a restarted owner can
+    /// restore the exact fold via `Exposure::of(node_time, failures)`.
+    #[test]
+    fn node_time_round_trips_exact_accumulated_exposure() {
+        let mut fleet = Exposure::new();
+        assert_eq!(fleet.node_time(), Duration::ZERO);
+        let first = Duration::new(1_234, 567_890_123);
+        let second = Duration::new(9_876, 432_109_877);
+        fleet.on_exposure(first);
+        fleet.on_failure();
+        fleet.on_exposure(second);
+        assert_eq!(fleet.node_time(), first + second);
+        let restored = Exposure::of(fleet.node_time(), fleet.failures());
+        assert_eq!(restored, fleet);
+        assert_eq!(restored.mtbf(), fleet.mtbf());
+
+        fleet.on_exposure(Duration::MAX);
+        assert_eq!(fleet.node_time(), Duration::MAX);
     }
 }

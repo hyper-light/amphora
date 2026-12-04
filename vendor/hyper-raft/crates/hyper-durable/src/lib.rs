@@ -46,6 +46,7 @@ mod machine;
 mod memory;
 mod owner;
 mod patience;
+pub mod quorum_guard;
 mod replica;
 mod store;
 
@@ -57,6 +58,9 @@ pub use machine::{Fatal, StateMachine};
 #[cfg(any(test, feature = "test-store"))]
 pub use memory::RamStore;
 pub use owner::{Full, Handle, Owner};
+pub use quorum_guard::{
+    EvictionBudget, EvictionDecision, EvictionLimiter, QuorumGuard, ShrinkDecision,
+};
 pub use replica::{
     Cause, Disk, Driven, OpenError, Output, Replica, ReplicaError, Settings, Writes,
 };

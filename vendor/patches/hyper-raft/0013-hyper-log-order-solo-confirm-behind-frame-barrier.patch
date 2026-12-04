@@ -860,7 +860,7 @@ index a799d2a6e4aea23a1770f5761fe0193c0d649688..d4b41cf8d84031ce2e52319aaa26f8a0
      fn try_clone(&self) -> Result<Self, DiskError> {
          self.link.open(self.align)
 diff --git a/crates/hyper-log/src/device.rs b/crates/hyper-log/src/device.rs
-index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044dfaa442328 100644
+index b22a394212e7e31a6de09dba741e87e3e5c073dc..3664f13203733079980057ecb6e0d25305cf49cc 100644
 --- a/crates/hyper-log/src/device.rs
 +++ b/crates/hyper-log/src/device.rs
 @@ -37,7 +37,7 @@ use std::any::Any;
@@ -881,7 +881,7 @@ index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044df
      pub(crate) more: bool,
  }
  
-@@ -614,14 +614,120 @@ impl<F: BlockFile> Device<F> {
+@@ -634,14 +634,120 @@ impl<F: BlockFile> Device<F> {
  
      /// A frame, its record and one flush; the frame before answered; this one confirmed and
      /// answered unless another frame follows.
@@ -1004,7 +1004,7 @@ index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044df
          let confirming = result.is_ok() && !(f.more || self.follows(f.sequence));
          if result.is_ok() {
              // This frame's record confirms the frame before.
-@@ -651,16 +757,7 @@ impl<F: BlockFile> Device<F> {
+@@ -671,16 +777,7 @@ impl<F: BlockFile> Device<F> {
              before: f.before,
              these: Vec::new(),
          };
@@ -1022,7 +1022,7 @@ index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044df
              for answering in answers.drain(..) {
                  answering.durable();
              }
-@@ -689,34 +786,36 @@ impl<F: BlockFile> Device<F> {
+@@ -709,34 +806,36 @@ impl<F: BlockFile> Device<F> {
          }
      }
  
@@ -1075,7 +1075,7 @@ index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044df
              took_ns: stats::nanos(started, written),
              write_ns: stats::nanos(started, written),
              flush_ns: None,
-@@ -725,20 +824,29 @@ impl<F: BlockFile> Device<F> {
+@@ -745,20 +844,29 @@ impl<F: BlockFile> Device<F> {
              durable_write: false,
              durable_fallback: false,
              flushed_confirmation: false,
@@ -1112,7 +1112,7 @@ index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044df
      }
  
      /// Makes a confirmation, `buf` at `at`, durable before it returns, the cheaper of the two ways
-@@ -779,6 +887,7 @@ impl<F: BlockFile> Device<F> {
+@@ -799,6 +907,7 @@ impl<F: BlockFile> Device<F> {
              durable_write: false,
              durable_fallback: false,
              flushed_confirmation: true,
@@ -1120,7 +1120,7 @@ index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044df
              zeroed: 0,
          };
          let wrote = guarded(|| self.write(buf, at));
-@@ -815,6 +924,7 @@ impl<F: BlockFile> Device<F> {
+@@ -835,6 +944,7 @@ impl<F: BlockFile> Device<F> {
              durable_write: false,
              durable_fallback: false,
              flushed_confirmation: false,
@@ -1128,7 +1128,7 @@ index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044df
              zeroed: 0,
          };
          let written = guarded(|| {
-@@ -859,6 +969,7 @@ impl<F: BlockFile> Device<F> {
+@@ -879,6 +989,7 @@ impl<F: BlockFile> Device<F> {
              durable_write: false,
              durable_fallback: false,
              flushed_confirmation: false,
@@ -1136,7 +1136,7 @@ index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044df
              zeroed: 0,
          };
          match wrote {
-@@ -1023,3 +1134,29 @@ pub(crate) fn span(align: Alignment, offset: u64, len: u32) -> Option<(u64, u64)
+@@ -1130,3 +1241,29 @@ pub(crate) fn span(align: Alignment, offset: u64, len: u32) -> Option<(u64, u64)
          .and_then(|e| align.up_u64(e))?;
      Some((align.down_u64(offset), end))
  }
@@ -1167,10 +1167,10 @@ index c66d2455e3918bb4003e8f8662d918a28fcc3297..e80410b32799f426197af212948044df
 +    }
 +}
 diff --git a/crates/hyper-log/src/owner/read.rs b/crates/hyper-log/src/owner/read.rs
-index 5fd94da6a08dd01ba46bb1827271e35b366ba692..17e8a67419f7c7c276c7b5b8e6e538d416841d7c 100644
+index 78f4d8d1de22c4f8f7f67eeac27058e07dd21ce1..c26a7768fcdc006a36582acc7c25297ed85338d8 100644
 --- a/crates/hyper-log/src/owner/read.rs
 +++ b/crates/hyper-log/src/owner/read.rs
-@@ -86,6 +86,7 @@ impl<F: BlockFile + 'static> Owner<F> {
+@@ -88,6 +88,7 @@ impl<F: BlockFile + 'static> Owner<F> {
          out.durable_writes = tally.durable_writes;
          out.durable_fallbacks = tally.durable_fallbacks;
          out.flushed_confirmations = tally.flushed_confirmations;

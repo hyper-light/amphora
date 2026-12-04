@@ -4357,3 +4357,982 @@ fn a_write_sent_behind_a_refused_one_is_refused_too() {
     let view = log.view(1).unwrap().unwrap();
     assert_eq!((view.last, view.hard_state), (2, Some(hard(1, 2))));
 }
+
+/// Wraps a `SimFile` and injects a single one-shot bit flip on the first read overlapping
+/// `glitch_offset`, leaving subsequent reads (including uncached direct retries) clean.
+struct GlitchFile {
+    file: SimFile,
+    glitch_offset: u64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl GlitchFile {
+    fn new(file: SimFile, glitch_offset: u64) -> Self {
+        Self {
+            file,
+            glitch_offset,
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+
+impl BlockFile for GlitchFile {
+    fn alignment(&self) -> Alignment {
+        self.file.alignment()
+    }
+
+    fn len(&self) -> Result<u64, hyper_block::DiskError> {
+        self.file.len()
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), hyper_block::DiskError> {
+        self.file.read_exact_at(buf, offset)?;
+        let end = offset.saturating_add(buf.len() as u64);
+        if self.glitch_offset >= offset
+            && self.glitch_offset < end
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let rel = usize::try_from(self.glitch_offset - offset).unwrap();
+            buf[rel] ^= 0xff;
+        }
+        Ok(())
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), hyper_block::DiskError> {
+        self.file.write_all_at(buf, offset)
+    }
+
+    fn sync_data(&self) -> Result<(), hyper_block::DiskError> {
+        self.file.sync_data()
+    }
+}
+
+/// Copies `src`'s durable bytes into a fresh independent `SimFile`.
+fn clone_sim(src: &SimFile, seed: u64) -> SimFile {
+    let image = src.durable_image().unwrap();
+    let dst = sim(seed);
+    let align = dst.alignment();
+    let padded = align.up(image.len()).unwrap();
+    let mut buf = AlignedBuf::zeroed(padded, align).unwrap();
+    buf.extend_from_slice(&image).unwrap();
+    let bytes = buf.padded().unwrap();
+    dst.write_all_at(bytes, 0).unwrap();
+    dst.sync_data().unwrap();
+    dst
+}
+
+/// Finds the file offsets and headers of all valid frames in segment 0.
+fn segment0_frames(file: &SimFile) -> Vec<(u64, hyper_log::format::FrameHeader)> {
+    let align = file.alignment();
+    let len = file.len().unwrap();
+    let mut offset = AREA + BLOCK as u64;
+    let mut out = Vec::new();
+    while offset + BLOCK as u64 <= len {
+        let mut block = AlignedBuf::zeroed(BLOCK, align).unwrap();
+        block.set_len(BLOCK).unwrap();
+        file.read_exact_at(block.as_mut_slice(), offset).unwrap();
+        let Some(header) = hyper_log::format::FrameHeader::decode(block.as_slice()) else {
+            break;
+        };
+        let padded = align.up_u64(header.frame_len().unwrap() as u64).unwrap();
+        out.push((offset, header));
+        offset += padded;
+    }
+    out
+}
+
+/// Uncached D1 double-read rescues a simulated transient read flip on a valid tail frame
+/// (payload/CRC flip AND header-magic flip), incrementing `transient_reads` and never erasing
+/// valid tail data; a genuine persistent torn tail still fails both reads and gets erased.
+#[test]
+fn d1_double_read_rescues_transient_tail_flip_and_erases_genuine_torn_tail() {
+    let settings = config(16, 8);
+    let log = Log::create(sim(701), settings, ID).unwrap();
+    log.write(
+        1,
+        Update {
+            entries: Some(entries(1, &[1, 1])),
+            hard_state: Some(hard(1, 2)),
+            ..Update::default()
+        },
+    )
+    .unwrap();
+    log.write(
+        2,
+        Update {
+            entries: Some(entries(1, &[2])),
+            hard_state: Some(hard(2, 1)),
+            ..Update::default()
+        },
+    )
+    .unwrap();
+    let clean = closed(log);
+    let frames = segment0_frames(&clean);
+    let (tail_offset, _) = *frames.last().unwrap();
+
+    // 1) Transient bit flip in the tail frame's payload (triggers cached Found::Invalid -> direct retry).
+    let glitch = GlitchFile::new(
+        clone_sim(&clean, 711),
+        tail_offset + hyper_log::format::FRAME_HEADER_BYTES,
+    );
+    let (reopened, qr) = Log::open_quarantining(glitch, settings, ID).unwrap();
+    assert!(
+        qr.transient_reads >= 1,
+        "expected transient_reads >= 1, got {}",
+        qr.transient_reads
+    );
+    assert!(qr.quarantined.is_empty());
+    assert!(qr.recovery.damaged.is_empty());
+    let g2 = reopened.view(2).unwrap().unwrap();
+    assert_eq!(g2.last, 1);
+    assert_eq!(g2.hard_state, Some(hard(2, 1)));
+    let _ = reopened.close().unwrap();
+
+    // 2) Transient bit flip in the tail frame's header magic (triggers cached Found::End -> direct retry).
+    let glitch_hdr = GlitchFile::new(clone_sim(&clean, 712), tail_offset);
+    let (reopened, qr) = Log::open_quarantining(glitch_hdr, settings, ID).unwrap();
+    assert!(
+        qr.transient_reads >= 1,
+        "expected transient_reads >= 1 on header glitch, got {}",
+        qr.transient_reads
+    );
+    let g2 = reopened.view(2).unwrap().unwrap();
+    assert_eq!(g2.last, 1);
+    assert_eq!(g2.hard_state, Some(hard(2, 1)));
+    let _ = reopened.close().unwrap();
+
+    // 3) Genuine torn tail (persistent corruption on disk): both reads fail, transient_reads == 0,
+    // and erase() zeroes the torn tail block while preserving prior frames.
+    let torn = clean;
+    let mut block = AlignedBuf::zeroed(BLOCK, torn.alignment()).unwrap();
+    block.set_len(BLOCK).unwrap();
+    torn.read_exact_at(block.as_mut_slice(), tail_offset)
+        .unwrap();
+    block.as_mut_slice()[hyper_log::format::FRAME_HEADER_LEN] ^= 0xff;
+    torn.write_all_at(block.as_slice(), tail_offset).unwrap();
+    torn.sync_data().unwrap();
+    // Wipe persist slots so the torn frame is treated as unconfirmed tail rather than a confirmed
+    // damaged frame.
+    let zeros = AlignedBuf::zeroed(BLOCK * 2, torn.alignment()).unwrap();
+    let mut z = zeros;
+    z.set_len(BLOCK * 2).unwrap();
+    torn.write_all_at(z.as_slice(), 0).unwrap();
+    torn.sync_data().unwrap();
+
+    let (reopened, qr) = Log::open_quarantining(torn, settings, ID).unwrap();
+    assert_eq!(qr.transient_reads, 0);
+    assert!(qr.quarantined.is_empty());
+    // Group 1 from the earlier committed frame survives; group 2's torn tail was erased.
+    assert_eq!(reopened.view(1).unwrap().unwrap().last, 2);
+    assert!(reopened.view(2).unwrap().is_none());
+    let file = closed(reopened);
+    let mut check_block = AlignedBuf::zeroed(BLOCK, file.alignment()).unwrap();
+    check_block.set_len(BLOCK).unwrap();
+    file.read_exact_at(check_block.as_mut_slice(), tail_offset)
+        .unwrap();
+    assert!(
+        check_block.as_slice().iter().all(|&b| b == 0),
+        "torn tail block should be erased to zeros"
+    );
+}
+
+/// Mid-file frame-CRC failure strictly fails closed (`LogError::Damaged`) even under
+/// `Log::open_quarantining` (preventing Raft split-brain from dropped sibling votes), whereas
+/// inner `entry_crc` corruption inside a verified frame quarantines ONLY the affected group and
+/// preserves all sibling groups' HardState and entries.
+#[test]
+fn open_quarantining_fails_closed_on_mid_file_frame_crc_and_quarantines_single_group_entry_crc() {
+    let settings = config(16, 8);
+    let mut told_cfg = settings;
+    told_cfg.waits = Waits::Told;
+    let log = Log::create(sim(702), told_cfg, ID).unwrap();
+    // Put groups 1, 2, and 3 into a single shared frame (seq 1), then write a later frame (seq 2).
+    let p1 = log
+        .submit(
+            1,
+            Update {
+                entries: Some(entries(1, &[5])),
+                hard_state: Some(HardState {
+                    term: 5,
+                    vote: 2,
+                    commit: 1,
+                    held: None,
+                }),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let p2 = log
+        .submit(
+            2,
+            Update {
+                entries: Some(entries(1, &[3, 3])),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let p3 = log
+        .submit(
+            3,
+            Update {
+                entries: Some(entries(1, &[7])),
+                hard_state: Some(HardState {
+                    term: 7,
+                    vote: 1,
+                    commit: 1,
+                    held: None,
+                }),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    log.cut().unwrap();
+    p1.wait().unwrap();
+    p2.wait().unwrap();
+    p3.wait().unwrap();
+    // Follow-up frame (seq 2) makes seq 1 strictly mid-file.
+    log.write(
+        1,
+        Update {
+            entries: Some(entries(2, &[5])),
+            hard_state: Some(HardState {
+                term: 5,
+                vote: 2,
+                commit: 2,
+                held: None,
+            }),
+            ..Update::default()
+        },
+    )
+    .unwrap();
+    let clean = closed(log);
+    let frames = segment0_frames(&clean);
+    assert!(frames.len() >= 3, "expected empty + seq 1 + seq 2 frames");
+    let (mid_offset, mid_hdr) = frames[1];
+    let align = clean.alignment();
+    let mid_padded = align.up(mid_hdr.frame_len().unwrap()).unwrap();
+
+    // 1) Mid-file outer frame-CRC corruption MUST fail closed even under `open_quarantining`.
+    let mid_crc_bad = clone_sim(&clean, 721);
+    let mut frame_buf = AlignedBuf::zeroed(mid_padded, align).unwrap();
+    frame_buf.set_len(mid_padded).unwrap();
+    mid_crc_bad
+        .read_exact_at(frame_buf.as_mut_slice(), mid_offset)
+        .unwrap();
+    frame_buf.as_mut_slice()[hyper_log::format::FRAME_HEADER_LEN] ^= 0x01;
+    mid_crc_bad
+        .write_all_at(frame_buf.as_slice(), mid_offset)
+        .unwrap();
+    mid_crc_bad.sync_data().unwrap();
+    let refused = Log::open_quarantining(mid_crc_bad, settings, ID);
+    assert!(
+        matches!(refused, Err(LogError::Damaged(_))),
+        "mid-file outer frame-CRC failure must fail closed"
+    );
+
+    // 2) Verified outer frame with group 2's inner `entry_crc` corrupted (outer header CRC
+    // recomputed cleanly): default `Log::open` fails closed, while `Log::open_quarantining`
+    // quarantines ONLY group 2 and preserves sibling groups 1 and 3 intact!
+    let inner_bad = clone_sim(&clean, 722);
+    let mut frame_buf = AlignedBuf::zeroed(mid_padded, align).unwrap();
+    frame_buf.set_len(mid_padded).unwrap();
+    inner_bad
+        .read_exact_at(frame_buf.as_mut_slice(), mid_offset)
+        .unwrap();
+    let payload_end = hyper_log::format::FRAME_HEADER_LEN + mid_hdr.payload_len as usize;
+    let payload = &frame_buf.as_slice()[hyper_log::format::FRAME_HEADER_LEN..payload_end];
+    let decoded = hyper_log::format::records(payload, mid_hdr.records).unwrap();
+    let g2_entry_offset = decoded
+        .iter()
+        .find_map(|rec| match rec {
+            hyper_log::format::Owned::Entries {
+                group: 2, entries, ..
+            } => Some(entries[1].at + hyper_log::format::ENTRY_HEADER_LEN),
+            _ => None,
+        })
+        .expect("group 2 entries in shared frame");
+    // Corrupt group 2's second entry payload byte (index 2) without changing length framing.
+    frame_buf.as_mut_slice()[hyper_log::format::FRAME_HEADER_LEN + g2_entry_offset] ^= 0x3c;
+    // Recompute outer frame CRC so the outer frame verifies cleanly.
+    let updated_header = hyper_log::format::Frame {
+        log: mid_hdr.log,
+        incarnation: mid_hdr.incarnation,
+        nonce: mid_hdr.nonce,
+        sequence: mid_hdr.sequence,
+        tail: mid_hdr.tail,
+        records: mid_hdr.records,
+        sealed: mid_hdr.sealed,
+    }
+    .header(&frame_buf.as_slice()[hyper_log::format::FRAME_HEADER_LEN..payload_end])
+    .unwrap();
+    frame_buf.as_mut_slice()[..hyper_log::format::FRAME_HEADER_LEN]
+        .copy_from_slice(&updated_header);
+    inner_bad
+        .write_all_at(frame_buf.as_slice(), mid_offset)
+        .unwrap();
+    inner_bad.sync_data().unwrap();
+
+    // Default Log::open still fails closed.
+    assert!(matches!(
+        Log::open(clone_sim(&inner_bad, 723), settings, ID),
+        Err(LogError::Damaged(_))
+    ));
+
+    // Opt-in Log::open_quarantining isolates group 2 and preserves sibling groups 1 and 3.
+    let (opened, qr) = Log::open_quarantining(inner_bad, settings, ID).unwrap();
+    assert_eq!(
+        qr.quarantined,
+        vec![hyper_log::QuarantinedGroup {
+            group: 2,
+            frame_sequence: mid_hdr.sequence,
+            index: 2,
+        }]
+    );
+    assert_eq!(qr.recovery.damaged, vec![2]);
+    // Group 2 is fenced and refused.
+    assert!(matches!(opened.view(2), Err(LogError::Damaged(_))));
+    // Sibling group 1 keeps its HardState (vote=2, term=5) and all entries from both frames.
+    let g1 = opened.view(1).unwrap().unwrap();
+    assert_eq!(
+        g1.hard_state,
+        Some(HardState {
+            term: 5,
+            vote: 2,
+            commit: 2,
+            held: None,
+        })
+    );
+    assert_eq!(g1.last, 2);
+    assert_eq!(opened.entries(1, 1, 3, u64::MAX).unwrap().len(), 2);
+    // Sibling group 3 keeps its HardState (vote=1, term=7) and entry intact.
+    let g3 = opened.view(3).unwrap().unwrap();
+    assert_eq!(
+        g3.hard_state,
+        Some(HardState {
+            term: 7,
+            vote: 1,
+            commit: 1,
+            held: None,
+        })
+    );
+    assert_eq!(g3.last, 1);
+    let _ = opened.close().unwrap();
+}
+
+/// Finds the file offsets and headers of all valid frames in segment 0 for any `segment_bytes`.
+fn segment0_frames_for(
+    file: &SimFile,
+    segment_bytes: u64,
+) -> Vec<(u64, hyper_log::format::FrameHeader)> {
+    let align = file.alignment();
+    let len = file.len().unwrap();
+    let seg_end = segment_bytes.saturating_mul(2).min(len);
+    let mut offset = segment_bytes + BLOCK as u64;
+    let mut out = Vec::new();
+    while offset + BLOCK as u64 <= seg_end {
+        let mut block = AlignedBuf::zeroed(BLOCK, align).unwrap();
+        block.set_len(BLOCK).unwrap();
+        file.read_exact_at(block.as_mut_slice(), offset).unwrap();
+        let Some(header) = hyper_log::format::FrameHeader::decode(block.as_slice()) else {
+            break;
+        };
+        let padded = align.up_u64(header.frame_len().unwrap() as u64).unwrap();
+        out.push((offset, header));
+        offset += padded;
+    }
+    out
+}
+
+/// Corrupts the inner `entry_crc` of `target_group`'s first entry in the frame at `frame_offset`
+/// and recomputes the outer frame header CRC so the outer frame verifies cleanly.
+fn corrupt_group_entry_crc_keep_outer(
+    file: &SimFile,
+    frame_offset: u64,
+    hdr: hyper_log::format::FrameHeader,
+    target_group: u128,
+) {
+    let align = file.alignment();
+    let padded = align.up(hdr.frame_len().unwrap()).unwrap();
+    let mut frame_buf = AlignedBuf::zeroed(padded, align).unwrap();
+    frame_buf.set_len(padded).unwrap();
+    file.read_exact_at(frame_buf.as_mut_slice(), frame_offset)
+        .unwrap();
+    let payload_end = hyper_log::format::FRAME_HEADER_LEN + hdr.payload_len as usize;
+    let payload = &frame_buf.as_slice()[hyper_log::format::FRAME_HEADER_LEN..payload_end];
+    let decoded = hyper_log::format::records(payload, hdr.records).unwrap();
+    let byte_offset = decoded
+        .iter()
+        .find_map(|rec| match rec {
+            hyper_log::format::Owned::Entries { group, entries, .. } if *group == target_group => {
+                Some(entries[0].at + hyper_log::format::ENTRY_HEADER_LEN)
+            }
+            _ => None,
+        })
+        .expect("target group entries in frame");
+    frame_buf.as_mut_slice()[hyper_log::format::FRAME_HEADER_LEN + byte_offset] ^= 0x5a;
+    let updated_header = hyper_log::format::Frame {
+        log: hdr.log,
+        incarnation: hdr.incarnation,
+        nonce: hdr.nonce,
+        sequence: hdr.sequence,
+        tail: hdr.tail,
+        records: hdr.records,
+        sealed: hdr.sealed,
+    }
+    .header(&frame_buf.as_slice()[hyper_log::format::FRAME_HEADER_LEN..payload_end])
+    .unwrap();
+    frame_buf.as_mut_slice()[..hyper_log::format::FRAME_HEADER_LEN]
+        .copy_from_slice(&updated_header);
+    file.write_all_at(frame_buf.as_slice(), frame_offset)
+        .unwrap();
+    file.sync_data().unwrap();
+}
+
+/// Replay-order `Owned::Removed` clearing: quarantining group 2 (while sibling group 1 keeps
+/// segment 0 live), removing group 2, and rebuilding group 2 with fresh Start/Entries/HardState
+/// MUST survive reopen via `Log::open_quarantining` with rebuilt state intact and `quarantined`
+/// empty; removing without rebuilding MUST NOT resurrect group 2 as `Damaged`.
+#[test]
+fn open_quarantining_removed_clears_prior_quarantine_for_rebuilt_and_deleted_groups() {
+    let settings = config(16, 8);
+    let mut told_cfg = settings;
+    told_cfg.waits = Waits::Told;
+    let log = Log::create(sim(731), told_cfg, ID).unwrap();
+    let p1 = log
+        .submit(
+            1,
+            Update {
+                entries: Some(entries(1, &[5])),
+                hard_state: Some(HardState {
+                    term: 5,
+                    vote: 2,
+                    commit: 1,
+                    held: None,
+                }),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let p2 = log
+        .submit(
+            2,
+            Update {
+                entries: Some(entries(1, &[3, 3])),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    log.cut().unwrap();
+    p1.wait().unwrap();
+    p2.wait().unwrap();
+    // Follow-up frame so the shared frame is mid-file and segment 0 stays live via group 1.
+    log.write(
+        1,
+        Update {
+            entries: Some(entries(2, &[5])),
+            ..Update::default()
+        },
+    )
+    .unwrap();
+    let clean = closed(log);
+    let frames = segment0_frames(&clean);
+    let (mid_offset, mid_hdr) = frames[1];
+    corrupt_group_entry_crc_keep_outer(&clean, mid_offset, mid_hdr, 2);
+
+    // Case A: Quarantine group 2 -> remove group 2 -> rebuild group 2 -> reopen via open_quarantining.
+    let file_a = clone_sim(&clean, 732);
+    let (opened, qr) = Log::open_quarantining(file_a, settings, ID).unwrap();
+    assert_eq!(qr.quarantined.len(), 1);
+    assert_eq!(qr.quarantined[0].group, 2);
+    assert_eq!(qr.recovery.damaged, vec![2]);
+    // Remove group 2, then rebuild group 2 with fresh Start + Entries + durable HardState.
+    opened
+        .write(
+            2,
+            Update {
+                remove: true,
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let rebuilt_hard = HardState {
+        term: 9,
+        vote: 3,
+        commit: 11,
+        held: None,
+    };
+    opened
+        .write(
+            2,
+            Update {
+                start: Some(Start { index: 10, term: 8 }),
+                entries: Some(entries(11, &[9])),
+                hard_state: Some(rebuilt_hard),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let after_rebuild = closed(opened);
+    let (reopened, qr2) = Log::open_quarantining(after_rebuild, settings, ID).unwrap();
+    assert!(
+        qr2.quarantined.is_empty(),
+        "rebuilt group must clear prior quarantine: {:?}",
+        qr2.quarantined
+    );
+    assert!(
+        qr2.recovery.damaged.is_empty(),
+        "rebuilt group must not be marked damaged: {:?}",
+        qr2.recovery.damaged
+    );
+    let g2 = reopened.view(2).unwrap().expect("rebuilt group 2 present");
+    assert_eq!(g2.start, Start { index: 10, term: 8 });
+    assert_eq!(g2.last, 11);
+    assert_eq!(g2.hard_state, Some(rebuilt_hard));
+    assert_eq!(reopened.entries(2, 11, 12, u64::MAX).unwrap().len(), 1);
+    assert_eq!(reopened.view(1).unwrap().unwrap().last, 2);
+    let _ = closed(reopened);
+
+    // Case B: Quarantine group 2 -> remove group 2 (without rebuilding) -> reopen via open_quarantining.
+    let file_b = clone_sim(&clean, 733);
+    let (opened, qr) = Log::open_quarantining(file_b, settings, ID).unwrap();
+    assert_eq!(qr.recovery.damaged, vec![2]);
+    opened
+        .write(
+            2,
+            Update {
+                remove: true,
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let after_remove = closed(opened);
+    let (reopened, qr3) = Log::open_quarantining(after_remove, settings, ID).unwrap();
+    assert!(
+        qr3.quarantined.is_empty(),
+        "removed group must not stay quarantined: {:?}",
+        qr3.quarantined
+    );
+    assert!(
+        qr3.recovery.damaged.is_empty(),
+        "removed group must not be resurrected as damaged: {:?}",
+        qr3.recovery.damaged
+    );
+    assert_eq!(
+        reopened.view(2).unwrap(),
+        None,
+        "removed group must remain absent, not Damaged"
+    );
+    assert_eq!(reopened.view(1).unwrap().unwrap().last, 2);
+    let _ = closed(reopened);
+}
+
+/// Sweeping a tail segment holding an already-quarantined group's corrupt record alongside a
+/// healthy sibling group succeeds cleanly and relocates the sibling intact.
+#[test]
+fn sweep_tail_with_quarantined_corrupt_record_preserves_healthy_sibling() {
+    let settings = config(4, 3);
+    let mut told_cfg = settings;
+    told_cfg.waits = Waits::Told;
+    let log = Log::create(sim(741), told_cfg, ID).unwrap();
+    let p1 = log
+        .submit(
+            1,
+            Update {
+                entries: Some(entries(1, &[5])),
+                hard_state: Some(HardState {
+                    term: 5,
+                    vote: 2,
+                    commit: 1,
+                    held: None,
+                }),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let p2 = log
+        .submit(
+            2,
+            Update {
+                entries: Some(entries(1, &[3])),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    log.cut().unwrap();
+    p1.wait().unwrap();
+    p2.wait().unwrap();
+    let clean = closed(log);
+    let frames = segment0_frames_for(&clean, settings.segment_bytes);
+    let (shared_offset, shared_hdr) = frames[1];
+    corrupt_group_entry_crc_keep_outer(&clean, shared_offset, shared_hdr, 2);
+
+    let (opened, qr) = Log::open_quarantining(clean, settings, ID).unwrap();
+    assert_eq!(qr.recovery.damaged, vec![2]);
+    // Write small updates to group 3 (and compact/advance) to fill segments and force sweeping
+    // segment 0 past its quarantined corrupt record.
+    for i in 1..=20u64 {
+        opened
+            .write(
+                3,
+                Update {
+                    start: (i > 1).then_some(Start {
+                        index: i - 1,
+                        term: 1,
+                    }),
+                    entries: Some(entries(i, &[1])),
+                    ..Update::default()
+                },
+            )
+            .unwrap();
+        if opened.stats(None).unwrap().sweeps >= 1 {
+            break;
+        }
+    }
+    assert!(
+        opened.stats(None).unwrap().sweeps >= 1,
+        "expected segment 0 sweep to run and succeed"
+    );
+    // Healthy sibling group 1 survived the sweep intact, and survives a strict Log::open once
+    // segment 0 is no longer in the live tail chain.
+    let g1 = opened.view(1).unwrap().unwrap();
+    assert_eq!(g1.last, 1);
+    assert_eq!(
+        g1.hard_state,
+        Some(HardState {
+            term: 5,
+            vote: 2,
+            commit: 1,
+            held: None,
+        })
+    );
+    let after_sweep = closed(opened);
+    let (reopened, rec) = Log::open(after_sweep, settings, ID).unwrap();
+    assert_eq!(rec.damaged, vec![2]);
+    assert_eq!(reopened.view(1).unwrap().unwrap().last, 1);
+    assert_eq!(reopened.entries(1, 1, 2, u64::MAX).unwrap().len(), 1);
+    let _ = closed(reopened);
+}
+
+/// If a LIVE non-damaged group's inner `entry_crc` in the tail segment corrupts after open,
+/// `writer::sweep` refuses the sweep BEFORE writing any tail-advancing frame to disk, keeping
+/// segment 0 in the live chain so sibling data is never silently dropped.
+#[test]
+fn sweep_refuses_before_tail_advance_when_live_group_corrupts_after_open() {
+    let settings = config(4, 3);
+    let mut told_cfg = settings;
+    told_cfg.waits = Waits::Told;
+    let log = Log::create(sim(751), told_cfg, ID).unwrap();
+    let p1 = log
+        .submit(
+            1,
+            Update {
+                entries: Some(entries(1, &[5])),
+                hard_state: Some(HardState {
+                    term: 5,
+                    vote: 2,
+                    commit: 1,
+                    held: None,
+                }),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let p2 = log
+        .submit(
+            2,
+            Update {
+                entries: Some(entries(1, &[3])),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    log.cut().unwrap();
+    p1.wait().unwrap();
+    p2.wait().unwrap();
+    let clean = closed(log);
+    let frames = segment0_frames_for(&clean, settings.segment_bytes);
+    let (shared_offset, shared_hdr) = frames[1];
+
+    // Open in quarantining mode while BOTH group 1 and group 2 are healthy and live in segment 0.
+    let (opened, qr) = Log::open_quarantining(clean, settings, ID).unwrap();
+    assert!(qr.quarantined.is_empty());
+    assert!(opened.view(2).unwrap().is_some());
+
+    // Advance into segment 1 (filling segment 0's remaining blocks) without triggering a sweep yet.
+    let mut idx = 1u64;
+    let two_segments = settings.segment_bytes * 2;
+    loop {
+        let len = opened.with_file(|file| file.len().unwrap()).unwrap();
+        if len > two_segments {
+            break;
+        }
+        opened
+            .write(
+                3,
+                Update {
+                    start: (idx > 1).then_some(Start {
+                        index: idx - 1,
+                        term: 1,
+                    }),
+                    entries: Some(entries(idx, &[1])),
+                    ..Update::default()
+                },
+            )
+            .unwrap();
+        idx += 1;
+    }
+    assert_eq!(opened.stats(None).unwrap().sweeps, 0);
+
+    // Now corrupt LIVE non-damaged group 2's inner `entry_crc` in segment 0 on disk while open.
+    opened
+        .with_file(move |file| {
+            corrupt_group_entry_crc_keep_outer(file, shared_offset, shared_hdr, 2);
+        })
+        .unwrap();
+
+    // Keep writing to group 3 until segment 0 must be swept: the sweep MUST fence the log
+    // BEFORE laying out or flushing any tail-advancing frame to disk!
+    let mut fenced = false;
+    let mut frames_before_fence = opened.stats(None).unwrap().frames;
+    for _ in 0..32 {
+        match opened.write(
+            3,
+            Update {
+                start: Some(Start {
+                    index: idx - 1,
+                    term: 1,
+                }),
+                entries: Some(entries(idx, &[1])),
+                ..Update::default()
+            },
+        ) {
+            Ok(()) => {
+                idx += 1;
+                frames_before_fence = opened.stats(None).unwrap().frames;
+            }
+            Err(LogError::Fenced) => {
+                fenced = true;
+                break;
+            }
+            Err(other) => panic!("expected LogError::Fenced on corrupt live sweep, got {other:?}"),
+        }
+    }
+    assert!(
+        fenced,
+        "sweep of tail containing corrupt live group must refuse and fence the log"
+    );
+    let stats_after = opened.stats(None).unwrap();
+    assert_eq!(
+        stats_after.sweeps, 0,
+        "failed sweep must not count as completed"
+    );
+    assert_eq!(
+        stats_after.frames, frames_before_fence,
+        "failed sweep must refuse BEFORE writing any tail-advancing frame to disk"
+    );
+
+    // Reopen via open_quarantining: because NO tail-advancing frame was written before refusing
+    // the sweep, segment 0 is still live, group 1's data in segment 0 is 100% preserved, and
+    // group 2 is cleanly isolated as quarantined.
+    let disk = closed(opened);
+    let (reopened, qr2) = Log::open_quarantining(disk, settings, ID).unwrap();
+    assert_eq!(qr2.quarantined.len(), 1);
+    assert_eq!(qr2.quarantined[0].group, 2);
+    let g1 = reopened
+        .view(1)
+        .unwrap()
+        .expect("sibling group 1 must survive refused sweep");
+    assert_eq!(g1.last, 1);
+    assert_eq!(
+        g1.hard_state,
+        Some(HardState {
+            term: 5,
+            vote: 2,
+            commit: 1,
+            held: None,
+        })
+    );
+    assert_eq!(reopened.entries(1, 1, 2, u64::MAX).unwrap().len(), 1);
+    let _ = closed(reopened);
+}
+
+/// D1 uncached double-read rescues a transient header-magic read glitch on a non-first frame
+/// (frame 1, after `held >= 1`) of an earlier segment (`inc < last.incarnation`) in a 2-segment
+/// log instead of failing with `LogError::Damaged("a frame is missing")`.
+#[test]
+fn d1_double_read_rescues_transient_header_glitch_on_second_frame_of_earlier_segment() {
+    let settings = config(4, 6);
+    let log = Log::create(sim(761), settings, ID).unwrap();
+    // Segment 0 has 4 blocks: header block + empty frame 0 (1 block) + frame 1 (1 block) +
+    // frame 2 (1 block); frame 3 spills into segment 1!
+    for idx in 1..=3u64 {
+        log.write(
+            1,
+            Update {
+                entries: Some(entries(idx, &[2])),
+                hard_state: Some(hard(2, idx)),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    }
+    let clean = closed(log);
+    assert!(
+        clean.len().unwrap() > settings.segment_bytes * 2,
+        "need at least 2 live segments to test inc < last.incarnation"
+    );
+    let seg0_frames = segment0_frames_for(&clean, settings.segment_bytes);
+    assert!(
+        seg0_frames.len() >= 3,
+        "expected empty frame 0 + data frame 1 + data frame 2 in segment 0, got {}",
+        seg0_frames.len()
+    );
+    // Inject a one-shot transient glitch on the header magic byte of frame 2 (after held >= 1!).
+    let (second_data_offset, _) = seg0_frames[2];
+    let glitch = GlitchFile::new(clean, second_data_offset);
+    let (reopened, qr) = Log::open_quarantining(glitch, settings, ID).unwrap();
+    assert!(
+        qr.transient_reads >= 1,
+        "expected transient_reads >= 1 for non-first frame header glitch, got {}",
+        qr.transient_reads
+    );
+    assert!(qr.quarantined.is_empty());
+    assert_eq!(reopened.view(1).unwrap().unwrap().last, 3);
+    assert_eq!(reopened.entries(1, 1, 4, u64::MAX).unwrap().len(), 3);
+    let _ = closed(reopened);
+}
+
+/// Same-segment `quarantined -> Removed -> rebuilt` tail sweep: when group 2's corrupt record,
+/// its `Removed` record, and its rebuilt live records ALL reside in tail segment 0, sweeping
+/// segment 0 clears pre-`Removed` corruption in replay order instead of fencing the shared WAL,
+/// relocates both group 2's rebuilt state and sibling group 1 cleanly, and reopens cleanly.
+#[test]
+fn sweep_tail_with_same_segment_removed_and_rebuilt_quarantined_group() {
+    let settings = config(8, 3);
+    let mut told_cfg = settings;
+    told_cfg.waits = Waits::Told;
+    let log = Log::create(sim(771), told_cfg, ID).unwrap();
+    let p1 = log
+        .submit(
+            1,
+            Update {
+                entries: Some(entries(1, &[5])),
+                hard_state: Some(HardState {
+                    term: 5,
+                    vote: 2,
+                    commit: 1,
+                    held: None,
+                }),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let p2 = log
+        .submit(
+            2,
+            Update {
+                entries: Some(entries(1, &[3])),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    log.cut().unwrap();
+    p1.wait().unwrap();
+    p2.wait().unwrap();
+    let clean = closed(log);
+    let frames = segment0_frames_for(&clean, settings.segment_bytes);
+    let (shared_offset, shared_hdr) = frames[1];
+    corrupt_group_entry_crc_keep_outer(&clean, shared_offset, shared_hdr, 2);
+
+    // Open quarantining: writes Damaged(2) fence into segment 0.
+    let (opened, qr) = Log::open_quarantining(clean, settings, ID).unwrap();
+    assert_eq!(qr.recovery.damaged, vec![2]);
+
+    // Remove group 2 and rebuild group 2 with fresh Start + Entries + HardState ALL in segment 0!
+    opened
+        .write(
+            2,
+            Update {
+                remove: true,
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let rebuilt_hard = HardState {
+        term: 9,
+        vote: 1,
+        commit: 11,
+        held: None,
+    };
+    opened
+        .write(
+            2,
+            Update {
+                start: Some(Start { index: 10, term: 8 }),
+                entries: Some(entries(11, &[9])),
+                hard_state: Some(rebuilt_hard),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    // Confirm the corrupt record, Damaged(2), Removed(2), and rebuilt group 2 ALL reside in
+    // segment 0 (5 frames: empty frame 0 + shared frame 1 + Damaged(2) + Removed(2) + rebuild).
+    let seg0_count = opened
+        .with_file(move |file| segment0_frames_for(file, settings.segment_bytes).len())
+        .unwrap();
+    assert_eq!(
+        seg0_count, 5,
+        "expected empty, corrupt, Damaged, Removed, and rebuilt frames all inside segment 0"
+    );
+
+    // Drive sibling traffic on group 3 (advancing start to stay tiny) until usable_segments < 2
+    // forces a sweep of segment 0!
+    for i in 1..=64u64 {
+        opened
+            .write(
+                3,
+                Update {
+                    start: (i > 1).then_some(Start {
+                        index: i - 1,
+                        term: 1,
+                    }),
+                    entries: Some(entries(i, &[1])),
+                    ..Update::default()
+                },
+            )
+            .unwrap();
+        if opened.stats(None).unwrap().sweeps >= 1 {
+            break;
+        }
+    }
+    assert!(
+        opened.stats(None).unwrap().sweeps >= 1,
+        "expected segment 0 sweep to run and succeed"
+    );
+
+    // Verify both rebuilt group 2 and sibling group 1 survived the sweep and a clean reopen.
+    let g2 = opened
+        .view(2)
+        .unwrap()
+        .expect("rebuilt group 2 must survive sweep");
+    assert_eq!(g2.start, Start { index: 10, term: 8 });
+    assert_eq!(g2.last, 11);
+    assert_eq!(g2.hard_state, Some(rebuilt_hard));
+    assert_eq!(opened.entries(2, 11, 12, u64::MAX).unwrap().len(), 1);
+    assert_eq!(opened.view(1).unwrap().unwrap().last, 1);
+
+    let after_sweep = closed(opened);
+    let (reopened, qr2) = Log::open_quarantining(after_sweep, settings, ID).unwrap();
+    assert!(qr2.quarantined.is_empty());
+    assert!(qr2.recovery.damaged.is_empty());
+    let g2_reopened = reopened
+        .view(2)
+        .unwrap()
+        .expect("rebuilt group 2 present after reopen");
+    assert_eq!(g2_reopened.start, Start { index: 10, term: 8 });
+    assert_eq!(g2_reopened.last, 11);
+    assert_eq!(g2_reopened.hard_state, Some(rebuilt_hard));
+    assert_eq!(reopened.entries(2, 11, 12, u64::MAX).unwrap().len(), 1);
+    assert_eq!(reopened.view(1).unwrap().unwrap().last, 1);
+    let _ = closed(reopened);
+}

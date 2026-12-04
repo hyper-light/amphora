@@ -2,10 +2,10 @@ Subject: C4: the page follows the owner's wire bound
 Why: Amphora's owner lowers its wire record's bound as its memory room moves (QB.1); the core's max_size_per_msg was fixed at open, so a lagging follower's catch-up append was built past the lowered bound and the owner refused its own record, fencing the leader (rev-c4-r3 P2). Raft::set_max_size_per_msg, RawNode::set_max_size_per_msg and Replica::set_max_size_per_msg let the owner say the page as its bound moves; additive, refused typed past max_uncommitted_size as Config::validate refuses it.
 
 diff --git a/crates/hyper-durable/src/replica.rs b/crates/hyper-durable/src/replica.rs
-index b537de15c90ffeb4bdde370b82646fe4962fdedd..d0c505d8b0402d57a315daea4b86cbe148623b38 100644
+index e34f9f6ccc6192fc1c13a4a8177afd3457894ac6..7ffc0237cb56d773b380fd3b221cf0565f90d26a 100644
 --- a/crates/hyper-durable/src/replica.rs
 +++ b/crates/hyper-durable/src/replica.rs
-@@ -1370,6 +1370,16 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+@@ -1492,6 +1492,16 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
              .map_err(ReplicaError::Refused)
      }
  
@@ -23,12 +23,12 @@ index b537de15c90ffeb4bdde370b82646fe4962fdedd..d0c505d8b0402d57a315daea4b86cbe1
      /// (`hyper_raft::RawNode::set_ahead`): policy its owner sets once every peer can read a kept
      /// refusal, never part of what is durable.
 diff --git a/crates/hyper-raft/src/node.rs b/crates/hyper-raft/src/node.rs
-index f03b69e105ac80545ddd62b7c89be8904d9b0846..6b7ea3e3b2d8aeb8b584cd9b59ab71d6b14e9a44 100644
+index 299faa604d5dad30d396b305114ff2a969804fe6..cdac8bd9ce475b21a788b5dd76b87c0db6391416 100644
 --- a/crates/hyper-raft/src/node.rs
 +++ b/crates/hyper-raft/src/node.rs
-@@ -638,6 +638,11 @@ impl<S: Storage> RawNode<S> {
-     pub fn set_inflight_bytes(&mut self, member: u64, bytes: u64) -> bool {
-         self.raft.set_inflight_bytes(member, bytes)
+@@ -646,6 +646,11 @@ impl<S: Storage> RawNode<S> {
+     pub fn is_witness(&self, member: NodeId) -> bool {
+         self.raft.is_witness(member)
      }
 +    /// The bytes of entries one message carries from the next append on
 +    /// ([`Raft::set_max_size_per_msg`]).
@@ -39,10 +39,10 @@ index f03b69e105ac80545ddd62b7c89be8904d9b0846..6b7ea3e3b2d8aeb8b584cd9b59ab71d6
      /// promote it once ready ([`Raft::catch_up`], `crate::CatchUp`).
      pub fn catch_up(&mut self, member: NodeId) -> Result<crate::CatchUp> {
 diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
-index eebde9c7977c627c151b399dc141d1ddaee59b46..ded3ba2e788f18e2a41857295a151a982dc598f4 100644
+index e4907c1f420ce99a5243657f38f4f9cf5425b189..a111a52a9de622fdca74689f73bf2f3fb9d910bc 100644
 --- a/crates/hyper-raft/src/raft.rs
 +++ b/crates/hyper-raft/src/raft.rs
-@@ -1859,6 +1859,22 @@ impl<S: Storage> Raft<S> {
+@@ -1934,6 +1934,22 @@ impl<S: Storage> Raft<S> {
              _ => false,
          }
      }

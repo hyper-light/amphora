@@ -9,7 +9,7 @@ use hyper_timing::{
 
 use crate::bound::Offset;
 use crate::codec::{Echo, Heartbeat, MAX_BYTES};
-use crate::{Change, Last, PairReport, PeerId, Refusal, Suspicion};
+use crate::{Change, CorroborationKind, Last, PairReport, PeerId, Refusal, Suspicion};
 
 /// `duration` in nanoseconds, saturating at `u64::MAX` (584 years).
 pub(crate) fn nanos(duration: Duration) -> u64 {
@@ -440,6 +440,11 @@ pub(crate) struct Pair {
     /// (`a_judge_whose_writes_are_all_slow_still_suspects_a_dead_peer`). One for a point other
     /// than the pair's present one is spent.
     held: Option<(u64, u64)>,
+    /// A freshness point held later by independent corroboration
+    /// ([`crate::Liveness::note_corroboration`]): `(point, until_ns, kind)`, bounded at
+    /// `point + margin_ns` so a truly dead peer still expires. Spent once `point` advances on a
+    /// fresh direct heartbeat.
+    corroborated: Option<(u64, u64, CorroborationKind)>,
     counts: Counts,
     /// This node's run announced its end to the peer, if it did.
     announced: Option<Announced>,
@@ -457,6 +462,7 @@ impl Pair {
             unheard: Unheard::default(),
             told: false,
             held: None,
+            corroborated: None,
             counts: Counts::default(),
             announced: None,
             disk: Disk::default(),
@@ -607,6 +613,11 @@ impl Pair {
         self.stream.next.map(|(_, due)| due)
     }
 
+    /// The last incarnation accepted from this peer.
+    pub(crate) fn observed_run(&self) -> Option<u64> {
+        self.received.run
+    }
+
     /// Whether the peer's run taken last announced its stop.
     pub(crate) fn stopped(&self) -> bool {
         self.received.stopped
@@ -643,6 +654,66 @@ impl Pair {
         }
     }
 
+    /// The pair's freshness span (`η + α`) in nanoseconds: from the link estimator when heard,
+    /// or from the attach-to-deadline span when unheard.
+    fn freshness_span_ns(&self, point: u64) -> u64 {
+        match self.received.link.as_ref() {
+            Some(link) => nanos(link.estimator.next_interval()).saturating_add(self.margin_ns()),
+            None => self
+                .unheard
+                .since_ns
+                .map_or(self.margin_ns(), |since| point.saturating_sub(since)),
+        }
+    }
+
+    /// The effective freshness deadline for `point`, accounting for an active corroboration on
+    /// that exact freshness point.
+    fn corroborated_until(&self, point: u64) -> u64 {
+        match self.corroborated {
+            Some((for_point, until_ns, _)) if for_point == point => until_ns.max(point),
+            _ => point,
+        }
+    }
+
+    /// Active corroboration holding the pair's current freshness point, if any.
+    pub(crate) fn corroboration(&self) -> Option<(u64, CorroborationKind)> {
+        let point = self.point()?;
+        match self.corroborated {
+            Some((for_point, until_ns, kind)) if for_point == point => Some((until_ns, kind)),
+            _ => None,
+        }
+    }
+
+    /// Records independent corroboration (`kind`) at `now_ns` that the peer is reachable or making
+    /// progress. Strictly bounded by one measured suspicion margin (`α`) past the pair's current
+    /// freshness point (`point + α`), so an asymmetric drop avoids a spurious election while a
+    /// truly dead peer still expires and unilateral `DiskSlow` is never masked. Returns whether
+    /// the effective deadline moved later.
+    pub(crate) fn corroborate(&mut self, now_ns: u64, kind: CorroborationKind) -> bool {
+        if self.received.stopped || self.told {
+            return false;
+        }
+        let Some(point) = self.point() else {
+            return false;
+        };
+        let margin_ns = self.margin_ns();
+        if margin_ns == 0 {
+            return false;
+        }
+        let ceiling = point.saturating_add(margin_ns);
+        if now_ns >= ceiling {
+            return false;
+        }
+        let candidate = now_ns
+            .saturating_add(self.freshness_span_ns(point))
+            .min(ceiling);
+        if candidate <= self.corroborated_until(point) {
+            return false;
+        }
+        self.corroborated = Some((point, candidate, kind));
+        true
+    }
+
     /// How a passed `point` is judged: at the time it was held to, if it was, or as the node's own
     /// durability holds it now.
     fn hold(&self, point: u64, local: &Local) -> Held {
@@ -653,36 +724,49 @@ impl Pair {
     }
 
     /// When the peer is next judged, while trusted, at `now_ns` and with the node's own
-    /// durability: its freshness point, or for one that has passed the time `Local::judge` holds
-    /// it to; none while that waits for the node's own proof, whose completion polls the stream.
-    /// Read without building the trust, since every wake asked reads it of every pair.
+    /// durability: its freshness point (or corroborated hold), or for one that has passed the time
+    /// `Local::judge` holds it to; none while that waits for the node's own proof, whose
+    /// completion polls the stream. Read without building the trust, since every wake asked reads
+    /// it of every pair.
     pub(crate) fn deadline(&self, local: &Local, now_ns: u64) -> Option<u64> {
         // Judged by no point: a run that announced its stop.
         if self.received.stopped {
             return None;
         }
         let point = self.point()?;
-        if point > now_ns {
-            return Some(point);
+        let effective = self.corroborated_until(point);
+        if effective > now_ns {
+            return Some(effective);
         }
         match self.hold(point, local) {
-            Held::At(at) => Some(at),
+            Held::At(at) => Some(at.max(effective)),
             Held::Waiting { .. } => None,
         }
     }
 
-    /// The trust the owner is shown at `now_ns`: [`trust`](Self::trust), with a point that has
-    /// passed restated to the later time the node's own durability holds it to (`Local::judge`).
-    /// While that waits for the node's own proof, the pair shows its own trust, to the point that
-    /// passed, as before the rule: shown judged by no point (`Trust::Unconfigured`, a pair's state
-    /// before its first margin), every judged link read as unjudged to an owner through a start
-    /// whose first flushes took seconds (mantle's real processes on windows-x86_64 at `b96bed9`).
+    /// The trust the owner is shown at `now_ns`: [`trust`](Self::trust), with an active
+    /// corroboration or a point that has passed restated to the later time it is held to
+    /// (`Local::judge`). While that waits for the node's own proof, the pair shows its own trust,
+    /// to the point that passed, as before the rule: shown judged by no point
+    /// (`Trust::Unconfigured`, a pair's state before its first margin), every judged link read as
+    /// unjudged to an owner through a start whose first flushes took seconds (mantle's real
+    /// processes on windows-x86_64 at `b96bed9`).
     pub(crate) fn trust_at(&self, local: &Local, now_ns: u64) -> Trust {
         match (self.trust(), self.point()) {
-            (Trust::Trusted { until_ns }, Some(point)) if until_ns <= now_ns => {
+            (Trust::Trusted { until_ns }, Some(point)) => {
+                let effective = self.corroborated_until(point);
+                if effective > now_ns {
+                    return Trust::Trusted {
+                        until_ns: until_ns.max(effective),
+                    };
+                }
                 match self.hold(point, local) {
-                    Held::At(at) => Trust::Trusted { until_ns: at },
-                    Held::Waiting { .. } => Trust::Trusted { until_ns },
+                    Held::At(at) => Trust::Trusted {
+                        until_ns: at.max(effective),
+                    },
+                    Held::Waiting { .. } => Trust::Trusted {
+                        until_ns: until_ns.max(effective),
+                    },
                 }
             }
             (trust, _) => trust,
@@ -951,9 +1035,10 @@ impl Pair {
         beat.encode(out).len()
     }
 
-    /// The peer's freshness at `now_ns`, with the node's own durability: a suspicion when its point
-    /// passed and `Local::judge` holds it no longer, told at the time it holds it to; and whether the
-    /// node must ask for a proof of its own first.
+    /// The peer's freshness at `now_ns`, with any active corroboration and the node's own
+    /// durability: a suspicion when its point (and corroborated hold) passed and `Local::judge`
+    /// holds it no longer, told at the time it holds it to; and whether the node must ask for a
+    /// proof of its own first.
     pub(crate) fn judge(
         &mut self,
         peer: PeerId,
@@ -965,21 +1050,26 @@ impl Pair {
         if self.received.stopped {
             return (None, false);
         }
-        let at = match self.point() {
-            // Not passed: every poll of every pair, so nothing more is read.
-            Some(point) if now_ns < point => return (None, false),
-            Some(point) => match self.hold(point, local) {
-                Held::At(at) if now_ns >= at => Some(at),
-                Held::At(at) => {
-                    // Held later: held there, and no further.
-                    self.held = Some((point, at));
-                    return (None, false);
-                }
-                Held::Waiting { probe } => return (None, probe),
-            },
-            None => None,
+        let Some(point) = self.point() else {
+            return (self.judge_at(peer, now_ns, None), false);
         };
-        (self.judge_at(peer, now_ns, at), false)
+        let effective = self.corroborated_until(point);
+        if now_ns < effective {
+            return (None, false);
+        }
+        match self.hold(point, local) {
+            Held::At(at) => {
+                let judged = at.max(effective);
+                if now_ns >= judged {
+                    (self.judge_at(peer, now_ns, Some(judged)), false)
+                } else {
+                    // Held later: held there, and no further.
+                    self.held = Some((point, judged));
+                    (None, false)
+                }
+            }
+            Held::Waiting { probe } => (None, probe),
+        }
     }
 
     /// The suspicion at `now_ns`, of a point that passed and is judged at `at`, if any.
@@ -1111,6 +1201,7 @@ impl Pair {
         // A new run's clock is its host's, which a restart may have changed.
         self.received.offset = Offset::default();
         self.received.reanchor = restarted;
+        self.corroborated = None;
         Ok(restarted)
     }
 
@@ -1197,6 +1288,7 @@ impl Pair {
             link.estimator.expect_interval(next);
         }
         let lateness = link.estimator.latest_lateness();
+        self.corroborated = None;
         self.received.last = Some(Last {
             seq: beat.seq,
             arrival_ns,

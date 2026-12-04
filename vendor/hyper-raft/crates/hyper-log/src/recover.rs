@@ -11,7 +11,17 @@ use crate::format::{self, FRAME_HEADER_BYTES, FrameHeader, MAC_LEN, Owned, Segme
 use crate::seal::Sealer;
 use crate::state::{self, Live, Place, Replayed, Slot};
 use crate::state::{Head, Segments, State};
-use crate::{Config, LogError, Recovery};
+use crate::{Config, LogError, QuarantineRecovery, QuarantinedGroup, Recovery};
+
+/// What a cached window lookup at a frame offset found before any uncached retry.
+enum CachedFrame {
+    /// A verified frame at `window[from..to]`, with its padded byte length.
+    Frame(FrameHeader, usize, usize, u64),
+    /// No frame of this segment at this offset.
+    End,
+    /// A frame of this segment that failed length or checksum validation.
+    Invalid,
+}
 
 /// What a frame's position holds.
 pub(crate) enum Found<'a> {
@@ -49,6 +59,9 @@ pub(crate) struct Reader<'a, F> {
     held: u64,
     /// A sealed log's framing MAC: every frame it reads is checked against it once its CRC holds.
     mac: Option<FrameMac>,
+    /// Frames whose cached window read failed but an independent direct `read_exact_at` verified
+    /// cleanly (transient read glitch).
+    transient_reads: u64,
 }
 
 impl<'a, F: BlockFile> Reader<'a, F> {
@@ -69,12 +82,18 @@ impl<'a, F: BlockFile> Reader<'a, F> {
             start: 0,
             held: 0,
             mac,
+            transient_reads: 0,
         })
     }
 
-    /// File bytes `[at, at + n)`, `n` at most the window's size, moving the window to `at` when
-    /// it does not hold them. `None` when they run past the file.
-    fn bytes(&mut self, at: u64, n: u64) -> Result<Option<&[u8]>, LogError> {
+    /// Count of frames rescued by an uncached direct double-read after the window read failed.
+    pub(crate) fn transient_reads(&self) -> u64 {
+        self.transient_reads
+    }
+
+    /// Ensures the window holds `[at, at + n)` and returns the `(from, to)` slice range inside
+    /// `self.window`. `None` when the range runs past the file or window capacity.
+    fn window_range(&mut self, at: u64, n: u64) -> Result<Option<(usize, usize)>, LogError> {
         let Some(end) = at.checked_add(n).filter(|&e| e <= self.len) else {
             return Ok(None);
         };
@@ -97,6 +116,15 @@ impl<'a, F: BlockFile> Reader<'a, F> {
         }
         let from = usize::try_from(at.saturating_sub(self.start)).unwrap_or(usize::MAX);
         let to = usize::try_from(end.saturating_sub(self.start)).unwrap_or(usize::MAX);
+        Ok(self.window.as_slice().get(from..to).map(|_| (from, to)))
+    }
+
+    /// File bytes `[at, at + n)`, `n` at most the window's size, moving the window to `at` when
+    /// it does not hold them. `None` when they run past the file.
+    fn bytes(&mut self, at: u64, n: u64) -> Result<Option<&[u8]>, LogError> {
+        let Some((from, to)) = self.window_range(at, n)? else {
+            return Ok(None);
+        };
         Ok(self.window.as_slice().get(from..to))
     }
 
@@ -106,6 +134,202 @@ impl<'a, F: BlockFile> Reader<'a, F> {
         Ok(self.bytes(offset, block)?.and_then(FrameHeader::decode))
     }
 
+    /// Computes a header's aligned byte length if it fits inside `[offset, end)` and the file.
+    fn padded_fit(&self, header: &FrameHeader, offset: u64, end: u64) -> Option<u64> {
+        let frame_len = header.frame_len().and_then(|l| u64::try_from(l).ok())?;
+        let padded = self.align.up_u64(frame_len)?;
+        offset
+            .checked_add(padded)
+            .filter(|&e| e <= end && e <= self.len)?;
+        Some(padded)
+    }
+
+    /// Checks whether `header` belongs to `segment` and matches this log's sealing mode.
+    fn matches_segment(&self, segment: Segment, header: &FrameHeader) -> Result<bool, LogError> {
+        if header.log != segment.log
+            || header.incarnation != segment.incarnation
+            || header.nonce != segment.nonce
+        {
+            return Ok(false);
+        }
+        self.ours(header)
+    }
+
+    /// Verifies a frame's CRC and, when sealed, its framing MAC.
+    fn verify_frame(&self, header: &FrameHeader, bytes: &[u8]) -> Result<bool, LogError> {
+        if !header.verifies(bytes) {
+            return Ok(false);
+        }
+        if let Some(mac) = &self.mac {
+            check_frame_mac(mac, header, bytes)?;
+        }
+        Ok(true)
+    }
+
+    /// Reads and verifies the frame of `segment` at `offset` through the cached window.
+    fn frame_at_cached(
+        &mut self,
+        segment: Segment,
+        offset: u64,
+        end: u64,
+    ) -> Result<CachedFrame, LogError> {
+        let block = block_of(self.align)?;
+        if offset
+            .checked_add(block)
+            .is_none_or(|e| e > end || e > self.len)
+        {
+            return Ok(CachedFrame::End);
+        }
+        let Some(header) = self.header(offset)? else {
+            return Ok(CachedFrame::End);
+        };
+        if !self.matches_segment(segment, &header)? {
+            return Ok(CachedFrame::End);
+        }
+        let Some(padded) = self.padded_fit(&header, offset, end) else {
+            return Ok(CachedFrame::Invalid);
+        };
+        let Some((from, to)) = self.window_range(offset, padded)? else {
+            return Ok(CachedFrame::Invalid);
+        };
+        let verified = self
+            .window
+            .as_slice()
+            .get(from..to)
+            .map(|bytes| self.verify_frame(&header, bytes))
+            .transpose()?
+            .unwrap_or(false);
+        if verified {
+            Ok(CachedFrame::Frame(header, from, to, padded))
+        } else {
+            Ok(CachedFrame::Invalid)
+        }
+    }
+
+    /// Performs an independent uncached direct `file.read_exact_at` bypassing `self.window` to
+    /// distinguish a transient read glitch from persistent disk corruption or a genuine torn tail.
+    fn read_frame_direct(
+        &self,
+        segment: Segment,
+        offset: u64,
+        end: u64,
+    ) -> Result<Option<(FrameHeader, AlignedBuf, u64)>, LogError> {
+        let block = block_of(self.align)?;
+        if offset
+            .checked_add(block)
+            .is_none_or(|e| e > end || e > self.len)
+        {
+            return Ok(None);
+        }
+        let first = self.read_direct_buf(offset, block)?;
+        let Some(header) = FrameHeader::decode(first.as_slice()) else {
+            return Ok(None);
+        };
+        if !self.matches_segment(segment, &header)? {
+            return Ok(None);
+        }
+        let Some(padded) = self.padded_fit(&header, offset, end) else {
+            return Ok(None);
+        };
+        let buf = if padded == block {
+            first
+        } else {
+            let full = self.read_direct_buf(offset, padded)?;
+            if !same_frame_header(full.as_slice(), first.as_slice()) {
+                return Ok(None);
+            }
+            full
+        };
+        if self.verify_frame(&header, buf.as_slice())? {
+            Ok(Some((header, buf, padded)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Allocates an aligned buffer of `len` bytes and reads `[offset, offset + len)` directly from
+    /// `self.file`, bypassing `self.window`.
+    fn read_direct_buf(&self, offset: u64, len: u64) -> Result<AlignedBuf, LogError> {
+        let size = usize::try_from(len).map_err(|_| LogError::Damaged("a frame past usize"))?;
+        let mut buf = AlignedBuf::zeroed(size, self.align).map_err(|e| LogError::Disk(e.into()))?;
+        buf.set_len(size).map_err(|e| LogError::Disk(e.into()))?;
+        self.file.read_exact_at(buf.as_mut_slice(), offset)?;
+        Ok(buf)
+    }
+
+    /// Copies verified direct-read bytes into `self.window` (patching in-place when inside the
+    /// active window so cached sibling frames stay intact) and returns the verified slice.
+    fn install_verified(&mut self, offset: u64, bytes: &[u8]) -> Result<&[u8], LogError> {
+        let len = u64::try_from(bytes.len()).map_err(|_| LogError::Damaged("a frame past u64"))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or(LogError::Damaged("an offset past u64"))?;
+        let in_window = offset >= self.start && end <= self.start.saturating_add(self.held);
+        let (from, to) = if in_window {
+            let from = usize::try_from(offset.saturating_sub(self.start))
+                .map_err(|_| LogError::Damaged("an offset past usize"))?;
+            let to = from
+                .checked_add(bytes.len())
+                .ok_or(LogError::Damaged("an offset past usize"))?;
+            (from, to)
+        } else {
+            self.held = 0;
+            self.window
+                .set_len(bytes.len())
+                .map_err(|e| LogError::Disk(e.into()))?;
+            self.start = offset;
+            self.held = len;
+            (0, bytes.len())
+        };
+        let dst = self
+            .window
+            .as_mut_slice()
+            .get_mut(from..to)
+            .ok_or(LogError::Damaged("a verified frame past window"))?;
+        dst.copy_from_slice(bytes);
+        self.window
+            .as_slice()
+            .get(from..to)
+            .ok_or(LogError::Damaged("a verified frame past window"))
+    }
+
+    /// Re-reads `offset` directly bypassing `self.window` after a failing cached read.
+    fn retry_direct(
+        &mut self,
+        segment: Segment,
+        offset: u64,
+        end: u64,
+        tampered: Option<&'static str>,
+    ) -> Result<Found<'_>, LogError> {
+        match self.read_frame_direct(segment, offset, end)? {
+            Some((header, buf, padded)) => {
+                self.transient_reads = self.transient_reads.saturating_add(1);
+                let slice = self.install_verified(offset, buf.as_slice())?;
+                Ok(Found::Frame(header, slice, padded))
+            }
+            None => match tampered {
+                Some(msg) => Err(LogError::Tampered(msg)),
+                None => Ok(Found::Invalid),
+            },
+        }
+    }
+
+    /// Independent uncached direct check at a tail stop (`Found::End`) before `erase()` runs,
+    /// catching transient glitches that corrupted a valid tail frame's header in `self.window`.
+    fn retry_tail_direct(
+        &mut self,
+        segment: Segment,
+        offset: u64,
+        end: u64,
+    ) -> Result<Option<(FrameHeader, u64)>, LogError> {
+        let Some((header, buf, padded)) = self.read_frame_direct(segment, offset, end)? else {
+            return Ok(None);
+        };
+        self.transient_reads = self.transient_reads.saturating_add(1);
+        let _ = self.install_verified(offset, buf.as_slice())?;
+        Ok(Some((header, padded)))
+    }
+
     /// The frame of `segment` at `offset`, reading no further than `end`, the segment's end.
     pub(crate) fn frame_at(
         &mut self,
@@ -113,46 +337,19 @@ impl<'a, F: BlockFile> Reader<'a, F> {
         offset: u64,
         end: u64,
     ) -> Result<Found<'_>, LogError> {
-        let block = block_of(self.align)?;
-        let Some(first_end) = offset.checked_add(block) else {
-            return Ok(Found::End);
-        };
-        if first_end > end || first_end > self.len {
-            return Ok(Found::End);
-        }
-        let Some(header) = self.header(offset)? else {
-            return Ok(Found::End);
-        };
-        if header.log != segment.log
-            || header.incarnation != segment.incarnation
-            || header.nonce != segment.nonce
-        {
-            return Ok(Found::End);
-        }
-        if !self.ours(&header)? {
-            return Ok(Found::End);
-        }
-        let Some(frame_len) = header.frame_len().and_then(|l| u64::try_from(l).ok()) else {
-            return Ok(Found::Invalid);
-        };
-        let Some(padded) = self.align.up_u64(frame_len) else {
-            return Ok(Found::Invalid);
-        };
-        let fits = offset
-            .checked_add(padded)
-            .is_some_and(|e| e <= end && e <= self.len);
-        if !fits {
-            return Ok(Found::Invalid);
-        }
-        let mac = self.mac.clone();
-        match self.bytes(offset, padded)? {
-            Some(bytes) if header.verifies(bytes) => {
-                if let Some(mac) = &mac {
-                    check_frame_mac(mac, &header, bytes)?;
-                }
+        match self.frame_at_cached(segment, offset, end) {
+            Ok(CachedFrame::Frame(header, from, to, padded)) => {
+                let bytes = self
+                    .window
+                    .as_slice()
+                    .get(from..to)
+                    .ok_or(LogError::Damaged("a frame past window"))?;
                 Ok(Found::Frame(header, bytes, padded))
             }
-            _ => Ok(Found::Invalid),
+            Ok(CachedFrame::End) => Ok(Found::End),
+            Ok(CachedFrame::Invalid) => self.retry_direct(segment, offset, end, None),
+            Err(LogError::Tampered(msg)) => self.retry_direct(segment, offset, end, Some(msg)),
+            Err(other) => Err(other),
         }
     }
 
@@ -274,6 +471,17 @@ fn check_frame_mac(mac: &FrameMac, header: &FrameHeader, bytes: &[u8]) -> Result
     };
     let expected = crate::seal::frame_mac(mac, covered, header.records)?;
     crate::seal::same_mac(&expected, tag)
+}
+
+/// Whether two direct reads of a multi-block frame returned identical frame header bytes.
+fn same_frame_header(a: &[u8], b: &[u8]) -> bool {
+    let (Some(a), Some(b)) = (
+        a.get(..format::FRAME_HEADER_LEN),
+        b.get(..format::FRAME_HEADER_LEN),
+    ) else {
+        return false;
+    };
+    a == b
 }
 
 fn block_of(align: Alignment) -> Result<u64, LogError> {
@@ -684,19 +892,15 @@ fn headers<F: BlockFile>(
     Ok(heads)
 }
 
-/// Walks the frames of the segment of incarnation `inc`, visiting each that verifies: where
-/// they stop, and whether what stops them is a frame of the segment that does not verify.
-fn frames_of<F: BlockFile>(
+/// Walks the frames of `which` starting at `offset` up to `end`, visiting each that verifies:
+/// returns where they stop and whether what stops them is a frame that failed verification.
+fn frames_of_from<F: BlockFile>(
     reader: &mut Reader<'_, F>,
-    shape: &Shape,
-    heads: &Headers,
-    inc: u64,
+    which: Segment,
+    mut offset: u64,
+    end: u64,
     visit: &mut Visit<'_>,
 ) -> Result<(u64, bool), LogError> {
-    let slot = heads.slot(inc)?;
-    let which = heads.segment(shape.id, slot, inc);
-    let end = shape.end_of(slot)?;
-    let mut offset = shape.first_frame(slot)?;
     loop {
         match reader.frame_at(which, offset, end)? {
             Found::Frame(header, bytes, padded) => {
@@ -711,6 +915,48 @@ fn frames_of<F: BlockFile>(
     }
 }
 
+/// Scans segment `inc` for its last valid frame, performing an uncached direct re-read at a tail
+/// stop so a transient read glitch never causes a valid tail frame to be erased.
+fn scan_segment_last<F: BlockFile>(
+    reader: &mut Reader<'_, F>,
+    shape: &Shape,
+    heads: &Headers,
+    inc: u64,
+) -> Result<(Option<Last>, u64), LogError> {
+    let slot = heads.slot(inc)?;
+    let which = heads.segment(shape.id, slot, inc);
+    let end = shape.end_of(slot)?;
+    let mut offset = shape.first_frame(slot)?;
+    let mut found: Option<Last> = None;
+    loop {
+        let (stop, invalid) =
+            frames_of_from(reader, which, offset, end, &mut |at, header, _, padded| {
+                found = Some(Last {
+                    incarnation: inc,
+                    offset: at,
+                    sequence: header.sequence,
+                    tail: header.tail,
+                    after: at.saturating_add(padded),
+                });
+                Ok(())
+            })?;
+        if !invalid && let Some((header, padded)) = reader.retry_tail_direct(which, stop, end)? {
+            found = Some(Last {
+                incarnation: inc,
+                offset: stop,
+                sequence: header.sequence,
+                tail: header.tail,
+                after: stop.saturating_add(padded),
+            });
+            offset = stop
+                .checked_add(padded)
+                .ok_or(LogError::Damaged("an offset past u64"))?;
+            continue;
+        }
+        return Ok((found, stop));
+    }
+}
+
 /// 2. The last valid frame, in the highest segment that holds one.
 fn last_frame<F: BlockFile>(
     reader: &mut Reader<'_, F>,
@@ -719,23 +965,7 @@ fn last_frame<F: BlockFile>(
 ) -> Result<Last, LogError> {
     let mut inc = heads.highest;
     loop {
-        let mut found: Option<Last> = None;
-        let (stop, _) = frames_of(
-            reader,
-            shape,
-            heads,
-            inc,
-            &mut |offset, header, _, padded| {
-                found = Some(Last {
-                    incarnation: inc,
-                    offset,
-                    sequence: header.sequence,
-                    tail: header.tail,
-                    after: offset.saturating_add(padded),
-                });
-                Ok(())
-            },
-        )?;
+        let (found, stop) = scan_segment_last(reader, shape, heads, inc)?;
         // A frame is written only after the one before it is flushed, so a valid frame past
         // the point where the frames stop proves the frame there was acknowledged, whatever
         // part of it no longer reads: its checksum, or its magic, format or identity
@@ -780,13 +1010,71 @@ fn lost_headers<F: BlockFile>(
     Ok(())
 }
 
-/// What replaying the live segments rebuilt: each group, the frames replayed, and the bytes
-/// each live segment's frames take, padded, by slot: one entry for each of the log's
-/// segments at most.
+/// What replaying the live segments rebuilt: each group, the frames replayed, the bytes each
+/// live segment's frames take, and any groups quarantined for inner entry-CRC corruption inside
+/// an otherwise verified frame.
 struct Replay {
     groups: HashMap<u128, Replayed>,
     frames: u64,
     used: HashMap<u32, u64>,
+    quarantined: Vec<QuarantinedGroup>,
+}
+
+/// Replays every verified frame of live segment `inc`, retrying directly if a transient header
+/// read glitch stopped the cached walk short of a frame known to precede `last`.
+#[allow(clippy::too_many_arguments)]
+fn replay_segment<F: BlockFile>(
+    reader: &mut Reader<'_, F>,
+    shape: &Shape,
+    heads: &Headers,
+    last: &Last,
+    inc: u64,
+    replay: &mut Replay,
+    expected: &mut Option<u64>,
+    mut sealer: Option<&mut Sealer>,
+    quarantining: bool,
+) -> Result<(u64, u64, bool), LogError> {
+    let slot = heads.slot(inc)?;
+    let which = heads.segment(shape.id, slot, inc);
+    let end = shape.end_of(slot)?;
+    let mut offset = shape.first_frame(slot)?;
+    let mut held = 0u64;
+    loop {
+        let (stop, invalid) = frames_of_from(
+            reader,
+            which,
+            offset,
+            end,
+            &mut |at, header, bytes, padded| {
+                if expected.is_some_and(|e| e != header.sequence) {
+                    return Err(LogError::Damaged("a frame is missing"));
+                }
+                *expected = header.sequence.checked_add(1);
+                held = held.saturating_add(1);
+                let frame = Frame {
+                    slot,
+                    incarnation: inc,
+                    offset: at,
+                    padded,
+                };
+                replay_frame(
+                    replay,
+                    frame,
+                    header,
+                    bytes,
+                    sealer.as_deref_mut(),
+                    quarantining,
+                )
+            },
+        )?;
+        let expects_more =
+            inc < last.incarnation || (inc == last.incarnation && stop <= last.offset);
+        if !invalid && expects_more && reader.retry_tail_direct(which, stop, end)?.is_some() {
+            offset = stop;
+            continue;
+        }
+        return Ok((held, stop, invalid));
+    }
 }
 
 /// 3. Replays the live segments, the tail to the highest, in sequence order.
@@ -796,35 +1084,26 @@ fn replay_live<F: BlockFile>(
     heads: &Headers,
     last: &Last,
     mut sealer: Option<&mut Sealer>,
+    quarantining: bool,
 ) -> Result<Replay, LogError> {
     let mut replay = Replay {
         groups: HashMap::new(),
         frames: 0,
         used: HashMap::new(),
+        quarantined: Vec::new(),
     };
     let mut expected: Option<u64> = None;
     for inc in last.tail..=heads.highest {
-        let slot = heads.slot(inc)?;
-        let mut held = 0u64;
-        let (end, invalid) = frames_of(
+        let (held, end, invalid) = replay_segment(
             reader,
             shape,
             heads,
+            last,
             inc,
-            &mut |offset, header, bytes, padded| {
-                if expected.is_some_and(|e| e != header.sequence) {
-                    return Err(LogError::Damaged("a frame is missing"));
-                }
-                expected = header.sequence.checked_add(1);
-                held = held.saturating_add(1);
-                let at = Frame {
-                    slot,
-                    incarnation: inc,
-                    offset,
-                    padded,
-                };
-                replay_frame(&mut replay, at, header, bytes, sealer.as_deref_mut())
-            },
+            &mut replay,
+            &mut expected,
+            sealer.as_deref_mut(),
+            quarantining,
         )?;
         // A segment's header is flushed with its first frame, so a live segment before the
         // last frame's holds a frame at least. With none, its frames were written over or
@@ -857,6 +1136,22 @@ struct Frame {
     padded: u64,
 }
 
+/// Records a newly quarantined group if not already quarantined in the current live incarnation
+/// of that group.
+fn record_quarantined(
+    quarantined: &mut Vec<QuarantinedGroup>,
+    bad: format::CorruptRecord,
+    frame_sequence: u64,
+) {
+    if !quarantined.iter().any(|q| q.group == bad.group) {
+        quarantined.push(QuarantinedGroup {
+            group: bad.group,
+            frame_sequence,
+            index: bad.index,
+        });
+    }
+}
+
 /// Replays one verified frame. In a sealed log its key records are known first, in order, then
 /// its proposals are opened, which the state keeps, and its entries' lengths are their
 /// plaintexts': the log reads an entry's bytes back when asked, and opens them then.
@@ -866,19 +1161,26 @@ fn replay_frame(
     header: &FrameHeader,
     bytes: &[u8],
     sealer: Option<&mut Sealer>,
+    quarantining: bool,
 ) -> Result<(), LogError> {
     replay.frames = replay.frames.saturating_add(1);
     let payload = bytes
         .get(format::FRAME_HEADER_LEN..header.mac_at().unwrap_or(0))
         .ok_or(LogError::Damaged("a frame shorter than its header says"))?;
-    let mut records = format::records(payload, header.records)
-        .ok_or(LogError::Damaged("a verified frame does not decode"))?;
     let base = at
         .offset
         .checked_add(FRAME_HEADER_BYTES)
         .ok_or(LogError::Damaged("an offset past u64"))?;
     let used = replay.used.entry(at.slot).or_insert(0);
     *used = used.saturating_add(at.padded);
+    if quarantining {
+        let mut steps = format::records_quarantining_in_order(payload, header.records)
+            .ok_or(LogError::Damaged("a verified frame does not decode"))?;
+        let tag = open_quarantined_steps(sealer, at.incarnation, base, &mut steps)?;
+        return replay_quarantining_steps(replay, at.slot, base, header.sequence, steps, tag);
+    }
+    let mut records = format::records(payload, header.records)
+        .ok_or(LogError::Damaged("a verified frame does not decode"))?;
     let tag = match sealer {
         Some(sealer) => {
             open_records(sealer, at.incarnation, base, &mut records)?;
@@ -889,6 +1191,56 @@ fn replay_frame(
     replay_records(&mut replay.groups, at.slot, base, records, tag)
 }
 
+/// Opens a sealed frame's decoded records in exact order under per-group quarantine.
+fn open_quarantined_steps(
+    sealer: Option<&mut Sealer>,
+    incarnation: u64,
+    base: u64,
+    steps: &mut [Result<Owned, format::CorruptRecord>],
+) -> Result<usize, LogError> {
+    let Some(sealer) = sealer else {
+        return Ok(0);
+    };
+    for record in steps.iter_mut().flatten() {
+        open_record(sealer, incarnation, base, record)?;
+    }
+    Ok(format::TAG_LEN)
+}
+
+/// Opens one sealed record (a key record or a proposal).
+fn open_record(
+    sealer: &mut Sealer,
+    incarnation: u64,
+    base: u64,
+    record: &mut Owned,
+) -> Result<(), LogError> {
+    let offset = |at: usize, past: usize| {
+        u64::try_from(at.checked_add(past)?)
+            .ok()
+            .and_then(|at| base.checked_add(at))
+    };
+    match record {
+        Owned::Key { at, frame } => {
+            let from = offset(*at, 0).ok_or(LogError::Damaged("an offset past u64"))?;
+            sealer.found(incarnation, from, frame)?;
+        }
+        Owned::Proposal { group, proposal } => {
+            let from = offset(proposal.at, format::PROPOSAL_FIELDS_LEN)
+                .ok_or(LogError::Damaged("an offset past u64"))?;
+            proposal.bytes = sealer.open(
+                incarnation,
+                from,
+                *group,
+                proposal.index,
+                proposal.term,
+                &proposal.bytes,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// A sealed frame's records made plain where the state keeps them: each key record's session known
 /// from its offset on, then each proposal opened.
 fn open_records(
@@ -897,31 +1249,8 @@ fn open_records(
     base: u64,
     records: &mut [Owned],
 ) -> Result<(), LogError> {
-    let offset = |at: usize, past: usize| {
-        u64::try_from(at.checked_add(past)?)
-            .ok()
-            .and_then(|at| base.checked_add(at))
-    };
     for record in records.iter_mut() {
-        match record {
-            Owned::Key { at, frame } => {
-                let from = offset(*at, 0).ok_or(LogError::Damaged("an offset past u64"))?;
-                sealer.found(incarnation, from, frame)?;
-            }
-            Owned::Proposal { group, proposal } => {
-                let from = offset(proposal.at, format::PROPOSAL_FIELDS_LEN)
-                    .ok_or(LogError::Damaged("an offset past u64"))?;
-                proposal.bytes = sealer.open(
-                    incarnation,
-                    from,
-                    *group,
-                    proposal.index,
-                    proposal.term,
-                    &proposal.bytes,
-                )?;
-            }
-            _ => {}
-        }
+        open_record(sealer, incarnation, base, record)?;
     }
     Ok(())
 }
@@ -1036,8 +1365,45 @@ pub(crate) fn open<F: BlockFile>(
     file: &F,
     config: &Config,
     id: u128,
-    mut sealer: Option<&mut Sealer>,
+    sealer: Option<&mut Sealer>,
 ) -> Result<(State, Recovery, Vec<Restore>), LogError> {
+    let (state, qr, restores) = open_mode(file, config, id, sealer, false)?;
+    Ok((state, qr.recovery, restores))
+}
+
+pub(crate) fn open_quarantining<F: BlockFile>(
+    file: &F,
+    config: &Config,
+    id: u128,
+    sealer: Option<&mut Sealer>,
+) -> Result<(State, QuarantineRecovery, Vec<Restore>), LogError> {
+    open_mode(file, config, id, sealer, true)
+}
+
+/// Removes quarantined groups from live replay state and adds any unfenced ones to `damaged` so
+/// they are fenced before the log serves anyone, while sorting `quarantined` deterministically.
+fn apply_quarantined(
+    quarantined: &mut [QuarantinedGroup],
+    groups: &mut HashMap<u128, state::Group>,
+    fenced: &HashMap<u128, Place>,
+    damaged: &mut Vec<u128>,
+) {
+    quarantined.sort_unstable_by_key(|q| q.group);
+    for q in quarantined.iter() {
+        groups.remove(&q.group);
+        if !fenced.contains_key(&q.group) {
+            damaged.push(q.group);
+        }
+    }
+}
+
+fn open_mode<F: BlockFile>(
+    file: &F,
+    config: &Config,
+    id: u128,
+    mut sealer: Option<&mut Sealer>,
+    quarantining: bool,
+) -> Result<(State, QuarantineRecovery, Vec<Restore>), LogError> {
     check(config, file.layout_block(), sealer.is_some())?;
     let shape = Shape::of(file, config, id)?;
     let heads = headers(file, &shape, sealer.as_deref_mut())?;
@@ -1050,8 +1416,16 @@ pub(crate) fn open<F: BlockFile>(
             "a frame names a tail after its own segment",
         ));
     }
-    let replay = replay_live(&mut reader, &shape, &heads, &last, sealer.as_deref_mut())?;
-    let (groups, mut damaged, fenced) = finish(replay.groups);
+    let mut replay = replay_live(
+        &mut reader,
+        &shape,
+        &heads,
+        &last,
+        sealer.as_deref_mut(),
+        quarantining,
+    )?;
+    let (mut groups, mut damaged, fenced) = finish(replay.groups);
+    apply_quarantined(&mut replay.quarantined, &mut groups, &fenced, &mut damaged);
     // 4b. A frame after the last valid one may have been flushed and damaged since: its
     // persist record, written in the same flush, says what it held (AGL+18 §3.3.3).
     let (mut restores, copy) = restores(
@@ -1086,7 +1460,12 @@ pub(crate) fn open<F: BlockFile>(
         frames: replay.frames,
     };
     let (state, recovery) = opened.into_state(heads, &last, shape.slots, &restores)?;
-    Ok((state, recovery, restores))
+    let report = QuarantineRecovery {
+        recovery,
+        transient_reads: reader.transient_reads(),
+        quarantined: replay.quarantined,
+    };
+    Ok((state, report, restores))
 }
 
 /// What an open found, before it is the log's state.
@@ -1404,65 +1783,109 @@ fn replay_records(
         })
     };
     for record in records {
-        match record {
-            Owned::Entries {
-                group,
-                first,
-                entries,
-            } => {
-                let g = groups.entry(group).or_default();
-                g.truncate(first);
-                let held = u64::try_from(entries.len()).unwrap_or(u64::MAX);
-                let last = first
-                    .checked_add(held)
-                    .and_then(|end| end.checked_sub(1))
-                    .ok_or(LogError::Damaged("an index past u64"))?;
-                insert(g, entries, &place, tag)?;
-                g.reach(last);
+        replay_record(groups, record, &place, tag)?;
+    }
+    Ok(())
+}
+
+/// Applies one frame's decoded records and skipped corrupt records in exact record order under
+/// per-group quarantine: a replayed [`Owned::Removed`] clears any prior quarantine for that group
+/// so a quarantined -> removed -> rebuilt group is never wiped or resurrected as damaged.
+fn replay_quarantining_steps(
+    replay: &mut Replay,
+    slot: u32,
+    base: u64,
+    frame_sequence: u64,
+    steps: Vec<Result<Owned, format::CorruptRecord>>,
+    tag: usize,
+) -> Result<(), LogError> {
+    let place = |at: usize| -> Result<Place, LogError> {
+        Ok(Place {
+            slot,
+            offset: u64::try_from(at)
+                .ok()
+                .and_then(|at| base.checked_add(at))
+                .ok_or(LogError::Damaged("an offset past u64"))?,
+        })
+    };
+    for step in steps {
+        match step {
+            Err(bad) => record_quarantined(&mut replay.quarantined, bad, frame_sequence),
+            Ok(Owned::Removed { group }) => {
+                replay.groups.remove(&group);
+                replay.quarantined.retain(|q| q.group != group);
             }
-            Owned::Relocated { group, entries, .. } => {
-                insert(groups.entry(group).or_default(), entries, &place, tag)?;
-            }
-            Owned::HardState { at, group, state } => {
-                groups.entry(group).or_default().hard = Some((state, place(at)?));
-            }
-            Owned::Start { at, group, start } => {
-                let g = groups.entry(group).or_default();
-                g.start = start;
-                g.start_at = Some(place(at)?);
-                let last = g.last.max(start.index);
-                g.reach(last);
-            }
-            // A sealed log's session key: what opens the records after it, not a group's piece.
-            Owned::Key { .. } => {}
-            Owned::Proposal { group, proposal } => {
-                groups.entry(group).or_default().proposals.insert(
-                    proposal.index,
-                    state::Proposal {
-                        term: proposal.term,
-                        place: place(proposal.at)?,
-                        bytes: proposal.bytes,
-                    },
-                );
-            }
-            Owned::Removed { group } => {
-                groups.remove(&group);
-            }
-            Owned::Uncertain { at, group, mark } => {
-                groups.entry(group).or_default().uncertain = Some((mark, place(at)?));
-            }
-            Owned::Released { at, group, through } => {
-                groups
-                    .entry(group)
-                    .or_default()
-                    .release(through, place(at)?);
-            }
-            Owned::Damaged { at, group } => {
-                *groups.entry(group).or_default() = Replayed {
-                    damaged: Some(place(at)?),
-                    ..Replayed::default()
-                };
-            }
+            Ok(record) => replay_record(&mut replay.groups, record, &place, tag)?,
+        }
+    }
+    Ok(())
+}
+
+/// Applies one decoded record to `groups`.
+fn replay_record(
+    groups: &mut HashMap<u128, Replayed>,
+    record: Owned,
+    place: &impl Fn(usize) -> Result<Place, LogError>,
+    tag: usize,
+) -> Result<(), LogError> {
+    match record {
+        Owned::Entries {
+            group,
+            first,
+            entries,
+        } => {
+            let g = groups.entry(group).or_default();
+            g.truncate(first);
+            let held = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+            let last = first
+                .checked_add(held)
+                .and_then(|end| end.checked_sub(1))
+                .ok_or(LogError::Damaged("an index past u64"))?;
+            insert(g, entries, place, tag)?;
+            g.reach(last);
+        }
+        Owned::Relocated { group, entries, .. } => {
+            insert(groups.entry(group).or_default(), entries, place, tag)?;
+        }
+        Owned::HardState { at, group, state } => {
+            groups.entry(group).or_default().hard = Some((state, place(at)?));
+        }
+        Owned::Start { at, group, start } => {
+            let g = groups.entry(group).or_default();
+            g.start = start;
+            g.start_at = Some(place(at)?);
+            let last = g.last.max(start.index);
+            g.reach(last);
+        }
+        // A sealed log's session key: what opens the records after it, not a group's piece.
+        Owned::Key { .. } => {}
+        Owned::Proposal { group, proposal } => {
+            groups.entry(group).or_default().proposals.insert(
+                proposal.index,
+                state::Proposal {
+                    term: proposal.term,
+                    place: place(proposal.at)?,
+                    bytes: proposal.bytes,
+                },
+            );
+        }
+        Owned::Removed { group } => {
+            groups.remove(&group);
+        }
+        Owned::Uncertain { at, group, mark } => {
+            groups.entry(group).or_default().uncertain = Some((mark, place(at)?));
+        }
+        Owned::Released { at, group, through } => {
+            groups
+                .entry(group)
+                .or_default()
+                .release(through, place(at)?);
+        }
+        Owned::Damaged { at, group } => {
+            *groups.entry(group).or_default() = Replayed {
+                damaged: Some(place(at)?),
+                ..Replayed::default()
+            };
         }
     }
     Ok(())
@@ -1492,4 +1915,57 @@ fn insert(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intra_frame_removed_clears_only_prior_quarantine_for_that_group() {
+        let mut replay = Replay {
+            groups: HashMap::new(),
+            frames: 0,
+            used: HashMap::new(),
+            quarantined: Vec::new(),
+        };
+        // Corrupt(2) followed by Removed(2) in the same frame clears group 2 cleanly.
+        let steps_clear = vec![
+            Err(format::CorruptRecord { group: 2, index: 1 }),
+            Ok(Owned::Removed { group: 2 }),
+        ];
+        replay_quarantining_steps(&mut replay, 0, 0, 1, steps_clear, 0).unwrap();
+        assert!(replay.quarantined.is_empty());
+
+        // Removed(2) followed by Corrupt(2) in the same frame quarantines group 2.
+        let steps_keep = vec![
+            Ok(Owned::Removed { group: 2 }),
+            Err(format::CorruptRecord { group: 2, index: 3 }),
+        ];
+        replay_quarantining_steps(&mut replay, 0, 0, 2, steps_keep, 0).unwrap();
+        assert_eq!(
+            replay.quarantined,
+            vec![QuarantinedGroup {
+                group: 2,
+                frame_sequence: 2,
+                index: 3,
+            }]
+        );
+    }
+
+    #[test]
+    fn multi_block_direct_read_header_check_rejects_mismatch_and_short() {
+        let mut a = vec![0xabu8; format::FRAME_HEADER_LEN + 16];
+        let mut b = a.clone();
+        assert!(same_frame_header(&a, &b));
+        // Tail payload bytes outside header do not invalidate header comparison.
+        b[format::FRAME_HEADER_LEN] ^= 0xff;
+        assert!(same_frame_header(&a, &b));
+        // Mutating any header byte rejects.
+        b[0] ^= 0x01;
+        assert!(!same_frame_header(&a, &b));
+        // Short buffer rejects.
+        a.truncate(format::FRAME_HEADER_LEN - 1);
+        assert!(!same_frame_header(&a, &b));
+    }
 }

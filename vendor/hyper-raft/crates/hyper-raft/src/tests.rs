@@ -5236,6 +5236,379 @@ fn a_quieted_member_drops_its_promise_once_its_disk_holds_what_it_answered_for()
     assert_eq!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
 }
 
+#[test]
+fn witness_is_non_electable_skipped_on_transfer_and_preserved_across_restore() {
+    // 1) A witness voter is never promotable, refuses direct campaign and MsgTimeoutNow, and
+    // never starts elections on ticks.
+    let mut witness_cfg = config(3);
+    witness_cfg.witness = true;
+    witness_cfg.priority = 10;
+    let mut witness = RawNode::new(&witness_cfg, Memory::with_voters(&[1, 2, 3])).unwrap();
+    assert!(witness.is_witness(3));
+    assert!(!witness.raft.promotable());
+    assert_eq!(witness.campaign(), Err(Error::NotPromotable));
+    for _ in 0..100 {
+        assert!(!witness.tick().unwrap());
+    }
+    assert_eq!(witness.raft.state(), StateRole::Follower);
+
+    // MsgTimeoutNow directed to a witness is refused without electing it.
+    let timeout = Message {
+        msg_type: MessageType::MsgTimeoutNow,
+        from: 1,
+        to: 3,
+        term: 1,
+        ..Message::default()
+    };
+    assert_eq!(witness.step(timeout), Err(Error::NotPromotable));
+    assert_eq!(witness.raft.state(), StateRole::Follower);
+
+    // Witness still grants votes to data voters (even lower/negative-priority candidates) when
+    // their log is up to date.
+    let mut vote_req = Message {
+        msg_type: MessageType::MsgRequestVote,
+        from: 1,
+        to: 3,
+        term: 2,
+        index: 0,
+        log_term: 0,
+        priority: -5,
+        ..Message::default()
+    };
+    witness.step(vote_req.clone()).unwrap();
+    let sent = drain(&mut witness);
+    assert!(
+        sent.iter()
+            .any(|m| m.msg_type == MessageType::MsgRequestVoteResponse && !m.reject),
+        "witness must grant vote to up-to-date data voter"
+    );
+
+    // 2) Leader transfer and hand-over skip witness peers.
+    let mut lead = leader();
+    lead.set_witness(3, true).unwrap();
+    assert!(lead.is_witness(3));
+    assert!(!lead.is_witness(2));
+    // Bring both 2 and 3 up to date with leader's log.
+    let last = lead.raft.log().last_index().unwrap();
+    for peer in [2, 3] {
+        let mut ack = answer(MessageType::MsgAppendResponse, peer, 1, lead.raft.term());
+        ack.index = last;
+        lead.step(ack).unwrap();
+    }
+    drain(&mut lead);
+    // Attempting to transfer leadership to witness 3 is ignored (no transferee, no TimeoutNow).
+    lead.transfer_leader(3).unwrap();
+    assert_eq!(lead.raft.lead_transferee(), None);
+    let msgs = drain(&mut lead);
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| m.to == 3 && m.msg_type == MessageType::MsgTimeoutNow)
+    );
+    // Transferring to data voter 2 still works immediately.
+    lead.transfer_leader(2).unwrap();
+    assert_eq!(lead.raft.lead_transferee(), Some(2));
+    let msgs = drain(&mut lead);
+    assert!(
+        msgs.iter()
+            .any(|m| m.to == 2 && m.msg_type == MessageType::MsgTimeoutNow)
+    );
+
+    // 3) Raft::restore preserves witness marks for IDs that remain voters and drops removed ones.
+    let mut fol = follower();
+    fol.set_witness(3, true).unwrap();
+    assert!(fol.is_witness(3));
+    let snap_keep = snapshot(5, 2, &[1, 2, 3]);
+    assert!(fol.raft.restore(snap_keep).unwrap());
+    assert!(fol.is_witness(3));
+    assert!(!fol.is_witness(2));
+    let snap_drop = snapshot(8, 3, &[1, 2, 4]);
+    assert!(fol.raft.restore(snap_drop).unwrap());
+    assert!(!fol.is_witness(3));
+    // Silence unused variable warning on vote_req clone check.
+    vote_req.term = 3;
+}
+
+#[test]
+fn forbid_even_quorum_shrink_rejects_cliff_and_allows_joint_or_add_then_remove() {
+    use crate::proto::{ConfChangeTransition, ConfChangeType};
+
+    let mut cfg = config(1);
+    cfg.forbid_even_quorum_shrink = true;
+    let mut lead = leader_with(cfg);
+
+    // 3 -> 2 removal rejected.
+    let remove3 = ConfChangeV2 {
+        transition: ConfChangeTransition::Auto,
+        changes: vec![ConfChangeSingle {
+            change_type: ConfChangeType::RemoveNode,
+            node_id: 3,
+        }],
+        context: Vec::new(),
+    };
+    assert!(matches!(
+        lead.propose_conf_change(Vec::new(), &remove3),
+        Err(Error::Settings(_))
+    ));
+
+    // 3 -> 2 demotion to learner rejected.
+    let demote3 = ConfChangeV2 {
+        transition: ConfChangeTransition::Auto,
+        changes: vec![ConfChangeSingle {
+            change_type: ConfChangeType::AddLearnerNode,
+            node_id: 3,
+        }],
+        context: Vec::new(),
+    };
+    assert!(matches!(
+        lead.propose_conf_change(Vec::new(), &demote3),
+        Err(Error::Settings(_))
+    ));
+
+    // Joint replacement (remove 3 + add voter 4 in the same joint change) succeeds (3 -> 3).
+    let joint_replace = ConfChangeV2 {
+        transition: ConfChangeTransition::Explicit,
+        changes: vec![
+            ConfChangeSingle {
+                change_type: ConfChangeType::RemoveNode,
+                node_id: 3,
+            },
+            ConfChangeSingle {
+                change_type: ConfChangeType::AddNode,
+                node_id: 4,
+            },
+        ],
+        context: Vec::new(),
+    };
+    lead.propose_conf_change(Vec::new(), &joint_replace)
+        .unwrap();
+    let _ = drain(&mut lead);
+    assert!(lead.raft.configuration().is_joint());
+    assert_eq!(lead.raft.configuration().voters(), &[1, 2, 4]);
+
+    // Separate cluster: 3 -> 4 -> 3 two-step replacement succeeds.
+    let mut cfg2 = config(1);
+    cfg2.forbid_even_quorum_shrink = true;
+    let mut lead2 = leader_with(cfg2);
+    let add4 = ConfChangeV2 {
+        transition: ConfChangeTransition::Auto,
+        changes: vec![ConfChangeSingle {
+            change_type: ConfChangeType::AddNode,
+            node_id: 4,
+        }],
+        context: Vec::new(),
+    };
+    lead2.propose_conf_change(Vec::new(), &add4).unwrap();
+    let _ = drain(&mut lead2);
+    let last = lead2.raft.log().last_index().unwrap();
+    for peer in [2, 3, 4] {
+        let mut ack = answer(MessageType::MsgAppendResponse, peer, 1, lead2.raft.term());
+        ack.index = last;
+        lead2.step(ack).unwrap();
+    }
+    let _ = drain(&mut lead2);
+    lead2.apply_conf_change(&add4).unwrap();
+    assert_eq!(lead2.raft.configuration().voters(), &[1, 2, 3, 4]);
+    // Now 4 -> 3 shrink succeeds.
+    lead2.propose_conf_change(Vec::new(), &remove3).unwrap();
+    let _ = drain(&mut lead2);
+    assert_eq!(lead2.raft.configuration().voters(), &[1, 2, 4]);
+}
+
+#[test]
+fn flapping_detector_flags_rapid_raft_elections_without_blocking() {
+    use std::time::Duration;
+
+    let mut nodes = [
+        RawNode::new(&config(1), Memory::with_voters(&[1, 2, 3])).unwrap(),
+        RawNode::new(&config(2), Memory::with_voters(&[1, 2, 3])).unwrap(),
+        RawNode::new(&config(3), Memory::with_voters(&[1, 2, 3])).unwrap(),
+    ];
+    let elect = |nodes: &mut [RawNode<Memory>; 3], candidate: usize| {
+        nodes[candidate].campaign().unwrap();
+        let mut inbox = drain(&mut nodes[candidate]);
+        for _ in 0..32 {
+            if inbox.is_empty() {
+                break;
+            }
+            let batch = std::mem::take(&mut inbox);
+            for msg in batch {
+                let to = usize::try_from(msg.to).unwrap() - 1;
+                let _ = nodes[to].step(msg);
+                inbox.extend(drain(&mut nodes[to]));
+            }
+        }
+        assert_eq!(nodes[candidate].raft.state(), StateRole::Leader);
+    };
+
+    let span = Duration::from_millis(50);
+    let mut detector = crate::FlappingDetector::from_election_span(span, 4, 3).unwrap();
+    let ms = 1_000_000u64;
+
+    // Three rapid leader transitions within the 200ms window: elections never blocked, flapping flagged.
+    elect(&mut nodes, 0);
+    let r1 = detector.observe(10 * ms, nodes[0].raft.term(), nodes[0].raft.leader_id());
+    assert!(!r1.flapping);
+
+    // Expire leader 0's lease on followers 1 and 2 so candidate 1 wins election cleanly.
+    for _ in 0..10 {
+        let _ = nodes[1].tick();
+        let _ = nodes[2].tick();
+    }
+    let _ = drain(&mut nodes[1]);
+    let _ = drain(&mut nodes[2]);
+    elect(&mut nodes, 1);
+    let r2 = detector.observe(60 * ms, nodes[1].raft.term(), nodes[1].raft.leader_id());
+    assert!(!r2.flapping);
+
+    // Expire leader 1's lease on followers 0 and 2 so candidate 2 wins election cleanly.
+    for _ in 0..10 {
+        let _ = nodes[0].tick();
+        let _ = nodes[2].tick();
+    }
+    let _ = drain(&mut nodes[0]);
+    let _ = drain(&mut nodes[2]);
+    elect(&mut nodes, 2);
+    let r3 = detector.observe(110 * ms, nodes[2].raft.term(), nodes[2].raft.leader_id());
+    assert!(r3.flapping);
+    assert_eq!(r3.transitions_in_window, 3);
+    assert_eq!(nodes[2].raft.state(), StateRole::Leader);
+
+    // Once quiet past the window, flapping clears without interfering with the leader.
+    assert!(!detector.is_flapping(500 * ms));
+}
+
+#[test]
+fn witness_is_skipped_by_hand_over_and_hand_leadership_on() {
+    use crate::proto::{ConfChangeTransition, ConfChangeType};
+    use std::time::Duration;
+
+    // 1) `hand_over()` under Elections::Suspicion must NEVER name a witness as heir even if the
+    // witness has higher matched index and is trusted/ordered before data voter 2.
+    let mut cfg = config(1);
+    cfg.elections = crate::Elections::Suspicion;
+    let mut lead = leader_with(cfg);
+    lead.set_witness(3, true).unwrap();
+    lead.set_timing(crate::Timing {
+        span: Duration::from_millis(10),
+        round: Duration::from_millis(5),
+        election: Duration::from_millis(20),
+    })
+    .unwrap();
+    let last = lead.raft.log().last_index().unwrap();
+    // Witness 3 is caught up to `last`; data voter 2 lags behind.
+    let mut ack3 = answer(MessageType::MsgAppendResponse, 3, 1, lead.raft.term());
+    ack3.index = last;
+    lead.step(ack3).unwrap();
+    let _ = drain(&mut lead);
+    // Suspect both peers so the leader has no trusted quorum and calls `hand_over(true)` repeatedly.
+    lead.suspect(2).unwrap();
+    lead.suspect(3).unwrap();
+    let mut now_ns = 1_000_000u64;
+    let mut orders = Vec::new();
+    for _ in 0..6 {
+        let _ = lead.wake(now_ns).unwrap();
+        for msg in drain(&mut lead) {
+            if msg.msg_type == MessageType::MsgTimeoutNow {
+                orders.push(msg.to);
+            }
+        }
+        now_ns += 50_000_000;
+    }
+    assert!(!orders.is_empty(), "expected hand_over TimeoutNow orders");
+    assert!(
+        orders.iter().all(|&to| to == 2),
+        "hand_over must skip witness 3 and only order data voter 2, got {orders:?}"
+    );
+
+    // 2) `hand_leadership_on()` when leader removes itself must skip witness 3 even if witness 3
+    // is the only peer at `last`, and pick data voter 2 once 2 is at `last`.
+    let mut lead2 = leader();
+    lead2.set_witness(3, true).unwrap();
+    let remove1 = ConfChangeV2 {
+        transition: ConfChangeTransition::Auto,
+        changes: vec![ConfChangeSingle {
+            change_type: ConfChangeType::RemoveNode,
+            node_id: 1,
+        }],
+        context: Vec::new(),
+    };
+    lead2.propose_conf_change(Vec::new(), &remove1).unwrap();
+    let _ = drain(&mut lead2);
+    let conf_idx = lead2.raft.log().last_index().unwrap();
+    // Both 2 and 3 acknowledge through conf_idx so remove1 commits (witness 3 is NOT picked).
+    let mut ack3 = answer(MessageType::MsgAppendResponse, 3, 1, lead2.raft.term());
+    ack3.index = conf_idx;
+    lead2.step(ack3).unwrap();
+    let mut ack2 = answer(MessageType::MsgAppendResponse, 2, 1, lead2.raft.term());
+    ack2.index = conf_idx;
+    lead2.step(ack2).unwrap();
+    let msgs = drain(&mut lead2);
+    assert_eq!(lead2.raft.state(), StateRole::Follower);
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| m.to == 3 && m.msg_type == MessageType::MsgTimeoutNow),
+        "hand_leadership_on must never send TimeoutNow to witness 3"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.to == 2 && m.msg_type == MessageType::MsgTimeoutNow),
+        "hand_leadership_on should hand leadership to data voter 2"
+    );
+
+    // 3) `left_no_quorum()` must NOT count a trusted witness as a `trusted_heir`: in a 4-voter
+    // cluster `[1, 2, 3 (witness), 4]` where data voters 2 and 4 are suspected (leaving `{1, 3}`
+    // without quorum and ONLY witness 3 trusted), the hand-over order must wait (`Arm::Unset`
+    // past `now_ns`) instead of firing immediately at `now_ns`.
+    let mut cfg4 = config(1);
+    cfg4.elections = crate::Elections::Suspicion;
+    let mut lead4 = RawNode::new(&cfg4, Memory::with_voters(&[1, 2, 3, 4])).unwrap();
+    lead4.campaign().unwrap();
+    let _ = drain(&mut lead4);
+    for from in [2u64, 3] {
+        lead4
+            .step(answer(MessageType::MsgRequestPreVoteResponse, from, 1, 1))
+            .unwrap();
+    }
+    let _ = drain(&mut lead4);
+    for from in [2u64, 3] {
+        lead4
+            .step(answer(MessageType::MsgRequestVoteResponse, from, 1, 1))
+            .unwrap();
+    }
+    assert_eq!(lead4.raft.state(), StateRole::Leader);
+    let _ = drain(&mut lead4);
+    lead4.set_witness(3, true).unwrap();
+    lead4
+        .set_timing(crate::Timing {
+            span: Duration::from_millis(10),
+            round: Duration::from_millis(5),
+            election: Duration::from_millis(20),
+        })
+        .unwrap();
+    let t0 = 1_000_000u64;
+    let _ = lead4.wake(t0).unwrap();
+    let _ = drain(&mut lead4);
+    lead4.suspect(2).unwrap();
+    lead4.suspect(4).unwrap();
+    // Because witness 3 is NOT a trusted_heir, waking immediately at `t0` must emit zero
+    // TimeoutNow orders and instead schedule the deferred round+draw wake past `t0`.
+    let _ = lead4.wake(t0).unwrap();
+    let next_wake = lead4.deadline();
+    let immediate = drain(&mut lead4);
+    assert!(
+        !immediate
+            .iter()
+            .any(|m| m.msg_type == MessageType::MsgTimeoutNow),
+        "trusted witness alone must not trigger immediate TimeoutNow at t0: {immediate:?}"
+    );
+    assert!(
+        next_wake.is_some_and(|w| w > t0),
+        "expected deferred wake past t0 when only witness is trusted, got {next_wake:?}"
+    );
+}
+
 /// Amphora's C4 (its replication.md, "Decision (C4)"): a batch proposed as one message appends
 /// every entry at consecutive indexes, in order, and goes to each follower in one append; a batch
 /// the leader may not hold uncommitted, or an empty one, appends nothing. Do: a leader of three,

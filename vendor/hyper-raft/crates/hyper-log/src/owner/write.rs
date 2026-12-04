@@ -24,7 +24,7 @@ use hyper_block::buf::AlignedBuf;
 
 use super::{Doer, Owner};
 use crate::codec::Writer as Payload;
-use crate::device::{Answering, Frame, Job, Swept};
+use crate::device::{Answering, Frame, Job, Swept, SweptSegment};
 use crate::format::{self, SegmentHeader};
 use crate::stats::Timing;
 use crate::ticket::Answer;
@@ -496,7 +496,7 @@ impl<F: BlockFile + 'static> Owner<F> {
     }
 
     /// The tail is read: its live pieces go first in the payload, then the batch.
-    pub(super) fn swept(&mut self, swept: Result<Vec<Swept>, LogError>) {
+    pub(super) fn swept(&mut self, swept: Result<SweptSegment, LogError>) {
         let Phase::Sweeping { batch, whole, read } =
             std::mem::replace(&mut self.phase, Phase::Idle)
         else {
@@ -505,16 +505,16 @@ impl<F: BlockFile + 'static> Owner<F> {
         let mut payload = std::mem::take(&mut self.buffers.payload);
         payload.clear();
         let mut records = 0u32;
-        let swept = swept.and_then(|mut frames| {
-            self.open_swept(read.slot, &mut frames)?;
-            Ok(frames)
+        let swept = swept.and_then(|mut segment| {
+            self.open_swept(read.slot, &mut segment.frames)?;
+            Ok(segment)
         });
-        let sweep = swept.and_then(|frames| {
+        let sweep = swept.and_then(|segment| {
             writer::sweep(
                 &self.state,
                 &self.p,
                 &read,
-                &frames,
+                &segment,
                 &mut payload,
                 &mut records,
             )

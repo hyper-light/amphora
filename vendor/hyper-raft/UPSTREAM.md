@@ -3,15 +3,18 @@
 The crates Focal's bus is built on (`vendor/focal-bus`), at hyper-raft's `main`.
 
 - **Upstream:** https://github.com/hyper-light/hyper-raft, commit
-  `7d1c7be3ca3f9e63eb03d54881e21fb2e60989f4` (2026-11-23), MIT (`LICENSE`): upstream's `d5d5f8f` (2026-11-06,
-  hyper-raft's `main` with the leader's commit count by quorum, R-8, `Raft::commit_stats`; Amphora's replicated
-  class's metrics, kiln goal 8f0f29ac, which was Amphora's patch 0006 until upstream took it) plus one commit,
-  a compacted log's snapshot prepared when the core first asks (Amphora's AUDIT §7.6), which was Amphora's
-  patch 0008 until upstream took it on its branch `amphora/audit-7.6-image-on-ask`, merged into upstream's
-  `main` (lane U1). The pin stays on that commit rather than `main`'s head so as to take nothing else of
-  upstream's with it. The pin before was `d5d5f8f`; before that `4d72e19` (2026-10-28),
-  hyper-raft's `main` since its `main` and `fate-commit` lines met (the merge `7d5e536`). Focal's exact
-  `f8052a5` base originally used `25cf889`; its recorded compatibility patch adapts the bus to this shared pin.
+  `2fd413d088ad5d2cf80d289e932c024563a6fadd` (2026-12-01), MIT (`LICENSE`): hyper-raft's `main`
+  hardening release (non-electable witness voters, `forbid_even_quorum_shrink`,
+  `StateMachine::install_configuration`, `QuorumGuard` / `EvictionLimiter`, `FlappingDetector`,
+  `CircuitBreaker`, `decorrelated_jitter`, D1 WAL recovery, and transport shedding/zero-alloc
+  improvements). The pin before was `7d1c7be3ca3f9e63eb03d54881e21fb2e60989f4` (2026-11-23,
+  upstream's `d5d5f8f` plus AUDIT §7.6, which was Amphora's patch 0008 until upstream took it on its
+  branch `amphora/audit-7.6-image-on-ask`, merged into upstream's `main` in lane U1); before that
+  `d5d5f8f` (2026-11-06, with the leader's commit count by quorum, R-8, `Raft::commit_stats`;
+  Amphora's replicated class's metrics, kiln goal 8f0f29ac, which was Amphora's patch 0006 until
+  upstream took it); before that `4d72e19` (2026-10-28), hyper-raft's `main` since its `main` and
+  `fate-commit` lines met (the merge `7d5e536`). Focal's exact `f8052a5` base originally used
+  `25cf889`; its recorded compatibility patch adapts the bus to this shared pin.
 - **What is here:** upstream's root manifest and the fifteen crates, whole, at upstream's paths:
   `hyper-block`, `hyper-datagram`, `hyper-durable`, `hyper-liveness`, `hyper-log`, `hyper-measure`,
   `hyper-quic`, `hyper-raft`, `hyper-rt`, `hyper-rt-transport`, `hyper-seal`, `hyper-sim`,

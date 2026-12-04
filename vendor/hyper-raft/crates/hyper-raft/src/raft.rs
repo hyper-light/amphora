@@ -15,7 +15,7 @@
 //!   applied campaigns once it is, where `raft-rs` forgets that it was told;
 //! - what is queued has a bound ([`Limits`]).
 use crate::{
-    Configuration, NodeId, Tally,
+    Configuration, ConfigurationError, NodeId, Tally,
     ahead::Early,
     catchup::{CatchUp, Staging, Stagings},
     error::{Dropped, Error, Result, StorageError},
@@ -330,6 +330,15 @@ pub struct Config {
     /// leader, whose heartbeat answers with where its log ends, and the mark narrows to that.
     /// Zero for none: such a mark then ends only as the log reaches it.
     pub incarnation: u64,
+    /// Whether this member is a non-electable witness voter: persists full Raft WAL entries and
+    /// participates in quorum voting, but never campaigns (`Raft::promotable` returns `false`),
+    /// never accepts leadership transfers, and skips user state-machine application at the
+    /// durable shell. Off by default.
+    pub witness: bool,
+    /// When enabled, refuses configuration changes that shrink voter count to an even quorum of
+    /// at least two voters (e.g. `3 -> 2` or `5 -> 4`) unless a replacement voter is promoted in
+    /// the same joint change. Off by default.
+    pub forbid_even_quorum_shrink: bool,
     /// What the election timeouts are drawn from.
     pub seed: u64,
     /// The bounds of what grows.
@@ -392,6 +401,8 @@ impl Config {
             lost: None,
             fates: None,
             incarnation: 0,
+            witness: false,
+            forbid_even_quorum_shrink: false,
             seed: id,
             limits,
             stated_members: None,
@@ -1400,7 +1411,10 @@ impl<S: Storage> Raft<S> {
     pub fn new(config: &Config, store: S) -> Result<Self> {
         config.validate()?;
         let initial = store.initial_state()?;
-        let configuration = Configuration::from_conf_state(&initial.configuration)?;
+        let mut configuration = Configuration::from_conf_state(&initial.configuration)?;
+        if config.witness {
+            let _ = configuration.set_witness(config.id, true)?;
+        }
         let conf_before = configuration.try_clone()?;
         let applied_conf = configuration.try_clone()?;
         let log = Log::new(store, config.limits.unstable_entries)?;
@@ -1501,6 +1515,7 @@ impl<S: Storage> Raft<S> {
         raft.conf_before_at = applied;
         raft.conf_newest_at = applied;
         raft.refresh_configuration(applied.saturating_add(1))?;
+        raft.sync_self_witness()?;
         // What storage released the member knew committed by a classic quorum; the rest it
         // holds until it knows that of their indexes.
         raft.classic = initial.released.min(raft.log.committed());
@@ -1792,15 +1807,75 @@ impl<S: Storage> Raft<S> {
             held_term: self.held_commit.promise.term,
         }
     }
-    /// Whether this member may campaign: the newest configuration its log states names it a voter;
-    /// or that configuration's entry is not known committed and the one before names it a voter,
-    /// for the group may still need it until it is (Ongaro's thesis §4.2.2: a server "not part of
-    /// its own latest configuration should still start new elections, as it might still be needed
-    /// until the C_new entry is committed"). Its own vote counts only where it is a voter.
+    /// Whether this member may campaign: the newest configuration its log states names it a voter
+    /// (and not a witness); or that configuration's entry is not known committed and the one
+    /// before names it a voter, for the group may still need it until it is (Ongaro's thesis
+    /// §4.2.2: a server "not part of its own latest configuration should still start new
+    /// elections, as it might still be needed until the C_new entry is committed"). Its own vote
+    /// counts only where it is a voter.
     pub fn promotable(&self) -> bool {
         let id = self.id;
+        if self.is_witness(id) {
+            return false;
+        }
         self.tracker.configuration().votes(id)
             || (self.log.committed() < self.conf_newest_at && self.conf_before.votes(id))
+    }
+    /// Whether `member` is a non-electable witness voter in this member's view.
+    pub fn is_witness(&self, member: NodeId) -> bool {
+        (member == self.id && self.config.witness)
+            || self.tracker.configuration().is_witness(member)
+    }
+    /// Marks or clears `member` as a non-electable witness voter across this member's tracked
+    /// configurations. Marking this member itself also updates [`Config::witness`] and steps down
+    /// to follower if it was campaigning or leading.
+    pub fn set_witness(&mut self, member: NodeId, witness: bool) -> Result<()> {
+        if member == 0 {
+            return Err(Error::Configuration(ConfigurationError::ZeroMember));
+        }
+        if member == self.id {
+            self.config.witness = witness;
+        }
+        let _ = self.tracker.set_witness(member, witness)?;
+        let _ = self.conf_before.set_witness(member, witness)?;
+        let _ = self.applied_conf.set_witness(member, witness)?;
+        if witness && self.lead_transferee == Some(member) {
+            self.lead_transferee = None;
+        }
+        if member == self.id && witness && self.state != StateRole::Follower {
+            let term = self.term;
+            self.become_follower(term, 0)?;
+        }
+        self.settle_priority();
+        Ok(())
+    }
+    /// Keeps `self.id` marked as a witness whenever `Config::witness` is set and `self.id` votes.
+    fn sync_self_witness(&mut self) -> Result<()> {
+        if !self.config.witness {
+            return Ok(());
+        }
+        let id = self.id;
+        let _ = self.tracker.set_witness(id, true)?;
+        let _ = self.conf_before.set_witness(id, true)?;
+        let _ = self.applied_conf.set_witness(id, true)?;
+        Ok(())
+    }
+    /// Whether `plan` violates [`Config::forbid_even_quorum_shrink`] against the current
+    /// configuration. Leaving a joint configuration is always allowed.
+    pub(crate) fn forbids_conf_change(&self, plan: &Plan) -> bool {
+        if !self.config.forbid_even_quorum_shrink {
+            return false;
+        }
+        let current = self.tracker.configuration();
+        if current.is_joint() || plan.stated == 0 {
+            return false;
+        }
+        plan.apply(current).is_ok_and(|changed| {
+            Configuration::is_even_quorum_shrink(
+                current.voters().len(),
+                changed.configuration.voters().len(),
+            )
+        })
     }
     /// Whether a change may be in the log and not applied.
     pub fn has_pending_conf(&self) -> bool {
@@ -2594,7 +2669,10 @@ impl<S: Storage> Raft<S> {
         let id = self.id;
         let configuration = self.tracker.configuration();
         let trusted_heir = self.tracker.iter().any(|(member, _)| {
-            member != id && configuration.votes(member) && !self.suspects(member)
+            member != id
+                && configuration.votes(member)
+                && !configuration.is_witness(member)
+                && !self.suspects(member)
         });
         let watch = self.watch_mut()?;
         if watch.order == Arm::Off {
@@ -2667,7 +2745,10 @@ impl<S: Storage> Raft<S> {
             self.tracker
                 .iter()
                 .filter(|(member, _)| {
-                    *member != self.id && configuration.votes(*member) && !self.stops(*member)
+                    *member != self.id
+                        && configuration.votes(*member)
+                        && !configuration.is_witness(*member)
+                        && !self.stops(*member)
                 })
                 .map(|(member, progress)| {
                     (
@@ -3591,7 +3672,8 @@ impl<S: Storage> Raft<S> {
         } else {
             self.priority_in_force
         };
-        let ranked = transfer || ahead || priority <= priority_of(message);
+        let ranked =
+            transfer || ahead || self.is_witness(self.id) || priority <= priority_of(message);
         let current = message.log_term > last_term
             || (message.log_term == last_term && message.index >= last_index);
         if can_vote && ranked && current {
@@ -3699,6 +3781,9 @@ impl<S: Storage> Raft<S> {
                 Ok(Some(plan)) => plan,
                 Err(_) => return Err(Error::ProposalDropped(Dropped::Malformed)),
             };
+            if self.forbids_conf_change(&plan) {
+                return Err(Error::Settings("a shrink to an even quorum is forbidden"));
+            }
             let joint = self.tracker.configuration().is_joint();
             let leaves = plan.stated == 0;
             // A change past the members a configuration of the group names
@@ -3897,16 +3982,20 @@ impl<S: Storage> Raft<S> {
         progress.recent_active = true;
         progress.update_committed(message.commit);
         let paused = progress.is_paused();
-        if !progress.maybe_update(message.index) {
+        let installed =
+            progress.state == ProgressState::Snapshot && message.index >= progress.pending_snapshot;
+        if !progress.maybe_update(message.index) && !installed {
             return Ok(());
         }
         match progress.state {
             ProgressState::Probe => progress.become_replicate(),
-            ProgressState::Snapshot => {
-                if progress.is_snapshot_caught_up() {
-                    progress.become_probe();
-                }
+            ProgressState::Snapshot if installed => {
+                // The receiver confirmed installation, even if the transport
+                // never reports success. The next send follows the image.
+                progress.pending_request_snapshot = 0;
+                progress.become_probe();
             }
+            ProgressState::Snapshot => {}
             ProgressState::Replicate => progress.inflights.free_to(message.index),
         }
         self.note_progress(message.from)?;
@@ -4055,7 +4144,10 @@ impl<S: Storage> Raft<S> {
     }
     fn handle_transfer_leader(&mut self, message: &Message) -> Result<()> {
         let target = message.from;
-        if self.tracker.get(target).is_none() || !self.tracker.configuration().votes(target) {
+        if self.tracker.get(target).is_none()
+            || !self.tracker.configuration().votes(target)
+            || self.is_witness(target)
+        {
             return Ok(());
         }
         if self.lead_transferee == Some(target) {
@@ -4674,8 +4766,9 @@ impl<S: Storage> Raft<S> {
             .as_ref()
             .and_then(|metadata| metadata.conf_state.as_ref())
             .ok_or(Error::Violation("a snapshot without its configuration"))?;
-        let configuration = Configuration::from_conf_state(stated)
+        let mut configuration = Configuration::from_conf_state(stated)
             .map_err(|_| Error::Violation("a snapshot whose configuration is none"))?;
+        self.preserve_witnesses(&mut configuration)?;
         // A snapshot that does not name this member is taken all the same: a server processes
         // what a leader of its term sends without consulting its configuration (Ongaro's thesis
         // §4.1). A member a change in the log adds is counted from that entry on, and the snapshot
@@ -4791,6 +4884,7 @@ impl<S: Storage> Raft<S> {
             self.tracker.apply(configuration, &renewed, last)?;
             changed = true;
         }
+        self.sync_self_witness()?;
         if changed {
             if self.state == StateRole::Leader {
                 self.note_term_change()?;
@@ -4848,11 +4942,21 @@ impl<S: Storage> Raft<S> {
                 self.confirm_reads(&context)?;
             }
         }
-        if self
-            .lead_transferee
-            .is_some_and(|target| !self.tracker.configuration().votes(target))
-        {
+        if self.lead_transferee.is_some_and(|target| {
+            !self.tracker.configuration().votes(target) || self.is_witness(target)
+        }) {
             self.lead_transferee = None;
+        }
+        Ok(())
+    }
+    /// Carries existing witness marks onto `configuration` for IDs that remain voters across
+    /// [`Raft::restore`].
+    fn preserve_witnesses(&self, configuration: &mut Configuration) -> Result<()> {
+        for &witness in self.tracker.configuration().witnesses() {
+            let _ = configuration.set_witness(witness, true)?;
+        }
+        if self.config.witness {
+            let _ = configuration.set_witness(self.id, true)?;
         }
         Ok(())
     }
@@ -4868,7 +4972,9 @@ impl<S: Storage> Raft<S> {
                 .tracker
                 .iter()
                 .filter(|(member, progress)| {
-                    configuration.votes(*member) && progress.matched == last
+                    configuration.votes(*member)
+                        && !configuration.is_witness(*member)
+                        && progress.matched == last
                 })
                 .map(|(member, _)| member)
                 .next();
@@ -4888,7 +4994,10 @@ impl<S: Storage> Raft<S> {
     /// told. The member counts by the newest change its log holds from the moment it holds it
     /// (`Raft::refresh_configuration`); applying changes nothing it counts by.
     pub fn apply_conf_change(&mut self, plan: &Plan) -> Result<ConfState> {
-        let changed = plan.apply(&self.applied_conf)?;
+        let mut changed = plan.apply(&self.applied_conf)?;
+        if self.config.witness {
+            let _ = changed.configuration.set_witness(self.id, true)?;
+        }
         let stated = changed.configuration.to_conf_state()?;
         self.applied_conf = changed.configuration;
         Ok(stated)

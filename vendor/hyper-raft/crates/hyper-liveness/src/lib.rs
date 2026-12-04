@@ -86,12 +86,14 @@
 
 mod bound;
 mod codec;
+pub mod group;
 mod pair;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub use codec::{Echo, Heartbeat, KIND, MAX_BYTES, VERSION, is_liveness};
+pub use group::{GroupChange, GroupHealth, GroupId, GroupRefusal, GroupState};
 use hyper_timing::{
     Arrivals, Configuration, Detector, ExchangeRtt, Exposure, FlushTail, Flushes, Lateness,
     LinkEstimator, Trust,
@@ -186,6 +188,16 @@ pub enum Write {
     Log,
     /// The write [`Output::flush`] asked for.
     Liveness,
+}
+
+/// Independent evidence that a peer is still reachable or making progress while its direct
+/// node-pair heartbeat stream is delayed ([`Liveness::note_corroboration`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CorroborationKind {
+    /// A third-party path (for example SWIM indirect probing) confirmed the peer is reachable.
+    IndirectReachable,
+    /// The peer reported bounded forward progress while busy (for example an extension witness).
+    BusyProgress,
 }
 
 /// A suspicion of a peer: who, when, and the bound it kept.
@@ -828,6 +840,39 @@ impl Liveness {
         Ok(())
     }
 
+    /// Notes independent corroboration (`kind`) at `now_ns` (nanoseconds on the caller's monotonic
+    /// clock, matching [`poll`](Self::poll) and [`reachable`](Self::reachable)) that `peer` is
+    /// still reachable or making progress while its direct heartbeat stream is delayed.
+    ///
+    /// Opt-in and strictly bounded by one measured suspicion margin (`α`) past the pair's current
+    /// freshness point: repeated corroborations cannot delay suspicion past `point + α`, so a
+    /// truly dead or permanently partitioned peer still expires. Never revives an already-stopped
+    /// or already-suspected peer, allocates nothing, and never suppresses unilateral
+    /// [`Change::DiskSlow`] detection.
+    pub fn note_corroboration(
+        &mut self,
+        peer: PeerId,
+        now_ns: u64,
+        kind: CorroborationKind,
+    ) -> Result<(), Refusal> {
+        if peer == self.local {
+            return Err(Refusal::FromSelf);
+        }
+        let pair = self.pairs.get_mut(&peer).ok_or(Refusal::UnknownPeer)?;
+        if pair.corroborate(now_ns, kind) {
+            self.next_wake = self.wake_after(self.last_poll_ns.unwrap_or(0));
+            if self.asked.is_some_and(|at| now_ns < at) {
+                self.asked = self.next_wake;
+            }
+        }
+        Ok(())
+    }
+
+    /// Active corroboration holding `peer`'s current freshness point (`(until_ns, kind)`), if any.
+    pub fn corroboration(&self, peer: PeerId) -> Option<(u64, CorroborationKind)> {
+        self.pairs.get(&peer).and_then(Pair::corroboration)
+    }
+
     /// The expected time from a suspicion of `peer` to a new leader, `T_E`, which its detector is
     /// configured to charge each election (`hyper_timing::Costs::election`): the election law's
     /// span over the groups whose leader that node is (the mean over them minimizes their summed
@@ -1249,6 +1294,16 @@ impl Liveness {
             .map(|pair| pair.trust_at(&local, self.judged_ns))
     }
 
+    /// The local incarnation, or the incarnation from the last accepted heartbeat of `peer`.
+    /// An attached peer from which no heartbeat has arrived has no observed incarnation.
+    pub fn observed_run(&self, peer: PeerId) -> Option<u64> {
+        if peer == self.local {
+            Some(self.run)
+        } else {
+            self.pairs.get(&peer).and_then(Pair::observed_run)
+        }
+    }
+
     /// Whether `peer`'s run announced its stop and no heartbeat of its next run has come
     /// ([`Change::Stopped`]): what an owner tells a core it gives the peer anew
     /// (`RawNode::stopped`).
@@ -1307,5 +1362,436 @@ impl Liveness {
     /// owner keeps to start its next run from (`hyper_timing::Exposure::of`).
     pub fn history(&self) -> Exposure {
         self.exposure
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Sink {
+        beats: Vec<(PeerId, Vec<u8>)>,
+        changes: Vec<Change>,
+        flushes: usize,
+    }
+
+    impl Output for Sink {
+        fn heartbeat(&mut self, peer: PeerId, message: &[u8]) {
+            self.beats.push((peer, message.to_vec()));
+        }
+        fn flush(&mut self) {
+            self.flushes += 1;
+        }
+        fn change(&mut self, change: Change) {
+            self.changes.push(change);
+        }
+    }
+
+    fn emit_beat(sender: &mut Liveness, now_ns: u64) -> Vec<u8> {
+        let mut sink = Sink::default();
+        sender.poll(now_ns, &mut sink);
+        if sink.beats.is_empty() && sink.flushes > 0 {
+            let done_ns = now_ns + 100_000;
+            sender.on_durable(Write::Liveness, now_ns, done_ns);
+            sender.poll(done_ns, &mut sink);
+        }
+        assert_eq!(sink.beats.len(), 1);
+        sink.beats.remove(0).1
+    }
+
+    fn node(local: PeerId, run: u64) -> Liveness {
+        let mut liveness = Liveness::new(Settings {
+            local,
+            run,
+            max_peers: 8,
+            history: Exposure::new(),
+            resolution: Duration::from_nanos(1),
+        })
+        .unwrap();
+        liveness.on_durable(Write::Log, 1_000, 2_000);
+        liveness
+    }
+
+    /// `Liveness::observed_run` reports the local run for self, `None` for unattached or unheard
+    /// peers, and tracks the latest accepted peer incarnation across restarts (ignoring stale runs).
+    #[test]
+    fn observed_run_tracks_local_and_accepted_peer_incarnations() {
+        let mut a = node(1, 10);
+        assert_eq!(a.observed_run(1), Some(10));
+        assert_eq!(a.observed_run(2), None, "unattached peer");
+
+        a.attach(2).unwrap();
+        assert_eq!(a.observed_run(2), None, "attached but unheard");
+
+        // Measure `a`'s timer granularity once so incoming heartbeats are accepted.
+        let _ = emit_beat(&mut a, 1_000_000);
+        let wake = a.wake().expect("next heartbeat wake scheduled");
+        a.on_wait(wake, wake + 100);
+        assert!(a.granularity().is_some());
+
+        let mut sink = Sink::default();
+
+        // Peer 2 sends a heartbeat from run 42.
+        let mut b = node(2, 42);
+        b.attach(1).unwrap();
+        let beat_42 = emit_beat(&mut b, 10_000_000);
+
+        a.on_heartbeat(2, &beat_42, 10_500_000, &mut sink).unwrap();
+        assert_eq!(a.observed_run(2), Some(42));
+
+        // Peer 2 restarts on run 43 and sends a heartbeat; observed_run advances.
+        let mut b_new = node(2, 43);
+        b_new.attach(1).unwrap();
+        let beat_43 = emit_beat(&mut b_new, 20_000_000);
+
+        a.on_heartbeat(2, &beat_43, 20_500_000, &mut sink).unwrap();
+        assert_eq!(a.observed_run(2), Some(43));
+
+        // A stale heartbeat from run 42 is refused and does not regress observed_run.
+        assert_eq!(
+            a.on_heartbeat(2, &beat_42, 21_000_000, &mut sink),
+            Err(Refusal::Stale)
+        );
+        assert_eq!(a.observed_run(2), Some(43));
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// Builds two nodes `(a, b)` sharing `groups` consensus groups and runs their heartbeat
+    /// exchange until `a` has a configured NFD-E detector for `b` (`Trust::Trusted`).
+    fn configured_pair(groups: u32, apart: bool) -> (Liveness, Liveness, u64) {
+        let mut history = Exposure::new();
+        history.on_exposure(Duration::from_secs(3_600));
+        let make = |local: PeerId| {
+            let mut liveness = Liveness::new(Settings {
+                local,
+                run: 1,
+                max_peers: 8,
+                history,
+                resolution: Duration::from_nanos(1),
+            })
+            .unwrap();
+            liveness.set_disk_apart(apart);
+            liveness.on_durable(Write::Log, 1_000, 101_000);
+            liveness
+        };
+        let mut a = make(1);
+        let mut b = make(2);
+        for _ in 0..groups {
+            a.attach(2).unwrap();
+            b.attach(1).unwrap();
+        }
+        a.set_election(2, Duration::from_millis(5)).unwrap();
+        b.set_election(1, Duration::from_millis(5)).unwrap();
+
+        let mut now = MS;
+        let mut sink_a = Sink::default();
+        let mut sink_b = Sink::default();
+        // Drive until `a` has configured its own detector for `b` (or at least 120 exchanges).
+        for step in 0..400u64 {
+            let wake_a = a.wake();
+            let wake_b = b.wake();
+            let next = [wake_a, wake_b]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(now)
+                .max(now);
+            if let Some(w) = wake_a
+                && next >= w
+            {
+                a.on_wait(w, next + 50_000);
+            }
+            if let Some(w) = wake_b
+                && next >= w
+            {
+                b.on_wait(w, next + 50_000);
+            }
+            now = next + 50_000;
+            // Keep durable proofs fresh on both nodes with small jitter so variance > 0.
+            let flush = 100_000 + (step % 5) * 10_000;
+            a.on_durable(Write::Log, now, now + flush);
+            b.on_durable(Write::Log, now, now + flush);
+            now += flush;
+
+            sink_a.beats.clear();
+            sink_a.flushes = 0;
+            sink_b.beats.clear();
+            sink_b.flushes = 0;
+            a.poll(now, &mut sink_a);
+            b.poll(now, &mut sink_b);
+            if sink_a.flushes > 0 {
+                a.on_durable(Write::Liveness, now, now + flush);
+                a.poll(now + flush, &mut sink_a);
+            }
+            if sink_b.flushes > 0 {
+                b.on_durable(Write::Liveness, now, now + flush);
+                b.poll(now + flush, &mut sink_b);
+            }
+            let rtt = 200_000 + (step % 7) * 20_000;
+            for (_, msg) in sink_a.beats.drain(..) {
+                let _ = b.on_heartbeat(1, &msg, now + rtt, &mut Sink::default());
+            }
+            for (_, msg) in sink_b.beats.drain(..) {
+                let _ = a.on_heartbeat(2, &msg, now + rtt, &mut Sink::default());
+            }
+            now += rtt;
+            if a.configuration(2).is_some() && matches!(a.trust(2), Some(Trust::Trusted { .. })) {
+                return (a, b, now);
+            }
+        }
+        panic!("pair did not configure: {:?}", a.report(2));
+    }
+
+    /// `Liveness::note_corroboration` prevents asymmetric false suspicion when third-party SWIM
+    /// corroborates the peer during a transient direct drop, yet stays strictly bounded by one
+    /// measured suspicion margin (`point + α`) so a truly dead peer still expires.
+    #[test]
+    fn note_corroboration_prevents_asymmetric_false_suspicion_and_stays_bounded() {
+        let (mut a, mut b, now) = configured_pair(1, false);
+        assert_eq!(
+            a.note_corroboration(1, now, CorroborationKind::IndirectReachable),
+            Err(Refusal::FromSelf)
+        );
+        assert_eq!(
+            a.note_corroboration(99, now, CorroborationKind::IndirectReachable),
+            Err(Refusal::UnknownPeer)
+        );
+
+        let config = a.configuration(2).expect("configured");
+        let margin_ns = u64::try_from(config.current.margin.as_nanos()).unwrap();
+        assert!(margin_ns > 0);
+        let Trust::Trusted { until_ns: point } = a.trust(2).unwrap() else {
+            panic!("expected trusted peer");
+        };
+        assert!(point > now);
+
+        // Asymmetric drop: direct heartbeats from `b` pause, while third-party SWIM corroborates
+        // `b` shortly before `point`.
+        let corrob_at = point.saturating_sub(margin_ns / 4);
+        a.note_corroboration(2, corrob_at, CorroborationKind::IndirectReachable)
+            .unwrap();
+        let (held_until, kind) = a.corroboration(2).expect("corroboration active");
+        assert_eq!(kind, CorroborationKind::IndirectReachable);
+        assert!(held_until > point, "extended past original freshness point");
+        assert!(
+            held_until <= point + margin_ns,
+            "strictly bounded by one measured suspicion margin"
+        );
+        assert_eq!(
+            a.trust(2),
+            Some(Trust::Trusted {
+                until_ns: held_until
+            })
+        );
+
+        // Polling at the original freshness point `point` does NOT suspect `b`.
+        let mut sink = Sink::default();
+        a.on_durable(Write::Log, point - 1_000, point);
+        a.poll(point, &mut sink);
+        assert!(
+            sink.changes
+                .iter()
+                .all(|c| !matches!(c, Change::Suspected(_))),
+            "asymmetric false suspicion prevented: {:?}",
+            sink.changes
+        );
+        assert_eq!(a.report(2).unwrap().suspicions, 0);
+
+        // Direct path heals before `held_until`: `b` delivers a fresh heartbeat and corroboration
+        // clears with zero suspicions.
+        let heal_at = point + (held_until - point) / 2;
+        b.on_durable(Write::Log, heal_at - 10_000, heal_at - 5_000);
+        let beat = emit_beat(&mut b, heal_at - 4_000);
+        a.on_heartbeat(2, &beat, heal_at, &mut sink).unwrap();
+        assert_eq!(
+            a.corroboration(2),
+            None,
+            "cleared on fresh direct heartbeat"
+        );
+        assert_eq!(a.report(2).unwrap().suspicions, 0);
+
+        // Now simulate a truly dead peer: even with repeated `BusyProgress` corroborations,
+        // suspicion cannot be pushed past `new_point + margin_ns`.
+        let Trust::Trusted {
+            until_ns: new_point,
+        } = a.trust(2).unwrap()
+        else {
+            panic!("expected trusted after direct recovery");
+        };
+        let new_margin_ns =
+            u64::try_from(a.configuration(2).unwrap().current.margin.as_nanos()).unwrap();
+        let ceiling = new_point + new_margin_ns;
+        for step in 1..=8u64 {
+            let t = new_point + (new_margin_ns * step) / 8;
+            a.note_corroboration(2, t, CorroborationKind::BusyProgress)
+                .unwrap();
+            if let Some((until, _)) = a.corroboration(2) {
+                assert!(
+                    until <= ceiling,
+                    "corroboration must never exceed point + margin: {until} > {ceiling}"
+                );
+            }
+        }
+        // Keep local durability fresh so local-health stall cannot hold the point.
+        a.on_durable(Write::Log, ceiling, ceiling + 1_000);
+        sink.changes.clear();
+        a.poll(ceiling + 1_000, &mut sink);
+        assert!(
+            sink.changes
+                .iter()
+                .any(|c| matches!(c, Change::Suspected(s) if s.peer == 2)),
+            "dead peer still expires at bounded ceiling: {:?}",
+            sink.changes
+        );
+        assert_eq!(a.trust(2), Some(Trust::Suspected));
+        // Further corroboration never revives an already-suspected peer.
+        a.note_corroboration(2, ceiling + 2_000, CorroborationKind::IndirectReachable)
+            .unwrap();
+        assert_eq!(a.trust(2), Some(Trust::Suspected));
+    }
+
+    /// Corroboration never masks unilateral `DiskSlow` detection: in disk-apart mode a peer whose
+    /// disk stalls still triggers `Change::DiskSlow` and `disk_slow(peer) == Some(true)` even while
+    /// corroborated with `IndirectReachable` and `BusyProgress`.
+    #[test]
+    fn note_corroboration_never_masks_unilateral_disk_slow() {
+        let (mut a, mut b, mut now) = configured_pair(1, true);
+        let Trust::Trusted { until_ns: point } = a.trust(2).unwrap() else {
+            panic!("expected trusted peer");
+        };
+        // Corroborate `b` first.
+        a.note_corroboration(
+            2,
+            point.saturating_sub(1_000),
+            CorroborationKind::IndirectReachable,
+        )
+        .unwrap();
+        assert!(a.corroboration(2).is_some());
+
+        // `b`'s disk stalls: first poll `b` once so its `widest_freshness` reflects its
+        // configured pair, then submit a pending write and advance past `flush_tail.max(freshness)`
+        // so `b.own_disk_slow()` fires.
+        let mut sink_b = Sink::default();
+        b.poll(now, &mut sink_b);
+        sink_b.beats.clear();
+        b.on_pending(Some(now));
+        let stall_ns = b
+            .flush_tail()
+            .unwrap()
+            .max(b.report(1).unwrap().freshness.unwrap())
+            .as_nanos() as u64
+            + 5 * MS;
+        now += stall_ns;
+        b.poll(now, &mut sink_b);
+        assert!(b.own_disk_slow(), "b detects its own slow disk");
+        let slow_beat = sink_b
+            .beats
+            .pop()
+            .expect("disk-apart heartbeat emitted while disk is slow")
+            .1;
+
+        // `a` receives `b`'s heartbeat (with `disk_slow == true`) and MUST emit `Change::DiskSlow`.
+        let mut sink_a = Sink::default();
+        a.on_heartbeat(2, &slow_beat, now + 100_000, &mut sink_a)
+            .unwrap();
+        assert!(
+            sink_a
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::DiskSlow { peer: 2, .. })),
+            "DiskSlow must fire despite prior corroboration: {:?}",
+            sink_a.changes
+        );
+        assert_eq!(a.disk_slow(2), Some(true));
+
+        // Subsequent corroboration calls NEVER clear or suppress `DiskSlow`.
+        let Trust::Trusted {
+            until_ns: next_point,
+        } = a.trust(2).unwrap()
+        else {
+            panic!("process stays trusted in disk-apart mode");
+        };
+        a.note_corroboration(
+            2,
+            next_point.saturating_sub(1_000),
+            CorroborationKind::BusyProgress,
+        )
+        .unwrap();
+        assert_eq!(
+            a.disk_slow(2),
+            Some(true),
+            "BusyProgress corroboration must not mask DiskSlow"
+        );
+        a.note_corroboration(
+            2,
+            next_point.saturating_sub(500),
+            CorroborationKind::IndirectReachable,
+        )
+        .unwrap();
+        assert_eq!(
+            a.disk_slow(2),
+            Some(true),
+            "IndirectReachable corroboration must not mask DiskSlow"
+        );
+    }
+
+    /// Calling `note_corroboration` before the previously asked wake expires updates `self.asked`
+    /// alongside `self.next_wake`, so waking on time for the deferred deadline never falsely
+    /// inflates `latest_wake`.
+    #[test]
+    fn note_corroboration_before_asked_wake_does_not_inflate_latest_wake() {
+        let (mut a, mut b, mut now) = configured_pair(1, false);
+        // Record baseline lateness before corroboration.
+        let mut sink = Sink::default();
+        a.poll(now, &mut sink);
+        let baseline_late = a.latest_wake(now);
+
+        let Trust::Trusted { until_ns: point } = a.trust(2).unwrap() else {
+            panic!("expected Trusted peer 2");
+        };
+        let old_wake = a.wake().expect("expected scheduled wake");
+        assert!(old_wake > now);
+
+        // Keep `b` silent so `a`'s earliest wake is governed by peer 2's freshness / corroboration
+        // (and disable periodic sending wake interference by ensuring we pick the corroboration
+        // moment strictly before `old_wake`).
+        let _ = &mut b;
+        // Advance to just before `point` while keeping polls on time, so the sole next wake
+        // approaching is peer 2's suspicion deadline `point`.
+        while let Some(w) = a.wake() {
+            if w >= point {
+                break;
+            }
+            now = w;
+            a.on_durable(Write::Log, now.saturating_sub(50_000), now);
+            a.poll(now, &mut sink);
+        }
+        let asked_before = a.wake().expect("suspicion wake scheduled");
+        assert_eq!(asked_before, point);
+        let late_before = a.latest_wake(now);
+        assert_eq!(late_before, baseline_late);
+
+        // Corroborate strictly before `asked_before` (`corrob_at < asked_before`): wake defers
+        // past `point` to `new_wake`, and `self.asked` moves with it.
+        let corrob_at = asked_before.saturating_sub(1_000);
+        assert!(corrob_at >= now && corrob_at < asked_before);
+        a.note_corroboration(2, corrob_at, CorroborationKind::IndirectReachable)
+            .unwrap();
+        let deferred_wake = a.wake().expect("deferred wake scheduled");
+        assert!(
+            deferred_wake > asked_before,
+            "corroboration must defer wake past old deadline ({deferred_wake} <= {asked_before})"
+        );
+
+        // Waking right on time at `deferred_wake` must NOT inflate `latest_wake` by
+        // `deferred_wake - asked_before`.
+        a.poll(deferred_wake, &mut sink);
+        assert_eq!(
+            a.latest_wake(deferred_wake),
+            late_before,
+            "on-time poll at deferred corroboration wake must not inflate latest_wake"
+        );
     }
 }

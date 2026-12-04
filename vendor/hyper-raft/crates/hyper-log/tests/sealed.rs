@@ -671,3 +671,76 @@ fn a_sealed_entry_changed_with_its_crcs_recomputed_is_tampering() {
         refused.error
     );
 }
+
+/// Mid-file sealed-log MAC failure MUST strictly fail closed (`LogError::Tampered`) even when
+/// opened via `Log::open_quarantining_with` (no sibling group may reopen past an unauthenticated
+/// shared frame).
+#[test]
+fn open_quarantining_fails_closed_on_mid_file_sealed_mac_failure() {
+    let cfg = config(16, 8);
+    let log = Log::create_sealed(sim(703), cfg, ID, keys(1, 2)).unwrap();
+    log.write(
+        1,
+        Update {
+            entries: Some(entries(1, &[1])),
+            hard_state: Some(HardState {
+                term: 1,
+                vote: 1,
+                commit: 1,
+                held: None,
+            }),
+            ..Update::default()
+        },
+    )
+    .unwrap();
+    log.write(
+        2,
+        Update {
+            entries: Some(entries(1, &[2])),
+            hard_state: Some(HardState {
+                term: 2,
+                vote: 2,
+                commit: 1,
+                held: None,
+            }),
+            ..Update::default()
+        },
+    )
+    .unwrap();
+    let file = log.close().unwrap();
+    let bytes = bytes_of(&file);
+    let first = AREA as usize + BLOCK;
+    let empty = FrameHeader::decode(&bytes[first..]).unwrap();
+    let align = Alignment::new(BLOCK).unwrap();
+    let mid_at = first + align.up(empty.frame_len().unwrap()).unwrap();
+    let mid_hdr = FrameHeader::decode(&bytes[mid_at..]).unwrap();
+    let mac_offset = mid_at + mid_hdr.mac_at().unwrap();
+    let padded = align.up(mid_hdr.frame_len().unwrap()).unwrap();
+    let mut tampered = AlignedBuf::zeroed(padded, align).unwrap();
+    tampered.set_len(padded).unwrap();
+    tampered
+        .as_mut_slice()
+        .copy_from_slice(&bytes[mid_at..mid_at + padded]);
+    // Flip a byte inside the mid-file frame's MAC (outer CRC still holds, MAC fails).
+    tampered.as_mut_slice()[mac_offset - mid_at] ^= 0xff;
+    file.write_all_at(tampered.as_slice(), mid_at as u64)
+        .unwrap();
+    file.sync_data().unwrap();
+
+    let refused = Log::open_quarantining_with(
+        file,
+        cfg,
+        ID,
+        hyper_log::With {
+            sealing: Some(keys(1, 2)),
+            growth: None,
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(refused.error, LogError::Tampered(_)),
+        "expected Tampered, got {:?}",
+        refused.error
+    );
+}

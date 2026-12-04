@@ -66,6 +66,17 @@ pub use election::{
     Ballot, ElectionPriority, ElectionTimer, ElectionTiming, FollowerStep, PathEstimate,
     REPAIR_ROUND_TRIPS, election_delay, inflight_window, quorum_priority,
 };
+pub mod backoff;
+pub use backoff::{decorrelated_jitter, jitter_retry_after, spread};
+pub mod retry_budget;
+pub use retry_budget::{
+    BreakerRefusal, BreakerState, CircuitBreaker, CircuitBreakerConfig, CircuitBreakerError,
+    RetryBudget, RetryBudgetConfig, RetryBudgetError, RetryRefusal,
+};
+pub mod fail_slow;
+pub use fail_slow::{
+    FailSlowConfig, FailSlowError, FailSlowGrade, FailSlowGrader, FailSlowSummary,
+};
 
 use std::time::Duration;
 

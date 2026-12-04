@@ -69,6 +69,23 @@ pub trait StateMachine {
     /// makes it durable before returning: the log's start moves to `at` only after (I8).
     fn install(&mut self, image: &[u8], at: Point, configuration: &ConfState) -> Result<(), Fatal>;
 
+    /// Persists metadata (`at` and `configuration`) for a witness replica without applying
+    /// user-data payloads or installing a state-machine image, making [`StateMachine::durable`]
+    /// report `at` and [`StateMachine::configuration`] report `configuration` on reopen.
+    ///
+    /// Called on a witness before advancing the WAL's start (on `MsgSnapshot` install or
+    /// [`crate::Replica::compact`]) so reopen never loads a stale `ConfState`. The default returns
+    /// an error so a witness fails safely rather than silently losing membership state.
+    fn install_configuration(
+        &mut self,
+        _at: Point,
+        _configuration: &ConfState,
+    ) -> Result<(), Fatal> {
+        Err(Fatal(
+            "witness state machine does not implement install_configuration",
+        ))
+    }
+
     /// Makes everything applied durable, so that the log may be compacted behind it.
     fn persist(&mut self) -> Result<(), Fatal>;
 }

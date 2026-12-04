@@ -71,6 +71,9 @@ pub struct Configuration {
     /// Whether the leader leaves the joint configuration by itself once it
     /// has committed it.
     auto_leave: bool,
+    /// Voters marked as non-electable witnesses (subset of `voters ∪ outgoing`).
+    /// Tracked purely additively so `ConfState` and the wire format stay unchanged.
+    witnesses: Vec<NodeId>,
 }
 
 fn sorted(mut members: Vec<NodeId>) -> Vec<NodeId> {
@@ -128,6 +131,7 @@ impl Configuration {
             learners: sorted(learners),
             learners_next: sorted(learners_next),
             auto_leave,
+            witnesses: Vec::new(),
         };
         configuration.validate()?;
         Ok(configuration)
@@ -139,6 +143,7 @@ impl Configuration {
             learners: copy(&self.learners)?,
             learners_next: copy(&self.learners_next)?,
             auto_leave: self.auto_leave,
+            witnesses: copy(&self.witnesses)?,
         })
     }
     /// Whether the sets form a configuration: no zero, no member named
@@ -152,6 +157,7 @@ impl Configuration {
             &self.outgoing,
             &self.learners,
             &self.learners_next,
+            &self.witnesses,
         ];
         if sets.iter().any(|set| set.first() == Some(&0)) {
             return Err(ConfigurationError::ZeroMember);
@@ -162,6 +168,10 @@ impl Configuration {
         if self.voters.is_empty() {
             return Err(ConfigurationError::NoVoter);
         }
+        self.validate_roles()
+    }
+    /// Role-disjointness checks split out of [`Configuration::validate`].
+    fn validate_roles(&self) -> Result<(), ConfigurationError> {
         // A learner never votes, in either half.
         if self
             .learners
@@ -177,6 +187,10 @@ impl Configuration {
                 || holds(&self.voters, *next)
                 || holds(&self.learners, *next)
         }) {
+            return Err(ConfigurationError::Overlap);
+        }
+        // A witness is always a voter in at least one half.
+        if self.witnesses.iter().any(|witness| !self.votes(*witness)) {
             return Err(ConfigurationError::Overlap);
         }
         if self.outgoing.is_empty() && (!self.learners_next.is_empty() || self.auto_leave) {
@@ -221,6 +235,51 @@ impl Configuration {
     /// Whether `member` votes or learns.
     pub fn contains(&self, member: NodeId) -> bool {
         self.votes(member) || self.learns(member)
+    }
+    /// Voters marked as non-electable witnesses, in order.
+    pub fn witnesses(&self) -> &[NodeId] {
+        &self.witnesses
+    }
+    /// Whether `member` is a voter marked as a non-electable witness.
+    pub fn is_witness(&self, member: NodeId) -> bool {
+        holds(&self.witnesses, member)
+    }
+    /// Marks or clears `member` as a non-electable witness voter.
+    ///
+    /// Witness marks apply only to voters (`self.votes(member)`). Setting `witness == true` for a
+    /// non-voter leaves the configuration unchanged and returns `Ok(false)`.
+    pub fn set_witness(
+        &mut self,
+        member: NodeId,
+        witness: bool,
+    ) -> Result<bool, ConfigurationError> {
+        if member == 0 {
+            return Err(ConfigurationError::ZeroMember);
+        }
+        if witness {
+            if !self.votes(member) {
+                return Ok(false);
+            }
+            insert(&mut self.witnesses, member)?;
+            Ok(true)
+        } else {
+            let had = holds(&self.witnesses, member);
+            remove(&mut self.witnesses, member);
+            Ok(had)
+        }
+    }
+    /// Whether shrinking voter count from `before_voters` to `after_voters` lands on an even
+    /// quorum of at least two voters (e.g. `3 -> 2` or `5 -> 4`), which reduces fault tolerance
+    /// without gaining availability.
+    pub const fn is_even_quorum_shrink(before_voters: usize, after_voters: usize) -> bool {
+        after_voters < before_voters && after_voters >= 2 && after_voters.is_multiple_of(2)
+    }
+    /// Retains witness marks only for IDs that remain voters in this configuration.
+    fn retain_witnesses(&mut self) {
+        let voters = &self.voters;
+        let outgoing = &self.outgoing;
+        self.witnesses
+            .retain(|member| holds(voters, *member) || holds(outgoing, *member));
     }
     /// Every member once, in order: whom a leader replicates to.
     pub fn members(&self) -> impl Iterator<Item = NodeId> + '_ {
@@ -326,6 +385,7 @@ impl Configuration {
         if moved > 1 {
             return Err(ConfigurationError::NotSimple);
         }
+        next.retain_witnesses();
         next.validate()?;
         Ok(Changed {
             configuration: next,
@@ -346,6 +406,7 @@ impl Configuration {
         next.outgoing = copy(&self.voters)?;
         let renewed = next.changes(changes)?;
         next.auto_leave = auto_leave;
+        next.retain_witnesses();
         next.validate()?;
         Ok(Changed {
             configuration: next,
@@ -364,6 +425,7 @@ impl Configuration {
         next.learners_next.clear();
         next.outgoing.clear();
         next.auto_leave = false;
+        next.retain_witnesses();
         next.validate()?;
         Ok(next)
     }
@@ -568,5 +630,67 @@ mod tests {
             Configuration::from_parts(vec![1], vec![], vec![], vec![2], false),
             Err(ConfigurationError::Overlap)
         );
+    }
+
+    #[test]
+    fn witness_marks_survive_simple_and_joint_changes_while_member_votes() {
+        let mut conf = of(&[1, 2, 3], &[4]);
+        assert_eq!(
+            conf.set_witness(0, true),
+            Err(ConfigurationError::ZeroMember)
+        );
+        // Learner cannot be marked witness.
+        assert_eq!(conf.set_witness(4, true), Ok(false));
+        assert!(!conf.is_witness(4));
+        // Voter 3 marked as witness.
+        assert_eq!(conf.set_witness(3, true), Ok(true));
+        assert!(conf.is_witness(3));
+        assert_eq!(conf.witnesses(), &[3]);
+
+        // Simple promotion of learner 4 preserves witness mark on 3.
+        let promoted = conf.simple(&[Change::AddVoter(4)]).unwrap().configuration;
+        assert!(promoted.is_witness(3));
+        assert_eq!(promoted.witnesses(), &[3]);
+
+        // Joint replacement removing voter 2 and adding 5 preserves witness mark on 3 across
+        // enter_joint and leave_joint.
+        let joint = conf
+            .enter_joint(true, &[Change::Remove(2), Change::AddVoter(4)])
+            .unwrap()
+            .configuration;
+        assert!(joint.is_witness(3));
+        let left = joint.leave_joint().unwrap();
+        assert!(left.is_witness(3));
+        assert_eq!(left.witnesses(), &[3]);
+
+        // Removing or demoting witness 3 drops its witness mark once it no longer votes.
+        let removed = conf.simple(&[Change::Remove(3)]).unwrap().configuration;
+        assert!(!removed.is_witness(3));
+        assert!(removed.witnesses().is_empty());
+
+        let joint_demote = conf
+            .enter_joint(false, &[Change::AddLearner(3)])
+            .unwrap()
+            .configuration;
+        // Still votes in outgoing half during joint consensus.
+        assert!(joint_demote.is_witness(3));
+        let left_demote = joint_demote.leave_joint().unwrap();
+        assert!(!left_demote.is_witness(3));
+        assert!(left_demote.witnesses().is_empty());
+    }
+
+    #[test]
+    fn even_quorum_shrink_detects_cliff_transitions() {
+        assert!(Configuration::is_even_quorum_shrink(3, 2));
+        assert!(Configuration::is_even_quorum_shrink(5, 4));
+        assert!(Configuration::is_even_quorum_shrink(5, 2));
+        assert!(Configuration::is_even_quorum_shrink(4, 2));
+        // Growing, keeping odd quorum, or shrinking to 1 are allowed.
+        assert!(!Configuration::is_even_quorum_shrink(3, 4));
+        assert!(!Configuration::is_even_quorum_shrink(4, 3));
+        assert!(!Configuration::is_even_quorum_shrink(3, 3));
+        assert!(!Configuration::is_even_quorum_shrink(5, 3));
+        assert!(!Configuration::is_even_quorum_shrink(3, 1));
+        assert!(!Configuration::is_even_quorum_shrink(2, 1));
     }
 }

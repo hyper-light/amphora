@@ -38,7 +38,7 @@
 //! (`docs/transport.md` §4aa).
 
 use std::future::{Future, poll_fn};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -99,11 +99,22 @@ const SEGMENTS_A_TRANSMIT: usize = 64;
 /// endpoint makes is sent past it.
 struct Held {
     to: SocketAddr,
+    /// The local address it leaves from: the one its peer reached the endpoint at
+    /// ([`Transmit::src_ip`](hyper_transport::Transmit), from [`Arrival::to`](hyper_rt::udp::Arrival)).
+    from: Option<IpAddr>,
     bytes: Vec<u8>,
     /// The bytes of it sent.
     done: usize,
     /// Each datagram's size but the last's.
     segment: usize,
+}
+
+/// Where a turn hands out an event its receives made: after the turn's sends ([`Driver::poll_event`]),
+/// or before them, the caller to make them ([`Driver::poll_received`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandOut {
+    AfterSends,
+    BeforeSends,
 }
 
 /// The kernel's account of a queue, as hyper-transport takes it.
@@ -547,28 +558,67 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
     /// [`Driver::event`] as a poll: an event already queued goes at once; otherwise each turn takes what
     /// arrived, fires the timers due, sends, and hands out the next event, or arms the socket's readiness
     /// and the timer and parks.
+    ///
+    /// **Reads before timers.** A timer fires only at a clock read before a drain that took every
+    /// datagram queued by then: each turn reads the clock, takes the readiness that fired (arming
+    /// none), drains to that reading, and fires what is due at it only where every socket's drain
+    /// was whole ([`Taken::whole`](hyper_rt::udp::Taken)). A driver whose task was held still (its
+    /// process stopped or swapped out, its host paused) so reads what its peers sent during the hold
+    /// before it judges their connections idle: before, its first turn fired their idle timers with
+    /// what fired during the hold not yet taken (found by mantle: a node held 4 s by `SIGSTOP` timed
+    /// out a client whose frames sat in its socket). A drain cut at its bound on calls leaves its
+    /// socket for the next turn, and the timers wait for that turn's clock; at the poll's last turn
+    /// they are judged whatever the drain left, so a peer that outruns every drain delays them at
+    /// most one poll and never starves them. Datagrams taken in the drain are told at their reads,
+    /// after the reading the timers are judged at; the turn sends at a reading after both.
     pub fn poll_event(&mut self, context: &mut Context<'_>) -> Poll<Result<Event<C>, RtError>> {
+        self.turns(context, HandOut::AfterSends)
+    }
+
+    /// The endpoint's next event, a turn's handed out before that turn's sends, which the caller then
+    /// owes ([`Driver::poll_received`]). Cancel-safe.
+    pub async fn received(&mut self) -> Result<Event<C>, RtError> {
+        poll_fn(|context| self.poll_received(context)).await
+    }
+
+    /// [`Driver::poll_event`] with a turn's events handed out before its sends: each turn takes what
+    /// arrived and fires the timers due, and an event that made goes at once, the turn's sends not yet
+    /// made; a turn that made none sends, and hands out an event its sends made or arms and parks, as
+    /// `poll_event`'s does. For an owner that passes what comes in onward (to another thread) and would
+    /// not have it wait for the turn's sends.
+    ///
+    /// The caller owes those sends: what the turn's receives and timers have the endpoint transmit, the
+    /// acknowledgements due, retransmissions and probes, data a window or the congestion window let go,
+    /// a handshake's next flight. It makes them with [`Driver::flush`] once it has taken the turn's
+    /// events (`endpoint().poll_event()` until none), before it awaits anything else. Until then none
+    /// of them leaves: each moment held is added to the peer's round-trip samples of the packets they
+    /// acknowledge (its smoothed round trip and probe timeout grow, and a hold past that timeout has it
+    /// probe and send again), the peer's congestion window, which these acknowledgements clock, stops
+    /// growing, and this endpoint's own retransmissions wait. A caller that polls again instead has
+    /// them sent only at a turn that makes no event: under a steady stream of events, never.
+    pub fn poll_received(&mut self, context: &mut Context<'_>) -> Poll<Result<Event<C>, RtError>> {
+        self.turns(context, HandOut::BeforeSends)
+    }
+
+    /// The turns of [`Driver::poll_event`] and [`Driver::poll_received`], which differ only in where a
+    /// turn hands out an event its receives made (`hand_out`).
+    fn turns(
+        &mut self,
+        context: &mut Context<'_>,
+        hand_out: HandOut,
+    ) -> Poll<Result<Event<C>, RtError>> {
         if let Some(event) = self.endpoint.poll_event() {
             return Poll::Ready(Ok(event));
         }
-        for _ in 0..TURNS {
-            if let Err(error) = self.reconcile() {
-                return Poll::Ready(Err(error));
-            }
-            if let Err(error) = self.drain() {
-                return Poll::Ready(Err(error));
-            }
-            let now = match self.now() {
+        for turn in 0..TURNS {
+            let now = match self.receive(context, turn.saturating_add(1) == TURNS) {
                 Ok(now) => now,
                 Err(error) => return Poll::Ready(Err(error)),
             };
-            if self.endpoint.poll_timeout().is_some_and(|due| due <= now) {
-                self.endpoint.handle_timeout(now);
-            }
-            // A connection established in this turn's receives has its socket, and its path's
-            // ceiling, before its first transmission: its first MTU probe is never past the path.
-            if let Err(error) = self.reconcile() {
-                return Poll::Ready(Err(error));
+            if hand_out == HandOut::BeforeSends
+                && let Some(event) = self.endpoint.poll_event()
+            {
+                return Poll::Ready(Ok(event));
             }
             let more = self.send(now);
             if let Some(event) = self.endpoint.poll_event() {
@@ -595,6 +645,50 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
         self.yields = self.yields.saturating_add(1);
         context.waker().wake_by_ref();
         Poll::Pending
+    }
+
+    /// Takes the sockets' readiness that fired since the driver last looked, arming none: the
+    /// listener's wait if one is armed, and what fired of the peers' group. A turn takes it before
+    /// its drain, so what arrived while the driver was not polled is read before its timers are
+    /// judged ([`Driver::poll_event`]); what is to be armed waits for the park.
+    fn take_ready(&mut self, context: &mut Context<'_>) -> Result<(), RtError> {
+        if !self.listener_ready
+            && let Some(readable) = self.readable.as_mut()
+            && let Poll::Ready(outcome) = Pin::new(readable).poll(context)
+        {
+            self.readable = None;
+            outcome?;
+            self.listener_ready = true;
+        }
+        self.take_fired()?;
+        Ok(())
+    }
+
+    /// A turn's receive half: the peers' sockets matched to the endpoint's connections, the clock
+    /// read, the readiness that fired taken (arming none), what arrived by that reading drained, the
+    /// timers due at it fired where every drain was whole or at the poll's `last` turn
+    /// ([`Driver::poll_event`]), and the sockets matched again. Now, for the turn's send half.
+    fn receive(&mut self, context: &mut Context<'_>, last: bool) -> Result<Instant, RtError> {
+        self.reconcile()?;
+        // The readiness is taken after the clock is read, so a socket a datagram reached by then is
+        // drained in this turn.
+        let cutoff = shard_now()?;
+        self.take_ready(context)?;
+        let whole = self.drain(cutoff)?;
+        let cutoff = self.instant(cutoff);
+        if (whole || last)
+            && self
+                .endpoint
+                .poll_timeout()
+                .is_some_and(|due| due <= cutoff)
+        {
+            self.endpoint.handle_timeout(cutoff);
+        }
+        let now = self.now()?;
+        // A connection established in this turn's receives has its socket, and its path's
+        // ceiling, before its first transmission: its first MTU probe is never past the path.
+        self.reconcile()?;
+        Ok(now)
     }
 
     /// Polls the sockets' readiness waits, arming them as needed; whether one fired. The listener's
@@ -917,15 +1011,16 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
     }
 
     /// Takes, from the listener and each peer socket that may hold datagrams, what was queued
-    /// when the drain began ([`Batched::receive_queued`]), what arrives meanwhile left for the next
-    /// turn: the turn then sends, the peers' credit among what it sends, after the backlog it found
-    /// and not after whatever more its peers kept sending, which a drain to empty had read first.
-    /// A socket left holding datagrams is drained at the next turn without awaiting readiness. At
-    /// most [`TURNS`] receive calls a socket.
-    fn drain(&mut self) -> Result<(), RtError> {
-        let began = shard_now()?;
+    /// when the drain `began` (the shard clock's reading; [`Batched::receive_queued`]), what arrives
+    /// meanwhile left for the next turn: the turn then sends, the peers' credit among what it sends,
+    /// after the backlog it found and not after whatever more its peers kept sending, which a drain
+    /// to empty had read first. A socket left holding datagrams is drained at the next turn without
+    /// awaiting readiness. At most [`TURNS`] receive calls a socket. Whether every socket's drain
+    /// was whole: took all that was queued when it began.
+    fn drain(&mut self, began: u64) -> Result<bool, RtError> {
+        let mut whole = true;
         if self.listener_ready {
-            let ended = Self::drain_measured(
+            let (ended, took) = Self::drain_measured(
                 &mut self.socket,
                 &mut self.ring,
                 &mut self.endpoint,
@@ -934,6 +1029,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
                 |endpoint| Some(endpoint.stream_bytes_received_shared()),
             )?;
             self.listener_ready = ended == Queued::More;
+            whole &= took;
             let (room, handshake) = self
                 .measure
                 .rooms(
@@ -956,7 +1052,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
                 continue;
             };
             let id = peer.peer;
-            let ended = Self::drain_measured(
+            let (ended, took) = Self::drain_measured(
                 &mut peer.socket,
                 &mut self.ring,
                 &mut self.endpoint,
@@ -965,6 +1061,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
                 |endpoint| endpoint.stream_bytes_received(id),
             )?;
             peer.ready = ended == Queued::More;
+            whole &= took;
             // Room for each reserved as its socket was made (`reserve_peer`).
             if peer.ready {
                 self.ready_peers.push(key);
@@ -984,7 +1081,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
         draining.clear();
         self.draining = draining;
         self.size_ring();
-        Ok(())
+        Ok(whole)
     }
 
     /// Takes from `socket` what was queued when the drain began, `began` the shard clock's reading
@@ -994,7 +1091,8 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
     /// it found with nothing behind it and left empty, the kernel's charge nothing after it, read
     /// that message's charge exactly before it: a sample, with the stream bytes it carried (the
     /// singleton rule; a datagram that came between the two reads shows as a second message, or as
-    /// a charge after). A drop the kernel tells forgets the samples.
+    /// a charge after). A drop the kernel tells forgets the samples. How it ended, and whether it
+    /// was whole ([`Taken::whole`](hyper_rt::udp::Taken)).
     fn drain_measured(
         socket: &mut Batched,
         ring: &mut Ring,
@@ -1002,7 +1100,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
         (began, (anchor_ns, anchor)): (u64, (u64, Instant)),
         measure: &mut SocketCharge,
         stream: impl Fn(&Endpoint<C, B, D>) -> Option<u64>,
-    ) -> Result<Queued, RtError> {
+    ) -> Result<(Queued, bool), RtError> {
         // The account is read only where the drain may sample what the measure still needs
         // (`SocketCharge::wants_before`): each read is a system call.
         let before = if measure.wants_before() {
@@ -1022,7 +1120,8 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
                     arrival.read_ns.saturating_sub(anchor_ns),
                 ))
                 .unwrap_or(anchor);
-            endpoint.handle_datagram(at, arrival.from, None, bytes);
+            // The address it reached: what an answer leaves from (a host with more than one).
+            endpoint.handle_datagram_to(at, arrival.from, arrival.to, None, bytes);
         })?;
         let consumed = match (stream_before, stream(endpoint)) {
             (Some(before), Some(after)) => after.saturating_sub(before),
@@ -1040,7 +1139,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
         let datagrams = u64::try_from(taken.datagrams).unwrap_or(u64::MAX);
         let bytes = u64::try_from(taken.bytes).unwrap_or(u64::MAX);
         measure.after(before, after, consumed, (datagrams, bytes), emptied);
-        Ok(ended)
+        Ok((ended, taken.whole))
     }
 
     /// Sends what the endpoint transmits, each transmit straight from the driver's buffer on its
@@ -1071,6 +1170,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
             datagrams = datagrams.saturating_add(outgoing.len().div_ceil(segment));
             let held = Held {
                 to: transmit.destination,
+                from: transmit.src_ip,
                 bytes: outgoing,
                 done: 0,
                 segment,
@@ -1088,9 +1188,9 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
     /// or the rest when the socket took no more.
     fn send_held(&mut self, mut held: Held) -> Option<Held> {
         let rest = held.bytes.get(held.done..).unwrap_or(&[]);
-        let sent = self
-            .socket_for(held.to)
-            .send_segments(held.to, rest, held.segment);
+        let sent =
+            self.socket_for(held.to)
+                .send_segments_from(held.to, held.from, rest, held.segment);
         held.done = held
             .done
             .saturating_add(sent.saturating_mul(held.segment))

@@ -49,6 +49,7 @@ mod progress;
 mod receive;
 mod restart;
 mod round;
+mod shed;
 mod state;
 mod tally;
 mod timing;
@@ -78,6 +79,7 @@ pub use progress::{LEAST_PROGRESS, Progress};
 pub use receive::RECEIVE_CHUNK;
 pub use restart::RestartKey;
 pub use round::{Round, RoundEnd};
+pub use shed::{LoadShedder, ShedDecision, ShedStats};
 pub use state::StateStats;
 pub use timing::spread;
 
