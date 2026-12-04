@@ -2848,7 +2848,13 @@ mod macos_kqueue {
                 if written >= target {
                     break;
                 }
-                let _ = self.shared.cq_wake.wait_since(seen)?;
+                if let Err(err) = self.shared.cq_wake.wait_since(seen) {
+                    self.drain_ready(out, &mut written);
+                    if written > 0 {
+                        return Ok(written);
+                    }
+                    return Err(err.into());
+                }
                 self.drain_ready(out, &mut written);
             }
             Ok(written)
@@ -2894,6 +2900,66 @@ mod macos_kqueue {
                 })
             );
             assert_eq!(wake.waiters.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn flush_and_wait_delivers_drained_completions_before_returning_wait_error() {
+            let config = IoRingConfig::for_host(4, 2, 1).expect("valid config");
+            let slabs = SlabBankRegistry::new(config.max_slab_banks, config.alignment_bytes, None)
+                .expect("slab registry");
+            let bank = slabs
+                .register_bank(config.alignment_bytes)
+                .expect("register bank");
+            let _ = slabs.begin_in_flight(bank).expect("begin op 1");
+            let _ = slabs.begin_in_flight(bank).expect("begin op 2");
+            let sq = SubmitSpsc::new(4).expect("sq");
+            let cq = CompletionSpsc::new(4).expect("cq");
+            let done_op = IoCompletion::ok(42, 4096);
+            assert!(cq.try_push(done_op, bank));
+
+            let shared = Arc::new(SharedWorkerState {
+                files: Vec::new().into_boxed_slice(),
+                slabs,
+                sq,
+                cq,
+                sq_wake: EventBellWake::new(),
+                cq_wake: KqueueUserWake {
+                    kq: -1,
+                    epoch: AtomicU64::new(0),
+                    waiters: AtomicUsize::new(0),
+                    triggers: AtomicU64::new(0),
+                    waits: AtomicU64::new(0),
+                },
+                sync_mode: config.sync_mode,
+                shutdown: AtomicBool::new(false),
+            });
+            let mut backend = MacOsRingBackend {
+                shared,
+                config,
+                worker: None,
+                in_flight: 2,
+                unflushed: 0,
+            };
+
+            let mut out = [IoCompletion::ok(0, 0); 4];
+            let first = backend.flush_and_wait(2, &mut out);
+            assert_eq!(first.expect("drained completion must not be dropped"), 1);
+            assert_eq!(out[0], done_op);
+
+            let expected_err = IoRingError::Os {
+                op: "kevent",
+                code: libc::EBADF,
+            }
+            .to_string();
+            let second = backend.flush_and_wait(1, &mut out);
+            assert!(
+                matches!(
+                    second,
+                    Err(LimboError::InternalError(ref msg)) if msg == &expected_err
+                ),
+                "expected kevent EBADF once no completions remain, got {second:?}"
+            );
+            backend.shared.slabs.end_in_flight(bank);
         }
     }
 }
@@ -3855,6 +3921,28 @@ mod windows_ioring {
         (ud.wrapping_shr(4), phase)
     }
 
+    const fn sq_has_room(sq_pending: u32, sq_capacity: u32, sq_needed: u32) -> bool {
+        if sq_capacity < sq_needed {
+            return false;
+        }
+        match sq_pending.checked_add(sq_needed) {
+            Some(total) => total <= sq_capacity,
+            None => false,
+        }
+    }
+
+    fn drain_ready_queue(ready: &mut VecDeque<IoCompletion>, out: &mut [IoCompletion]) -> usize {
+        let mut written = 0usize;
+        for slot in out.iter_mut() {
+            let Some(c) = ready.pop_front() else {
+                break;
+            };
+            *slot = c;
+            written = written.saturating_add(1);
+        }
+        written
+    }
+
     /// Windows 11 / Server 2022+ dynamically loaded `CreateIoRing` backend (`Item 6.2`).
     pub struct WindowsIoRingBackend {
         ring: HIORING,
@@ -3868,6 +3956,8 @@ mod windows_ioring {
         free_slots: Vec<usize>,
         ready: VecDeque<IoCompletion>,
         in_flight: u32,
+        sq_capacity: u32,
+        sq_pending: u32,
         lost: bool,
     }
 
@@ -3892,6 +3982,7 @@ mod windows_ioring {
                             let _ = Arc::into_raw(Arc::clone(&self.slabs));
                             break;
                         }
+                        self.sq_pending = self.sq_pending.saturating_sub(submitted);
                         self.drain_completions();
                     }
                 }
@@ -3928,7 +4019,11 @@ mod windows_ioring {
             let mut caps = IORING_CAPABILITIES::default();
             // SAFETY: `caps` is live writable output storage for `QueryIoRingCapabilities`.
             let cap_hr = unsafe { (api.query_capabilities)(&raw mut caps) };
-            if cap_hr < 0 || caps.MaxVersion < IORING_VERSION_3 {
+            if cap_hr < 0
+                || caps.MaxVersion < IORING_VERSION_3
+                || caps.MaxSubmissionQueueSize < 2
+                || caps.MaxCompletionQueueSize < 2
+            {
                 return Err(super::NativeOpenError::Fallback {
                     files,
                     failure: NativeProbeFailure::WindowsNotSupported,
@@ -3937,8 +4032,8 @@ mod windows_ioring {
             let sq_want = config
                 .queue_depth
                 .saturating_mul(2)
-                .min(caps.MaxSubmissionQueueSize.max(2));
-            let cq_want = sq_want.min(caps.MaxCompletionQueueSize.max(2));
+                .min(caps.MaxSubmissionQueueSize);
+            let cq_want = sq_want.min(caps.MaxCompletionQueueSize);
             let flags = IORING_CREATE_FLAGS {
                 Required: IORING_CREATE_REQUIRED_FLAGS_NONE,
                 Advisory: IORING_CREATE_ADVISORY_FLAGS_NONE,
@@ -3984,6 +4079,7 @@ mod windows_ioring {
 
             let raw_handles: Vec<HANDLE> = files.iter().map(|f| f.as_raw_handle()).collect();
             let mut files_registered = false;
+            let mut sq_pending = 0u32;
             if let Ok(count) = u32::try_from(raw_handles.len()) {
                 if count > 0 {
                     // SAFETY: `raw_handles` is valid for `count` handles and submitted/awaited
@@ -3997,11 +4093,13 @@ mod windows_ioring {
                         )
                     };
                     if reg_hr >= 0 {
+                        sq_pending = sq_pending.saturating_add(1);
                         let mut submitted = 0u32;
                         // SAFETY: Wait for the single registration CQE synchronously at open.
                         if unsafe { (api.submit_io_ring)(ring, 1, INFINITE, &raw mut submitted) }
                             >= 0
                         {
+                            sq_pending = sq_pending.saturating_sub(submitted);
                             let mut cqe = IORING_CQE::default();
                             // SAFETY: `cqe` is valid writable output storage.
                             if unsafe { (api.pop_completion)(ring, &raw mut cqe) } == S_OK
@@ -4049,6 +4147,8 @@ mod windows_ioring {
                 free_slots,
                 ready,
                 in_flight: 0,
+                sq_capacity: sq_want,
+                sq_pending,
                 lost: false,
             })
         }
@@ -4107,7 +4207,10 @@ mod windows_ioring {
         }
 
         fn try_refresh_registered_buffers_when_idle(&mut self) {
-            if !self.buffers_dirty || self.in_flight != 0 {
+            if !self.buffers_dirty
+                || self.in_flight != 0
+                || !sq_has_room(self.sq_pending, self.sq_capacity, 1)
+            {
                 return;
             }
             let count = self.slabs.bank_count();
@@ -4142,11 +4245,13 @@ mod windows_ioring {
                 )
             };
             if hr >= 0 {
+                self.sq_pending = self.sq_pending.saturating_add(1);
                 let mut submitted = 0u32;
                 // SAFETY: Synchronously wait for the single registration completion.
                 if unsafe { (self.api.submit_io_ring)(self.ring, 1, INFINITE, &raw mut submitted) }
                     >= 0
                 {
+                    self.sq_pending = self.sq_pending.saturating_sub(submitted);
                     let mut cqe = IORING_CQE::default();
                     // SAFETY: `cqe` is valid output storage.
                     if unsafe { (self.api.pop_completion)(self.ring, &raw mut cqe) } == S_OK
@@ -4273,6 +4378,7 @@ mod windows_ioring {
             validate_submission(self.files.len(), &self.slabs, file_off, dst)?;
             if self.pending_total()
                 >= usize::try_from(self.config.queue_depth).unwrap_or(usize::MAX)
+                || !sq_has_room(self.sq_pending, self.sq_capacity, 1)
             {
                 return Err(IoRingError::QueueFull {
                     capacity: self.config.queue_depth,
@@ -4322,6 +4428,7 @@ mod windows_ioring {
                 }
                 .into());
             }
+            self.sq_pending = self.sq_pending.saturating_add(1);
             if let Some(slot) = self.slots.get_mut(slot_idx) {
                 *slot = Some(WinOpSlot {
                     token,
@@ -4351,8 +4458,10 @@ mod windows_ioring {
             }
             self.try_refresh_registered_buffers_when_idle();
             validate_submission(self.files.len(), &self.slabs, file_off, src)?;
+            let sq_needed: u32 = if sync { 2 } else { 1 };
             if self.pending_total()
                 >= usize::try_from(self.config.queue_depth).unwrap_or(usize::MAX)
+                || !sq_has_room(self.sq_pending, self.sq_capacity, sq_needed)
             {
                 return Err(IoRingError::QueueFull {
                     capacity: self.config.queue_depth,
@@ -4403,6 +4512,7 @@ mod windows_ioring {
                 }
                 .into());
             }
+            self.sq_pending = self.sq_pending.saturating_add(1);
             if sync {
                 // SAFETY: `IOSQE_FLAGS_DRAIN_PRECEDING_OPS` orders flush strictly after write.
                 let f_hr = unsafe {
@@ -4417,14 +4527,17 @@ mod windows_ioring {
                     )
                 };
                 if f_hr < 0 {
-                    self.slabs.end_in_flight(src.buf_idx);
-                    self.free_slots.push(slot_idx);
+                    // The write SQE is already staged in the kernel SQ; keep its slot and slab
+                    // pinned and mark the ring lost so no later submit can execute or alias it.
+                    self.lost = true;
+                    let _ = Arc::into_raw(Arc::clone(&self.slabs));
                     return Err(IoRingError::Os {
                         op: "BuildIoRingFlushFile",
                         code: f_hr,
                     }
                     .into());
                 }
+                self.sq_pending = self.sq_pending.saturating_add(1);
             }
             if let Some(slot) = self.slots.get_mut(slot_idx) {
                 *slot = Some(WinOpSlot {
@@ -4445,6 +4558,10 @@ mod windows_ioring {
             out: &mut [IoCompletion],
         ) -> Result<usize> {
             if self.lost {
+                let written = drain_ready_queue(&mut self.ready, out);
+                if written > 0 || !self.ready.is_empty() {
+                    return Ok(written);
+                }
                 return Err(IoRingError::BackendLost {
                     reason: "windows ioring wait failed with in-flight buffers",
                 }
@@ -4456,7 +4573,7 @@ mod windows_ioring {
                 .saturating_add(usize::try_from(self.in_flight).unwrap_or(usize::MAX));
             let target = min_complete.min(out.len()).min(total_avail);
 
-            if self.in_flight > 0 {
+            if self.in_flight > 0 || self.sq_pending > 0 {
                 let wait_ops = if self.ready.len() >= target {
                     0u32
                 } else {
@@ -4470,12 +4587,17 @@ mod windows_ioring {
                 if hr < 0 {
                     self.lost = true;
                     let _ = Arc::into_raw(Arc::clone(&self.slabs));
+                    let written = drain_ready_queue(&mut self.ready, out);
+                    if written > 0 {
+                        return Ok(written);
+                    }
                     return Err(IoRingError::Os {
                         op: "SubmitIoRing",
                         code: hr,
                     }
                     .into());
                 }
+                self.sq_pending = self.sq_pending.saturating_sub(submitted);
                 self.drain_completions();
                 while self.ready.len() < target && self.in_flight > 0 {
                     // SAFETY: Wait event-driven for the next completion CQE.
@@ -4485,26 +4607,23 @@ mod windows_ioring {
                     if wait_hr < 0 {
                         self.lost = true;
                         let _ = Arc::into_raw(Arc::clone(&self.slabs));
+                        let written = drain_ready_queue(&mut self.ready, out);
+                        if written > 0 {
+                            return Ok(written);
+                        }
                         return Err(IoRingError::Os {
                             op: "SubmitIoRing",
                             code: wait_hr,
                         }
                         .into());
                     }
+                    self.sq_pending = self.sq_pending.saturating_sub(submitted);
                     self.drain_completions();
                 }
             }
             self.try_refresh_registered_buffers_when_idle();
 
-            let mut written = 0usize;
-            for slot in out.iter_mut() {
-                let Some(c) = self.ready.pop_front() else {
-                    break;
-                };
-                *slot = c;
-                written = written.saturating_add(1);
-            }
-            Ok(written)
+            Ok(drain_ready_queue(&mut self.ready, out))
         }
 
         fn register_slab_bank(&mut self, len: usize) -> Result<u16> {
@@ -4933,6 +5052,10 @@ mod windows_ioring {
             out: &mut [IoCompletion],
         ) -> Result<usize> {
             if self.lost {
+                let written = drain_ready_queue(&mut self.ready, out);
+                if written > 0 || !self.ready.is_empty() {
+                    return Ok(written);
+                }
                 return Err(IoRingError::BackendLost {
                     reason: "windows iocp wait failed with in-flight buffers",
                 }
@@ -4963,6 +5086,10 @@ mod windows_ioring {
                     let err = unsafe { GetLastError() };
                     self.lost = true;
                     self.leak_in_flight_dma();
+                    let written = drain_ready_queue(&mut self.ready, out);
+                    if written > 0 {
+                        return Ok(written);
+                    }
                     return Err(IoRingError::Os {
                         op: "GetQueuedCompletionStatus",
                         code: i32::from_ne_bytes(err.to_ne_bytes()),
@@ -5021,15 +5148,7 @@ mod windows_ioring {
                 self.ready.push_back(comp);
             }
 
-            let mut written = 0usize;
-            for slot in out.iter_mut() {
-                let Some(c) = self.ready.pop_front() else {
-                    break;
-                };
-                *slot = c;
-                written = written.saturating_add(1);
-            }
-            Ok(written)
+            Ok(drain_ready_queue(&mut self.ready, out))
         }
 
         fn register_slab_bank(&mut self, len: usize) -> Result<u16> {
@@ -5042,6 +5161,43 @@ mod windows_ioring {
 
         fn slab_registry(&self) -> &SlabBankRegistry {
             &self.slabs
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sq_has_room_guards_write_flush_pair_and_overflow() {
+            assert!(!sq_has_room(0, 0, 2));
+            assert!(!sq_has_room(0, 1, 2));
+            assert!(sq_has_room(0, 2, 2));
+            assert!(sq_has_room(6, 8, 2));
+            assert!(!sq_has_room(7, 8, 2));
+            assert!(sq_has_room(7, 8, 1));
+            assert!(!sq_has_room(8, 8, 1));
+            assert!(!sq_has_room(u32::MAX, u32::MAX, 1));
+            assert!(!sq_has_room(u32::MAX - 1, u32::MAX, 2));
+        }
+
+        #[test]
+        fn drain_ready_queue_preserves_fifo_order_and_respects_out_len() {
+            let mut ready = VecDeque::new();
+            ready.push_back(IoCompletion::ok(1, 512));
+            ready.push_back(IoCompletion::ok(2, 1024));
+            ready.push_back(IoCompletion::ok(3, 2048));
+
+            let mut out = [IoCompletion::ok(0, 0); 2];
+            assert_eq!(drain_ready_queue(&mut ready, &mut out), 2);
+            assert_eq!(out[0], IoCompletion::ok(1, 512));
+            assert_eq!(out[1], IoCompletion::ok(2, 1024));
+            assert_eq!(ready.len(), 1);
+
+            assert_eq!(drain_ready_queue(&mut ready, &mut out), 1);
+            assert_eq!(out[0], IoCompletion::ok(3, 2048));
+            assert!(ready.is_empty());
+            assert_eq!(drain_ready_queue(&mut ready, &mut out), 0);
         }
     }
 }

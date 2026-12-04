@@ -15,7 +15,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
 struct CountingAllocator;
@@ -106,6 +108,7 @@ fn decode_oracle_record(page: &[u8], expected_len: usize) -> Option<(u32, u64)> 
     Some((page_id, version))
 }
 
+#[cfg(target_os = "macos")]
 fn fill_pattern(buf: &mut [u8], tag: u64) {
     let mut x = tag | 1;
     for chunk in buf.chunks_mut(8) {
@@ -278,10 +281,10 @@ fn s6_2_1_seccomp_and_pre_win11_probe_failures_fall_back_cleanly_with_acid_durab
 
 /// S6.2.2 (Simulator): 10,000 deterministic crash-injection seeds sweeping every submission,
 /// pre-sync write, sync barrier, and completion-delivery boundary on a double-buffered CRC32C
-/// append-log + page-image protocol (`docs/CONCURRENCY_DESIGN_PT2.md` §6.2; real OS hard power-off
-/// durability is verified separately on target OS hardware/VM harnesses). Verifies 0 lost
-/// acknowledged commits and 0 corrupt pages, with non-vacuity checks proving torn writes, all 4
-/// fault stages, and all 3 FDP stream hints actually executed.
+/// append-log + page-image protocol (`docs/CONCURRENCY_DESIGN_PT2.md` §6.2; covers the
+/// deterministic simulator only — real OS hard power-off harnesses are not yet wired to
+/// `IoRingBackend`). Verifies 0 lost acknowledged commits and 0 corrupt pages, with non-vacuity
+/// checks proving torn writes, all 4 fault stages, and all 3 FDP stream hints actually executed.
 #[test]
 fn s6_2_2_simulator_crash_injection_10000_seeds_zero_lost_commits_zero_corrupt_pages() {
     // 4 logical sectors (2 KiB) per slot so every write spans multiple 512 B torn-write boundaries
@@ -1203,16 +1206,25 @@ fn ready_queue_backpressure_refuses_unbounded_growth_when_completions_uncollecte
         let flushed = backend.flush_and_wait(0, &mut []).unwrap();
         assert_eq!(flushed, 0, "{label}: empty out slice must return 0");
 
-        // Both write and read admission must still refuse while `in_flight + ready.len() == queue_depth`.
+        // Both write and read admission must still refuse with exact `QueueFull` while
+        // `in_flight + ready.len() == queue_depth`.
+        let expected_queue_full = IoRingError::QueueFull { capacity: 2 }.to_string();
+        let write_full =
+            backend.submit_write_and_sync(3, 1024, slice, WriteStreamHint::VirtualLogAppend, true);
         assert!(
-            backend
-                .submit_write_and_sync(3, 1024, slice, WriteStreamHint::VirtualLogAppend, true)
-                .is_err(),
-            "{label}: write must be refused while ready/in_flight occupy all queue_depth slots"
+            matches!(
+                write_full,
+                Err(LimboError::InternalError(ref msg)) if msg == &expected_queue_full
+            ),
+            "{label}: write must be refused with QueueFull while ready/in_flight occupy all queue_depth slots, got {write_full:?}"
         );
+        let read_full = backend.submit_read(4, 0, slice);
         assert!(
-            backend.submit_read(4, 0, slice).is_err(),
-            "{label}: read must be refused while ready/in_flight occupy all queue_depth slots"
+            matches!(
+                read_full,
+                Err(LimboError::InternalError(ref msg)) if msg == &expected_queue_full
+            ),
+            "{label}: read must be refused with QueueFull while ready/in_flight occupy all queue_depth slots, got {read_full:?}"
         );
 
         // Drain one completion; exactly one slot opens and the next op is admitted cleanly.
@@ -1221,9 +1233,13 @@ fn ready_queue_backpressure_refuses_unbounded_growth_when_completions_uncollecte
         assert!(one[0].is_ok());
 
         backend.submit_read(5, 0, slice).unwrap();
+        let read_full_again = backend.submit_read(6, 0, slice);
         assert!(
-            backend.submit_read(6, 0, slice).is_err(),
-            "{label}: queue must be full again after filling the freed slot"
+            matches!(
+                read_full_again,
+                Err(LimboError::InternalError(ref msg)) if msg == &expected_queue_full
+            ),
+            "{label}: queue must return QueueFull again after filling the freed slot, got {read_full_again:?}"
         );
 
         // Drain remaining 2 completions cleanly.
