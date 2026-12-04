@@ -7,9 +7,10 @@
 //! ([`CoreCoroScheduler::run`]) interleaves the ready probes: before a probe reads a resident frame
 //! it asks for the frame's first line ([`prefetch_read`]) and yields, so the line loads while the
 //! next ready probe runs. A page not in memory is a read handed to the backend's ring under a ring
-//! token, its probe parked until [`CoreCoroScheduler::complete_io`] reports that token. With one
-//! probe runnable there is nothing to hide its stalls behind, so the sweep runs it straight through
-//! with no prefetch and no dispatch (the design's §13.1, risk 1).
+//! token, its probe parked until [`CoreCoroScheduler::complete_io`] reports that token done or
+//! [`CoreCoroScheduler::fail_io`] reports it failed, which ends the probe with the ring's error and
+//! frees its slot. With one probe runnable there is nothing to hide its stalls behind, so the sweep
+//! runs it straight through with no prefetch and no dispatch (the design's §13.1, risk 1).
 //!
 //! The core is sans-IO: what a page holds, where its frame lives and how a read is issued belong to
 //! a [`CoroProbeBackend`] (the buffer pool and I/O ring in the engine, simulators in tests).
@@ -123,9 +124,10 @@ pub trait CoroProbeBackend {
         level: u8,
     ) -> Result<Inspected>;
 
-    /// Hands the read of page `page_id` to the ring under `ring_token`. Its completion is to be
-    /// reported once, by [`CoreCoroScheduler::complete_io`] with the same token; an `Err` means no
-    /// read was issued.
+    /// Hands the read of page `page_id` to the ring under `ring_token`. Its end is to be reported
+    /// once with the same token: by [`CoreCoroScheduler::complete_io`] when the read filled the
+    /// page, by [`CoreCoroScheduler::fail_io`] when the ring failed it; an `Err` means no read was
+    /// issued.
     fn submit_read(&mut self, page_id: u64, ring_token: u32) -> Result<()>;
 }
 
@@ -169,6 +171,28 @@ pub enum Completion {
     Resumed,
     /// The read belonged to a cancelled probe: its slot is free again.
     Drained,
+}
+
+/// What a failed ring completion did.
+#[derive(Debug)]
+pub enum FailedIo {
+    /// The probe waiting on the read ended with the ring's error; its slot is free again.
+    Failed(ProbeFailure),
+    /// The read belonged to a cancelled probe: its slot is free again.
+    Drained,
+}
+
+/// The slot a read is outstanding in, under the token the ring reports it by.
+enum Outstanding<R> {
+    /// A probe waits on the read to look page `page_id`, at level `level`, up again.
+    Waiting {
+        slot: usize,
+        request: R,
+        page_id: u64,
+        level: u8,
+    },
+    /// The read's probe was cancelled; the slot drains until the read ends.
+    Draining { slot: usize },
 }
 
 /// What cancelling a probe left behind.
@@ -383,6 +407,47 @@ impl<R: Copy> CoreCoroScheduler<R> {
     /// The ring reports the read issued under `ring_token` complete. A token no read is
     /// outstanding under (never issued, or reported already) is refused and changes nothing.
     pub fn complete_io(&mut self, ring_token: u32) -> Result<Completion> {
+        match self.outstanding(ring_token)? {
+            Outstanding::Waiting {
+                slot,
+                request,
+                page_id,
+                level,
+            } => {
+                self.place(
+                    slot,
+                    SlotState::Probing {
+                        request,
+                        step: ProbeStep::Descend { page_id, level },
+                    },
+                )?;
+                Ok(Completion::Resumed)
+            }
+            Outstanding::Draining { slot } => {
+                self.release(slot)?;
+                Ok(Completion::Drained)
+            }
+        }
+    }
+
+    /// The ring reports the read issued under `ring_token` failed with `error` (a completion
+    /// carrying an I/O error, or a ring lost with the read in it). The probe waiting on it ends
+    /// with `error` and its slot is freed, as a probe the backend refuses mid-step is; a cancelled
+    /// probe's draining slot is freed. A token no read is outstanding under (never issued, or
+    /// reported already) is refused and changes nothing.
+    pub fn fail_io(&mut self, ring_token: u32, error: LimboError) -> Result<FailedIo> {
+        match self.outstanding(ring_token)? {
+            Outstanding::Waiting { slot, .. } => Ok(FailedIo::Failed(self.fail(slot, error))),
+            Outstanding::Draining { slot } => {
+                self.release(slot)?;
+                Ok(FailedIo::Drained)
+            }
+        }
+    }
+
+    /// Where the read issued under `ring_token` is outstanding: its slot's index is the token's
+    /// low bits, and the slot must still hold that very token.
+    fn outstanding(&self, ring_token: u32) -> Result<Outstanding<R>> {
         let slot = index(ring_token.checked_rem(MASK_BITS).unwrap_or(MASK_BITS))?;
         match self.slots.get(slot).map(|held| held.state) {
             Some(SlotState::Probing {
@@ -393,19 +458,14 @@ impl<R: Copy> CoreCoroScheduler<R> {
                         page_id,
                         level,
                     },
-            }) if waited == ring_token => {
-                self.place(
-                    slot,
-                    SlotState::Probing {
-                        request,
-                        step: ProbeStep::Descend { page_id, level },
-                    },
-                )?;
-                Ok(Completion::Resumed)
-            }
+            }) if waited == ring_token => Ok(Outstanding::Waiting {
+                slot,
+                request,
+                page_id,
+                level,
+            }),
             Some(SlotState::DrainingCancelled { ring_token: waited }) if waited == ring_token => {
-                self.release(slot)?;
-                Ok(Completion::Drained)
+                Ok(Outstanding::Draining { slot })
             }
             Some(
                 SlotState::Free | SlotState::Probing { .. } | SlotState::DrainingCancelled { .. },
@@ -662,4 +722,195 @@ fn not_ready(slot: usize) -> LimboError {
     LimboError::InternalError(format!(
         "coroutine scheduler: slot {slot} was dispatched without a ready probe"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::machine_profile::DurabilityKind;
+
+    /// One core with a 64 KiB L2: room for every slot a mask holds.
+    fn machine() -> MachineProfile {
+        MachineProfile {
+            cores: 1,
+            os_page_bytes: 4096,
+            memory_limit_bytes: 1 << 30,
+            l1d_bytes: NonZeroUsize::new(64 * 1024),
+            l2_bytes: NonZeroUsize::new(64 * 1024),
+            large_page_bytes: None,
+            durability_kind: DurabilityKind::PosixFdatasync,
+        }
+    }
+
+    /// Every page is out of memory: each probe's first step hands a read to the ring.
+    #[derive(Default)]
+    struct ColdRing {
+        issued: Vec<(u64, u32)>,
+    }
+
+    impl CoroProbeBackend for ColdRing {
+        type Request = u64;
+
+        fn locate(&mut self, _page_id: u64) -> Result<Frame> {
+            Ok(Frame::Missing)
+        }
+
+        fn inspect(&mut self, _: &u64, _: u32, _: u64, _: u8) -> Result<Inspected> {
+            Ok(Inspected::Done { found: false })
+        }
+
+        fn submit_read(&mut self, page_id: u64, ring_token: u32) -> Result<()> {
+            self.issued.push((page_id, ring_token));
+            Ok(())
+        }
+    }
+
+    /// Parks one probe for `key` on the read of root page 7; its ticket and ring token.
+    fn parked(
+        sched: &mut CoreCoroScheduler<u64>,
+        ring: &mut ColdRing,
+        key: u64,
+    ) -> (ProbeTicket, u32) {
+        let ticket = sched.submit(key, 7, 0).unwrap();
+        let sweep = sched.run(ring, 8).unwrap();
+        assert_eq!(sweep.parked, 1);
+        let &(page, token) = ring.issued.last().unwrap();
+        assert_eq!(page, 7);
+        assert_eq!(
+            sched.step(ticket).unwrap(),
+            ProbeStep::WaitingIo {
+                ring_token: token,
+                page_id: 7,
+                level: 0
+            }
+        );
+        (ticket, token)
+    }
+
+    /// P2-6.1 review carryover (Phase 6 Item 6.1): a failed CQE ends its probe without leaking
+    /// its slot. Do: park a probe on a read, then report that read failed with an I/O error.
+    /// Expect: the probe's own ticket comes back with that error, every slot is vacant again and
+    /// the ticket is retired; the same token reported again, done or failed, is refused.
+    #[test]
+    fn fail_io_ends_the_waiting_probe_with_the_rings_error_and_frees_its_slot() {
+        let mut sched = CoreCoroScheduler::<u64>::new(&machine()).unwrap();
+        let mut ring = ColdRing::default();
+        let capacity = sched.capacity();
+        let (ticket, token) = parked(&mut sched, &mut ring, 42);
+        assert_eq!((sched.waiting(), sched.vacant()), (1, capacity - 1));
+
+        let outcome = sched
+            .fail_io(
+                token,
+                LimboError::CompletionError(crate::CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "pread",
+                )),
+            )
+            .unwrap();
+        let FailedIo::Failed(ProbeFailure {
+            ticket: failed,
+            error,
+        }) = outcome
+        else {
+            panic!("a waiting probe's failed read drained instead of failing it: {outcome:?}");
+        };
+        assert_eq!(failed, ticket);
+        assert!(matches!(
+            error,
+            LimboError::CompletionError(crate::CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "pread"
+            ))
+        ));
+        assert_eq!(sched.vacant(), capacity);
+        assert_eq!(
+            (sched.active_k(), sched.waiting(), sched.draining()),
+            (0, 0, 0)
+        );
+        assert!(matches!(
+            sched.step(ticket),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            sched.take(ticket),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            sched.complete_io(token),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            sched.fail_io(token, LimboError::Busy),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert_eq!(sched.vacant(), capacity);
+    }
+
+    /// Do: cancel a probe parked on a read, then report the read failed. Expect: the draining
+    /// slot is freed (`Drained`), not left holding the cancelled probe's read forever.
+    #[test]
+    fn fail_io_frees_a_cancelled_probes_draining_slot() {
+        let mut sched = CoreCoroScheduler::<u64>::new(&machine()).unwrap();
+        let mut ring = ColdRing::default();
+        let capacity = sched.capacity();
+        let (ticket, token) = parked(&mut sched, &mut ring, 5);
+        assert_eq!(
+            sched.cancel(ticket).unwrap(),
+            Cancelled::Draining { ring_token: token }
+        );
+        assert_eq!((sched.draining(), sched.vacant()), (1, capacity - 1));
+
+        let outcome = sched.fail_io(token, LimboError::Busy).unwrap();
+        assert!(matches!(outcome, FailedIo::Drained), "{outcome:?}");
+        assert_eq!((sched.draining(), sched.vacant()), (0, capacity));
+    }
+
+    /// Do: report a failure under a token no read was issued under, while one probe waits.
+    /// Expect: refused, and the waiting probe still waits on its own read, which then resumes it.
+    #[test]
+    fn fail_io_refuses_a_token_no_read_is_outstanding_under() {
+        let mut sched = CoreCoroScheduler::<u64>::new(&machine()).unwrap();
+        let mut ring = ColdRing::default();
+        let (ticket, token) = parked(&mut sched, &mut ring, 9);
+        let stranger = token.wrapping_add(1 << SLOT_BITS);
+
+        assert!(matches!(
+            sched.fail_io(stranger, LimboError::Busy),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert_eq!(sched.waiting(), 1);
+        assert_eq!(sched.complete_io(token).unwrap(), Completion::Resumed);
+        assert_eq!(
+            sched.step(ticket).unwrap(),
+            ProbeStep::Descend {
+                page_id: 7,
+                level: 0
+            }
+        );
+    }
+
+    /// Do: fail a probe's read, start a new probe (it takes the freed slot) and park it, then
+    /// report the failed read's token done. Expect: refused; the new probe still waits on its own
+    /// read and only its own token resumes it.
+    #[test]
+    fn a_failed_reads_token_never_resumes_the_probe_that_reuses_its_slot() {
+        let mut sched = CoreCoroScheduler::<u64>::new(&machine()).unwrap();
+        let mut ring = ColdRing::default();
+        let (first, old_token) = parked(&mut sched, &mut ring, 1);
+        assert!(matches!(
+            sched.fail_io(old_token, LimboError::Busy).unwrap(),
+            FailedIo::Failed(_)
+        ));
+
+        let (second, new_token) = parked(&mut sched, &mut ring, 2);
+        assert_eq!(second.slot(), first.slot());
+        assert_ne!(new_token, old_token);
+        assert!(matches!(
+            sched.complete_io(old_token),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert_eq!(sched.waiting(), 1);
+        assert_eq!(sched.complete_io(new_token).unwrap(), Completion::Resumed);
+    }
 }

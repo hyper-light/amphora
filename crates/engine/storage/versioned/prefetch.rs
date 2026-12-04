@@ -4,7 +4,11 @@
 //! while other probes run.
 //!
 //! CLAUDE.md §12 is to name this file: the hint is one instruction each architecture offers only
-//! through `asm!` or an `unsafe` intrinsic. Every other target compiles the hint to nothing.
+//! through `asm!` or an `unsafe` intrinsic. It is emitted only where that instruction's own
+//! requirement holds: a 64-bit `aarch64` address register for `PRFM` (an ILP32 target hands the
+//! template a 32-bit `w` register), and SSE enabled for `_mm_prefetch` (a target built without it,
+//! such as a soft-float kernel, may not run it). Miri runs no inline assembly or vendor
+//! intrinsic, and every other target compiles the hint to nothing.
 
 /// Asks the core to start loading the cache line holding `ptr` into L1 for a read.
 ///
@@ -12,15 +16,18 @@
 /// address (dangling, unmapped or null) is sound to pass.
 #[inline]
 pub fn prefetch_read(ptr: *const u8) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_pointer_width = "64", not(miri)))]
     prefetch_aarch64(ptr);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
     prefetch_x86_64(ptr);
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_pointer_width = "64", not(miri)),
+        all(target_arch = "x86_64", target_feature = "sse", not(miri))
+    )))]
     let _ = ptr;
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_pointer_width = "64", not(miri)))]
 #[inline]
 #[expect(
     unsafe_code,
@@ -40,7 +47,7 @@ fn prefetch_aarch64(ptr: *const u8) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
 #[inline]
 #[expect(
     unsafe_code,
@@ -49,8 +56,8 @@ fn prefetch_aarch64(ptr: *const u8) {
 fn prefetch_x86_64(ptr: *const u8) {
     let line = ptr.cast::<i8>();
     // SAFETY: PREFETCHT0 is a hint that doesn't affect program behaviour and raises no exception
-    // for any address (Intel SDM Vol. 2B, "PREFETCHh"); its one requirement, SSE, is in the x86_64
-    // baseline every x86_64 target enables.
+    // for any address (Intel SDM Vol. 2B, "PREFETCHh"); its one requirement, SSE, is enabled for
+    // this build: this function exists only under `target_feature = "sse"`.
     unsafe {
         core::arch::x86_64::_mm_prefetch(line, core::arch::x86_64::_MM_HINT_T0);
     }

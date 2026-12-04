@@ -378,6 +378,9 @@ pub enum NativeProbeFailure {
     WindowsProcMissing,
     /// Windows `CreateIoRing` returned `ERROR_NOT_SUPPORTED`, `E_NOTIMPL`, or unsupported version.
     WindowsNotSupported,
+    /// Windows `SubmitIoRing` failed, or took no entry, submitting the new ring's file
+    /// registration: the ring is closed rather than kept with that entry possibly queued.
+    WindowsRegistrationFailed,
     /// macOS `kqueue` `EVFILT_USER` setup failed.
     MacOsKqueueUnavailable,
 }
@@ -394,6 +397,9 @@ impl NativeProbeFailure {
                 "windows CreateIoRing missing from kernelbase.dll (pre-Win11)"
             }
             Self::WindowsNotSupported => "windows CreateIoRing returned ERROR_NOT_SUPPORTED",
+            Self::WindowsRegistrationFailed => {
+                "windows SubmitIoRing failed registering the new ring's files"
+            }
             Self::MacOsKqueueUnavailable => "macos kqueue EVFILT_USER unavailable",
         }
     }
@@ -988,6 +994,20 @@ enum QueuedOpKind {
     Write { hint: WriteStreamHint, sync: bool },
 }
 
+/// Moves the oldest ready completions into `out`, in the order they completed: as many as `out`
+/// holds, the rest left queued. Returns how many it moved.
+fn drain_ready_queue(ready: &mut VecDeque<IoCompletion>, out: &mut [IoCompletion]) -> usize {
+    let mut written = 0usize;
+    for slot in out.iter_mut() {
+        let Some(c) = ready.pop_front() else {
+            break;
+        };
+        *slot = c;
+        written = written.saturating_add(1);
+    }
+    written
+}
+
 fn io_err_to_ring(op: &'static str, err: &std::io::Error) -> IoRingError {
     if err.kind() == std::io::ErrorKind::WriteZero {
         return IoRingError::WriteZero;
@@ -1330,15 +1350,7 @@ impl IoRingBackend for PosixRingBackend {
             self.slabs.end_in_flight(op.slice.buf_idx);
             self.ready.push_back(completion);
         }
-        let mut written = 0usize;
-        for slot in out.iter_mut() {
-            let Some(c) = self.ready.pop_front() else {
-                break;
-            };
-            *slot = c;
-            written = written.saturating_add(1);
-        }
-        Ok(written)
+        Ok(drain_ready_queue(&mut self.ready, out))
     }
 
     fn register_slab_bank(&mut self, len: usize) -> Result<u16> {
@@ -1912,15 +1924,7 @@ impl IoRingBackend for SimulatedIoRing {
             self.wake.wake();
             completed_now = completed_now.saturating_add(1);
         }
-        let mut written = 0usize;
-        for slot in out.iter_mut() {
-            let Some(c) = self.ready.pop_front() else {
-                break;
-            };
-            *slot = c;
-            written = written.saturating_add(1);
-        }
-        Ok(written)
+        Ok(drain_ready_queue(&mut self.ready, out))
     }
 
     fn register_slab_bank(&mut self, len: usize) -> Result<u16> {
@@ -2970,8 +2974,9 @@ pub use macos_kqueue::{KqueueUserWake, MacOsRingBackend};
 #[cfg(all(target_os = "linux", feature = "io_uring"))]
 mod linux_uring {
     use super::{
-        validate_submission, BackendCapabilities, IoCompletion, IoRingBackend, IoRingConfig,
-        IoRingError, NativeProbeFailure, RegisteredSlice, SlabBankRegistry, WriteStreamHint,
+        drain_ready_queue, validate_submission, BackendCapabilities, IoCompletion, IoRingBackend,
+        IoRingConfig, IoRingError, NativeProbeFailure, RegisteredSlice, SlabBankRegistry,
+        WriteStreamHint,
     };
     use crate::error::LimboError;
     use crate::storage::versioned::memory;
@@ -3264,6 +3269,19 @@ mod linux_uring {
                 .unwrap_or(usize::MAX)
                 .saturating_add(self.ready.len())
         }
+
+        /// The ring is lost after `io_uring_enter` failed with operations still in it: an `Arc`
+        /// of the slabs is leaked so the kernel's DMA into them stays valid, and completions
+        /// already reaped go to `out` before the failure is reported, as on Windows.
+        fn lose(&mut self, out: &mut [IoCompletion], err: &std::io::Error) -> Result<usize> {
+            self.lost = true;
+            let _leaked = Box::leak(Box::new(Arc::clone(&self.slabs)));
+            let written = drain_ready_queue(&mut self.ready, out);
+            if written > 0 {
+                return Ok(written);
+            }
+            Err(super::io_err_to_ring("io_uring_enter", err).into())
+        }
     }
 
     impl IoRingBackend for LinuxUringBackend {
@@ -3508,6 +3526,10 @@ mod linux_uring {
             out: &mut [IoCompletion],
         ) -> Result<usize> {
             if self.lost {
+                let written = drain_ready_queue(&mut self.ready, out);
+                if written > 0 || !self.ready.is_empty() {
+                    return Ok(written);
+                }
                 return Err(IoRingError::BackendLost {
                     reason: "linux io_uring wait failed with in-flight buffers",
                 }
@@ -3529,12 +3551,7 @@ mod linux_uring {
                     match self.ring.submit_and_wait(want) {
                         Ok(_) => break,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            self.lost = true;
-                            // Leak an Arc handle so in-flight kernel DMA buffers remain valid.
-                            let _leaked = Box::leak(Box::new(Arc::clone(&self.slabs)));
-                            return Err(super::io_err_to_ring("io_uring_enter", &e).into());
-                        }
+                        Err(e) => return self.lose(out, &e),
                     }
                 }
                 self.drain_cq();
@@ -3542,24 +3559,12 @@ mod linux_uring {
                     match self.ring.submit_and_wait(1) {
                         Ok(_) => self.drain_cq(),
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            self.lost = true;
-                            let _leaked = Box::leak(Box::new(Arc::clone(&self.slabs)));
-                            return Err(super::io_err_to_ring("io_uring_enter", &e).into());
-                        }
+                        Err(e) => return self.lose(out, &e),
                     }
                 }
             }
 
-            let mut written = 0usize;
-            for slot in out.iter_mut() {
-                let Some(c) = self.ready.pop_front() else {
-                    break;
-                };
-                *slot = c;
-                written = written.saturating_add(1);
-            }
-            Ok(written)
+            Ok(drain_ready_queue(&mut self.ready, out))
         }
 
         fn register_slab_bank(&mut self, len: usize) -> Result<u16> {
@@ -3628,9 +3633,9 @@ pub use linux_uring::LinuxUringBackend;
 #[cfg(target_os = "windows")]
 mod windows_ioring {
     use super::{
-        validate_submission, BackendCapabilities, IoCompletion, IoRingBackend, IoRingConfig,
-        IoRingError, NativeProbeFailure, PosixRingBackend, RegisteredSlice, SlabBankRegistry,
-        SyncMode, WriteStreamHint,
+        drain_ready_queue, validate_submission, BackendCapabilities, IoCompletion, IoRingBackend,
+        IoRingConfig, IoRingError, NativeProbeFailure, PosixRingBackend, RegisteredSlice,
+        SlabBankRegistry, SyncMode, WriteStreamHint,
     };
     use crate::error::LimboError;
     use crate::storage::versioned::memory;
@@ -3931,18 +3936,6 @@ mod windows_ioring {
         }
     }
 
-    fn drain_ready_queue(ready: &mut VecDeque<IoCompletion>, out: &mut [IoCompletion]) -> usize {
-        let mut written = 0usize;
-        for slot in out.iter_mut() {
-            let Some(c) = ready.pop_front() else {
-                break;
-            };
-            *slot = c;
-            written = written.saturating_add(1);
-        }
-        written
-    }
-
     /// Windows 11 / Server 2022+ dynamically loaded `CreateIoRing` backend (`Item 6.2`).
     pub struct WindowsIoRingBackend {
         ring: HIORING,
@@ -4096,17 +4089,26 @@ mod windows_ioring {
                         sq_pending = sq_pending.saturating_add(1);
                         let mut submitted = 0u32;
                         // SAFETY: Wait for the single registration CQE synchronously at open.
-                        if unsafe { (api.submit_io_ring)(ring, 1, INFINITE, &raw mut submitted) }
-                            >= 0
+                        let submit_hr =
+                            unsafe { (api.submit_io_ring)(ring, 1, INFINITE, &raw mut submitted) };
+                        if submit_hr < 0 || submitted == 0 {
+                            // The registration entry may still sit in the queue pointing at
+                            // `raw_handles`, which drops on return: closing the ring discards it
+                            // before any later submit could hand it to the kernel.
+                            // SAFETY: `ring` was created above and is held by nothing else.
+                            let _ = unsafe { (api.close_io_ring)(ring) };
+                            return Err(super::NativeOpenError::Fallback {
+                                files,
+                                failure: NativeProbeFailure::WindowsRegistrationFailed,
+                            });
+                        }
+                        sq_pending = sq_pending.saturating_sub(submitted);
+                        let mut cqe = IORING_CQE::default();
+                        // SAFETY: `cqe` is valid writable output storage.
+                        if unsafe { (api.pop_completion)(ring, &raw mut cqe) } == S_OK
+                            && cqe.ResultCode >= 0
                         {
-                            sq_pending = sq_pending.saturating_sub(submitted);
-                            let mut cqe = IORING_CQE::default();
-                            // SAFETY: `cqe` is valid writable output storage.
-                            if unsafe { (api.pop_completion)(ring, &raw mut cqe) } == S_OK
-                                && cqe.ResultCode >= 0
-                            {
-                                files_registered = true;
-                            }
+                            files_registered = true;
                         }
                     }
                 }
@@ -4206,8 +4208,13 @@ mod windows_ioring {
             }
         }
 
+        /// Replaces the kernel's registered-buffer table with every bank, once no operation is in
+        /// flight. A registration entry `SubmitIoRing` didn't take may still sit in the queue
+        /// pointing at `infos`, which drops on return: the ring is then closed and lost, so no
+        /// later submit can hand that entry to the kernel.
         fn try_refresh_registered_buffers_when_idle(&mut self) {
-            if !self.buffers_dirty
+            if self.lost
+                || !self.buffers_dirty
                 || self.in_flight != 0
                 || !sq_has_room(self.sq_pending, self.sq_capacity, 1)
             {
@@ -4248,20 +4255,28 @@ mod windows_ioring {
                 self.sq_pending = self.sq_pending.saturating_add(1);
                 let mut submitted = 0u32;
                 // SAFETY: Synchronously wait for the single registration completion.
-                if unsafe { (self.api.submit_io_ring)(self.ring, 1, INFINITE, &raw mut submitted) }
-                    >= 0
+                let submit_hr = unsafe {
+                    (self.api.submit_io_ring)(self.ring, 1, INFINITE, &raw mut submitted)
+                };
+                if submit_hr < 0 || submitted == 0 {
+                    self.lost = true;
+                    // SAFETY: `self.ring` is live and no operation is in flight
+                    // (`self.in_flight == 0`), so closing it abandons only the registration
+                    // entry; `Drop` skips the null ring.
+                    let _ = unsafe { (self.api.close_io_ring)(self.ring) };
+                    self.ring = std::ptr::null_mut();
+                    return;
+                }
+                self.sq_pending = self.sq_pending.saturating_sub(submitted);
+                let mut cqe = IORING_CQE::default();
+                // SAFETY: `cqe` is valid output storage.
+                if unsafe { (self.api.pop_completion)(self.ring, &raw mut cqe) } == S_OK
+                    && cqe.ResultCode >= 0
                 {
-                    self.sq_pending = self.sq_pending.saturating_sub(submitted);
-                    let mut cqe = IORING_CQE::default();
-                    // SAFETY: `cqe` is valid output storage.
-                    if unsafe { (self.api.pop_completion)(self.ring, &raw mut cqe) } == S_OK
-                        && cqe.ResultCode >= 0
-                    {
-                        for idx in 0..count {
-                            self.slabs.mark_kernel_registered(idx, true);
-                        }
-                        self.buffers_dirty = false;
+                    for idx in 0..count {
+                        self.slabs.mark_kernel_registered(idx, true);
                     }
+                    self.buffers_dirty = false;
                 }
             }
         }
@@ -4368,13 +4383,13 @@ mod windows_ioring {
 
     impl IoRingBackend for WindowsIoRingBackend {
         fn submit_read(&mut self, token: u32, file_off: u64, dst: RegisteredSlice) -> Result<()> {
+            self.try_refresh_registered_buffers_when_idle();
             if self.lost {
                 return Err(IoRingError::BackendLost {
                     reason: "windows ioring wait failed with in-flight buffers",
                 }
                 .into());
             }
-            self.try_refresh_registered_buffers_when_idle();
             validate_submission(self.files.len(), &self.slabs, file_off, dst)?;
             if self.pending_total()
                 >= usize::try_from(self.config.queue_depth).unwrap_or(usize::MAX)
@@ -4450,13 +4465,13 @@ mod windows_ioring {
             _hint: WriteStreamHint,
             sync: bool,
         ) -> Result<()> {
+            self.try_refresh_registered_buffers_when_idle();
             if self.lost {
                 return Err(IoRingError::BackendLost {
                     reason: "windows ioring wait failed with in-flight buffers",
                 }
                 .into());
             }
-            self.try_refresh_registered_buffers_when_idle();
             validate_submission(self.files.len(), &self.slabs, file_off, src)?;
             let sq_needed: u32 = if sync { 2 } else { 1 };
             if self.pending_total()
@@ -5180,25 +5195,6 @@ mod windows_ioring {
             assert!(!sq_has_room(u32::MAX, u32::MAX, 1));
             assert!(!sq_has_room(u32::MAX - 1, u32::MAX, 2));
         }
-
-        #[test]
-        fn drain_ready_queue_preserves_fifo_order_and_respects_out_len() {
-            let mut ready = VecDeque::new();
-            ready.push_back(IoCompletion::ok(1, 512));
-            ready.push_back(IoCompletion::ok(2, 1024));
-            ready.push_back(IoCompletion::ok(3, 2048));
-
-            let mut out = [IoCompletion::ok(0, 0); 2];
-            assert_eq!(drain_ready_queue(&mut ready, &mut out), 2);
-            assert_eq!(out[0], IoCompletion::ok(1, 512));
-            assert_eq!(out[1], IoCompletion::ok(2, 1024));
-            assert_eq!(ready.len(), 1);
-
-            assert_eq!(drain_ready_queue(&mut ready, &mut out), 1);
-            assert_eq!(out[0], IoCompletion::ok(3, 2048));
-            assert!(ready.is_empty());
-            assert_eq!(drain_ready_queue(&mut ready, &mut out), 0);
-        }
     }
 }
 
@@ -5319,5 +5315,32 @@ pub fn open_backend_with_probe(
             budget,
             Some("portable posix fallback"),
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every backend's `flush_and_wait` hands completions out through this one drain. Do: drain
+    /// three ready completions into a two-slot `out`, twice, then once more. Expect: the oldest
+    /// two first in completion order, the third next, then none.
+    #[test]
+    fn drain_ready_queue_preserves_fifo_order_and_respects_out_len() {
+        let mut ready = VecDeque::new();
+        ready.push_back(IoCompletion::ok(1, 512));
+        ready.push_back(IoCompletion::ok(2, 1024));
+        ready.push_back(IoCompletion::ok(3, 2048));
+
+        let mut out = [IoCompletion::ok(0, 0); 2];
+        assert_eq!(drain_ready_queue(&mut ready, &mut out), 2);
+        assert_eq!(out[0], IoCompletion::ok(1, 512));
+        assert_eq!(out[1], IoCompletion::ok(2, 1024));
+        assert_eq!(ready.len(), 1);
+
+        assert_eq!(drain_ready_queue(&mut ready, &mut out), 1);
+        assert_eq!(out[0], IoCompletion::ok(3, 2048));
+        assert!(ready.is_empty());
+        assert_eq!(drain_ready_queue(&mut ready, &mut out), 0);
     }
 }
