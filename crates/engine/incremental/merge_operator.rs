@@ -1,7 +1,7 @@
 // Merge operator for DBSP - combines two delta streams
 // Used in recursive CTEs and UNION operations
 
-use crate::incremental::dbsp::{Delta, DeltaPair, HashableRow};
+use crate::incremental::dbsp::{Delta, DeltaPair, Hash128, HashableRow};
 use crate::incremental::operator::{
     ComputationTracker, DbspStateCursors, EvalState, IncrementalOperator,
 };
@@ -56,9 +56,11 @@ impl MergeOperator {
                 // For UNION distinct, track seen values and deduplicate
                 let mut output = Delta::new();
                 for (row, weight) in delta.changes {
-                    // Hash only the values (not rowid) for deduplication
-                    let temp_row = HashableRow::new(0, row.values.clone());
-                    let value_hash = temp_row.cached_hash().as_i64() as u64;
+                    let value_hash = u64::from_ne_bytes(
+                        Hash128::hash_rowid_and_values(0, &row.values)
+                            .as_i64()
+                            .to_ne_bytes(),
+                    );
 
                     // Check if we've seen this value before
                     let assigned_rowid =
@@ -68,13 +70,13 @@ impl MergeOperator {
                         } else {
                             // New value - assign new rowid and remember it
                             let new_rowid = self.next_rowid;
-                            self.next_rowid += 1;
+                            self.next_rowid = self.next_rowid.saturating_add(1);
                             self.seen_rows.insert(value_hash, new_rowid);
                             new_rowid
                         };
 
                     // Output the row with the assigned rowid
-                    let final_row = HashableRow::new(assigned_rowid, temp_row.values);
+                    let final_row = HashableRow::new(assigned_rowid, row.values);
                     output.changes.push((final_row, weight));
                 }
                 output

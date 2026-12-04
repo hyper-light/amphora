@@ -1,110 +1,503 @@
-// Simplified DBSP integration for incremental view maintenance
-// For now, we'll use a basic approach and can expand to full DBSP later
+//! Core DBSP primitives: zero-alloc streaming XXH3-128 [`Hash128`], borrowed record hashing
+//! ([`hash_borrowed_record`]), reusable contiguous [`ZSetDeltaSlab`], and streaming reactive
+//! circuit execution (`docs/CONCURRENCY_DESIGN_PT2.md` §10.2).
 
-use crate::numeric::Numeric;
-use crate::Value;
-use std::collections::{BTreeMap, HashMap};
+use crate::error::LimboError;
+use crate::numeric::{nonnan::NonNan, Numeric};
+use crate::types::{Text, ValueRef};
+use crate::{Result, Value};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
+use twox_hash::xxhash3_128::{RawHasher as Xxh3RawHasher, SecretBuffer as Xxh3SecretBuffer};
 
-/// A 128-bit hash value implemented as a UUID
-/// We use UUID because it's a standard 128-bit type we already depend on
+pub use crate::incremental::compiler::DBSP_CIRCUIT_VERSION;
+pub use crate::incremental::filter_operator::FilterPredicate;
+pub use crate::incremental::join_operator::JoinType;
+pub use crate::incremental::streaming::*;
+
+const TAG_NULL: u8 = 0;
+const TAG_INTEGER: u8 = 1;
+const TAG_FLOAT: u8 = 2;
+const TAG_TEXT: u8 = 3;
+const TAG_BLOB: u8 = 4;
+
+const RECORD_ARITY_BYTES: usize = std::mem::size_of::<u16>();
+const FIXED_SCALAR_BYTES: usize = std::mem::size_of::<u64>();
+const VARLEN_PREFIX_BYTES: usize = std::mem::size_of::<u32>();
+
+/// Zero-copy borrowed SQL value for streaming XXH3-128 hashing and contiguous Z-set encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorrowedVal<'a> {
+    Null,
+    Integer(i64),
+    /// Canonical IEEE-754 f64 bits (`-0.0` normalized to `+0.0`, NaN canonicalized).
+    Float(u64),
+    Text(&'a str),
+    Blob(&'a [u8]),
+}
+
+impl<'a> BorrowedVal<'a> {
+    /// Canonicalizes an `f64` into [`BorrowedVal::Float`] so `-0.0` and `+0.0` hash and compare
+    /// identically.
+    #[inline]
+    #[must_use]
+    pub fn from_f64(value: f64) -> Self {
+        let bits = if value == 0.0 {
+            0.0_f64.to_bits()
+        } else if value.is_nan() {
+            f64::NAN.to_bits()
+        } else {
+            value.to_bits()
+        };
+        Self::Float(bits)
+    }
+
+    /// Borrows a [`Value`] without heap allocation.
+    #[inline]
+    #[must_use]
+    pub fn from_value(value: &'a Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Numeric(Numeric::Integer(n)) => Self::Integer(*n),
+            Value::Numeric(Numeric::Float(f)) => Self::from_f64(f64::from(*f)),
+            Value::Text(t) => Self::Text(t.as_str()),
+            Value::Blob(b) => Self::Blob(b.as_slice()),
+        }
+    }
+
+    /// Borrows a [`ValueRef`] without heap allocation.
+    #[inline]
+    #[must_use]
+    pub fn from_value_ref(value: ValueRef<'a>) -> Self {
+        match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Numeric(Numeric::Integer(n)) => Self::Integer(n),
+            ValueRef::Numeric(Numeric::Float(f)) => Self::from_f64(f64::from(f)),
+            ValueRef::Text(t) => Self::Text(t.as_str()),
+            ValueRef::Blob(b) => Self::Blob(b),
+        }
+    }
+
+    /// Type discriminant written ahead of payload bytes in both hashing and record encoding.
+    #[inline]
+    #[must_use]
+    pub const fn type_tag(&self) -> u8 {
+        match self {
+            Self::Null => TAG_NULL,
+            Self::Integer(_) => TAG_INTEGER,
+            Self::Float(_) => TAG_FLOAT,
+            Self::Text(_) => TAG_TEXT,
+            Self::Blob(_) => TAG_BLOB,
+        }
+    }
+
+    /// Materializes an owned [`Value`].
+    pub fn to_owned_value(&self) -> Result<Value> {
+        match self {
+            Self::Null => Ok(Value::Null),
+            Self::Integer(n) => Ok(Value::from_i64(*n)),
+            Self::Float(bits) => {
+                let f = f64::from_bits(*bits);
+                match NonNan::new(f) {
+                    Some(nn) => Ok(Value::Numeric(Numeric::Float(nn))),
+                    None => Ok(Value::Null),
+                }
+            }
+            Self::Text(s) => Ok(Value::Text(Text::new((*s).to_owned()))),
+            Self::Blob(b) => Ok(Value::from_slice(b)?),
+        }
+    }
+
+    /// Total SQL storage-class ordering (`NULL < Numeric < Text < Blob`), using exact
+    /// [`Numeric::cmp`] for cross-type integer/float comparisons.
+    #[inline]
+    #[must_use]
+    pub fn cmp_sql(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Less,
+            (_, Self::Null) => Ordering::Greater,
+            (Self::Integer(a), Self::Integer(b)) => a.cmp(b),
+            (Self::Float(a), Self::Float(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
+            (Self::Integer(a), Self::Float(b)) => match NonNan::new(f64::from_bits(*b)) {
+                Some(fb) => Numeric::Integer(*a).cmp(&Numeric::Float(fb)),
+                None => Ordering::Greater,
+            },
+            (Self::Float(a), Self::Integer(b)) => match NonNan::new(f64::from_bits(*a)) {
+                Some(fa) => Numeric::Float(fa).cmp(&Numeric::Integer(*b)),
+                None => Ordering::Less,
+            },
+            (Self::Integer(_) | Self::Float(_), Self::Text(_) | Self::Blob(_)) => Ordering::Less,
+            (Self::Text(_) | Self::Blob(_), Self::Integer(_) | Self::Float(_)) => Ordering::Greater,
+            (Self::Text(a), Self::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+            (Self::Text(_), Self::Blob(_)) => Ordering::Less,
+            (Self::Blob(_), Self::Text(_)) => Ordering::Greater,
+            (Self::Blob(a), Self::Blob(b)) => a.cmp(b),
+        }
+    }
+
+    /// SQL three-valued comparison returning `None` if either operand is `NULL`.
+    #[inline]
+    #[must_use]
+    pub fn sql_cmp_non_null(&self, other: &Self) -> Option<Ordering> {
+        if matches!(self, Self::Null) || matches!(other, Self::Null) {
+            None
+        } else {
+            Some(self.cmp_sql(other))
+        }
+    }
+}
+
+#[inline]
+fn new_streaming_xxh3(
+) -> Xxh3RawHasher<&'static [u8; twox_hash::xxhash3_128::DEFAULT_SECRET_LENGTH]> {
+    Xxh3RawHasher::new(Xxh3SecretBuffer::default())
+}
+
+#[inline]
+fn write_borrowed_val_to_hasher(
+    hasher: &mut Xxh3RawHasher<&'static [u8; twox_hash::xxhash3_128::DEFAULT_SECRET_LENGTH]>,
+    val: BorrowedVal<'_>,
+) {
+    hasher.write(&[val.type_tag()]);
+    match val {
+        BorrowedVal::Null => {}
+        BorrowedVal::Integer(n) => hasher.write(&n.to_le_bytes()),
+        BorrowedVal::Float(bits) => hasher.write(&bits.to_le_bytes()),
+        BorrowedVal::Text(s) => {
+            let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
+            hasher.write(&len.to_le_bytes());
+            hasher.write(s.as_bytes());
+        }
+        BorrowedVal::Blob(b) => {
+            let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
+            hasher.write(&len.to_le_bytes());
+            hasher.write(b);
+        }
+    }
+}
+
+/// Zero-allocation streaming XXH3-128 hash directly over borrowed column values.
+///
+/// Writes each column's type tag plus canonical length-framed payload bytes into a stack-resident
+/// XXH3-128 hasher (seed `0`, default secret), performing 0 heap allocations.
+#[inline]
+#[must_use]
+pub fn hash_borrowed_record(cols: &[BorrowedVal<'_>]) -> u128 {
+    let mut h = new_streaming_xxh3();
+    let arity = u64::try_from(cols.len()).unwrap_or(u64::MAX);
+    h.write(&arity.to_le_bytes());
+    for &col in cols {
+        write_borrowed_val_to_hasher(&mut h, col);
+    }
+    h.finish_128()
+}
+
+/// Canonical zero-alloc binary encoding of borrowed column values appended directly into `dst`.
+///
+/// On error, `dst` is truncated back to its original length so no partial bytes remain.
+pub fn encode_borrowed_record_into(cols: &[BorrowedVal<'_>], dst: &mut Vec<u8>) -> Result<()> {
+    let start = dst.len();
+    let arity = u16::try_from(cols.len()).map_err(|_| LimboError::TooBig)?;
+    dst.extend_from_slice(&arity.to_le_bytes());
+    for &col in cols {
+        dst.push(col.type_tag());
+        match col {
+            BorrowedVal::Null => {}
+            BorrowedVal::Integer(n) => dst.extend_from_slice(&n.to_le_bytes()),
+            BorrowedVal::Float(bits) => dst.extend_from_slice(&bits.to_le_bytes()),
+            BorrowedVal::Text(s) => {
+                let Ok(len) = u32::try_from(s.len()) else {
+                    dst.truncate(start);
+                    return Err(LimboError::TooBig);
+                };
+                dst.extend_from_slice(&len.to_le_bytes());
+                dst.extend_from_slice(s.as_bytes());
+            }
+            BorrowedVal::Blob(b) => {
+                let Ok(len) = u32::try_from(b.len()) else {
+                    dst.truncate(start);
+                    return Err(LimboError::TooBig);
+                };
+                dst.extend_from_slice(&len.to_le_bytes());
+                dst.extend_from_slice(b);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Canonical binary encoding of owned [`Value`] slices appended directly into `dst`.
+pub fn encode_values_into(cols: &[Value], dst: &mut Vec<u8>) -> Result<()> {
+    let start = dst.len();
+    let arity = u16::try_from(cols.len()).map_err(|_| LimboError::TooBig)?;
+    dst.extend_from_slice(&arity.to_le_bytes());
+    for value in cols {
+        let col = BorrowedVal::from_value(value);
+        dst.push(col.type_tag());
+        match col {
+            BorrowedVal::Null => {}
+            BorrowedVal::Integer(n) => dst.extend_from_slice(&n.to_le_bytes()),
+            BorrowedVal::Float(bits) => dst.extend_from_slice(&bits.to_le_bytes()),
+            BorrowedVal::Text(s) => {
+                let Ok(len) = u32::try_from(s.len()) else {
+                    dst.truncate(start);
+                    return Err(LimboError::TooBig);
+                };
+                dst.extend_from_slice(&len.to_le_bytes());
+                dst.extend_from_slice(s.as_bytes());
+            }
+            BorrowedVal::Blob(b) => {
+                let Ok(len) = u32::try_from(b.len()) else {
+                    dst.truncate(start);
+                    return Err(LimboError::TooBig);
+                };
+                dst.extend_from_slice(&len.to_le_bytes());
+                dst.extend_from_slice(b);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Zero-copy decoder reading a canonical encoded record into caller-reusable `out`.
+pub fn decode_borrowed_record<'a>(bytes: &'a [u8], out: &mut Vec<BorrowedVal<'a>>) -> Result<()> {
+    out.clear();
+    let arity_bytes: [u8; RECORD_ARITY_BYTES] = bytes
+        .get(..RECORD_ARITY_BYTES)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| LimboError::Corrupt("dbsp record truncated before arity".into()))?;
+    let arity = usize::from(u16::from_le_bytes(arity_bytes));
+    let mut pos = RECORD_ARITY_BYTES;
+
+    for _ in 0..arity {
+        let tag = *bytes
+            .get(pos)
+            .ok_or_else(|| LimboError::Corrupt("dbsp record truncated before column tag".into()))?;
+        pos = pos
+            .checked_add(1)
+            .ok_or_else(|| LimboError::Corrupt("dbsp record offset overflow".into()))?;
+        match tag {
+            TAG_NULL => out.push(BorrowedVal::Null),
+            TAG_INTEGER => {
+                let end = pos
+                    .checked_add(FIXED_SCALAR_BYTES)
+                    .ok_or_else(|| LimboError::Corrupt("dbsp integer offset overflow".into()))?;
+                let raw: [u8; FIXED_SCALAR_BYTES] = bytes
+                    .get(pos..end)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| {
+                        LimboError::Corrupt("dbsp record truncated in integer".into())
+                    })?;
+                pos = end;
+                out.push(BorrowedVal::Integer(i64::from_le_bytes(raw)));
+            }
+            TAG_FLOAT => {
+                let end = pos
+                    .checked_add(FIXED_SCALAR_BYTES)
+                    .ok_or_else(|| LimboError::Corrupt("dbsp float offset overflow".into()))?;
+                let raw: [u8; FIXED_SCALAR_BYTES] = bytes
+                    .get(pos..end)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| LimboError::Corrupt("dbsp record truncated in float".into()))?;
+                pos = end;
+                out.push(BorrowedVal::Float(u64::from_le_bytes(raw)));
+            }
+            TAG_TEXT => {
+                let len_end = pos
+                    .checked_add(VARLEN_PREFIX_BYTES)
+                    .ok_or_else(|| LimboError::Corrupt("dbsp text len offset overflow".into()))?;
+                let raw_len: [u8; VARLEN_PREFIX_BYTES] = bytes
+                    .get(pos..len_end)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| {
+                        LimboError::Corrupt("dbsp record truncated in text len".into())
+                    })?;
+                let byte_len = usize::try_from(u32::from_le_bytes(raw_len))
+                    .map_err(|_| LimboError::Corrupt("dbsp text len overflow".into()))?;
+                let data_end = len_end
+                    .checked_add(byte_len)
+                    .ok_or_else(|| LimboError::Corrupt("dbsp text data offset overflow".into()))?;
+                let raw_text = bytes
+                    .get(len_end..data_end)
+                    .ok_or_else(|| LimboError::Corrupt("dbsp record truncated in text".into()))?;
+                let text = std::str::from_utf8(raw_text)
+                    .map_err(|_| LimboError::Corrupt("dbsp text is not valid UTF-8".into()))?;
+                pos = data_end;
+                out.push(BorrowedVal::Text(text));
+            }
+            TAG_BLOB => {
+                let len_end = pos
+                    .checked_add(VARLEN_PREFIX_BYTES)
+                    .ok_or_else(|| LimboError::Corrupt("dbsp blob len offset overflow".into()))?;
+                let raw_len: [u8; VARLEN_PREFIX_BYTES] = bytes
+                    .get(pos..len_end)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| {
+                        LimboError::Corrupt("dbsp record truncated in blob len".into())
+                    })?;
+                let byte_len = usize::try_from(u32::from_le_bytes(raw_len))
+                    .map_err(|_| LimboError::Corrupt("dbsp blob len overflow".into()))?;
+                let data_end = len_end
+                    .checked_add(byte_len)
+                    .ok_or_else(|| LimboError::Corrupt("dbsp blob data offset overflow".into()))?;
+                let raw_blob = bytes
+                    .get(len_end..data_end)
+                    .ok_or_else(|| LimboError::Corrupt("dbsp record truncated in blob".into()))?;
+                pos = data_end;
+                out.push(BorrowedVal::Blob(raw_blob));
+            }
+            _ => {
+                return Err(LimboError::Corrupt(format!(
+                    "dbsp record contains unknown value tag {tag}"
+                )));
+            }
+        }
+    }
+
+    if pos != bytes.len() {
+        return Err(LimboError::Corrupt(
+            "dbsp record contains trailing bytes after declared arity".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Decodes a canonical encoded record into owned [`Value`]s.
+pub fn decode_values(bytes: &[u8]) -> Result<Vec<Value>> {
+    let mut borrowed = Vec::new();
+    decode_borrowed_record(bytes, &mut borrowed)?;
+    let mut owned = Vec::with_capacity(borrowed.len());
+    for val in &borrowed {
+        owned.push(val.to_owned_value()?);
+    }
+    Ok(owned)
+}
+
+/// 128-bit streaming XXH3-128 hash persisted in DBSP v2 state tables (`DBSP_CIRCUIT_VERSION = 2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hash128 {
-    // Store as UUID internally for efficient 128-bit representation
-    uuid: uuid::Uuid,
+    value: u128,
 }
 
 impl Hash128 {
-    /// Create a new 128-bit hash from high and low 64-bit parts
-    pub fn new(high: u64, low: u64) -> Self {
-        // Convert two u64 values to UUID bytes (big-endian)
-        let mut bytes = [0u8; 16];
-        bytes[0..8].copy_from_slice(&high.to_be_bytes());
-        bytes[8..16].copy_from_slice(&low.to_be_bytes());
+    /// Creates a 128-bit hash from big-endian `(high, low)` 64-bit halves.
+    #[inline]
+    #[must_use]
+    pub const fn new(high: u64, low: u64) -> Self {
         Self {
-            uuid: uuid::Uuid::from_bytes(bytes),
+            value: ((high as u128).wrapping_shl(64)) | (low as u128),
         }
     }
 
-    /// Get the low 64 bits as i64 (for when we need a rowid)
+    /// Creates a [`Hash128`] directly from a 128-bit digest.
+    #[inline]
+    #[must_use]
+    pub const fn from_u128(value: u128) -> Self {
+        Self { value }
+    }
+
+    /// Returns the raw 128-bit digest.
+    #[inline]
+    #[must_use]
+    pub const fn as_u128(self) -> u128 {
+        self.value
+    }
+
+    /// Returns the big-endian 16-byte representation (preserving lexicographic order).
+    #[inline]
+    #[must_use]
+    pub const fn to_be_bytes(self) -> [u8; 16] {
+        self.value.to_be_bytes()
+    }
+
+    /// Returns the low 64 bits reinterpreted as a signed SQLite rowid (`i64`).
+    #[inline]
+    #[must_use]
     pub fn as_i64(&self) -> i64 {
-        let bytes = self.uuid.as_bytes();
-        let low = u64::from_be_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
-        low as i64
-    }
-
-    /// Compute a 128-bit hash of the given values
-    /// We serialize values to a string representation and use UUID v5 (SHA-1 based)
-    /// to get a deterministic 128-bit hash
-    pub fn hash_values(values: &[Value]) -> Self {
-        // Build a string representation of all values
-        // Use a delimiter that won't appear in normal values
-        let mut s = String::new();
-        for (i, value) in values.iter().enumerate() {
-            if i > 0 {
-                s.push('\x00'); // null byte as delimiter
-            }
-            // Add type prefix to distinguish between types
-            match value {
-                Value::Null => s.push_str("N:"),
-                Value::Numeric(Numeric::Integer(n)) => {
-                    s.push_str("I:");
-                    s.push_str(&n.to_string());
-                }
-                Value::Numeric(Numeric::Float(f)) => {
-                    s.push_str("F:");
-                    // Use to_bits to ensure consistent representation
-                    s.push_str(&f64::from(*f).to_bits().to_string());
-                }
-                Value::Text(t) => {
-                    s.push_str("T:");
-                    s.push_str(t.as_str());
-                }
-                Value::Blob(b) => {
-                    s.push_str("B:");
-                    s.push_str(&hex::encode(b));
-                }
-            }
+        let bytes = self.value.to_be_bytes();
+        match bytes.get(8..16).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
+            Some(low) => i64::from_be_bytes(low),
+            None => 0,
         }
-
-        Self::hash_str(&s)
     }
 
-    /// Hash a string value to 128 bits using UUID v5
+    /// Zero-alloc streaming XXH3-128 hash of borrowed column values.
+    #[inline]
+    #[must_use]
+    pub fn hash_borrowed(cols: &[BorrowedVal<'_>]) -> Self {
+        Self::from_u128(hash_borrowed_record(cols))
+    }
+
+    /// Zero-alloc streaming XXH3-128 hash of owned [`Value`]s.
+    #[inline]
+    #[must_use]
+    pub fn hash_values(values: &[Value]) -> Self {
+        let mut h = new_streaming_xxh3();
+        let arity = u64::try_from(values.len()).unwrap_or(u64::MAX);
+        h.write(&arity.to_le_bytes());
+        for value in values {
+            write_borrowed_val_to_hasher(&mut h, BorrowedVal::from_value(value));
+        }
+        Self::from_u128(h.finish_128())
+    }
+
+    /// Zero-alloc streaming XXH3-128 hash of `(rowid, values)` without cloning values into a
+    /// temporary `Vec`.
+    #[inline]
+    #[must_use]
+    pub fn hash_rowid_and_values(rowid: i64, values: &[Value]) -> Self {
+        let mut h = new_streaming_xxh3();
+        let arity = u64::try_from(values.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        h.write(&arity.to_le_bytes());
+        write_borrowed_val_to_hasher(&mut h, BorrowedVal::Integer(rowid));
+        for value in values {
+            write_borrowed_val_to_hasher(&mut h, BorrowedVal::from_value(value));
+        }
+        Self::from_u128(h.finish_128())
+    }
+
+    /// Zero-alloc oneshot XXH3-128 hash of a string slice.
+    #[inline]
+    #[must_use]
     pub fn hash_str(s: &str) -> Self {
-        // Use UUID v5 with a fixed namespace to get deterministic 128-bit hashes
-        // We use the DNS namespace as it's a standard choice
-        let uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, s.as_bytes());
-        Self { uuid }
+        Self::from_u128(twox_hash::XxHash3_128::oneshot(s.as_bytes()))
     }
 
-    /// Convert to a big-endian byte array for storage
+    /// Zero-alloc oneshot XXH3-128 hash of raw bytes.
+    #[inline]
+    #[must_use]
+    pub fn hash_bytes(bytes: &[u8]) -> Self {
+        Self::from_u128(twox_hash::XxHash3_128::oneshot(bytes))
+    }
+
+    /// Converts to a 16-byte big-endian [`ValueBlob`](crate::ValueBlob) for persisted B-tree state.
     #[amphora_engine_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Hash128)]
     pub fn to_blob(self) -> std::result::Result<crate::ValueBlob, crate::alloc::TryReserveError> {
-        crate::types::value_blob_from_slice(self.uuid.as_bytes())
+        crate::types::value_blob_from_slice(&self.value.to_be_bytes())
     }
 
-    /// Create from a big-endian byte array
+    /// Parses a 16-byte big-endian slice into a [`Hash128`].
+    #[inline]
+    #[must_use]
     pub fn from_blob(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != 16 {
-            return None;
-        }
-
-        let mut uuid_bytes = [0u8; 16];
-        uuid_bytes.copy_from_slice(bytes);
+        let arr: [u8; 16] = bytes.try_into().ok()?;
         Some(Self {
-            uuid: uuid::Uuid::from_bytes(uuid_bytes),
+            value: u128::from_be_bytes(arr),
         })
     }
 
-    /// Convert to a Value::Blob for storage
+    /// Converts to `Value::Blob` for persisted B-tree storage.
     pub fn to_value(self) -> std::result::Result<Value, crate::alloc::TryReserveError> {
         Ok(Value::Blob(self.to_blob()?))
     }
 
-    /// Try to extract a Hash128 from a Value
+    /// Extracts a [`Hash128`] from a `Value::Blob`.
+    #[inline]
+    #[must_use]
     pub fn from_value(value: &Value) -> Option<Self> {
         match value {
             Value::Blob(b) => Self::from_blob(b),
@@ -115,34 +508,315 @@ impl Hash128 {
 
 impl std::fmt::Display for Hash128 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.uuid)
+        write!(f, "{:032x}", self.value)
     }
 }
 
-// The DBSP paper uses as a key the whole record, with both the row key and the values.  This is a
-// bit confuses for us in databases, because when you say "key", it is easy to understand that as
-// being the row key.
-//
-// Empirically speaking, using row keys as the ZSet keys will waste a competent but not brilliant
-// engineer around 82 and 88 hours, depending on how you count. Hours that are never coming back.
-//
-// One of the situations in which using row keys completely breaks are table updates. If the "key"
-// is the row key, let's say "5", then an update is a delete + insert. Imagine a table that had k =
-// 5, v = 5, and a view that filters v > 2.
-//
-// Now we will do an update that changes v => 1. If the "key" is 5, then inside the Delta set, we
-// will have (5, weight = -1), (5, weight = +1), and the whole thing just disappears. The Delta
-// set, therefore, has to contain ((5, 5), weight = -1), ((5, 1), weight = +1).
-//
-// It is theoretically possible to use the rowkey in the ZSet and then use a hash of key ->
-// Vec(changes) in the Delta set. But deviating from the paper here is just asking for trouble, as
-// I am sure it would break somewhere else.
+/// Entry descriptor inside a contiguous [`ZSetDeltaSlab`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZEntry {
+    pub hash128: u128,
+    pub key_off: u32,
+    pub key_len: u32,
+    pub weight: i64,
+}
+
+#[inline]
+fn entry_slice<'a>(bytes: &'a [u8], entry: &ZEntry) -> &'a [u8] {
+    let Ok(start) = usize::try_from(entry.key_off) else {
+        return &[];
+    };
+    let Ok(len) = usize::try_from(entry.key_len) else {
+        return &[];
+    };
+    let Some(end) = start.checked_add(len) else {
+        return &[];
+    };
+    bytes.get(start..end).unwrap_or(&[])
+}
+
+/// Contiguous, reusable Z-set delta slab sorted by `(hash128, key_bytes)`.
+///
+/// Calling [`ZSetDeltaSlab::clear`] retains both backing buffer capacities so steady-state DBSP
+/// circuit steps execute with 0 heap allocations.
+#[derive(Clone, Debug, Default)]
+pub struct ZSetDeltaSlab {
+    bytes: Vec<u8>,
+    entries: Vec<ZEntry>,
+}
+
+impl ZSetDeltaSlab {
+    /// Creates an empty delta slab.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Pre-allocates backing storage for `bytes_cap` payload bytes and `entries_cap` entries.
+    #[inline]
+    #[must_use]
+    pub fn with_capacity(bytes_cap: usize, entries_cap: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(bytes_cap),
+            entries: Vec::with_capacity(entries_cap),
+        }
+    }
+
+    /// Clears all entries and bytes while retaining allocated capacity for zero-alloc reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.entries.clear();
+    }
+
+    /// Returns `true` when the slab holds zero delta entries.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of delta entries currently stored.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Live payload bytes stored in the slab.
+    #[inline]
+    #[must_use]
+    pub fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Current capacity of the byte buffer.
+    #[inline]
+    #[must_use]
+    pub fn bytes_capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Current capacity of the entry index buffer.
+    #[inline]
+    #[must_use]
+    pub fn entries_capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    /// Exact live memory footprint (`bytes + entries * size_of::<ZEntry>()`).
+    #[inline]
+    #[must_use]
+    pub fn live_bytes(&self) -> usize {
+        let entry_bytes = self
+            .entries
+            .len()
+            .saturating_mul(std::mem::size_of::<ZEntry>());
+        self.bytes.len().saturating_add(entry_bytes)
+    }
+
+    /// Borrows the entry descriptor slice.
+    #[inline]
+    #[must_use]
+    pub fn entries(&self) -> &[ZEntry] {
+        &self.entries
+    }
+
+    /// Borrows the canonical key bytes referenced by `entry`.
+    #[inline]
+    #[must_use]
+    pub fn key_bytes(&self, entry: &ZEntry) -> &[u8] {
+        entry_slice(&self.bytes, entry)
+    }
+
+    /// Appends raw canonical key bytes with a precomputed `hash128` and `weight`.
+    /// Entries with `weight == 0` are ignored.
+    pub fn push_hashed_raw(&mut self, hash128: u128, key_bytes: &[u8], weight: i64) -> Result<()> {
+        if weight == 0 {
+            return Ok(());
+        }
+        let key_off = u32::try_from(self.bytes.len()).map_err(|_| LimboError::TooBig)?;
+        let key_len = u32::try_from(key_bytes.len()).map_err(|_| LimboError::TooBig)?;
+        let _ = key_off.checked_add(key_len).ok_or(LimboError::TooBig)?;
+        self.bytes.extend_from_slice(key_bytes);
+        self.entries.push(ZEntry {
+            hash128,
+            key_off,
+            key_len,
+            weight,
+        });
+        Ok(())
+    }
+
+    /// Appends raw canonical key bytes hashed via zero-alloc XXH3-128.
+    pub fn push_raw(&mut self, key_bytes: &[u8], weight: i64) -> Result<()> {
+        if weight == 0 {
+            return Ok(());
+        }
+        let hash128 = twox_hash::XxHash3_128::oneshot(key_bytes);
+        self.push_hashed_raw(hash128, key_bytes, weight)
+    }
+
+    /// Encodes borrowed columns directly into the slab and appends a [`ZEntry`] with 0
+    /// intermediate heap allocations.
+    pub fn push_borrowed_record(&mut self, cols: &[BorrowedVal<'_>], weight: i64) -> Result<()> {
+        if weight == 0 {
+            return Ok(());
+        }
+        let start = self.bytes.len();
+        let key_off = u32::try_from(start).map_err(|_| LimboError::TooBig)?;
+        encode_borrowed_record_into(cols, &mut self.bytes)?;
+        let encoded_len = self.bytes.len().saturating_sub(start);
+        let Ok(key_len) = u32::try_from(encoded_len) else {
+            self.bytes.truncate(start);
+            return Err(LimboError::TooBig);
+        };
+        if key_off.checked_add(key_len).is_none() {
+            self.bytes.truncate(start);
+            return Err(LimboError::TooBig);
+        }
+        let hash128 = self
+            .bytes
+            .get(start..)
+            .map_or(0, twox_hash::XxHash3_128::oneshot);
+        self.entries.push(ZEntry {
+            hash128,
+            key_off,
+            key_len,
+            weight,
+        });
+        Ok(())
+    }
+
+    /// Encodes owned [`Value`] columns directly into the slab and appends a [`ZEntry`].
+    pub fn push_values(&mut self, cols: &[Value], weight: i64) -> Result<()> {
+        if weight == 0 {
+            return Ok(());
+        }
+        let start = self.bytes.len();
+        let key_off = u32::try_from(start).map_err(|_| LimboError::TooBig)?;
+        encode_values_into(cols, &mut self.bytes)?;
+        let encoded_len = self.bytes.len().saturating_sub(start);
+        let Ok(key_len) = u32::try_from(encoded_len) else {
+            self.bytes.truncate(start);
+            return Err(LimboError::TooBig);
+        };
+        if key_off.checked_add(key_len).is_none() {
+            self.bytes.truncate(start);
+            return Err(LimboError::TooBig);
+        }
+        let hash128 = self
+            .bytes
+            .get(start..)
+            .map_or(0, twox_hash::XxHash3_128::oneshot);
+        self.entries.push(ZEntry {
+            hash128,
+            key_off,
+            key_len,
+            weight,
+        });
+        Ok(())
+    }
+
+    /// Appends every entry from `other` into `self` without re-hashing.
+    pub fn extend_from_slab(&mut self, other: &Self) -> Result<()> {
+        for (entry, key) in other.iter() {
+            self.push_hashed_raw(entry.hash128, key, entry.weight)?;
+        }
+        Ok(())
+    }
+
+    /// Sorts entries in-place by `(hash128, key_bytes)`, coalesces identical keys with checked
+    /// weight addition, and drops entries whose weight cancels to `0`.
+    ///
+    /// Uses `sort_unstable_by` and an in-place write cursor so consolidation performs 0 heap
+    /// allocations.
+    pub fn consolidate(&mut self) -> Result<()> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        let bytes = &self.bytes;
+        self.entries.sort_unstable_by(|a, b| {
+            a.hash128
+                .cmp(&b.hash128)
+                .then_with(|| entry_slice(bytes, a).cmp(entry_slice(bytes, b)))
+        });
+
+        let len = self.entries.len();
+        let mut write_idx = 0usize;
+        let mut read_idx = 0usize;
+
+        while read_idx < len {
+            let Some(&first) = self.entries.get(read_idx) else {
+                break;
+            };
+            let first_slice = entry_slice(&self.bytes, &first);
+            let mut weight = first.weight;
+            let mut next_idx = read_idx.saturating_add(1);
+
+            while next_idx < len {
+                let Some(&cand) = self.entries.get(next_idx) else {
+                    break;
+                };
+                if cand.hash128 == first.hash128 && entry_slice(&self.bytes, &cand) == first_slice {
+                    weight = weight
+                        .checked_add(cand.weight)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    next_idx = next_idx.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+
+            if weight != 0 {
+                if let Some(dst) = self.entries.get_mut(write_idx) {
+                    *dst = ZEntry { weight, ..first };
+                }
+                write_idx = write_idx.saturating_add(1);
+            }
+            read_idx = next_idx;
+        }
+
+        self.entries.truncate(write_idx);
+        Ok(())
+    }
+
+    /// Iterates `(ZEntry, key_bytes)` pairs in current slab order.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (ZEntry, &[u8])> {
+        let bytes = &self.bytes;
+        self.entries
+            .iter()
+            .copied()
+            .map(move |entry| (entry, entry_slice(bytes, &entry)))
+    }
+
+    /// Zero-copy decode of `entry`'s canonical key bytes into reusable `out`.
+    #[inline]
+    pub fn decode_entry<'a>(
+        &'a self,
+        entry: &ZEntry,
+        out: &mut Vec<BorrowedVal<'a>>,
+    ) -> Result<()> {
+        decode_borrowed_record(self.key_bytes(entry), out)
+    }
+
+    /// Decodes `entry`'s canonical key bytes into owned [`Value`]s.
+    #[inline]
+    pub fn decode_values(&self, entry: &ZEntry) -> Result<Vec<Value>> {
+        decode_values(self.key_bytes(entry))
+    }
+}
+
+/// Immutable row key carrying its rowid, column values, and pre-computed XXH3-128 [`Hash128`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashableRow {
     pub rowid: i64,
     pub values: Vec<Value>,
-    // Pre-computed hash: DBSP rows are immutable and frequently hashed during joins,
-    // making caching worthwhile despite the memory overhead
     cached_hash: Hash128,
 }
 
@@ -156,14 +830,13 @@ impl HashableRow {
         }
     }
 
+    #[inline]
     fn compute_hash(rowid: i64, values: &[Value]) -> Hash128 {
-        // Include rowid in the hash by prepending it to values
-        let mut all_values = Vec::with_capacity(values.len() + 1);
-        all_values.push(Value::from_i64(rowid));
-        all_values.extend_from_slice(values);
-        Hash128::hash_values(&all_values)
+        Hash128::hash_rowid_and_values(rowid, values)
     }
 
+    #[inline]
+    #[must_use]
     pub fn cached_hash(&self) -> Hash128 {
         self.cached_hash
     }
@@ -171,38 +844,30 @@ impl HashableRow {
 
 impl Hash for HashableRow {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Hash the 128-bit value by hashing both parts
-        self.cached_hash.uuid.as_bytes().hash(state);
+        self.cached_hash.to_be_bytes().hash(state);
     }
 }
 
 impl PartialOrd for HashableRow {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for HashableRow {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // First compare by rowid, then by values if rowids are equal
-        // This ensures Ord is consistent with Eq (which compares all fields)
+    fn cmp(&self, other: &Self) -> Ordering {
         match self.rowid.cmp(&other.rowid) {
-            std::cmp::Ordering::Equal => {
-                // If rowids are equal, compare values to maintain consistency with Eq
-                self.values.cmp(&other.values)
-            }
+            Ordering::Equal => self.values.cmp(&other.values),
             other => other,
         }
     }
 }
 
 type DeltaEntry = (HashableRow, isize);
-/// A delta represents ordered changes to data
+
+/// Ordered delta of row changes `(row, weight)` used by persisted B-tree incremental views.
 #[derive(Debug, Clone, Default)]
 pub struct Delta {
-    /// Ordered list of changes: (row, weight) where weight is +1 for insert, -1 for delete
-    /// It is crucial that this is ordered. Imagine the case of an update, which becomes a delete +
-    /// insert. If this is not ordered, it would be applied in arbitrary order and break the view.
     pub changes: Vec<DeltaEntry>,
 }
 
@@ -231,36 +896,56 @@ impl Delta {
         self.changes.len()
     }
 
-    /// Merge another delta into this one
-    /// This preserves the order of operations - no consolidation is done
-    /// to maintain the full history of changes
     pub fn merge(&mut self, other: &Delta) {
-        // Simply append all changes from other, preserving order
         self.changes.extend(other.changes.iter().cloned());
     }
 
-    /// Consolidate changes by combining entries with the same HashableRow
+    /// Consolidates identical rows in-place by sorting on `(cached_hash, row)`, summing weights,
+    /// and dropping zero-weight cancellations without allocating a temporary `HashMap`.
     pub fn consolidate(&mut self) {
         if self.changes.is_empty() {
             return;
         }
+        self.changes.sort_unstable_by(|(ra, _), (rb, _)| {
+            ra.cached_hash.cmp(&rb.cached_hash).then_with(|| ra.cmp(rb))
+        });
 
-        // Use a HashMap to accumulate weights
-        let mut consolidated: HashMap<HashableRow, isize> = HashMap::default();
+        let len = self.changes.len();
+        let mut write_idx = 0usize;
+        let mut read_idx = 0usize;
 
-        for (row, weight) in self.changes.drain(..) {
-            *consolidated.entry(row).or_insert(0) += weight;
+        while read_idx < len {
+            let mut next_idx = read_idx.saturating_add(1);
+            let mut weight = self.changes.get(read_idx).map_or(0, |(_, w)| *w);
+            while next_idx < len {
+                let same = match (self.changes.get(read_idx), self.changes.get(next_idx)) {
+                    (Some((ra, _)), Some((rb, _))) => ra == rb,
+                    _ => false,
+                };
+                if same {
+                    let add = self.changes.get(next_idx).map_or(0, |(_, w)| *w);
+                    weight = weight.saturating_add(add);
+                    next_idx = next_idx.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if weight != 0 {
+                if write_idx != read_idx {
+                    self.changes.swap(write_idx, read_idx);
+                }
+                if let Some(slot) = self.changes.get_mut(write_idx) {
+                    slot.1 = weight;
+                }
+                write_idx = write_idx.saturating_add(1);
+            }
+            read_idx = next_idx;
         }
-
-        // Convert back to vec, filtering out zero weights
-        self.changes = consolidated
-            .into_iter()
-            .filter(|(_, weight)| *weight != 0)
-            .collect();
+        self.changes.truncate(write_idx);
     }
 }
 
-/// A pair of deltas for operators that process two inputs
+/// Pair of left/right deltas for binary incremental operators.
 #[derive(Debug, Clone, Default)]
 pub struct DeltaPair {
     pub left: Delta,
@@ -268,14 +953,12 @@ pub struct DeltaPair {
 }
 
 impl DeltaPair {
-    /// Create a new delta pair
     pub fn new(left: Delta, right: Delta) -> Self {
         Self { left, right }
     }
 }
 
 impl From<Delta> for DeltaPair {
-    /// Convert a single delta into a delta pair with empty right delta
     fn from(delta: Delta) -> Self {
         Self {
             left: delta,
@@ -285,7 +968,6 @@ impl From<Delta> for DeltaPair {
 }
 
 impl From<&Delta> for DeltaPair {
-    /// Convert a delta reference into a delta pair with empty right delta
     fn from(delta: &Delta) -> Self {
         Self {
             left: delta.clone(),
@@ -294,15 +976,14 @@ impl From<&Delta> for DeltaPair {
     }
 }
 
-/// A simplified ZSet for incremental computation
-/// Each element has a weight: positive for additions, negative for deletions
+/// Ordered in-memory Z-set used by [`MaterializedViewCursor`](crate::incremental::cursor::MaterializedViewCursor).
 #[derive(Clone, Debug, Default)]
 pub struct SimpleZSet<T> {
     data: BTreeMap<T, isize>,
 }
 
 #[allow(dead_code)]
-impl<T: std::hash::Hash + Eq + Ord + Clone> SimpleZSet<T> {
+impl<T: Hash + Eq + Ord + Clone> SimpleZSet<T> {
     pub fn new() -> Self {
         Self {
             data: BTreeMap::new(),
@@ -311,7 +992,7 @@ impl<T: std::hash::Hash + Eq + Ord + Clone> SimpleZSet<T> {
 
     pub fn insert(&mut self, item: T, weight: isize) {
         let current = self.data.get(&item).copied().unwrap_or(0);
-        let new_weight = current + weight;
+        let new_weight = current.saturating_add(weight);
         if new_weight == 0 {
             self.data.remove(&item);
         } else {
@@ -323,7 +1004,6 @@ impl<T: std::hash::Hash + Eq + Ord + Clone> SimpleZSet<T> {
         self.data.iter().map(|(k, &v)| (k, v))
     }
 
-    /// Get all items with positive weights
     pub fn to_vec(&self) -> Vec<T> {
         self.data
             .iter()
@@ -338,22 +1018,18 @@ impl<T: std::hash::Hash + Eq + Ord + Clone> SimpleZSet<T> {
         }
     }
 
-    /// Get the weight for a specific item (0 if not present)
     pub fn get(&self, item: &T) -> isize {
         self.data.get(item).copied().unwrap_or(0)
     }
 
-    /// Get the first element (smallest key) in the Z-set
     pub fn first(&self) -> Option<(&T, isize)> {
         self.data.iter().next().map(|(k, &v)| (k, v))
     }
 
-    /// Get the last element (largest key) in the Z-set
     pub fn last(&self) -> Option<(&T, isize)> {
         self.data.iter().next_back().map(|(k, &v)| (k, v))
     }
 
-    /// Get a range of elements
     pub fn range<R>(&self, range: R) -> impl Iterator<Item = (&T, isize)> + '_
     where
         R: std::ops::RangeBounds<T>,
@@ -361,86 +1037,64 @@ impl<T: std::hash::Hash + Eq + Ord + Clone> SimpleZSet<T> {
         self.data.range(range).map(|(k, &v)| (k, v))
     }
 
-    /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
-    /// Get the number of elements
     pub fn len(&self) -> usize {
         self.data.len()
     }
 }
 
-// Type aliases for convenience
 pub type RowKey = HashableRow;
 pub type RowKeyZSet = SimpleZSet<RowKey>;
 
 impl RowKeyZSet {
-    /// Create a Z-set from a Delta by consolidating all changes
     pub fn from_delta(delta: &Delta) -> Self {
         let mut zset = Self::new();
-
-        // Add all changes from the delta, consolidating as we go
         for (row, weight) in &delta.changes {
             zset.insert(row.clone(), *weight);
         }
-
         zset
     }
 
-    /// Seek to find ALL entries for the best matching rowid
-    /// For GT/GE: returns all entries for the smallest rowid that satisfies the condition
-    /// For LT/LE: returns all entries for the largest rowid that satisfies the condition
-    /// Returns empty vec if no match found
     pub fn seek(&self, target: i64, op: crate::types::SeekOp) -> Vec<(HashableRow, isize)> {
         use crate::types::SeekOp;
 
-        // First find the best matching rowid
         let best_rowid = match op {
-            SeekOp::GT => {
-                // Find smallest rowid > target
-                self.data
-                    .iter()
-                    .filter(|(row, _)| row.rowid > target)
-                    .map(|(row, _)| row.rowid)
-                    .min()
-            }
-            SeekOp::GE { eq_only: false } => {
-                // Find smallest rowid >= target
-                self.data
-                    .iter()
-                    .filter(|(row, _)| row.rowid >= target)
-                    .map(|(row, _)| row.rowid)
-                    .min()
-            }
+            SeekOp::GT => self
+                .data
+                .iter()
+                .filter(|(row, _)| row.rowid > target)
+                .map(|(row, _)| row.rowid)
+                .min(),
+            SeekOp::GE { eq_only: false } => self
+                .data
+                .iter()
+                .filter(|(row, _)| row.rowid >= target)
+                .map(|(row, _)| row.rowid)
+                .min(),
             SeekOp::GE { eq_only: true } | SeekOp::LE { eq_only: true } => {
-                // Need exact match
                 if self.data.iter().any(|(row, _)| row.rowid == target) {
                     Some(target)
                 } else {
                     None
                 }
             }
-            SeekOp::LT => {
-                // Find largest rowid < target
-                self.data
-                    .iter()
-                    .filter(|(row, _)| row.rowid < target)
-                    .map(|(row, _)| row.rowid)
-                    .max()
-            }
-            SeekOp::LE { eq_only: false } => {
-                // Find largest rowid <= target
-                self.data
-                    .iter()
-                    .filter(|(row, _)| row.rowid <= target)
-                    .map(|(row, _)| row.rowid)
-                    .max()
-            }
+            SeekOp::LT => self
+                .data
+                .iter()
+                .filter(|(row, _)| row.rowid < target)
+                .map(|(row, _)| row.rowid)
+                .max(),
+            SeekOp::LE { eq_only: false } => self
+                .data
+                .iter()
+                .filter(|(row, _)| row.rowid <= target)
+                .map(|(row, _)| row.rowid)
+                .max(),
         };
 
-        // Now get ALL entries with that rowid
         match best_rowid {
             Some(rowid) => self
                 .data
@@ -460,36 +1114,28 @@ mod tests {
     #[test]
     fn test_zset_merge_with_weights() {
         let mut zset1 = SimpleZSet::new();
-        zset1.insert(1, 1); // Row 1 with weight +1
-        zset1.insert(2, 1); // Row 2 with weight +1
+        zset1.insert(1, 1);
+        zset1.insert(2, 1);
 
         let mut zset2 = SimpleZSet::new();
-        zset2.insert(2, -1); // Row 2 with weight -1 (delete)
-        zset2.insert(3, 1); // Row 3 with weight +1 (insert)
+        zset2.insert(2, -1);
+        zset2.insert(3, 1);
 
         zset1.merge(&zset2);
 
-        // Row 1: weight 1 (unchanged)
-        // Row 2: weight 0 (deleted)
-        // Row 3: weight 1 (inserted)
-        assert_eq!(zset1.iter().count(), 2); // Only rows 1 and 3
+        assert_eq!(zset1.iter().count(), 2);
         assert!(zset1.iter().any(|(k, _)| *k == 1));
         assert!(zset1.iter().any(|(k, _)| *k == 3));
-        assert!(!zset1.iter().any(|(k, _)| *k == 2)); // Row 2 removed
+        assert!(!zset1.iter().any(|(k, _)| *k == 2));
     }
 
     #[test]
     fn test_zset_represents_updates_as_delete_plus_insert() {
         let mut zset = SimpleZSet::new();
-
-        // Initial state
+        zset.insert(1, 1);
+        zset.insert(1, -1);
         zset.insert(1, 1);
 
-        // Update row 1: delete old + insert new
-        zset.insert(1, -1); // Delete old version
-        zset.insert(1, 1); // Insert new version
-
-        // Weight should be 1 (not 2)
         let weight = zset.iter().find(|(k, _)| **k == 1).map(|(_, w)| w);
         assert_eq!(weight, Some(1));
     }
@@ -498,25 +1144,19 @@ mod tests {
     fn test_hashable_row_delta_operations() {
         let mut delta = Delta::new();
 
-        // Test INSERT
         delta.insert(1, vec![Value::from_i64(1), Value::from_i64(100)]);
         assert_eq!(delta.len(), 1);
 
-        // Test UPDATE (DELETE + INSERT) - order matters!
         delta.delete(1, vec![Value::from_i64(1), Value::from_i64(100)]);
         delta.insert(1, vec![Value::from_i64(1), Value::from_i64(200)]);
-        assert_eq!(delta.len(), 3); // Should have 3 operations before consolidation
+        assert_eq!(delta.len(), 3);
 
-        // Verify order is preserved
         let ops: Vec<_> = delta.changes.iter().collect();
-        assert_eq!(ops[0].1, 1); // First insert
-        assert_eq!(ops[1].1, -1); // Delete
-        assert_eq!(ops[2].1, 1); // Second insert
+        assert_eq!(ops[0].1, 1);
+        assert_eq!(ops[1].1, -1);
+        assert_eq!(ops[2].1, 1);
 
-        // Test consolidation
         delta.consolidate();
-        // After consolidation, the first insert and delete should cancel out
-        // leaving only the second insert
         assert_eq!(delta.len(), 1);
 
         let final_row = &delta.changes[0];
@@ -531,19 +1171,52 @@ mod tests {
     #[test]
     fn test_duplicate_row_consolidation() {
         let mut delta = Delta::new();
-
-        // Insert same row twice
         delta.insert(2, vec![Value::from_i64(2), Value::from_i64(300)]);
         delta.insert(2, vec![Value::from_i64(2), Value::from_i64(300)]);
-
         assert_eq!(delta.len(), 2);
 
         delta.consolidate();
         assert_eq!(delta.len(), 1);
 
-        // Weight should be 2 (sum of both inserts)
         let final_row = &delta.changes[0];
         assert_eq!(final_row.0.rowid, 2);
         assert_eq!(final_row.1, 2);
+    }
+
+    #[test]
+    fn test_zset_delta_slab_consolidate_and_cancel() {
+        let mut slab = ZSetDeltaSlab::new();
+        slab.push_borrowed_record(&[BorrowedVal::Integer(1), BorrowedVal::Text("a")], 1)
+            .unwrap();
+        slab.push_borrowed_record(&[BorrowedVal::Integer(2), BorrowedVal::Text("b")], 2)
+            .unwrap();
+        slab.push_borrowed_record(&[BorrowedVal::Integer(1), BorrowedVal::Text("a")], -1)
+            .unwrap();
+        slab.push_borrowed_record(&[BorrowedVal::Integer(2), BorrowedVal::Text("b")], 3)
+            .unwrap();
+        slab.consolidate().unwrap();
+
+        assert_eq!(slab.len(), 1);
+        let (entry, _) = slab.iter().next().unwrap();
+        assert_eq!(entry.weight, 5);
+        assert_eq!(
+            slab.decode_values(&entry).unwrap(),
+            vec![Value::from_i64(2), Value::build_text("b")]
+        );
+    }
+
+    #[test]
+    fn test_hash128_roundtrip_and_zero_string_xxh3() {
+        let h = Hash128::new(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210);
+        let blob = h.to_blob().unwrap();
+        assert_eq!(Hash128::from_blob(&blob), Some(h));
+        assert_eq!(
+            h.as_i64(),
+            i64::from_ne_bytes(0xFEDC_BA98_7654_3210_u64.to_ne_bytes())
+        );
+        assert_eq!(
+            Hash128::hash_str("hello").as_u128(),
+            twox_hash::XxHash3_128::oneshot(b"hello")
+        );
     }
 }

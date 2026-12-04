@@ -176,9 +176,7 @@ impl JoinEvalState {
         // Combine the rows
         let mut combined_values = left_row.values.clone();
         combined_values.extend(right_row.values.clone());
-        // Use hash of combined values as synthetic rowid
-        let temp_row = HashableRow::new(0, combined_values.clone());
-        let joined_rowid = temp_row.cached_hash().as_i64();
+        let joined_rowid = Hash128::hash_rowid_and_values(0, &combined_values).as_i64();
         let joined_row = HashableRow::new(joined_rowid, combined_values);
 
         // Add to output with combined weight
@@ -509,13 +507,9 @@ impl JoinOperator {
                                 let mut combined_values = left_row.values.clone();
                                 combined_values.extend(right_row.values.clone());
 
-                                // Create the joined row with a unique rowid
-                                // Use hash of the combined values to ensure uniqueness
-                                // Use hash of combined values as synthetic rowid
-                                let temp_row = HashableRow::new(0, combined_values.clone());
-                                let joined_rowid = temp_row.cached_hash().as_i64();
-                                let joined_row =
-                                    HashableRow::new(joined_rowid, combined_values.clone());
+                                let joined_rowid =
+                                    Hash128::hash_rowid_and_values(0, &combined_values).as_i64();
+                                let joined_row = HashableRow::new(joined_rowid, combined_values);
 
                                 // Add to output with combined weight
                                 let combined_weight = left_weight * right_weight;

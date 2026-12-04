@@ -2,7 +2,7 @@
 // Filter operator for DBSP-style incremental computation
 // This operator filters rows based on predicates
 
-use crate::incremental::dbsp::{Delta, DeltaPair};
+use crate::incremental::dbsp::{BorrowedVal, Delta, DeltaPair};
 use crate::incremental::operator::{
     ComputationTracker, DbspStateCursors, EvalState, IncrementalOperator,
 };
@@ -62,6 +62,184 @@ pub struct FilterOperator {
     tracker: Option<Arc<Mutex<ComputationTracker>>>,
 }
 
+enum PredWork<'a> {
+    Eval(&'a FilterPredicate),
+    ApplyAnd,
+    ApplyOr,
+}
+
+#[inline]
+fn eval_leaf_borrowed<'a>(
+    predicate: &FilterPredicate,
+    mut col: impl FnMut(usize) -> BorrowedVal<'a>,
+) -> Option<bool> {
+    match predicate {
+        FilterPredicate::None => Some(true),
+        FilterPredicate::Equals { column_idx, value } => {
+            let lhs = col(*column_idx);
+            let rhs = BorrowedVal::from_value(value);
+            Some(lhs.sql_cmp_non_null(&rhs) == Some(Ordering::Equal))
+        }
+        FilterPredicate::NotEquals { column_idx, value } => {
+            let lhs = col(*column_idx);
+            let rhs = BorrowedVal::from_value(value);
+            Some(
+                lhs.sql_cmp_non_null(&rhs)
+                    .is_some_and(|o| o != Ordering::Equal),
+            )
+        }
+        FilterPredicate::GreaterThan { column_idx, value } => {
+            let lhs = col(*column_idx);
+            let rhs = BorrowedVal::from_value(value);
+            Some(lhs.sql_cmp_non_null(&rhs) == Some(Ordering::Greater))
+        }
+        FilterPredicate::GreaterThanOrEqual { column_idx, value } => {
+            let lhs = col(*column_idx);
+            let rhs = BorrowedVal::from_value(value);
+            Some(
+                lhs.sql_cmp_non_null(&rhs)
+                    .is_some_and(|o| o != Ordering::Less),
+            )
+        }
+        FilterPredicate::LessThan { column_idx, value } => {
+            let lhs = col(*column_idx);
+            let rhs = BorrowedVal::from_value(value);
+            Some(lhs.sql_cmp_non_null(&rhs) == Some(Ordering::Less))
+        }
+        FilterPredicate::LessThanOrEqual { column_idx, value } => {
+            let lhs = col(*column_idx);
+            let rhs = BorrowedVal::from_value(value);
+            Some(
+                lhs.sql_cmp_non_null(&rhs)
+                    .is_some_and(|o| o != Ordering::Greater),
+            )
+        }
+        FilterPredicate::ColumnEquals {
+            left_idx,
+            right_idx,
+        } => {
+            let lhs = col(*left_idx);
+            let rhs = col(*right_idx);
+            Some(lhs.sql_cmp_non_null(&rhs) == Some(Ordering::Equal))
+        }
+        FilterPredicate::ColumnNotEquals {
+            left_idx,
+            right_idx,
+        } => {
+            let lhs = col(*left_idx);
+            let rhs = col(*right_idx);
+            Some(
+                lhs.sql_cmp_non_null(&rhs)
+                    .is_some_and(|o| o != Ordering::Equal),
+            )
+        }
+        FilterPredicate::ColumnGreaterThan {
+            left_idx,
+            right_idx,
+        } => {
+            let lhs = col(*left_idx);
+            let rhs = col(*right_idx);
+            Some(lhs.sql_cmp_non_null(&rhs) == Some(Ordering::Greater))
+        }
+        FilterPredicate::ColumnGreaterThanOrEqual {
+            left_idx,
+            right_idx,
+        } => {
+            let lhs = col(*left_idx);
+            let rhs = col(*right_idx);
+            Some(
+                lhs.sql_cmp_non_null(&rhs)
+                    .is_some_and(|o| o != Ordering::Less),
+            )
+        }
+        FilterPredicate::ColumnLessThan {
+            left_idx,
+            right_idx,
+        } => {
+            let lhs = col(*left_idx);
+            let rhs = col(*right_idx);
+            Some(lhs.sql_cmp_non_null(&rhs) == Some(Ordering::Less))
+        }
+        FilterPredicate::ColumnLessThanOrEqual {
+            left_idx,
+            right_idx,
+        } => {
+            let lhs = col(*left_idx);
+            let rhs = col(*right_idx);
+            Some(
+                lhs.sql_cmp_non_null(&rhs)
+                    .is_some_and(|o| o != Ordering::Greater),
+            )
+        }
+        FilterPredicate::IsNull { column_idx } => {
+            Some(matches!(col(*column_idx), BorrowedVal::Null))
+        }
+        FilterPredicate::IsNotNull { column_idx } => {
+            Some(!matches!(col(*column_idx), BorrowedVal::Null))
+        }
+        FilterPredicate::And(_, _) | FilterPredicate::Or(_, _) => None,
+    }
+}
+
+/// Evaluates `predicate` iteratively over columns returned by `col` with zero recursion and SQL
+/// three-valued NULL comparison semantics.
+fn evaluate_predicate_with<'a>(
+    predicate: &FilterPredicate,
+    mut col: impl FnMut(usize) -> BorrowedVal<'a>,
+) -> bool {
+    if let Some(leaf) = eval_leaf_borrowed(predicate, &mut col) {
+        return leaf;
+    }
+
+    let mut work = Vec::new();
+    let mut results = Vec::new();
+    work.push(PredWork::Eval(predicate));
+
+    while let Some(step) = work.pop() {
+        match step {
+            PredWork::ApplyAnd => {
+                let rhs = results.pop().unwrap_or(false);
+                let lhs = results.pop().unwrap_or(false);
+                results.push(lhs && rhs);
+            }
+            PredWork::ApplyOr => {
+                let rhs = results.pop().unwrap_or(false);
+                let lhs = results.pop().unwrap_or(false);
+                results.push(lhs || rhs);
+            }
+            PredWork::Eval(pred) => match pred {
+                FilterPredicate::And(left, right) => {
+                    work.push(PredWork::ApplyAnd);
+                    work.push(PredWork::Eval(right));
+                    work.push(PredWork::Eval(left));
+                }
+                FilterPredicate::Or(left, right) => {
+                    work.push(PredWork::ApplyOr);
+                    work.push(PredWork::Eval(right));
+                    work.push(PredWork::Eval(left));
+                }
+                other => {
+                    results.push(eval_leaf_borrowed(other, &mut col).unwrap_or(false));
+                }
+            },
+        }
+    }
+
+    results.pop().unwrap_or(false)
+}
+
+/// Iterative, zero-recursion evaluation of [`FilterPredicate`] over borrowed column values.
+#[inline]
+#[must_use]
+pub fn evaluate_predicate_borrowed(
+    predicate: &FilterPredicate,
+    values: &[BorrowedVal<'_>],
+) -> bool {
+    evaluate_predicate_with(predicate, |idx| {
+        values.get(idx).copied().unwrap_or(BorrowedVal::Null)
+    })
+}
+
 impl FilterOperator {
     pub fn new(predicate: FilterPredicate) -> Self {
         Self {
@@ -76,99 +254,11 @@ impl FilterOperator {
     }
 
     pub fn evaluate_predicate(&self, values: &[Value]) -> bool {
-        match &self.predicate {
-            FilterPredicate::None => true,
-            FilterPredicate::Equals { column_idx, value } => {
-                let v = &values[*column_idx];
-                v == value
-            }
-            FilterPredicate::NotEquals { column_idx, value } => {
-                let v = &values[*column_idx];
-                v != value
-            }
-            FilterPredicate::GreaterThan { column_idx, value } => {
-                let v = &values[*column_idx];
-                v.cmp(value) == Ordering::Greater
-            }
-            FilterPredicate::GreaterThanOrEqual { column_idx, value } => {
-                let v = &values[*column_idx];
-                v.cmp(value) != Ordering::Less
-            }
-            FilterPredicate::LessThan { column_idx, value } => {
-                let v = &values[*column_idx];
-                v.cmp(value) == Ordering::Less
-            }
-            FilterPredicate::LessThanOrEqual { column_idx, value } => {
-                let v = &values[*column_idx];
-                v.cmp(value) != Ordering::Greater
-            }
-            FilterPredicate::And(left, right) => {
-                // Temporarily create sub-filters to evaluate
-                let left_filter = FilterOperator::new((**left).clone());
-                let right_filter = FilterOperator::new((**right).clone());
-                left_filter.evaluate_predicate(values) && right_filter.evaluate_predicate(values)
-            }
-            FilterPredicate::Or(left, right) => {
-                let left_filter = FilterOperator::new((**left).clone());
-                let right_filter = FilterOperator::new((**right).clone());
-                left_filter.evaluate_predicate(values) || right_filter.evaluate_predicate(values)
-            }
-
-            FilterPredicate::ColumnEquals {
-                left_idx,
-                right_idx,
-            } => {
-                let left = &values[*left_idx];
-                let right = &values[*right_idx];
-                left == right
-            }
-            FilterPredicate::ColumnNotEquals {
-                left_idx,
-                right_idx,
-            } => {
-                let left = &values[*left_idx];
-                let right = &values[*right_idx];
-                left != right
-            }
-            FilterPredicate::ColumnGreaterThan {
-                left_idx,
-                right_idx,
-            } => {
-                let left = &values[*left_idx];
-                let right = &values[*right_idx];
-                left.cmp(right) == Ordering::Greater
-            }
-            FilterPredicate::ColumnGreaterThanOrEqual {
-                left_idx,
-                right_idx,
-            } => {
-                let left = &values[*left_idx];
-                let right = &values[*right_idx];
-                left.cmp(right) != Ordering::Less
-            }
-            FilterPredicate::ColumnLessThan {
-                left_idx,
-                right_idx,
-            } => {
-                let left = &values[*left_idx];
-                let right = &values[*right_idx];
-                left.cmp(right) == Ordering::Less
-            }
-            FilterPredicate::ColumnLessThanOrEqual {
-                left_idx,
-                right_idx,
-            } => {
-                let left = &values[*left_idx];
-                let right = &values[*right_idx];
-                left.cmp(right) != Ordering::Greater
-            }
-            FilterPredicate::IsNull { column_idx } => {
-                matches!(values[*column_idx], Value::Null)
-            }
-            FilterPredicate::IsNotNull { column_idx } => {
-                !matches!(values[*column_idx], Value::Null)
-            }
-        }
+        evaluate_predicate_with(&self.predicate, |idx| {
+            values
+                .get(idx)
+                .map_or(BorrowedVal::Null, BorrowedVal::from_value)
+        })
     }
 }
 

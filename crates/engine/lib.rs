@@ -173,6 +173,7 @@ pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
 pub use dialect::{Dialect, PostgresDialect, SqliteDialect};
 pub use error::{io_error, BudgetFull, CompletionError, LimboError};
 pub use function::ContextCollationFunction;
+pub use incremental::dbsp;
 #[cfg(feature = "io_memory_yield")]
 pub use io::MemoryYieldIO;
 #[cfg(all(feature = "fs", target_family = "unix", not(miri)))]

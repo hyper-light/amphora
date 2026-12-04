@@ -393,9 +393,9 @@ impl DbspNode {
     }
 }
 
-/// Version number for the DBSP circuit format
-/// This should be incremented when the circuit structure changes
-pub const DBSP_CIRCUIT_VERSION: u32 = 1;
+/// Version number for the DBSP circuit format.
+/// Bumped from 1 -> 2 when `Hash128` migrated from SHA-1 UUIDv5 to streaming XXH3-128.
+pub const DBSP_CIRCUIT_VERSION: u32 = 2;
 
 /// Represents a complete DBSP circuit (DAG of operators)
 #[derive(Debug)]

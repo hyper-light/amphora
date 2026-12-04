@@ -132,6 +132,40 @@ pub const TEMP_SCHEMA_TABLE_NAME: &str = "sqlite_temp_schema";
 pub const TEMP_SCHEMA_TABLE_NAME_ALT: &str = "sqlite_temp_master";
 pub const SQLITE_SEQUENCE_TABLE_NAME: &str = "sqlite_sequence";
 pub const TURSO_TYPES_TABLE_NAME: &str = "__turso_internal_types";
+/// Parses `__turso_internal_dbsp_state_v<version>_<viewname>` at the schema-load boundary.
+///
+/// Fails closed with [`LimboError::Corrupt`] on any version mismatch or malformed state table name
+/// so persisted materialized views never silently disappear or serve corrupt aggregates across a
+/// circuit-version upgrade (`CLAUDE.md §3`).
+fn parse_dbsp_state_table_name(table_name: &str) -> Result<Option<&str>> {
+    let Some(suffix) = table_name.strip_prefix(DBSP_TABLE_PREFIX) else {
+        return Ok(None);
+    };
+    let Some((version_str, view_name)) = suffix.split_once('_') else {
+        return Err(LimboError::Corrupt(format!(
+            "malformed DBSP state table '{table_name}': missing version separator (expected v{DBSP_CIRCUIT_VERSION})"
+        )));
+    };
+    if view_name.is_empty() {
+        return Err(LimboError::Corrupt(format!(
+            "malformed DBSP state table '{table_name}': empty view name"
+        )));
+    }
+    let stored_version = version_str.parse::<u32>().map_err(|_| {
+        LimboError::Corrupt(format!(
+            "malformed DBSP state table '{table_name}': invalid version '{version_str}' (expected v{DBSP_CIRCUIT_VERSION})"
+        ))
+    })?;
+    if stored_version != DBSP_CIRCUIT_VERSION {
+        return Err(LimboError::Corrupt(format!(
+            "materialized view '{view_name}' persists DBSP circuit version {stored_version}, \
+             which is incompatible with current version {DBSP_CIRCUIT_VERSION}; \
+             rebuild or recreate the view under v{DBSP_CIRCUIT_VERSION}"
+        )));
+    }
+    Ok(Some(view_name))
+}
+
 pub const DBSP_TABLE_PREFIX: &str = "__turso_internal_dbsp_state_v";
 pub const TURSO_INTERNAL_PREFIX: &str = "__turso_internal_";
 pub const SEQ_BACKING_TABLE_PREFIX: &str = "__turso_internal_seq_";
@@ -2151,20 +2185,10 @@ impl Schema {
         dbsp_state_index_roots: HashMap<String, i64>,
     ) -> Result<()> {
         for (view_name, (sql, main_root)) in materialized_view_info {
-            // Look up the DBSP state root for this view
-            // If missing, it means version mismatch - skip this view
-            // Check if we have a compatible DBSP state root
-            let dbsp_state_root = if let Some(&root) = dbsp_state_roots.get(&view_name) {
-                root
-            } else {
-                tracing::warn!(
-                    "Materialized view '{}' has incompatible version or missing DBSP state table",
-                    view_name
-                );
-                // Track this as an incompatible view
-                self.incompatible_views.insert(view_name.clone());
-                // Use a dummy root page - the view won't be usable anyway
-                0
+            let Some(&dbsp_state_root) = dbsp_state_roots.get(&view_name) else {
+                return Err(LimboError::Corrupt(format!(
+                    "materialized view '{view_name}' is missing compatible DBSP v{DBSP_CIRCUIT_VERSION} state table"
+                )));
             };
 
             // Look up the DBSP state index root (may not exist for older schemas)
@@ -2384,35 +2408,8 @@ impl Schema {
                         return Ok(());
                     }
 
-                    // Check if this is a DBSP state table
-                    if table.name.starts_with(DBSP_TABLE_PREFIX) {
-                        // Extract version and view name from __turso_internal_dbsp_state_v<version>_<viewname>
-                        let suffix = table.name.strip_prefix(DBSP_TABLE_PREFIX).unwrap();
-
-                        // Parse version and view name (format: "<version>_<viewname>")
-                        if let Some(underscore_pos) = suffix.find('_') {
-                            let version_str = &suffix[..underscore_pos];
-                            let view_name = &suffix[underscore_pos + 1..];
-
-                            // Check version compatibility
-                            if let Ok(stored_version) = version_str.parse::<u32>() {
-                                if stored_version == DBSP_CIRCUIT_VERSION {
-                                    // Version matches, store the root page
-                                    dbsp_state_roots.insert(view_name.to_string(), root_page);
-                                } else {
-                                    // Version mismatch - DO NOT insert into dbsp_state_roots
-                                    // This will cause populate_materialized_views to skip this view
-                                    tracing::warn!(
-                                        "Skipping materialized view '{}' - has version {} but current version is {}. DROP and recreate the view to use it.",
-                                        view_name,
-                                        stored_version,
-                                        DBSP_CIRCUIT_VERSION
-                                    );
-                                    // We can't track incompatible views here since we're in handle_schema_row
-                                    // which doesn't have mutable access to self
-                                }
-                            }
-                        }
+                    if let Some(view_name) = parse_dbsp_state_table_name(&table.name)? {
+                        dbsp_state_roots.insert(view_name.to_string(), root_page);
                     }
 
                     let mut table = table;
@@ -2461,24 +2458,8 @@ impl Schema {
                         let index_name = name.to_string();
                         let table_name = table_name.to_string();
 
-                        // Check if this is an index for a DBSP state table
-                        if table_name.starts_with(DBSP_TABLE_PREFIX) {
-                            // Extract version and view name from __turso_internal_dbsp_state_v<version>_<viewname>
-                            let suffix = table_name.strip_prefix(DBSP_TABLE_PREFIX).unwrap();
-
-                            // Parse version and view name (format: "<version>_<viewname>")
-                            if let Some(underscore_pos) = suffix.find('_') {
-                                let version_str = &suffix[..underscore_pos];
-                                let view_name = &suffix[underscore_pos + 1..];
-
-                                // Only store index root if version matches
-                                if let Ok(stored_version) = version_str.parse::<u32>() {
-                                    if stored_version == DBSP_CIRCUIT_VERSION {
-                                        dbsp_state_index_roots
-                                            .insert(view_name.to_string(), root_page);
-                                    }
-                                }
-                            }
+                        if let Some(view_name) = parse_dbsp_state_table_name(&table_name)? {
+                            dbsp_state_index_roots.insert(view_name.to_string(), root_page);
                         } else {
                             match automatic_indices.entry(table_name) {
                                 std::collections::hash_map::Entry::Vacant(e) => {

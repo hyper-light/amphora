@@ -1,8 +1,7 @@
 // Aggregate operator for DBSP-style incremental computation
 
 use crate::function::{AggFunc, Func};
-use crate::incremental::dbsp::Hash128;
-use crate::incremental::dbsp::{Delta, DeltaPair, HashableRow};
+use crate::incremental::dbsp::{BorrowedVal, Delta, DeltaPair, Hash128, HashableRow};
 use crate::incremental::operator::{
     generate_storage_id, ComputationTracker, DbspStateCursors, EvalState, IncrementalOperator,
 };
@@ -79,12 +78,13 @@ pub const AGG_TYPE_REGULAR: u8 = 0b00; // COUNT/SUM/AVG
 pub const AGG_TYPE_MINMAX: u8 = 0b01; // MIN/MAX (BTree ordering gives both)
 pub const AGG_TYPE_DISTINCT: u8 = 0b10; // DISTINCT values tracking
 
-/// Hash a Value to generate an element_id for DISTINCT storage
-/// Uses HashableRow with column_idx as rowid for consistent hashing
+/// Hash a Value to generate an element_id for DISTINCT storage without cloning.
 fn hash_value(value: &Value, column_idx: usize) -> Hash128 {
-    // Use column_idx as rowid to ensure different columns with same value get different hashes
-    let row = HashableRow::new(column_idx as i64, vec![value.clone()]);
-    row.cached_hash()
+    let col_i64 = i64::try_from(column_idx).unwrap_or(i64::MAX);
+    Hash128::hash_borrowed(&[
+        BorrowedVal::Integer(col_i64),
+        BorrowedVal::from_value(value),
+    ])
 }
 
 // Serialization type codes for aggregate functions
