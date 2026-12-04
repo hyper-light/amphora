@@ -514,10 +514,11 @@ impl DoUpdateSubqueries {
         let mut target_table = scope.joined_tables().first().cloned().ok_or_else(|| {
             crate::LimboError::InternalError("an UPSERT without its target table".into())
         })?;
-        target_table.internal_id = program.table_reference_counter.next();
+        let row = program.table_reference_counter.next();
+        target_table.internal_id = row;
         TARGET_IN_SUBQUERY.clone_into(&mut target_table.identifier);
         target_table.col_used_mask = Default::default();
-        subqueries.target = Some(target_table.internal_id);
+        subqueries.target = Some(row);
         let excluded = |name: &str| -> crate::Result<ast::Expr> {
             let name = normalize_ident(name);
             let register = match insertion.get_col_mapping_by_name(&name) {
@@ -599,10 +600,13 @@ impl DoUpdateSubqueries {
                         return Ok(WalkControl::Continue);
                     }
                     let mut reads_excluded = false;
-                    // The subquery, and those on the left of its IN, which are planned with it.
+                    // The subquery, and those on the left of its IN, which are planned with it, as
+                    // is the row's column that left compares.
                     walk_expr_mut(node, &mut |inner| {
                         if let Some(select) = subquery_of(inner) {
                             namespaces.rewrite_subquery(select, &rows, &mut reads_excluded)?;
+                        } else {
+                            bind_row_column(inner, ctx.table, row, namespaces, rows.allow_excluded);
                         }
                         Ok(WalkControl::Continue)
                     })?;
@@ -1614,6 +1618,52 @@ fn subquery_of(expr: &mut ast::Expr) -> Option<&mut ast::Select> {
         | ast::Expr::InSelect { rhs: select, .. } => Some(select),
         _ => None,
     }
+}
+
+/// Binds a name of the conflicting row's column or rowid on an IN's left to `row`, that row's
+/// table where the IN is planned, so the IN compares by the column's affinity and collation as
+/// `x IN (SELECT y)` compares `x = y` (datatype3.html §4.2, §7.1). `excluded.*` keeps its name:
+/// SQLite 3.54.1 reads it as a register (resolve.c lookupName), which has neither.
+/// [`rewrite_expr_to_registers`] reads a bound column from the row's registers.
+fn bind_row_column(
+    expr: &mut ast::Expr,
+    table: &BTreeTable,
+    row: ast::TableInternalId,
+    namespaces: &UpsertNamespaceMode,
+    allow_excluded: bool,
+) {
+    let names_row = match expr {
+        ast::Expr::Id(_) => true,
+        ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => {
+            namespaces.classify_expr(expr, allow_excluded) == Some(UpsertNamespace::Target)
+        }
+        _ => false,
+    };
+    let (
+        true,
+        ast::Expr::Id(name)
+        | ast::Expr::Qualified(_, name)
+        | ast::Expr::DoublyQualified(_, _, name),
+    ) = (names_row, &*expr)
+    else {
+        return;
+    };
+    let name = normalize_ident(name.as_str());
+    *expr = match table.get_column(&name) {
+        Some((column, def)) => ast::Expr::Column {
+            database: None,
+            table: row,
+            column,
+            is_rowid_alias: def.is_rowid_alias(),
+        },
+        None if table.has_rowid && ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) => {
+            ast::Expr::RowId {
+                database: None,
+                table: row,
+            }
+        }
+        None => return,
+    };
 }
 
 /// Emit the bytecode to implement the `DO UPDATE` arm of an UPSERT.
@@ -3089,6 +3139,25 @@ fn rewrite_expr_to_registers_with_mode(
                         bail_parse_error!("no such column: {}", name.as_str());
                     }
                 }
+                // The row's column or rowid that `bind_row_column` bound on an IN's left: no other
+                // column is bound outside a DO UPDATE's subqueries.
+                Expr::Column {
+                    column,
+                    is_rowid_alias,
+                    ..
+                } => {
+                    let reg = if *is_rowid_alias {
+                        rowid_reg
+                    } else {
+                        base_start
+                            .checked_add(layout.to_reg_offset(*column))
+                            .ok_or_else(|| {
+                                crate::LimboError::InternalError("row register overflow".into())
+                            })?
+                    };
+                    *expr = Expr::Register(reg);
+                }
+                Expr::RowId { .. } => *expr = Expr::Register(rowid_reg),
                 _ => {}
             }
             Ok(WalkControl::Continue)
