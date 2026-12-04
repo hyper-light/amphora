@@ -2700,6 +2700,7 @@ impl ProgramBuilder {
             .unwrap_or_default();
         let memory_tables = memory_tables(&self.insns);
         let writes_pager_header = super::writes_pager_header(&self.insns);
+        let reads_pager_directly = super::reads_pager_directly(&self.insns);
         let prepared = PreparedProgram {
             row_count_sites,
             max_registers: self.next_free_register,
@@ -2738,6 +2739,7 @@ impl ProgramBuilder {
             read_databases: self.read_databases,
             leaf_batch_plan: None,
             writes_pager_header,
+            reads_pager_directly,
         };
         Ok(prepared)
     }

@@ -4397,7 +4397,7 @@ impl OpBulkInsertState {
                         return Ok(IOResult::Done(()));
                     }
                     self.auto_rowid_source = AutoRowidSource::VersionedAllocator;
-                    match versioned.next_rowid()? {
+                    match versioned.next_rowid_after(self.running_max)? {
                         Some((first, _)) => {
                             self.running_max = Some(first);
                             self.rowids.push(first);
@@ -4950,7 +4950,7 @@ impl OpBulkInsertState {
                             .into(),
                     ));
                 };
-                match versioned.next_rowid()? {
+                match versioned.next_rowid_after(self.running_max)? {
                     Some((next, _)) => {
                         self.running_max = Some(next);
                         self.rowids.push(next);

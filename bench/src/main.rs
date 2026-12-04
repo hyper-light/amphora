@@ -31,6 +31,7 @@
 
 mod blink;
 mod cc;
+mod ceiling;
 mod clickhouse;
 mod cluster;
 mod colcopy;
@@ -769,6 +770,10 @@ fn main() -> anyhow::Result<()> {
     // The versioned storage's commit validations against each other (`cc.rs`, G8 step 1).
     if std::env::args().any(|a| a == "--cc") {
         return cc::main();
+    }
+    // 18-core prepared SQL point reads and durable F_FULLFSYNC writes ceiling (`ceiling.rs`).
+    if std::env::args().any(|a| a == "--ceiling") {
+        return ceiling::main();
     }
     // The versioned storage's B-link tree on its own (`blink.rs`).
     if std::env::args().any(|a| a == "--blink") {

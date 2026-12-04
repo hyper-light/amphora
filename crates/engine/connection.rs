@@ -3030,6 +3030,11 @@ impl Connection {
     /// Amphora (G7 step 2, `AC-NS.2.1`): the versioned storage the database at `db` keeps its
     /// trees on: the main database's, or an attached database's own; none for TEMP, whose trees
     /// stay on its pager, or with the switch off.
+    #[inline]
+    pub(crate) fn main_versioned(&self) -> Option<&crate::storage::versioned::switch::Switch> {
+        self.versioned.as_deref()
+    }
+
     pub(crate) fn versioned_for(
         &self,
         db: usize,
@@ -3053,9 +3058,11 @@ impl Connection {
             return Ok(());
         };
         let mut first = f(main).err();
-        for switch in self.versioned_attached.read().values() {
-            if let Err(e) = f(switch) {
-                first.get_or_insert(e);
+        if self.has_non_main_pagers.load(Ordering::Acquire) {
+            for switch in self.versioned_attached.read().values() {
+                if let Err(e) = f(switch) {
+                    first.get_or_insert(e);
+                }
             }
         }
         first.map_or(Ok(()), Err)

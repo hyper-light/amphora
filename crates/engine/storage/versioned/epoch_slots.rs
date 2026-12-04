@@ -422,6 +422,22 @@ impl WorkerTable {
     }
 
     fn acquire_slot_index(&self) -> Result<usize> {
+        self.acquire_slot_index_hinted(None)
+    }
+
+    fn acquire_slot_index_hinted(&self, hint: Option<usize>) -> Result<usize> {
+        if let Some(idx) = hint {
+            if let Some(slot) = self.slot(idx) {
+                if !slot.in_use.load(Ordering::Relaxed)
+                    && slot
+                        .in_use
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    return Ok(idx);
+                }
+            }
+        }
         loop {
             let cap = self.allocated_cap.load(Ordering::Acquire);
             let start = self
@@ -510,7 +526,19 @@ impl WorkerTable {
     /// of the returned [`EpochGuard`], releasing the slot automatically on drop.
     #[inline]
     pub fn enter_reclaim_epoch(&self) -> Result<EpochGuard<'_>> {
-        let slot_index = self.acquire_slot_index()?;
+        thread_local! {
+            static LOCAL_OP_HINT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+        }
+        let hint = LOCAL_OP_HINT.with(|c| {
+            let v = c.get();
+            if v == usize::MAX {
+                None
+            } else {
+                Some(v)
+            }
+        });
+        let slot_index = self.acquire_slot_index_hinted(hint)?;
+        LOCAL_OP_HINT.with(|c| c.set(slot_index));
         let Some(slot) = self.slot(slot_index) else {
             return Err(LimboError::InternalError(
                 "epoch_slots: missing acquired worker slot".into(),
@@ -546,7 +574,20 @@ impl WorkerTable {
     /// Pins a lock-free read-only snapshot against `visible` into a free [`WorkerSlot`], paired
     /// with [`WorkerTable::close_read_snapshot`].
     pub fn pin_read_snapshot(&self, visible: &AtomicU64) -> Result<u64> {
-        let slot_index = self.acquire_slot_index()?;
+        let (_, start) = self.pin_read_snapshot_slot(visible, None)?;
+        Ok(start)
+    }
+
+    /// Pins a lock-free read-only snapshot against `visible` trying `hint` first to keep hot
+    /// readers on their own L1-resident slot (`no-shared-writes`), returning `(slot_index, start)`
+    /// for O(1) release via [`WorkerTable::release_read_snapshot_slot`].
+    #[inline]
+    pub fn pin_read_snapshot_slot(
+        &self,
+        visible: &AtomicU64,
+        hint: Option<usize>,
+    ) -> Result<(usize, u64)> {
+        let slot_index = self.acquire_slot_index_hinted(hint)?;
         let Some(slot) = self.slot(slot_index) else {
             return Err(LimboError::InternalError(
                 "epoch_slots: missing acquired read snapshot slot".into(),
@@ -564,7 +605,18 @@ impl WorkerTable {
             return Err(LimboError::IntegerOverflow);
         };
         slot.read_closable.store(v1, Ordering::Release);
-        Ok(v1)
+        Ok((slot_index, v1))
+    }
+
+    /// Releases a read-only snapshot slot previously returned by
+    /// [`WorkerTable::pin_read_snapshot_slot`] in O(1) with zero table scanning.
+    #[inline]
+    pub fn release_read_snapshot_slot(&self, slot_index: usize) {
+        if let Some(slot) = self.slot(slot_index) {
+            slot.read_closable.store(TS_UNPINNED, Ordering::Release);
+            slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.in_use.store(false, Ordering::Release);
+        }
     }
 
     /// Releases one read-only snapshot previously pinned at `start` via

@@ -1427,14 +1427,47 @@ pub fn op_open_read(
     // The main database's trees are on its versioned storage and an attached database's on its
     // own; a temp database's tables stay on its pager, their root pages its pages (G7 step 2,
     // `AC-NS.2.1`).
-    if let Some(switch) = program.connection.versioned_for(*db) {
+    if *db == crate::MAIN_DB_ID {
+        if let Some(switch) = program.connection.main_versioned() {
+            let for_write = !program.is_readonly();
+            let autocommit = program.connection.get_auto_commit();
+            if try_reuse_versioned_cursor(
+                state, *cursor_id, switch, *root_page, for_write, autocommit,
+            )? {
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
+            }
+            if let Some(cursor) = versioned_cursor(
+                &program.connection,
+                switch,
+                cursor_type,
+                *root_page,
+                &pager,
+                for_write,
+                autocommit,
+            )? {
+                replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
+            }
+        }
+    } else if let Some(switch) = program.connection.versioned_for(*db) {
+        let for_write = !program.is_readonly();
+        let autocommit = program.connection.get_auto_commit();
+        if try_reuse_versioned_cursor(
+            state, *cursor_id, &switch, *root_page, for_write, autocommit,
+        )? {
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
+        }
         if let Some(cursor) = versioned_cursor(
             &program.connection,
             &switch,
             cursor_type,
             *root_page,
             &pager,
-            !program.is_readonly(),
+            for_write,
+            autocommit,
         )? {
             replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
             state.pc += 1;
@@ -6117,9 +6150,34 @@ pub fn op_transaction_inner(
                             !conn.is_nested_stmt(),
                             "nested stmt should not begin a new read transaction"
                         );
+                        // Lock-free read-only autocommit fast path for versioned storage: when no
+                        // pager header write is in flight and the verified generation-tagged schema
+                        // cookie matches `*schema_cookie`, skip `pager.begin_read_tx()` and page-1
+                        // header reads so read-only queries avoid shared WAL read-lock contention
+                        // across cores (`AC-NS.2.1`).
+                        if !write
+                            && conn.get_auto_commit()
+                            && !program.writes_pager_header
+                            && !program.reads_pager_directly
+                            && !conn.has_non_main_pagers.load(Ordering::Acquire)
+                            && !pager.holds_read_lock()
+                        {
+                            if let Some(switch) = conn.main_versioned() {
+                                if switch.storage().schema_cookie_matches(*schema_cookie) {
+                                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
+                                    conn.set_tx_state(new_transaction_state);
+                                    *state.active_op_state.transaction() =
+                                        OpTransactionState::BeginStatement;
+                                    continue;
+                                }
+                                switch.note_pager_cookie_gen(
+                                    switch.storage().schema_cookie_gen_snapshot(),
+                                );
+                            }
+                        }
                         // Amphora (lane g7s2-19, `AC-NS.2.1`): the limit of the schema checks
                         // made in this read, read before it begins (`Switch::pager_read_begins`).
-                        if let Some(switch) = conn.versioned_for(*db) {
+                        if let Some(switch) = conn.main_versioned() {
                             switch.pager_read_begins();
                         }
                         pager.begin_read_tx()?;
@@ -6135,7 +6193,7 @@ pub fn op_transaction_inner(
                     // transaction takes the pager's write lock only for a program that writes the
                     // pager's header (a cookie, the journal mode, a vacuum), when that program runs,
                     // even inside a transaction that began without it.
-                    let versioned = !is_secondary_db && conn.versioned_for(*db).is_some();
+                    let versioned = !is_secondary_db && conn.main_versioned().is_some();
                     let takes_write_lock = if versioned {
                         matches!(new_transaction_state, TransactionState::Write { .. })
                             && !conn.is_nested_stmt()
@@ -6151,6 +6209,11 @@ pub fn op_transaction_inner(
                             !conn.is_nested_stmt(),
                             "nested stmt should not begin a new write transaction"
                         );
+                        if versioned {
+                            if let Some(switch) = conn.main_versioned() {
+                                switch.storage().invalidate_schema_cookie();
+                            }
+                        }
                         let begin_w_tx_res = pager.begin_write_tx(conn.wal_auto_actions());
                         if matches!(
                             &begin_w_tx_res,
@@ -6247,12 +6310,26 @@ pub fn op_transaction_inner(
                 match res {
                     Ok(IOResult::Done(header_schema_cookie)) => {
                         if header_schema_cookie != *schema_cookie {
+                            if is_main_db {
+                                if let Some(switch) = program.connection.main_versioned() {
+                                    let _ = switch.take_pager_cookie_gen();
+                                }
+                            }
                             tracing::debug!(
                                 "schema changed, force reprepare: {} != {}",
                                 header_schema_cookie,
                                 *schema_cookie
                             );
                             return Err(LimboError::SchemaUpdated.into());
+                        }
+                        if is_main_db && !write && !pager.holds_write_lock() {
+                            if let Some(switch) = program.connection.main_versioned() {
+                                if let Some(gen_before) = switch.take_pager_cookie_gen() {
+                                    switch
+                                        .storage()
+                                        .cache_schema_cookie(gen_before, header_schema_cookie);
+                                }
+                            }
                         }
                     }
                     Ok(IOResult::IO(io)) => return Ok(state.suspend_on_io(io)),
@@ -14794,7 +14871,20 @@ pub fn op_insert(
                 let needs_capture = (has_dependent_views || state.active_op_state.insert().skip_on)
                     && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE);
 
-                if flag.has(InsertFlags::REQUIRE_SEEK) {
+                let may_be_noop_update = flag.has(InsertFlags::SKIP_LAST_ROWID)
+                    && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE);
+                let skip_versioned_seek = flag.has(InsertFlags::REQUIRE_SEEK)
+                    && !needs_capture
+                    && !may_be_noop_update
+                    && {
+                        let cursor = get_cursor!(state, *cursor_id).as_btree_mut();
+                        cursor.is_versioned() && cursor.has_rowid()
+                    };
+
+                if skip_versioned_seek {
+                    state.active_op_state.insert().is_noop_update = false;
+                    state.active_op_state.insert().sub_state = OpInsertSubState::Insert;
+                } else if flag.has(InsertFlags::REQUIRE_SEEK) {
                     state.active_op_state.insert().sub_state = OpInsertSubState::Seek;
                 } else if needs_capture {
                     state.active_op_state.insert().sub_state = OpInsertSubState::CaptureRecord;
@@ -15452,6 +15542,30 @@ pub fn op_idx_insert(
             let CursorType::BTreeIndex(index_meta) = cursor_type else {
                 panic!("IdxInsert: not a BTreeIndex cursor");
             };
+
+            // Non-unique secondary indexes on `VersionedCursor` insert directly by key without
+            // needing legacy B-tree cursor positioning; skipping `seek_internal` avoids copying a
+            // 4 KiB leaf and recording wide right-edge SSI gap ranges on monotonic indexes.
+            if !index_meta.unique {
+                let record_ref = record_to_insert.as_record_ref();
+                let mut did_direct = false;
+                if let Some(Some(Cursor::Dyn(cursor, ..))) = state.cursors.get_mut(cursor_id) {
+                    if let Some(vcursor) = (cursor.as_mut() as &mut dyn Any)
+                        .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>(
+                    ) {
+                        vcursor.insert_index_direct(record_ref)?;
+                        did_direct = true;
+                    }
+                }
+                if did_direct {
+                    if flags.has(IdxInsertFlags::NCHANGE) {
+                        state.record_rows_written(1);
+                    }
+                    state.active_op_state.clear();
+                    state.pc += 1;
+                    return Ok(InsnFunctionStepResult::Step);
+                }
+            }
 
             // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
             // Skip the redundant seek and go directly to insert.
@@ -16213,6 +16327,41 @@ pub fn op_offset_limit(
 // this cursor may be reused for next insert
 // Update: tablemoveto is used to travers on not exists, on insert depending on flags if nonseek it traverses again.
 // If not there might be some optimizations obviously.
+/// Rebinds a recycled [`VersionedCursor`] from `state.versioned_kept` in place when available.
+fn try_reuse_versioned_cursor(
+    state: &mut ProgramState,
+    cursor_id: usize,
+    switch: &crate::storage::versioned::switch::Switch,
+    root_page: i64,
+    for_write: bool,
+    autocommit: bool,
+) -> Result<bool> {
+    let Some(mut kept) = state
+        .versioned_kept
+        .get_mut(cursor_id)
+        .and_then(Option::take)
+    else {
+        return Ok(false);
+    };
+    let rebound = if let Cursor::Dyn(ref mut cursor, ..) = kept {
+        if let Some(vcursor) = (cursor.as_mut() as &mut dyn Any)
+            .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>()
+        {
+            switch.try_rebind_cursor(vcursor, root_page, for_write, autocommit)?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if rebound {
+        replace_cursor(&mut state.cursors, cursor_id, kept)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Amphora (G7 step 2, `AC-NS.2.1`): with the connection's switch on, the cursor on the versioned
 /// storage's tree at `root_page` for a table or an index; `None` for a cursor of another kind.
 fn versioned_cursor(
@@ -16222,6 +16371,7 @@ fn versioned_cursor(
     root_page: i64,
     pager: &Arc<Pager>,
     for_write: bool,
+    autocommit: bool,
 ) -> Result<Option<Cursor>> {
     let index = match cursor_type {
         CursorType::BTreeTable(table) if table.has_rowid => None,
@@ -16238,7 +16388,7 @@ fn versioned_cursor(
         _ => return Ok(None),
     };
     let cursor = switch
-        .cursor_with_access(root_page, index, pager.clone(), for_write)?
+        .cursor_with_access(root_page, index, pager.clone(), for_write, autocommit)?
         .watched_by(conn);
     Ok(Some(Cursor::new_btree_dyn(Box::new(cursor))))
 }
@@ -16339,7 +16489,36 @@ pub fn op_open_write(
 
     if !can_reuse_cursor {
         // By database, as in `op_open_read`.
-        if let Some(switch) = program.connection.versioned_for(*db) {
+        if *db == crate::MAIN_DB_ID {
+            if let Some(switch) = program.connection.main_versioned() {
+                let autocommit = program.connection.get_auto_commit();
+                if try_reuse_versioned_cursor(
+                    state, *cursor_id, switch, root_page, true, autocommit,
+                )? {
+                    state.pc += 1;
+                    return Ok(InsnFunctionStepResult::Step);
+                }
+                if let Some(cursor) = versioned_cursor(
+                    &program.connection,
+                    switch,
+                    cursor_type,
+                    root_page,
+                    &pager,
+                    true,
+                    autocommit,
+                )? {
+                    replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
+                    state.pc += 1;
+                    return Ok(InsnFunctionStepResult::Step);
+                }
+            }
+        } else if let Some(switch) = program.connection.versioned_for(*db) {
+            let autocommit = program.connection.get_auto_commit();
+            if try_reuse_versioned_cursor(state, *cursor_id, &switch, root_page, true, autocommit)?
+            {
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
+            }
             if let Some(cursor) = versioned_cursor(
                 &program.connection,
                 &switch,
@@ -16347,12 +16526,14 @@ pub fn op_open_write(
                 root_page,
                 &pager,
                 true,
+                autocommit,
             )? {
-                replace_cursor(cursors, *cursor_id, cursor)?;
+                replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
             }
         }
+        let cursors = &mut state.cursors;
         let maybe_promote_to_mvcc_cursor = |btree_cursor: Box<BTreeCursor>,
                                             mv_cursor_type: MvccCursorType|
          -> Result<OpenedBTree> {

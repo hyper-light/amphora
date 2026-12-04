@@ -38,10 +38,11 @@ use super::version::{LeafSlice, Snapshot, Txn, VTree};
 use crate::error::LimboError;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::cursor::CursorYieldPoint;
-use crate::numeric::Numeric;
+use crate::numeric::{nonnan::NonNan, Numeric};
 use crate::storage::btree::{BTreeKey, CursorTrait};
 use crate::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use crate::sync::{Arc, Mutex, Weak};
+use crate::translate::collate::CollationSeq;
 use crate::types::{
     compare_immutable_iter, find_compare, get_tie_breaker_from_seek_op, AsValueRef, IOResult,
     IOResultOr, ImmutableRecord, ImmutableRecordRef, IndexInfo, RecordBuf, RecordCompare, SeekKey,
@@ -130,12 +131,19 @@ impl KeyOrder {
     /// The tree's comparison (`Database::open`'s): [`KeyOrder::order`], a record it can't read
     /// ordered by its bytes and marked.
     pub fn comparator(&self) -> Comparator {
+        if self.index.is_none() {
+            return Box::new(|a: &[u8], b: &[u8]| a.cmp(b));
+        }
         let order = self.clone();
         Box::new(move |a: &[u8], b: &[u8]| order.compare(a, b))
     }
 
     /// [`KeyOrder::order`], a record it can't read ordered by its bytes and marked.
+    #[inline]
     pub fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+        if self.index.is_none() {
+            return a.cmp(b);
+        }
         match self.order(a, b) {
             Ok(o) => o,
             Err(_) => {
@@ -480,11 +488,55 @@ enum At {
     Gap(Vec<u8>),
 }
 
+/// For a numeric SQLite value that has both an `Integer` and a `Float` encoding comparing `Equal`,
+/// returns `(min_byte_encoding, max_byte_encoding)` ordered by SQLite record serial-type bytes
+/// (`Float` = 7 < `Integer(0/1)` = 8/9; `Integer(other)` = 1..6 < `Float` = 7).
+fn numeric_encoding_bounds(v: ValueRef<'_>) -> Option<(ValueRef<'_>, ValueRef<'_>)> {
+    match v {
+        ValueRef::Numeric(Numeric::Integer(i)) => {
+            let f = NonNan::from(i);
+            if Numeric::Integer(i) == Numeric::Float(f) {
+                if i == 0 || i == 1 {
+                    Some((
+                        ValueRef::Numeric(Numeric::Float(f)),
+                        ValueRef::Numeric(Numeric::Integer(i)),
+                    ))
+                } else {
+                    Some((
+                        ValueRef::Numeric(Numeric::Integer(i)),
+                        ValueRef::Numeric(Numeric::Float(f)),
+                    ))
+                }
+            } else {
+                None
+            }
+        }
+        ValueRef::Numeric(Numeric::Float(f)) => {
+            let i = crate::numeric::real_same_as_int(f64::from(f))?;
+            let canon_f = NonNan::from(i);
+            if i == 0 || i == 1 {
+                Some((
+                    ValueRef::Numeric(Numeric::Float(canon_f)),
+                    ValueRef::Numeric(Numeric::Integer(i)),
+                ))
+            } else {
+                Some((
+                    ValueRef::Numeric(Numeric::Integer(i)),
+                    ValueRef::Numeric(Numeric::Float(canon_f)),
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The executor's cursor on one tree of a versioned database.
 pub struct VersionedCursor {
     db: Arc<Database>,
     tree: u64,
     root_page: i64,
+    /// `Versioned::catalog_epoch` captured at open so recycled cursors never cross DDL.
+    catalog_epoch: u64,
     order: KeyOrder,
     snap: Snapshot,
     txn: Option<SharedTxn>,
@@ -580,6 +632,7 @@ impl VersionedCursor {
     ) -> Result<Self> {
         db.v.with_tree(tree, |_| Ok(()))?;
         let root_page = i64::try_from(tree).map_err(|_| LimboError::IntegerOverflow)?;
+        let catalog_epoch = db.v.catalog_epoch();
         let (snap, txn) = match access {
             Access::Read(snap) => (snap, None),
             Access::Write(txn) => {
@@ -591,6 +644,7 @@ impl VersionedCursor {
             db,
             tree,
             root_page,
+            catalog_epoch,
             order,
             snap,
             txn,
@@ -609,6 +663,57 @@ impl VersionedCursor {
             #[cfg(any(test, injected_yields))]
             yield_instance: 0,
         })
+    }
+
+    /// Whether this recycled cursor targets the exact same `(db, tree)` at the same catalog epoch.
+    #[inline]
+    pub(crate) fn can_reuse_for(&self, db: &Arc<Database>, tree: u64, catalog_epoch: u64) -> bool {
+        Arc::ptr_eq(&self.db, db) && self.tree == tree && self.catalog_epoch == catalog_epoch
+    }
+
+    /// Detaches this cursor from its ended transaction/snapshot on `Statement::reset()` so idle
+    /// prepared statements never pin a `SharedTxn` or snapshot while keeping the heap allocation,
+    /// warm `Descender` inner-page cache, `Rows` buffers, `ImmutableRecord`, and prefix buffers.
+    pub(crate) fn rebind_idle(&mut self) {
+        self.txn = None;
+        self.snap = Snapshot::idle();
+        self.at = At::Nowhere;
+        self.null_flag = false;
+        self.leave();
+        self.blob = None;
+        self.blob_expired = false;
+        self.rows.exact = false;
+        self.rows.bytes.clear();
+        self.rows.at.clear();
+        self.rows.joined.row = None;
+        if self.rows.joined.value.capacity() > 0 {
+            self.rows.joined.value = Vec::new();
+        }
+        self.rows.bump_copy();
+    }
+
+    /// Rebinds an idle recycled cursor in place to `access` with zero heap allocations.
+    pub(crate) fn rebind(&mut self, access: Access) -> Result<()> {
+        let (snap, txn) = match access {
+            Access::Read(snap) => (snap, None),
+            Access::Write(txn) => {
+                let snap = txn.lock().as_ref().ok_or_else(ended)?.snapshot();
+                (snap, Some(txn))
+            }
+        };
+        self.snap = snap;
+        self.txn = txn;
+        self.at = At::Nowhere;
+        self.null_flag = false;
+        self.leave();
+        self.blob = None;
+        self.blob_expired = false;
+        self.rows.exact = false;
+        self.rows.bytes.clear();
+        self.rows.at.clear();
+        self.rows.joined.row = None;
+        self.rows.bump_copy();
+        Ok(())
     }
 
     /// The copy of the table leaf the cursor stands on (QT.7 on the versioned storage): none on
@@ -838,14 +943,27 @@ impl VersionedCursor {
     /// lazily seeded once from [`VersionedCursor::largest_rowid`] without recording an SSI tail
     /// range read (`AC-NS.2.1`). Returns `Ok(None)` only at `i64::MAX` for random fallback.
     pub(crate) fn next_rowid(&mut self) -> Result<Option<(i64, Option<i64>)>> {
-        if let Some(allocated) = self
-            .db
-            .v
-            .with_tree(self.tree, |vt| Ok(vt.try_next_rowid()))?
-        {
+        self.next_rowid_after(None)
+    }
+
+    /// Like [`VersionedCursor::next_rowid`], first observing any explicit `after` rowid seen
+    /// earlier in the same multi-row statement so auto-generated rowids stay strictly larger.
+    pub(crate) fn next_rowid_after(
+        &mut self,
+        after: Option<i64>,
+    ) -> Result<Option<(i64, Option<i64>)>> {
+        if let Some(allocated) = self.db.v.with_tree(self.tree, |vt| {
+            if let Some(seen) = after {
+                vt.observe_rowid(seen);
+            }
+            Ok(vt.try_next_rowid())
+        })? {
             return Ok(allocated);
         }
-        let seed = self.largest_rowid()?;
+        let seed = match (self.largest_rowid()?, after) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         self.db
             .v
             .with_tree(self.tree, |vt| Ok(vt.init_and_next_rowid(seed)))
@@ -1100,10 +1218,12 @@ impl VersionedCursor {
         self.rows.exact = false;
 
         let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
+        // GE tie-breaker (`Ordering::Greater`) ensures cells matching `values` on the prefix sort
+        // at or after the probe so `l.split` lands on the first matching cell.
         let point = Point::Probe {
             values,
             compare,
-            tie: Ordering::Less,
+            tie: get_tie_breaker_from_seek_op(SeekOp::GE { eq_only: false }),
         };
         enum ProbeStep {
             Found,
@@ -1269,6 +1389,327 @@ impl VersionedCursor {
         }
     }
 
+    /// Zero-leaf-copy exact full-key lookup (`SeekOp::GE { eq_only: true }` with all
+    /// `info.key_info.len()` columns supplied, e.g. `op_idx_delete` or full-key unique probe).
+    /// On binary-collated index trees (`num_cols == key_info.len()`), tries the lock-free seqlock
+    /// `VTree::get_into` path first and records either `keep_point` (when canonical) or a tight
+    /// numeric-encoding span `[lo, hi]` covering 100% of `Integer`/`Float` equivalents and 0% of
+    /// neighbor keys (`AC-NS.2.1`).
+    fn seek_values_full_exact(
+        &mut self,
+        values: &[ValueRef<'_>],
+        info: &IndexInfo,
+        compare: RecordCompare,
+    ) -> Result<SeekResult> {
+        self.null_flag = false;
+        self.leave();
+        let used_last_copy = self.rows.joined.row.take().is_some();
+        self.rows.bytes.clear();
+        self.rows.at.clear();
+        self.rows.exact = false;
+
+        let mut has_alt_numeric = false;
+        for (idx, &v) in values.iter().enumerate() {
+            let is_trailing_rowid = info.has_rowid && idx.checked_add(1) == Some(values.len());
+            if !is_trailing_rowid && numeric_encoding_bounds(v).is_some() {
+                has_alt_numeric = true;
+                break;
+            }
+        }
+
+        let key_buf = self.prefix_lo_buf.take().unwrap_or_else(RecordBuf::alloc);
+        let key_rec = ImmutableRecord::build(values.iter().copied(), key_buf)?;
+        let key_len = key_rec.get_payload().len();
+        self.rows.bytes.extend_from_slice(key_rec.get_payload());
+        let found = self.db.v.with_tree(self.tree, |vt| {
+            vt.get_into(
+                &self.db.v.pool,
+                &mut self.d,
+                &self.db.v.clock,
+                &self.snap,
+                key_rec.get_payload(),
+                &mut self.rows.bytes,
+            )
+        })?;
+
+        if !found && has_alt_numeric {
+            // Rare miss where an alternate numeric encoding (e.g. `1.0` vs `1`) could still exist:
+            // probe matching prefix cells on the leaf with zero whole-leaf copy.
+            self.prefix_lo_buf = Some(key_rec.retire());
+            self.rows.bytes.clear();
+            return self.seek_values_full_exact_probe(values, info, compare);
+        }
+
+        let mutation_seq = match &self.txn {
+            None => 0,
+            Some(shared) => {
+                let (tracks, seq) = {
+                    let guard = shared.lock();
+                    match guard.as_ref() {
+                        Some(txn) => (txn.tracks_reads(), txn.mutation_seq()),
+                        None => (false, u64::MAX),
+                    }
+                };
+                if tracks {
+                    if !has_alt_numeric {
+                        let mut guard = shared.lock();
+                        if let Some(txn) = guard.as_mut() {
+                            self.db
+                                .v
+                                .keep_point(txn, self.tree, key_rec.get_payload())?;
+                        }
+                    } else {
+                        let key_buf_back = key_rec.retire();
+                        let hi_buf = self.prefix_hi_buf.take().unwrap_or_else(RecordBuf::alloc);
+                        let lo_rec = ImmutableRecord::build(
+                            values.iter().enumerate().map(|(idx, &v)| {
+                                let is_rowid =
+                                    info.has_rowid && idx.checked_add(1) == Some(values.len());
+                                if is_rowid {
+                                    v
+                                } else {
+                                    numeric_encoding_bounds(v).map_or(v, |(lo, _)| lo)
+                                }
+                            }),
+                            key_buf_back,
+                        )?;
+                        let hi_rec = ImmutableRecord::build(
+                            values.iter().enumerate().map(|(idx, &v)| {
+                                let is_rowid =
+                                    info.has_rowid && idx.checked_add(1) == Some(values.len());
+                                if is_rowid {
+                                    v
+                                } else {
+                                    numeric_encoding_bounds(v).map_or(v, |(_, hi)| hi)
+                                }
+                            }),
+                            hi_buf,
+                        )?;
+                        let noted =
+                            self.note(Some(lo_rec.get_payload()), Some(hi_rec.get_payload()));
+                        self.prefix_lo_buf = Some(lo_rec.retire());
+                        self.prefix_hi_buf = Some(hi_rec.retire());
+                        noted?;
+                        return self.finish_full_exact(found, used_last_copy, key_len, seq);
+                    }
+                }
+                seq
+            }
+        };
+        self.prefix_lo_buf = Some(key_rec.retire());
+        self.finish_full_exact(found, used_last_copy, key_len, mutation_seq)
+    }
+
+    fn finish_full_exact(
+        &mut self,
+        found: bool,
+        used_last_copy: bool,
+        key_len: usize,
+        mutation_seq: u64,
+    ) -> Result<SeekResult> {
+        if found {
+            let val_len = self.rows.bytes.len().saturating_sub(key_len);
+            let has_overflow = self
+                .rows
+                .bytes
+                .get(..key_len)
+                .zip(self.rows.bytes.get(key_len..))
+                .is_some_and(|(k, v)| overflow::continues(k, v));
+            self.rows.release_joined(used_last_copy, has_overflow);
+            self.rows.at.push((0, key_len, val_len));
+            self.rows.exact = true;
+            self.rows.mutation_seq = mutation_seq;
+            self.rows.bump_copy();
+            self.at = At::Row(0);
+            Ok(SeekResult::Found)
+        } else {
+            self.rows.release_joined(used_last_copy, false);
+            self.rows.bytes.clear();
+            self.at = At::Nowhere;
+            Ok(SeekResult::NotFound)
+        }
+    }
+
+    fn seek_values_full_exact_probe(
+        &mut self,
+        values: &[ValueRef<'_>],
+        info: &IndexInfo,
+        compare: RecordCompare,
+    ) -> Result<SeekResult> {
+        let used_last_copy = self.rows.joined.row.take().is_some();
+        let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
+        let point = Point::Probe {
+            values,
+            compare,
+            tie: get_tie_breaker_from_seek_op(SeekOp::GE { eq_only: false }),
+        };
+        enum ProbeStep {
+            Found,
+            NotFound,
+            Right(u64, Option<Vec<u8>>),
+        }
+        let found = {
+            let Self {
+                db,
+                tree,
+                order,
+                snap,
+                d,
+                rows,
+                conn,
+                ..
+            } = self;
+            let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
+            let pool = &db.v.pool;
+            db.v.with_tree(*tree, |vt| {
+                let mut before = |key: &[u8]| order.before(&point, key);
+                let (mut leaf, mut low) = vt.tree().leaf_for(pool, d, &mut before)?;
+                let mut leaves = 0u64;
+                loop {
+                    let step = vt.tree().read_leaf(pool, leaf, low, &mut before, |l| {
+                        let count = super::page::count(l.page)?;
+                        let high = super::page::high(l.page)?;
+                        let right = super::page::right(l.page)?;
+                        let mut passed = false;
+                        for i in l.split..count {
+                            let cell_key = super::page::key(l.page, i)?;
+                            if compare.compare_payload(
+                                cell_key,
+                                values.iter(),
+                                info,
+                                Ordering::Equal,
+                            )? != Ordering::Equal
+                            {
+                                passed = true;
+                                break;
+                            }
+                            let cell = super::blink::Cell {
+                                flags: super::page::flags(l.page, i)?,
+                                value: super::page::value(l.page, i)?,
+                            };
+                            if vt.is_cell_visible(&db.v.clock, snap, cell_key, cell)? {
+                                rows.bytes.extend_from_slice(cell_key);
+                                rows.bytes.extend_from_slice(cell.value);
+                                rows.at.push((0, cell_key.len(), cell.value.len()));
+                                return Ok(ProbeStep::Found);
+                            }
+                        }
+                        if vt.needs_graveyard(snap.start) {
+                            if let Some(gk) = vt.has_visible_graveyard_match(snap.start, |gk| {
+                                if compare.compare_payload(
+                                    gk,
+                                    values.iter(),
+                                    info,
+                                    Ordering::Equal,
+                                )? != Ordering::Equal
+                                {
+                                    return Ok(false);
+                                }
+                                let in_low = match l.low {
+                                    None => true,
+                                    Some(lo) => order.order(gk, lo)? != Ordering::Less,
+                                };
+                                let in_high = match high {
+                                    None => true,
+                                    Some(hi) => order.order(gk, hi)? == Ordering::Less,
+                                };
+                                Ok(in_low && in_high)
+                            })? {
+                                rows.bytes.extend_from_slice(&gk);
+                                rows.at.push((0, gk.len(), 0));
+                                return Ok(ProbeStep::Found);
+                            }
+                        }
+                        if passed {
+                            return Ok(ProbeStep::NotFound);
+                        }
+                        let may_continue = match (right, high) {
+                            (Some(r), Some(h))
+                                if compare.compare_payload(
+                                    h,
+                                    values.iter(),
+                                    info,
+                                    Ordering::Equal,
+                                )? == Ordering::Equal =>
+                            {
+                                Some((r, Some(h.to_vec())))
+                            }
+                            _ => None,
+                        };
+                        Ok(match may_continue {
+                            Some((r, next_low)) => ProbeStep::Right(r, next_low),
+                            None => ProbeStep::NotFound,
+                        })
+                    })?;
+                    match step {
+                        ProbeStep::Found => return Ok(true),
+                        ProbeStep::NotFound => return Ok(false),
+                        ProbeStep::Right(r, next_low) => {
+                            leaves = leaves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                            if leaves > pool.allocated() {
+                                return Err(corrupt("right links that don't end"));
+                            }
+                            leaf = r;
+                            low = next_low;
+                            stop_if_interrupted(conn)?;
+                        }
+                    }
+                }
+            })?
+        };
+
+        if let Some(shared) = &self.txn {
+            let tracks = shared.lock().as_ref().is_some_and(|txn| txn.tracks_reads());
+            if tracks {
+                let lo_buf = self.prefix_lo_buf.take().unwrap_or_else(RecordBuf::alloc);
+                let hi_buf = self.prefix_hi_buf.take().unwrap_or_else(RecordBuf::alloc);
+                let lo_rec = ImmutableRecord::build(
+                    values.iter().enumerate().map(|(idx, &v)| {
+                        let is_rowid = info.has_rowid && idx.checked_add(1) == Some(values.len());
+                        if is_rowid {
+                            v
+                        } else {
+                            numeric_encoding_bounds(v).map_or(v, |(lo, _)| lo)
+                        }
+                    }),
+                    lo_buf,
+                )?;
+                let hi_rec = ImmutableRecord::build(
+                    values.iter().enumerate().map(|(idx, &v)| {
+                        let is_rowid = info.has_rowid && idx.checked_add(1) == Some(values.len());
+                        if is_rowid {
+                            v
+                        } else {
+                            numeric_encoding_bounds(v).map_or(v, |(_, hi)| hi)
+                        }
+                    }),
+                    hi_buf,
+                )?;
+                let noted = self.note(Some(lo_rec.get_payload()), Some(hi_rec.get_payload()));
+                self.prefix_lo_buf = Some(lo_rec.retire());
+                self.prefix_hi_buf = Some(hi_rec.retire());
+                noted?;
+            }
+        }
+
+        if found {
+            let has_overflow = self
+                .rows
+                .row(0)
+                .is_ok_and(|(k, v)| overflow::continues(k, v));
+            self.rows.release_joined(used_last_copy, has_overflow);
+            self.rows.exact = true;
+            self.rows.mutation_seq = mutation_seq;
+            self.rows.bump_copy();
+            self.at = At::Row(0);
+            Ok(SeekResult::Found)
+        } else {
+            self.rows.release_joined(used_last_copy, false);
+            self.at = At::Nowhere;
+            Ok(SeekResult::NotFound)
+        }
+    }
+
     fn seek_values(&mut self, values: &[ValueRef<'_>], op: SeekOp) -> Result<SeekResult> {
         let info = self
             .order
@@ -1276,16 +1717,27 @@ impl VersionedCursor {
             .clone()
             .ok_or_else(|| corrupt("a record's seek on a table's tree"))?;
         let compare = find_compare(values.iter().peekable(), &info);
-        if matches!(op, SeekOp::GE { eq_only: true })
-            && info.is_unique
-            && info.has_rowid
-            && values.len().checked_add(1) == Some(info.key_info.len())
-            && info
-                .key_info
-                .last()
-                .is_some_and(|k| k.sort_order == SortOrder::Asc && k.nulls_order.is_none())
-        {
-            return self.seek_values_unique_exact(values, &info, compare);
+        if matches!(op, SeekOp::GE { eq_only: true }) {
+            if info.is_unique
+                && info.has_rowid
+                && values.len().checked_add(1) == Some(info.key_info.len())
+                && !values.iter().any(|v| matches!(v, ValueRef::Null))
+                && info
+                    .key_info
+                    .last()
+                    .is_some_and(|k| k.sort_order == SortOrder::Asc && k.nulls_order.is_none())
+            {
+                return self.seek_values_unique_exact(values, &info, compare);
+            }
+            if info.num_cols == info.key_info.len()
+                && values.len() == info.key_info.len()
+                && info
+                    .key_info
+                    .iter()
+                    .all(|k| matches!(k.collation, CollationSeq::Unset | CollationSeq::Binary))
+            {
+                return self.seek_values_full_exact(values, &info, compare);
+            }
         }
         // An exact seek is placed as its inexact kind is (the first record at least the key, the
         // last at most it), then asked whether that record equals the key.
@@ -1376,6 +1828,22 @@ impl VersionedCursor {
         self.leave();
         self.at = At::Nowhere;
         self.snap = newest;
+        Ok(())
+    }
+
+    /// Direct index key insert for non-unique secondary indexes where legacy cursor positioning
+    /// is unnecessary: writes directly by key without calling `current_key()` / `settle()`,
+    /// avoiding redundant leaf copies and wide right-edge SSI gap reads (`AC-NS.2.1`).
+    pub(crate) fn insert_index_direct(&mut self, record: ImmutableRecordRef<'_>) -> Result<()> {
+        self.leave();
+        if self.order.index.is_none() {
+            return Err(LimboError::InternalError(
+                "a key of the other kind of tree inserted".into(),
+            ));
+        }
+        let new = record.get_payload();
+        self.put(new, &[])?;
+        self.at = At::Put(new.to_vec());
         Ok(())
     }
 
@@ -1853,6 +2321,10 @@ impl CursorTrait for VersionedCursor {
 
     fn seek_to_last(&mut self) -> IOResultOr<()> {
         self.last()
+    }
+
+    fn is_versioned(&self) -> bool {
+        true
     }
 
     fn invalidate_record(&mut self) {

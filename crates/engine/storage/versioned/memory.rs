@@ -224,7 +224,14 @@ pub fn reclaim_idle_credits() -> u64 {
         let reg = reclaim_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.entries.iter().map(|(_, cb)| Arc::clone(cb)).collect()
+        // Drain in reverse registration order (LIFO) so child pools (e.g. `Lz4ScratchInner`
+        // backed by `HierarchicalBudget::credit_source()`) return idle credits to their parent
+        // budget BEFORE that parent drains upstream to the root `Source`.
+        reg.entries
+            .iter()
+            .rev()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect()
     };
     callbacks
         .into_iter()

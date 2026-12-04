@@ -2012,23 +2012,44 @@ impl SyncPool {
             let shared = Arc::clone(&inner);
             let spawned = std::thread::Builder::new()
                 .name(format!("amphora-redo-{idx}"))
-                .spawn(move || loop {
-                    let task = {
-                        let mut state = shared.state.lock();
-                        while state.queue.is_empty() && !state.closed {
-                            shared.cv.wait(&mut state);
+                .spawn(move || {
+                    struct TaskPanicGuard {
+                        task: Option<SyncTask>,
+                    }
+                    impl Drop for TaskPanicGuard {
+                        fn drop(&mut self) {
+                            if let Some(task) = self.task.take() {
+                                if let Some(redo) = task.redo.upgrade() {
+                                    redo.poison();
+                                }
+                                task.batch.finish_one(Err(failed()));
+                            }
                         }
-                        match state.queue.pop_front() {
-                            Some(t) => t,
-                            None if state.closed => return,
-                            None => continue,
+                    }
+
+                    loop {
+                        let task = {
+                            let mut state = shared.state.lock();
+                            while state.queue.is_empty() && !state.closed {
+                                shared.cv.wait(&mut state);
+                            }
+                            match state.queue.pop_front() {
+                                Some(t) => t,
+                                None if state.closed => return,
+                                None => continue,
+                            }
+                        };
+                        let mut guard = TaskPanicGuard { task: Some(task) };
+                        let res = match guard.task.as_ref().and_then(|t| {
+                            t.redo.upgrade().map(|r| (r, t.disk.clone(), t.lane, t.ts))
+                        }) {
+                            Some((redo, disk, lane, ts)) => redo.flush_through(&*disk, lane, ts),
+                            None => Err(failed()),
+                        };
+                        if let Some(task) = guard.task.take() {
+                            task.batch.finish_one(res);
                         }
-                    };
-                    let res = match task.redo.upgrade() {
-                        Some(redo) => redo.flush_through(&*task.disk, task.lane, task.ts),
-                        None => Ok(()),
-                    };
-                    task.batch.finish_one(res);
+                    }
                 });
             if let Ok(handle) = spawned {
                 workers.push(handle);
@@ -2068,7 +2089,10 @@ impl Drop for SyncPool {
             let mut state = self.inner.state.lock();
             state.closed = true;
             while let Some(task) = state.queue.pop_front() {
-                task.batch.finish_one(Ok(()));
+                if let Some(redo) = task.redo.upgrade() {
+                    redo.poison();
+                }
+                task.batch.finish_one(Err(failed()));
             }
             self.inner.cv.notify_all();
         }

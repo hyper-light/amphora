@@ -875,6 +875,11 @@ pub trait CursorTrait: Any + Send + Sync {
         false
     }
 
+    /// Returns `true` when this cursor is backed by Amphora's versioned B-link storage.
+    fn is_versioned(&self) -> bool {
+        false
+    }
+
     // --- start: BTreeCursor specific functions ----
     fn invalidate_record(&mut self);
     fn has_rowid(&self) -> bool;

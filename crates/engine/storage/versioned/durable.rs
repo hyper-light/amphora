@@ -798,6 +798,9 @@ pub struct Database {
     /// [`Database::drop_columns`] (G11 step 5, CS.5: a SQL table's copy is made while the
     /// database runs).
     columns: RwLock<Vec<Arc<Feed>>>,
+    /// Lock-free mirror of `!columns.is_empty()` avoiding shared `RwLock` atomic bouncing inside
+    /// `Clock::publish` when no column feeds are registered.
+    has_columns: AtomicBool,
     /// The tree that holds large values' chunks ([`overflow`], `AC-NS.2.4`): the one after the
     /// `trees` the database was made with, ordered by bytes.
     overflow: u64,
@@ -1050,6 +1053,7 @@ impl Database {
             gate: RwLock::new(()),
             last: Mutex::new(stamp.seq),
             columns: RwLock::new(Vec::new()),
+            has_columns: AtomicBool::new(false),
             overflow,
             orders: Mutex::new(orders),
             header: Mutex::new(recovered_header),
@@ -1192,6 +1196,7 @@ impl Database {
             gate: RwLock::new(()),
             last: Mutex::new(0),
             columns: RwLock::new(Vec::new()),
+            has_columns: AtomicBool::new(false),
             overflow: u64::try_from(trees).map_err(|_| LimboError::IntegerOverflow)?,
             orders: Mutex::new(HashMap::new()),
             header: Mutex::new(HeaderMetadata::default()),
@@ -1957,7 +1962,9 @@ impl Database {
                         self.v.clock.budget(),
                     )?
                 };
-                let whole = if self.columns.read().is_empty() {
+                let whole = if !self.has_columns.load(Ordering::Acquire)
+                    || self.columns.read().is_empty()
+                {
                     None
                 } else {
                     Some(self.whole_from_redo(redo)?)
@@ -2025,13 +2032,18 @@ impl Database {
                     self.redo.ready_framed(lane, ts, &frame, payload)?
                 };
 
-                let feeds = self.columns.read();
-                let whole = if feeds.is_empty() {
-                    None
-                } else if let Some(whole) = whole {
-                    Some(whole)
+                let feeds = if self.has_columns.load(Ordering::Acquire) {
+                    Some(self.columns.read())
                 } else {
-                    Some(self.whole_from_redo(redo)?)
+                    None
+                };
+                let whole = match feeds.as_ref() {
+                    None => None,
+                    Some(feeds) if feeds.is_empty() => None,
+                    Some(_) => match whole {
+                        Some(whole) => Some(whole),
+                        None => Some(self.whole_from_redo(redo)?),
+                    },
                 };
                 with()?;
                 self.redo.push_framed(ready)?;
@@ -2051,7 +2063,7 @@ impl Database {
                     committed_header = Some(effective);
                 }
                 drop(compressed);
-                if let Some(whole) = whole {
+                if let (Some(whole), Some(feeds)) = (whole, feeds) {
                     for feed in feeds.iter() {
                         feed.offer(ts, &whole);
                     }
@@ -2425,6 +2437,7 @@ impl Database {
             )));
         }
         feeds.push(feed);
+        self.has_columns.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -2433,6 +2446,7 @@ impl Database {
         let mut feeds = self.columns.write();
         let before = feeds.len();
         feeds.retain(|f| f.tree() != tree);
+        self.has_columns.store(!feeds.is_empty(), Ordering::Release);
         feeds.len() != before
     }
 

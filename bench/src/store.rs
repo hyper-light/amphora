@@ -547,14 +547,30 @@ struct ShardStats {
     slowest_flush_us: AtomicU64,
 }
 
+#[repr(align(128))]
+struct WorkerQueue {
+    queue: Mutex<WorkQueue>,
+    cv: Condvar,
+}
+
+impl WorkerQueue {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(WorkQueue::default()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
 struct VersionedShard {
     io: Arc<PlatformIO>,
     db: Arc<Database>,
     storage: Arc<VersionedStorage>,
     reader_pages: Option<i64>,
     rev: AtomicU64,
-    work_queue: Mutex<WorkQueue>,
-    work_cv: Condvar,
+    /// Per-worker cache-line-isolated queues routed by session FNV-1a hash so concurrent writers
+    /// never contend on one shared queue lock or collide on the same session (`no-shared-writes`).
+    worker_queues: Vec<WorkerQueue>,
     flush_queue: Mutex<FlushQueue>,
     flush_cv: Condvar,
     readers: Vec<ReaderSlot>,
@@ -606,14 +622,14 @@ impl VersionedShard {
             .map(|_| ReaderSlot(Mutex::new(None)))
             .collect();
 
+        let worker_queues = (0..worker_count).map(|_| WorkerQueue::new()).collect();
         let shard = Arc::new(Self {
             io,
             db,
             storage,
             reader_pages,
             rev: AtomicU64::new(0),
-            work_queue: Mutex::new(WorkQueue::default()),
-            work_cv: Condvar::new(),
+            worker_queues,
             flush_queue: Mutex::new(FlushQueue::default()),
             flush_cv: Condvar::new(),
             readers,
@@ -636,7 +652,7 @@ impl VersionedShard {
             let w_shard = Arc::clone(&shard);
             let handle = std::thread::Builder::new()
                 .name(format!("amphora-vw-{group}-{w}"))
-                .spawn(move || writer_loop(&w_shard, worker_count, writer_pages))
+                .spawn(move || writer_loop(&w_shard, w, writer_pages))
                 .map_err(|e| anyhow::anyhow!("spawning versioned writer {w}: {e}"))?;
             worker_handles.push(handle);
         }
@@ -646,16 +662,135 @@ impl VersionedShard {
         Ok(shard)
     }
 
-    fn submit(&self, job: WriteJob) -> anyhow::Result<()> {
-        let mut q = self
-            .work_queue
+    fn enqueue_worker(&self, worker_idx: usize, job: WriteJob) -> anyhow::Result<()> {
+        let wq = self
+            .worker_queues
+            .get(worker_idx)
+            .ok_or_else(|| anyhow::anyhow!("versioned worker queue {worker_idx} missing"))?;
+        let mut q = wq
+            .queue
             .lock()
             .map_err(|_| anyhow::anyhow!("versioned work queue poisoned"))?;
         if q.closed {
             anyhow::bail!("versioned shard is closed");
         }
         q.pending.push_back(job);
-        self.work_cv.notify_one();
+        wq.cv.notify_one();
+        Ok(())
+    }
+
+    fn submit(&self, job: WriteJob) -> anyhow::Result<()> {
+        let n = self.worker_queues.len();
+        if n <= 1 {
+            return self.enqueue_worker(0, job);
+        }
+        // Fast path: check if all sessions and events in this job hash to the same worker (true
+        // for 100% of single-session K0 writes) -> zero allocations, zero cross-worker contention.
+        let mut single: Option<usize> = None;
+        let mut mixed = false;
+        for s in &job.new_sessions {
+            let idx = fnv1a_shard(s, n);
+            match single {
+                None => single = Some(idx),
+                Some(prev) if prev == idx => {}
+                Some(_) => {
+                    mixed = true;
+                    break;
+                }
+            }
+        }
+        if !mixed {
+            for e in &job.events {
+                let idx = fnv1a_shard(&e.session, n);
+                match single {
+                    None => single = Some(idx),
+                    Some(prev) if prev == idx => {}
+                    Some(_) => {
+                        mixed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !mixed {
+            return self.enqueue_worker(single.unwrap_or(0), job);
+        }
+
+        // Multi-session batch: split cleanly by session affinity so two workers never touch the
+        // same session concurrently.
+        let mut by_worker: Vec<(Vec<String>, Vec<Event>)> =
+            (0..n).map(|_| (Vec::new(), Vec::new())).collect();
+        for s in job.new_sessions {
+            let idx = fnv1a_shard(&s, n);
+            if let Some((ss, _)) = by_worker.get_mut(idx) {
+                ss.push(s);
+            }
+        }
+        for e in job.events {
+            let idx = fnv1a_shard(&e.session, n);
+            if let Some((_, es)) = by_worker.get_mut(idx) {
+                es.push(e);
+            }
+        }
+        let non_empty: Vec<(usize, Vec<String>, Vec<Event>)> = by_worker
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (ss, es))| !ss.is_empty() || !es.is_empty())
+            .map(|(idx, (ss, es))| (idx, ss, es))
+            .collect();
+        if non_empty.is_empty() {
+            (job.done)(Ok(()));
+            return Ok(());
+        }
+        if non_empty.len() == 1 {
+            if let Some((idx, ss, es)) = non_empty.into_iter().next() {
+                return self.enqueue_worker(
+                    idx,
+                    WriteJob {
+                        new_sessions: ss,
+                        events: es,
+                        seen: job.seen,
+                        done: job.done,
+                    },
+                );
+            }
+            return Ok(());
+        }
+        let remaining = Arc::new(AtomicUsize::new(non_empty.len()));
+        let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let final_done: Arc<Mutex<Option<Done>>> = Arc::new(Mutex::new(Some(job.done)));
+        for (idx, ss, es) in non_empty {
+            let rem = Arc::clone(&remaining);
+            let err_slot = Arc::clone(&first_err);
+            let done_slot = Arc::clone(&final_done);
+            let seen_c = Arc::clone(&job.seen);
+            self.enqueue_worker(
+                idx,
+                WriteJob {
+                    new_sessions: ss,
+                    events: es,
+                    seen: seen_c,
+                    done: Box::new(move |r| {
+                        if let Err(e) = r
+                            && let Ok(mut g) = err_slot.lock()
+                            && g.is_none()
+                        {
+                            *g = Some(format!("{e:#}"));
+                        }
+                        if rem.fetch_sub(1, Ordering::AcqRel) == 1
+                            && let Ok(mut d) = done_slot.lock()
+                            && let Some(cb) = d.take()
+                        {
+                            let res = match err_slot.lock().ok().and_then(|mut g| g.take()) {
+                                Some(msg) => Err(anyhow::anyhow!("{msg}")),
+                                None => Ok(()),
+                            };
+                            cb(res);
+                        }
+                    }),
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -765,9 +900,11 @@ impl VersionedShard {
     }
 
     fn shutdown(&self) {
-        if let Ok(mut q) = self.work_queue.lock() {
-            q.closed = true;
-            self.work_cv.notify_all();
+        for wq in &self.worker_queues {
+            if let Ok(mut q) = wq.queue.lock() {
+                q.closed = true;
+                wq.cv.notify_all();
+            }
         }
         let workers = self
             .workers
@@ -919,12 +1056,15 @@ impl WriterStmts {
     }
 }
 
-fn writer_loop(shard: &Arc<VersionedShard>, worker_count: usize, writer_pages: Option<i64>) {
+fn writer_loop(shard: &Arc<VersionedShard>, worker_idx: usize, writer_pages: Option<i64>) {
+    let Some(wq) = shard.worker_queues.get(worker_idx) else {
+        return;
+    };
     let mut stmts = match WriterStmts::open(&shard.db, shard.io.as_ref(), writer_pages) {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("{e:#}");
-            if let Ok(mut q) = shard.work_queue.lock() {
+            if let Ok(mut q) = wq.queue.lock() {
                 while let Some(job) = q.pending.pop_front() {
                     (job.done)(Err(anyhow::anyhow!("{msg}")));
                 }
@@ -940,11 +1080,11 @@ fn writer_loop(shard: &Arc<VersionedShard>, worker_count: usize, writer_pages: O
     loop {
         wave.clear();
         {
-            let Ok(mut q) = shard.work_queue.lock() else {
+            let Ok(mut q) = wq.queue.lock() else {
                 return;
             };
             while q.pending.is_empty() && !q.closed {
-                let Ok(next) = shard.work_cv.wait(q) else {
+                let Ok(next) = wq.cv.wait(q) else {
                     return;
                 };
                 q = next;
@@ -957,25 +1097,15 @@ fn writer_loop(shard: &Arc<VersionedShard>, worker_count: usize, writer_pages: O
             };
             let mut total_events = first.events.len();
             wave.push(first);
-            // When more concurrent writers are queued than CPU workers, coalesce an even share
-            // (`ceil(pending / workers)`) up to SQLite's `MAX_EVENT_UPSERT_ROWS` bound so all
-            // workers still execute parallel MVCC transactions without redundant single-row rounds.
-            let remaining = q.pending.len();
-            if remaining >= worker_count {
-                let target_jobs = remaining.saturating_add(1).div_ceil(worker_count);
-                while wave.len() < target_jobs {
-                    let Some(front) = q.pending.front() else {
-                        break;
-                    };
-                    if total_events.saturating_add(front.events.len())
-                        > schema::MAX_EVENT_UPSERT_ROWS
-                    {
-                        break;
-                    }
-                    if let Some(job) = q.pending.pop_front() {
-                        total_events = total_events.saturating_add(job.events.len());
-                        wave.push(job);
-                    }
+            // Coalesce all already-queued jobs on this worker's affinity queue up to SQLite's
+            // spec-derived `MAX_EVENT_UPSERT_ROWS` parameter limit (`no-picked-constants`).
+            while let Some(front) = q.pending.front() {
+                if total_events.saturating_add(front.events.len()) > schema::MAX_EVENT_UPSERT_ROWS {
+                    break;
+                }
+                if let Some(job) = q.pending.pop_front() {
+                    total_events = total_events.saturating_add(job.events.len());
+                    wave.push(job);
                 }
             }
         }

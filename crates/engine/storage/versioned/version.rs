@@ -166,6 +166,10 @@ struct OverflowStates {
     states: Mutex<FxHashMap<u64, u64>>,
 }
 
+/// Cache-line-isolated `AtomicU64` avoiding false sharing between hot reader/writer counters.
+#[repr(align(128))]
+struct PaddedAtomicU64(AtomicU64);
+
 /// The commit clock, the transactions in flight and the snapshots open.
 pub struct Clock {
     /// Every commit at or below it is published: snapshots begin here.
@@ -176,10 +180,23 @@ pub struct Clock {
     /// `PRAGMA synchronous = OFF` commit or read). Clean `FULL` reads pin at `durable_visible`
     /// only when `unflushed_external_ts <= durable_visible` (`AC-NS.2.1`).
     unflushed_external_ts: AtomicU64,
-    /// True when [`super::durable::Database`] enables durable-snapshot reads, bounding GC and
-    /// validation history by `durable_visible` so new readers pinning at `durable_visible` never
-    /// observe pruned versions or history.
+    /// True when [`super::durable::Database`] enables durable-snapshot reads.
     durable_bounded: AtomicBool,
+    /// Number of active connections in internal deferred group-commit mode (`SyncMode::Deferred`),
+    /// where a dedicated flusher continuously advances `durable_visible`. Only while `> 0` (and
+    /// `unflushed_external_ts <= durable_visible`) does GC cap at `durable_visible`; otherwise GC
+    /// uses `visible` so non-deferred and columnar workloads reclaim immediately (`CLAUDE.md §2`).
+    deferred_writers: AtomicUsize,
+    /// Highest watermark already reclaimed by version/history collection (`SeqCst` Dekker-fenced
+    /// against snapshot pinning so a durable snapshot below `gc_floor` always falls back cleanly
+    /// to `visible`).
+    gc_floor: AtomicU64,
+    /// Monotonic counter incremented under `publish` whenever a commit records an outgoing SSI
+    /// `rw`-antidependency (`out_first.is_some()`), enabling safe-snapshot read-only autocommit
+    /// validation with zero per-row read tracking (`AC-NS.2.1`).
+    out_first_seq: PaddedAtomicU64,
+    /// Highest commit timestamp whose commit recorded `out_first.is_some()`.
+    max_out_first_commit_ts: PaddedAtomicU64,
     /// Held to publish a commit: the last timestamp handed out.
     publish: Mutex<Ts>,
     next_tx: AtomicU64,
@@ -1587,6 +1604,17 @@ pub struct Snapshot {
     own: Option<u64>,
 }
 
+impl Snapshot {
+    /// Inactive placeholder snapshot for an idle recycled cursor (`VersionedCursor::rebind_idle`).
+    #[inline]
+    pub(crate) const fn idle() -> Self {
+        Self {
+            start: 0,
+            own: None,
+        }
+    }
+}
+
 /// Reusable per-connection transaction scratch bundle holding a warm [`TxnArena`], [`CreditLease`],
 /// and pooled commit buffers (`redo`, `changed`, recycled key buffers, `trees`, `locked`, `reads`)
 /// across transactions (`Switch` reuse path). All retained capacities stay strictly accounted in
@@ -1914,6 +1942,29 @@ fn tree_bit(tree: u64) -> u64 {
     1u64 << (tree & 63)
 }
 
+/// Computes two independent bit positions inside a 256-bit inline Bloom filter (`[u64; 4]`)
+/// for `(tree, key)` using FNV-1a + SplitMix64 finalization. Used ONLY for strict byte-order
+/// trees (`t.tree.is_byte_order()`) where key equality is exact byte equality (`zero false
+/// negatives`).
+#[inline]
+fn point_bloom_bits(tree: u64, key: &[u8]) -> (usize, u64, usize, u64) {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ tree.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for &b in key {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let w1 = usize::try_from(h & 3).unwrap_or(0);
+    let m1 = 1u64 << ((h >> 2) & 63);
+    let w2 = usize::try_from((h >> 8) & 3).unwrap_or(0);
+    let m2 = 1u64 << ((h >> 10) & 63);
+    (w1, m1, w2, m2)
+}
+
 /// What a transaction read: rows by key, and spans of keys, each in its tree.
 #[derive(Default)]
 struct Reads {
@@ -1922,6 +1973,9 @@ struct Reads {
     /// Bitmask of `tree & 63` over all entries in `points` and `spans` for 1-instruction
     /// disjoint-tree pruning during validation.
     tree_mask: u64,
+    /// Zero-allocation 256-bit Bloom filter over `points` `(tree, key)` pairs for O(1) rejection
+    /// on strict byte-order trees inside [`Reads::covers_pinned`] (zero false negatives).
+    points_bloom: [u64; 4],
     /// Whether a read went unkept: the budget refused even the whole-tree span after the
     /// narrower reads were let go ([`Reads::keep`]), so these reads no longer stand for what the
     /// transaction read, and a commit that validates by them refuses (decision 5).
@@ -2008,6 +2062,26 @@ impl Reads {
         self.points.is_empty() && self.spans.is_empty()
     }
 
+    #[inline]
+    fn push_point(&mut self, tree: u64, key: &[u8]) {
+        let (w1, m1, w2, m2) = point_bloom_bits(tree, key);
+        if let Some(slot) = self.points_bloom.get_mut(w1) {
+            *slot |= m1;
+        }
+        if let Some(slot) = self.points_bloom.get_mut(w2) {
+            *slot |= m2;
+        }
+        self.points.push((tree, ReadKey::from_slice(key)));
+    }
+
+    #[inline]
+    fn points_bloom_may_contain(&self, tree: u64, key: &[u8]) -> bool {
+        let (w1, m1, w2, m2) = point_bloom_bits(tree, key);
+        let b1 = self.points_bloom.get(w1).copied().unwrap_or(u64::MAX);
+        let b2 = self.points_bloom.get(w2).copied().unwrap_or(u64::MAX);
+        (b1 & m1) != 0 && (b2 & m2) != 0
+    }
+
     /// Empties the reads, keeping the buffers' capacity, and records how many there were.
     fn clear(&mut self) {
         self.used = self
@@ -2016,6 +2090,7 @@ impl Reads {
         self.points.clear();
         self.spans.clear();
         self.tree_mask = 0;
+        self.points_bloom = [0; 4];
         self.lost = false;
     }
 
@@ -2039,23 +2114,54 @@ impl Reads {
         key: &[u8],
         guard: &EpochGuard<'_>,
     ) -> Result<bool> {
-        let mut points = self.points.iter().filter(|(t, _)| *t == tree).peekable();
-        let mut spans = self.spans.iter().filter(|s| s.tree == tree).peekable();
-        if points.peek().is_none() && spans.peek().is_none() {
+        if !self.may_cover(tree) {
+            return Ok(false);
+        }
+        let has_spans = !self.spans.is_empty();
+        let has_points = !self.points.is_empty();
+        if !has_points && !has_spans {
             return Ok(false);
         }
         v.with_tree_pinned(tree, guard, |t| {
+            if t.tree.is_byte_order() {
+                if has_points
+                    && self.points_bloom_may_contain(tree, key)
+                    && self
+                        .points
+                        .iter()
+                        .any(|(pt, k)| *pt == tree && k.as_slice() == key)
+                {
+                    return Ok(true);
+                }
+                if !has_spans {
+                    return Ok(false);
+                }
+                return Ok(self.spans.iter().any(|s| {
+                    s.tree == tree
+                        && s.from.as_deref().is_none_or(|f| f <= key)
+                        && s.to.as_deref().is_none_or(|to| key <= to)
+                }));
+            }
             let cmp = t.tree.compare();
-            if points.any(|(_, k)| cmp(k, key) == Order::Equal) {
+            if has_points
+                && self
+                    .points
+                    .iter()
+                    .any(|(pt, k)| *pt == tree && cmp(k, key) == Order::Equal)
+            {
                 return Ok(true);
             }
-            Ok(spans.any(|s| {
-                s.from
-                    .as_deref()
-                    .is_none_or(|f| cmp(f, key) != Order::Greater)
+            if !has_spans {
+                return Ok(false);
+            }
+            Ok(self.spans.iter().any(|s| {
+                s.tree == tree
+                    && s.from
+                        .as_deref()
+                        .is_none_or(|f| cmp(f, key) != Order::Greater)
                     && s.to
                         .as_deref()
-                        .is_none_or(|t| cmp(key, t) != Order::Greater)
+                        .is_none_or(|to| cmp(key, to) != Order::Greater)
             }))
         })
     }
@@ -2941,6 +3047,10 @@ impl Clock {
             durable_visible: AtomicU64::new(0),
             unflushed_external_ts: AtomicU64::new(0),
             durable_bounded: AtomicBool::new(false),
+            deferred_writers: AtomicUsize::new(0),
+            gc_floor: AtomicU64::new(0),
+            out_first_seq: PaddedAtomicU64(AtomicU64::new(0)),
+            max_out_first_commit_ts: PaddedAtomicU64(AtomicU64::new(0)),
             publish: Mutex::new(0),
             next_tx: AtomicU64::new(0),
             statuses: Arc::new(TxnStatusTable::new_ring_infallible(
@@ -3027,6 +3137,80 @@ impl Clock {
         self.unflushed_external_ts.load(Ordering::Acquire)
     }
 
+    /// Registers a connection entering internal deferred group-commit mode (`SyncMode::Deferred`).
+    #[inline]
+    pub(crate) fn enter_deferred_writer(&self) {
+        self.deferred_writers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Unregisters a connection leaving internal deferred group-commit mode (`SyncMode::Deferred`).
+    #[inline]
+    pub(crate) fn leave_deferred_writer(&self) {
+        let _ = self
+            .deferred_writers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+
+    /// Advances the GC reclamation floor strictly before pruning row versions or validation
+    /// history (`SeqCst` Dekker-paired with durable snapshot pinning).
+    #[inline]
+    fn advance_gc_floor(&self, ts: Ts) {
+        if ts > self.gc_floor.load(Ordering::Acquire) {
+            self.gc_floor.fetch_max(ts, Ordering::SeqCst);
+        }
+    }
+
+    /// Records under `Clock::publish` (before `visible` advances) that a commit at `ts` carried an
+    /// outgoing SSI `rw`-antidependency (`out_first.is_some()`).
+    #[inline]
+    fn record_out_first(&self, ts: Ts) {
+        self.max_out_first_commit_ts
+            .0
+            .fetch_max(ts, Ordering::Release);
+        self.out_first_seq.0.fetch_add(1, Ordering::Release);
+    }
+
+    /// Current monotonic counter of commits with `out_first.is_some()`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn out_first_seq(&self) -> u64 {
+        self.out_first_seq.0.load(Ordering::Acquire)
+    }
+
+    /// Highest commit timestamp whose commit carried `out_first.is_some()`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn max_out_first_commit_ts(&self) -> Ts {
+        self.max_out_first_commit_ts.0.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when no currently open transaction started before `ts` (Ports & Grittner
+    /// PVLDB 2012 §4.3 safe-snapshot condition for read-only SSI transactions).
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_no_older_open_txn(&self, ts: Ts) -> bool {
+        self.snap_workers.oldest_txn_ts(&self.visible) >= ts
+    }
+
+    /// Clock source bounding version/history reclamation: stays at `durable_visible` only while
+    /// internal deferred group-commit writers are active with no externally visible undurable
+    /// state; otherwise uses `visible` so non-deferred and columnar workloads reclaim immediately
+    /// (`CLAUDE.md §2`).
+    #[inline]
+    fn gc_clock_source(&self) -> &AtomicU64 {
+        if self.deferred_writers.load(Ordering::Acquire) > 0
+            && self.durable_bounded.load(Ordering::Acquire)
+            && self.unflushed_external_ts.load(Ordering::Acquire)
+                <= self.durable_visible.load(Ordering::Acquire)
+        {
+            &self.durable_visible
+        } else {
+            &self.visible
+        }
+    }
+
     #[inline]
     fn snapshot_floor(&self) -> &AtomicU64 {
         if self.durable_bounded.load(Ordering::Acquire) {
@@ -3041,10 +3225,36 @@ impl Clock {
         self.snap_workers.close_read_snapshot(start);
     }
 
+    /// Releases a read-only snapshot slot pinned via [`Clock::pin_durable_read_snapshot_slot`] in
+    /// O(1) without scanning the worker table.
+    #[inline]
+    pub(crate) fn close_snapshot_slot(&self, slot: usize) {
+        self.snap_workers.release_read_snapshot_slot(slot);
+    }
+
     /// A read-only snapshot of every commit published now; [`Clock::close`] it.
     pub fn snapshot(&self) -> Result<Snapshot> {
         let start = self.snap_workers.pin_read_snapshot(&self.visible)?;
         Ok(Snapshot { start, own: None })
+    }
+
+    /// Pins a lightweight read-only durable snapshot (`Access::Read`) into a hinted `WorkerSlot`
+    /// with zero `Txn`, zero `TxnStatusTable`, and zero `CreditLease` overhead. Returns
+    /// `Ok(None)` if GC already advanced `gc_floor` past the pinned `durable_visible` timestamp
+    /// (caller falls back to a standard `visible` transaction).
+    #[inline]
+    pub(crate) fn pin_durable_read_snapshot_slot(
+        &self,
+        hint: Option<usize>,
+    ) -> Result<Option<(usize, Snapshot)>> {
+        let (slot, start) = self
+            .snap_workers
+            .pin_read_snapshot_slot(self.snapshot_floor(), hint)?;
+        if start < self.gc_floor.load(Ordering::SeqCst) {
+            self.snap_workers.release_read_snapshot_slot(slot);
+            return Ok(None);
+        }
+        Ok(Some((slot, Snapshot { start, own: None })))
     }
 
     /// A transaction on a snapshot of every commit published now.
@@ -3068,6 +3278,7 @@ impl Clock {
     /// reusing a connection's warmed [`TxnScratch`]. Because every row visible to this snapshot
     /// is already durable on disk before the transaction begins, an unwritten `FULL` read ends
     /// with zero redo flushes while preserving strict linearizability (`AC-NS.2.1`, `T-T1.3.1`).
+    /// Falls back cleanly to `visible` if GC already reclaimed past `durable_visible`.
     pub fn begin_durable_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
         if !Arc::ptr_eq(&scratch.budget, &self.budget.inner) {
             return Err(LimboError::InvalidArgument(
@@ -3075,7 +3286,11 @@ impl Clock {
                     .into(),
             ));
         }
-        self.begin_inner(Some(scratch), self.snapshot_floor())
+        let mut txn = self.begin_inner(Some(scratch), self.snapshot_floor())?;
+        if txn.start < self.gc_floor.load(Ordering::SeqCst) {
+            self.renew(&mut txn)?;
+        }
+        Ok(txn)
     }
 
     fn begin_inner(&self, scratch: Option<TxnScratch>, clock_source: &AtomicU64) -> Result<Txn> {
@@ -3252,7 +3467,8 @@ impl Clock {
     }
 
     /// [`Clock::renew`] anchored at durable published commits (`durable_visible`), never moving
-    /// backwards behind commits this transaction has already observed (`txn.max_seen`).
+    /// backwards behind commits this transaction has already observed (`txn.max_seen`) or below
+    /// already-collected versions (`gc_floor`).
     pub fn renew_durable(&self, txn: &mut Txn) -> Result<()> {
         let floor = self.snapshot_floor();
         let source = if floor.load(Ordering::Acquire) < txn.max_seen {
@@ -3260,9 +3476,14 @@ impl Clock {
         } else {
             floor
         };
-        let start = self
+        let mut start = self
             .snap_workers
             .renew_txn_snapshot(txn.snap_slot, source)?;
+        if start < self.gc_floor.load(Ordering::SeqCst) {
+            start = self
+                .snap_workers
+                .renew_txn_snapshot(txn.snap_slot, &self.visible)?;
+        }
         txn.reading = None;
         txn.start = start;
         txn.max_seen = txn.max_seen.max(start);
@@ -3723,20 +3944,20 @@ impl Clock {
     /// than the newest one committed at or before it no snapshot can see.
     pub fn low_watermark(&self) -> Ts {
         self.snap_workers
-            .gc_snapshot(self.snapshot_floor())
+            .gc_snapshot(self.gc_clock_source())
             .low_watermark
     }
 
     /// The oldest open transaction's start, or the last commit's with none open: no commit at or
     /// before it is concurrent with a transaction that may still commit.
     fn oldest_txn(&self) -> Ts {
-        self.snap_workers.oldest_txn_ts(self.snapshot_floor())
+        self.snap_workers.oldest_txn_ts(self.gc_clock_source())
     }
 
     /// Every open snapshot's start, oldest first, and the last commit's, read at once: a snapshot
     /// opened after begins at or after that commit (collection's pruning).
     fn open_starts(&self) -> (Vec<Ts>, Ts) {
-        self.snap_workers.open_starts(self.snapshot_floor())
+        self.snap_workers.open_starts(self.gc_clock_source())
     }
 }
 
@@ -4441,8 +4662,9 @@ impl VTree {
         ))
     }
 
-    /// The row under `key` as `snap` sees it. Unversioned cells bypass `heads`, `undo`, and
-    /// `graveyard` completely (zero locks); absent cells skip an empty/older graveyard in 1 load.
+    /// The row under `key` as `snap` sees it. Both unversioned and versioned cells use the
+    /// lock-free seqlock-coupled fast path (`Tree::read_cell`) with zero `RwLock` page latches and
+    /// zero 4 KiB leaf copies; absent cells skip an empty/older graveyard in 1 load.
     pub fn get(
         &self,
         pool: &Pool,
@@ -4451,18 +4673,29 @@ impl VTree {
         snap: &Snapshot,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        self.tree.read_with(pool, d, key, |cell| match cell {
-            Some(c) if !c.flags.versioned => Ok(row_of(Some(c))),
-            Some(c) => {
-                let heads = self.heads(key)?.read();
-                self.visible(clock, snap, key, Some(c), heads.get(key))
-            }
-            None => self.lookup_graveyard_as_of(key, snap.start),
-        })
+        self.tree
+            .read_cell(pool, d, key, |cell, optimistic| match cell {
+                Some(c) if !c.flags.versioned => Ok(Some(row_of(Some(c)))),
+                Some(c) => {
+                    let heads = self.heads(key)?.read();
+                    let Some(head) = heads.get(key) else {
+                        if optimistic {
+                            return Ok(None);
+                        }
+                        return Err(LimboError::InternalError(
+                            "versioned storage: a versioned cell with no versions beside it".into(),
+                        ));
+                    };
+                    self.visible(clock, snap, key, Some(c), Some(head))
+                        .map(Some)
+                }
+                None => self.lookup_graveyard_as_of(key, snap.start).map(Some),
+            })
     }
 
     /// Reads the row under `key` as `snap` sees it directly into `out`, returning `true` when
-    /// present. Zero intermediate `Vec<u8>` allocations on both unversioned and versioned paths.
+    /// present. Lock-free seqlock-coupled on both unversioned and versioned cells with zero
+    /// intermediate `Vec<u8>` allocations and zero 4 KiB leaf copies.
     pub fn get_into(
         &self,
         pool: &Pool,
@@ -4472,20 +4705,33 @@ impl VTree {
         key: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        self.tree.read_with(pool, d, key, |cell| match cell {
-            Some(c) if !c.flags.versioned => {
-                if c.flags.removed {
-                    Ok(false)
-                } else {
-                    out.extend_from_slice(c.value);
-                    Ok(true)
+        let out_start = out.len();
+        self.tree.read_cell(pool, d, key, |cell, optimistic| {
+            out.truncate(out_start);
+            match cell {
+                Some(c) if !c.flags.versioned => {
+                    if c.flags.removed {
+                        Ok(Some(false))
+                    } else {
+                        out.extend_from_slice(c.value);
+                        Ok(Some(true))
+                    }
                 }
+                Some(c) => {
+                    let heads = self.heads(key)?.read();
+                    let Some(head) = heads.get(key) else {
+                        if optimistic {
+                            return Ok(None);
+                        }
+                        return Err(LimboError::InternalError(
+                            "versioned storage: a versioned cell with no versions beside it".into(),
+                        ));
+                    };
+                    self.visible_into(clock, snap, key, Some(c), Some(head), out)
+                        .map(Some)
+                }
+                None => self.lookup_graveyard_into(key, snap.start, out).map(Some),
             }
-            Some(c) => {
-                let heads = self.heads(key)?.read();
-                self.visible_into(clock, snap, key, Some(c), heads.get(key), out)
-            }
-            None => self.lookup_graveyard_into(key, snap.start, out),
         })
     }
 
@@ -4623,7 +4869,7 @@ impl VTree {
         };
         txn.reads
             .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
-                r.points.push((tree, ReadKey::from_slice(key)));
+                r.push_point(tree, key);
             })?;
         Ok(row)
     }
@@ -5925,6 +6171,13 @@ impl Versioned {
     }
 
     /// Makes an empty tree ordered by `cmp` under the next id, which it returns (`AC-NS.2.5`).
+    pub(super) fn mark_tree_byte_order(&self, id: u64) {
+        let _ = self.with_tree(id, |t| {
+            t.tree.mark_byte_order();
+            Ok(())
+        });
+    }
+
     pub fn make_tree(&self, cmp: super::blink::Comparator) -> Result<u64> {
         let _ddl = self.tree_ddl.lock();
         let next = self.tree_slots.load(Ordering::Acquire);
@@ -6251,6 +6504,9 @@ impl Versioned {
             if let Some(c) = kept {
                 recent.push_back(c);
             }
+            if out_first.is_some() {
+                self.clock.record_out_first(ts);
+            }
             // Moved only here, under the publish lock, where timestamps rise.
             if self.changes_catalog(&txn) {
                 self.catalog.changed_at.store(ts, Ordering::Release);
@@ -6493,7 +6749,7 @@ impl Versioned {
         };
         txn.reads
             .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
-                r.points.push((tree, ReadKey::from_slice(key)));
+                r.push_point(tree, key);
             })
     }
 
@@ -6736,12 +6992,17 @@ impl Versioned {
     /// is concurrent with them (a read-only snapshot never validates, so it keeps none).
     fn let_go(&self, recent: &mut VecDeque<Committed>) {
         let oldest = self.clock.oldest_txn();
+        let mut dropped_ts = 0u64;
         while recent.front().is_some_and(|c| c.ts <= oldest) {
             if let Some(c) = recent.pop_front() {
+                dropped_ts = dropped_ts.max(c.ts);
                 let charge_bytes = c.charge_bytes;
                 drop(c);
                 self.clock.budget.credit_budget().give(charge_bytes);
             }
+        }
+        if dropped_ts > 0 {
+            self.clock.advance_gc_floor(dropped_ts);
         }
     }
 
@@ -7036,6 +7297,7 @@ impl Versioned {
     pub fn collect(&self, d: &mut Descender) -> Result<usize> {
         let (open, visible) = self.clock.open_starts();
         let lwm = open.first().map_or(visible, |&oldest| oldest.min(visible));
+        self.clock.advance_gc_floor(lwm);
         let mut collected = 0usize;
         for t in &self.live() {
             // 1. Prune expired tombstones from GraveyardIndex first.

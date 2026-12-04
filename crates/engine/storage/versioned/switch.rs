@@ -22,9 +22,9 @@ use super::durable::Database as VDatabase;
 use super::memory::Source;
 use super::pool::Room;
 use super::txn_arena::HeaderMetadata;
-use super::version::{Rules, Savepoint, Ts, TxnScratch, UnwrittenRefusal, Validation};
+use super::version::{Rules, Savepoint, Snapshot, Ts, TxnScratch, UnwrittenRefusal, Validation};
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::types::{IndexInfo, KeyInfo};
@@ -67,6 +67,12 @@ pub struct Storage {
     orders: RwLock<FxHashMap<u64, Arc<OnceLock<KeyOrder>>>>,
     /// The SQL tables' column copies (G11 step 5, CS.5; [`super::columns_sql`]).
     pub(crate) copies: super::columns_sql::Copies,
+    /// Odd/even generation counter wrapping pager header commits (`SchemaHeaderWriteGuard`) so
+    /// lock-free read-only autocommit queries can validate `schema_cookie` without touching the
+    /// pager WAL read lock (`AC-NS.2.1`).
+    schema_cookie_gen: AtomicU64,
+    /// Packed `((gen >> 1) + 1) << 32 | schema_cookie` validated against `schema_cookie_gen`.
+    schema_cookie_cached: AtomicU64,
     /// A test's pause of a skipping build ([`Switch::pause_next_build`]): the table's root page,
     /// told when the build paused, and what lets it go on.
     #[cfg(test)]
@@ -79,6 +85,21 @@ pub struct Storage {
     /// ([`Switch::tell_next_publish_wait`]).
     #[cfg(test)]
     publish_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+/// RAII guard marking an in-flight pager header write on a versioned [`Storage`]: bumps
+/// `schema_cookie_gen` odd on entry and even on exit so concurrent readers fall back to the
+/// pager header check during DDL and never cache a stale cookie across a DDL commit.
+pub(crate) struct SchemaHeaderWriteGuard<'a> {
+    storage: &'a Storage,
+}
+
+impl Drop for SchemaHeaderWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.storage
+            .schema_cookie_gen
+            .fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for Storage {
@@ -146,6 +167,8 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         // The copies' queues, decoded blocks and blocks take from the same source as they grow,
         // as the pages and row versions do: no share is set aside for them.
         copies: super::columns_sql::Copies::new(source),
+        schema_cookie_gen: AtomicU64::new(0),
+        schema_cookie_cached: AtomicU64::new(0),
         #[cfg(test)]
         build_pause: Mutex::new(None),
         #[cfg(test)]
@@ -156,6 +179,49 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
 }
 
 impl Storage {
+    /// Marks a pager header write in progress until the returned guard drops, invalidating any
+    /// cached schema cookie for the lock-free read-only autocommit path.
+    pub(crate) fn begin_schema_header_write(&self) -> SchemaHeaderWriteGuard<'_> {
+        self.schema_cookie_gen.fetch_add(1, Ordering::SeqCst);
+        SchemaHeaderWriteGuard { storage: self }
+    }
+
+    /// Invalidates any cached schema cookie without leaving an odd in-flight mark.
+    pub(crate) fn invalidate_schema_cookie(&self) {
+        self.schema_cookie_gen.fetch_add(2, Ordering::SeqCst);
+    }
+
+    /// Current generation snapshot for pairing a slow-path pager cookie read with
+    /// [`Storage::cache_schema_cookie`].
+    #[inline]
+    pub(crate) fn schema_cookie_gen_snapshot(&self) -> u64 {
+        self.schema_cookie_gen.load(Ordering::Acquire)
+    }
+
+    /// True iff no pager header write is in flight and the verified cached schema cookie for the
+    /// current generation equals `expected`.
+    #[inline]
+    pub(crate) fn schema_cookie_matches(&self, expected: u32) -> bool {
+        let g = self.schema_cookie_gen.load(Ordering::Acquire);
+        if (g & 1) != 0 {
+            return false;
+        }
+        let c = self.schema_cookie_cached.load(Ordering::Acquire);
+        let want_tag = (g >> 1).wrapping_add(1);
+        (c >> 32) == want_tag && (c & 0xffff_ffff) == u64::from(expected)
+    }
+
+    /// Publishes a slow-path pager schema cookie read iff `schema_cookie_gen` remained at the even
+    /// generation `gen_before` across the read.
+    #[inline]
+    pub(crate) fn cache_schema_cookie(&self, gen_before: u64, cookie: u32) {
+        if (gen_before & 1) == 0 && self.schema_cookie_gen.load(Ordering::Acquire) == gen_before {
+            let tag = (gen_before >> 1).wrapping_add(1);
+            let packed = (tag << 32) | u64::from(cookie);
+            self.schema_cookie_cached.store(packed, Ordering::Release);
+        }
+    }
+
     /// What the SQL tables' column copies have counted (G11 step 5): copies kept, statements
     /// they answered, statements sent to the rows, rebuilds.
     pub fn copy_counts(&self) -> super::columns_sql::CopyCounts {
@@ -480,12 +546,28 @@ impl Level {
     }
 }
 
+/// Explicit active transaction/snapshot state on a connection's [`Switch`] (`no-implicit-states`):
+/// distinguishes no active transaction, a zero-`Txn` read-only autocommit durable snapshot
+/// (`Access::Read(Snapshot)`), and a full read/write or SSI-tracked transaction
+/// (`Access::Write(SharedTxn)`).
+#[derive(Default)]
+enum ActiveTx {
+    #[default]
+    None,
+    ReadOnlySnap {
+        slot: usize,
+        snap: Snapshot,
+        ssi_seq_before: Option<u64>,
+    },
+    Txn(SharedTxn),
+}
+
 /// Per-connection mutable transaction, DDL, savepoint, and cached index-order state consolidated
 /// under one uncontended lock (`data-structures-first`), avoiding 8+ mutex acquisitions and
 /// per-transaction `Arc<Mutex<...>>` allocations on every autocommit statement.
 #[derive(Default)]
 struct SwitchState {
-    txn: Option<SharedTxn>,
+    tx: ActiveTx,
     /// Recycled empty `SharedTxn` shell (`Arc::strong_count == 1`) reused across consecutive
     /// transactions with zero heap allocation.
     spare_txn: Option<SharedTxn>,
@@ -502,6 +584,16 @@ struct SwitchState {
     /// (`CLAUDE.md §2`).
     local_orders: FxHashMap<u64, KeyOrder>,
     local_orders_epoch: u64,
+}
+
+impl SwitchState {
+    #[inline]
+    fn shared_txn(&self) -> Option<&SharedTxn> {
+        match &self.tx {
+            ActiveTx::Txn(txn) => Some(txn),
+            ActiveTx::None | ActiveTx::ReadOnlySnap { .. } => None,
+        }
+    }
 }
 
 /// Explicit durability mode for a connection's versioned switch (`no-implicit-states`):
@@ -561,6 +653,26 @@ pub struct Switch {
     /// pager schema cookie changed (`0` = no schema reparse yet). Kept monotonically so subsequent
     /// transactions never snapshot below the parsed schema until durability reaches it.
     reparse_at: AtomicU64,
+    /// Per-connection `WorkerSlot` hint keeping consecutive read-only autocommit snapshots on the
+    /// same L1-resident cache line without bouncing `WorkerTable::acquire_hint` (`no-shared-writes`).
+    last_snap_slot: AtomicUsize,
+    /// `Storage::schema_cookie_gen` captured right before this connection opened a slow-path pager
+    /// read transaction (`u64::MAX` = none pending).
+    last_pager_cookie_gen: AtomicU64,
+}
+
+impl Drop for Switch {
+    fn drop(&mut self) {
+        if SyncMode::from_u8(self.sync_mode.swap(SyncMode::Full as u8, Ordering::AcqRel))
+            == SyncMode::Deferred
+        {
+            self.db.v.clock.leave_deferred_writer();
+        }
+        let tx = std::mem::replace(&mut self.state.lock().tx, ActiveTx::None);
+        if let ActiveTx::ReadOnlySnap { slot, .. } = tx {
+            self.db.v.clock.close_snapshot_slot(slot);
+        }
+    }
 }
 
 /// How many trees the transaction had made and dropped when a savepoint was taken: rolling back
@@ -582,12 +694,38 @@ impl Switch {
             sync_mode: AtomicU8::new(SyncMode::Full as u8),
             owes: AtomicU64::new(0),
             reparse_at: AtomicU64::new(0),
+            last_snap_slot: AtomicUsize::new(usize::MAX),
+            last_pager_cookie_gen: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_pager_cookie_gen(&self, g: u64) {
+        self.last_pager_cookie_gen.store(g, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn take_pager_cookie_gen(&self) -> Option<u64> {
+        let g = self.last_pager_cookie_gen.swap(u64::MAX, Ordering::Relaxed);
+        if g != u64::MAX {
+            Some(g)
+        } else {
+            None
         }
     }
 
     #[inline]
     fn sync_mode(&self) -> SyncMode {
         SyncMode::from_u8(self.sync_mode.load(Ordering::Acquire))
+    }
+
+    fn set_sync_mode(&self, mode: SyncMode) {
+        let prev = SyncMode::from_u8(self.sync_mode.swap(mode as u8, Ordering::AcqRel));
+        match (prev == SyncMode::Deferred, mode == SyncMode::Deferred) {
+            (false, true) => self.db.v.clock.enter_deferred_writer(),
+            (true, false) => self.db.v.clock.leave_deferred_writer(),
+            _ => {}
+        }
     }
 
     /// Makes the ends of the connection's transactions durable before they return, or not (the
@@ -601,7 +739,7 @@ impl Switch {
         } else {
             SyncMode::Off
         };
-        self.sync_mode.store(mode as u8, Ordering::Release);
+        self.set_sync_mode(mode);
     }
 
     /// Enables or disables internal deferred group-commit mode (used by `Store` / `Db` and
@@ -615,7 +753,7 @@ impl Switch {
         } else {
             SyncMode::Full
         };
-        self.sync_mode.store(mode as u8, Ordering::Release);
+        self.set_sync_mode(mode);
     }
 
     #[inline]
@@ -698,7 +836,7 @@ impl Switch {
             if !state.level.is_some_and(Level::statement_snapshots) {
                 return Ok(());
             }
-            match state.txn.as_ref() {
+            match state.shared_txn() {
                 Some(t) => t.clone(),
                 None => return Ok(()),
             }
@@ -727,7 +865,7 @@ impl Switch {
     /// The connection's open transaction is validated by the database's validation from here on
     /// ([`super::version::Txn::validate_fully`]).
     pub(crate) fn validate_fully(&self) {
-        let Some(shared) = self.state.lock().txn.clone() else {
+        let Some(shared) = self.state.lock().shared_txn().cloned() else {
             return;
         };
         let mut guard = shared.lock();
@@ -749,8 +887,7 @@ impl Switch {
     pub(crate) fn txn_id(&self) -> Option<u64> {
         self.state
             .lock()
-            .txn
-            .as_ref()
+            .shared_txn()
             .and_then(|shared| shared.lock().as_ref().map(|txn| txn.id))
     }
 
@@ -870,8 +1007,7 @@ impl Switch {
     pub(crate) fn wrote(&self) -> bool {
         self.state
             .lock()
-            .txn
-            .as_ref()
+            .shared_txn()
             .is_some_and(|t| t.lock().as_ref().is_some_and(|t| t.wrote()))
     }
 
@@ -881,7 +1017,7 @@ impl Switch {
     /// statements read the same snapshot; in autocommit none (the statement reads at a snapshot
     /// of its own).
     pub(crate) fn reading(&self, autocommit: bool) -> Result<Option<SharedTxn>> {
-        let open = self.state.lock().txn.clone();
+        let open = self.state.lock().shared_txn().cloned();
         match open {
             Some(txn) => Ok(Some(txn)),
             None if autocommit => Ok(None),
@@ -894,12 +1030,11 @@ impl Switch {
     /// open the newest commit, where the connection's next read begins.
     pub(crate) fn skipping_positions(&self) -> (super::version::Ts, super::version::Ts) {
         let newest = self.db.newest();
-        let start = self
-            .state
-            .lock()
-            .txn
-            .as_ref()
-            .and_then(|shared| shared.lock().as_ref().map(|txn| txn.start));
+        let start = match &self.state.lock().tx {
+            ActiveTx::None => None,
+            ActiveTx::ReadOnlySnap { snap, .. } => Some(snap.start),
+            ActiveTx::Txn(shared) => shared.lock().as_ref().map(|txn| txn.start),
+        };
         (start.unwrap_or(newest), newest)
     }
 
@@ -911,12 +1046,13 @@ impl Switch {
     /// commit is published, so one that ended between is seen by its commit.
     pub(crate) fn skipping_build_missed(&self, root_page: i64) -> Result<Option<&'static str>> {
         let tree = tree_of(root_page)?;
-        let (start, own) = match self.state.lock().txn.as_ref() {
-            Some(shared) => match shared.lock().as_ref() {
+        let (start, own) = match &self.state.lock().tx {
+            ActiveTx::None => (None, false),
+            ActiveTx::ReadOnlySnap { snap, .. } => (Some(snap.start), false),
+            ActiveTx::Txn(shared) => match shared.lock().as_ref() {
                 Some(txn) => (Some(txn.start), txn.wrote_tree(tree)),
                 None => (None, false),
             },
-            None => (None, false),
         };
         let writers = self.db.v.clock.writers_of(tree);
         let newest = self.db.newest();
@@ -1021,8 +1157,14 @@ impl Switch {
     /// (`for_write == true`) always begin at `visible`; clean read-only `FULL` statements begin at
     /// `durable_visible` whenever no external undurable state or schema change exists.
     fn txn_locked(&self, state: &mut SwitchState, for_write: bool) -> Result<SharedTxn> {
-        if let Some(txn) = state.txn.as_ref() {
-            return Ok(txn.clone());
+        match &state.tx {
+            ActiveTx::Txn(txn) => return Ok(txn.clone()),
+            ActiveTx::ReadOnlySnap { slot, .. } => {
+                let slot = *slot;
+                state.tx = ActiveTx::None;
+                self.db.v.clock.close_snapshot_slot(slot);
+            }
+            ActiveTx::None => {}
         }
         if let Some(error) = state.failed.take() {
             return Err(error);
@@ -1058,13 +1200,99 @@ impl Switch {
             }
             _ => Arc::new(Mutex::new(Some(began))),
         };
-        state.txn = Some(txn.clone());
+        state.tx = ActiveTx::Txn(txn.clone());
         Ok(txn)
+    }
+
+    /// Resolves cursor [`Access`] for a statement opening a tree: clean read-only autocommit
+    /// statements take a zero-`Txn` durable snapshot (`Access::Read(Snapshot)`) when all
+    /// strict-serializability and Ports & Grittner §4.3 safe-snapshot conditions hold, eliminating
+    /// per-row `txn.lock()` and read-set tracking (`AC-NS.2.1`).
+    fn access_for_open(
+        &self,
+        state: &mut SwitchState,
+        for_write: bool,
+        autocommit: bool,
+    ) -> Result<Access> {
+        match &state.tx {
+            ActiveTx::Txn(txn) => return Ok(Access::Write(txn.clone())),
+            ActiveTx::ReadOnlySnap { snap, .. } if !for_write => return Ok(Access::Read(*snap)),
+            ActiveTx::ReadOnlySnap { slot, .. } => {
+                let slot = *slot;
+                state.tx = ActiveTx::None;
+                self.db.v.clock.close_snapshot_slot(slot);
+            }
+            ActiveTx::None => {}
+        }
+        if !for_write
+            && autocommit
+            && state.failed.is_none()
+            && state.statements.is_empty()
+            && state.named.is_empty()
+            && self.sync_mode() == SyncMode::Full
+        {
+            let is_ssi = state.level.map_or_else(
+                || self.db.v.validation() == Validation::Ssi,
+                |lvl| lvl == Level::Serializable,
+            );
+            let seq_before = if is_ssi {
+                Some(self.db.v.clock.out_first_seq())
+            } else {
+                None
+            };
+            let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
+            let hint = if raw_hint == usize::MAX {
+                None
+            } else {
+                Some(raw_hint)
+            };
+            if let Some((slot, snap)) = self.db.v.clock.pin_durable_read_snapshot_slot(hint)? {
+                self.last_snap_slot.store(slot, Ordering::Relaxed);
+                let safe = !self.needs_latest_snapshot(snap.start, false)
+                    && (!is_ssi
+                        || (self.db.v.clock.max_out_first_commit_ts() <= snap.start
+                            && self.db.v.clock.has_no_older_open_txn(snap.start)));
+                if safe {
+                    state.tx = ActiveTx::ReadOnlySnap {
+                        slot,
+                        snap,
+                        ssi_seq_before: seq_before,
+                    };
+                    return Ok(Access::Read(snap));
+                }
+                self.db.v.clock.close_snapshot_slot(slot);
+            }
+        }
+        self.txn_locked(state, for_write).map(Access::Write)
     }
 
     fn txn(&self) -> Result<SharedTxn> {
         let mut state = self.state.lock();
         self.txn_locked(&mut state, true)
+    }
+
+    /// Rebinds a recycled [`VersionedCursor`] in place when it matches `(self.db, root_page)` at
+    /// the current catalog epoch, avoiding heap allocations, `Arc::clone` refcount churn, and
+    /// `Descender` inner-page cache rebuilds across `Statement::reset()`. Returns `Ok(true)` when
+    /// rebound in place, `Ok(false)` when a fresh cursor must be opened.
+    pub(crate) fn try_rebind_cursor(
+        &self,
+        cursor: &mut VersionedCursor,
+        root_page: i64,
+        for_write: bool,
+        autocommit: bool,
+    ) -> Result<bool> {
+        let tree = tree_of(root_page)?;
+        let catalog_epoch = self.db.v.catalog_epoch();
+        if !cursor.can_reuse_for(&self.db, tree, catalog_epoch) {
+            return Ok(false);
+        }
+        let access = {
+            let mut state = self.state.lock();
+            self.access_for_open(&mut state, for_write, autocommit)?
+        };
+        cursor.rebind(access)?;
+        Ok(true)
     }
 
     /// A cursor on the tree at `root_page`, in the connection's transaction: keyed by rowid, or by
@@ -1075,21 +1303,23 @@ impl Switch {
         index: Option<Arc<IndexInfo>>,
         pager: Arc<Pager>,
     ) -> Result<VersionedCursor> {
-        self.cursor_with_access(root_page, index, pager, true)
+        self.cursor_with_access(root_page, index, pager, true, false)
     }
 
-    /// [`Switch::cursor`], passing whether the statement may write (`for_write`): read-only `FULL`
-    /// statements pin cleanly at `durable_visible` with zero flushes when no external undurable
-    /// state exists, whereas write statements always begin at `visible`.
+    /// [`Switch::cursor`], passing whether the statement may write (`for_write`) and whether it is
+    /// executing in autocommit mode (`autocommit`): clean read-only autocommit `FULL` statements
+    /// use `Access::Read(Snapshot)` with zero `Txn` allocation, zero per-row locks, and zero
+    /// flushes, whereas write and explicit-transaction statements open a full `SharedTxn`.
     pub fn cursor_with_access(
         &self,
         root_page: i64,
         index: Option<Arc<IndexInfo>>,
         pager: Arc<Pager>,
         for_write: bool,
+        autocommit: bool,
     ) -> Result<VersionedCursor> {
         let tree = tree_of(root_page)?;
-        let (order, txn) = {
+        let (order, access) = {
             let mut state = self.state.lock();
             let catalog_epoch = self.db.v.catalog_epoch();
             if state.local_orders_epoch != catalog_epoch {
@@ -1122,12 +1352,15 @@ impl Switch {
                         resolved
                     }
                 }
-                None => KeyOrder::rowid(),
+                None => {
+                    self.db.v.mark_tree_byte_order(tree);
+                    KeyOrder::rowid()
+                }
             };
-            let txn = self.txn_locked(&mut state, for_write)?;
-            (order, txn)
+            let access = self.access_for_open(&mut state, for_write, autocommit)?;
+            (order, access)
         };
-        VersionedCursor::new(self.db.clone(), tree, order, Access::Write(txn), pager)
+        VersionedCursor::new(self.db.clone(), tree, order, access, pager)
     }
 
     /// Makes a tree: a table's, keyed by rowid, or an index's (or a WITHOUT ROWID table's), keyed
@@ -1135,7 +1368,9 @@ impl Switch {
     pub fn make_tree(&self, table: bool) -> Result<i64> {
         let mut d = self.d.lock();
         let id = if table {
-            self.db.make_tree(&mut d, KeyOrder::rowid().comparator())?
+            let id = self.db.make_tree(&mut d, KeyOrder::rowid().comparator())?;
+            self.db.v.mark_tree_byte_order(id);
+            id
         } else {
             let slot = Arc::new(OnceLock::new());
             let mut orders = self.storage.orders.write();
@@ -1298,7 +1533,7 @@ impl Switch {
                 return Ok(());
             };
             state.undo_to(mark);
-            (sp, state.txn.clone())
+            (sp, state.shared_txn().cloned())
         };
         let Some(shared) = shared else {
             return Ok(());
@@ -1322,7 +1557,7 @@ impl Switch {
                 return Ok(());
             }
             state.undo_to(mark);
-            (sp, state.txn.clone())
+            (sp, state.shared_txn().cloned())
         };
         let Some(shared) = shared else {
             return Ok(());
@@ -1368,15 +1603,65 @@ impl Switch {
     fn end(&self, rollback: bool, with: Option<impl FnOnce() -> Result<()>>) -> Result<()> {
         let mode = self.sync_mode();
         let durable = mode == SyncMode::Full;
-        let (made, dropped, mut gone, shared) = {
+        let fast_read_snap = {
+            let mut state = self.state.lock();
+            if let ActiveTx::ReadOnlySnap {
+                slot,
+                ssi_seq_before,
+                ..
+            } = state.tx
+            {
+                if with.is_none()
+                    && state.made.is_empty()
+                    && state.dropped.is_empty()
+                    && state.undone.is_empty()
+                    && state.statements.is_empty()
+                    && state.named.is_empty()
+                {
+                    state.tx = ActiveTx::None;
+                    Some((slot, ssi_seq_before))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((slot, ssi_seq_before)) = fast_read_snap {
+            self.db.v.clock.close_snapshot_slot(slot);
+            if !rollback {
+                if let Some(seq_before) = ssi_seq_before {
+                    if self.db.v.clock.out_first_seq() != seq_before {
+                        return Err(LimboError::SerializationFailure);
+                    }
+                }
+                if durable && self.owes.load(Ordering::Acquire) != 0 {
+                    self.clear_owed_through(self.db.durable());
+                }
+            }
+            return Ok(());
+        }
+        let (made, dropped, mut gone, active_tx) = {
             let mut state = self.state.lock();
             state.statements.clear();
             state.named.clear();
             let made = std::mem::take(&mut state.made);
             let dropped = std::mem::take(&mut state.dropped);
             let gone = std::mem::take(&mut state.undone);
-            let shared = state.txn.take();
-            (made, dropped, gone, shared)
+            let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
+            (made, dropped, gone, active_tx)
+        };
+        let (shared, read_snap_ended) = match active_tx {
+            ActiveTx::None => (None, None),
+            ActiveTx::ReadOnlySnap {
+                slot,
+                ssi_seq_before,
+                ..
+            } => {
+                self.db.v.clock.close_snapshot_slot(slot);
+                (None, Some(ssi_seq_before))
+            }
+            ActiveTx::Txn(s) => (Some(s), None),
         };
         let txn = shared.as_ref().and_then(|s| s.lock().take());
         if let Some(shared) = shared {
@@ -1440,7 +1725,17 @@ impl Switch {
                 }
             }
             None if rollback => Ok(()),
-            None => with.map_or(Ok(()), |with| with()),
+            None => {
+                if let Some(Some(seq_before)) = read_snap_ended {
+                    if self.db.v.clock.out_first_seq() != seq_before {
+                        Err(LimboError::SerializationFailure)
+                    } else {
+                        with.map_or(Ok(()), |with| with())
+                    }
+                } else {
+                    with.map_or(Ok(()), |with| with())
+                }
+            }
         };
         if let Some(scratch) = returned_scratch {
             *self.scratch.lock() = Some(scratch);
@@ -2416,5 +2711,430 @@ mod tests {
             "concurrent inserts of identical PRIMARY KEY (session, id) must conflict, got: {conflict:?}"
         );
         let _ = c2.execute("ROLLBACK");
+    }
+
+    /// AC-NS.2.1 (P0-W2B A1): 16 concurrent writers inserting disjoint `(session, id)` rows into a
+    /// table with `PRIMARY KEY (session, id)` + 3 non-unique monotonic secondary indexes
+    /// (`(session, seq)`, `(at)`, `(rev)`) under SSI (`Level::Serializable`) must incur ZERO
+    /// serialization conflicts, while all rows and index lookups match 100%.
+    #[test]
+    fn p0_w2b_16_concurrent_ssi_writers_with_three_monotonic_indexes_zero_conflicts() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let setup = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        setup
+            .execute(
+                "CREATE TABLE events (
+                    session TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    at INTEGER NOT NULL,
+                    rev INTEGER NOT NULL,
+                    val TEXT NOT NULL,
+                    PRIMARY KEY (session, id)
+                )",
+            )
+            .unwrap();
+        setup
+            .execute("CREATE INDEX events_by_seq ON events(session, seq)")
+            .unwrap();
+        setup
+            .execute("CREATE INDEX events_by_time ON events(at)")
+            .unwrap();
+        setup
+            .execute("CREATE INDEX events_by_rev ON events(rev)")
+            .unwrap();
+        setup
+            .execute("INSERT INTO events VALUES ('s0', 'seed', 0, 1000, 1, 'seed')")
+            .unwrap();
+
+        let workers = 16usize;
+        let rows_per_worker = 25usize;
+        let rev_counter = Arc::new(crate::sync::atomic::AtomicU64::new(10));
+        let conflicts = Arc::new(crate::sync::atomic::AtomicU64::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let db = Arc::clone(&db);
+            let rev_counter = Arc::clone(&rev_counter);
+            let conflicts = Arc::clone(&conflicts);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let conn = db
+                    .connect(ConnectOpts::new().with_versioned_storage())
+                    .unwrap();
+                conn.versioned
+                    .as_ref()
+                    .unwrap()
+                    .isolate(super::Level::Serializable);
+                let mut stmt = conn
+                    .prepare(
+                        "INSERT INTO events(session, id, seq, at, rev, val)
+                         VALUES (?, ?, ?, ?, ?, ?)
+                         ON CONFLICT (session, id) DO UPDATE SET val = excluded.val",
+                    )
+                    .unwrap();
+                barrier.wait();
+                for i in 0..rows_per_worker {
+                    let rev = rev_counter.fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
+                    let session = format!("s{w}");
+                    let id = format!("e{i}");
+                    let seq = i64::try_from(i + 1).unwrap();
+                    let at = 1_000_000i64 + i64::try_from(rev).unwrap();
+                    let rev_i64 = i64::try_from(rev).unwrap();
+                    let val = format!("v-{w}-{i}");
+                    loop {
+                        stmt.reset().unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(1).unwrap(),
+                            crate::Value::from_text(session.clone()),
+                        )
+                        .unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(2).unwrap(),
+                            crate::Value::from_text(id.clone()),
+                        )
+                        .unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(3).unwrap(),
+                            crate::Value::from_i64(seq),
+                        )
+                        .unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(4).unwrap(),
+                            crate::Value::from_i64(at),
+                        )
+                        .unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(5).unwrap(),
+                            crate::Value::from_i64(rev_i64),
+                        )
+                        .unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(6).unwrap(),
+                            crate::Value::from_text(val.clone()),
+                        )
+                        .unwrap();
+                        match stmt.run_ignore_rows() {
+                            Ok(()) => break,
+                            Err(
+                                LimboError::SerializationFailure | LimboError::WriteWriteConflict,
+                            ) => {
+                                conflicts.fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(e) => panic!("unexpected error on worker {w} row {i}: {e}"),
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let total_conflicts = conflicts.load(crate::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            total_conflicts, 0,
+            "16 concurrent SSI writers on disjoint (session, id) with 3 monotonic secondary indexes must incur 0 conflicts, got {total_conflicts}"
+        );
+
+        let expected = i64::try_from(1 + workers * rows_per_worker).unwrap();
+        let cnt = setup
+            .prepare("SELECT count(*) FROM events")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(cnt, vec![vec![crate::Value::from_i64(expected)]]);
+        let by_rev = setup
+            .prepare("SELECT count(*) FROM events WHERE rev > 0")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(by_rev, vec![vec![crate::Value::from_i64(expected)]]);
+        let by_seq = setup
+            .prepare("SELECT count(*) FROM events WHERE session = 's3' AND seq >= 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            by_seq,
+            vec![vec![crate::Value::from_i64(
+                i64::try_from(rows_per_worker).unwrap()
+            )]]
+        );
+    }
+
+    /// AC-NS.2.1 (P0 review fix): serial UNIQUE, composite PK, DESC, NOCASE, RTRIM, multi-NULL,
+    /// UPSERT in-place update, FK parent validation, and `PRAGMA integrity_check` all hold on
+    /// `seek_values_unique_exact` + `seek_values_full_exact`.
+    #[test]
+    fn p0_w2b_unique_pk_upsert_fk_nulls_and_collations_hold() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let c = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+
+        // 1. Composite PK + UPSERT + serial duplicate refusal + exact lookup.
+        c.execute(
+            "CREATE TABLE events (session TEXT NOT NULL, id TEXT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (session, id))",
+        )
+        .unwrap();
+        c.execute("INSERT INTO events VALUES ('s0', 'e1', 'a')")
+            .unwrap();
+        c.execute(
+            "INSERT INTO events VALUES ('s0', 'e1', 'b') ON CONFLICT (session, id) DO UPDATE SET val = excluded.val",
+        )
+        .unwrap();
+        assert!(
+            c.execute("INSERT INTO events VALUES ('s0', 'e1', 'c')")
+                .is_err(),
+            "serial duplicate composite PK must fail"
+        );
+        let pk_rows = c
+            .prepare("SELECT val FROM events WHERE session = 's0' AND id = 'e1'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(pk_rows, vec![vec![crate::Value::from_text("b")]]);
+
+        // 2. ASC UNIQUE + FK + UPSERT + PRAGMA integrity_check.
+        c.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)")
+            .unwrap();
+        for i in 1..=60 {
+            c.execute(&format!("INSERT INTO a VALUES ({i}, {i})"))
+                .unwrap();
+        }
+        assert_eq!(
+            c.prepare("SELECT id FROM a WHERE u = 7")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![crate::Value::from_i64(7)]]
+        );
+        assert!(c.execute("INSERT INTO a VALUES (100, 7)").is_err());
+        c.execute("PRAGMA foreign_keys = ON").unwrap();
+        c.execute("CREATE TABLE ch (id INTEGER PRIMARY KEY, p INTEGER REFERENCES a(u))")
+            .unwrap();
+        c.execute("INSERT INTO ch VALUES (1, 30)").unwrap();
+        assert!(c.execute("INSERT INTO ch VALUES (2, 999)").is_err());
+        c.execute("INSERT INTO a VALUES (500, 9) ON CONFLICT(u) DO UPDATE SET id = id")
+            .unwrap();
+        assert_eq!(
+            c.prepare("SELECT count(*) FROM a WHERE u = 9")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![crate::Value::from_i64(1)]]
+        );
+        assert_eq!(
+            c.prepare("PRAGMA integrity_check")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![crate::Value::from_text("ok")]]
+        );
+
+        // 3. DESC UNIQUE + numeric 7 vs 7.0 + NOCASE + RTRIM + multi-NULL equality loop.
+        c.execute("CREATE TABLE d (id INTEGER PRIMARY KEY, u INTEGER)")
+            .unwrap();
+        c.execute("CREATE UNIQUE INDEX ud ON d(u DESC)").unwrap();
+        for i in 1..=20 {
+            c.execute(&format!("INSERT INTO d VALUES ({i}, {i})"))
+                .unwrap();
+        }
+        assert_eq!(
+            c.prepare("SELECT id FROM d WHERE u = 7")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![crate::Value::from_i64(7)]]
+        );
+        assert!(c.execute("INSERT INTO d VALUES (100, 7)").is_err());
+        assert!(c.execute("INSERT INTO d VALUES (101, 7.0)").is_err());
+
+        c.execute("CREATE TABLE nc (id INTEGER PRIMARY KEY, u TEXT COLLATE NOCASE UNIQUE)")
+            .unwrap();
+        c.execute("INSERT INTO nc VALUES (1, 'AbC')").unwrap();
+        assert!(c.execute("INSERT INTO nc VALUES (2, 'abc')").is_err());
+        assert_eq!(
+            c.prepare("SELECT id FROM nc WHERE u = 'abc'")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![crate::Value::from_i64(1)]]
+        );
+
+        c.execute("CREATE TABLE rt (id INTEGER PRIMARY KEY, u TEXT COLLATE RTRIM UNIQUE)")
+            .unwrap();
+        c.execute("INSERT INTO rt VALUES (1, 'abc')").unwrap();
+        assert!(c.execute("INSERT INTO rt VALUES (2, 'abc   ')").is_err());
+        assert_eq!(
+            c.prepare("SELECT id FROM rt WHERE u = 'abc  '")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![crate::Value::from_i64(1)]]
+        );
+
+        c.execute("CREATE TABLE nl (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)")
+            .unwrap();
+        for i in 1..=5 {
+            c.execute(&format!("INSERT INTO nl VALUES ({i}, NULL)"))
+                .unwrap();
+        }
+        let null_ids = c
+            .prepare("SELECT id FROM nl WHERE u IS NULL")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            null_ids,
+            (1..=5)
+                .map(|i| vec![crate::Value::from_i64(i)])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// AC-NS.2.1 (P2 bulk-insert review fix): multi-row `INSERT` mixing explicit and NULL rowids
+    /// must observe explicit rowids in statement order before allocating subsequent NULL rowids.
+    #[test]
+    fn p0_w2b_bulk_insert_observes_explicit_rowids_before_null_allocations() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let c = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+
+        c.execute("CREATE TABLE q (id INTEGER PRIMARY KEY, v)")
+            .unwrap();
+        c.execute("INSERT INTO q VALUES (1, 'a'), (NULL, 'b')")
+            .unwrap();
+        assert_eq!(
+            c.prepare("SELECT id FROM q ORDER BY id")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![
+                vec![crate::Value::from_i64(1)],
+                vec![crate::Value::from_i64(2)],
+            ]
+        );
+
+        c.execute("CREATE TABLE p (id INTEGER PRIMARY KEY, v)")
+            .unwrap();
+        c.execute("INSERT INTO p(id, v) VALUES (1000, 1), (NULL, 2), (5, 3), (NULL, 4)")
+            .unwrap();
+        assert_eq!(
+            c.prepare("SELECT id FROM p ORDER BY id")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![
+                vec![crate::Value::from_i64(5)],
+                vec![crate::Value::from_i64(1000)],
+                vec![crate::Value::from_i64(1001)],
+                vec![crate::Value::from_i64(1002)],
+            ]
+        );
+
+        c.execute("INSERT INTO p(v) SELECT v FROM p").unwrap();
+        c.execute("INSERT INTO p(id, v) SELECT id + 5000, v FROM p WHERE id < 2000")
+            .unwrap();
+        c.execute("INSERT INTO p(v) VALUES (9)").unwrap();
+        let max_id = c
+            .prepare("SELECT max(id) FROM p")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let prev_max = c
+            .prepare("SELECT max(id) FROM p WHERE id < (SELECT max(id) FROM p)")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            max_id[0][0].as_int(),
+            prev_max[0][0].as_int().map(|m| m + 1)
+        );
+    }
+
+    /// AC-NS.2.1 (P0-W2B B1): Fekete's read-only anomaly under `Level::Serializable` (SSI) must
+    /// still be refused when an older read-write transaction is open beside the read-only
+    /// autocommit `SELECT`, while an uncontended read-only autocommit `SELECT` reuses its cursor
+    /// and snapshot cleanly across resets.
+    #[test]
+    fn p0_w2b_b1_fekete_readonly_ssi_anomaly_still_caught() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let t2 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let t3 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        t2.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        t2.execute("INSERT INTO kv VALUES ('x', 0), ('y', 0)")
+            .unwrap();
+
+        for conn in [&t2, &t3, &r] {
+            conn.versioned
+                .as_ref()
+                .unwrap()
+                .isolate(super::Level::Serializable);
+        }
+
+        // T2 begins at initial snapshot, reads x = 0.
+        t2.execute("BEGIN").unwrap();
+        let x2 = t2
+            .prepare("SELECT v FROM kv WHERE k = 'x'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(x2, vec![vec![crate::Value::from_i64(0)]]);
+
+        // T3 begins at initial snapshot, reads y = 0, updates x = 1, and commits first.
+        t3.execute("BEGIN").unwrap();
+        let y3 = t3
+            .prepare("SELECT v FROM kv WHERE k = 'y'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(y3, vec![vec![crate::Value::from_i64(0)]]);
+        t3.execute("UPDATE kv SET v = 1 WHERE k = 'x'").unwrap();
+        t3.execute("COMMIT").unwrap();
+
+        // Read-only autocommit R reads both x (= 1) and y (= 0) while T2 is still open.
+        let mut r_stmt = r.prepare("SELECT k, v FROM kv ORDER BY k").unwrap();
+        let seen = r_stmt.run_collect_rows().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                vec![crate::Value::from_text("x"), crate::Value::from_i64(1)],
+                vec![crate::Value::from_text("y"), crate::Value::from_i64(0)],
+            ]
+        );
+
+        // T2 now writes y = 1 and tries to commit: R -> T2 -> T3 -> R is a cycle -> MUST fail!
+        t2.execute("UPDATE kv SET v = 1 WHERE k = 'y'").unwrap();
+        let commit_res = t2.execute("COMMIT");
+        assert!(
+            matches!(commit_res, Err(LimboError::SerializationFailure)),
+            "Fekete read-only SSI anomaly must abort T2 with SerializationFailure, got {commit_res:?}"
+        );
+        let _ = t2.execute("ROLLBACK");
+
+        // Now with no older open txns, repeated autocommit reset+step reuses the cursor cleanly.
+        for _ in 0..5 {
+            r_stmt.reset().unwrap();
+            let again = r_stmt.run_collect_rows().unwrap();
+            assert_eq!(again, seen);
+        }
     }
 }

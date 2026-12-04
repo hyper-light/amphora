@@ -1042,6 +1042,11 @@ pub struct ProgramState {
     /// ten-key IN lookup's time. At most [`KEPT_EPHEMERAL_PAGES`] pages each; dropped when the
     /// statement is prepared again or the cursor closed.
     ephemeral_kept: HashMap<usize, Cursor>,
+    /// Amphora: idle recycled [`VersionedCursor`] instances retained by `cursor_id` across
+    /// `Statement::reset()` (detached from any ended transaction/snapshot via `rebind_idle`) so
+    /// repeated prepared statement executions rebind in place with zero heap allocations, zero
+    /// `Arc` refcount churn, and a warm `Descender` inner-page cache.
+    versioned_kept: Vec<Option<Cursor>>,
     /// Attached pagers that have open savepoints for statement rollback.
     attached_savepoint_pagers: Vec<Arc<Pager>>,
     /// Pending error to return after FAIL mode commit completes.
@@ -1522,6 +1527,7 @@ impl ProgramState {
             rows_timed: None,
             ephemeral_temp_files: HashMap::default(),
             ephemeral_kept: HashMap::default(),
+            versioned_kept: Vec::new(),
             uses_subjournal: false,
             versioned_statement: false,
             skipped_subjournal: false,
@@ -1632,6 +1638,7 @@ impl ProgramState {
         let keep_ephemeral = max_cursors.is_none();
         if !keep_ephemeral {
             self.ephemeral_kept.clear();
+            self.versioned_kept.clear();
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
         for (cursor_id, (cursor, context)) in self
@@ -1656,6 +1663,22 @@ impl ProgramState {
                 }
                 Some(Cursor::BTree(cursor, ..)) => {
                     crate::storage::btree::CursorTrait::recycle(cursor)
+                }
+                Some(Cursor::Dyn(mut cursor, info)) if keep_ephemeral => {
+                    if let Some(vc) = (cursor.as_mut() as &mut dyn std::any::Any)
+                        .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>(
+                    ) {
+                        vc.rebind_idle();
+                        if self.versioned_kept.len() <= cursor_id {
+                            self.versioned_kept
+                                .resize_with(cursor_id.saturating_add(1), || None);
+                        }
+                        if let Some(slot) = self.versioned_kept.get_mut(cursor_id) {
+                            *slot = Some(Cursor::Dyn(cursor, info));
+                        }
+                    } else {
+                        cursor.recycle();
+                    }
                 }
                 Some(Cursor::Dyn(cursor, ..)) => cursor.recycle(),
                 _ => {}
@@ -2518,6 +2541,10 @@ pub struct PreparedProgram {
     /// the storage's, so only such a program takes the pager's write lock: other writers run
     /// beside each other and conflict only on the rows they touch (engine.md, decision 13).
     pub writes_pager_header: bool,
+    /// Amphora: whether the program directly inspects pager/virtual-table state (cookies, page
+    /// counts, integrity check, checkpoint, vacuum, vtables) and therefore requires an active pager
+    /// read transaction even when all user tables live on versioned storage.
+    pub reads_pager_directly: bool,
 }
 
 /// Whether `insns` write the pager's database header (`PreparedProgram::writes_pager_header`).
@@ -2526,6 +2553,26 @@ pub(crate) fn writes_pager_header(insns: &[(Insn, usize)]) -> bool {
         matches!(
             insn,
             Insn::SetCookie { .. } | Insn::JournalMode { .. } | Insn::Vacuum { .. }
+        )
+    })
+}
+
+/// Whether `insns` directly touch pager/vtable state outside versioned row/index trees.
+pub(crate) fn reads_pager_directly(insns: &[(Insn, usize)]) -> bool {
+    insns.iter().any(|(insn, _)| {
+        matches!(
+            insn,
+            Insn::ReadCookie { .. }
+                | Insn::SetCookie { .. }
+                | Insn::PageCount { .. }
+                | Insn::MaxPgcnt { .. }
+                | Insn::IntegrityCk { .. }
+                | Insn::JournalMode { .. }
+                | Insn::Vacuum { .. }
+                | Insn::VacuumInto { .. }
+                | Insn::Checkpoint { .. }
+                | Insn::VOpen { .. }
+                | Insn::VFilter { .. }
         )
     })
 }
@@ -3603,8 +3650,11 @@ impl Program {
                     .each_versioned(|switch| switch.finish(rollback));
                 // A skipping summary that took this writer's writes holds the newest commit once
                 // it committed, and is stale if it didn't: on the versioned storage the writer's
-                // end is told, not read from the positions.
-                if self.connection.versioned_for(crate::MAIN_DB_ID).is_some() {
+                // end is told, not read from the positions. Read-only transactions never write
+                // skipping summaries, so skip the shared database touch when `tx_state` is `Read`.
+                if matches!(tx_state, TransactionState::Write { .. })
+                    && self.connection.main_versioned().is_some()
+                {
                     let writer = self.connection.skipping_id();
                     if rollback || ended.is_err() {
                         self.connection.db.skipping.rolled_back(writer);
@@ -3618,10 +3668,12 @@ impl Program {
                 // snapshot after every statement inside an explicit
                 // transaction would make a later full ROLLBACK restore
                 // uncommitted temp DDL.
-                if rollback {
-                    self.connection.rollback_temp_schema();
-                } else {
-                    self.connection.commit_temp_schema();
+                if self.connection.has_temp_database() {
+                    if rollback {
+                        self.connection.rollback_temp_schema();
+                    } else {
+                        self.connection.commit_temp_schema();
+                    }
                 }
             }
         }
@@ -3650,6 +3702,7 @@ impl Program {
             }
         );
         let sync_mode = connection.get_sync_mode();
+        let _header_guard = switch.storage().begin_schema_header_write();
         switch.commit_with(|| {
             pager
                 .io
@@ -3722,7 +3775,9 @@ impl Program {
                             return Ok(IOResult::IO(io));
                         }
                     }
-                    pager.end_read_tx();
+                    if pager.holds_read_lock() {
+                        pager.end_read_tx();
+                    }
                     self.end_attached_read_txns(&connection);
                     Ok(IOResult::Done(()))
                 }
@@ -3925,6 +3980,13 @@ impl Program {
             self.end_attached_read_txns(connection);
             return Ok(IOResult::Done(()));
         }
+        let _header_guard = if !rollback && pager.holds_write_lock() {
+            connection
+                .main_versioned()
+                .map(|switch| switch.storage().begin_schema_header_write())
+        } else {
+            None
+        };
         let txn_finish_result = if !rollback {
             pager.commit_tx(connection, connection.get_sync_mode(), true)
         } else {
