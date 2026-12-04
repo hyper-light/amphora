@@ -24,6 +24,7 @@ use super::pool::Room;
 use super::txn_arena::HeaderMetadata;
 use super::version::{Rules, Savepoint, Ts, TxnScratch, UnwrittenRefusal, Validation};
 use crate::error::LimboError;
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock};
 use crate::translate::collate::CollationSeq;
 use crate::types::{IndexInfo, KeyInfo};
@@ -480,6 +481,13 @@ pub struct Switch {
     /// Warmed per-connection transaction scratch bundle (`TxnArena` + `CreditLease`) recycled
     /// across consecutive transactions to eliminate steady-state slab/lease reallocations.
     scratch: Mutex<Option<TxnScratch>>,
+    /// Whether a transaction's end is durable before it returns ([`Switch::set_durable`]): false
+    /// while the connection's `PRAGMA synchronous` is OFF for this database, whose commits are
+    /// then durable once a later durable commit or sync returns.
+    durable: AtomicBool,
+    /// Highest commit timestamp made here while `durable` was false (`0` = owes nothing): what
+    /// [`Switch::sync`] ensures is durable on `DETACH`, `close()`, or `Drop`.
+    owes: AtomicU64,
 }
 
 /// How many trees the transaction had made and dropped when a savepoint was taken: rolling back
@@ -525,7 +533,50 @@ impl Switch {
             level: Mutex::new(None),
             header_at: Mutex::new(None),
             scratch: Mutex::new(None),
+            durable: AtomicBool::new(true),
+            owes: AtomicU64::new(0),
         }
+    }
+
+    /// Makes the ends of the connection's transactions durable before they return, or not (the
+    /// connection's `PRAGMA synchronous = OFF`): at OFF, versioned storage buffers redo records in
+    /// process memory and flushes them on the next durable commit or read, checkpoint, `DETACH`,
+    /// `close()`, or `Drop`.
+    pub fn set_durable(&self, durable: bool) {
+        self.durable.store(durable, Ordering::Release);
+    }
+
+    /// Clears `owes` when every unsynced commit this connection made is covered by `durable_ts`,
+    /// leaving `owes` intact if a newer unsynced commit raced ahead.
+    fn clear_owed_through(&self, durable_ts: Ts) {
+        let mut owed = self.owes.load(Ordering::Acquire);
+        while owed != 0 && owed <= durable_ts {
+            match self
+                .owes
+                .compare_exchange_weak(owed, 0, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => owed = actual,
+            }
+        }
+    }
+
+    /// Makes the commits this connection made at `PRAGMA synchronous = OFF` durable, if one may not
+    /// be yet ([`VDatabase::sync`]): run on `DETACH`, `close()`, and `Drop` so clean teardown loses
+    /// no committed OFF writes. A connection that owes nothing does a single `Acquire` load with
+    /// zero locks or I/O.
+    pub fn sync(&self) -> Result<()> {
+        let owed = self.owes.load(Ordering::Acquire);
+        if owed == 0 {
+            return Ok(());
+        }
+        if self.db.durable() < owed {
+            self.db.sync()?;
+        }
+        let _ = self
+            .owes
+            .compare_exchange(owed, 0, Ordering::AcqRel, Ordering::Acquire);
+        Ok(())
     }
 
     /// Current committed atomic database header metadata (`Op::Header`).
@@ -1115,8 +1166,9 @@ impl Switch {
         self.db.rollback_to(&mut self.d.lock(), txn, sp)
     }
 
-    /// Ends the connection's transaction, if one is open: commits it (durable before it returns),
-    /// or rolls it back. A cursor still holding it is refused its next write.
+    /// Ends the connection's transaction, if one is open: commits it (durable before it returns
+    /// unless [`Switch::set_durable`] made it not), or rolls it back. A cursor still holding it is
+    /// refused its next write.
     /// Trees the transaction made are dropped if it rolls back; trees it dropped, once it commits.
     pub fn finish(&self, rollback: bool) -> Result<()> {
         self.end(rollback, None::<fn() -> Result<()>>)
@@ -1144,8 +1196,9 @@ impl Switch {
     /// with no `with` (the pager wrote nothing) of a transaction that wrote nothing ends it
     /// without a timestamp, a redo record or the publish lock (AUDIT 2.4,
     /// [`Database::end_unwritten`](super::durable::Database::end_unwritten)): what it saw is
-    /// durable before it returns, as before.
+    /// durable before it returns, as a commit is, unless [`Switch::set_durable`] made it not.
     fn end(&self, rollback: bool, with: Option<impl FnOnce() -> Result<()>>) -> Result<()> {
+        let durable = self.durable.load(Ordering::Acquire);
         self.statements.lock().clear();
         self.named.lock().clear();
         let made = std::mem::take(&mut *self.made.lock());
@@ -1168,19 +1221,27 @@ impl Switch {
                 } else {
                     let unwritten = match with {
                         Some(_) => Ok((Some(txn), None)),
-                        None => self.db.end_unwritten_returning_scratch(txn),
+                        None => self.db.end_unwritten_durable_if(txn, durable),
                     };
                     match unwritten {
                         Ok((Some(txn), _)) => self
                             .db
-                            .commit_with_routed_returning_scratch(txn, &mut d, true, || {
+                            .commit_with_routed_returning_scratch(txn, &mut d, durable, || {
                                 with.map_or(Ok(()), |with| with())
                             })
-                            .map(|(_, _, scratch)| {
+                            .map(|(ts, _, scratch)| {
                                 returned_scratch = scratch;
+                                if durable {
+                                    self.clear_owed_through(ts);
+                                } else {
+                                    self.owes.fetch_max(ts, Ordering::Release);
+                                }
                             }),
                         Ok((None, scratch)) => {
                             returned_scratch = scratch;
+                            if durable && self.owes.load(Ordering::Acquire) != 0 {
+                                self.clear_owed_through(self.db.durable());
+                            }
                             Ok(())
                         }
                         Err(e) => Err(e),
@@ -1273,6 +1334,109 @@ mod tests {
         let mut stmt = conn.prepare("SELECT count(*) FROM t").unwrap();
         let rows = stmt.run_collect_rows().unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    /// AC-NS.2.1, AC-T1.4.4: commit at the default `synchronous` (FULL), then at OFF, read at OFF
+    /// and at FULL, and commit at NORMAL. Expect the FULL commit, the FULL read and the NORMAL
+    /// commit durable before they return (every commit published by then durable, the FULL read
+    /// flushing the ten OFF commits' records), and the OFF commits and the OFF read to flush
+    /// nothing, buffering redo records in process memory until a later durable commit or read,
+    /// checkpoint, `DETACH`, `close()`, or `Drop`.
+    #[test]
+    fn synchronous_off_commits_unsynced_and_full_and_normal_stay_durable() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y TEXT)")
+            .unwrap();
+        let switch = conn.versioned.as_ref().unwrap().clone();
+        let all_durable = || switch.db.durable() >= switch.db.v.clock.published();
+        let count = || {
+            let mut stmt = conn.prepare("SELECT count(*) FROM t").unwrap();
+            stmt.run_collect_rows().unwrap()
+        };
+
+        let before = switch.db.log_counters();
+        conn.execute("INSERT INTO t VALUES (1, 'full')").unwrap();
+        let full = switch.db.log_counters();
+        assert_eq!(full.flushes, before.flushes + 1, "a FULL commit flushed");
+        assert!(
+            all_durable(),
+            "a FULL commit returned before it was durable"
+        );
+
+        conn.execute("PRAGMA synchronous = OFF").unwrap();
+        for x in 2..12 {
+            conn.execute(format!("INSERT INTO t VALUES ({x}, 'off')"))
+                .unwrap();
+        }
+        let off = switch.db.log_counters();
+        assert_eq!(off, full, "an OFF commit flushed");
+        assert!(!all_durable(), "the OFF commits were made durable");
+
+        assert_eq!(count(), vec![vec![crate::Value::from_i64(11)]]);
+        assert_eq!(switch.db.log_counters(), off, "an OFF read flushed");
+        assert!(!all_durable(), "an OFF read made the OFF commits durable");
+
+        conn.execute("PRAGMA synchronous = FULL").unwrap();
+        assert_eq!(count(), vec![vec![crate::Value::from_i64(11)]]);
+        assert_eq!(
+            switch.db.log_counters().records,
+            off.records + 10,
+            "the FULL read flushed the OFF commits' records"
+        );
+        assert!(
+            all_durable(),
+            "a FULL read returned before what it saw was durable"
+        );
+
+        conn.execute("PRAGMA synchronous = OFF").unwrap();
+        conn.execute("INSERT INTO t VALUES (12, 'off')").unwrap();
+        assert!(!all_durable(), "the OFF commit was made durable");
+        conn.execute("PRAGMA synchronous = NORMAL").unwrap();
+        conn.execute("INSERT INTO t VALUES (13, 'normal')").unwrap();
+        assert!(
+            all_durable(),
+            "a NORMAL commit returned before it was durable"
+        );
+    }
+
+    /// AC-NS.2.1, AC-T1.4.4: commit at `PRAGMA synchronous = OFF`, then close the connection;
+    /// commit on a second connection at the default (FULL), then close it. Expect the OFF commits
+    /// buffered in process memory before the close and durable once it returns, and the FULL
+    /// connection's close to flush nothing.
+    #[test]
+    fn synchronous_off_commits_are_durable_once_the_connection_closes() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+            .unwrap();
+        let switch = conn.versioned.as_ref().unwrap().clone();
+        let all_durable = || switch.db.durable() >= switch.db.v.clock.published();
+        conn.execute("PRAGMA synchronous = OFF").unwrap();
+        for x in 1..4 {
+            conn.execute(format!("INSERT INTO t VALUES ({x})")).unwrap();
+        }
+        assert!(!all_durable(), "the OFF commits were made durable");
+        conn.close().unwrap();
+        assert!(all_durable(), "a clean close left OFF commits not durable");
+
+        let full = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        full.execute("INSERT INTO t VALUES (4)").unwrap();
+        assert!(
+            all_durable(),
+            "a FULL commit returned before it was durable"
+        );
+        let before = switch.db.log_counters();
+        full.close().unwrap();
+        assert_eq!(switch.db.log_counters(), before, "a FULL close flushed");
     }
 
     /// AC-NS.2.1: a rollback of the versioned storage that failed where no caller could be given
@@ -1478,5 +1642,251 @@ mod tests {
         let mut stmt = conn.prepare("SELECT COUNT(*) FROM t").unwrap();
         let rows = stmt.run_collect_rows().unwrap();
         assert_eq!(rows, vec![vec![crate::Value::from_i64(11)]]);
+    }
+
+    /// AC-NS.2.1, AC-T1.4.4: commit rows to an attached database at `PRAGMA aux.synchronous = OFF`,
+    /// cleanly `DETACH aux`, then reopen and re-attach `aux`. Expect all committed rows persisted.
+    #[test]
+    fn synchronous_off_detach_persists_committed_rows_on_reattach() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("detach_main.db");
+        let aux_path = dir.path().join("detach_aux.db");
+        let main_str = main_path.to_str().unwrap();
+        let aux_str = aux_path.to_str().unwrap();
+
+        {
+            let io: Arc<dyn crate::IO> = Arc::new(crate::PlatformIO::new().unwrap());
+            let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+                .db_opts(crate::DatabaseOpts::new().with_attach(true));
+            let db = crate::Database::open(io, main_str, opts).unwrap();
+            let conn = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            conn.execute(format!("ATTACH '{aux_str}' AS aux")).unwrap();
+            conn.execute("CREATE TABLE aux.t (v INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute("PRAGMA aux.synchronous = OFF").unwrap();
+            for v in [10i64, 20, 30] {
+                conn.execute(format!("INSERT INTO aux.t VALUES ({v})"))
+                    .unwrap();
+            }
+            let before_detach = conn
+                .prepare("SELECT v FROM aux.t ORDER BY v")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(
+                before_detach,
+                vec![
+                    vec![crate::Value::from_i64(10)],
+                    vec![crate::Value::from_i64(20)],
+                    vec![crate::Value::from_i64(30)],
+                ]
+            );
+            // Active uncommitted write on `aux` must refuse DETACH and keep `aux` attached.
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO aux.t VALUES (999)").unwrap();
+            assert!(
+                conn.execute("DETACH aux").is_err(),
+                "DETACH must refuse while an uncommitted write holds aux"
+            );
+            conn.execute("ROLLBACK").unwrap();
+            conn.execute("DETACH aux").unwrap();
+            conn.close().unwrap();
+        }
+
+        let io: Arc<dyn crate::IO> = Arc::new(crate::PlatformIO::new().unwrap());
+        let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+            .db_opts(crate::DatabaseOpts::new().with_attach(true));
+        let db = crate::Database::open(io, main_str, opts).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute(format!("ATTACH '{aux_str}' AS aux")).unwrap();
+        let reattached = conn
+            .prepare("SELECT v FROM aux.t ORDER BY v")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            reattached,
+            vec![
+                vec![crate::Value::from_i64(10)],
+                vec![crate::Value::from_i64(20)],
+                vec![crate::Value::from_i64(30)],
+            ],
+            "DETACH lost committed synchronous=OFF rows from attached database"
+        );
+        conn.close().unwrap();
+    }
+
+    /// AC-NS.2.1, AC-T1.4.4: commit rows at `PRAGMA synchronous = OFF` on both main and an
+    /// attached database, start an uncommitted transaction, and drop the connection without calling
+    /// `close()`. Expect all committed OFF rows persisted on reopen and uncommitted rows rolled back.
+    #[test]
+    fn synchronous_off_connection_drop_persists_committed_rows_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("drop_main.db");
+        let aux_path = dir.path().join("drop_aux.db");
+        let main_str = main_path.to_str().unwrap();
+        let aux_str = aux_path.to_str().unwrap();
+
+        {
+            let io: Arc<dyn crate::IO> = Arc::new(crate::PlatformIO::new().unwrap());
+            let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+                .db_opts(crate::DatabaseOpts::new().with_attach(true));
+            let db = crate::Database::open(io, main_str, opts).unwrap();
+            let conn = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            conn.execute(format!("ATTACH '{aux_str}' AS aux")).unwrap();
+            conn.execute("CREATE TABLE t (v INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute("CREATE TABLE aux.t (v INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute("PRAGMA main.synchronous = OFF").unwrap();
+            conn.execute("PRAGMA aux.synchronous = OFF").unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            conn.execute("INSERT INTO t VALUES (2)").unwrap();
+            conn.execute("INSERT INTO aux.t VALUES (101)").unwrap();
+            conn.execute("INSERT INTO aux.t VALUES (102)").unwrap();
+            // Leave an open uncommitted transaction when dropping via RAII.
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO t VALUES (999)").unwrap();
+            conn.execute("INSERT INTO aux.t VALUES (999)").unwrap();
+            // Intentionally drop `conn` and `db` without calling `conn.close()`.
+        }
+
+        let io: Arc<dyn crate::IO> = Arc::new(crate::PlatformIO::new().unwrap());
+        let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+            .db_opts(crate::DatabaseOpts::new().with_attach(true));
+        let db = crate::Database::open(io, main_str, opts).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute(format!("ATTACH '{aux_str}' AS aux")).unwrap();
+        let main_rows = conn
+            .prepare("SELECT v FROM t ORDER BY v")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            main_rows,
+            vec![
+                vec![crate::Value::from_i64(1)],
+                vec![crate::Value::from_i64(2)],
+            ],
+            "RAII connection drop lost committed synchronous=OFF rows on main"
+        );
+        let aux_rows = conn
+            .prepare("SELECT v FROM aux.t ORDER BY v")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            aux_rows,
+            vec![
+                vec![crate::Value::from_i64(101)],
+                vec![crate::Value::from_i64(102)],
+            ],
+            "RAII connection drop lost committed synchronous=OFF rows on aux"
+        );
+        conn.close().unwrap();
+    }
+
+    /// AC-NS.2.1, AC-T1.4.4: Conn A commits at OFF, switches to FULL and commits (or reads),
+    /// clearing its owed commit watermark. Conn B then commits at OFF. Expect Conn A's `close()`
+    /// to perform 0 flushes and leave Conn B's OFF commit unsynced until Conn B closes/drops.
+    #[test]
+    fn synchronous_off_then_full_clears_owes_and_does_not_sync_other_connections_off_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owes_watermark.db");
+        let path_str = path.to_str().unwrap();
+
+        {
+            let io: Arc<dyn crate::IO> = Arc::new(crate::PlatformIO::new().unwrap());
+            let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+                .db_opts(crate::DatabaseOpts::new());
+            let db = crate::Database::open(io, path_str, opts).unwrap();
+            let conn_a = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let conn_b = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let conn_c = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let switch_a = conn_a.versioned.as_ref().unwrap().clone();
+
+            conn_a
+                .execute("CREATE TABLE t (v INTEGER PRIMARY KEY)")
+                .unwrap();
+
+            // Path 1: Conn A writes OFF, switches to FULL, writes FULL.
+            conn_a.execute("PRAGMA synchronous = OFF").unwrap();
+            conn_a.execute("INSERT INTO t VALUES (1)").unwrap();
+            conn_a.execute("PRAGMA synchronous = FULL").unwrap();
+            conn_a.execute("INSERT INTO t VALUES (2)").unwrap();
+
+            // Conn B writes OFF; Conn A no longer owes anything, so close() does 0 flushes.
+            conn_b.execute("PRAGMA synchronous = OFF").unwrap();
+            conn_b.execute("INSERT INTO t VALUES (3)").unwrap();
+            let before_a_close = switch_a.db.log_counters();
+            conn_a.close().unwrap();
+            assert_eq!(
+                switch_a.db.log_counters(),
+                before_a_close,
+                "Conn A flushed Conn B's OFF commit after Conn A had already synced via FULL commit"
+            );
+            assert!(
+                switch_a.db.durable() < switch_a.db.v.clock.published(),
+                "Conn A's close should not have made Conn B's OFF commit durable"
+            );
+
+            // Path 2: Conn C writes OFF, switches to FULL, runs durable read, then closes while
+            // Conn B has another unsynced OFF commit.
+            conn_c.execute("PRAGMA synchronous = OFF").unwrap();
+            conn_c.execute("INSERT INTO t VALUES (4)").unwrap();
+            conn_c.execute("PRAGMA synchronous = FULL").unwrap();
+            let _ = conn_c
+                .prepare("SELECT count(*) FROM t")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            conn_b.execute("INSERT INTO t VALUES (5)").unwrap();
+            let before_c_close = switch_a.db.log_counters();
+            conn_c.close().unwrap();
+            assert_eq!(
+                switch_a.db.log_counters(),
+                before_c_close,
+                "Conn C flushed Conn B's OFF commit after Conn C had already synced via FULL read"
+            );
+            // Conn B drops via RAII and persists rows 3 and 5.
+        }
+
+        let io: Arc<dyn crate::IO> = Arc::new(crate::PlatformIO::new().unwrap());
+        let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+            .db_opts(crate::DatabaseOpts::new());
+        let db = crate::Database::open(io, path_str, opts).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let rows = conn
+            .prepare("SELECT v FROM t ORDER BY v")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![crate::Value::from_i64(1)],
+                vec![crate::Value::from_i64(2)],
+                vec![crate::Value::from_i64(3)],
+                vec![crate::Value::from_i64(4)],
+                vec![crate::Value::from_i64(5)],
+            ]
+        );
+        conn.close().unwrap();
     }
 }

@@ -1949,6 +1949,17 @@ impl Database {
         &self,
         txn: Txn,
     ) -> Result<(Option<Txn>, Option<TxnScratch>)> {
+        self.end_unwritten_durable_if(txn, true)
+    }
+
+    /// [`Database::end_unwritten_returning_scratch`], its durable finish made only if `durable`;
+    /// else what it saw is durable once a later durable commit or [`Database::sync`] returns, as
+    /// a commit made with `durable` false is (`PRAGMA synchronous = OFF`).
+    pub fn end_unwritten_durable_if(
+        &self,
+        txn: Txn,
+        durable: bool,
+    ) -> Result<(Option<Txn>, Option<TxnScratch>)> {
         let oid_hw = txn.pg_next_oid_high_water();
         if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
             return Ok((Some(txn), None));
@@ -1957,15 +1968,17 @@ impl Database {
         if let Some(txn) = leftover {
             return Ok((Some(txn), None));
         }
-        let target = if oid_hw > 0 {
-            self.v
-                .clock
-                .published()
-                .max(self.header_oid_ts.load(Ordering::Acquire))
-        } else {
-            self.v.clock.published()
-        };
-        self.redo.sync_all(&*self.disk, target)?;
+        if durable {
+            let target = if oid_hw > 0 {
+                self.v
+                    .clock
+                    .published()
+                    .max(self.header_oid_ts.load(Ordering::Acquire))
+            } else {
+                self.v.clock.published()
+            };
+            self.redo.sync_all(&*self.disk, target)?;
+        }
         Ok((None, scratch))
     }
 

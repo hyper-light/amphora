@@ -983,6 +983,17 @@ impl Drop for Connection {
                 // and wake table waiters before another connection acquires its WAL locks.
                 pager.rollback_tx(self);
                 self.rollback_attached_wal_txns();
+            } else if self.versioned.is_some() && !self.get_auto_commit() {
+                if let Err(error) = self.each_versioned(|switch| switch.finish(true)) {
+                    tracing::error!(
+                        %error,
+                        "failed to roll back open versioned transaction on connection drop"
+                    );
+                }
+                self.rollback_attached_wal_txns();
+            }
+            if let Err(error) = self.each_versioned(|switch| switch.sync()) {
+                tracing::error!(%error, "failed to sync synchronous=OFF commits on connection drop");
             }
             if let Some(wal) = &pager.wal {
                 if wal.holds_write_lock() {
@@ -5034,6 +5045,9 @@ impl Connection {
         if self.is_closed() {
             return Ok(());
         }
+        // Amphora: commits made at `PRAGMA synchronous = OFF` are durable once this returns; a
+        // failure leaves the connection open, its error returned.
+        self.each_versioned(|switch| switch.sync())?;
         self.closed.store(true, Ordering::SeqCst);
         let pager = self.pager.load();
 
@@ -6453,16 +6467,21 @@ impl Connection {
             )));
         }
         // Amphora (G7 step 2, `AC-NS.2.1`): its versioned storage goes with it; a transaction
-        // that wrote there holds it, as the pager's write lock does.
-        if let Some(switch) = self.versioned_attached.read().get(&database_id) {
+        // that wrote there holds it, as the pager's write lock does. Commits made at
+        // `PRAGMA <alias>.synchronous = OFF` are synced before detaching so a clean DETACH loses
+        // none; a sync error keeps the database attached and returns the error.
+        let versioned_switch = self.versioned_attached.read().get(&database_id).cloned();
+        if let Some(switch) = versioned_switch {
             if switch.wrote() {
                 return Err(LimboError::InvalidArgument(format!(
                     "database {alias} is locked"
                 )));
             }
-        }
-        if let Some(switch) = self.versioned_attached.write().remove(&database_id) {
-            switch.finish(true)?;
+            switch.sync()?;
+            let removed = self.versioned_attached.write().remove(&database_id);
+            if let Some(removed) = removed {
+                removed.finish(true)?;
+            }
         }
 
         if let Some((tx_id, _mode)) = self.get_mv_tx_for_db(database_id) {
@@ -6797,7 +6816,16 @@ impl Connection {
 
     pub fn set_sync_mode(&self, mode: SyncMode) {
         self.sync_mode.set(mode);
+        self.sync_versioned(MAIN_DB_ID, mode);
         self.bump_prepare_context_generation();
+    }
+
+    /// Amphora: the versioned storage of the database at `database_id` ends its transactions
+    /// durable before they return unless the database's `PRAGMA synchronous` is OFF.
+    fn sync_versioned(&self, database_id: usize, mode: SyncMode) {
+        if let Some(switch) = self.versioned_for(database_id) {
+            switch.set_durable(mode != SyncMode::Off);
+        }
     }
 
     pub(crate) fn get_sync_mode_for_database(&self, database_id: usize) -> Result<SyncMode> {
@@ -6840,6 +6868,7 @@ impl Connection {
                 entry.sync_mode = mode;
             }
         }
+        self.sync_versioned(database_id, mode);
         self.bump_prepare_context_generation();
         Ok(())
     }

@@ -852,6 +852,35 @@ fn target_matches_order_column(
     }
 }
 
+/// Return true when no row this table's loop emits holds NULL for this order term, so NULLS
+/// FIRST and NULLS LAST order its rows alike (PostgreSQL's `ORDER BY id ASC NULLS LAST` is then
+/// supplied by an index kept NULLS FIRST): on a stored table no outer join NULL-extends, the
+/// rowid, or a column whose NOT NULL every stored row meets (not one an online schema change is
+/// still validating, nor a dropped one).
+fn order_term_never_null(
+    target_col: &ColumnOrder,
+    table_ref: &JoinedTable,
+    rowid_alias_col: Option<usize>,
+) -> bool {
+    let Table::BTree(table) = &table_ref.table else {
+        return false;
+    };
+    if table_ref.join_info.as_ref().is_some_and(JoinInfo::is_outer) {
+        return false;
+    }
+    match target_col.target {
+        ColumnTarget::RowId => table.has_rowid,
+        ColumnTarget::Column(col_no) => {
+            rowid_alias_col == Some(col_no)
+                || table
+                    .columns()
+                    .get(col_no)
+                    .is_some_and(|col| col.trusted_notnull() && !col.dropped())
+        }
+        ColumnTarget::Expr(_) => false,
+    }
+}
+
 /// What a single-table btree access path contributes to an ORDER BY / GROUP BY
 /// target. See [`btree_access_order_consumed`].
 pub(super) struct OrderConsumption {
@@ -1105,6 +1134,7 @@ fn index_columns_order_consumed<'a>(
         }
         if !order_target.is_extremum()
             && target_col.effective_nulls_order() != idx_col.nulls_order(iter_dir)
+            && !order_term_never_null(target_col, table_ref, rowid_alias_col)
         {
             break;
         }
@@ -1135,5 +1165,138 @@ fn index_columns_order_consumed<'a>(
     OrderConsumption {
         consumed: col_idx,
         includes_rowid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sync::Arc;
+    use crate::{ConnectOpts, Connection, Database, MemoryIO, PostgresDialect, Value, IO};
+
+    fn pg() -> Arc<Connection> {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(PostgresDialect::new())).unwrap();
+        db.connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap()
+    }
+
+    fn rows(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
+        conn.prepare(sql).unwrap().run_collect_rows().unwrap()
+    }
+
+    /// Whether the plan sorts for the ORDER BY: `USE TEMP B-TREE FOR ORDER BY` or
+    /// `USE SORTER FOR ORDER BY`.
+    fn sorts_for_order_by(conn: &Arc<Connection>, sql: &str) -> bool {
+        rows(conn, &format!("EXPLAIN QUERY PLAN {sql}"))
+            .iter()
+            .flatten()
+            .any(|v| {
+                matches!(v, Value::Text(t)
+                    if t.as_str().starts_with("USE ") && t.as_str().ends_with("FOR ORDER BY"))
+            })
+    }
+
+    fn ints(values: &[Option<i64>]) -> Vec<Vec<Value>> {
+        values
+            .iter()
+            .map(|v| vec![v.map_or(Value::Null, Value::from_i64)])
+            .collect()
+    }
+
+    /// T-QT.6.36 (an ORDER BY the planner takes out comes out in the order stated): do
+    /// PostgreSQL's `ORDER BY` as its frontend lowers it (`ASC NULLS LAST`, `DESC NULLS FIRST`,
+    /// pg-analysis `lower.rs`) over NOT NULL keys whose indexes keep NULLs first: a TEXT primary
+    /// key, a two-column primary key, a NOT NULL indexed column, and an INT primary key (the
+    /// rowid). Expect no sort in the plan and the rows in key order: with no NULL to place, either
+    /// NULL order is the index's order.
+    #[test]
+    fn pg_order_by_a_not_null_key_reads_its_index_without_a_sort() {
+        let conn = pg();
+        for sql in [
+            "CREATE TABLE t (id TEXT PRIMARY KEY, n INT NOT NULL)",
+            "CREATE INDEX t_n ON t (n)",
+            "INSERT INTO t VALUES ('c', 30), ('a', 50), ('e', 10), ('b', 40), ('d', 20)",
+            "CREATE TABLE d (k1 INT, k2 INT, PRIMARY KEY (k1, k2))",
+            "INSERT INTO d VALUES (2, 1), (1, 2), (1, 1), (2, 2)",
+            "CREATE TABLE r (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO r VALUES (3, 1), (1, 1), (2, 1)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let text = |v: &str| Value::build_text(v.to_string());
+        for (sql, want) in [
+            (
+                "SELECT id FROM t ORDER BY id ASC NULLS LAST LIMIT 1",
+                vec![vec![text("a")]],
+            ),
+            (
+                "SELECT id FROM t ORDER BY id DESC NULLS FIRST LIMIT 2",
+                vec![vec![text("e")], vec![text("d")]],
+            ),
+            (
+                "SELECT n FROM t ORDER BY n ASC NULLS LAST LIMIT 2",
+                ints(&[Some(10), Some(20)]),
+            ),
+            (
+                "SELECT n FROM t ORDER BY n DESC NULLS FIRST LIMIT 1",
+                ints(&[Some(50)]),
+            ),
+            (
+                "SELECT k1, k2 FROM d ORDER BY k1 ASC NULLS LAST, k2 ASC NULLS LAST",
+                [(1, 1), (1, 2), (2, 1), (2, 2)]
+                    .map(|(a, b)| vec![Value::from_i64(a), Value::from_i64(b)])
+                    .to_vec(),
+            ),
+            (
+                "SELECT id FROM r ORDER BY id ASC NULLS LAST LIMIT 1",
+                ints(&[Some(1)]),
+            ),
+        ] {
+            assert!(!sorts_for_order_by(&conn, sql), "{sql} sorts");
+            assert_eq!(rows(&conn, sql), want, "{sql}");
+        }
+    }
+
+    /// T-QT.6.36: do PostgreSQL's lowered `ORDER BY` over an indexed nullable column, and over a
+    /// NOT NULL indexed column of a LEFT JOIN's NULL-extended table. Expect PostgreSQL's NULL
+    /// placement (NULLS LAST ascending, NULLS FIRST descending: queries-order.html), which the
+    /// NULLs-first index does not supply, so the plan sorts.
+    #[test]
+    fn pg_order_by_a_nullable_or_null_extended_key_keeps_postgres_null_order() {
+        let conn = pg();
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, x INT)",
+            "CREATE INDEX t_n ON t (n)",
+            "CREATE INDEX t_x ON t (x)",
+            "INSERT INTO t VALUES (1, 40, 20), (2, 30, NULL), (3, 10, 5), (4, 20, NULL), (5, 50, 10)",
+            "CREATE TABLE u (id INT PRIMARY KEY, t_n INT)",
+            "INSERT INTO u VALUES (1, 40), (2, 99), (3, 10)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        for (sql, want) in [
+            (
+                "SELECT x FROM t ORDER BY x ASC NULLS LAST",
+                vec![Some(5), Some(10), Some(20), None, None],
+            ),
+            (
+                "SELECT x FROM t ORDER BY x DESC NULLS FIRST",
+                vec![None, None, Some(20), Some(10), Some(5)],
+            ),
+            (
+                "SELECT t.n FROM u LEFT JOIN t ON t.n = u.t_n ORDER BY t.n ASC NULLS LAST",
+                vec![Some(10), Some(40), None],
+            ),
+            (
+                "SELECT t.n FROM u LEFT JOIN t ON t.n = u.t_n ORDER BY t.n DESC NULLS FIRST",
+                vec![None, Some(40), Some(10)],
+            ),
+        ] {
+            assert!(
+                sorts_for_order_by(&conn, sql),
+                "{sql} takes its order from an index"
+            );
+            assert_eq!(rows(&conn, sql), ints(&want), "{sql}");
+        }
     }
 }
