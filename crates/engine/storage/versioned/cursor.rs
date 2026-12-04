@@ -26,8 +26,9 @@
 //! one in a gap there, refuses it. A walk keeps one span (`Versioned::keep_read` joins them).
 //!
 //! A row larger than a page's cell keeps its tail in the database's overflow tree (`AC-NS.2.4`): the
-//! cursor puts it back after copying a leaf, its latch released. What waits for the catalog
-//! (step 2): dropping a tree, and a comparison per tree in one database.
+//! cursor puts it back when the row's value is read, the leaf's latch released, once for every
+//! read of that row of a copy; moves, seeks and counts, which read keys alone, read no tail. What
+//! waits for the catalog (step 2): dropping a tree, and a comparison per tree in one database.
 
 use super::blink::{Comparator, Descender, Leaf};
 use super::durable::Database;
@@ -209,9 +210,43 @@ struct Rows {
     /// before it, else the leaf's lower bound; going back, the cell at it, else its upper bound;
     /// none: past every key that way): where a read from a probe is kept from, or to.
     edge: Option<Vec<u8>>,
+    /// Each row's key and its cell's value, as copied.
     bytes: Vec<u8>,
-    /// Each row's start in `bytes`, its key's length and its value's length.
+    /// Each row's start in `bytes`, its key's length and its cell's value's length.
     at: Vec<(usize, usize, usize)>,
+    joined: Joined,
+}
+
+/// The value, whole, of the row of a copy the cursor last read whose value continues in the
+/// overflow tree: one row's, at most [`overflow::max_value`] bytes, so a copy's other rows'
+/// chunks are never read unless the cursor reads those rows.
+#[derive(Default)]
+struct Joined {
+    /// The copy (`Rows::copy`, unique to it) and row `value` is of; none while it is of no row.
+    row: Option<(u64, usize)>,
+    value: Vec<u8>,
+    #[cfg(test)]
+    joins: u64,
+}
+
+/// Row `i`'s key and its cell's value in a copy's `bytes` and `at`.
+fn cell<'a>(
+    bytes: &'a [u8],
+    at: &[(usize, usize, usize)],
+    i: usize,
+) -> Result<(&'a [u8], &'a [u8])> {
+    let &(start, key, value) = at
+        .get(i)
+        .ok_or_else(|| corrupt("a row past the leaf's copy"))?;
+    let mid = start.checked_add(key).ok_or(LimboError::IntegerOverflow)?;
+    let end = mid.checked_add(value).ok_or(LimboError::IntegerOverflow)?;
+    let k = bytes
+        .get(start..mid)
+        .ok_or_else(|| corrupt("a key past the copy"))?;
+    let v = bytes
+        .get(mid..end)
+        .ok_or_else(|| corrupt("a value past the copy"))?;
+    Ok((k, v))
 }
 
 fn keep(slot: &mut Option<Vec<u8>>, from: Option<&[u8]>) {
@@ -234,59 +269,71 @@ impl Rows {
         self.at.is_empty()
     }
 
+    /// Row `i`'s key and its cell's value: the value's head alone where it continues in the
+    /// overflow tree.
     fn row(&self, i: usize) -> Result<(&[u8], &[u8])> {
-        let &(start, key, value) = self
-            .at
-            .get(i)
-            .ok_or_else(|| corrupt("a row past the leaf's copy"))?;
-        let mid = start.checked_add(key).ok_or(LimboError::IntegerOverflow)?;
-        let end = mid.checked_add(value).ok_or(LimboError::IntegerOverflow)?;
-        let k = self
-            .bytes
-            .get(start..mid)
-            .ok_or_else(|| corrupt("a key past the copy"))?;
-        let v = self
-            .bytes
-            .get(mid..end)
-            .ok_or_else(|| corrupt("a value past the copy"))?;
-        Ok((k, v))
+        cell(&self.bytes, &self.at, i)
     }
 
     fn key(&self, i: usize) -> Result<&[u8]> {
         self.row(i).map(|(k, _)| k)
     }
 
-    /// Puts back the chunks of the copied rows that continue in the overflow tree (`AC-NS.2.4`), as
-    /// `snap` sees them: after the copy, with the leaf's latch released.
-    fn join_chunks(
+    /// Row `i`'s key and its value whole (`AC-NS.2.4`): a value that continues in the overflow
+    /// tree has its chunks put back as `snap`, the copy's snapshot, sees them, once for every
+    /// read of the row. While the copy is the leaf's rows (`VersionedCursor::fresh`), so are the
+    /// chunks: a row's chunks are written only with its cell, which moves the leaf's version.
+    fn whole(
         &mut self,
+        i: usize,
         db: &Database,
         d: &mut Descender,
         snap: &Snapshot,
         tree: u64,
-    ) -> Result<()> {
-        let mut long = false;
-        for i in 0..self.len() {
-            let (k, v) = self.row(i)?;
-            long |= overflow::continues(k, v);
+    ) -> Result<(&[u8], &[u8])> {
+        let Self {
+            copy,
+            bytes,
+            at,
+            joined,
+            ..
+        } = self;
+        let (k, v) = cell(bytes, at, i)?;
+        if !overflow::continues(k, v) {
+            return Ok((k, v));
         }
-        if !long {
-            return Ok(());
+        let row = Some((*copy, i));
+        if joined.row != row {
+            joined.row = None;
+            joined.value.clear();
+            joined.value.extend_from_slice(v);
+            if let Err(e) = db.join(d, snap, tree, k, &mut joined.value) {
+                joined.value = Vec::new();
+                return Err(e);
+            }
+            // CLRS §17.4 quarter-capacity contraction (matching `redo.rs`): avoid retaining a
+            // huge overflow allocation once the cursor moves to smaller overflow rows.
+            if joined.value.capacity() > joined.value.len().saturating_mul(4) {
+                joined.value.shrink_to(joined.value.len());
+            }
+            joined.row = row;
+            #[cfg(test)]
+            {
+                joined.joins += 1;
+            }
         }
-        let mut bytes = Vec::with_capacity(self.bytes.len());
-        let mut at = Vec::with_capacity(self.at.len());
-        for i in 0..self.len() {
-            let (k, v) = self.row(i)?;
-            let start = bytes.len();
-            bytes.extend_from_slice(k);
-            let mut value = v.to_vec();
-            db.join(d, snap, tree, k, &mut value)?;
-            bytes.extend_from_slice(&value);
-            at.push((start, k.len(), value.len()));
-        }
-        self.bytes = bytes;
-        self.at = at;
-        Ok(())
+        Ok((k, &joined.value))
+    }
+
+    /// How many rows' chunks were put back (tests count the work a read does).
+    #[cfg(test)]
+    fn joins(&self) -> u64 {
+        self.joined.joins
+    }
+
+    #[cfg(test)]
+    fn joined_capacity(&self) -> usize {
+        self.joined.value.capacity()
     }
 
     /// Copies `leaf`'s rows on `after`'s side of the point it was read for, as `snap` sees them.
@@ -299,6 +346,9 @@ impl Rows {
         after: bool,
         include_graveyard: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<()> {
+        let used_last_copy = self.joined.row.take().is_some();
+        let had_joined_cap = self.joined.value.capacity() > 0;
+        let mut has_overflow = false;
         self.copy = COPIES.fetch_add(1, AtomicOrdering::Relaxed);
         self.leaf = leaf.no;
         self.version = leaf.version;
@@ -335,11 +385,21 @@ impl Rows {
         };
         let _ =
             vt.leaf_rows_bounded(&db.v.clock, snap, slice, include_graveyard, |key, value| {
+                if had_joined_cap && !has_overflow && overflow::continues(key, value) {
+                    has_overflow = true;
+                }
                 at.push((bytes.len(), key.len(), value.len()));
                 bytes.extend_from_slice(key);
                 bytes.extend_from_slice(value);
                 Ok(true)
             })?;
+        if had_joined_cap {
+            if used_last_copy && has_overflow {
+                self.joined.value.clear();
+            } else {
+                self.joined.value = Vec::new();
+            }
+        }
         Ok(())
     }
 }
@@ -433,9 +493,15 @@ impl LeafUnderCursor<'_> {
         self.rows.len()
     }
 
-    /// Row `i`'s record, whole (its overflow chunks were joined as the leaf was copied).
+    /// Row `i`'s record; none where it continues in the overflow tree (`AC-NS.2.4`), a row the
+    /// executor then reads row-at-a-time, its chunks put back.
     pub(crate) fn payload(&self, i: usize) -> Option<&[u8]> {
-        self.rows.row(i).ok().map(|(_, value)| value)
+        let (key, value) = self.rows.row(i).ok()?;
+        if overflow::continues(key, value) {
+            None
+        } else {
+            Some(value)
+        }
     }
 }
 
@@ -574,7 +640,7 @@ impl VersionedCursor {
         } = self;
         let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
         let pool = &db.v.pool;
-        let mut from_key: Option<Vec<u8>> = None;
+        let mut first_edge: Option<Vec<u8>> = None;
         let found = db.v.with_tree(*tree, |vt| {
             let mut before = |key: &[u8]| order.before(point, key);
             let (mut leaf, mut low) = match from {
@@ -586,23 +652,18 @@ impl VersionedCursor {
                 vt.tree().read_leaf(pool, leaf, low, &mut before, |l| {
                     rows.copy(vt, db, snap, l, true, |k| Ok(!order.before(point, k)?))
                 })?;
-                if leaves == 0 {
-                    from_key = match point {
-                        Point::First => None,
-                        Point::Below(k) | Point::Above(k) => Some(k.to_vec()),
-                        Point::Last | Point::Probe { .. } => rows.edge.clone(),
-                    };
+                if leaves == 0 && matches!(point, Point::Last | Point::Probe { .. }) {
+                    first_edge.clone_from(&rows.edge);
                 }
-                rows.join_chunks(db, d, snap, *tree)?;
                 if !rows.is_empty() {
                     *at = At::Row(0);
-                    return Ok(Some(rows.key(0)?.to_vec()));
+                    return Ok(true);
                 }
                 // Every row of the leaves right of this one is past the point, which is below this
                 // leaf's upper bound.
                 let Some(right) = rows.right else {
                     *at = At::Nowhere;
-                    return Ok(None);
+                    return Ok(false);
                 };
                 leaves = leaves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
                 if leaves > pool.allocated() {
@@ -613,8 +674,14 @@ impl VersionedCursor {
                 stop_if_interrupted(conn)?;
             }
         })?;
-        self.note(from_key.as_deref(), found.as_deref())?;
-        Ok(found.is_some())
+        let from_key = match point {
+            Point::First => None,
+            Point::Below(k) | Point::Above(k) => Some(*k),
+            Point::Last | Point::Probe { .. } => first_edge.as_deref(),
+        };
+        let to = if found { Some(self.rows.key(0)?) } else { None };
+        self.note(from_key, to)?;
+        Ok(found)
     }
 
     /// Places the cursor on the last row before `point`; on no row if there is none. Whether it
@@ -632,7 +699,7 @@ impl VersionedCursor {
         } = self;
         let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
         let pool = &db.v.pool;
-        let mut to_key: Option<Vec<u8>> = None;
+        let mut first_edge: Option<Vec<u8>> = None;
         let found = db.v.with_tree(*tree, |vt| {
             // The point, then just short of the lower bound of each leaf found with no row before
             // it: each lower than the last, so the walk ends within the leaves.
@@ -651,18 +718,13 @@ impl VersionedCursor {
                             Some(b) => Ok(order.order(k, b)? == Ordering::Less),
                         })
                     })?;
-                    rows.join_chunks(db, d, snap, *tree)?;
                 }
-                if leaves == 0 {
-                    to_key = match point {
-                        Point::Last => None,
-                        Point::Below(k) | Point::Above(k) => Some(k.to_vec()),
-                        Point::First | Point::Probe { .. } => rows.edge.clone(),
-                    };
+                if leaves == 0 && matches!(point, Point::First | Point::Probe { .. }) {
+                    first_edge.clone_from(&rows.edge);
                 }
                 if let Some(last) = rows.len().checked_sub(1) {
                     *at = At::Row(last);
-                    return Ok(Some(rows.key(last)?.to_vec()));
+                    return Ok(Some(last));
                 }
                 let Some(low) = rows.low.take() else {
                     *at = At::Nowhere;
@@ -675,7 +737,13 @@ impl VersionedCursor {
                 bound = Some(low);
             }
         })?;
-        self.note(found.as_deref(), to_key.as_deref())?;
+        let to_key = match point {
+            Point::Last => None,
+            Point::Below(k) | Point::Above(k) => Some(*k),
+            Point::First | Point::Probe { .. } => first_edge.as_deref(),
+        };
+        let from = found.map(|last| self.rows.key(last)).transpose()?;
+        self.note(from, to_key)?;
         Ok(found.is_some())
     }
 
@@ -733,11 +801,23 @@ impl VersionedCursor {
         Ok(())
     }
 
-    /// The key and value of the row the cursor is on, its copy current.
+    /// The key and value, whole, of the row the cursor is on, its copy current.
     fn current(&mut self) -> Result<Option<(&[u8], &[u8])>> {
         self.settle()?;
         match self.at {
-            At::Row(i) => self.rows.row(i).map(Some),
+            At::Row(i) => self
+                .rows
+                .whole(i, &self.db, &mut self.d, &self.snap, self.tree)
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The key of the row the cursor is on, its copy current: its value isn't read.
+    fn current_key(&mut self) -> Result<Option<&[u8]>> {
+        self.settle()?;
+        match self.at {
+            At::Row(i) => self.rows.key(i).map(Some),
             _ => Ok(None),
         }
     }
@@ -916,7 +996,7 @@ impl VersionedCursor {
     /// The transaction takes the row the cursor is on before its statement changes it, and the
     /// cursor's columns are then its newest version's ([`super::version::VTree::lock`]).
     pub(crate) fn lock_row(&mut self) -> Result<RowLocked> {
-        let Some((key, _)) = self.current()? else {
+        let Some(key) = self.current_key()? else {
             return Err(LimboError::InternalError(
                 "a row's lock with the cursor on no row".into(),
             ));
@@ -967,8 +1047,8 @@ impl VersionedCursor {
                 // A record equal on the index's columns to the one the cursor is on (where the
                 // executor's seek placed it) replaces it: by removal first if its bytes differ,
                 // as the tree orders such records apart (the module's note).
-                let old = match self.current()? {
-                    Some((old, _)) if old != new && KeyOrder::same_columns(&info, old, new)? => {
+                let old = match self.current_key()? {
+                    Some(old) if old != new && KeyOrder::same_columns(&info, old, new)? => {
                         Some(old.to_vec())
                     }
                     _ => None,
@@ -992,7 +1072,7 @@ impl VersionedCursor {
     fn delete_row(&mut self) -> Result<()> {
         let key = match self.moved_key() {
             Some(key) => Some(key.to_vec()),
-            None => self.current()?.map(|(key, _)| key.to_vec()),
+            None => self.current_key()?.map(<[u8]>::to_vec),
         };
         self.leave();
         let Some(key) = key else {
@@ -1067,7 +1147,7 @@ impl VersionedCursor {
         if let Some(key) = self.moved_key() {
             return key_rowid(key).map(Some);
         }
-        let Some((key, _)) = self.current()? else {
+        let Some(key) = self.current_key()? else {
             return Ok(None);
         };
         if !is_index {
@@ -1132,7 +1212,12 @@ impl VersionedCursor {
         } else {
             self.settle()?;
             let row = match self.at {
-                At::Row(i) => Some(self.rows.row(i)?),
+                At::Row(i) => {
+                    Some(
+                        self.rows
+                            .whole(i, &self.db, &mut self.d, &self.snap, self.tree)?,
+                    )
+                }
                 _ => None,
             };
             match (row, &self.blob) {
@@ -1435,5 +1520,250 @@ impl CursorTrait for VersionedCursor {
     fn get_skip_advance(&self) -> bool {
         // A move after a delete starts from the removed row's key (`At::Gap`): nothing to skip.
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{MemoryIO, IO};
+    use crate::storage::versioned::disk::Simulated;
+    use crate::storage::versioned::page::MAX_CELL;
+    use crate::vdbe::Register;
+    use crate::{ConnectOpts, SqliteDialect};
+
+    fn now<T>(r: IOResultOr<T>) -> T {
+        match r.unwrap() {
+            IOResult::Done(t) => t,
+            IOResult::IO(_) => panic!("the versioned cursor waited on I/O"),
+        }
+    }
+
+    /// Row `rowid`'s BLOB: three cells long, its bytes naming the row, so its record continues
+    /// in the overflow tree over several chunks and no two rows' records are equal.
+    fn blob(rowid: i64) -> Vec<u8> {
+        let len = MAX_CELL * 3 + usize::try_from(rowid).unwrap();
+        (0..len)
+            .map(|i| u8::try_from((i + 31 * usize::try_from(rowid).unwrap()) % 251).unwrap())
+            .collect()
+    }
+
+    /// A record of one BLOB.
+    fn record_of(blob: &[u8]) -> ImmutableRecord {
+        let regs = [Register::Value(Value::from_slice(blob).unwrap())];
+        ImmutableRecord::from_registers(&regs, regs.len()).unwrap()
+    }
+
+    /// Row `rowid`'s record.
+    fn long(rowid: i64) -> ImmutableRecord {
+        record_of(&blob(rowid))
+    }
+
+    /// Rows 1 to 8, each [`long`], and two cursors on their table in one transaction: `w`, which
+    /// put them, and `c`, which has read nothing yet. The engine's database and connection,
+    /// whose pager the cursors hold, are kept until the cursors are dropped.
+    struct EightLong {
+        w: VersionedCursor,
+        c: VersionedCursor,
+        _engine: (Arc<crate::Database>, Arc<Connection>),
+    }
+
+    fn eight_long() -> EightLong {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let engine = crate::Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = engine.connect(ConnectOpts::new()).unwrap();
+        let pager = conn.pager.load().clone();
+        let order = KeyOrder::rowid();
+        let db = Arc::new(
+            Database::open(Arc::new(Simulated::new(7, 1).unwrap()), 4_000, 1, || {
+                order.comparator()
+            })
+            .unwrap(),
+        );
+        let txn = Arc::new(Mutex::new(Some(db.begin().unwrap())));
+        let mut w = VersionedCursor::new(
+            db.clone(),
+            0,
+            order.clone(),
+            Access::Write(txn.clone()),
+            pager.clone(),
+        )
+        .unwrap();
+        let c = VersionedCursor::new(db, 0, order, Access::Write(txn), pager).unwrap();
+        for rowid in 1..=8 {
+            now(w.insert(&BTreeKey::new_table_rowid(rowid, Some(&long(rowid)))));
+        }
+        EightLong {
+            w,
+            c,
+            _engine: (engine, conn),
+        }
+    }
+
+    /// AC-NS.2.4, T-NS.2.4: do: put eight rows whose records continue in the overflow tree,
+    /// count them, seek one by its rowid and read its record twice, scan all eight reading each
+    /// record, then rewrite a row read through another cursor of the transaction and read it
+    /// again. Expect: the count and the seek read no row's chunks; reading the sought row puts
+    /// back its chunks alone, once however often it is read; the scan reads each row's exact
+    /// record, putting back each row's chunks once; the rewritten row reads as rewritten, whole.
+    #[test]
+    fn ns_2_4_a_cursor_puts_back_the_chunks_of_the_rows_it_reads_alone() {
+        let EightLong {
+            mut w,
+            mut c,
+            _engine,
+        } = eight_long();
+
+        assert_eq!(now(c.count()), 8);
+        assert_eq!(c.rows.joins(), 0, "a count reads no row's chunks");
+
+        let found = now(c.seek(SeekKey::TableRowId(1), SeekOp::GE { eq_only: true }));
+        assert_eq!(found, SeekResult::Found);
+        assert_eq!(c.rows.joins(), 0, "a seek reads no row's chunks");
+        let read = now(c.record_payload()).map(<[u8]>::to_vec);
+        assert_eq!(read, Some(long(1).get_payload().to_vec()));
+        let again = now(c.record()).map(|r| r.get_payload().to_vec());
+        assert_eq!(again, Some(long(1).get_payload().to_vec()));
+        assert_eq!(now(c.rowid()), Some(1));
+        assert_eq!(c.rows.joins(), 1, "the sought row's chunks alone, once");
+
+        let before = c.rows.joins();
+        now(c.rewind());
+        let mut seen = Vec::new();
+        while c.has_record() {
+            let rowid = now(c.rowid()).unwrap();
+            let read = now(c.record_payload()).map(<[u8]>::to_vec);
+            assert_eq!(
+                read,
+                Some(long(rowid).get_payload().to_vec()),
+                "row {rowid}"
+            );
+            seen.push(rowid);
+            now(c.next());
+        }
+        assert_eq!(seen, (1..=8).collect::<Vec<_>>());
+        assert_eq!(c.rows.joins() - before, 8, "each row's chunks once");
+
+        let found = now(c.seek(SeekKey::TableRowId(3), SeekOp::GE { eq_only: true }));
+        assert_eq!(found, SeekResult::Found);
+        let read = now(c.record_payload()).map(<[u8]>::to_vec);
+        assert_eq!(read, Some(long(3).get_payload().to_vec()));
+        now(w.insert(&BTreeKey::new_table_rowid(3, Some(&long(30)))));
+        let read = now(c.record_payload()).map(<[u8]>::to_vec);
+        assert_eq!(
+            read,
+            Some(long(30).get_payload().to_vec()),
+            "the row rewritten"
+        );
+        assert_eq!(now(c.rowid()), Some(3));
+    }
+
+    /// AC-NS.2.4 with incremental blob I/O (AC-NS.2.1): do: on a row whose record continues in
+    /// the overflow tree, read a blob range across the cell's room and one in its last chunk,
+    /// write bytes within a chunk, then read the row's record. Expect: each read is the row's
+    /// exact bytes there, and the record read back is the row's with those bytes written.
+    #[test]
+    fn ns_2_4_blob_io_reads_and_writes_a_row_whose_record_continues_in_the_overflow_tree() {
+        let EightLong {
+            w: _w,
+            mut c,
+            _engine,
+        } = eight_long();
+        let found = now(c.seek(SeekKey::TableRowId(4), SeekOp::GE { eq_only: true }));
+        assert_eq!(found, SeekResult::Found);
+        let bytes = blob(4);
+        assert_eq!(now(c.blob_column_len(0)), bytes.len());
+        let mut out: crate::ValueBlob = crate::alloc::TursoAllocExt::new();
+        for (off, len) in [(MAX_CELL - 100, 400), (bytes.len() - 50, 50)] {
+            now(c.blob_read_column(0, off, len, &mut out));
+            assert_eq!(&out[..], &bytes[off..off + len], "bytes from {off}");
+        }
+
+        let at = MAX_CELL * 2 + 7;
+        now(c.blob_write_column(0, at, b"xyz"));
+        let mut written = bytes;
+        written[at..at + 3].copy_from_slice(b"xyz");
+        let read = now(c.record_payload()).map(<[u8]>::to_vec);
+        assert_eq!(read, Some(record_of(&written).get_payload().to_vec()));
+    }
+
+    /// AC-NS.2.4: do: read a large overflow row, then a small overflow row, then seek onto a leaf
+    /// containing only inline rows. Expect: the joined overflow buffer shrinks once a much smaller
+    /// overflow row is read (<= 4x len) and releases its allocation once the cursor moves onto a
+    /// leaf with no overflow cells.
+    #[test]
+    fn ns_2_4_joined_overflow_buffer_shrinks_and_releases_off_overflow_leaves() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let engine = crate::Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = engine.connect(ConnectOpts::new()).unwrap();
+        let pager = conn.pager.load().clone();
+        let order = KeyOrder::rowid();
+        let db = Arc::new(
+            Database::open(Arc::new(Simulated::new(7, 1).unwrap()), 4_000, 1, || {
+                order.comparator()
+            })
+            .unwrap(),
+        );
+        let txn = Arc::new(Mutex::new(Some(db.begin().unwrap())));
+        let mut w = VersionedCursor::new(
+            db.clone(),
+            0,
+            order.clone(),
+            Access::Write(txn.clone()),
+            pager.clone(),
+        )
+        .unwrap();
+        let mut c = VersionedCursor::new(db, 0, order, Access::Write(txn), pager).unwrap();
+
+        let huge_blob = vec![0xABu8; 64 * 1024];
+        let small_overflow_blob = vec![0xCDu8; MAX_CELL + 64];
+        let huge_rec = record_of(&huge_blob);
+        let small_overflow_rec = record_of(&small_overflow_blob);
+        let tiny_rec = record_of(b"tiny");
+        now(w.insert(&BTreeKey::new_table_rowid(1, Some(&huge_rec))));
+        now(w.insert(&BTreeKey::new_table_rowid(2, Some(&small_overflow_rec))));
+        // Insert enough tiny rows to split onto inline-only leaves well past row 2.
+        for rowid in 3..=400 {
+            now(w.insert(&BTreeKey::new_table_rowid(rowid, Some(&tiny_rec))));
+        }
+
+        assert_eq!(
+            now(c.seek(SeekKey::TableRowId(1), SeekOp::GE { eq_only: true })),
+            SeekResult::Found
+        );
+        assert_eq!(
+            now(c.record_payload()).map(<[u8]>::to_vec),
+            Some(huge_rec.get_payload().to_vec())
+        );
+        assert!(c.rows.joined_capacity() >= huge_rec.get_payload().len());
+
+        assert_eq!(
+            now(c.seek(SeekKey::TableRowId(2), SeekOp::GE { eq_only: true })),
+            SeekResult::Found
+        );
+        assert_eq!(
+            now(c.record_payload()).map(<[u8]>::to_vec),
+            Some(small_overflow_rec.get_payload().to_vec())
+        );
+        assert!(
+            c.rows.joined_capacity() <= small_overflow_rec.get_payload().len() * 4,
+            "joined buffer kept {} bytes after reading {}-byte overflow row",
+            c.rows.joined_capacity(),
+            small_overflow_rec.get_payload().len()
+        );
+
+        assert_eq!(
+            now(c.seek(SeekKey::TableRowId(400), SeekOp::GE { eq_only: true })),
+            SeekResult::Found
+        );
+        assert_eq!(
+            now(c.record_payload()).map(<[u8]>::to_vec),
+            Some(tiny_rec.get_payload().to_vec())
+        );
+        assert_eq!(
+            c.rows.joined_capacity(),
+            0,
+            "joined buffer was not released after moving to an inline-only leaf"
+        );
     }
 }
