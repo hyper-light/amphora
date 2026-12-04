@@ -498,6 +498,7 @@ impl DoUpdateSubqueries {
         insertion: &Insertion,
         scope: &TableReferences,
         namespaces: &UpsertNamespaceMode,
+        statement_ctes: &[ast::Name],
         sets: &mut [ast::Set],
         predicate: &mut Option<Box<ast::Expr>>,
     ) -> crate::Result<Self> {
@@ -560,12 +561,18 @@ impl DoUpdateSubqueries {
                 .then(|| connection.get_declared_database_name_by_index(id))
                 .flatten()
         };
-        // The statement's own WITH: the planner gives its subqueries the CTEs they read.
-        let ctes: Vec<ast::Name> = scope
-            .outer_query_refs()
+        // The statement's own WITH, spelled as written: the planner gives its subqueries the CTEs
+        // they read, by names it folds.
+        let ctes: Vec<ast::Name> = statement_ctes
             .iter()
-            .filter(|outer| outer.cte_scope.is_some())
-            .map(|outer| ast::Name::exact(outer.identifier.clone()))
+            .filter(|cte| {
+                let identifier = normalize_ident(cte.as_str());
+                scope
+                    .outer_query_refs()
+                    .iter()
+                    .any(|outer| outer.cte_scope.is_some() && outer.identifier == identifier)
+            })
+            .cloned()
             .collect();
         let rows = DoUpdateRows {
             allow_excluded: !namespaces.shadows_excluded(),
@@ -1002,12 +1009,14 @@ impl UpsertNamespaceMode {
     /// names a table so. As SQLite 3.54.1 and PostgreSQL 19 do, a qualifier names the table of
     /// the innermost SELECT whose own FROM names it; a CTE's body, a parenthesized join and a
     /// derived table see the SELECTs around theirs, never their siblings' FROM, but a LATERAL
-    /// derived table, which sees the tables before it. SQLite 3.54.1 resolves LIMIT and OFFSET
-    /// with no name in scope, not even within their subqueries, so they are left as written;
-    /// PostgreSQL 19 (`checkExprIsVarFree`) lets them read the SELECTs around theirs, never
-    /// their own SELECT's FROM. Under PostgreSQL 19 an ON sees only the join it ends
-    /// (`transformJoinOnClause`), and a CTE of a WITH that is not RECURSIVE only the CTEs
-    /// before it.
+    /// derived table, which sees the tables before it, and the tables before the parenthesized
+    /// join it is within. SQLite 3.54.1 resolves LIMIT and OFFSET with no name in scope, not
+    /// even within their subqueries, so they are left as written; PostgreSQL 19 names their
+    /// columns as its ORDER BY's, and refuses those of their own SELECT's FROM
+    /// (`checkExprIsVarFree`). Under PostgreSQL 19 an ON sees only the join it ends
+    /// (`transformJoinOnClause`), a function's arguments only the tables before it, as a
+    /// LATERAL derived table's, and a CTE of a WITH that is not RECURSIVE only the CTEs before
+    /// it.
     fn rewrite_subquery(
         &self,
         select: &mut ast::Select,
@@ -1060,15 +1069,6 @@ impl UpsertNamespaceMode {
                         }
                         None => scope,
                     };
-                    if let (true, Some(ast::Limit { expr, offset })) = (self.is_postgres, limit) {
-                        let limit = scopes.len();
-                        scopes.push(Scope {
-                            parent: Some(scope),
-                            names: ScopeNames::Limit,
-                        });
-                        stack.push((ScopeNode::Expr(expr), limit));
-                        stack.extend(offset.as_deref_mut().map(|e| (ScopeNode::Expr(e), limit)));
-                    }
                     let ast::SelectBody {
                         select: first,
                         compounds,
@@ -1082,8 +1082,15 @@ impl UpsertNamespaceMode {
                     for term in order_by {
                         stack.push((ScopeNode::Expr(&mut term.expr), order_scope));
                     }
+                    // PostgreSQL 19 (`transformLimitClause`) names a LIMIT's columns as its
+                    // ORDER BY's, then refuses those of its own SELECT (`checkExprIsVarFree`).
+                    if let (true, Some(ast::Limit { expr, offset })) = (self.is_postgres, limit) {
+                        let limit = push_scope(&mut scopes, order_scope, ScopeNames::Limit);
+                        stack.push((ScopeNode::Expr(expr), limit));
+                        stack.extend(offset.as_deref_mut().map(|e| (ScopeNode::Expr(e), limit)));
+                    }
                 }
-                ScopeNode::From(from) => {
+                ScopeNode::From(from, lateral_around) => {
                     let around = scopes
                         .get(scope)
                         .and_then(|found| found.parent)
@@ -1091,10 +1098,12 @@ impl UpsertNamespaceMode {
                     let lateral = from_tables(from).any(|table| {
                         matches!(table, ast::SelectTable::Select { lateral: true, .. })
                     });
-                    // What a LATERAL derived table sees of this FROM: the tables before it.
-                    let mut before = Vec::new();
-                    // PostgreSQL 19: the tables of the join an ON ends, since the last comma.
-                    let mut join = Vec::new();
+                    // What a LATERAL derived table, and under PostgreSQL 19 a function's
+                    // arguments, see: the tables before it, each a scope around the next.
+                    let mut before = lateral_around;
+                    // PostgreSQL 19: what an ON sees, the tables of the join it ends since the
+                    // last comma.
+                    let mut join = around;
                     for (operator, table, constraint) in from_tables_mut(from) {
                         let names = if lateral || self.is_postgres {
                             self.names_in_from(std::iter::once(&*table), &scopes, around, rows)
@@ -1103,42 +1112,28 @@ impl UpsertNamespaceMode {
                         };
                         if self.is_postgres {
                             if let Some(ast::JoinOperator::Comma) = operator {
-                                join.clear();
+                                join = around;
                             }
-                            join.extend(names.iter().cloned());
+                            join = push_scope(&mut scopes, join, ScopeNames::From(names.clone()));
                         }
                         if let Some(ast::JoinConstraint::On(on)) = constraint {
-                            let sees = if self.is_postgres {
-                                let sees = scopes.len();
-                                scopes.push(Scope {
-                                    parent: Some(around),
-                                    names: ScopeNames::From(join.clone()),
-                                });
-                                sees
-                            } else {
-                                scope
-                            };
+                            let sees = if self.is_postgres { join } else { scope };
                             stack.push((ScopeNode::Expr(on), sees));
                         }
                         match table {
                             ast::SelectTable::Table(..) => {}
                             ast::SelectTable::TableCall(_, args, _) => {
+                                // PostgreSQL 19 reads a function in FROM as LATERAL.
+                                let sees = if self.is_postgres { before } else { scope };
                                 stack.extend(
-                                    args.iter_mut().map(|arg| (ScopeNode::Expr(arg), scope)),
+                                    args.iter_mut().map(|arg| (ScopeNode::Expr(arg), sees)),
                                 );
                             }
                             ast::SelectTable::Select {
                                 select,
                                 lateral: true,
                                 ..
-                            } => {
-                                let sees = scopes.len();
-                                scopes.push(Scope {
-                                    parent: Some(around),
-                                    names: ScopeNames::From(before.clone()),
-                                });
-                                stack.push((ScopeNode::Select(select), sees));
-                            }
+                            } => stack.push((ScopeNode::Select(select), before)),
                             ast::SelectTable::Select {
                                 select,
                                 lateral: false,
@@ -1147,27 +1142,25 @@ impl UpsertNamespaceMode {
                             ast::SelectTable::Sub(inner, _) => {
                                 // A parenthesized join is a SELECT of its own, as the planner
                                 // makes it: its ON clauses see its own tables and the SELECTs
-                                // around, never its siblings.
-                                let at = if inner.joins.is_empty() {
-                                    scope
-                                } else {
+                                // around, never its siblings; its LATERAL derived tables also
+                                // see the tables before it.
+                                let at = if holds_join(inner) {
                                     let names = self.names_in_from(
                                         from_tables(inner),
                                         &scopes,
                                         around,
                                         rows,
                                     );
-                                    let group = scopes.len();
-                                    scopes.push(Scope {
-                                        parent: Some(around),
-                                        names: ScopeNames::From(names),
-                                    });
-                                    group
+                                    push_scope(&mut scopes, around, ScopeNames::From(names))
+                                } else {
+                                    scope
                                 };
-                                stack.push((ScopeNode::From(inner), at));
+                                stack.push((ScopeNode::From(inner, before), at));
                             }
                         }
-                        before.extend(names);
+                        if !names.is_empty() {
+                            before = push_scope(&mut scopes, before, ScopeNames::From(names));
+                        }
                     }
                 }
                 ScopeNode::Window(ast::Window {
@@ -1265,7 +1258,7 @@ impl UpsertNamespaceMode {
                     }
                 }
                 if let Some(from) = from {
-                    stack.push((ScopeNode::From(from), scope));
+                    stack.push((ScopeNode::From(from, around), scope));
                 }
                 if let Some(e) = where_clause {
                     stack.push((ScopeNode::Expr(e), scope));
@@ -1406,10 +1399,22 @@ enum FromSource {
     SchemaLess,
 }
 
+/// Pushes a scope naming `names` around `parent`, and returns it.
+fn push_scope(scopes: &mut Vec<Scope>, parent: usize, names: ScopeNames) -> usize {
+    let scope = scopes.len();
+    scopes.push(Scope {
+        parent: Some(parent),
+        names,
+    });
+    scope
+}
+
 /// What is left to walk of a DO UPDATE's subquery.
 enum ScopeNode<'a> {
     Select(&'a mut ast::Select),
-    From(&'a mut ast::FromClause),
+    /// A FROM, beside what its LATERAL derived tables see past its own tables: the tables before
+    /// the parenthesized join it is, where it is one.
+    From(&'a mut ast::FromClause, usize),
     Window(&'a mut ast::Window),
     Expr(&'a mut ast::Expr),
     /// A result column, beside its alias.
@@ -1464,6 +1469,21 @@ fn from_tables_mut(from: &mut ast::FromClause) -> Vec<FromEntry<'_>> {
             })
         }))
         .collect()
+}
+
+/// Whether `from`, or the FROM within parentheses with no alias that are all it holds, joins
+/// tables: a parenthesized join.
+fn holds_join(from: &ast::FromClause) -> bool {
+    let mut from = from;
+    loop {
+        if !from.joins.is_empty() {
+            return true;
+        }
+        match &*from.select {
+            ast::SelectTable::Sub(inner, None) => from = inner,
+            _ => return false,
+        }
+    }
 }
 
 /// The FROM within parentheses with no alias around `table`, or `table` where it is none.

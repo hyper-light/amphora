@@ -6559,6 +6559,43 @@ fn w4b3_r9_detach_folds_names_and_database_list_keeps_the_declared_one() {
             }
             got => panic!("{ctx}: DETACH 'Temp' before temp opens: {got:?}"),
         }
+        // Once open, it is one no DETACH removes (live `sqlite3` 3.54.1: "cannot detach database
+        // Temp").
+        conn.execute("CREATE TEMP TABLE scratch(a INT)").unwrap();
+        match conn.execute("DETACH 'Temp'") {
+            Err(LimboError::InvalidArgument(message)) => {
+                assert!(message.starts_with("cannot detach"), "{ctx}: {message}")
+            }
+            got => panic!("{ctx}: DETACH 'Temp' after temp opens: {got:?}"),
+        }
+        // PostgreSQL 19 keeps a quoted name's case and folds a bare one.
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let pg_path = dir.path().join("pg.db");
+        let open_opts = OpenOptions::new(Arc::new(PostgresDialect::new()))
+            .db_opts(default_db_opts().with_attach(true));
+        let pg_db = Database::open(io, pg_path.to_str().unwrap(), open_opts).unwrap();
+        let pg = pg_db
+            .connect(match mode {
+                StorageMode::Wal | StorageMode::PagerMvcc => ConnectOpts::new(),
+                StorageMode::Versioned => ConnectOpts::new().with_versioned_storage(),
+            })
+            .unwrap();
+        for (index, (spelling, declared)) in [("\"AuxData\"", "AuxData"), ("AuxData", "auxdata")]
+            .into_iter()
+            .enumerate()
+        {
+            let fresh = dir.path().join(format!("pg-aux-{index}.db"));
+            pg.execute(format!("ATTACH '{}' AS {spelling}", fresh.display()))
+                .unwrap();
+            assert_eq!(
+                names(&pg),
+                vec![text("main"), text(declared)],
+                "{ctx}: PostgreSQL ATTACH AS {spelling}"
+            );
+            pg.execute(format!("DETACH {spelling}"))
+                .unwrap_or_else(|e| panic!("{ctx}: PostgreSQL DETACH {spelling}: {e:?}"));
+            assert_eq!(names(&pg), vec![text("main")], "{ctx}");
+        }
     }
 }
 
@@ -6751,5 +6788,201 @@ fn w4b3_r10_statement_ctes_and_pg_limit_target_refusal() {
             &[vec![int(1), int(10)]],
             &format!("[{mode:?}] LIMIT t.v"),
         );
+    }
+}
+
+/// Blockers B1, B3 and C1-C3 (`W4-B3` R11, `T-T1.7.1`, `T-PG.9.3`): a table-valued function
+/// named without a schema is `main`'s though a temp table exists; a parenthesized join within
+/// two sets of parentheses is a SELECT of its own; a PostgreSQL LIMIT names its own SELECT's
+/// FROM, which it may not read; a LATERAL derived table within a parenthesized join names the
+/// tables before that join; a PostgreSQL function's arguments see only the tables before it.
+/// Do: on `t(id, v)` seeded `(1, 10)` beside `aux(v)` and `other(w)` seeded `100` (and a temp
+/// table `dummy` for the functions), DO UPDATE with each subquery below, one row and several,
+/// in every storage mode.
+/// Expect: SQLite 3.54.1's results (live `sqlite3` 3.54.1, `oracle-sqlite-3.54.1.log`): 81, 81,
+/// `temp.t.value` refused, `temp.json_each` 2, both grouped joins 1. PostgreSQL 19.0's (live,
+/// the R10 review's `limit-scope`, `grouped-lateral` and `function-args` cases): LIMIT and OFFSET
+/// naming the SELECT's own `aux AS excluded` refused, `t` unchanged; a grouped derived table
+/// that is not LATERAL reads the row to insert (20); `generate_series(1, excluded.v)` before
+/// `aux AS excluded` reads the row to insert (20). A grouped LATERAL naming `aux AS excluded`,
+/// which PostgreSQL 19.0 reads (100), is refused, never read from the row to insert: the
+/// planner binds a parenthesized join's LATERAL with its own tables alone, as a plain SELECT
+/// shows (`planner-grouped-lateral.log`).
+#[test]
+fn w4b3_r11_grouped_joins_functions_and_pg_limit_and_lateral_scopes() {
+    use R7Outcome::{NoSuchColumn, Updated};
+    let setup: &[&str] = &[
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO t VALUES (1, 10)",
+        "CREATE TABLE aux(v INTEGER)",
+        "INSERT INTO aux VALUES (100)",
+        "CREATE TABLE other(w INTEGER)",
+        "INSERT INTO other VALUES (100)",
+    ];
+    let with_temp: &[&str] = &[
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO t VALUES (1, 10)",
+        "CREATE TEMP TABLE dummy(x)",
+    ];
+    let sqlite = DialectKind::Sqlite;
+    let pg = DialectKind::Postgres;
+    let cases: &[(DialectKind, &[&str], &str, R7Outcome)] = &[
+        (
+            sqlite,
+            with_temp,
+            "(SELECT main.t.value FROM json_each('[81]') AS t)",
+            Updated(81),
+        ),
+        (
+            sqlite,
+            with_temp,
+            "(SELECT main.t.value FROM generate_series(81, 81) AS t)",
+            Updated(81),
+        ),
+        (
+            sqlite,
+            with_temp,
+            "(SELECT temp.t.value FROM json_each('[81]') AS t)",
+            NoSuchColumn,
+        ),
+        (
+            sqlite,
+            with_temp,
+            "(SELECT count(*) FROM temp.json_each('[1, 2]'))",
+            Updated(2),
+        ),
+        (
+            sqlite,
+            setup,
+            "(SELECT count(*) FROM aux AS excluded JOIN ((other JOIN aux AS a ON excluded.v = 20)))",
+            Updated(1),
+        ),
+        (
+            sqlite,
+            setup,
+            "(SELECT count(*) FROM ((other JOIN aux AS a ON excluded.v = 20)) AS j, aux AS excluded)",
+            Updated(1),
+        ),
+        (
+            pg,
+            setup,
+            "(SELECT v FROM aux AS excluded LIMIT excluded.v)",
+            NoSuchColumn,
+        ),
+        (
+            pg,
+            setup,
+            "(SELECT v FROM aux AS excluded LIMIT 1 OFFSET excluded.v - 20)",
+            NoSuchColumn,
+        ),
+        (
+            pg,
+            setup,
+            "(SELECT v FROM aux AS excluded LIMIT (SELECT excluded.v))",
+            NoSuchColumn,
+        ),
+        (
+            pg,
+            setup,
+            "(SELECT g.z FROM aux AS excluded, \
+             (other JOIN LATERAL (SELECT excluded.v AS z) AS q ON true) AS g)",
+            NoSuchColumn,
+        ),
+        (
+            pg,
+            setup,
+            "(SELECT g.z FROM aux AS excluded \
+             JOIN (other JOIN LATERAL (SELECT excluded.v AS z) AS q ON true) AS g ON true)",
+            NoSuchColumn,
+        ),
+        (
+            pg,
+            setup,
+            "(SELECT g.z FROM aux AS excluded, \
+             (other JOIN (SELECT excluded.v AS z) AS q ON true) AS g)",
+            Updated(20),
+        ),
+        (
+            pg,
+            setup,
+            "(SELECT count(*) FROM generate_series(1, excluded.v) AS s, aux AS excluded)",
+            Updated(20),
+        ),
+    ];
+    for &mode in &STORAGE_MODES {
+        for &(dialect, setup, set, want) in cases {
+            let case = R7Case {
+                setup,
+                table: "t",
+                target: "t",
+                set,
+                want,
+            };
+            r7_check_upsert(dialect, mode, case, "r11 subquery scopes");
+        }
+    }
+}
+
+/// Blockers B1 and B2 (`W4-B3` R11, `T-T1.7.1`, `T-PG.9.3`): with the target a temp table,
+/// `temp.t` never names a table-valued function aliased `t`, which is `main`'s; under
+/// PostgreSQL the statement's CTE `"Camel"` keeps its case, so a FROM naming it reads the CTE
+/// and a schema-qualified `"Camel"` the target.
+/// Do: on a temp `t(id, value)` seeded `(1, 10)`, `SET value = (SELECT temp.t.value FROM
+/// json_each('[81]') AS t)`; on `"Camel"(id, v)` seeded `(1, 10)`, `WITH "Camel"(id, v) AS
+/// (VALUES (1, 81)) INSERT ... SET v = (SELECT {schema}."Camel".v FROM "Camel")` for `main` and
+/// `public`; one row and several, in every storage mode.
+/// Expect: SQLite 3.54.1's 10 (live `sqlite3` 3.54.1); the target's 10 for both schemas, never
+/// the CTE's 81 (the R10 review's B2 oracle); row 2 inserted as 30.
+#[test]
+fn w4b3_r11_temp_target_function_and_pg_quoted_statement_cte() {
+    for &mode in &STORAGE_MODES {
+        for (rows, second) in [("(1, 20)", false), ("(1, 20), (2, 30)", true)] {
+            let mut want = vec![vec![int(1), int(10)]];
+            if second {
+                want.push(vec![int(2), int(30)]);
+            }
+            let db = open_db(DialectKind::Sqlite, mode);
+            for s in [
+                "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, value INTEGER)",
+                "INSERT INTO t VALUES (1, 10)",
+            ] {
+                db.conn.execute(s).unwrap();
+            }
+            let sql = format!(
+                "INSERT INTO t VALUES {rows} ON CONFLICT(id) DO UPDATE \
+                 SET value = (SELECT temp.t.value FROM json_each('[81]') AS t)"
+            );
+            let ctx = format!("[{mode:?}] {sql}");
+            db.conn
+                .execute(&sql)
+                .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+            assert_rows_typed(
+                &query(&db.conn, "SELECT id, value FROM temp.t ORDER BY id"),
+                &want,
+                &ctx,
+            );
+            for schema in ["main", "public"] {
+                let db = open_db(DialectKind::Postgres, mode);
+                for s in [
+                    "CREATE TABLE \"Camel\"(id INTEGER PRIMARY KEY, v INTEGER)",
+                    "INSERT INTO \"Camel\" VALUES (1, 10)",
+                ] {
+                    db.conn.execute(s).unwrap();
+                }
+                let sql = format!(
+                    "WITH \"Camel\"(id, v) AS (VALUES (1, 81)) INSERT INTO \"Camel\" VALUES {rows} \
+                     ON CONFLICT(id) DO UPDATE SET v = (SELECT {schema}.\"Camel\".v FROM \"Camel\")"
+                );
+                let ctx = format!("[{mode:?}] {sql}");
+                db.conn
+                    .execute(&sql)
+                    .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+                assert_rows_typed(
+                    &query(&db.conn, "SELECT id, v FROM \"Camel\" ORDER BY id"),
+                    &want,
+                    &ctx,
+                );
+            }
+        }
     }
 }

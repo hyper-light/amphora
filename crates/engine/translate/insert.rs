@@ -256,6 +256,11 @@ pub fn translate_insert(
     // path which goes through translate_select and handles CTEs properly.
     // We also keep a copy for RETURNING clause subqueries.
     let with_for_returning = with.clone();
+    // The names of INSERT's own WITH as written, which its DO UPDATE's subqueries read.
+    let statement_ctes: Vec<ast::Name> = with
+        .iter()
+        .flat_map(|with| with.ctes.iter().map(|cte| cte.tbl_name.clone()))
+        .collect();
     let mut with_around_select = None;
     if let Some(insert_with) = with {
         if let InsertBody::Select(select, _) = &mut body {
@@ -1349,6 +1354,7 @@ pub fn translate_insert(
             connection,
             &mut table_references,
             tbl_name.alias.as_ref(),
+            &statement_ctes,
         )?;
     }
 
@@ -1815,6 +1821,7 @@ fn resolve_upserts(
     connection: &Arc<crate::Connection>,
     table_references: &mut TableReferences,
     table_alias: Option<&ast::Name>,
+    statement_ctes: &[ast::Name],
 ) -> Result<()> {
     let Some(btree) = table.btree() else {
         return Err(crate::LimboError::InternalError(
@@ -1848,6 +1855,7 @@ fn resolve_upserts(
                 insertion,
                 table_references,
                 &namespaces,
+                statement_ctes,
                 sets,
                 where_clause,
             )?;

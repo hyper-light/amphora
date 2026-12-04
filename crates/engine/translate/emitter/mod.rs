@@ -1069,16 +1069,17 @@ impl<'a> Resolver<'a> {
         schema_contains_object: F,
     ) -> Result<usize>
     where
-        F: Fn(&Schema, &str) -> bool,
+        F: Fn(usize, &Schema, &str) -> bool,
     {
+        let holds = |database_id: usize| {
+            self.with_schema(database_id, |schema| {
+                schema_contains_object(database_id, schema, object_name)
+            })
+        };
         // Only check the temp schema when a temp database actually exists.
         // This avoids expensive schema construction/lookup on every table
         // resolution when no temp objects have been created.
-        if self.has_temp_schema
-            && self.with_schema(crate::TEMP_DB_ID, |schema| {
-                schema_contains_object(schema, object_name)
-            })
-        {
+        if self.has_temp_schema && holds(crate::TEMP_DB_ID) {
             return Ok(crate::TEMP_DB_ID);
         }
 
@@ -1087,9 +1088,7 @@ impl<'a> Resolver<'a> {
                 let Some(database_id) = self.resolve_search_path_database_id(schema_name) else {
                     continue;
                 };
-                if self.with_schema(database_id, |schema| {
-                    schema_contains_object(schema, object_name)
-                }) {
+                if holds(database_id) {
                     return Ok(database_id);
                 }
             }
@@ -1098,16 +1097,12 @@ impl<'a> Resolver<'a> {
             )));
         }
 
-        if self.with_schema(crate::MAIN_DB_ID, |schema| {
-            schema_contains_object(schema, object_name)
-        }) {
+        if holds(crate::MAIN_DB_ID) {
             return Ok(crate::MAIN_DB_ID);
         }
 
         for database_id in self.attached_database_ids_in_search_order()? {
-            if self.with_schema(database_id, |schema| {
-                schema_contains_object(schema, object_name)
-            }) {
+            if holds(database_id) {
                 return Ok(database_id);
             }
         }
@@ -1122,9 +1117,16 @@ impl<'a> Resolver<'a> {
         self.get_attached_database(schema_name).map(|x| x.0)
     }
 
-    fn schema_has_table_like_object(schema: &Schema, table_name: &str) -> bool {
-        schema.get_table(table_name).is_some()
-            || schema.get_view(table_name).is_some()
+    /// Whether `schema`, of `database_id`, holds a table, view or materialized view named
+    /// `table_name`. Every schema holds a copy of `main`'s table-valued functions
+    /// (`Schema::copy_table_valued_functions`), which SQLite 3.54.1 reads from `main`
+    /// (`sqlite3VtabEponymousTableInit`): elsewhere an unqualified name never finds them.
+    fn schema_has_table_like_object(database_id: usize, schema: &Schema, table_name: &str) -> bool {
+        schema.get_table(table_name).is_some_and(|table| {
+            database_id == crate::MAIN_DB_ID
+                || !matches!(table.as_ref(), Table::Virtual(vtab)
+                    if vtab.kind == amphora_engine_ext::VTabKind::TableValuedFunction)
+        }) || schema.get_view(table_name).is_some()
             || schema.get_materialized_view(table_name).is_some()
     }
 
@@ -1197,7 +1199,9 @@ impl<'a> Resolver<'a> {
         }
 
         let index_name = normalize_ident(qualified_name.name.as_str());
-        self.resolve_unqualified_existing_database_id(&index_name, Self::schema_has_index)
+        self.resolve_unqualified_existing_database_id(&index_name, |_, schema, name| {
+            Self::schema_has_index(schema, name)
+        })
     }
 
     pub(crate) fn resolve_existing_trigger_database_id(
@@ -1209,7 +1213,9 @@ impl<'a> Resolver<'a> {
         }
 
         let trigger_name = qualified_name.name.as_str();
-        self.resolve_unqualified_existing_database_id(trigger_name, Self::schema_has_trigger)
+        self.resolve_unqualified_existing_database_id(trigger_name, |_, schema, name| {
+            Self::schema_has_trigger(schema, name)
+        })
     }
 
     /// Resolve database ID from a qualified name
