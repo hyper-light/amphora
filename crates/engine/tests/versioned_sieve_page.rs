@@ -507,6 +507,54 @@ fn s3fifo_second_pass_takes_the_coldest_frame_not_a_hot_small_one() {
     assert!(ring.stats().max_scan_steps <= 2 * 20);
 }
 
+/// §13.1 Risk #5, S3-FIFO Pass 2: a clean unpinned frame beats a dirty unpinned frame even when
+/// the dirty frame sits earlier in scan order with `freq == 0`.
+#[test]
+fn s3fifo_second_pass_prefers_clean_over_dirty_even_at_zero_freq() {
+    let setup = |clean_touches: u32| {
+        let frames = FrameTable::new(20).unwrap();
+        let mut ring = EvictionRing::new(EvictionPolicy::S3Fifo, 20).unwrap();
+        for f in 0..20 {
+            ring.admit(&frames, f, u64::from(f)).unwrap();
+        }
+        for f in 0..18 {
+            frames.touch(f).unwrap();
+        }
+        assert_eq!(
+            ring.evict(&frames).unwrap(),
+            EvictDecision::Evict { frame_idx: 18 }
+        );
+        // Frame 18 re-enters Main via ghost; frame 19 stays alone in Small (< small_target = 2).
+        ring.admit(&frames, 18, 18).unwrap();
+        frames.pin(19).unwrap().mark_dirty();
+        for f in 0..18 {
+            touch_times(&frames, f, 3);
+        }
+        touch_times(&frames, 18, clean_touches);
+        (frames, ring)
+    };
+
+    // Pass 1 (20 steps on Main) reduces frame 18 from freq=1 to freq=0; Pass 2 visits Small
+    // first (dirty frame 19, freq=0) then Main (clean frame 18, freq=0) and must evict 18.
+    let (frames, mut ring) = setup(1);
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 18 }
+    );
+    assert_eq!(ring.resident(), 19);
+    assert!(ring.stats().max_scan_steps <= 2 * 20);
+
+    // Even when the cleanest unpinned frame has freq=1 after Pass 1, clean still beats dirty
+    // freq=0 in Pass 2.
+    let (frames, mut ring) = setup(2);
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 18 }
+    );
+    assert_eq!(ring.resident(), 19);
+    assert!(ring.stats().max_scan_steps <= 2 * 20);
+}
+
 /// A switch carries each frame's history into the new policy's terms. Under `SIEVE` a frame hit
 /// three times, then passed by the hand, is no longer hot: `S3-FIFO` takes it first, not frame 2
 /// behind it. Under `S3-FIFO` frames 0-8, hit once in the small FIFO, keep their visited bits after
@@ -1509,12 +1557,38 @@ fn from_bytes_refuses_every_corrupt_image() {
         utf8,
     )
     .unwrap();
+    // Fences share the first byte 0xE0 of a 3-byte UTF-8 character, so prefix truncation splits
+    // mid-character (`prefix = [0xE0]`).
+    let mut mid_utf8 = LeanPage::new(
+        LeanKind::Leaf,
+        0,
+        Some("\u{0800}".as_bytes()),
+        Some("\u{0FFF}".as_bytes()),
+        0,
+        utf8,
+    )
+    .unwrap();
+    assert_eq!(mid_utf8.prefix().unwrap(), &[0xE0]);
+    mid_utf8
+        .insert("\u{0900}".as_bytes(), b"v", CellFlags::empty())
+        .unwrap();
+    let nocase = KeyOrder::ascending(Collation::NoCase);
+    let mut nocase_page = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, nocase).unwrap();
+    nocase_page
+        .insert(b"abc", b"v", CellFlags::empty())
+        .unwrap();
+    let rtrim = KeyOrder::ascending(Collation::Rtrim);
+    let mut rtrim_page = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, rtrim).unwrap();
+    rtrim_page.insert(b"abc", b"v", CellFlags::empty()).unwrap();
     for (page, order) in [
         (&leaf, binary),
         (&inner, binary),
         (&text, utf8),
         (&fences, binary),
         (&text_fences, utf8),
+        (&mid_utf8, utf8),
+        (&nocase_page, nocase),
+        (&rtrim_page, rtrim),
     ] {
         LeanPage::from_bytes(page.as_bytes(), order).unwrap();
     }
@@ -1606,12 +1680,34 @@ fn from_bytes_refuses_every_corrupt_image() {
         let len = usize::from(get16(b, offset_of!(LeanPageHeader, lower_fence_len)));
         b[off + len - 1] = 0xFF;
     })];
+    let on_mid_utf8: &[Mutation] = &[(
+        "a mid-UTF-8-char prefix split whose suffix breaks UTF-8",
+        |b| {
+            // Rewritten suffix `[0xA4, 0x20]` stays strictly between `[0xA0, 0x80]` and
+            // `[0xBF, 0xBF]`, with matching head and hints, so only full-key UTF-8 validation
+            // rejects `[0xE0, 0xA4, 0x20]`.
+            let at = cell_of(b, 0) + 4;
+            b[at + 1] = 0x20;
+            let head = u32::from_be_bytes([0xA4, 0x20, 0, 0]);
+            b[slot_at(0)..slot_at(0) + 4].copy_from_slice(&head.to_le_bytes());
+            let hints_off = offset_of!(LeanPageHeader, hints);
+            for i in 0..HINT_COUNT {
+                b[hints_off + i * 4..hints_off + i * 4 + 4].copy_from_slice(&head.to_le_bytes());
+            }
+        },
+    )];
+    let on_non_bytewise_head: &[Mutation] = &[("a non-zero key_head under NOCASE/RTRIM", |b| {
+        b[slot_at(0)] = 1;
+    })];
     for (page, order, mutations) in [
         (&leaf, binary, on_leaf),
         (&inner, binary, on_inner),
         (&text, utf8, on_text),
         (&fences, binary, on_fences),
         (&text_fences, utf8, on_text_fences),
+        (&mid_utf8, utf8, on_mid_utf8),
+        (&nocase_page, nocase, on_non_bytewise_head),
+        (&rtrim_page, rtrim, on_non_bytewise_head),
     ] {
         for (what, mutate) in mutations {
             let mut b = page.as_bytes().to_vec();
@@ -1721,6 +1817,7 @@ fn inner_values_kinds_and_levels_are_checked() {
         inner.update(b"k", &[5u8; 4], CellFlags::empty()),
         Err(LimboError::InvalidArgument(_))
     ));
+    assert_eq!(inner.child(0).unwrap(), 5);
     assert_eq!(inner.route(b"z").unwrap(), 5);
 
     let mut leaf = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, order).unwrap();
@@ -1730,6 +1827,7 @@ fn inner_values_kinds_and_levels_are_checked() {
         leaf.route(b"k"),
         Err(LimboError::InvalidArgument(_))
     ));
+    assert!(matches!(leaf.child(0), Err(LimboError::InvalidArgument(_))));
     for (kind, level, first_child) in [
         (LeanKind::Leaf, 1, 0),
         (LeanKind::Leaf, 0, 3),
@@ -1743,4 +1841,188 @@ fn inner_values_kinds_and_levels_are_checked() {
             "{kind:?} at level {level} with first child {first_child}"
         );
     }
+}
+
+/// P1 regression: `LeanPage::update()` validates cell size against the stored key's length
+/// (`prefix_len + suffix.len()`), not the incoming lookup key's length. Under `RTRIM`:
+/// - updating a long-stored key (`"a"` + 500 spaces) via short `b"a"` + 100-byte value returns
+///   `Err(TooBig)` without mutating the page (which still passes `from_bytes()` and `split()`);
+/// - updating a short-stored key (`b"a"`) via padded `"a"` + 500 spaces + 100-byte value returns
+///   `Ok(Put::Done)` and passes `from_bytes()`.
+#[test]
+fn rtrim_update_sizes_against_stored_key_not_lookup_key() {
+    let order = KeyOrder::ascending(Collation::Rtrim);
+    let mut padded = Vec::with_capacity(501);
+    padded.push(b'a');
+    padded.resize(501, b' ');
+
+    // (a) Long-stored key updated via short lookup key + 100-byte value exceeds inline limit.
+    let mut long_page = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, order).unwrap();
+    assert_eq!(
+        long_page.insert(&padded, b"v", CellFlags::empty()).unwrap(),
+        Put::Done
+    );
+    assert_eq!(
+        long_page.insert(b"z", b"w", CellFlags::empty()).unwrap(),
+        Put::Done
+    );
+    let before = *long_page.as_bytes();
+    assert!(matches!(
+        long_page.update(b"a", &[0xAB; 100], CellFlags::VERSIONED),
+        Err(LimboError::TooBig)
+    ));
+    assert_eq!(*long_page.as_bytes(), before);
+    LeanPage::from_bytes(long_page.as_bytes(), order).unwrap();
+    let mut for_split = long_page.clone();
+    let split = for_split.split(9, None).unwrap();
+    LeanPage::from_bytes(for_split.as_bytes(), order).unwrap();
+    LeanPage::from_bytes(split.right.as_bytes(), order).unwrap();
+
+    // Exact boundary check on stored 501-byte key: 64-byte value fits (565), 65-byte refuses.
+    let max_val = lean_max_inline_cell(0) - padded.len();
+    assert!(matches!(
+        long_page.update(b"a", &vec![0xCD; max_val + 1], CellFlags::VERSIONED),
+        Err(LimboError::TooBig)
+    ));
+    assert_eq!(
+        long_page
+            .update(b"a", &vec![0xCD; max_val], CellFlags::VERSIONED)
+            .unwrap(),
+        Put::Done
+    );
+    LeanPage::from_bytes(long_page.as_bytes(), order).unwrap();
+
+    // (b) Short-stored key updated via padded lookup key + 100-byte value fits inline limit.
+    let mut short_page = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, order).unwrap();
+    assert_eq!(
+        short_page.insert(b"a", b"v", CellFlags::empty()).unwrap(),
+        Put::Done
+    );
+    assert_eq!(
+        short_page
+            .update(&padded, &[0xEF; 100], CellFlags::VERSIONED)
+            .unwrap(),
+        Put::Done
+    );
+    LeanPage::from_bytes(short_page.as_bytes(), order).unwrap();
+    assert_eq!(short_page.key(0).unwrap(), b"a");
+    assert_eq!(short_page.value(0).unwrap(), &[0xEF; 100]);
+    assert_eq!(short_page.flags(0).unwrap(), CellFlags::VERSIONED);
+
+    // Even a lookup key padded past LEAN_MAX_KEY updates the short stored key cleanly.
+    let mut over_max = Vec::with_capacity(LEAN_MAX_KEY + 44);
+    over_max.push(b'a');
+    over_max.resize(LEAN_MAX_KEY + 44, b' ');
+    assert_eq!(
+        short_page
+            .update(&over_max, &[0x11; 100], CellFlags::empty())
+            .unwrap(),
+        Put::Done
+    );
+    LeanPage::from_bytes(short_page.as_bytes(), order).unwrap();
+    assert_eq!(short_page.key(0).unwrap(), b"a");
+    assert_eq!(short_page.value(0).unwrap(), &[0x11; 100]);
+}
+
+/// P2 regression: `LeanKind::Inner` enforces `key > lower_fence` strictly in both `check_key()`
+/// (`InvalidArgument`) and `validate()` (`Corrupt`), so `left.merge(&right)` pulling down the
+/// shared separator fence can never produce duplicate separator keys.
+#[test]
+fn inner_page_rejects_key_at_lower_fence_and_merge_never_duplicates() {
+    use std::mem::offset_of;
+    let binary = KeyOrder::ascending(Collation::Binary);
+    let mut inner =
+        LeanPage::new(LeanKind::Inner, 1, Some(b"k100"), Some(b"k200"), 10, binary).unwrap();
+    assert!(matches!(
+        inner.insert(b"k100", &11u64.to_le_bytes(), CellFlags::empty()),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        inner
+            .insert(b"k101", &11u64.to_le_bytes(), CellFlags::empty())
+            .unwrap(),
+        Put::Done
+    );
+    assert!(matches!(
+        inner.split(
+            99,
+            Some(NewCell {
+                key: b"k100",
+                value: &12u64.to_le_bytes(),
+                flags: CellFlags::empty(),
+            }),
+        ),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    LeanPage::from_bytes(inner.as_bytes(), binary).unwrap();
+
+    // Crafted image with cell 0's suffix mutated from "101" to "100" (equal to lower_fence "k100"),
+    // with key_head and hints updated to match, must be refused as Corrupt by `from_bytes()`.
+    let mut crafted = *inner.as_bytes();
+    let suffix_at = cell_of(&crafted, 0) + 4;
+    crafted[suffix_at..suffix_at + 3].copy_from_slice(b"100");
+    let head = u32::from_be_bytes([b'1', b'0', b'0', 0]);
+    crafted[slot_at(0)..slot_at(0) + 4].copy_from_slice(&head.to_le_bytes());
+    let hints_off = offset_of!(LeanPageHeader, hints);
+    for i in 0..HINT_COUNT {
+        crafted[hints_off + i * 4..hints_off + i * 4 + 4].copy_from_slice(&head.to_le_bytes());
+    }
+    assert!(matches!(
+        LeanPage::from_bytes(&crafted, binary),
+        Err(LimboError::Corrupt(_))
+    ));
+
+    // Also strict under descending, NOCASE, and RTRIM orders.
+    let desc = KeyOrder::descending(Collation::Binary);
+    let mut inner_desc =
+        LeanPage::new(LeanKind::Inner, 1, Some(b"k200"), Some(b"k100"), 10, desc).unwrap();
+    assert!(matches!(
+        inner_desc.insert(b"k200", &11u64.to_le_bytes(), CellFlags::empty()),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    let rtrim = KeyOrder::ascending(Collation::Rtrim);
+    let mut inner_rtrim =
+        LeanPage::new(LeanKind::Inner, 1, Some(b"k100"), Some(b"k200"), 10, rtrim).unwrap();
+    assert!(matches!(
+        inner_rtrim.insert(b"k100   ", &11u64.to_le_bytes(), CellFlags::empty()),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    let nocase = KeyOrder::ascending(Collation::NoCase);
+    let mut inner_nocase =
+        LeanPage::new(LeanKind::Inner, 1, Some(b"k100"), Some(b"k200"), 10, nocase).unwrap();
+    assert!(matches!(
+        inner_nocase.insert(b"K100", &11u64.to_le_bytes(), CellFlags::empty()),
+        Err(LimboError::InvalidArgument(_))
+    ));
+
+    // Neighbouring inner pages: right cannot hold key == right.lower_fence == left.upper_fence,
+    // so `left.merge(&right)` pulls down the separator once with zero duplicates and passes
+    // `from_bytes()`.
+    let mut left = LeanPage::new(LeanKind::Inner, 1, None, Some(b"k100"), 1, binary).unwrap();
+    left.insert(b"k050", &2u64.to_le_bytes(), CellFlags::empty())
+        .unwrap();
+    let mut right =
+        LeanPage::new(LeanKind::Inner, 1, Some(b"k100"), Some(b"k200"), 3, binary).unwrap();
+    assert!(matches!(
+        right.insert(b"k100", &99u64.to_le_bytes(), CellFlags::empty()),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    right
+        .insert(b"k150", &4u64.to_le_bytes(), CellFlags::empty())
+        .unwrap();
+    assert!(left.merge(&right).unwrap());
+    LeanPage::from_bytes(left.as_bytes(), binary).unwrap();
+    let keys: Vec<Vec<u8>> = (0..left.count().unwrap())
+        .map(|i| left.key(i).unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![b"k050".to_vec(), b"k100".to_vec(), b"k150".to_vec()]
+    );
+    assert_eq!(left.route(b"k000").unwrap(), 1);
+    assert_eq!(left.route(b"k050").unwrap(), 2);
+    assert_eq!(left.route(b"k099").unwrap(), 2);
+    assert_eq!(left.route(b"k100").unwrap(), 3);
+    assert_eq!(left.route(b"k149").unwrap(), 3);
+    assert_eq!(left.route(b"k150").unwrap(), 4);
 }

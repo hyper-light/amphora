@@ -111,7 +111,8 @@ impl FrameMeta {
             .is_ok()
     }
 
-    /// Lets the frame go without evicting it, keeping any pin that raced the claim.
+    /// Clears [`CLAIMED`] so readers may pin the frame again; `Release` publishes any metadata
+    /// reset written before the claim ends.
     fn release_claim(&self) {
         self.pins.fetch_and(!CLAIMED, Ordering::Release);
     }
@@ -193,7 +194,10 @@ impl FrameTable {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => return Ok(FramePin { meta }),
-                Err(seen) => cur = seen,
+                Err(seen) => {
+                    cur = seen;
+                    std::hint::spin_loop();
+                }
             }
         }
     }
@@ -670,15 +674,16 @@ impl EvictionRing {
         self.evict_coldest(frames, steps, resident)
     }
 
-    /// The second pass: of the frames no one pins, the first with the fewest hits from the small
-    /// FIFO's tail through the main FIFO's head, in at most `resident` steps.
+    /// The second pass: of the frames no one pins, the first clean one with the fewest hits (or
+    /// the coldest dirty one when none is clean) from the small FIFO's tail through the main
+    /// FIFO's head, in at most `resident` steps.
     fn evict_coldest(
         &mut self,
         frames: &FrameTable,
         steps: &mut u64,
         resident: u64,
     ) -> Result<EvictDecision> {
-        let mut coldest: Option<(u8, Queue, u32)> = None;
+        let mut coldest: Option<((bool, u8), Queue, u32)> = None;
         let mut looked = 0u64;
         'scan: for queue in [Queue::Small, Queue::Main] {
             let mut cursor = self.fifo(queue)?.tail;
@@ -693,10 +698,13 @@ impl EvictionRing {
                 if meta.pinned() {
                     continue;
                 }
-                let freq = meta.freq.load(Ordering::Relaxed);
-                if coldest.is_none_or(|(least, _, _)| freq < least) {
-                    coldest = Some((freq, queue, frame));
-                    if freq == 0 {
+                let rank = (
+                    meta.dirty.load(Ordering::Acquire),
+                    meta.freq.load(Ordering::Relaxed),
+                );
+                if coldest.is_none_or(|(least, _, _)| rank < least) {
+                    coldest = Some((rank, queue, frame));
+                    if rank == (false, 0) {
                         break 'scan;
                     }
                 }
@@ -1339,9 +1347,9 @@ impl LeanPage {
         let prefix = self.prefix()?;
         let lower_rest = after_prefix(lower, prefix_len)?;
         let upper_rest = after_prefix(upper, prefix_len)?;
-        let mut key = [0u8; PAGE_SIZE];
+        let mut key = [0u8; LEAN_MAX_KEY];
         key.get_mut(..prefix_len)
-            .ok_or_else(|| corrupt("a prefix past the page"))?
+            .ok_or_else(|| corrupt("a prefix past the max key"))?
             .copy_from_slice(prefix);
         let mut cells = 0usize;
         let mut previous: Option<&[u8]> = None;
@@ -1380,7 +1388,7 @@ impl LeanPage {
             }
             if self.order.collation == Collation::Utf8 {
                 key.get_mut(prefix_len..key_len)
-                    .ok_or_else(|| corrupt("a key past the page"))?
+                    .ok_or_else(|| corrupt("a key past the max key"))?
                     .copy_from_slice(suffix);
                 let whole = key.get(..key_len).unwrap_or_default();
                 if std::str::from_utf8(whole).is_err() {
@@ -1389,11 +1397,14 @@ impl LeanPage {
             }
             let in_order = match (previous, lower_rest) {
                 (Some(previous), _) => self.order.compare(previous, suffix) == KeyOrdering::Less,
-                (None, Some(lower)) => self.order.compare(suffix, lower) != KeyOrdering::Less,
+                (None, Some(lower)) => match kind {
+                    LeanKind::Leaf => self.order.compare(suffix, lower) != KeyOrdering::Less,
+                    LeanKind::Inner => self.order.compare(suffix, lower) == KeyOrdering::Greater,
+                },
                 (None, None) => true,
             };
             if !in_order {
-                return Err(corrupt("keys out of order or below the lower fence"));
+                return Err(corrupt("keys out of order or outside the lower fence"));
             }
             previous = Some(suffix);
         }
@@ -1701,8 +1712,14 @@ impl LeanPage {
         CellFlags::parse(self.slot(i)?.cell_flags)
     }
 
-    /// An inner page's child for keys from cell `i`'s key.
+    /// An inner page's child for keys from cell `i`'s key; refused on a leaf, which has no
+    /// children.
     pub fn child(&self, i: usize) -> Result<u64> {
+        if self.kind()? == LeanKind::Leaf {
+            return Err(LimboError::InvalidArgument(
+                "lean page: a leaf holds no child".to_string(),
+            ));
+        }
         let value: [u8; 8] = self
             .value(i)?
             .try_into()
@@ -1825,11 +1842,14 @@ impl LeanPage {
         }
     }
 
-    fn check_key(&self, key: &[u8], value: &[u8]) -> Result<()> {
+    fn check_entry(&self, key: &[u8], value: &[u8]) -> Result<()> {
         self.order.accepts(key)?;
-        let in_range = self
-            .lower_fence()?
-            .is_none_or(|lower| self.order.compare(key, lower) != KeyOrdering::Less)
+        let kind = self.kind()?;
+        let above_lower = |lower: &[u8]| match kind {
+            LeanKind::Leaf => self.order.compare(key, lower) != KeyOrdering::Less,
+            LeanKind::Inner => self.order.compare(key, lower) == KeyOrdering::Greater,
+        };
+        let in_range = self.lower_fence()?.is_none_or(above_lower)
             && self
                 .upper_fence()?
                 .is_none_or(|upper| self.order.compare(key, upper) == KeyOrdering::Less);
@@ -1838,21 +1858,19 @@ impl LeanPage {
                 "lean page: a key outside the page's fences".to_string(),
             ));
         }
-        if self.kind()? == LeanKind::Inner && value.len() != size_of::<u64>() {
+        if kind == LeanKind::Inner && value.len() != size_of::<u64>() {
             return Err(LimboError::InvalidArgument(format!(
                 "lean page: an inner page's child of {} bytes, not 8",
                 value.len()
             )));
         }
-        let prefix = usize::from(self.get16(OFF_PREFIX)?);
-        let logical = key
-            .len()
-            .checked_add(value.len())
-            .ok_or(LimboError::IntegerOverflow)?;
-        if key.len() > LEAN_MAX_KEY || logical > lean_max_inline_cell(prefix) {
-            return Err(LimboError::TooBig);
-        }
         Ok(())
+    }
+
+    fn check_key(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.check_entry(key, value)?;
+        let prefix = usize::from(self.get16(OFF_PREFIX)?);
+        check_cell_size(prefix, key.len(), value.len())
     }
 
     /// Puts a cell of `parts` (the key's bytes after the prefix, in pieces) and `value` at slot
@@ -2019,7 +2037,7 @@ impl LeanPage {
             Ok(_) => {
                 return Err(LimboError::Constraint(
                     "lean page: the key is already on the page".to_string(),
-                ))
+                ));
             }
             Err(at) => at,
         };
@@ -2038,7 +2056,7 @@ impl LeanPage {
     /// `RTRIM` `key` may carry trailing spaces the stored key does not); refused when the key is
     /// not on the page, `Full` (the page unchanged) without room.
     pub fn update(&mut self, key: &[u8], value: &[u8], flags: CellFlags) -> Result<Put> {
-        self.check_key(key, value)?;
+        self.check_entry(key, value)?;
         let Ok(at) = self.search(key)? else {
             return Err(LimboError::InvalidArgument(
                 "lean page: no such key to update".to_string(),
@@ -2046,6 +2064,11 @@ impl LeanPage {
         };
         let slot = self.slot(at)?;
         let (suffix, old_value, old_len) = self.cell_at(slot.cell_off)?;
+        let prefix_len = usize::from(self.get16(OFF_PREFIX)?);
+        let stored_key_len = prefix_len
+            .checked_add(suffix.len())
+            .ok_or(LimboError::IntegerOverflow)?;
+        check_cell_size(prefix_len, stored_key_len, value.len())?;
         if old_value.len() == value.len() {
             let value_at = usize::from(slot.cell_off)
                 .checked_add(CELL_HEADER)
@@ -2227,7 +2250,7 @@ impl LeanPage {
                     Ok(_) => {
                         return Err(LimboError::Constraint(
                             "lean page: the key is already on the page".to_string(),
-                        ))
+                        ));
                     }
                     Err(at) => Some((at, cell)),
                 }
@@ -2343,7 +2366,7 @@ impl LeanPage {
             _ => {
                 return Err(LimboError::InvalidArgument(
                     "lean page: a merge of pages that are not neighbours".to_string(),
-                ))
+                ));
             }
         };
         let kind = LeanKind::parse(header.kind)?;
@@ -2391,6 +2414,16 @@ impl LeanPage {
 enum Combined<'c> {
     Old(usize),
     New(NewCell<'c>),
+}
+
+fn check_cell_size(prefix_len: usize, key_len: usize, value_len: usize) -> Result<()> {
+    let logical = key_len
+        .checked_add(value_len)
+        .ok_or(LimboError::IntegerOverflow)?;
+    if key_len > LEAN_MAX_KEY || logical > lean_max_inline_cell(prefix_len) {
+        return Err(LimboError::TooBig);
+    }
+    Ok(())
 }
 
 /// A cell's bytes: its lengths, key pieces and value.
