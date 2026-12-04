@@ -60,6 +60,15 @@ fn oracle_encode_op(out: &mut Vec<u8>, op: &Op) {
             out.extend_from_slice(&u32::try_from(order.len()).unwrap().to_le_bytes());
             out.extend_from_slice(order);
         }
+        Op::Header(meta) => {
+            let encoded = meta.encode();
+            out.extend_from_slice(
+                &amphora_engine::storage::versioned::txn_arena::HEADER_META_TREE.to_le_bytes(),
+            );
+            out.push(6);
+            out.extend_from_slice(&u32::try_from(encoded.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(&encoded);
+        }
     }
 }
 

@@ -35,7 +35,10 @@ use super::overflow;
 use super::page::PAGE_SIZE;
 use super::pool::{Pool, Room};
 use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
-use super::version::{Budget, Locked, RedoBuf, Savepoint, Snapshot, Ts, Txn, Versioned};
+use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
+use super::version::{
+    Budget, Locked, RedoBuf, Savepoint, Snapshot, Ts, Txn, TxnScratch, Versioned,
+};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, RwLock, Weak};
@@ -187,6 +190,7 @@ fn partition(op: &Op, parts: usize) -> usize {
         }
         // Replayed alone, between the row changes ([`Database::apply`]).
         Op::Made { tree } | Op::Dropped { tree } | Op::Ordered { tree, .. } => tree.hash(&mut h),
+        Op::Header(_) => HEADER_META_TREE.hash(&mut h),
     }
     usize::try_from(h.finish())
         .unwrap_or(usize::MAX)
@@ -700,6 +704,13 @@ pub struct Database {
     /// Each tree's recorded order (G7 step 2, `AC-NS.2.1`), as its opener encoded it, by tree: one
     /// a tree ordered, gone when the tree is dropped. Each checkpoint's list names them all.
     orders: Mutex<HashMap<u64, Vec<u8>>>,
+    /// Atomic database header metadata (`schema_cookie`, `user_version`, `application_id`,
+    /// monotonic `pg_next_oid`) committed via [`Op::Header`] and persisted in checkpoint lists.
+    header: Mutex<HeaderMetadata>,
+    /// Monotonic mutation counter for `header`, compared with `settled_header_epoch` at checkpoint.
+    header_epoch: AtomicU64,
+    /// `header_epoch` as of the last settled checkpoint.
+    settled_header_epoch: AtomicU64,
     collection: Collection,
     /// The data file's pages, in bytes, as the last checkpoint wrote it: the redo log bytes that
     /// make the next one due ([`Database::checkpoint_when_due`]).
@@ -839,12 +850,16 @@ impl Database {
         if stamp.roots.len() <= trees {
             return Err(corrupt("fewer trees than the database was opened with"));
         }
-        // Each tree's order, read ahead of the replay: the checkpoint's list names the orders
-        // recorded before it, the records after it the rest.
+        // Each tree's order and latest atomic database header, read ahead of the replay: the
+        // checkpoint's list names the orders and header recorded before it, the records after it
+        // the rest. `pg_next_oid` never regresses across replay.
         let mut orders: HashMap<u64, Vec<u8>> = HashMap::new();
-        for op in list
+        let mut recovered_header = HeaderMetadata::default();
+        let mut replayed_header_after_ckpt = false;
+        for (idx, op) in list
             .iter()
             .chain(replay.records.iter().flat_map(|r| r.ops.iter()))
+            .enumerate()
         {
             match op {
                 Op::Ordered { tree, order } => {
@@ -853,9 +868,17 @@ impl Database {
                 Op::Dropped { tree } => {
                     orders.remove(tree);
                 }
+                Op::Header(meta) => {
+                    let floor = recovered_header.pg_next_oid.max(meta.pg_next_oid);
+                    recovered_header = meta.with_monotonic_oid(floor);
+                    if idx >= list.len() {
+                        replayed_header_after_ckpt = true;
+                    }
+                }
                 Op::Put { .. } | Op::Remove { .. } | Op::Made { .. } => {}
             }
         }
+        let header_epoch = u64::from(replayed_header_after_ckpt);
         let mut ordered: HashMap<u64, Comparator> = HashMap::with_capacity(orders.len());
         for (tree, bytes) in &orders {
             ordered.insert(*tree, order(*tree, bytes)?);
@@ -897,6 +920,9 @@ impl Database {
             columns: RwLock::new(Vec::new()),
             overflow,
             orders: Mutex::new(orders),
+            header: Mutex::new(recovered_header),
+            header_epoch: AtomicU64::new(header_epoch),
+            settled_header_epoch: AtomicU64::new(0),
             collection: Collection::default(),
             checkpointed: AtomicU64::new(data_bytes(stamp.allocated)?),
             settled_catalog: AtomicU64::new(settled_catalog),
@@ -907,7 +933,7 @@ impl Database {
     /// Makes `changes` directly, with no versions (recovery): the row changes between two trees
     /// made or dropped side by side ([`Database::apply_rows`]), each tree made or dropped
     /// (`AC-NS.2.5`) once every change before it is made, a made tree ordered by `cmp` of its id.
-    /// Orders were read ahead of the replay.
+    /// Orders and header metadata were read ahead of the replay.
     fn apply<'a>(
         v: &Versioned,
         changes: impl Iterator<Item = &'a Op>,
@@ -925,7 +951,7 @@ impl Database {
                     v.drop_tree(*tree)?;
                 }
                 Op::Put { .. } | Op::Remove { .. } => rows.push(op),
-                Op::Ordered { .. } => {}
+                Op::Ordered { .. } | Op::Header(_) => {}
             }
         }
         Self::apply_rows(v, rows)
@@ -964,8 +990,9 @@ impl Database {
                     scope.spawn(move || -> Result<()> {
                         let mut d = Descender::new();
                         for op in ops {
-                            v.tree(Self::tree_of(op)?)?
-                                .apply_plain(&v.pool, &mut d, op)?;
+                            v.with_tree(Self::tree_of(op)?, |t| {
+                                t.apply_plain(&v.pool, &mut d, op)
+                            })?;
                         }
                         Ok(())
                     })
@@ -1027,6 +1054,9 @@ impl Database {
             columns: RwLock::new(Vec::new()),
             overflow: u64::try_from(trees).map_err(|_| LimboError::IntegerOverflow)?,
             orders: Mutex::new(HashMap::new()),
+            header: Mutex::new(HeaderMetadata::default()),
+            header_epoch: AtomicU64::new(0),
+            settled_header_epoch: AtomicU64::new(0),
             collection: Collection::default(),
             checkpointed: AtomicU64::new(data_bytes(allocated)?),
             settled_catalog: AtomicU64::new(settled_catalog),
@@ -1038,9 +1068,9 @@ impl Database {
     fn tree_of(op: &Op) -> Result<u64> {
         match op {
             Op::Put { tree, .. } | Op::Remove { tree, .. } => Ok(*tree),
-            Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } => Err(corrupt(
-                "a row change naming a tree made, dropped or ordered",
-            )),
+            Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } | Op::Header(_) => Err(
+                corrupt("a row change naming a tree DDL or header metadata record"),
+            ),
         }
     }
 
@@ -1146,8 +1176,68 @@ impl Database {
         disk.write_at(File::Data, 0, &page)
     }
 
+    /// Current committed atomic database header metadata (`schema_cookie`, `user_version`,
+    /// `application_id`, monotonic `pg_next_oid`).
+    pub fn header_metadata(&self) -> HeaderMetadata {
+        *self.header.lock()
+    }
+
+    /// Buffers an atomic [`HeaderMetadata`] update on `txn` (`Op::Header`), enforcing the
+    /// database's monotonic `pg_next_oid` floor so OIDs never regress.
+    pub fn set_header(&self, txn: &mut Txn, meta: HeaderMetadata) -> Result<()> {
+        let floor = self.header.lock().pg_next_oid;
+        txn.set_header(meta.with_monotonic_oid(floor))
+    }
+
+    /// Durably commits a standalone [`Op::Header`] record updating database header metadata
+    /// atomically in the versioned redo log, returning the effective committed header.
+    pub fn commit_header(&self, d: &mut Descender, meta: HeaderMetadata) -> Result<HeaderMetadata> {
+        let mut txn = self.begin()?;
+        self.set_header(&mut txn, meta)?;
+        let _ = self.commit_routed(txn, d, true)?;
+        Ok(self.header_metadata())
+    }
+
+    /// Monotonically advances and durably persists `pg_next_oid` via [`Op::Header`] without
+    /// altering `schema_cookie`, `user_version`, or `application_id` (`S1.5.4`).
+    pub fn advance_pg_next_oid(&self, d: &mut Descender, next_oid: u32) -> Result<u32> {
+        let cur = self.header_metadata();
+        if next_oid <= cur.pg_next_oid {
+            return Ok(cur.pg_next_oid);
+        }
+        let updated = cur.with_monotonic_oid(next_oid);
+        let committed = self.commit_header(d, updated)?;
+        Ok(committed.pg_next_oid)
+    }
+
+    /// Applies any [`Op::Header`] record present in `redo` into `self.header` under the publish
+    /// lock (enforcing monotonic `pg_next_oid`).
+    fn apply_committed_header_from_redo(&self, redo: &RedoBuf) -> Result<()> {
+        let mut latest: Option<HeaderMetadata> = None;
+        for op in OpIter::new(redo.as_bytes()) {
+            if let OpRef::Header(meta) = op? {
+                latest = Some(match latest {
+                    Some(prev) => meta.with_monotonic_oid(prev.pg_next_oid),
+                    None => meta,
+                });
+            }
+        }
+        if let Some(meta) = latest {
+            let mut hdr = self.header.lock();
+            let floor = hdr.pg_next_oid.max(meta.pg_next_oid);
+            *hdr = meta.with_monotonic_oid(floor);
+            self.header_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
     pub fn begin(&self) -> Result<Txn> {
         self.v.clock.begin()
+    }
+
+    /// Begins a transaction reusing a connection's warmed [`TxnScratch`] bundle.
+    pub fn begin_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
+        self.v.clock.begin_with_scratch(scratch)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -1180,8 +1270,7 @@ impl Database {
         let tree = self.user_tree(tree)?;
         let Some(mut value) = self
             .v
-            .tree(tree)?
-            .get(&self.v.pool, d, &self.v.clock, snap, key)?
+            .with_tree(tree, |t| t.get(&self.v.pool, d, &self.v.clock, snap, key))?
         else {
             return Ok(None);
         };
@@ -1202,17 +1291,18 @@ impl Database {
         if !overflow::continues(key, value) {
             return Ok(());
         }
-        let chunks = self.v.tree(self.overflow)?;
-        for i in 0..=overflow::max_chunks(key)? {
-            let ck = overflow::chunk_key(tree, key, i);
-            match chunks.get(&self.v.pool, d, &self.v.clock, snap, &ck)? {
-                Some(chunk) => value.extend_from_slice(&chunk),
-                None => return Ok(()),
+        self.v.with_tree(self.overflow, |chunks| {
+            for i in 0..=overflow::max_chunks(key)? {
+                let ck = overflow::chunk_key(tree, key, i);
+                match chunks.get(&self.v.pool, d, &self.v.clock, snap, &ck)? {
+                    Some(chunk) => value.extend_from_slice(&chunk),
+                    None => return Ok(()),
+                }
             }
-        }
-        Err(corrupt(
-            "a row with more chunks than its longest value takes",
-        ))
+            Err(corrupt(
+                "a row with more chunks than its longest value takes",
+            ))
+        })
     }
 
     /// Up to `most` rows of `tree` from `from` on as `snap` sees them, in key order, each with its
@@ -1226,10 +1316,9 @@ impl Database {
         most: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let tree = self.user_tree(tree)?;
-        let rows = self
-            .v
-            .tree(tree)?
-            .scan(&self.v.pool, d, &self.v.clock, snap, from, most)?;
+        let rows = self.v.with_tree(tree, |t| {
+            t.scan(&self.v.pool, d, &self.v.clock, snap, from, most)
+        })?;
         self.joined(d, snap, tree, rows)
     }
 
@@ -1245,10 +1334,9 @@ impl Database {
         bytes: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let tree = self.user_tree(tree)?;
-        let rows = self
-            .v
-            .tree(tree)?
-            .page(&self.v.pool, d, &self.v.clock, snap, after, bytes)?;
+        let rows = self.v.with_tree(tree, |t| {
+            t.page(&self.v.pool, d, &self.v.clock, snap, after, bytes)
+        })?;
         self.joined(d, snap, tree, rows)
     }
 
@@ -1280,21 +1368,24 @@ impl Database {
         let tree = self.user_tree(tree)?;
         let (head, chunks) = overflow::split(key, value)?;
         let _changing = self.gate.read();
-        let before = self
-            .v
-            .tree(tree)?
-            .put(&self.v.pool, d, &self.v.clock, txn, key, head)?;
+        let before = self.v.with_tree(tree, |t| {
+            t.put(&self.v.pool, d, &self.v.clock, txn, key, head)
+        })?;
         let had = before.as_ref().is_some_and(|b| overflow::continues(key, b));
         let mut before = before;
-        let store = self.v.tree(self.overflow)?;
         let mut i = 0u32;
-        for chunk in chunks {
-            let ck = overflow::chunk_key(tree, key, i);
-            let old = store.put(&self.v.pool, d, &self.v.clock, txn, &ck, chunk)?;
-            if let (true, Some(b), Some(old)) = (had, before.as_mut(), old) {
-                b.extend_from_slice(&old);
-            }
-            i = i.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        if !chunks.is_empty() {
+            self.v.with_tree(self.overflow, |store| {
+                for chunk in chunks {
+                    let ck = overflow::chunk_key(tree, key, i);
+                    let old = store.put(&self.v.pool, d, &self.v.clock, txn, &ck, chunk)?;
+                    if let (true, Some(b), Some(old)) = (had, before.as_mut(), old) {
+                        b.extend_from_slice(&old);
+                    }
+                    i = i.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                }
+                Ok(())
+            })?;
         }
         if had {
             self.remove_chunks(d, txn, tree, key, i, before.as_mut())?;
@@ -1313,21 +1404,22 @@ impl Database {
         from: u32,
         mut into: Option<&mut Vec<u8>>,
     ) -> Result<()> {
-        let store = self.v.tree(self.overflow)?;
-        for i in from..=overflow::max_chunks(key)? {
-            let ck = overflow::chunk_key(tree, key, i);
-            match store.remove(&self.v.pool, d, &self.v.clock, txn, &ck)? {
-                Some(old) => {
-                    if let Some(b) = into.as_deref_mut() {
-                        b.extend_from_slice(&old);
+        self.v.with_tree(self.overflow, |store| {
+            for i in from..=overflow::max_chunks(key)? {
+                let ck = overflow::chunk_key(tree, key, i);
+                match store.remove(&self.v.pool, d, &self.v.clock, txn, &ck)? {
+                    Some(old) => {
+                        if let Some(b) = into.as_deref_mut() {
+                            b.extend_from_slice(&old);
+                        }
                     }
+                    None => return Ok(()),
                 }
-                None => return Ok(()),
             }
-        }
-        Err(corrupt(
-            "a row with more chunks than its longest value takes",
-        ))
+            Err(corrupt(
+                "a row with more chunks than its longest value takes",
+            ))
+        })
     }
 
     /// `txn` takes the row under `key` in `tree`, which its statement found at `seen`
@@ -1343,10 +1435,9 @@ impl Database {
     ) -> Result<RowLock> {
         let id = self.user_tree(tree)?;
         let _changing = self.gate.read();
-        let locked = self
-            .v
-            .tree(id)?
-            .lock(&self.v.pool, d, &self.v.clock, txn, key, seen)?;
+        let locked = self.v.with_tree(id, |t| {
+            t.lock(&self.v.pool, d, &self.v.clock, txn, key, seen)
+        })?;
         Ok(match locked {
             Locked::Held => RowLock::Held,
             Locked::Moved { removed: true } => RowLock::Gone,
@@ -1370,8 +1461,7 @@ impl Database {
         let _changing = self.gate.read();
         let mut before = self
             .v
-            .tree(tree)?
-            .remove(&self.v.pool, d, &self.v.clock, txn, key)?;
+            .with_tree(tree, |t| t.remove(&self.v.pool, d, &self.v.clock, txn, key))?;
         if before.as_ref().is_some_and(|b| overflow::continues(key, b)) {
             self.remove_chunks(d, txn, tree, key, 0, before.as_mut())?;
         }
@@ -1476,8 +1566,8 @@ impl Database {
         durable: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<Ts> {
-        self.commit_inner(txn, d, Some(lane), durable, with)
-            .map(|(ts, _)| ts)
+        self.commit_inner(txn, d, Some(lane), durable, false, with)
+            .map(|(ts, _, _)| ts)
     }
 
     /// [`Database::commit_with`], routing the commit's lane inside `Clock::publish` directly from
@@ -1489,7 +1579,20 @@ impl Database {
         durable: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<(Ts, LaneId)> {
-        self.commit_inner(txn, d, None, durable, with)
+        self.commit_inner(txn, d, None, durable, false, with)
+            .map(|(ts, lane, _)| (ts, lane))
+    }
+
+    /// [`Database::commit_with_routed`], additionally returning the warmed [`TxnScratch`] bundle
+    /// for connection-level reuse across transactions.
+    pub fn commit_with_routed_returning_scratch(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        durable: bool,
+        with: impl FnOnce() -> Result<()>,
+    ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
+        self.commit_inner(txn, d, None, durable, true, with)
     }
 
     fn commit_inner(
@@ -1498,64 +1601,74 @@ impl Database {
         d: &mut Descender,
         fixed_lane: Option<LaneId>,
         durable: bool,
+        keep_scratch: bool,
         with: impl FnOnce() -> Result<()>,
-    ) -> Result<(Ts, LaneId)> {
+    ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
         // Shared for the publish, which a checkpoint's timestamp must not split, and for a
         // rollback a failed append makes, which changes pages.
         let mut changes = 0usize;
         let mut chosen_lane = fixed_lane.unwrap_or_else(|| self.redo.route_lane(0));
-        let ts = {
+        let (ts, scratch) = {
             let _changing = self.gate.read();
-            self.v.commit_logged(
-                txn,
-                d,
-                |redo| {
-                    let (frame, compressed) = self.lz4_scratch.prepare_frame(
-                        redo.as_bytes(),
-                        redo.op_count(),
-                        self.v.clock.budget(),
-                    )?;
-                    let whole = if self.columns.read().is_empty() {
-                        None
-                    } else {
-                        Some(self.whole_from_redo(redo)?)
-                    };
-                    Ok((frame, compressed, whole))
-                },
-                |ts, redo, (frame, compressed, whole)| {
-                    let lane = fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
-                    chosen_lane = lane;
-                    changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
-                    let payload = compressed
-                        .as_ref()
-                        .map_or_else(|| redo.as_bytes(), Lz4ScratchGuard::as_slice);
-                    let ready = self.redo.ready_framed(lane, ts, &frame, payload)?;
-                    let feeds = self.columns.read();
-                    let whole = if feeds.is_empty() {
-                        None
-                    } else if let Some(whole) = whole {
-                        Some(whole)
-                    } else {
-                        Some(self.whole_from_redo(redo)?)
-                    };
-                    with()?;
-                    self.redo.push_framed(ready)?;
-                    drop(compressed);
-                    if let Some(whole) = whole {
-                        for feed in feeds.iter() {
-                            feed.offer(ts, &whole);
-                        }
+            let prepare = |redo: &RedoBuf| {
+                let (frame, compressed) = self.lz4_scratch.prepare_frame(
+                    redo.as_bytes(),
+                    redo.op_count(),
+                    self.v.clock.budget(),
+                )?;
+                let whole = if self.columns.read().is_empty() {
+                    None
+                } else {
+                    Some(self.whole_from_redo(redo)?)
+                };
+                Ok((frame, compressed, whole))
+            };
+            let log = |ts: Ts,
+                       redo: &RedoBuf,
+                       (frame, compressed, whole): (
+                redo::PreparedFrame,
+                Option<Lz4ScratchGuard<'_>>,
+                Option<Vec<Op>>,
+            )| {
+                let lane = fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
+                chosen_lane = lane;
+                changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
+                let payload = compressed
+                    .as_ref()
+                    .map_or_else(|| redo.as_bytes(), Lz4ScratchGuard::as_slice);
+                let ready = self.redo.ready_framed(lane, ts, &frame, payload)?;
+                let feeds = self.columns.read();
+                let whole = if feeds.is_empty() {
+                    None
+                } else if let Some(whole) = whole {
+                    Some(whole)
+                } else {
+                    Some(self.whole_from_redo(redo)?)
+                };
+                with()?;
+                self.redo.push_framed(ready)?;
+                self.apply_committed_header_from_redo(redo)?;
+                drop(compressed);
+                if let Some(whole) = whole {
+                    for feed in feeds.iter() {
+                        feed.offer(ts, &whole);
                     }
-                    Ok(())
-                },
-            )?
+                }
+                Ok(())
+            };
+            if keep_scratch {
+                self.v
+                    .commit_logged_returning_scratch(txn, d, prepare, log)?
+            } else {
+                (self.v.commit_logged(txn, d, prepare, log)?, None)
+            }
         };
         if durable {
             self.redo.sync(&*self.disk, chosen_lane, ts)?;
         }
         self.owe(changes, d);
         self.checkpoint_when_due();
-        Ok((ts, chosen_lane))
+        Ok((ts, chosen_lane, scratch))
     }
 
     /// Checkpoints once the redo log a recovery would replay holds as many bytes as the data file
@@ -1662,6 +1775,19 @@ impl Database {
         Ok(None)
     }
 
+    /// [`Database::end_unwritten`], returning the warmed [`TxnScratch`] bundle when ended early.
+    pub fn end_unwritten_returning_scratch(
+        &self,
+        txn: Txn,
+    ) -> Result<(Option<Txn>, Option<TxnScratch>)> {
+        let (leftover, scratch) = self.v.end_unwritten_returning_scratch(txn)?;
+        if let Some(txn) = leftover {
+            return Ok((Some(txn), None));
+        }
+        self.redo.sync_all(&*self.disk, self.v.clock.published())?;
+        Ok((None, scratch))
+    }
+
     /// Reconstructs whole row operations for column copies directly from `redo` via zero-copy
     /// [`OpIter`] (`AC-NS.2.4`): each put whose value continues in overflow chunks is joined with
     /// its chunks written in the same commit, omitting overflow-tree operations.
@@ -1719,6 +1845,7 @@ impl Database {
                     tree,
                     order: order.to_vec(),
                 }),
+                OpRef::Header(_) => {}
             }
         }
         Ok(out)
@@ -1766,8 +1893,34 @@ impl Database {
     }
 
     pub fn abort(&self, txn: Txn, d: &mut Descender) -> Result<()> {
-        let _changing = self.gate.read();
-        self.v.abort(txn, d)
+        let oid_hw = txn.pg_next_oid_high_water();
+        {
+            let _changing = self.gate.read();
+            self.v.abort(txn, d)?;
+        }
+        // S1.5.4: rolled-back DDL never regresses `pg_next_oid`; persist the high-water mark if
+        // this aborted transaction advanced it past the committed header.
+        if oid_hw > self.header_metadata().pg_next_oid {
+            let _ = self.advance_pg_next_oid(d, oid_hw);
+        }
+        Ok(())
+    }
+
+    /// [`Database::abort`], returning the warmed [`TxnScratch`] bundle for connection-level reuse.
+    pub fn abort_returning_scratch(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+    ) -> Result<Option<TxnScratch>> {
+        let oid_hw = txn.pg_next_oid_high_water();
+        let scratch = {
+            let _changing = self.gate.read();
+            self.v.abort_returning_scratch(txn, d)?
+        };
+        if oid_hw > self.header_metadata().pg_next_oid {
+            let _ = self.advance_pg_next_oid(d, oid_hw);
+        }
+        Ok(scratch)
     }
 
     /// The redo log's flushes so far and the records they carried.
@@ -1824,23 +1977,29 @@ impl Database {
         // pause may still be refused for memory ([`Pool::copy_owed`]), which cuts no redo file and
         // leaves every byte of the log counted ([`Redo::logged`]), so the next commit finds the
         // checkpoint due still and runs it again, cutting the turn this one switched from.
-        let (stamp, list, epoch, from, catalog) = {
+        let (stamp, list, epoch, from, catalog, header_ep) = {
             let _alone = self.gate.write();
             let ts = self.v.clock.at_publish(|ts| ts);
+            let header_ep = self.header_epoch.load(Ordering::Acquire);
             if self.redo.logged() == 0
                 && !self.v.pool.has_unsettled()
                 && self.v.catalog_epoch() == self.settled_catalog.load(Ordering::Acquire)
+                && header_ep == self.settled_header_epoch.load(Ordering::Acquire)
                 && ts == self.settled_ts.load(Ordering::Acquire)
             {
                 return Ok(Checkpointed::Clean(ts));
             }
-            // The trees' orders go in the list beside the corrections: the redo records naming
-            // them are cut once the checkpoint is written.
+            // The trees' orders and atomic header metadata go in the list beside the corrections:
+            // the redo records naming them are cut once the checkpoint is written.
             let mut list = self.v.corrections(ts).map_err(Unfinished::Refused)?;
             list.extend(self.orders.lock().iter().map(|(tree, order)| Op::Ordered {
                 tree: *tree,
                 order: order.clone(),
             }));
+            let header = *self.header.lock();
+            if header != HeaderMetadata::default() {
+                list.push(Op::Header(header));
+            }
             let (roots, catalog) = self.v.roots_with_epoch();
             let stamp = Stamp {
                 seq,
@@ -1857,7 +2016,7 @@ impl Database {
                      {ts}"
                 ))));
             }
-            (stamp, list, epoch, from, catalog)
+            (stamp, list, epoch, from, catalog, header_ep)
         };
         // Off the commit path: writers go on, each keeping a page's bytes at the pause before its
         // first change of it.
@@ -1879,6 +2038,8 @@ impl Database {
             self.checkpointed
                 .store(data_bytes(stamp.allocated)?, Ordering::Release);
             self.settled_catalog.store(catalog, Ordering::Release);
+            self.settled_header_epoch
+                .store(header_ep, Ordering::Release);
             self.settled_ts.store(stamp.ts, Ordering::Release);
             Ok(Checkpointed::Wrote(stamp.ts))
         };

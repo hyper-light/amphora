@@ -47,6 +47,9 @@ pub const STATUS_ABORTED: u64 = u64::MAX;
 /// Number of power-of-two segment buckets in [`TreeTable`], matching `u64::BITS` (64).
 const TREE_BUCKETS: usize = 64;
 
+/// Number of doubling segment buckets in [`WorkerTable`] (`initial_cap * 2^31` ceiling).
+const WORKER_BUCKETS: usize = 32;
+
 const TREE_EMPTY: u8 = 0;
 const TREE_INITIALIZING: u8 = 1;
 const TREE_LIVE: u8 = 2;
@@ -116,12 +119,18 @@ pub struct WorkerSlot {
     /// Optional secondary snapshot timestamp for PostgreSQL EvalPlanQual (`Clock::follow`),
     /// or [`TS_UNPINNED`] when inactive.
     epq_snap_ts: AtomicU64,
+    /// Published timestamp for lock-free read-only snapshot close (`Clock::close`), or
+    /// [`TS_UNPINNED`] when not a published read-only snapshot.
+    read_closable: AtomicU64,
     /// Active reclamation epoch, or [`EPOCH_UNPINNED`] when unpinned.
     epoch: AtomicU64,
     /// Lock-free active writer generation/bitset (0 = not writing).
     writing_gen: AtomicU64,
     /// Ownership claim bit for [`WorkerTable::acquire`] / [`WorkerLease`].
     in_use: AtomicBool,
+    /// Whether this slot pins a transaction snapshot (counted by [`WorkerTable::oldest_txn_ts`])
+    /// rather than a read-only snapshot.
+    is_txn: AtomicBool,
 }
 
 impl WorkerSlot {
@@ -129,9 +138,11 @@ impl WorkerSlot {
         Self {
             snap_ts: AtomicU64::new(TS_UNPINNED),
             epq_snap_ts: AtomicU64::new(TS_UNPINNED),
+            read_closable: AtomicU64::new(TS_UNPINNED),
             epoch: AtomicU64::new(EPOCH_UNPINNED),
             writing_gen: AtomicU64::new(0),
             in_use: AtomicBool::new(false),
+            is_txn: AtomicBool::new(false),
         }
     }
 
@@ -217,37 +228,203 @@ pub struct GcWatermark {
 
 /// Bounded, lock-free table of cache-line-isolated [`WorkerSlot`]s owning the domain's
 /// monotonic reclamation epoch.
+///
+/// Uses power-of-two doubling segments (`buckets`) so [`WorkerTable::new`] keeps a single fixed
+/// segment while [`WorkerTable::new_segmented`] starts at hardware parallelism and grows lazily
+/// without moving existing slots or taking any lock.
 pub struct WorkerTable {
     global_epoch: PaddedAtomicU64,
     acquire_hint: PaddedAtomicUsize,
-    slots: Box<[WorkerSlot]>,
+    initial_cap: usize,
+    max_cap: usize,
+    bucket_count: usize,
+    allocated_cap: AtomicUsize,
+    buckets: [OnceLock<Box<[WorkerSlot]>>; WORKER_BUCKETS],
 }
 
 impl WorkerTable {
     /// Creates a bounded table with `capacity` worker slots. Refuses `capacity == 0`.
     pub fn new(capacity: usize) -> Result<Self> {
-        if capacity == 0 {
+        Self::new_segmented(capacity, capacity)
+    }
+
+    /// Creates a lazily doubling worker table starting at `initial_cap` slots and growing up to
+    /// `max_cap` slots without moving previously allocated slots.
+    pub fn new_segmented(initial_cap: usize, max_cap: usize) -> Result<Self> {
+        if initial_cap == 0 || max_cap < initial_cap {
             return Err(LimboError::InvalidArgument(
-                "worker table capacity must be at least 1".into(),
+                "worker table initial_cap must be >= 1 and <= max_cap".into(),
             ));
         }
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(capacity)
+        let mut bucket_count = 1usize;
+        let mut covered = initial_cap;
+        let mut next_size = initial_cap;
+        while covered < max_cap {
+            bucket_count = bucket_count
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
+            if bucket_count > WORKER_BUCKETS {
+                return Err(LimboError::InvalidArgument(
+                    "worker table max_cap exceeds segmented bucket ceiling".into(),
+                ));
+            }
+            covered = covered.saturating_add(next_size);
+            next_size = next_size.saturating_mul(2);
+        }
+
+        let mut first = Vec::new();
+        first
+            .try_reserve_exact(initial_cap)
             .map_err(|_| LimboError::OutOfMemory)?;
-        slots.resize_with(capacity, WorkerSlot::new);
+        first.resize_with(initial_cap, WorkerSlot::new);
+        let buckets: [OnceLock<Box<[WorkerSlot]>>; WORKER_BUCKETS] =
+            std::array::from_fn(|_| OnceLock::new());
+        if let Some(cell) = buckets.first() {
+            let _ = cell.set(first.into_boxed_slice());
+        }
+
         Ok(Self {
             global_epoch: PaddedAtomicU64(AtomicU64::new(1)),
             acquire_hint: PaddedAtomicUsize(AtomicUsize::new(0)),
-            slots: slots.into_boxed_slice(),
+            initial_cap,
+            max_cap,
+            bucket_count,
+            allocated_cap: AtomicUsize::new(initial_cap),
+            buckets,
         })
+    }
+
+    /// Creates a lazily doubling worker table for `Clock` with statically validated non-zero
+    /// bounds (`1 <= initial_cap <= max_cap`), avoiding unwrap in infallible `Clock::new`.
+    pub(super) fn new_segmented_infallible(initial_cap: usize, max_cap: usize) -> Self {
+        let initial_cap = initial_cap.max(1);
+        let max_cap = max_cap.max(initial_cap);
+        let mut bucket_count = 1usize;
+        let mut covered = initial_cap;
+        let mut next_size = initial_cap;
+        while covered < max_cap && bucket_count < WORKER_BUCKETS {
+            bucket_count = bucket_count.saturating_add(1);
+            covered = covered.saturating_add(next_size);
+            next_size = next_size.saturating_mul(2);
+        }
+        let effective_max = max_cap.min(covered);
+        let mut first = Vec::with_capacity(initial_cap);
+        first.resize_with(initial_cap, WorkerSlot::new);
+        let buckets: [OnceLock<Box<[WorkerSlot]>>; WORKER_BUCKETS] =
+            std::array::from_fn(|_| OnceLock::new());
+        if let Some(cell) = buckets.first() {
+            let _ = cell.set(first.into_boxed_slice());
+        }
+        Self {
+            global_epoch: PaddedAtomicU64(AtomicU64::new(1)),
+            acquire_hint: PaddedAtomicUsize(AtomicUsize::new(0)),
+            initial_cap,
+            max_cap: effective_max,
+            bucket_count,
+            allocated_cap: AtomicUsize::new(initial_cap),
+            buckets,
+        }
     }
 
     /// Configured maximum number of concurrent [`WorkerLease`]s.
     #[inline]
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.slots.len()
+        self.max_cap
+    }
+
+    #[inline]
+    fn locate_slot(&self, index: usize) -> Option<(usize, usize)> {
+        if index >= self.max_cap {
+            return None;
+        }
+        if index < self.initial_cap {
+            return Some((0, index));
+        }
+        let q = index.checked_div(self.initial_cap)?;
+        let shift = usize::BITS.checked_sub(1)?.checked_sub(q.leading_zeros())?;
+        let b = usize::try_from(shift).ok()?.checked_add(1)?;
+        let start = self.initial_cap.checked_shl(shift)?;
+        let offset = index.checked_sub(start)?;
+        Some((b, offset))
+    }
+
+    fn ensure_bucket(&self, b: usize) -> Result<usize> {
+        if b >= self.bucket_count {
+            return Err(LimboError::Busy);
+        }
+        let cell = self.buckets.get(b).ok_or(LimboError::Busy)?;
+        if cell.get().is_none() {
+            let bucket_len = if b == 0 {
+                self.initial_cap
+            } else {
+                let shift =
+                    u32::try_from(b.saturating_sub(1)).map_err(|_| LimboError::IntegerOverflow)?;
+                let start = self
+                    .initial_cap
+                    .checked_shl(shift)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let rem = self
+                    .max_cap
+                    .checked_sub(start)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                start.min(rem)
+            };
+            let mut slice = Vec::new();
+            slice
+                .try_reserve_exact(bucket_len)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            slice.resize_with(bucket_len, WorkerSlot::new);
+            let _ = cell.set(slice.into_boxed_slice());
+        }
+        let new_cap = if b == 0 {
+            self.initial_cap
+        } else {
+            let shift = u32::try_from(b).map_err(|_| LimboError::IntegerOverflow)?;
+            self.initial_cap
+                .checked_shl(shift)
+                .map_or(self.max_cap, |end| end.min(self.max_cap))
+        };
+        self.allocated_cap.fetch_max(new_cap, Ordering::AcqRel);
+        Ok(new_cap)
+    }
+
+    fn acquire_slot_index(&self) -> Result<usize> {
+        loop {
+            let cap = self.allocated_cap.load(Ordering::Acquire);
+            let start = self
+                .acquire_hint
+                .0
+                .fetch_add(1, Ordering::Relaxed)
+                .checked_rem(cap)
+                .unwrap_or(0);
+            for offset in 0..cap {
+                let raw = start.saturating_add(offset);
+                let idx = if raw >= cap {
+                    raw.saturating_sub(cap)
+                } else {
+                    raw
+                };
+                let Some(slot) = self.slot(idx) else {
+                    continue;
+                };
+                if !slot.in_use.load(Ordering::Relaxed)
+                    && slot
+                        .in_use
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    return Ok(idx);
+                }
+            }
+            if cap >= self.max_cap {
+                return Err(LimboError::Busy);
+            }
+            let Some((next_bucket, _)) = self.locate_slot(cap) else {
+                return Err(LimboError::Busy);
+            };
+            let _ = self.ensure_bucket(next_bucket)?;
+        }
     }
 
     /// Current reclamation epoch.
@@ -290,43 +467,218 @@ impl WorkerTable {
     /// Returns [`LimboError::Busy`] when all `capacity` slots are currently leased (never grows
     /// unboundedly).
     pub fn acquire(&self) -> Result<WorkerLease<'_>> {
-        let cap = self.slots.len();
-        let start = self
-            .acquire_hint
-            .0
-            .fetch_add(1, Ordering::Relaxed)
-            .checked_rem(cap)
-            .unwrap_or(0);
-        for offset in 0..cap {
-            let raw = start.saturating_add(offset);
-            let idx = if raw >= cap {
-                raw.saturating_sub(cap)
-            } else {
-                raw
-            };
-            let Some(slot) = self.slots.get(idx) else {
-                continue;
-            };
-            if !slot.in_use.load(Ordering::Relaxed)
-                && slot
-                    .in_use
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                return Ok(WorkerLease {
-                    table: self,
-                    slot_index: idx,
-                });
-            }
-        }
-        Err(LimboError::Busy)
+        let slot_index = self.acquire_slot_index()?;
+        Ok(WorkerLease {
+            table: self,
+            slot_index,
+        })
     }
 
-    /// Returns a shared reference to slot `index`, or `None` if out of bounds.
+    /// Acquires a temporary [`WorkerSlot`] and pins only the reclamation epoch for the lifetime
+    /// of the returned [`EpochGuard`], releasing the slot automatically on drop.
+    #[inline]
+    pub fn enter_reclaim_epoch(&self) -> Result<EpochGuard<'_>> {
+        let slot_index = self.acquire_slot_index()?;
+        let Some(slot) = self.slot(slot_index) else {
+            return Err(LimboError::InternalError(
+                "epoch_slots: missing acquired worker slot".into(),
+            ));
+        };
+        let ep0 = self.global_epoch.0.load(Ordering::Acquire);
+        if ep0 == EPOCH_UNPINNED {
+            slot.in_use.store(false, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        slot.epoch.store(ep0, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        let ep1 = self.global_epoch.0.load(Ordering::Acquire);
+        if ep1 == EPOCH_UNPINNED {
+            slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
+            slot.in_use.store(false, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        if ep1 != ep0 {
+            slot.epoch.store(ep1, Ordering::Release);
+        }
+        Ok(EpochGuard {
+            table: self,
+            slot_index,
+            snap_ts: TS_UNPINNED,
+            epq_snap_ts: None,
+            epoch: ep1,
+            owns_slot: true,
+            _exclusive: PhantomData,
+        })
+    }
+
+    /// Pins a lock-free read-only snapshot against `visible` into a free [`WorkerSlot`], paired
+    /// with [`WorkerTable::close_read_snapshot`].
+    pub fn pin_read_snapshot(&self, visible: &AtomicU64) -> Result<u64> {
+        let slot_index = self.acquire_slot_index()?;
+        let Some(slot) = self.slot(slot_index) else {
+            return Err(LimboError::InternalError(
+                "epoch_slots: missing acquired read snapshot slot".into(),
+            ));
+        };
+        slot.is_txn.store(false, Ordering::Release);
+        let v0 = visible.load(Ordering::Acquire);
+        if v0 == TS_UNPINNED {
+            slot.in_use.store(false, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        slot.snap_ts.store(v0, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        let v1 = visible.load(Ordering::Acquire);
+        if v1 == TS_UNPINNED {
+            slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.in_use.store(false, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        if v1 != v0 {
+            slot.snap_ts.store(v1, Ordering::Release);
+        }
+        slot.read_closable.store(v1, Ordering::Release);
+        Ok(v1)
+    }
+
+    /// Releases one read-only snapshot previously pinned at `start` via
+    /// [`WorkerTable::pin_read_snapshot`].
+    pub fn close_read_snapshot(&self, start: u64) {
+        if start == TS_UNPINNED {
+            return;
+        }
+        for cell in self.buckets.iter().take(self.bucket_count) {
+            let Some(slice) = cell.get() else {
+                continue;
+            };
+            for slot in slice.iter() {
+                if slot.read_closable.load(Ordering::Acquire) == start
+                    && slot
+                        .read_closable
+                        .compare_exchange(start, TS_UNPINNED, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+                    slot.in_use.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Pins a lock-free transaction snapshot against `visible`, returning `(slot_index, start)`.
+    /// Caller MUST eventually release `slot_index` via [`WorkerTable::release_txn_slot`].
+    pub fn pin_txn_snapshot(&self, visible: &AtomicU64) -> Result<(usize, u64)> {
+        let slot_index = self.acquire_slot_index()?;
+        let Some(slot) = self.slot(slot_index) else {
+            return Err(LimboError::InternalError(
+                "epoch_slots: missing acquired txn snapshot slot".into(),
+            ));
+        };
+        slot.read_closable.store(TS_UNPINNED, Ordering::Release);
+        slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
+        slot.is_txn.store(true, Ordering::Release);
+        let v0 = visible.load(Ordering::Acquire);
+        if v0 == TS_UNPINNED {
+            slot.is_txn.store(false, Ordering::Release);
+            slot.in_use.store(false, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        slot.snap_ts.store(v0, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        let v1 = visible.load(Ordering::Acquire);
+        if v1 == TS_UNPINNED {
+            slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.is_txn.store(false, Ordering::Release);
+            slot.in_use.store(false, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        if v1 != v0 {
+            slot.snap_ts.store(v1, Ordering::Release);
+        }
+        Ok((slot_index, v1))
+    }
+
+    /// Advances a pinned transaction slot's snapshot timestamp to `visible` and clears any
+    /// secondary EPQ pin (`Clock::renew`).
+    pub fn renew_txn_snapshot(&self, slot_index: usize, visible: &AtomicU64) -> Result<u64> {
+        let slot = self.slot(slot_index).ok_or_else(|| {
+            LimboError::InternalError("epoch_slots: missing txn snapshot slot".into())
+        })?;
+        let prev = slot.snap_ts.load(Ordering::Acquire);
+        let v0 = visible.load(Ordering::Acquire);
+        if v0 == TS_UNPINNED {
+            return Err(LimboError::IntegerOverflow);
+        }
+        slot.snap_ts.store(v0, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        let v1 = visible.load(Ordering::Acquire);
+        if v1 == TS_UNPINNED {
+            slot.snap_ts.store(prev, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        if v1 != v0 {
+            slot.snap_ts.store(v1, Ordering::Release);
+        }
+        slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
+        Ok(v1)
+    }
+
+    /// Performs PostgreSQL EvalPlanQual (`Clock::follow`) on a pinned transaction slot: preserves
+    /// `cur_snap` in `epq_snap_ts` (if not already pinned) before advancing `snap_ts` to `visible`.
+    pub fn follow_txn_epq(
+        &self,
+        slot_index: usize,
+        cur_snap: u64,
+        has_epq: bool,
+        visible: &AtomicU64,
+    ) -> Result<u64> {
+        let slot = self.slot(slot_index).ok_or_else(|| {
+            LimboError::InternalError("epoch_slots: missing txn snapshot slot".into())
+        })?;
+        let v0 = visible.load(Ordering::Acquire);
+        if v0 == TS_UNPINNED {
+            return Err(LimboError::IntegerOverflow);
+        }
+        if !has_epq {
+            slot.epq_snap_ts.store(cur_snap, Ordering::Release);
+            atomic::fence(Ordering::SeqCst);
+        }
+        slot.snap_ts.store(v0, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        let v1 = visible.load(Ordering::Acquire);
+        if v1 == TS_UNPINNED {
+            slot.snap_ts.store(cur_snap, Ordering::Release);
+            if !has_epq {
+                slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
+            }
+            return Err(LimboError::IntegerOverflow);
+        }
+        if v1 != v0 {
+            slot.snap_ts.store(v1, Ordering::Release);
+        }
+        Ok(v1)
+    }
+
+    /// Releases a transaction snapshot slot previously returned by [`WorkerTable::pin_txn_snapshot`].
+    pub fn release_txn_slot(&self, slot_index: usize) {
+        if let Some(slot) = self.slot(slot_index) {
+            slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.read_closable.store(TS_UNPINNED, Ordering::Release);
+            slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
+            slot.is_txn.store(false, Ordering::Release);
+            slot.writing_gen.store(0, Ordering::Release);
+            slot.in_use.store(false, Ordering::Release);
+        }
+    }
+
+    /// Returns a shared reference to slot `index`, or `None` if out of bounds or uninitialized.
     #[inline]
     #[must_use]
     pub fn slot(&self, index: usize) -> Option<&WorkerSlot> {
-        self.slots.get(index)
+        let (b, offset) = self.locate_slot(index)?;
+        self.buckets.get(b)?.get()?.get(offset)
     }
 
     /// Computes a race-free GC watermark across all workers against a monotonically non-decreasing
@@ -348,31 +700,36 @@ impl WorkerTable {
         let mut active_workers = 0usize;
         let mut active_writers = 0usize;
 
-        for slot in self.slots.iter() {
-            if slot.in_use.load(Ordering::Acquire) {
-                active_workers = active_workers.saturating_add(1);
-            }
-            if slot.writing_gen.load(Ordering::Acquire) != 0 {
-                active_writers = active_writers.saturating_add(1);
-            }
-            // Read `snap_ts` before `epq_snap_ts` so `follow_epq` (which stores `epq_snap_ts`
-            // with `Release` before updating `snap_ts`) never leaves a window where GC misses the
-            // preserved statement snapshot.
-            let ts = slot.snap_ts.load(Ordering::Acquire);
-            let epq = slot.epq_snap_ts.load(Ordering::Acquire);
-            let ep = slot.epoch.load(Ordering::Acquire);
+        for cell in self.buckets.iter().take(self.bucket_count) {
+            let Some(slice) = cell.get() else {
+                continue;
+            };
+            for slot in slice.iter() {
+                if slot.in_use.load(Ordering::Acquire) {
+                    active_workers = active_workers.saturating_add(1);
+                }
+                if slot.writing_gen.load(Ordering::Acquire) != 0 {
+                    active_writers = active_writers.saturating_add(1);
+                }
+                // Read `snap_ts` before `epq_snap_ts` so `follow_epq` (which stores `epq_snap_ts`
+                // with `Release` before updating `snap_ts`) never leaves a window where GC misses
+                // the preserved statement snapshot.
+                let ts = slot.snap_ts.load(Ordering::Acquire);
+                let epq = slot.epq_snap_ts.load(Ordering::Acquire);
+                let ep = slot.epoch.load(Ordering::Acquire);
 
-            if ts != TS_UNPINNED {
-                low_watermark = low_watermark.min(ts);
-            }
-            if epq != TS_UNPINNED {
-                low_watermark = low_watermark.min(epq);
-            }
-            if ep != EPOCH_UNPINNED {
-                min_active_epoch = min_active_epoch.min(ep);
-            }
-            if ts != TS_UNPINNED || epq != TS_UNPINNED || ep != EPOCH_UNPINNED {
-                active_guards = active_guards.saturating_add(1);
+                if ts != TS_UNPINNED {
+                    low_watermark = low_watermark.min(ts);
+                }
+                if epq != TS_UNPINNED {
+                    low_watermark = low_watermark.min(epq);
+                }
+                if ep != EPOCH_UNPINNED {
+                    min_active_epoch = min_active_epoch.min(ep);
+                }
+                if ts != TS_UNPINNED || epq != TS_UNPINNED || ep != EPOCH_UNPINNED {
+                    active_guards = active_guards.saturating_add(1);
+                }
             }
         }
 
@@ -385,6 +742,63 @@ impl WorkerTable {
             active_workers,
             active_writers,
         }
+    }
+
+    /// Computes the oldest active transaction snapshot timestamp (excluding read-only snapshots),
+    /// bounded above by `visible`.
+    #[must_use]
+    pub fn oldest_txn_ts(&self, visible: &AtomicU64) -> u64 {
+        let vis = visible.load(Ordering::Acquire);
+        asymmetric_gc_barrier();
+
+        let mut oldest = vis;
+        for cell in self.buckets.iter().take(self.bucket_count) {
+            let Some(slice) = cell.get() else {
+                continue;
+            };
+            for slot in slice.iter() {
+                if !slot.is_txn.load(Ordering::Acquire) {
+                    continue;
+                }
+                let ts = slot.snap_ts.load(Ordering::Acquire);
+                let epq = slot.epq_snap_ts.load(Ordering::Acquire);
+                if ts != TS_UNPINNED {
+                    oldest = oldest.min(ts);
+                }
+                if epq != TS_UNPINNED {
+                    oldest = oldest.min(epq);
+                }
+            }
+        }
+        oldest
+    }
+
+    /// Collects all distinct active snapshot timestamps (sorted ascending) together with the
+    /// `visible` commit timestamp sampled before the GC barrier (Steam version pruning).
+    #[must_use]
+    pub fn open_starts(&self, visible: &AtomicU64) -> (Vec<u64>, u64) {
+        let vis = visible.load(Ordering::Acquire);
+        asymmetric_gc_barrier();
+
+        let mut starts = Vec::new();
+        for cell in self.buckets.iter().take(self.bucket_count) {
+            let Some(slice) = cell.get() else {
+                continue;
+            };
+            for slot in slice.iter() {
+                let ts = slot.snap_ts.load(Ordering::Acquire);
+                let epq = slot.epq_snap_ts.load(Ordering::Acquire);
+                if ts != TS_UNPINNED {
+                    starts.push(ts);
+                }
+                if epq != TS_UNPINNED {
+                    starts.push(epq);
+                }
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        (starts, vis)
     }
 }
 
@@ -414,7 +828,7 @@ impl WorkerLease<'_> {
     /// Publishes an active writer generation/bitset on this worker's private cache line.
     #[inline]
     pub fn set_writing_gen(&mut self, generation: u64) {
-        if let Some(slot) = self.table.slots.get(self.slot_index) {
+        if let Some(slot) = self.table.slot(self.slot_index) {
             slot.writing_gen.store(generation, Ordering::Release);
         }
     }
@@ -430,18 +844,19 @@ impl WorkerLease<'_> {
     #[must_use]
     pub fn writing_gen(&self) -> u64 {
         self.table
-            .slots
-            .get(self.slot_index)
+            .slot(self.slot_index)
             .map_or(0, WorkerSlot::writing_gen)
     }
 }
 
 impl Drop for WorkerLease<'_> {
     fn drop(&mut self) {
-        if let Some(slot) = self.table.slots.get(self.slot_index) {
+        if let Some(slot) = self.table.slot(self.slot_index) {
             slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.read_closable.store(TS_UNPINNED, Ordering::Release);
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
+            slot.is_txn.store(false, Ordering::Release);
             slot.writing_gen.store(0, Ordering::Release);
             slot.in_use.store(false, Ordering::Release);
         }
@@ -458,6 +873,7 @@ pub struct EpochGuard<'a> {
     snap_ts: u64,
     epq_snap_ts: Option<u64>,
     epoch: u64,
+    owns_slot: bool,
     _exclusive: PhantomData<&'a mut WorkerSlot>,
 }
 
@@ -473,7 +889,7 @@ impl<'a> EpochGuard<'a> {
     pub fn enter(lease: &'a mut WorkerLease<'_>, visible: &AtomicU64) -> Result<Self> {
         let table = lease.table;
         let slot_index = lease.slot_index;
-        let slot = table.slots.get(slot_index).ok_or_else(|| {
+        let slot = table.slot(slot_index).ok_or_else(|| {
             LimboError::InternalError("epoch_slots: missing leased worker slot".into())
         })?;
 
@@ -507,6 +923,7 @@ impl<'a> EpochGuard<'a> {
             snap_ts: v1,
             epq_snap_ts: None,
             epoch: ep1,
+            owns_slot: false,
             _exclusive: PhantomData,
         })
     }
@@ -542,7 +959,7 @@ impl<'a> EpochGuard<'a> {
     /// Pins a secondary EvalPlanQual snapshot timestamp from `visible` onto this worker's
     /// dedicated `epq_snap_ts` slot without altering `snap_ts` and without touching any mutex.
     pub fn pin_epq(&mut self, visible: &AtomicU64) -> Result<u64> {
-        let slot = self.table.slots.get(self.slot_index).ok_or_else(|| {
+        let slot = self.table.slot(self.slot_index).ok_or_else(|| {
             LimboError::InternalError("epoch_slots: missing guard worker slot".into())
         })?;
         let v0 = visible.load(Ordering::Acquire);
@@ -568,7 +985,7 @@ impl<'a> EpochGuard<'a> {
     /// snapshot in `epq_snap_ts` (if not already pinned) and advances `snap_ts` to `visible`
     /// atomically without any gap where GC could advance past the preserved snapshot.
     pub fn follow_epq(&mut self, visible: &AtomicU64) -> Result<u64> {
-        let slot = self.table.slots.get(self.slot_index).ok_or_else(|| {
+        let slot = self.table.slot(self.slot_index).ok_or_else(|| {
             LimboError::InternalError("epoch_slots: missing guard worker slot".into())
         })?;
         let v0 = visible.load(Ordering::Acquire);
@@ -609,7 +1026,7 @@ impl<'a> EpochGuard<'a> {
     /// Releases the secondary EvalPlanQual snapshot pin while keeping `snap_ts` and `epoch` live.
     #[inline]
     pub fn clear_epq(&mut self) {
-        if let Some(slot) = self.table.slots.get(self.slot_index) {
+        if let Some(slot) = self.table.slot(self.slot_index) {
             slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
         }
         self.epq_snap_ts = None;
@@ -618,7 +1035,7 @@ impl<'a> EpochGuard<'a> {
     /// Advances `snap_ts` to `visible` and clears any secondary EPQ pin (`READ COMMITTED`
     /// statement boundary `Clock::renew`).
     pub fn renew(&mut self, visible: &AtomicU64) -> Result<u64> {
-        let slot = self.table.slots.get(self.slot_index).ok_or_else(|| {
+        let slot = self.table.slot(self.slot_index).ok_or_else(|| {
             LimboError::InternalError("epoch_slots: missing guard worker slot".into())
         })?;
         let v0 = visible.load(Ordering::Acquire);
@@ -645,7 +1062,7 @@ impl<'a> EpochGuard<'a> {
     /// Publishes an active writer generation/bitset on this guard's worker slot.
     #[inline]
     pub fn set_writing_gen(&mut self, generation: u64) {
-        if let Some(slot) = self.table.slots.get(self.slot_index) {
+        if let Some(slot) = self.table.slot(self.slot_index) {
             slot.writing_gen.store(generation, Ordering::Release);
         }
     }
@@ -661,18 +1078,20 @@ impl<'a> EpochGuard<'a> {
     #[must_use]
     pub fn writing_gen(&self) -> u64 {
         self.table
-            .slots
-            .get(self.slot_index)
+            .slot(self.slot_index)
             .map_or(0, WorkerSlot::writing_gen)
     }
 }
 
 impl Drop for EpochGuard<'_> {
     fn drop(&mut self) {
-        if let Some(slot) = self.table.slots.get(self.slot_index) {
+        if let Some(slot) = self.table.slot(self.slot_index) {
             slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
+            if self.owns_slot {
+                slot.in_use.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -1193,6 +1612,43 @@ impl TxnStatusTable {
             ring_mask,
             slabs: slabs.into_boxed_slice(),
         })
+    }
+
+    /// Creates a bounded power-of-two status slab ring for `Clock` (infallible for statically
+    /// valid non-zero power-of-two `slab_len` and `max_slabs`).
+    pub(super) fn new_ring_infallible(slab_len: usize, max_slabs: usize) -> Self {
+        let slab_len = slab_len.max(1);
+        let max_slabs = max_slabs.max(1);
+        let slab_len_u64 = u64::try_from(slab_len).unwrap_or(1);
+        let max_slabs_u64 = u64::try_from(max_slabs).unwrap_or(1);
+        let (slab_shift, slab_mask) = if slab_len_u64.is_power_of_two() {
+            (
+                Some(slab_len_u64.trailing_zeros()),
+                slab_len_u64.saturating_sub(1),
+            )
+        } else {
+            (None, 0)
+        };
+        let ring_mask = if max_slabs_u64.is_power_of_two() {
+            Some(max_slabs_u64.saturating_sub(1))
+        } else {
+            None
+        };
+        let mut slabs = Vec::with_capacity(max_slabs);
+        for ring_idx in 0..max_slabs {
+            let initial_id = u64::try_from(ring_idx).unwrap_or(0);
+            slabs.push(StatusSlab::new(initial_id));
+        }
+        Self {
+            slab_len,
+            slab_len_u64,
+            slab_shift,
+            slab_mask,
+            max_slabs,
+            max_slabs_u64,
+            ring_mask,
+            slabs: slabs.into_boxed_slice(),
+        }
     }
 
     /// Number of transaction status words per slab.

@@ -23,6 +23,7 @@ use super::credit_lease::{CreditLease, HierarchicalBudget};
 use super::memory::Source;
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use crate::sync::Arc;
 use crate::Result;
 use rapidhash::fast::RapidHasher;
 use std::cmp::Ordering;
@@ -572,6 +573,21 @@ where
 {
 }
 
+enum BudgetRef<'a> {
+    Borrowed(&'a HierarchicalBudget),
+    Shared(Arc<HierarchicalBudget>),
+}
+
+impl BudgetRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &HierarchicalBudget {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Shared(b) => b,
+        }
+    }
+}
+
 /// Contiguous, budget-bounded reusable per-worker transaction scratch arena
 /// (`docs/CONCURRENCY_DESIGN.md`, Phase 1 Item 1.5).
 ///
@@ -579,7 +595,7 @@ where
 /// charged capacity bytes even on early error return or arbitrary drop order. Mutating methods
 /// charge capacity growth through a [`CreditLease`] acquired from that same budget.
 pub struct TxnArena<'a> {
-    budget: &'a HierarchicalBudget,
+    budget: BudgetRef<'a>,
     arena_id: u64,
     txn_epoch: u64,
     bytes: Vec<u8>,
@@ -627,6 +643,10 @@ impl fmt::Debug for TxnArena<'_> {
 impl<'a> TxnArena<'a> {
     /// Creates an empty [`TxnArena`] bound to `budget` (zero upfront heap allocations).
     pub fn new(budget: &'a HierarchicalBudget) -> Self {
+        Self::with_budget_ref(BudgetRef::Borrowed(budget))
+    }
+
+    fn with_budget_ref(budget: BudgetRef<'a>) -> Self {
         Self {
             budget,
             arena_id: next_arena_id(),
@@ -655,7 +675,16 @@ impl<'a> TxnArena<'a> {
             last_rollback_steps: 0,
         }
     }
+}
 
+impl TxnArena<'static> {
+    /// Creates an owned `'static` [`TxnArena`] bound to a shared `Arc<HierarchicalBudget>`.
+    pub fn new_shared(budget: Arc<HierarchicalBudget>) -> Self {
+        Self::with_budget_ref(BudgetRef::Shared(budget))
+    }
+}
+
+impl<'a> TxnArena<'a> {
     /// Buffers a `Put(tree, key, value)` mutation inside the arena, updating the RYOW index.
     ///
     /// Charges any required capacity growth to `credit` before allocating; returns
@@ -1797,7 +1826,7 @@ impl Drop for TxnArena<'_> {
             self.read_spans = Vec::new();
             self.ryow_slots = Vec::new();
             self.order_scratch = Vec::new();
-            self.budget.give(bytes);
+            self.budget.as_ref().give(bytes);
         }
     }
 }

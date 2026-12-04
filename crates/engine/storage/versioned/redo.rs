@@ -26,10 +26,11 @@
 //! `body_hash` (`u64` XXH3 over `payload`), `header_hash` (`u64` XXH3 over bytes `0..33`), then
 //! `payload` (`body_len` bytes). Uncompressed `ops_stream` (`raw_len` bytes) starts at byte `0`
 //! with `op_count` concatenated operations: `tree` (`u64`), `kind` (`u8`: `1` put, `2` remove,
-//! `3` made, `4` dropped, `5` ordered), `key_len` (`u32`) + `key`, and for `kind == 1` only
-//! `val_len` (`u32`) + `value`.
+//! `3` made, `4` dropped, `5` ordered, `6` header), `key_len` (`u32`) + `key`, and for `kind == 1`
+//! only `val_len` (`u32`) + `value`.
 
 use super::disk::{Disk, File};
+use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock};
@@ -64,6 +65,7 @@ const KIND_REMOVE: u8 = 2;
 const KIND_MADE: u8 = 3;
 const KIND_DROPPED: u8 = 4;
 const KIND_ORDERED: u8 = 5;
+const KIND_HEADER: u8 = 6;
 
 /// A row change, as a commit's record carries it and recovery replays it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -92,6 +94,10 @@ pub enum Op {
         tree: u64,
         order: Vec<u8>,
     },
+    /// Atomic database header metadata (`schema_cookie`, `user_version`, `application_id`,
+    /// monotonic `pg_next_oid`) encoded as a 28-byte LE CRC32C record on system tree
+    /// [`HEADER_META_TREE`] (`docs/CONCURRENCY_DESIGN.md`, Phase 1 Item 1.5).
+    Header(HeaderMetadata),
 }
 
 /// Zero-allocation borrowed view of one encoded [`Op`] inside a pure `ops_stream`.
@@ -116,6 +122,7 @@ pub enum OpRef<'a> {
         tree: u64,
         order: &'a [u8],
     },
+    Header(HeaderMetadata),
 }
 
 impl OpRef<'_> {
@@ -136,6 +143,7 @@ impl OpRef<'_> {
                 tree,
                 order: order.to_vec(),
             },
+            Self::Header(meta) => Op::Header(meta),
         }
     }
 }
@@ -177,6 +185,13 @@ pub fn remove_encoded_len(key_len: usize) -> Result<usize> {
     MIN_OP_BYTES.checked_add(key_len).ok_or(LimboError::TooBig)
 }
 
+/// Exact encoded byte length of a `Header` op inside `ops_stream` (`13 + 28 = 41` bytes).
+#[inline]
+#[must_use]
+pub const fn header_encoded_len() -> usize {
+    MIN_OP_BYTES + HeaderMetadata::ENCODED_LEN
+}
+
 /// Exact encoded byte length of `op` inside `ops_stream`.
 pub fn op_encoded_len(op: &Op) -> Result<usize> {
     match op {
@@ -184,6 +199,7 @@ pub fn op_encoded_len(op: &Op) -> Result<usize> {
         Op::Remove { key, .. } => remove_encoded_len(key.len()),
         Op::Made { .. } | Op::Dropped { .. } => Ok(MIN_OP_BYTES),
         Op::Ordered { order, .. } => remove_encoded_len(order.len()),
+        Op::Header(_) => Ok(header_encoded_len()),
     }
 }
 
@@ -207,6 +223,17 @@ pub fn encode_remove_into(out: &mut Vec<u8>, tree: u64, key: &[u8]) -> Result<()
     out.push(KIND_REMOVE);
     out.extend_from_slice(&klen.to_le_bytes());
     out.extend_from_slice(key);
+    Ok(())
+}
+
+/// Appends one encoded `Header` op (28-byte LE CRC32C record on [`HEADER_META_TREE`]) to `out`.
+pub fn encode_header_into(out: &mut Vec<u8>, meta: HeaderMetadata) -> Result<()> {
+    let encoded = meta.encode();
+    let len_u32 = u32::try_from(encoded.len()).map_err(|_| LimboError::TooBig)?;
+    out.extend_from_slice(&HEADER_META_TREE.to_le_bytes());
+    out.push(KIND_HEADER);
+    out.extend_from_slice(&len_u32.to_le_bytes());
+    out.extend_from_slice(&encoded);
     Ok(())
 }
 
@@ -235,6 +262,7 @@ pub fn encode_op_into(out: &mut Vec<u8>, op: &Op) -> Result<()> {
             out.extend_from_slice(order);
             Ok(())
         }
+        Op::Header(meta) => encode_header_into(out, *meta),
     }
 }
 
@@ -341,6 +369,7 @@ fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
         KIND_MADE if key.is_empty() => Ok(OpRef::Made { tree }),
         KIND_DROPPED if key.is_empty() => Ok(OpRef::Dropped { tree }),
         KIND_ORDERED => Ok(OpRef::Ordered { tree, order: key }),
+        KIND_HEADER if tree == HEADER_META_TREE => Ok(OpRef::Header(HeaderMetadata::decode(key)?)),
         _ => Err(bad()),
     }
 }

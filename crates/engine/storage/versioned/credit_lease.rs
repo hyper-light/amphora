@@ -13,9 +13,10 @@
 //! [`LimboError::MemoryBudget`], preserving `sum(in_use + available + parked) == global_used <= global_limit`
 //! to the exact byte at every instruction.
 
-use super::memory::Source;
+use super::memory::{self, Source};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::Arc;
 use crate::Result;
 use std::fmt;
 
@@ -62,6 +63,7 @@ impl PaddedAtomicU64 {
 pub struct CreditSlot {
     occupied: AtomicBool,
     active_flag: AtomicBool,
+    local_available: AtomicU64,
     idle_available: AtomicU64,
     reclaim_epoch: AtomicU64,
 }
@@ -71,6 +73,7 @@ impl CreditSlot {
         Self {
             occupied: AtomicBool::new(false),
             active_flag: AtomicBool::new(false),
+            local_available: AtomicU64::new(0),
             idle_available: AtomicU64::new(0),
             reclaim_epoch: AtomicU64::new(0),
         }
@@ -105,6 +108,21 @@ enum LeaseState {
     Idle,
 }
 
+enum BudgetHandle<'a> {
+    Borrowed(&'a HierarchicalBudget),
+    Shared(Arc<HierarchicalBudget>),
+}
+
+impl BudgetHandle<'_> {
+    #[inline]
+    fn as_ref(&self) -> &HierarchicalBudget {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Shared(b) => b,
+        }
+    }
+}
+
 #[derive(Default)]
 struct AcquireCounters {
     global_cas_ops: u64,
@@ -121,6 +139,7 @@ pub struct HierarchicalBudget {
     global_used: PaddedAtomicU64,
     global_reclaim_epoch: PaddedAtomicU64,
     global_limit: u64,
+    upstream: Option<Arc<dyn Source>>,
     slots: Box<[CreditSlot]>,
 }
 
@@ -146,6 +165,23 @@ impl HierarchicalBudget {
             global_used: PaddedAtomicU64::new(0),
             global_reclaim_epoch: PaddedAtomicU64::new(0),
             global_limit,
+            upstream: None,
+            slots,
+        }
+    }
+
+    /// Creates a budget drawing coarse credit refills from an upstream [`Source`] with
+    /// `max_workers` bounded credit slots.
+    pub fn with_source(source: Arc<dyn Source>, max_workers: usize) -> Self {
+        let slots = (0..max_workers)
+            .map(|_| CreditSlot::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            global_used: PaddedAtomicU64::new(0),
+            global_reclaim_epoch: PaddedAtomicU64::new(0),
+            global_limit: u64::MAX,
+            upstream: Some(source),
             slots,
         }
     }
@@ -158,9 +194,7 @@ impl HierarchicalBudget {
         Self::new(global_limit, workers)
     }
 
-    /// Acquires an exclusive [`CreditLease`] bound to a free slot, or returns [`LimboError::Busy`]
-    /// if all `max_workers` slots are currently occupied.
-    pub fn acquire_lease(&self) -> Result<CreditLease<'_>> {
+    fn claim_slot_index(&self) -> Result<usize> {
         let len = self.slots.len();
         if len == 0 {
             return Err(LimboError::Busy);
@@ -178,26 +212,64 @@ impl HierarchicalBudget {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                slot.local_available.store(0, Ordering::Release);
                 slot.active_flag.store(true, Ordering::Release);
-                return Ok(CreditLease {
-                    budget: self,
-                    slot,
-                    slot_idx: idx,
-                    state: LeaseState::Active { available: 0 },
-                    ewma_txn_bytes: 0,
-                    global_cas_ops: 0,
-                    reclaim_cas_ops: 0,
-                    global_return_ops: 0,
-                    reclaimed_bytes: 0,
-                });
+                return Ok(idx);
             }
         }
         Err(LimboError::Busy)
     }
 
+    /// Acquires an exclusive [`CreditLease`] bound to a free slot, or returns [`LimboError::Busy`]
+    /// if all `max_workers` slots are currently occupied.
+    pub fn acquire_lease(&self) -> Result<CreditLease<'_>> {
+        let slot_idx = self.claim_slot_index()?;
+        Ok(CreditLease {
+            budget: BudgetHandle::Borrowed(self),
+            slot_idx,
+            state: LeaseState::Active { available: 0 },
+            ewma_txn_bytes: 0,
+            global_cas_ops: 0,
+            reclaim_cas_ops: 0,
+            global_return_ops: 0,
+            reclaimed_bytes: 0,
+        })
+    }
+
+    /// Acquires an owned `'static` [`CreditLease`] holding an [`Arc`] clone of this budget,
+    /// returning [`LimboError::Busy`] if all `max_workers` slots are currently occupied.
+    pub fn acquire_lease_shared(self: &Arc<Self>) -> Result<CreditLease<'static>> {
+        let slot_idx = self.claim_slot_index()?;
+        Ok(CreditLease {
+            budget: BudgetHandle::Shared(Arc::clone(self)),
+            slot_idx,
+            state: LeaseState::Active { available: 0 },
+            ewma_txn_bytes: 0,
+            global_cas_ops: 0,
+            reclaim_cas_ops: 0,
+            global_return_ops: 0,
+            reclaimed_bytes: 0,
+        })
+    }
+
     /// Current globally accounted bytes (`sum(in_use + local_available + idle_available)`).
     pub fn global_used(&self) -> u64 {
         self.global_used.0.load(Ordering::Acquire)
+    }
+
+    /// Live bytes actively in use (`global_used - sum(cached_available)`), excluding unused
+    /// per-worker local and parked credit caches.
+    pub fn live_used(&self) -> u64 {
+        let used = self.global_used.0.load(Ordering::Acquire);
+        let cached = self.slots.iter().fold(0u64, |sum, slot| {
+            let slot_cached = if slot.active_flag.load(Ordering::Acquire) {
+                slot.local_available.load(Ordering::Acquire)
+            } else {
+                slot.idle_available.load(Ordering::Acquire)
+            };
+            sum.saturating_add(slot_cached)
+        });
+        used.saturating_sub(cached)
     }
 
     /// Hard upper bound in bytes that `global_used` never exceeds.
@@ -238,6 +310,10 @@ impl HierarchicalBudget {
         reclaimed
     }
 
+    fn has_upstream_waiters(&self) -> bool {
+        self.upstream.is_some() && memory::has_waiters()
+    }
+
     fn budget_full(&self, what: &'static str, asked: u64, held: u64) -> LimboError {
         LimboError::MemoryBudget(Box::new(crate::BudgetFull {
             what,
@@ -260,9 +336,12 @@ impl HierarchicalBudget {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => break,
                 Err(observed) => cur = observed,
             }
+        }
+        if let Some(ref upstream) = self.upstream {
+            upstream.give(bytes);
         }
     }
 
@@ -321,6 +400,16 @@ impl HierarchicalBudget {
     ) -> Result<u64> {
         if deficit == 0 {
             return Ok(0);
+        }
+        if let Some(ref upstream) = self.upstream {
+            return self.acquire_credit_upstream(
+                upstream.as_ref(),
+                what,
+                deficit,
+                target,
+                exclude_slot,
+                counters,
+            );
         }
         if asked > self.global_limit || deficit > self.global_limit {
             return Err(self.budget_full(what, asked, self.global_used()));
@@ -393,6 +482,95 @@ impl HierarchicalBudget {
             return Err(self.budget_full(what, asked, held));
         }
     }
+
+    fn acquire_credit_upstream(
+        &self,
+        upstream: &dyn Source,
+        what: &'static str,
+        deficit: u64,
+        target: u64,
+        exclude_slot: Option<usize>,
+        counters: &mut AcquireCounters,
+    ) -> Result<u64> {
+        let target = target.max(deficit);
+        let mut stolen_acc = 0u64;
+
+        loop {
+            let rem_deficit = deficit.saturating_sub(stolen_acc);
+            if rem_deficit == 0 {
+                counters.reclaimed_bytes = counters.reclaimed_bytes.saturating_add(stolen_acc);
+                return Ok(stolen_acc);
+            }
+            let rem_target = if stolen_acc > 0 || memory::has_waiters() {
+                rem_deficit
+            } else {
+                target.max(rem_deficit)
+            };
+
+            counters.global_cas_ops = counters.global_cas_ops.saturating_add(1);
+            match upstream.take(what, rem_target) {
+                Ok(()) => {
+                    self.global_used.0.fetch_add(rem_target, Ordering::AcqRel);
+                    let Some(total_granted) = stolen_acc.checked_add(rem_target) else {
+                        self.return_global(stolen_acc);
+                        self.return_global(rem_target);
+                        return Err(LimboError::IntegerOverflow);
+                    };
+                    counters.reclaimed_bytes = counters.reclaimed_bytes.saturating_add(stolen_acc);
+                    return Ok(total_granted);
+                }
+                Err(LimboError::MemoryBudget(err)) => {
+                    let (stolen_now, slot_cas_ops) =
+                        self.steal_from_idle_slots(rem_deficit, exclude_slot);
+                    counters.reclaim_cas_ops =
+                        counters.reclaim_cas_ops.saturating_add(slot_cas_ops);
+                    if stolen_now > 0 {
+                        self.global_reclaim_epoch.0.fetch_add(1, Ordering::Release);
+                        let Some(next_stolen) = stolen_acc.checked_add(stolen_now) else {
+                            self.return_global(stolen_acc);
+                            self.return_global(stolen_now);
+                            return Err(LimboError::IntegerOverflow);
+                        };
+                        stolen_acc = next_stolen;
+                        continue;
+                    }
+                    if rem_target > rem_deficit {
+                        counters.global_cas_ops = counters.global_cas_ops.saturating_add(1);
+                        match upstream.take(what, rem_deficit) {
+                            Ok(()) => {
+                                self.global_used.0.fetch_add(rem_deficit, Ordering::AcqRel);
+                                let Some(total_granted) = stolen_acc.checked_add(rem_deficit)
+                                else {
+                                    self.return_global(stolen_acc);
+                                    self.return_global(rem_deficit);
+                                    return Err(LimboError::IntegerOverflow);
+                                };
+                                counters.reclaimed_bytes =
+                                    counters.reclaimed_bytes.saturating_add(stolen_acc);
+                                return Ok(total_granted);
+                            }
+                            Err(e2) => {
+                                if stolen_acc > 0 {
+                                    self.return_global(stolen_acc);
+                                }
+                                return Err(e2);
+                            }
+                        }
+                    }
+                    if stolen_acc > 0 {
+                        self.return_global(stolen_acc);
+                    }
+                    return Err(LimboError::MemoryBudget(err));
+                }
+                Err(other) => {
+                    if stolen_acc > 0 {
+                        self.return_global(stolen_acc);
+                    }
+                    return Err(other);
+                }
+            }
+        }
+    }
 }
 
 impl Source for HierarchicalBudget {
@@ -407,7 +585,10 @@ impl Source for HierarchicalBudget {
     }
 
     fn room(&self) -> Result<u64> {
-        Ok(self.global_limit.saturating_sub(self.global_used()))
+        match &self.upstream {
+            Some(upstream) => upstream.room(),
+            None => Ok(self.global_limit.saturating_sub(self.global_used())),
+        }
     }
 
     fn reclaims_on_refusal(&self) -> bool {
@@ -450,12 +631,11 @@ fn try_steal_slot(slot: &CreditSlot, max_bytes: u64) -> (u64, u64) {
 
 /// Per-worker lock-free memory credit lease (`docs/CONCURRENCY_DESIGN.md`, Phase 1 Item 1.2).
 ///
-/// Steady-state [`CreditLease::reserve`] and [`CreditLease::release`] execute with zero atomics
-/// and zero locks. Dropping the lease returns 100% of remaining cached and parked credit back to
-/// the parent [`HierarchicalBudget`].
+/// Steady-state [`CreditLease::reserve`] and [`CreditLease::release`] execute with zero global
+/// atomics and zero locks. Dropping the lease returns 100% of remaining cached and parked credit
+/// back to the parent [`HierarchicalBudget`].
 pub struct CreditLease<'a> {
-    budget: &'a HierarchicalBudget,
-    slot: &'a CreditSlot,
+    budget: BudgetHandle<'a>,
     slot_idx: usize,
     state: LeaseState,
     ewma_txn_bytes: u64,
@@ -480,15 +660,34 @@ impl fmt::Debug for CreditLease<'_> {
 }
 
 impl CreditLease<'_> {
+    #[inline]
+    fn budget(&self) -> &HierarchicalBudget {
+        self.budget.as_ref()
+    }
+
+    #[inline]
+    fn slot(&self) -> Option<&CreditSlot> {
+        self.budget().slots.get(self.slot_idx)
+    }
+
+    #[inline]
+    fn publish_local_available(&self, available: u64) {
+        if let Some(slot) = self.slot() {
+            slot.local_available.store(available, Ordering::Release);
+        }
+    }
+
     /// Reserves `bytes` for `what`.
     ///
-    /// Executes zero atomics and zero locks when active with `bytes <= available`. Refusal via
-    /// [`LimboError::MemoryBudget`] leaves the caller's available balance unchanged.
+    /// Executes zero global atomics and zero locks when active with `bytes <= available`. Refusal
+    /// via [`LimboError::MemoryBudget`] leaves the caller's available balance unchanged.
     #[inline]
     pub fn reserve(&mut self, what: &'static str, bytes: u64) -> Result<()> {
         if let LeaseState::Active { available } = &mut self.state {
             if bytes <= *available {
-                *available = available.saturating_sub(bytes);
+                let next = available.saturating_sub(bytes);
+                *available = next;
+                self.publish_local_available(next);
                 return Ok(());
             }
         }
@@ -506,7 +705,9 @@ impl CreditLease<'_> {
         let avail_before = match &mut self.state {
             LeaseState::Active { available } => {
                 if bytes <= *available {
-                    *available = available.saturating_sub(bytes);
+                    let next = available.saturating_sub(bytes);
+                    *available = next;
+                    self.publish_local_available(next);
                     return Ok(());
                 }
                 *available
@@ -518,7 +719,7 @@ impl CreditLease<'_> {
         };
         let target = deficit.max(self.ewma_txn_bytes.saturating_mul(TARGET_MULTIPLIER));
         let mut counters = AcquireCounters::default();
-        let res = self.budget.acquire_credit(
+        let res = self.budget().acquire_credit(
             what,
             bytes,
             deficit,
@@ -538,27 +739,38 @@ impl CreditLease<'_> {
         self.state = LeaseState::Active {
             available: new_available,
         };
+        self.publish_local_available(new_available);
         Ok(())
     }
 
     /// Returns `bytes` of released memory to this lease.
     ///
-    /// While active within `<= 4× ewma_txn_bytes`, executes zero atomics. Past `4× ewma_txn_bytes`,
-    /// contracts excess credit down to `2× ewma_txn_bytes` (CLRS §17.4). While parked, returns
-    /// directly to `global_used`.
+    /// While active within `<= 4× ewma_txn_bytes` (and without parked process-budget waiters),
+    /// executes zero global atomics. Past `4× ewma_txn_bytes`, contracts excess credit down to
+    /// `2× ewma_txn_bytes` (CLRS §17.4). While parked, returns directly to `global_used`.
     #[inline]
     pub fn release(&mut self, bytes: u64) {
         if bytes == 0 {
             return;
         }
+        let has_waiters = self.budget().has_upstream_waiters();
         match &mut self.state {
             LeaseState::Active { available } => {
-                *available = available.saturating_add(bytes);
+                if has_waiters {
+                    let give_back = available.saturating_add(bytes);
+                    *available = 0;
+                    self.publish_local_available(0);
+                    self.contract_slow(give_back);
+                    return;
+                }
+                let next = available.saturating_add(bytes);
+                *available = next;
+                self.publish_local_available(next);
                 self.maybe_contract();
             }
             LeaseState::Idle => {
                 self.global_return_ops = self.global_return_ops.saturating_add(1);
-                self.budget.return_global(bytes);
+                self.budget().return_global(bytes);
             }
         }
     }
@@ -599,10 +811,13 @@ impl CreditLease<'_> {
             LeaseState::Idle => return,
         };
         self.state = LeaseState::Idle;
-        if avail > 0 {
-            self.slot.idle_available.fetch_add(avail, Ordering::AcqRel);
+        if let Some(slot) = self.slot() {
+            if avail > 0 {
+                slot.idle_available.fetch_add(avail, Ordering::AcqRel);
+            }
+            slot.active_flag.store(false, Ordering::Release);
+            slot.local_available.store(0, Ordering::Release);
         }
-        self.slot.active_flag.store(false, Ordering::Release);
     }
 
     /// Transitions a parked lease back to active, atomically claiming any un-reclaimed credit from
@@ -612,8 +827,14 @@ impl CreditLease<'_> {
         match self.state {
             LeaseState::Active { available } => available,
             LeaseState::Idle => {
-                self.slot.active_flag.store(true, Ordering::Release);
-                let kept = self.slot.idle_available.swap(0, Ordering::AcqRel);
+                let kept = if let Some(slot) = self.slot() {
+                    slot.active_flag.store(true, Ordering::Release);
+                    let kept = slot.idle_available.swap(0, Ordering::AcqRel);
+                    slot.local_available.store(kept, Ordering::Release);
+                    kept
+                } else {
+                    0
+                };
                 self.state = LeaseState::Active { available: kept };
                 kept
             }
@@ -629,7 +850,7 @@ impl CreditLease<'_> {
     pub fn available(&self) -> u64 {
         match self.state {
             LeaseState::Active { available } => available,
-            LeaseState::Idle => self.slot.idle_available(),
+            LeaseState::Idle => self.slot().map_or(0, CreditSlot::idle_available),
         }
     }
 
@@ -645,7 +866,7 @@ impl CreditLease<'_> {
 
     /// Monotonic count of peer credit reclamations executed against this lease's slot.
     pub fn slot_reclaim_epoch(&self) -> u64 {
-        self.slot.reclaim_epoch()
+        self.slot().map_or(0, CreditSlot::reclaim_epoch)
     }
 
     /// Total `global_used` CAS attempts executed by this lease across slow-path refills.
@@ -685,6 +906,7 @@ impl CreditLease<'_> {
                 let target = self.ewma_txn_bytes.saturating_mul(TARGET_MULTIPLIER);
                 let give_back = available.saturating_sub(target);
                 *available = target;
+                self.publish_local_available(target);
                 self.contract_slow(give_back);
             }
         }
@@ -693,7 +915,7 @@ impl CreditLease<'_> {
     #[cold]
     fn contract_slow(&mut self, give_back: u64) {
         self.global_return_ops = self.global_return_ops.saturating_add(1);
-        self.budget.return_global(give_back);
+        self.budget().return_global(give_back);
     }
 }
 
@@ -704,13 +926,18 @@ impl Drop for CreditLease<'_> {
             LeaseState::Idle => 0,
         };
         self.state = LeaseState::Idle;
-        self.slot.active_flag.store(true, Ordering::Release);
-        let parked_avail = self.slot.idle_available.swap(0, Ordering::AcqRel);
-        let total_return = local_avail.saturating_add(parked_avail);
-        if total_return > 0 {
-            self.budget.return_global(total_return);
+        if let Some(slot) = self.slot() {
+            slot.active_flag.store(true, Ordering::Release);
+            slot.local_available.store(0, Ordering::Release);
+            let parked_avail = slot.idle_available.swap(0, Ordering::AcqRel);
+            let total_return = local_avail.saturating_add(parked_avail);
+            if total_return > 0 {
+                self.budget().return_global(total_return);
+            }
+            slot.active_flag.store(false, Ordering::Release);
+            slot.occupied.store(false, Ordering::Release);
+        } else if local_avail > 0 {
+            self.budget().return_global(local_avail);
         }
-        self.slot.active_flag.store(false, Ordering::Release);
-        self.slot.occupied.store(false, Ordering::Release);
     }
 }

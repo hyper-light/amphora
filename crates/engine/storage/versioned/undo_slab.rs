@@ -18,6 +18,7 @@ use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::sync::{Arc, OnceLock, RwLock};
 use crate::Result;
+use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::size_of;
@@ -1705,6 +1706,373 @@ impl UndoSlabBank {
     }
 }
 
+/// Per-head specification passed into [`UndoSlabBank::compact_for_per_head_snapshots`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerHeadCompaction {
+    /// Current undo chain head handle; updated in place with the compacted/pruned handle.
+    pub head: VersionHandle,
+    /// Commit timestamp of the leaf cell (or graveyard tombstone), or `None` when the leaf cell
+    /// is owned by an open/aborted transaction (so the newest undo record must stay for restore).
+    pub cell_ts: Option<u64>,
+    /// Output count of live undo records remaining on this head after pruning/compaction.
+    pub kept_count: usize,
+}
+
+impl UndoSlabBank {
+    /// Per-head Steam interval compaction (`Head::prune` semantics): prunes undo records no open
+    /// snapshot needs given each head's own `cell_ts`, drops unreferenced segments FIRST (zero
+    /// temporary headroom required), and compacts surviving fragmented/gapped chains into sealed
+    /// segments when memory budget permits.
+    pub fn compact_for_per_head_snapshots(
+        &mut self,
+        open_snaps: &[u64],
+        visible: u64,
+        specs: &mut [PerHeadCompaction],
+    ) -> Result<CompactionStats> {
+        let mut snaps = Vec::new();
+        snaps
+            .try_reserve_exact(open_snaps.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        snaps.extend_from_slice(open_snaps);
+        snaps.sort_unstable();
+        snaps.dedup();
+
+        let pre_total_records = self.total_records.load(Ordering::Acquire);
+        let mut planned_chains: Vec<(u16, Vec<PlannedRecord>)> = Vec::new();
+        planned_chains
+            .try_reserve_exact(specs.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut exact_suffix_flags: Vec<bool> = Vec::new();
+        exact_suffix_flags
+            .try_reserve_exact(specs.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut orig_lens: Vec<usize> = Vec::new();
+        orig_lens
+            .try_reserve_exact(specs.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut referenced_segments: FxHashSet<(usize, u32)> = FxHashSet::default();
+        let mut total_kept = 0u64;
+        let mut any_non_suffix = false;
+
+        for spec in specs.iter_mut() {
+            if spec.head.is_none() {
+                spec.kept_count = 0;
+                planned_chains.push((0, Vec::new()));
+                exact_suffix_flags.push(true);
+                orig_lens.push(0);
+                continue;
+            }
+            let (worker_usize, _, _) = spec
+                .head
+                .unpack()
+                .ok_or_else(|| corrupt("invalid head handle during per-head compaction"))?;
+            let worker_id = u16::try_from(worker_usize)
+                .map_err(|_| corrupt("head worker_id exceeds u16 during compaction"))?;
+            if worker_usize >= self.workers.len() {
+                return Err(corrupt("head worker_id out of range during compaction"));
+            }
+
+            let (chain, kept, is_suffix) =
+                self.plan_chain_with_cell_ts(spec.head, spec.cell_ts, &snaps, visible)?;
+            let orig_len = chain.len();
+            let kept_len = kept.len();
+            let kept_u64 = u64::try_from(kept_len).map_err(|_| LimboError::IntegerOverflow)?;
+            total_kept = total_kept
+                .checked_add(kept_u64)
+                .ok_or(LimboError::IntegerOverflow)?;
+
+            if is_suffix {
+                spec.head = kept.first().map_or(VersionHandle::NONE, |r| r.src_handle);
+                for rec in &kept {
+                    if let Some((w, seg, _)) = rec.src_handle.unpack() {
+                        if let Ok(seg_u32) = u32::try_from(seg) {
+                            referenced_segments.insert((w, seg_u32));
+                        }
+                    }
+                }
+            } else {
+                any_non_suffix = true;
+                for handle in &chain {
+                    if let Some((w, seg, _)) = handle.unpack() {
+                        if let Ok(seg_u32) = u32::try_from(seg) {
+                            referenced_segments.insert((w, seg_u32));
+                        }
+                    }
+                }
+            }
+            spec.kept_count = kept_len;
+            planned_chains.push((worker_id, kept));
+            exact_suffix_flags.push(is_suffix);
+            orig_lens.push(orig_len);
+        }
+
+        // Phase 1 (zero headroom required): drop every segment no longer referenced by any live
+        // head or graveyard handle BEFORE attempting any compacted copy allocation.
+        let (mut segments_reclaimed, mut bytes_reclaimed) =
+            self.drop_unreferenced_segments(&referenced_segments);
+
+        if total_kept == 0 {
+            return Ok(CompactionStats {
+                segments_reclaimed,
+                bytes_reclaimed,
+                records_kept: 0,
+                records_dropped: pre_total_records,
+                compacted_segments: 0,
+            });
+        }
+
+        let live_after_phase1 = self.total_records.load(Ordering::Acquire);
+        let needs_copy = any_non_suffix || live_after_phase1 > total_kept;
+        if !needs_copy {
+            for lane in self.workers.iter() {
+                let active_id = lane
+                    .active_segment_id
+                    .swap(NO_ACTIVE_SEGMENT, Ordering::AcqRel);
+                if active_id != NO_ACTIVE_SEGMENT {
+                    if let Some(seg) = lane.get_segment(active_id) {
+                        seg.seal();
+                    }
+                }
+            }
+            return Ok(CompactionStats {
+                segments_reclaimed,
+                bytes_reclaimed,
+                records_kept: total_kept,
+                records_dropped: pre_total_records.saturating_sub(total_kept),
+                compacted_segments: 0,
+            });
+        }
+
+        let mut old_ranges: Vec<(u32, u32)> = Vec::new();
+        old_ranges
+            .try_reserve_exact(self.workers.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for lane in self.workers.iter() {
+            old_ranges.push((
+                lane.first_live_segment.load(Ordering::Acquire),
+                lane.next_segment_id.load(Ordering::Acquire),
+            ));
+        }
+
+        let (chunk_plans, new_heads, total_new_bytes) =
+            self.build_compaction_chunks(&planned_chains, &old_ranges)?;
+
+        for plan in &chunk_plans {
+            let lane = self
+                .workers
+                .get(usize::from(plan.worker_id))
+                .ok_or_else(|| corrupt("compacted worker lane missing"))?;
+            let _ = lane.ensure_slot(plan.seg_id)?;
+        }
+
+        match self
+            .budget
+            .take("undo slab compacted segments", total_new_bytes)
+        {
+            Ok(()) => {}
+            Err(LimboError::MemoryBudget(_)) => {
+                // Zero temporary headroom for fragment compaction copy right now: every
+                // unreferenced segment from Phase 1 is already reclaimed and every spec handle
+                // remains 100% valid. Restore accurate physical chain length for any non-suffix
+                // spec whose middle records were not yet rewritten.
+                for ((spec, &is_suffix), &orig_len) in specs
+                    .iter_mut()
+                    .zip(exact_suffix_flags.iter())
+                    .zip(orig_lens.iter())
+                {
+                    if !is_suffix {
+                        spec.kept_count = orig_len;
+                    }
+                }
+                let remaining = self.total_records.load(Ordering::Acquire);
+                return Ok(CompactionStats {
+                    segments_reclaimed,
+                    bytes_reclaimed,
+                    records_kept: remaining,
+                    records_dropped: pre_total_records.saturating_sub(remaining),
+                    compacted_segments: 0,
+                });
+            }
+            Err(other) => return Err(other),
+        }
+
+        let materialized = match self.materialize_compacted_chunks(&chunk_plans) {
+            Ok(chunks) => chunks,
+            Err(e) => {
+                self.budget.give(total_new_bytes);
+                return Err(e);
+            }
+        };
+
+        let compacted_segments = materialized.len();
+        for (worker_id, seg_id, segment) in materialized {
+            let lane = self
+                .workers
+                .get(usize::from(worker_id))
+                .ok_or_else(|| corrupt("compacted worker lane missing"))?;
+            let slot = lane.ensure_slot(seg_id)?;
+            if slot.set(segment).is_err() {
+                return Err(corrupt("compacted segment slot collision"));
+            }
+            let next_after = seg_id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            lane.next_segment_id.fetch_max(next_after, Ordering::AcqRel);
+            self.live_segments.fetch_add(1, Ordering::AcqRel);
+        }
+        self.total_records.fetch_add(total_kept, Ordering::AcqRel);
+
+        for (spec, &new_head) in specs.iter_mut().zip(new_heads.iter()) {
+            spec.head = new_head;
+        }
+        let (phase2_segs, phase2_bytes) = self.drop_segment_ranges(&old_ranges);
+        segments_reclaimed = segments_reclaimed.saturating_add(phase2_segs);
+        bytes_reclaimed = bytes_reclaimed.saturating_add(phase2_bytes);
+
+        Ok(CompactionStats {
+            segments_reclaimed,
+            bytes_reclaimed,
+            records_kept: total_kept,
+            records_dropped: pre_total_records.saturating_sub(total_kept),
+            compacted_segments,
+        })
+    }
+
+    fn plan_chain_with_cell_ts(
+        &self,
+        head: VersionHandle,
+        cell_ts: Option<u64>,
+        sorted_snaps: &[u64],
+        visible: u64,
+    ) -> Result<(Vec<VersionHandle>, Vec<PlannedRecord>, bool)> {
+        let max_steps = self.total_records.load(Ordering::Acquire);
+        let mut steps = 0u64;
+        let mut cur = head;
+        let mut prev_seen_ts = u64::MAX;
+        let mut all_handles: Vec<VersionHandle> = Vec::new();
+        let mut all_records: Vec<PlannedRecord> = Vec::new();
+
+        while cur.is_some() {
+            if steps >= max_steps {
+                return Err(corrupt("undo version chain cycle detected"));
+            }
+            let delta = self.get(cur)?;
+            if steps > 0 && delta.commit_ts > prev_seen_ts {
+                return Err(corrupt("non-monotonic commit_ts in undo version chain"));
+            }
+            if delta.prev == cur {
+                return Err(corrupt("self-referential handle in undo version chain"));
+            }
+            let payload_len_u32 =
+                u32::try_from(delta.payload.len()).map_err(|_| LimboError::TooBig)?;
+            all_handles
+                .try_reserve(1)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            all_records
+                .try_reserve(1)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            all_handles.push(cur);
+            all_records.push(PlannedRecord {
+                src_handle: cur,
+                commit_ts: delta.commit_ts,
+                flags: delta.flags,
+                payload_len_u32,
+            });
+            prev_seen_ts = delta.commit_ts;
+            cur = delta.prev;
+            steps = steps.saturating_add(1);
+        }
+
+        let mut keep: Vec<bool> = Vec::new();
+        keep.try_reserve_exact(all_records.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for rec in &all_records {
+            keep.push(rec.commit_ts > visible);
+        }
+
+        let mut mark = |at: u64| {
+            if cell_ts.is_some_and(|c| c <= at) {
+                return;
+            }
+            if let Some(pos) = all_records.iter().position(|r| r.commit_ts <= at) {
+                if let Some(slot) = keep.get_mut(pos) {
+                    *slot = true;
+                }
+            }
+        };
+        for &at in sorted_snaps {
+            mark(at);
+        }
+        mark(visible);
+        if cell_ts.is_none() {
+            if let Some(first) = keep.first_mut() {
+                *first = true;
+            }
+        }
+
+        let mut kept: Vec<PlannedRecord> = Vec::new();
+        let mut first_kept: Option<usize> = None;
+        let mut is_suffix = true;
+        for (idx, (rec, &stay)) in all_records.into_iter().zip(keep.iter()).enumerate() {
+            if stay {
+                if first_kept.is_none() {
+                    first_kept = Some(idx);
+                }
+                kept.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+                kept.push(rec);
+            } else if first_kept.is_some() {
+                is_suffix = false;
+            }
+        }
+
+        Ok((all_handles, kept, is_suffix))
+    }
+
+    fn drop_unreferenced_segments(&mut self, referenced: &FxHashSet<(usize, u32)>) -> (usize, u64) {
+        let mut segments_reclaimed = 0usize;
+        let mut bytes_reclaimed = 0u64;
+
+        for (w_idx, lane) in self.workers.iter_mut().enumerate() {
+            let first = lane.first_live_segment.load(Ordering::Acquire);
+            let next = lane.next_segment_id.load(Ordering::Acquire);
+            let active = lane.active_segment_id.load(Ordering::Acquire);
+            let mut new_first = first;
+            let mut advancing_prefix = true;
+
+            let mut seg_id = first;
+            while seg_id < next {
+                if !referenced.contains(&(w_idx, seg_id)) {
+                    if let Some(seg) = lane.take_segment(seg_id) {
+                        let cap = seg.capacity_bytes();
+                        let recs = u64::from(seg.record_count.load(Ordering::Acquire));
+                        drop(seg);
+                        self.budget.give(cap);
+                        self.live_segments.fetch_sub(1, Ordering::AcqRel);
+                        self.total_records.fetch_sub(recs, Ordering::AcqRel);
+                        segments_reclaimed = segments_reclaimed.saturating_add(1);
+                        bytes_reclaimed = bytes_reclaimed.saturating_add(cap);
+                    }
+                    if seg_id == active {
+                        lane.active_segment_id
+                            .store(NO_ACTIVE_SEGMENT, Ordering::Release);
+                    }
+                    if advancing_prefix {
+                        new_first = seg_id.saturating_add(1);
+                    }
+                } else if lane.get_segment(seg_id).is_none() {
+                    if advancing_prefix {
+                        new_first = seg_id.saturating_add(1);
+                    }
+                } else {
+                    advancing_prefix = false;
+                }
+                seg_id = seg_id.saturating_add(1);
+            }
+            lane.first_live_segment.store(new_first, Ordering::Release);
+        }
+
+        (segments_reclaimed, bytes_reclaimed)
+    }
+}
+
 struct PlannedRecord {
     src_handle: VersionHandle,
     commit_ts: u64,
@@ -2209,6 +2577,37 @@ impl GraveyardIndex {
         self.budget.give(stats.bytes_reclaimed);
         self.graveyard_max_ts.store(new_max_ts, Ordering::Release);
         stats
+    }
+
+    /// Appends every tombstone's `(delete_ts, prev_handle)` into `out` in the exact deterministic
+    /// traversal order used by [`GraveyardIndex::rewrite_handles`], allowing atomic compaction
+    /// alongside live table version heads.
+    pub fn collect_entries_for_compaction(&self, out: &mut Vec<PerHeadCompaction>) -> Result<()> {
+        let inner = self.inner.read();
+        for tombstones in inner.entries.values() {
+            match tombstones {
+                KeyTombstones::One(entry) => {
+                    out.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+                    out.push(PerHeadCompaction {
+                        head: entry.prev_handle,
+                        cell_ts: Some(entry.delete_ts),
+                        kept_count: 0,
+                    });
+                }
+                KeyTombstones::Many(vec) => {
+                    out.try_reserve(vec.len())
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                    for entry in vec {
+                        out.push(PerHeadCompaction {
+                            head: entry.prev_handle,
+                            cell_ts: Some(entry.delete_ts),
+                            kept_count: 0,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rewrites every stored `prev_handle` using `rewrite`, keeping graveyard tombstones

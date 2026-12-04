@@ -43,12 +43,21 @@
 //! a cycle.
 
 use super::blink::{Cell, Change, Descender, Tree};
+use super::credit_lease::{CreditLease, HierarchicalBudget};
+use super::epoch_slots::{
+    EpochGuard, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED, STATUS_OPEN,
+};
 use super::memory::{self, ReclaimGuard, Source};
 use super::page::{self, Flags};
 use super::pool::Pool;
 use super::redo::{self, Op, OpIter, OpRef};
+use super::txn_arena::{BufferedLookup, HeaderMetadata, SavepointMark, TxnArena, WriteKind};
+use super::undo_slab::{
+    default_segment_bytes, GraveyardEntry, GraveyardIndex, PerHeadCompaction, UndoSlabBank,
+    VersionHandle, RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES, UNDO_FLAG_REMOVED,
+};
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::{self, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -60,7 +69,7 @@ use std::task::Waker;
 /// Ids at or above this name a transaction; below it, a commit timestamp.
 const TX: u64 = 1 << 63;
 
-/// Shards of a tree's heads and of the clock's states: a lock each.
+/// Shards of a tree's heads: a lock each.
 const SHARDS: usize = 64;
 const SHARDS_U64: u64 = 64;
 
@@ -76,14 +85,6 @@ fn shard_of(bytes: &[u8]) -> usize {
     usize::try_from(h % SHARDS_U64).unwrap_or(0)
 }
 
-/// A transaction's state, by id, while any version names it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum State {
-    Open,
-    Committed(Ts),
-    Aborted,
-}
-
 /// What a version's writer is, resolved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Writer {
@@ -92,6 +93,11 @@ enum Writer {
     Aborted,
 }
 
+/// Status slab width derived from one database page of 8-byte `AtomicU64` status words.
+const STATUS_SLAB_LEN: usize = page::PAGE_SIZE / size_of::<AtomicU64>();
+/// Status slab ring count derived from one database page of 128-byte cache-line slab headers.
+const STATUS_MAX_SLABS: usize = page::PAGE_SIZE / 128;
+
 /// The commit clock, the transactions in flight and the snapshots open.
 pub struct Clock {
     /// Every commit at or below it is published: snapshots begin here.
@@ -99,8 +105,17 @@ pub struct Clock {
     /// Held to publish a commit: the last timestamp handed out.
     publish: Mutex<Ts>,
     next_tx: AtomicU64,
-    states: Vec<Mutex<FxHashMap<u64, State>>>,
-    open: Mutex<Open>,
+    /// Lock-free direct-indexed transaction status ring (`epoch_slots::TxnStatusTable`).
+    statuses: Arc<TxnStatusTable>,
+    /// Cold overflow status map touched only when a single open transaction pins a ring slab
+    /// across more than `STATUS_SLAB_LEN * STATUS_MAX_SLABS` subsequent transactions.
+    overflow_count: AtomicUsize,
+    overflow_states: OnceLock<Mutex<FxHashMap<u64, u64>>>,
+    /// Lock-free 128B cache-line-isolated worker table pinning long-lived snapshots & transactions.
+    snap_workers: Arc<WorkerTable>,
+    /// Lock-free 128B cache-line-isolated worker table pinning short operation reclamation epochs
+    /// (protects `TreeTable` reads and `TxnStatusTable` slab recycling independently of long reads).
+    op_workers: Arc<WorkerTable>,
     /// Each tree's count of open transactions that have changed a row of it (G7 step 2,
     /// `AC-NS.2.1`): a summary built beside one would miss its rows once it commits. Bounded by
     /// the trees, each counted once a transaction.
@@ -157,14 +172,6 @@ pub enum UnwrittenRefusal {
     /// The waiter's deadline (its statement's) passed before the writers ended.
     #[error("the deadline passed before the table's writers ended")]
     Deadline,
-}
-
-/// Open snapshots' timestamps, each with how many are open at it: all of them, and those of
-/// transactions (the only ones a commit is validated for).
-#[derive(Default)]
-struct Open {
-    all: BTreeMap<Ts, u64>,
-    txns: BTreeMap<Ts, u64>,
 }
 
 fn count_in(map: &mut BTreeMap<Ts, u64>, at: Ts) -> Result<()> {
@@ -254,10 +261,55 @@ enum Backing {
 struct BudgetInner {
     backing: Backing,
     shards: Box<[BudgetShard]>,
+    /// Lock-free hierarchical credit budget (`credit_lease.rs`) backed via `Weak<BudgetInner>`
+    /// (zero `Arc` cycles), used by all live engine paths (`Txn`, `TxnArena`, `UndoSlabBank`,
+    /// `GraveyardIndex`, `VTree` heads, and `Committed`) to eliminate hot-path budget mutexes.
+    credit_budget: OnceLock<Arc<HierarchicalBudget>>,
     /// Stays registered for the exact lifetime of `BudgetInner` (including while retained
     /// `Arc<VTree>` or `Txn` handles outlive `Versioned`/`Budget`), holding only a
     /// `Weak<BudgetInner>` in the process registry (zero `Arc` cycles).
     reclaim_guard: Option<ReclaimGuard>,
+}
+
+/// Zero-cycle `Source` bridge connecting `HierarchicalBudget` refills/returns to `BudgetInner`'s
+/// `Backing` (`Local` CAS cap or `Shared` upstream `Source`).
+struct BudgetInnerSource {
+    inner: Weak<BudgetInner>,
+}
+
+impl Source for BudgetInnerSource {
+    fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Err(LimboError::InternalError(
+                "versioned storage: budget dropped while credit lease active".into(),
+            ));
+        };
+        inner.try_acquire_global(what, bytes)
+    }
+
+    fn give(&self, bytes: u64) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.return_global(bytes);
+        }
+    }
+
+    fn room(&self) -> Result<u64> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Ok(0);
+        };
+        match &inner.backing {
+            Backing::Local { limit, reserved } => {
+                Ok(limit.saturating_sub(reserved.load(Ordering::Acquire)))
+            }
+            Backing::Shared { source, .. } => source.room(),
+        }
+    }
+
+    fn reclaims_on_refusal(&self) -> bool {
+        self.inner
+            .upgrade()
+            .is_some_and(|inner| inner.source_reclaims_on_refusal())
+    }
 }
 
 /// Commits `asked` live bytes and `acquired` credit to `s` iff `s.held + asked <= s.credit + acquired`
@@ -301,8 +353,22 @@ impl BudgetInner {
         Self {
             backing,
             shards,
+            credit_budget: OnceLock::new(),
             reclaim_guard,
         }
+    }
+
+    /// Returns the lock-free [`HierarchicalBudget`] bridged to this `BudgetInner`'s backing.
+    fn credit_budget(self: &Arc<Self>) -> &Arc<HierarchicalBudget> {
+        self.credit_budget.get_or_init(|| {
+            let upstream: Arc<dyn Source> = Arc::new(BudgetInnerSource {
+                inner: Arc::downgrade(self),
+            });
+            Arc::new(HierarchicalBudget::with_source(
+                upstream,
+                self.shards.len().max(SHARDS),
+            ))
+        })
     }
 
     fn current_shard(&self) -> usize {
@@ -317,13 +383,15 @@ impl BudgetInner {
         })
     }
 
-    /// Exact linearizable sum of live bytes across all shards, locking in canonical ascending
-    /// order `0..S`.
+    /// Exact linearizable sum of live bytes across all shards and hierarchical credit leases.
     fn held(&self) -> u64 {
         let guards: Vec<_> = self.shards.iter().map(|s| s.state.lock()).collect();
-        guards
+        let shard_held = guards
             .iter()
-            .fold(0u64, |sum, state| sum.saturating_add(state.held))
+            .fold(0u64, |sum, state| sum.saturating_add(state.held));
+        drop(guards);
+        let credit_held = self.credit_budget.get().map_or(0, |cb| cb.live_used());
+        shard_held.saturating_add(credit_held)
     }
 
     /// Strictly confirmed bytes currently held from the shared [`Source`] (0 for local budgets).
@@ -418,8 +486,9 @@ impl BudgetInner {
         }
     }
 
-    /// Reclaims idle slack (`credit - held`) from every shard one shard lock at a time, returning
-    /// freed credit outside shard locks.
+    /// Reclaims idle slack (`credit - held`) from every shard one shard lock at a time and
+    /// sweeps parked lock-free [`HierarchicalBudget`] worker credits, returning freed credit
+    /// outside locks.
     fn reclaim_idle(&self) -> u64 {
         let mut reclaimed = 0u64;
         for shard in &self.shards {
@@ -436,6 +505,9 @@ impl BudgetInner {
                 self.return_global(freed);
                 reclaimed = reclaimed.saturating_add(freed);
             }
+        }
+        if let Some(cb) = self.credit_budget.get() {
+            reclaimed = reclaimed.saturating_add(cb.reclaim_idle_credits());
         }
         reclaimed
     }
@@ -957,31 +1029,29 @@ impl Budget {
         self.inner.taken()
     }
 
+    /// Returns the lock-free [`HierarchicalBudget`] bridged to this budget's backing.
+    pub fn credit_budget(&self) -> &Arc<HierarchicalBudget> {
+        self.inner.credit_budget()
+    }
+
+    /// Returns a lock-free [`Source`] backed by this budget's [`HierarchicalBudget`].
+    pub fn credit_source(&self) -> Arc<dyn Source> {
+        Arc::clone(self.credit_budget()) as Arc<dyn Source>
+    }
+
+    #[cfg(test)]
     fn current_shard(&self) -> usize {
         self.inner.current_shard()
     }
 
+    #[cfg(test)]
     fn reserve_on(&self, shard: usize, what: &'static str, n: usize) -> Result<u64> {
         self.inner.reserve_on(shard, what, n)
     }
 
-    fn reserve_preferred_or_exact_on(
-        &self,
-        shard: usize,
-        what: &'static str,
-        preferred: usize,
-        exact: usize,
-    ) -> Result<u64> {
-        self.inner
-            .reserve_preferred_or_exact_on(shard, what, preferred, exact)
-    }
-
+    #[cfg(test)]
     fn release_on(&self, shard: usize, n: u64) {
         self.inner.release_on(shard, n);
-    }
-
-    fn release_charges(&self, charges: &[(usize, u64)]) {
-        self.inner.release_charges(charges);
     }
 
     #[cfg(test)]
@@ -991,6 +1061,7 @@ impl Budget {
         Ok(Charge { shard, bytes })
     }
 
+    #[cfg(test)]
     fn release(&self, charge: Charge) {
         self.release_on(charge.shard, charge.bytes);
     }
@@ -998,21 +1069,80 @@ impl Budget {
 
 impl Drop for Budget {
     fn drop(&mut self) {
-        // Return idle shard slack immediately; any retained `Arc<VTree>` or `Txn` still holds a
-        // strong `Arc<BudgetInner>`, keeping its live bytes charged to `Source` and its
-        // `ReclaimGuard` active until the final `Arc<BudgetInner>` drops.
+        // Return idle shard slack and parked worker credits immediately; any retained `Arc<VTree>`
+        // or `Txn` still holds a strong `Arc<BudgetInner>`, keeping its live bytes charged to
+        // `Source` and its `ReclaimGuard` active until the final `Arc<BudgetInner>` drops.
         self.inner.reclaim_idle();
+    }
+}
+
+/// Lock-free credit accounting adapter used by transaction buffers (`CreditLease` on the fast
+/// path, falling back directly to lock-free `HierarchicalBudget` `Source::take`/`give` when
+/// concurrent transactions exceed `max_workers` lease slots).
+struct CreditPayer<'a> {
+    lease: &'a mut Option<CreditLease<'static>>,
+    budget: &'a Arc<HierarchicalBudget>,
+}
+
+impl CreditPayer<'_> {
+    #[inline]
+    fn reserve_u64(&mut self, what: &'static str, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        match self.lease.as_mut() {
+            Some(lease) => lease.reserve(what, bytes),
+            None => self.budget.take(what, bytes),
+        }
+    }
+
+    #[inline]
+    fn reserve(&mut self, what: &'static str, n: usize) -> Result<u64> {
+        let bytes = u64::try_from(n).map_err(|_| LimboError::IntegerOverflow)?;
+        self.reserve_u64(what, bytes)?;
+        Ok(bytes)
+    }
+
+    fn reserve_preferred_or_exact(
+        &mut self,
+        what: &'static str,
+        preferred: usize,
+        exact: usize,
+    ) -> Result<u64> {
+        let exact_u64 = u64::try_from(exact).map_err(|_| LimboError::IntegerOverflow)?;
+        let preferred_u64 =
+            u64::try_from(preferred.max(exact)).map_err(|_| LimboError::IntegerOverflow)?;
+        if exact_u64 == 0 {
+            return Ok(0);
+        }
+        match self.reserve_u64(what, preferred_u64) {
+            Ok(()) => Ok(preferred_u64),
+            Err(LimboError::MemoryBudget(_)) if preferred_u64 > exact_u64 => {
+                self.reserve_u64(what, exact_u64).map(|()| exact_u64)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[inline]
+    fn release(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        match self.lease.as_mut() {
+            Some(lease) => lease.release(bytes),
+            None => self.budget.give(bytes),
+        }
     }
 }
 
 /// Fallibly contracts `vec`'s backing buffer toward `target.max(vec.len())` without ever invoking
 /// infallible `Vec::shrink_to` on a non-zero target (which aborts on allocator OOM, `CLAUDE.md §1`)
-/// and without exceeding `budget` during the temporary copy.
+/// and without exceeding `payer`'s budget during the temporary copy.
 fn shrink_vec_fallible<T>(
     vec: &mut Vec<T>,
     target: usize,
-    budget: &Budget,
-    shard: usize,
+    payer: &mut CreditPayer<'_>,
     what: &'static str,
 ) -> Result<()> {
     let target = target.max(vec.len());
@@ -1029,20 +1159,20 @@ fn shrink_vec_fallible<T>(
     let temp_bytes = target
         .checked_mul(elem_size)
         .ok_or(LimboError::IntegerOverflow)?;
-    let reserved_temp = match budget.reserve_on(shard, what, temp_bytes) {
+    let reserved_temp = match payer.reserve(what, temp_bytes) {
         Ok(n) => n,
         Err(LimboError::MemoryBudget(_)) => return Ok(()),
         Err(e) => return Err(e),
     };
     let mut shrunk: Vec<T> = Vec::new();
     if shrunk.try_reserve_exact(target).is_err() {
-        budget.release_on(shard, reserved_temp);
+        payer.release(reserved_temp);
         return Ok(());
     }
     let new_cap = shrunk.capacity();
     if new_cap >= old_cap {
         drop(shrunk);
-        budget.release_on(shard, reserved_temp);
+        payer.release(reserved_temp);
         return Ok(());
     }
     let new_bytes = match new_cap
@@ -1052,7 +1182,7 @@ fn shrink_vec_fallible<T>(
         Some(b) => b,
         None => {
             drop(shrunk);
-            budget.release_on(shard, reserved_temp);
+            payer.release(reserved_temp);
             return Err(LimboError::IntegerOverflow);
         }
     };
@@ -1065,30 +1195,30 @@ fn shrink_vec_fallible<T>(
             Some(s) => s,
             None => {
                 drop(shrunk);
-                budget.release_on(shard, reserved_temp);
+                payer.release(reserved_temp);
                 return Err(LimboError::IntegerOverflow);
             }
         };
-        match budget.reserve_on(shard, what, surplus) {
+        match payer.reserve(what, surplus) {
             Ok(extra) => {
                 total_temp = match total_temp.checked_add(extra) {
                     Some(t) => t,
                     None => {
                         drop(shrunk);
-                        budget.release_on(shard, total_temp);
-                        budget.release_on(shard, extra);
+                        payer.release(total_temp);
+                        payer.release(extra);
                         return Err(LimboError::IntegerOverflow);
                     }
                 };
             }
             Err(LimboError::MemoryBudget(_)) => {
                 drop(shrunk);
-                budget.release_on(shard, reserved_temp);
+                payer.release(reserved_temp);
                 return Ok(());
             }
             Err(e) => {
                 drop(shrunk);
-                budget.release_on(shard, reserved_temp);
+                payer.release(reserved_temp);
                 return Err(e);
             }
         }
@@ -1096,7 +1226,7 @@ fn shrink_vec_fallible<T>(
     shrunk.append(vec);
     let old = std::mem::replace(vec, shrunk);
     drop(old);
-    budget.release_on(shard, total_temp);
+    payer.release(total_temp);
     Ok(())
 }
 
@@ -1108,8 +1238,7 @@ fn grow_vec_budgeted<T>(
     needed_cap: usize,
     cap_charged: &mut u64,
     txn_charged: &mut u64,
-    budget: &Budget,
-    shard: usize,
+    payer: &mut CreditPayer<'_>,
     what: &'static str,
 ) -> Result<bool> {
     let old_cap = vec.capacity();
@@ -1131,8 +1260,7 @@ fn grow_vec_budgeted<T>(
     } else {
         target_cap
     };
-    let reserved_delta =
-        budget.reserve_preferred_or_exact_on(shard, what, preferred_bytes, exact_bytes)?;
+    let reserved_delta = payer.reserve_preferred_or_exact(what, preferred_bytes, exact_bytes)?;
     let granted_cap = if usize::try_from(reserved_delta).ok() == Some(preferred_bytes) {
         preferred_cap
     } else {
@@ -1142,7 +1270,7 @@ fn grow_vec_budgeted<T>(
         .checked_sub(vec.len())
         .ok_or(LimboError::IntegerOverflow)?;
     if vec.try_reserve_exact(additional).is_err() {
-        budget.release_on(shard, reserved_delta);
+        payer.release(reserved_delta);
         return Err(LimboError::OutOfMemory);
     }
     let actual_cap = vec.capacity();
@@ -1158,8 +1286,8 @@ fn grow_vec_budgeted<T>(
             .checked_sub(expected_bytes)
             .and_then(|d| usize::try_from(d).ok())
             .ok_or(LimboError::IntegerOverflow)?;
-        if let Err(e) = budget.reserve_on(shard, what, surplus) {
-            let _ = shrink_vec_fallible(vec, old_cap, budget, shard, what);
+        if let Err(e) = payer.reserve(what, surplus) {
+            let _ = shrink_vec_fallible(vec, old_cap, payer, what);
             let after_cap = vec.capacity();
             let after_bytes = after_cap
                 .checked_mul(elem_size)
@@ -1169,14 +1297,14 @@ fn grow_vec_budgeted<T>(
             if kept_delta <= reserved_delta {
                 let refund = reserved_delta.saturating_sub(kept_delta);
                 if refund > 0 {
-                    budget.release_on(shard, refund);
+                    payer.release(refund);
                 }
                 *cap_charged = after_bytes;
                 *txn_charged = txn_charged
                     .checked_add(kept_delta)
                     .ok_or(LimboError::IntegerOverflow)?;
             } else {
-                budget.release_on(shard, reserved_delta);
+                payer.release(reserved_delta);
             }
             return Err(e);
         }
@@ -1185,7 +1313,7 @@ fn grow_vec_budgeted<T>(
             .checked_sub(actual_bytes)
             .ok_or(LimboError::IntegerOverflow)?;
         if excess > 0 {
-            budget.release_on(shard, excess);
+            payer.release(excess);
         }
     }
     let realized_delta = actual_bytes
@@ -1199,19 +1327,18 @@ fn grow_vec_budgeted<T>(
 }
 
 /// Fallibly contracts `vec` toward `target` (clamped to `vec.len()`) BEFORE refunding the exact
-/// realized byte decrease from `*cap_charged`, `*txn_charged`, and `budget`.
+/// realized byte decrease from `*cap_charged`, `*txn_charged`, and `payer`.
 fn shrink_vec_budgeted<T>(
     vec: &mut Vec<T>,
     target: usize,
     cap_charged: &mut u64,
     txn_charged: &mut u64,
-    budget: &Budget,
-    shard: usize,
+    payer: &mut CreditPayer<'_>,
     what: &'static str,
 ) -> Result<()> {
     let elem_size = size_of::<T>();
     let old_bytes = *cap_charged;
-    shrink_vec_fallible(vec, target, budget, shard, what)?;
+    shrink_vec_fallible(vec, target, payer, what)?;
     let new_bytes = vec
         .capacity()
         .checked_mul(elem_size)
@@ -1226,7 +1353,7 @@ fn shrink_vec_budgeted<T>(
     *cap_charged = new_bytes;
     *txn_charged = new_txn_charged;
     if freed > 0 {
-        budget.release_on(shard, freed);
+        payer.release(freed);
     }
     Ok(())
 }
@@ -1277,8 +1404,7 @@ impl RedoBuf {
     fn prepare_grow(
         &mut self,
         add: usize,
-        budget: &Budget,
-        shard: usize,
+        payer: &mut CreditPayer<'_>,
         txn_charged: &mut u64,
     ) -> Result<bool> {
         let _ = self.op_count.checked_add(1).ok_or(LimboError::TooBig)?;
@@ -1293,8 +1419,7 @@ impl RedoBuf {
             needed,
             &mut self.charged,
             txn_charged,
-            budget,
-            shard,
+            payer,
             "a transaction's changes",
         )
     }
@@ -1302,8 +1427,7 @@ impl RedoBuf {
     fn shrink_to_budgeted(
         &mut self,
         target: usize,
-        budget: &Budget,
-        shard: usize,
+        payer: &mut CreditPayer<'_>,
         txn_charged: &mut u64,
     ) -> Result<()> {
         shrink_vec_budgeted(
@@ -1311,8 +1435,7 @@ impl RedoBuf {
             target,
             &mut self.charged,
             txn_charged,
-            budget,
-            shard,
+            payer,
             "a transaction's changes",
         )
     }
@@ -1330,6 +1453,13 @@ impl RedoBuf {
         self.op_count = next;
         Ok(())
     }
+
+    fn push_header_unchecked_cap(&mut self, meta: HeaderMetadata) -> Result<()> {
+        let next = self.op_count.checked_add(1).ok_or(LimboError::TooBig)?;
+        redo::encode_header_into(&mut self.bytes, meta)?;
+        self.op_count = next;
+        Ok(())
+    }
 }
 
 /// A read's view: the commits at or before `start`, and its own transaction's changes.
@@ -1337,6 +1467,41 @@ impl RedoBuf {
 pub struct Snapshot {
     pub start: Ts,
     own: Option<u64>,
+}
+
+/// Reusable per-connection transaction scratch bundle holding a warm [`TxnArena`] and
+/// [`CreditLease`] across transactions (`Switch` reuse path).
+pub struct TxnScratch {
+    budget: Arc<BudgetInner>,
+    arena: TxnArena<'static>,
+    lease: Option<CreditLease<'static>>,
+}
+
+impl TxnScratch {
+    /// Creates a warm scratch bundle bound to `budget`'s lock-free [`HierarchicalBudget`].
+    pub fn new(budget: &Budget) -> Self {
+        let cb = budget.credit_budget();
+        let lease = cb.acquire_lease_shared().ok();
+        Self {
+            budget: Arc::clone(&budget.inner),
+            arena: TxnArena::new_shared(Arc::clone(cb)),
+            lease,
+        }
+    }
+
+    /// Number of heap allocation/reallocation events performed inside the warmed arena so far.
+    #[inline]
+    #[must_use]
+    pub fn arena_alloc_events(&self) -> u64 {
+        self.arena.alloc_events()
+    }
+
+    /// Current charged capacity bytes retained by the warmed arena.
+    #[inline]
+    #[must_use]
+    pub fn arena_charged_bytes(&self) -> u64 {
+        self.arena.charged_bytes()
+    }
 }
 
 /// A transaction: its id, its snapshot, and the rows it changed, each once, in order. It ends by
@@ -1349,6 +1514,13 @@ pub struct Txn {
     /// connection's pager began the read whose header its schema checks read
     /// ([`Txn::schema_seen_by`]). A commit that changed the catalog after it refuses its writes.
     schema_seen: Ts,
+    /// Dedicated slot index inside `Clock::snap_workers` holding this transaction's watermark.
+    snap_slot: usize,
+    snap_workers: Arc<WorkerTable>,
+    statuses: Arc<TxnStatusTable>,
+    finalized: bool,
+    slot_released: bool,
+    in_overflow: bool,
     changed: Vec<(u64, Vec<u8>)>,
     /// Exact backing-array byte capacity currently charged for `changed` (subtotal of `charged`).
     changed_cap_charged: u64,
@@ -1368,9 +1540,17 @@ pub struct Txn {
     /// Strong handle to the originating budget so a `Txn` outliving `Versioned::drop` keeps its
     /// live charges accounted in `Source` and drops free buffers before refunding.
     budget: Arc<BudgetInner>,
-    /// Canonical transaction ledger (`docs/design/engine.md §16.1, §16.4`), attributed to
-    /// `budget_shard`: `charged == redo.charged + changed_cap_charged + sum(changed[i].1.capacity())`.
-    budget_shard: usize,
+    /// Lock-free worker credit lease (`credit_lease.rs`); when `None` (>max_workers concurrent
+    /// transactions), falls back directly to lock-free `HierarchicalBudget` `Source::take`/`give`.
+    credit_lease: Option<CreditLease<'static>>,
+    /// Reusable contiguous scratch arena (`txn_arena.rs`) for buffered writes, O(1) savepoints,
+    /// and atomic [`Op::Header`] updates.
+    arena: Option<TxnArena<'static>>,
+    /// Monotonic `pg_next_oid` high-water mark observed during this transaction (persists across
+    /// savepoint rollback and abort per S1.5.4).
+    pg_next_oid_high_water: u32,
+    /// Canonical transaction ledger (`docs/design/engine.md §16.1, §16.4`):
+    /// `charged == redo.charged + changed_cap_charged + sum(changed[i].1.capacity())`.
     charged: u64,
     read_bytes: u64,
     rules: Rules,
@@ -1470,11 +1650,10 @@ impl Reads {
 
     /// Keeps a read the budget lets it keep; past it, every read of `tree` becomes the whole tree
     /// (PostgreSQL's escalation of predicate locks to the relation: a superset of what was read,
-    /// so a validation refuses at least what it would have). `bytes` charged to `budget`.
+    /// so a validation refuses at least what it would have). `bytes` charged via lock-free `payer`.
     fn keep(
         &mut self,
-        budget: &Budget,
-        shard: usize,
+        payer: &mut CreditPayer<'_>,
         bytes: &mut u64,
         tree: u64,
         size: usize,
@@ -1483,7 +1662,7 @@ impl Reads {
         if self.lost || self.whole(tree) {
             return Ok(());
         }
-        match budget.reserve_on(shard, "a transaction's reads", size) {
+        match payer.reserve("a transaction's reads", size) {
             Ok(n) => {
                 add(self);
                 *bytes = bytes.saturating_add(n);
@@ -1503,14 +1682,14 @@ impl Reads {
                     }
                     s.tree != tree
                 });
-                budget.release_on(shard, freed);
+                payer.release(freed);
                 *bytes = bytes.saturating_sub(freed);
                 let whole = Span {
                     tree,
                     from: None,
                     to: None,
                 };
-                let n = match budget.reserve_on(shard, "a transaction's reads", size_of::<Span>()) {
+                let n = match payer.reserve("a transaction's reads", size_of::<Span>()) {
                     Ok(n) => n,
                     Err(e) => {
                         self.lost = true;
@@ -1536,19 +1715,20 @@ impl Reads {
         if points.peek().is_none() && spans.peek().is_none() {
             return Ok(false);
         }
-        let t = v.tree(tree)?;
-        let cmp = t.tree.compare();
-        if points.any(|(_, k)| cmp(k, key) == Order::Equal) {
-            return Ok(true);
-        }
-        Ok(spans.any(|s| {
-            s.from
-                .as_deref()
-                .is_none_or(|f| cmp(f, key) != Order::Greater)
-                && s.to
+        v.with_tree(tree, |t| {
+            let cmp = t.tree.compare();
+            if points.any(|(_, k)| cmp(k, key) == Order::Equal) {
+                return Ok(true);
+            }
+            Ok(spans.any(|s| {
+                s.from
                     .as_deref()
-                    .is_none_or(|t| cmp(key, t) != Order::Greater)
-        }))
+                    .is_none_or(|f| cmp(f, key) != Order::Greater)
+                    && s.to
+                        .as_deref()
+                        .is_none_or(|t| cmp(key, t) != Order::Greater)
+            }))
+        })
     }
 }
 
@@ -1577,15 +1757,17 @@ struct Committed {
     writes: Vec<(u64, Vec<u8>)>,
     reads: Reads,
     out_first: Option<Ts>,
-    /// Originating-shard budget charge for this kept commit.
-    charge: Charge,
+    /// Exact bytes charged to `HierarchicalBudget` for this kept commit.
+    charge_bytes: u64,
 }
 
 impl Txn {
-    /// Whether it has changed a row: a read of a column copy, fed by commits alone, would miss it
-    /// (G11 step 5, CS.5).
+    /// Whether it has changed a row or buffered a mutation/header update: a read of a column
+    /// copy, fed by commits alone, would miss it (G11 step 5, CS.5).
     pub fn wrote(&self) -> bool {
         !self.changed.is_empty()
+            || !self.redo.is_empty()
+            || self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
     }
 
     /// Whether it has changed a row of tree `tree` (G7 step 2, `AC-NS.2.1`).
@@ -1639,14 +1821,138 @@ impl Txn {
         }
     }
 
-    /// A savepoint here: [`Versioned::rollback_to`] puts the transaction's rows back as they are
-    /// now.
+    /// Buffers an atomic database [`HeaderMetadata`] update inside this transaction's [`TxnArena`]
+    /// (`Op::Header`), updating the monotonic `pg_next_oid` high-water mark so savepoint rollback
+    /// and transaction abort never regress OIDs (`docs/CONCURRENCY_DESIGN.md`, S1.5.4).
+    pub fn set_header(&mut self, meta: HeaderMetadata) -> Result<()> {
+        let floor = self.pg_next_oid_high_water.max(meta.pg_next_oid);
+        self.pg_next_oid_high_water = floor;
+        let meta = meta.with_monotonic_oid(floor);
+        self.ensure_arena_and_lease()?;
+        let Some(arena) = self.arena.as_mut() else {
+            return Err(LimboError::InternalError(
+                "versioned storage: missing txn arena".into(),
+            ));
+        };
+        let Some(lease) = self.credit_lease.as_mut() else {
+            return Err(LimboError::Busy);
+        };
+        arena.put_header(lease, meta)?;
+        self.pg_next_oid_high_water = self
+            .pg_next_oid_high_water
+            .max(arena.pg_next_oid_high_water());
+        Ok(())
+    }
+
+    /// Latest buffered [`HeaderMetadata`] recorded in this transaction (after any savepoint
+    /// rollbacks), if any.
+    #[inline]
+    #[must_use]
+    pub fn latest_header(&self) -> Option<HeaderMetadata> {
+        self.arena
+            .as_ref()
+            .and_then(|a| a.latest_header().ok().flatten())
+    }
+
+    /// Monotonic `pg_next_oid` high-water mark observed across this transaction's lifetime
+    /// (preserved across savepoint rollbacks and transaction abort per S1.5.4).
+    #[inline]
+    #[must_use]
+    pub fn pg_next_oid_high_water(&self) -> u32 {
+        let arena_oid = self
+            .arena
+            .as_ref()
+            .map_or(0, TxnArena::pg_next_oid_high_water);
+        self.pg_next_oid_high_water.max(arena_oid)
+    }
+
+    /// Buffers a `Put(tree, key, value)` in this transaction's contiguous [`TxnArena`] with O(1)
+    /// RYOW lookup and O(1) savepoint/abort rollback (`docs/CONCURRENCY_DESIGN.md`, Item 1.5).
+    /// Buffered writes flush into the B-link trees and redo log atomically at [`Versioned::commit`].
+    pub fn put_buffered(&mut self, tree: u64, key: &[u8], value: &[u8]) -> Result<()> {
+        Tree::check_row(key, value)?;
+        self.ensure_arena_and_lease()?;
+        let Some(arena) = self.arena.as_mut() else {
+            return Err(LimboError::InternalError(
+                "versioned storage: missing txn arena".into(),
+            ));
+        };
+        let Some(lease) = self.credit_lease.as_mut() else {
+            return Err(LimboError::Busy);
+        };
+        arena.put(lease, tree, key, value)
+    }
+
+    /// Buffers a `Remove(tree, key)` in this transaction's contiguous [`TxnArena`] with O(1) RYOW
+    /// lookup and O(1) savepoint/abort rollback.
+    pub fn remove_buffered(&mut self, tree: u64, key: &[u8]) -> Result<()> {
+        self.ensure_arena_and_lease()?;
+        let Some(arena) = self.arena.as_mut() else {
+            return Err(LimboError::InternalError(
+                "versioned storage: missing txn arena".into(),
+            ));
+        };
+        let Some(lease) = self.credit_lease.as_mut() else {
+            return Err(LimboError::Busy);
+        };
+        arena.remove(lease, tree, key)
+    }
+
+    /// O(1) read-your-own-writes lookup against buffered writes in this transaction's [`TxnArena`].
+    #[inline]
+    #[must_use]
+    pub fn get_buffered(&self, tree: u64, key: &[u8]) -> Option<BufferedLookup<'_>> {
+        self.arena.as_ref().and_then(|a| a.get(tree, key))
+    }
+
+    /// Number of buffered write / header records currently staged in this transaction's [`TxnArena`].
+    #[inline]
+    #[must_use]
+    pub fn buffered_write_count(&self) -> usize {
+        self.arena.as_ref().map_or(0, |a| a.writes().len())
+    }
+
+    fn ensure_arena_and_lease(&mut self) -> Result<()> {
+        if self.credit_lease.is_none() {
+            let cb = self.budget.credit_budget();
+            self.credit_lease = Some(cb.acquire_lease_shared()?);
+        }
+        if self.arena.is_none() {
+            let cb = Arc::clone(self.budget.credit_budget());
+            self.arena = Some(TxnArena::new_shared(cb));
+        }
+        Ok(())
+    }
+
+    /// Extracts the warmed [`TxnArena`] + [`CreditLease`] bundle (resetting the arena in O(1) and
+    /// parking unused credit for lock-free peer reclamation) so a connection can reuse it across
+    /// transactions with zero steady-state heap allocations.
+    fn take_warm_scratch(&mut self) -> Option<TxnScratch> {
+        let mut arena = self.arena.take()?;
+        let mut lease = self.credit_lease.take();
+        if let Some(ref mut credit) = lease {
+            arena.reset(credit);
+            credit.park();
+        } else {
+            drop(arena);
+            return None;
+        }
+        Some(TxnScratch {
+            budget: Arc::clone(&self.budget),
+            arena,
+            lease,
+        })
+    }
+
+    /// A savepoint here: [`Versioned::rollback_to`] puts the transaction's rows and buffered arena
+    /// writes back as they are now.
     pub fn savepoint(&self) -> Savepoint {
         Savepoint {
             txn: self.id,
             ops_bytes: self.redo.len(),
             ops_count: self.redo.op_count(),
             changed: self.changed.len(),
+            arena_mark: self.arena.as_ref().map(TxnArena::mark),
         }
     }
 
@@ -1694,20 +2000,38 @@ impl Txn {
         }
     }
 
+    fn reserve_credit(&mut self, what: &'static str, n: usize) -> Result<u64> {
+        let cb = self.budget.credit_budget();
+        let mut payer = CreditPayer {
+            lease: &mut self.credit_lease,
+            budget: cb,
+        };
+        payer.reserve(what, n)
+    }
+
+    fn release_credit(&mut self, bytes: u64) {
+        let cb = self.budget.credit_budget();
+        let mut payer = CreditPayer {
+            lease: &mut self.credit_lease,
+            budget: cb,
+        };
+        payer.release(bytes);
+    }
+
     /// Reserves and allocates `noted_key` via `try_reserve_exact(key.len())` and grows
     /// `self.changed` backing capacity via [`grow_vec_budgeted`] so the subsequent
     /// `self.changed.push((tree, noted_key))` is infallible and preserves the exact `Txn` ledger.
-    fn prepare_changed_push(&mut self, budget: &Budget, key: &[u8]) -> Result<Vec<u8>> {
+    fn prepare_changed_push(&mut self, key: &[u8]) -> Result<Vec<u8>> {
         let key_len = key.len();
         let mut key_reserved = if key_len > 0 {
-            budget.reserve_on(self.budget_shard, "a transaction's changes", key_len)?
+            self.reserve_credit("a transaction's changes", key_len)?
         } else {
             0
         };
         let mut noted_key = Vec::new();
         if key_len > 0 {
             if noted_key.try_reserve_exact(key_len).is_err() {
-                budget.release_on(self.budget_shard, key_reserved);
+                self.release_credit(key_reserved);
                 return Err(LimboError::OutOfMemory);
             }
             noted_key.extend_from_slice(key);
@@ -1715,7 +2039,7 @@ impl Txn {
                 Ok(c) => c,
                 Err(_) => {
                     drop(noted_key);
-                    budget.release_on(self.budget_shard, key_reserved);
+                    self.release_credit(key_reserved);
                     return Err(LimboError::IntegerOverflow);
                 }
             };
@@ -1727,15 +2051,13 @@ impl Txn {
                     Some(s) => s,
                     None => {
                         drop(noted_key);
-                        budget.release_on(self.budget_shard, key_reserved);
+                        self.release_credit(key_reserved);
                         return Err(LimboError::IntegerOverflow);
                     }
                 };
-                if let Err(e) =
-                    budget.reserve_on(self.budget_shard, "a transaction's changes", surplus)
-                {
+                if let Err(e) = self.reserve_credit("a transaction's changes", surplus) {
                     drop(noted_key);
-                    budget.release_on(self.budget_shard, key_reserved);
+                    self.release_credit(key_reserved);
                     return Err(e);
                 }
                 key_reserved = actual_key_cap;
@@ -1745,21 +2067,28 @@ impl Txn {
             Some(n) => n,
             None => {
                 drop(noted_key);
-                budget.release_on(self.budget_shard, key_reserved);
+                self.release_credit(key_reserved);
                 return Err(LimboError::IntegerOverflow);
             }
         };
-        if let Err(e) = grow_vec_budgeted(
-            &mut self.changed,
-            needed_cap,
-            &mut self.changed_cap_charged,
-            &mut self.charged,
-            budget,
-            self.budget_shard,
-            "a transaction's changes",
-        ) {
+        let grow_res = {
+            let cb = self.budget.credit_budget();
+            let mut payer = CreditPayer {
+                lease: &mut self.credit_lease,
+                budget: cb,
+            };
+            grow_vec_budgeted(
+                &mut self.changed,
+                needed_cap,
+                &mut self.changed_cap_charged,
+                &mut self.charged,
+                &mut payer,
+                "a transaction's changes",
+            )
+        };
+        if let Err(e) = grow_res {
             drop(noted_key);
-            budget.release_on(self.budget_shard, key_reserved);
+            self.release_credit(key_reserved);
             return Err(e);
         }
         match self.charged.checked_add(key_reserved) {
@@ -1769,14 +2098,37 @@ impl Txn {
             }
             None => {
                 drop(noted_key);
-                budget.release_on(self.budget_shard, key_reserved);
+                self.release_credit(key_reserved);
                 Err(LimboError::IntegerOverflow)
             }
         }
     }
 
+    /// Reverses an uncommitted `prepare_changed_push` allocation (used if a subsequent undo slab
+    /// append fails under memory pressure), preserving the exact `Txn` byte ledger.
+    fn undo_prepared_changed_push(&mut self, noted_key: Vec<u8>) {
+        let key_cap = u64::try_from(noted_key.capacity()).unwrap_or(u64::MAX);
+        drop(noted_key);
+        self.charged = self.charged.saturating_sub(key_cap);
+        self.release_credit(key_cap);
+        let len = self.changed.len();
+        let cb = self.budget.credit_budget();
+        let mut payer = CreditPayer {
+            lease: &mut self.credit_lease,
+            budget: cb,
+        };
+        let _ = shrink_vec_budgeted(
+            &mut self.changed,
+            len,
+            &mut self.changed_cap_charged,
+            &mut self.charged,
+            &mut payer,
+            "a transaction's changes",
+        );
+    }
+
     /// Frees every heap buffer owned by this transaction FIRST, then releases its remaining
-    /// charged bytes to its originating `BudgetInner` shard (idempotent on subsequent `Drop`).
+    /// charged bytes to its originating `HierarchicalBudget` (idempotent on subsequent `Drop`).
     fn release_buffers_and_charge(&mut self) {
         let changed = std::mem::take(&mut self.changed);
         self.changed_cap_charged = 0;
@@ -1786,23 +2138,25 @@ impl Txn {
         let reads = std::mem::take(&mut self.reads);
         let locked = std::mem::take(&mut self.locked);
         let trees = std::mem::take(&mut self.trees);
+        let arena = self.arena.take();
         drop(changed);
         drop(redo_bytes);
         drop(reads);
         drop(locked);
         drop(trees);
+        drop(arena);
         let charged = std::mem::take(&mut self.charged);
         let read_bytes = std::mem::take(&mut self.read_bytes);
-        if let Some(refund) = charged.checked_add(read_bytes) {
-            if refund > 0 {
-                self.budget.release_on(self.budget_shard, refund);
+        let total_footprint = charged.saturating_add(read_bytes);
+        if total_footprint > 0 {
+            if let Some(ref mut lease) = self.credit_lease {
+                lease.record_txn_footprint(total_footprint);
             }
-        } else {
-            if charged > 0 {
-                self.budget.release_on(self.budget_shard, charged);
-            }
-            if read_bytes > 0 {
-                self.budget.release_on(self.budget_shard, read_bytes);
+            if let Some(refund) = charged.checked_add(read_bytes) {
+                self.release_credit(refund);
+            } else {
+                self.release_credit(charged);
+                self.release_credit(read_bytes);
             }
         }
     }
@@ -1810,18 +2164,28 @@ impl Txn {
 
 impl Drop for Txn {
     fn drop(&mut self) {
+        if !self.finalized && !self.in_overflow {
+            let _ = self.statuses.abort(self.id ^ TX);
+            self.finalized = true;
+        }
+        if !self.slot_released {
+            self.snap_workers.release_txn_slot(self.snap_slot);
+            self.slot_released = true;
+        }
         self.release_buffers_and_charge();
     }
 }
 
-/// A place in a transaction to roll back to: byte offset and op count in [`RedoBuf`], and changed
-/// row count when it was taken. Good until the transaction rolls back to one taken before it.
+/// A place in a transaction to roll back to: byte offset and op count in [`RedoBuf`], changed
+/// row count, and [`TxnArena`] savepoint mark when it was taken. Good until the transaction rolls
+/// back to one taken before it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Savepoint {
     txn: u64,
     ops_bytes: usize,
     ops_count: u32,
     changed: usize,
+    arena_mark: Option<SavepointMark>,
 }
 
 fn no_tree(id: u64) -> LimboError {
@@ -1839,14 +2203,27 @@ impl Clock {
 
     /// A clock whose versions and records are held to `budget`.
     pub fn within(budget: Budget) -> Self {
+        let initial_workers =
+            budget_shard_count().clamp(1, usize::from(VersionHandle::MAX_WORKERS));
+        let max_workers = usize::from(VersionHandle::MAX_WORKERS);
         Self {
             visible: AtomicU64::new(0),
             publish: Mutex::new(0),
             next_tx: AtomicU64::new(0),
-            states: (0..SHARDS)
-                .map(|_| Mutex::new(FxHashMap::default()))
-                .collect(),
-            open: Mutex::new(Open::default()),
+            statuses: Arc::new(TxnStatusTable::new_ring_infallible(
+                STATUS_SLAB_LEN,
+                STATUS_MAX_SLABS,
+            )),
+            overflow_count: AtomicUsize::new(0),
+            overflow_states: OnceLock::new(),
+            snap_workers: Arc::new(WorkerTable::new_segmented_infallible(
+                initial_workers,
+                max_workers,
+            )),
+            op_workers: Arc::new(WorkerTable::new_segmented_infallible(
+                initial_workers,
+                max_workers,
+            )),
             writing: Mutex::new(Writing::default()),
             waits: Mutex::new(Waits::default()),
             waiting: AtomicU64::new(0),
@@ -1859,29 +2236,15 @@ impl Clock {
         &self.budget
     }
 
-    fn states(&self, id: u64) -> Result<&Mutex<FxHashMap<u64, State>>> {
-        let at = usize::try_from(id % SHARDS_U64).map_err(|_| LimboError::IntegerOverflow)?;
-        self.states.get(at).ok_or_else(|| {
-            LimboError::InternalError("versioned storage: a missing state shard".into())
-        })
-    }
-
-    /// A snapshot of every commit published now, open: read under the open snapshots' lock, so
-    /// a low watermark taken at once either counts it or is at most its timestamp (read before
-    /// the lock, a commit and a collection between the read and the count could drop versions it
-    /// sees, and the commits a validation needs for it).
-    /// A transaction's is counted among them too, in the same lock.
-    fn open_now(&self, txn: bool) -> Result<Ts> {
-        let mut open = self.open.lock();
-        let start = self.visible.load(Ordering::Acquire);
-        count_in(&mut open.all, start)?;
-        if txn {
-            if let Err(e) = count_in(&mut open.txns, start) {
-                count_out(&mut open.all, start);
-                return Err(e);
-            }
+    /// Reclaims completed status slabs whose retirement epoch has been passed by all active
+    /// operation guards (`op_workers`), never stalling behind long-lived SQL snapshots.
+    fn try_reclaim_status_slabs(&self) {
+        let cur_ep = self.op_workers.current_epoch();
+        if self.statuses.retire_completed(cur_ep).unwrap_or(0) > 0 {
+            let _ = self.op_workers.advance_epoch();
         }
-        Ok(start)
+        let wm = self.op_workers.gc_snapshot(&self.visible);
+        let _ = self.statuses.reclaim(wm.min_active_epoch);
     }
 
     /// The newest commit published now (lane g7s2-19, `AC-NS.2.1`). A commit's work under the
@@ -1894,28 +2257,95 @@ impl Clock {
 
     /// Ends a read-only snapshot that began at `start` ([`Clock::snapshot`]).
     pub fn close(&self, start: Ts) {
-        count_out(&mut self.open.lock().all, start);
+        self.snap_workers.close_read_snapshot(start);
     }
 
     /// A read-only snapshot of every commit published now; [`Clock::close`] it.
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let start = self.open_now(false)?;
+        let start = self.snap_workers.pin_read_snapshot(&self.visible)?;
         Ok(Snapshot { start, own: None })
     }
 
     /// A transaction on a snapshot of every commit published now.
     pub fn begin(&self) -> Result<Txn> {
+        self.begin_inner(None)
+    }
+
+    /// A transaction on a snapshot of every commit published now, reusing a connection's warmed
+    /// [`TxnScratch`] (`TxnArena` + `CreditLease`) with zero upfront heap allocations.
+    pub fn begin_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
+        if !Arc::ptr_eq(&scratch.budget, &self.budget.inner) {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: transaction scratch belongs to a different memory budget"
+                    .into(),
+            ));
+        }
+        self.begin_inner(Some(scratch))
+    }
+
+    fn begin_inner(&self, scratch: Option<TxnScratch>) -> Result<Txn> {
+        let (snap_slot, start) = self.snap_workers.pin_txn_snapshot(&self.visible)?;
         let n = self.next_tx.fetch_add(1, Ordering::AcqRel);
         if n >= TX {
+            self.snap_workers.release_txn_slot(snap_slot);
             return Err(LimboError::IntegerOverflow);
         }
+        let slab_len_u64 = u64::try_from(self.statuses.slab_len()).unwrap_or(1);
+        if n > 0 && n.is_multiple_of(slab_len_u64) {
+            self.try_reclaim_status_slabs();
+        }
+        let in_overflow = match self.statuses.begin(n) {
+            Ok(()) => false,
+            Err(LimboError::Busy) => {
+                self.try_reclaim_status_slabs();
+                match self.statuses.begin(n) {
+                    Ok(()) => false,
+                    Err(LimboError::Busy) => {
+                        let map = self
+                            .overflow_states
+                            .get_or_init(|| Mutex::new(FxHashMap::default()));
+                        map.lock().insert(n, STATUS_OPEN);
+                        self.overflow_count.fetch_add(1, Ordering::AcqRel);
+                        true
+                    }
+                    Err(e) => {
+                        self.snap_workers.release_txn_slot(snap_slot);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => {
+                self.snap_workers.release_txn_slot(snap_slot);
+                return Err(e);
+            }
+        };
+
+        let (credit_lease, arena) = match scratch {
+            Some(mut s) => {
+                if let Some(ref mut lease) = s.lease {
+                    let _ = lease.resume();
+                } else {
+                    s.lease = self.budget.credit_budget().acquire_lease_shared().ok();
+                }
+                (s.lease, Some(s.arena))
+            }
+            None => (
+                self.budget.credit_budget().acquire_lease_shared().ok(),
+                None,
+            ),
+        };
+
         let id = TX | n;
-        let start = self.open_now(true)?;
-        self.states(id)?.lock().insert(id, State::Open);
         Ok(Txn {
             id,
             start,
             schema_seen: start,
+            snap_slot,
+            snap_workers: Arc::clone(&self.snap_workers),
+            statuses: Arc::clone(&self.statuses),
+            finalized: false,
+            slot_released: false,
+            in_overflow,
             changed: Vec::new(),
             changed_cap_charged: 0,
             trees: Vec::new(),
@@ -1923,7 +2353,9 @@ impl Clock {
             redo: RedoBuf::new(),
             reads: Reads::default(),
             budget: Arc::clone(&self.budget.inner),
-            budget_shard: self.budget.current_shard(),
+            credit_lease,
+            arena,
+            pg_next_oid_high_water: 0,
             charged: 0,
             read_bytes: 0,
             rules: Rules::default(),
@@ -1933,34 +2365,15 @@ impl Clock {
     }
 
     /// `txn`'s snapshot moved to every commit published now: a READ COMMITTED transaction's, at the
-    /// start of each statement (docs/design/postgres.md section 8). Moved under the open
-    /// snapshots' lock, so a collection sees the old one or the new, never neither.
+    /// start of each statement (docs/design/postgres.md section 8). Lock-free Dekker fence on the
+    /// transaction's worker slot ensures collection sees the old one or the new, never neither.
     pub fn renew(&self, txn: &mut Txn) -> Result<()> {
-        let mut open = self.open.lock();
-        if let Some(reading) = txn.reading.take() {
-            count_out(&mut open.all, reading);
-            count_out(&mut open.txns, reading);
-        }
-        self.start_now(&mut open, txn).map(|_| ())
-    }
-
-    /// `txn.start` moved to every commit published now, `open` locked: the start it moved from, its
-    /// counts given back.
-    fn start_now(&self, open: &mut Open, txn: &mut Txn) -> Result<Ts> {
-        let start = self.visible.load(Ordering::Acquire);
-        let was = txn.start;
-        if start == was {
-            return Ok(was);
-        }
-        count_in(&mut open.all, start)?;
-        if let Err(e) = count_in(&mut open.txns, start) {
-            count_out(&mut open.all, start);
-            return Err(e);
-        }
-        count_out(&mut open.all, was);
-        count_out(&mut open.txns, was);
+        let start = self
+            .snap_workers
+            .renew_txn_snapshot(txn.snap_slot, &self.visible)?;
+        txn.reading = None;
         txn.start = start;
-        Ok(was)
+        Ok(())
     }
 
     /// `txn`'s changes made against every commit published now, its running statement still reading
@@ -1971,32 +2384,48 @@ impl Clock {
         // A commit is seen by its state before its timestamp is published, both under this lock:
         // once it is free, what `take` found is published.
         drop(self.publish.lock());
-        let mut open = self.open.lock();
-        if txn.reading.is_none() {
-            let reading = txn.start;
-            count_in(&mut open.all, reading)?;
-            if let Err(e) = count_in(&mut open.txns, reading) {
-                count_out(&mut open.all, reading);
-                return Err(e);
-            }
-            txn.reading = Some(reading);
+        let has_epq = txn.reading.is_some();
+        let cur_snap = txn.start;
+        let new_start =
+            self.snap_workers
+                .follow_txn_epq(txn.snap_slot, cur_snap, has_epq, &self.visible)?;
+        if !has_epq {
+            txn.reading = Some(cur_snap);
         }
-        self.start_now(&mut open, txn).map(|_| ())
+        txn.start = new_start;
+        Ok(())
+    }
+
+    fn is_txn_open(&self, holder: u64) -> bool {
+        if holder < TX {
+            return false;
+        }
+        let raw = holder ^ TX;
+        match self.statuses.resolve(raw) {
+            TxnStatus::Open => true,
+            TxnStatus::Committed(_) | TxnStatus::Aborted => false,
+            TxnStatus::Unknown => {
+                if self.overflow_count.load(Ordering::Acquire) == 0 {
+                    return false;
+                }
+                self.overflow_states
+                    .get()
+                    .is_some_and(|m| m.lock().get(&raw).copied() == Some(STATUS_OPEN))
+            }
+        }
     }
 
     /// Registers `wake` to be called once transaction `holder` ends, for `waiter` (its transaction,
     /// none when its statement ran in one of its own, already ended): `false` when `holder` has
-    /// ended, and nothing is registered. Registered under the waits' lock while `holder`'s state is
-    /// read, and `holder`'s end removes its state before it takes that lock ([`Clock::forget`]), so
-    /// no end is missed.
+    /// ended, and nothing is registered. Dekker `SeqCst` handshake between `waiting` increment
+    /// here and `forget` guarantees no end is missed.
     pub fn wait_for(&self, waiter: Option<u64>, holder: u64, wake: &Waker) -> Result<bool> {
-        let states = self.states(holder)?;
         let mut waits = self.waits.lock();
-        // Counted before the holder's state is read, under the lock its end takes to change it: an end
-        // after that read finds the count, and takes the waits' lock.
+        // Counted with SeqCst before reading holder's status; holder's end finalizes its status
+        // and executes fence(SeqCst) before loading `waiting`, so no end can slip between.
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let held = || self.waiting.fetch_sub(1, Ordering::SeqCst);
-        if !matches!(states.lock().get(&holder), Some(State::Open)) {
+        if !self.is_txn_open(holder) {
             held();
             return Ok(false);
         }
@@ -2052,19 +2481,42 @@ impl Clock {
         }
     }
 
+    fn resolve_pinned(&self, writer: u64, guard: &EpochGuard<'_>) -> Result<Writer> {
+        if writer < TX {
+            return Ok(Writer::Committed(writer));
+        }
+        let raw = writer ^ TX;
+        match self.statuses.resolve_pinned(raw, guard) {
+            TxnStatus::Open => Ok(Writer::Open(writer)),
+            TxnStatus::Committed(ts) => Ok(Writer::Committed(ts)),
+            TxnStatus::Aborted => Ok(Writer::Aborted),
+            TxnStatus::Unknown => {
+                if self.overflow_count.load(Ordering::Acquire) > 0 {
+                    if let Some(word) = self
+                        .overflow_states
+                        .get()
+                        .and_then(|m| m.lock().get(&raw).copied())
+                    {
+                        return Ok(match word {
+                            STATUS_OPEN => Writer::Open(writer),
+                            STATUS_ABORTED => Writer::Aborted,
+                            ts => Writer::Committed(ts),
+                        });
+                    }
+                }
+                Err(LimboError::InternalError(format!(
+                    "versioned storage: a version written by transaction {raw} the clock no longer knows",
+                )))
+            }
+        }
+    }
+
     fn resolve(&self, writer: u64) -> Result<Writer> {
         if writer < TX {
             return Ok(Writer::Committed(writer));
         }
-        match self.states(writer)?.lock().get(&writer) {
-            Some(State::Open) => Ok(Writer::Open(writer)),
-            Some(State::Committed(ts)) => Ok(Writer::Committed(*ts)),
-            Some(State::Aborted) => Ok(Writer::Aborted),
-            None => Err(LimboError::InternalError(format!(
-                "versioned storage: a version written by transaction {} the clock no longer knows",
-                writer ^ TX
-            ))),
-        }
+        let guard = self.op_workers.enter_reclaim_epoch()?;
+        self.resolve_pinned(writer, &guard)
     }
 
     /// Publishes `txn`'s commit: its timestamp, after every commit before it; `log` given the
@@ -2078,9 +2530,14 @@ impl Clock {
             return Err(LimboError::IntegerOverflow);
         }
         log(ts, &txn.redo)?;
-        self.states(txn.id)?
-            .lock()
-            .insert(txn.id, State::Committed(ts));
+        let raw = txn.id ^ TX;
+        if txn.in_overflow {
+            if let Some(map) = self.overflow_states.get() {
+                map.lock().insert(raw, ts);
+            }
+        } else {
+            self.statuses.commit(raw, ts)?;
+        }
         *last = ts;
         self.visible.store(ts, Ordering::Release);
         Ok(ts)
@@ -2100,55 +2557,80 @@ impl Clock {
         self.visible.store(*last, Ordering::Release);
     }
 
-    fn set_aborted(&self, txn: &Txn) -> Result<()> {
-        self.states(txn.id)?.lock().insert(txn.id, State::Aborted);
+    fn set_aborted(&self, txn: &mut Txn) -> Result<()> {
+        if txn.finalized {
+            return Ok(());
+        }
+        let raw = txn.id ^ TX;
+        if txn.in_overflow {
+            if let Some(map) = self.overflow_states.get() {
+                map.lock().insert(raw, STATUS_ABORTED);
+            }
+        } else {
+            self.statuses.abort(raw)?;
+        }
+        txn.finalized = true;
         Ok(())
     }
 
     /// Ends `txn`: its state, its snapshot, and its records' charge (its reads' already moved to
-    /// a kept commit when it committed). Frees owned transaction buffers before releasing charges.
-    fn forget(&self, txn: &mut Txn) -> Result<()> {
-        self.states(txn.id)?.lock().remove(&txn.id);
-        {
-            let mut open = self.open.lock();
-            for start in std::iter::once(txn.start).chain(txn.reading) {
-                count_out(&mut open.all, start);
-                count_out(&mut open.txns, start);
+    /// a kept commit when it committed). Frees owned transaction buffers before releasing charges,
+    /// optionally returning a warmed [`TxnScratch`] bundle when `keep_scratch` is `true`.
+    fn forget(&self, txn: &mut Txn, keep_scratch: bool) -> Result<Option<TxnScratch>> {
+        if !txn.finalized {
+            self.set_aborted(txn)?;
+        }
+        if txn.in_overflow {
+            let raw = txn.id ^ TX;
+            if let Some(map) = self.overflow_states.get() {
+                if map.lock().remove(&raw).is_some() {
+                    self.overflow_count.fetch_sub(1, Ordering::AcqRel);
+                }
             }
+            txn.in_overflow = false;
+        }
+        if !txn.slot_released {
+            self.snap_workers.release_txn_slot(txn.snap_slot);
+            txn.slot_released = true;
         }
         // After its commit is published: one who finds it no longer writing finds its commit.
-        let mut woken = Vec::new();
-        {
-            let mut writing = self.writing.lock();
-            for tree in &txn.trees {
-                count_out(&mut writing.counts, *tree);
-                if let Some(thread) = txn.writer {
-                    let emptied = writing.threads.get_mut(tree).is_some_and(|threads| {
-                        if let Some(at) = threads.iter().position(|t| *t == thread) {
-                            threads.swap_remove(at);
+        if !txn.trees.is_empty() {
+            let mut woken = Vec::new();
+            {
+                let mut writing = self.writing.lock();
+                for tree in &txn.trees {
+                    count_out(&mut writing.counts, *tree);
+                    if let Some(thread) = txn.writer {
+                        let emptied = writing.threads.get_mut(tree).is_some_and(|threads| {
+                            if let Some(at) = threads.iter().position(|t| *t == thread) {
+                                threads.swap_remove(at);
+                            }
+                            threads.is_empty()
+                        });
+                        if emptied {
+                            writing.threads.remove(tree);
                         }
-                        threads.is_empty()
-                    });
-                    if emptied {
-                        writing.threads.remove(tree);
+                    }
+                    if !writing.counts.contains_key(tree) {
+                        woken.extend(
+                            writing
+                                .idle
+                                .remove(tree)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(_, tell)| tell),
+                        );
                     }
                 }
-                if !writing.counts.contains_key(tree) {
-                    woken.extend(
-                        writing
-                            .idle
-                            .remove(tree)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|(_, tell)| tell),
-                    );
-                }
+            }
+            // A waiter that went away dropped its end: nothing to tell it.
+            for waiter in woken {
+                let _ = waiter.try_send(());
             }
         }
-        // A waiter that went away dropped its end: nothing to tell it.
-        for waiter in woken {
-            let _ = waiter.try_send(());
-        }
+        // Dekker SeqCst fence pairing with `wait_for`'s `waiting.fetch_add(1, SeqCst)` before
+        // checking `is_txn_open(holder)`.
+        atomic::fence(Ordering::SeqCst);
         if self.waiting.load(Ordering::SeqCst) > 0 {
             let told = {
                 let mut waits = self.waits.lock();
@@ -2165,8 +2647,13 @@ impl Clock {
                 waker.wake();
             }
         }
+        let scratch = if keep_scratch {
+            txn.take_warm_scratch()
+        } else {
+            None
+        };
         txn.release_buffers_and_charge();
-        Ok(())
+        Ok(scratch)
     }
 
     /// `txn` changes a row of tree `tree`: counted among the tree's writers once, before the
@@ -2242,56 +2729,30 @@ impl Clock {
     /// The oldest open snapshot's timestamp, or the last commit's with none open: versions older
     /// than the newest one committed at or before it no snapshot can see.
     pub fn low_watermark(&self) -> Ts {
-        let open = self.open.lock();
-        let visible = self.visible.load(Ordering::Acquire);
-        open.all
-            .keys()
-            .next()
-            .copied()
-            .map_or(visible, |oldest| oldest.min(visible))
+        self.snap_workers.gc_snapshot(&self.visible).low_watermark
     }
 
     /// The oldest open transaction's start, or the last commit's with none open: no commit at or
     /// before it is concurrent with a transaction that may still commit.
     fn oldest_txn(&self) -> Ts {
-        let open = self.open.lock();
-        let visible = self.visible.load(Ordering::Acquire);
-        open.txns
-            .keys()
-            .next()
-            .copied()
-            .map_or(visible, |oldest| oldest.min(visible))
+        self.snap_workers.oldest_txn_ts(&self.visible)
     }
 
     /// Every open snapshot's start, oldest first, and the last commit's, read at once: a snapshot
     /// opened after begins at or after that commit (collection's pruning).
     fn open_starts(&self) -> (Vec<Ts>, Ts) {
-        let open = self.open.lock();
-        let visible = self.visible.load(Ordering::Acquire);
-        (open.all.keys().copied().collect(), visible)
+        self.snap_workers.open_starts(&self.visible)
     }
 }
 
-/// A row's versions before its cell's: who wrote the cell's version, its originating budget shard,
-/// and the ones before it.
+/// A row's versions before its cell's: who wrote the cell's version, the packed 8-byte
+/// [`VersionHandle`] pointing into [`UndoSlabBank`], logical older version count, and whether the
+/// leaf cell currently holds a logical delete tombstone.
 struct Head {
     writer: u64,
-    shard: usize,
-    older: Vec<Older>,
-}
-
-/// A version a snapshot may still need: the commit that wrote it, its originating budget shard,
-/// and the row (None: absent).
-struct Older {
-    written: Ts,
-    shard: usize,
-    value: Option<Vec<u8>>,
-}
-
-impl Older {
-    fn bytes(&self) -> usize {
-        size_of::<Older>().saturating_add(self.value.as_ref().map_or(0, Vec::len))
-    }
+    undo_head: VersionHandle,
+    older_len: usize,
+    removed: bool,
 }
 
 /// The bytes a head under a key of `key_len` bytes holds, with no older versions: its map entry
@@ -2300,67 +2761,25 @@ fn head_entry_bytes(key_len: usize) -> usize {
     size_of::<(Vec<u8>, Head)>().saturating_add(key_len)
 }
 
-impl Head {
-    /// Appends this head entry's charge and every remaining `Older` version's charge into `out`
-    /// so the caller can drop `self` FIRST and then release charges outside head-shard locks.
-    fn push_charges(&self, key_len: usize, out: &mut Vec<(usize, u64)>) {
-        out.push((
-            self.shard,
-            u64::try_from(head_entry_bytes(key_len)).unwrap_or(u64::MAX),
-        ));
-        for older in &self.older {
-            out.push((
-                older.shard,
-                u64::try_from(older.bytes()).unwrap_or(u64::MAX),
-            ));
-        }
-    }
-
-    /// Drops the older versions no snapshot needs (Steam's pruning: Böttcher, Leis, Neumann,
-    /// Kemper, PVLDB 12(6), 2019; interval collection, Lee et al., SIGMOD 2016) and appends each
-    /// dropped [`Older`]'s `(shard, bytes)` to `freed` so the caller releases them strictly AFTER
-    /// the pruned payloads are dropped and the head-shard lock is released.
-    fn prune(&mut self, cell: Option<Ts>, open: &[Ts], visible: Ts, freed: &mut Vec<(usize, u64)>) {
-        let mut keep: Vec<bool> = self.older.iter().map(|o| o.written > visible).collect();
-        let mut mark = |at: Ts| {
-            if cell.is_some_and(|c| c <= at) {
-                return;
-            }
-            if let Some(slot) = self
-                .older
-                .iter()
-                .position(|o| o.written <= at)
-                .and_then(|i| keep.get_mut(i))
-            {
-                *slot = true;
-            }
-        };
-        for &at in open {
-            mark(at);
-        }
-        mark(visible);
-        if cell.is_none() {
-            if let Some(first) = keep.first_mut() {
-                *first = true;
-            }
-        }
-        let mut kept = keep.into_iter();
-        self.older.retain(|older| {
-            let stay = kept.next().unwrap_or(true);
-            if !stay {
-                let bytes = u64::try_from(older.bytes()).unwrap_or(u64::MAX);
-                freed.push((older.shard, bytes));
-            }
-            stay
-        });
-    }
+/// Per-tree segmented undo slab bank paired with per-lane OS-parked write locks (acquired via
+/// uncontended lock-free `try_lock` probing on the common path, falling back cleanly to OS-parked
+/// blocking under >cores writer oversubscription with zero spinning/sleeping).
+struct UndoLaneBank {
+    bank: RwLock<UndoSlabBank>,
+    lane_locks: Box<[Mutex<()>]>,
 }
 
-/// A B-link tree whose rows have versions.
+/// A B-link tree whose rows have versions backed by immutable segmented [`UndoSlabBank`] slabs
+/// and a LeanStore-style [`GraveyardIndex`].
 pub struct VTree {
     pub id: u64,
     tree: Tree,
     heads: Vec<Mutex<FxHashMap<Vec<u8>, Head>>>,
+    /// Segmented undo slab bank (initialized lazily on first non-empty undo version append).
+    undo: OnceLock<UndoLaneBank>,
+    /// Auxiliary tombstone graveyard (initialized lazily when `collect` moves a committed delete
+    /// out of hot leaves; bypassed in 1 `Acquire` load when empty or `snap_ts >= graveyard_max_ts`).
+    graveyard: OnceLock<GraveyardIndex>,
     /// Granting budget captured lazily on first version reservation so retained `Arc<VTree>`
     /// handles keep live charges accounted in `Source` past `Versioned::drop` and handles obtained
     /// before `Versioned::with_budget` always bind to the replacement budget (zero `Arc` cycles).
@@ -2380,6 +2799,8 @@ impl VTree {
             heads: (0..SHARDS)
                 .map(|_| Mutex::new(FxHashMap::default()))
                 .collect(),
+            undo: OnceLock::new(),
+            graveyard: OnceLock::new(),
             budget: OnceLock::new(),
         }
     }
@@ -2412,15 +2833,198 @@ impl VTree {
         }
     }
 
+    fn ensure_undo(&self, budget: &Budget) -> Result<&UndoLaneBank> {
+        if let Some(undo) = self.undo.get() {
+            return Ok(undo);
+        }
+        let worker_count = budget_shard_count().clamp(1, SHARDS);
+        let min_seg = SEGMENT_HEADER_BYTES
+            .checked_add(RECORD_HEADER_BYTES)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let default_seg = default_segment_bytes();
+        let limit = budget.limit();
+        let segment_bytes = if limit == u64::MAX {
+            default_seg
+        } else {
+            let denom = u64::try_from(worker_count.saturating_mul(4)).unwrap_or(u64::MAX);
+            let derived = limit.checked_div(denom).unwrap_or(0);
+            usize::try_from(derived)
+                .unwrap_or(default_seg)
+                .clamp(min_seg, default_seg)
+        };
+        let bank = UndoSlabBank::with_source(worker_count, segment_bytes, budget.credit_source())?;
+        let lane_locks = (0..worker_count)
+            .map(|_| Mutex::new(()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let _ = self.undo.set(UndoLaneBank {
+            bank: RwLock::new(bank),
+            lane_locks,
+        });
+        self.undo.get().ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing undo slab bank".into())
+        })
+    }
+
+    fn ensure_graveyard(&self, budget: &Budget) -> &GraveyardIndex {
+        self.graveyard
+            .get_or_init(|| GraveyardIndex::with_source(budget.credit_source()))
+    }
+
+    /// 1-load fast-path check: returns `false` with zero locks whenever the graveyard is absent,
+    /// empty, or strictly older than `snap_ts`.
+    #[inline]
+    pub fn needs_graveyard(&self, snap_ts: Ts) -> bool {
+        self.graveyard
+            .get()
+            .is_some_and(|gy| gy.needs_graveyard(snap_ts))
+    }
+
+    fn append_undo(
+        &self,
+        budget: &Budget,
+        hint: usize,
+        commit_ts: Ts,
+        prev: VersionHandle,
+        flags: u8,
+        payload: &[u8],
+    ) -> Result<VersionHandle> {
+        let undo = self.ensure_undo(budget)?;
+        let bank = undo.bank.read();
+        let len = undo.lane_locks.len();
+        let start = hint.checked_rem(len).unwrap_or(0);
+        for offset in 0..len {
+            let raw = start.saturating_add(offset);
+            let idx = if raw >= len {
+                raw.saturating_sub(len)
+            } else {
+                raw
+            };
+            let Some(lock) = undo.lane_locks.get(idx) else {
+                continue;
+            };
+            if let Some(_guard) = lock.try_lock() {
+                let worker_id = u16::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?;
+                return bank.append(worker_id, commit_ts, prev, flags, payload);
+            }
+        }
+        let lock = undo.lane_locks.get(start).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing undo lane lock".into())
+        })?;
+        let _guard = lock.lock();
+        let worker_id = u16::try_from(start).map_err(|_| LimboError::IntegerOverflow)?;
+        bank.append(worker_id, commit_ts, prev, flags, payload)
+    }
+
+    fn resolve_undo_as_of(&self, head: VersionHandle, snap_ts: Ts) -> Result<Option<Vec<u8>>> {
+        if head.is_none() {
+            return Ok(None);
+        }
+        let Some(undo) = self.undo.get() else {
+            return Err(LimboError::Corrupt(
+                "versioned storage: undo handle present without undo slab bank".into(),
+            ));
+        };
+        let bank = undo.bank.read();
+        match bank.resolve_as_of(head, snap_ts)? {
+            Some(delta) if !delta.is_removed() => Ok(Some(delta.payload.to_vec()?)),
+            _ => Ok(None),
+        }
+    }
+
+    fn resolve_undo_top_value(&self, head: VersionHandle) -> Result<Option<Vec<u8>>> {
+        if head.is_none() {
+            return Ok(None);
+        }
+        let Some(undo) = self.undo.get() else {
+            return Err(LimboError::Corrupt(
+                "versioned storage: undo handle present without undo slab bank".into(),
+            ));
+        };
+        let bank = undo.bank.read();
+        let delta = bank.get(head)?;
+        Ok(if delta.is_removed() {
+            None
+        } else {
+            Some(delta.payload.to_vec()?)
+        })
+    }
+
+    fn resolve_undo_top_ts(&self, head: VersionHandle) -> Result<Ts> {
+        if head.is_none() {
+            return Ok(0);
+        }
+        let Some(undo) = self.undo.get() else {
+            return Err(LimboError::Corrupt(
+                "versioned storage: undo handle present without undo slab bank".into(),
+            ));
+        };
+        let bank = undo.bank.read();
+        Ok(bank.get(head)?.commit_ts)
+    }
+
+    fn lookup_graveyard_as_of(&self, key: &[u8], snap_ts: Ts) -> Result<Option<Vec<u8>>> {
+        let Some(gy) = self.graveyard.get() else {
+            return Ok(None);
+        };
+        let Some(entry) = gy.lookup_as_of(key, snap_ts) else {
+            return Ok(None);
+        };
+        self.resolve_undo_as_of(entry.prev_handle, snap_ts)
+    }
+
+    #[inline]
+    fn graveyard_has_newer_delete(&self, key: &[u8], snap_ts: Ts) -> bool {
+        self.graveyard
+            .get()
+            .is_some_and(|gy| gy.lookup_as_of(key, snap_ts).is_some())
+    }
+
+    /// Collects visible graveyard `(key, value)` rows for `snap_ts` sorted by this tree's
+    /// comparator, filtered by `predicate`. Cold path only called when `needs_graveyard(snap_ts)`.
+    fn collect_graveyard_rows(
+        &self,
+        snap_ts: Ts,
+        mut predicate: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let Some(gy) = self.graveyard.get() else {
+            return Ok(Vec::new());
+        };
+        if !gy.needs_graveyard(snap_ts) {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<(Vec<u8>, GraveyardEntry)> = Vec::new();
+        gy.visit_as_of(.., snap_ts, |key, entry| {
+            if predicate(key)? {
+                entries.push((key.to_vec(), entry));
+            }
+            Ok(())
+        })?;
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cmp = self.tree.compare();
+        entries.sort_by(|(a, _), (b, _)| cmp(a, b));
+        let mut rows = Vec::with_capacity(entries.len());
+        for (key, entry) in entries {
+            if let Some(val) = self.resolve_undo_as_of(entry.prev_handle, snap_ts)? {
+                rows.push((key, val));
+            }
+        }
+        Ok(rows)
+    }
+
     /// The version of a row `snap` sees, its cell and head given (the leaf latched).
     fn visible(
+        &self,
         clock: &Clock,
         snap: &Snapshot,
+        key: &[u8],
         cell: Option<Cell<'_>>,
         head: Option<&Head>,
     ) -> Result<Option<Vec<u8>>> {
         let Some(c) = cell else {
-            return Ok(None);
+            return self.lookup_graveyard_as_of(key, snap.start);
         };
         if !c.flags.versioned {
             return Ok(row_of(Some(c)));
@@ -2440,14 +3044,23 @@ impl VTree {
         if cell_seen {
             return Ok(row_of(Some(c)));
         }
-        Ok(head
-            .older
-            .iter()
-            .find(|o| o.written <= snap.start)
-            .and_then(|o| o.value.clone()))
+        if head.undo_head.is_some() {
+            if let Some(undo) = self.undo.get() {
+                let bank = undo.bank.read();
+                if let Some(delta) = bank.resolve_as_of(head.undo_head, snap.start)? {
+                    return Ok(if delta.is_removed() {
+                        None
+                    } else {
+                        Some(delta.payload.to_vec()?)
+                    });
+                }
+            }
+        }
+        self.lookup_graveyard_as_of(key, snap.start)
     }
 
-    /// The row under `key` as `snap` sees it.
+    /// The row under `key` as `snap` sees it. Unversioned cells bypass `heads`, `undo`, and
+    /// `graveyard` completely (zero locks); absent cells skip an empty/older graveyard in 1 load.
     pub fn get(
         &self,
         pool: &Pool,
@@ -2456,9 +3069,13 @@ impl VTree {
         snap: &Snapshot,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        self.tree.read_with(pool, d, key, |cell| {
-            let heads = self.heads(key)?.lock();
-            Self::visible(clock, snap, cell, heads.get(key))
+        self.tree.read_with(pool, d, key, |cell| match cell {
+            Some(c) if !c.flags.versioned => Ok(row_of(Some(c))),
+            Some(c) => {
+                let heads = self.heads(key)?.lock();
+                self.visible(clock, snap, key, Some(c), heads.get(key))
+            }
+            None => self.lookup_graveyard_as_of(key, snap.start),
         })
     }
 
@@ -2472,15 +3089,66 @@ impl VTree {
         from: Option<&[u8]>,
         mut f: impl FnMut(&[u8], Vec<u8>) -> bool,
     ) -> Result<()> {
+        if !self.needs_graveyard(snap.start) {
+            return self.tree.scan_with(pool, d, from, |key, cell| {
+                let row = if cell.flags.versioned {
+                    let heads = self.heads(key)?.lock();
+                    self.visible(clock, snap, key, Some(cell), heads.get(key))?
+                } else {
+                    row_of(Some(cell))
+                };
+                Ok(row.is_none_or(|row| f(key, row)))
+            });
+        }
+
+        let cmp = self.tree.compare();
+        let gy_rows = self.collect_graveyard_rows(snap.start, |k| {
+            Ok(from.is_none_or(|lo| cmp(k, lo) != Order::Less))
+        })?;
+        let mut gy_iter = gy_rows.into_iter().peekable();
+        let mut keep_going = true;
+
         self.tree.scan_with(pool, d, from, |key, cell| {
+            while let Some((gk, _)) = gy_iter.peek() {
+                match cmp(gk, key) {
+                    Order::Less => {
+                        if let Some((gk, gv)) = gy_iter.next() {
+                            if !f(&gk, gv) {
+                                keep_going = false;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Order::Equal => {
+                        let _ = gy_iter.next();
+                        break;
+                    }
+                    Order::Greater => break,
+                }
+            }
             let row = if cell.flags.versioned {
                 let heads = self.heads(key)?.lock();
-                Self::visible(clock, snap, Some(cell), heads.get(key))?
+                self.visible(clock, snap, key, Some(cell), heads.get(key))?
             } else {
                 row_of(Some(cell))
             };
-            Ok(row.is_none_or(|row| f(key, row)))
-        })
+            if let Some(row) = row {
+                if !f(key, row) {
+                    keep_going = false;
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+
+        if keep_going {
+            for (gk, gv) in gy_iter {
+                if !f(&gk, gv) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Up to `most` rows from `from` on as `snap` sees them, in key order.
@@ -2546,16 +3214,15 @@ impl VTree {
         }
         let size = size_of::<(u64, Vec<u8>)>().saturating_add(key.len());
         let tree = self.id;
-        txn.reads.keep(
-            &clock.budget,
-            txn.budget_shard,
-            &mut txn.read_bytes,
-            tree,
-            size,
-            |r| {
+        let cb = clock.budget.credit_budget();
+        let mut payer = CreditPayer {
+            lease: &mut txn.credit_lease,
+            budget: cb,
+        };
+        txn.reads
+            .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
                 r.points.push((tree, key.to_vec()));
-            },
-        )?;
+            })?;
         Ok(row)
     }
 
@@ -2589,22 +3256,22 @@ impl VTree {
             to,
         };
         let size = usize::try_from(span.bytes()).map_err(|_| LimboError::IntegerOverflow)?;
-        txn.reads.keep(
-            &clock.budget,
-            txn.budget_shard,
-            &mut txn.read_bytes,
-            self.id,
-            size,
-            |r| {
+        let cb = clock.budget.credit_budget();
+        let mut payer = CreditPayer {
+            lease: &mut txn.credit_lease,
+            budget: cb,
+        };
+        txn.reads
+            .keep(&mut payer, &mut txn.read_bytes, self.id, size, |r| {
                 r.spans.push(span);
-            },
-        )?;
+            })?;
         Ok(rows)
     }
 
     /// `txn` takes the row under `key` (its leaf latched, `cell` its cell): refused if another
     /// transaction's change to it is open or committed after `txn`'s snapshot; the version `txn`
-    /// replaces kept for the snapshots that see it. The row as `txn` saw it before.
+    /// replaces is appended into [`UndoSlabBank`] for the snapshots that see it. Returns the row
+    /// as `txn` saw it before.
     fn take(
         &self,
         clock: &Clock,
@@ -2617,38 +3284,34 @@ impl VTree {
         self.bind_budget(&clock.budget)?;
         let before = row_of(cell);
         clock.writes_to(txn, self.id)?;
-        // What the version kept for the snapshots that see it, and `txn`'s note of the row, take
-        // from the budget: reserved before anything changes, so a refusal leaves the row as it is.
-        let shard = txn.budget_shard;
-        let older = Older {
-            written: 0,
-            shard,
-            value: before.clone(),
-        };
+        let lane_hint = txn.snap_slot;
         match heads.get_mut(key) {
             Some(head) => match clock.resolve(head.writer)? {
                 Writer::Open(id) if id == txn.id => {}
                 Writer::Open(id) => return Err(txn.taken(Some(id))),
                 Writer::Committed(ts) if ts > txn.start => return Err(txn.taken(None)),
                 Writer::Committed(ts) => {
-                    let older_charge =
-                        clock
-                            .budget
-                            .reserve_on(shard, "a row's version", older.bytes())?;
-                    let noted_key = match txn.prepare_changed_push(&clock.budget, key) {
-                        Ok(k) => k,
+                    let noted_key = txn.prepare_changed_push(key)?;
+                    let (flags, payload): (u8, &[u8]) = match before.as_deref() {
+                        Some(v) => (0, v),
+                        None => (UNDO_FLAG_REMOVED, &[]),
+                    };
+                    let handle = match self.append_undo(
+                        &clock.budget,
+                        lane_hint,
+                        ts,
+                        head.undo_head,
+                        flags,
+                        payload,
+                    ) {
+                        Ok(h) => h,
                         Err(e) => {
-                            clock.budget.release_on(shard, older_charge);
+                            txn.undo_prepared_changed_push(noted_key);
                             return Err(e);
                         }
                     };
-                    head.older.insert(
-                        0,
-                        Older {
-                            written: ts,
-                            ..older
-                        },
-                    );
+                    head.undo_head = handle;
+                    head.older_len = head.older_len.saturating_add(1);
                     head.writer = txn.id;
                     txn.changed.push((self.id, noted_key));
                 }
@@ -2659,26 +3322,51 @@ impl VTree {
                 }
             },
             None => {
-                let head_and_older = head_entry_bytes(key.len())
-                    .checked_add(older.bytes())
-                    .ok_or(LimboError::IntegerOverflow)?;
-                let head_and_older_charge =
-                    clock
-                        .budget
-                        .reserve_on(shard, "a row's version", head_and_older)?;
-                let noted_key = match txn.prepare_changed_push(&clock.budget, key) {
+                // FWW conflict against a committed delete already moved to GraveyardIndex.
+                if self.graveyard_has_newer_delete(key, txn.start) {
+                    return Err(txn.taken(None));
+                }
+                let head_bytes = u64::try_from(head_entry_bytes(key.len()))
+                    .map_err(|_| LimboError::IntegerOverflow)?;
+                clock
+                    .budget
+                    .credit_budget()
+                    .take("a row's version", head_bytes)?;
+                let noted_key = match txn.prepare_changed_push(key) {
                     Ok(k) => k,
                     Err(e) => {
-                        clock.budget.release_on(shard, head_and_older_charge);
+                        clock.budget.credit_budget().give(head_bytes);
                         return Err(e);
                     }
+                };
+                // Brand-new key insert (`before.is_none()`): skip UndoSlabBank allocation
+                // (`undo_head = VersionHandle::NONE`, `older_len = 0`) so bulk inserts and
+                // rolled-back overflow rows hold zero undo slab bytes.
+                let (undo_head, older_len) = match before.as_deref() {
+                    Some(v) => match self.append_undo(
+                        &clock.budget,
+                        lane_hint,
+                        0,
+                        VersionHandle::NONE,
+                        0,
+                        v,
+                    ) {
+                        Ok(h) => (h, 1usize),
+                        Err(e) => {
+                            txn.undo_prepared_changed_push(noted_key);
+                            clock.budget.credit_budget().give(head_bytes);
+                            return Err(e);
+                        }
+                    },
+                    None => (VersionHandle::NONE, 0usize),
                 };
                 heads.insert(
                     key.to_vec(),
                     Head {
                         writer: txn.id,
-                        shard,
-                        older: vec![older],
+                        undo_head,
+                        older_len,
+                        removed: cell.is_some_and(|c| c.flags.removed),
                     },
                 );
                 txn.changed.push((self.id, noted_key));
@@ -2715,6 +3403,18 @@ impl VTree {
                     None => 0,
                 };
                 let Some(removed) = cell.map(|c| c.flags.removed) else {
+                    // If the row was deleted and moved to the graveyard after `txn.start`,
+                    // report `RowTaken(None)` so READ COMMITTED EPQ can follow or report `Gone`.
+                    if let Some(entry) = self
+                        .graveyard
+                        .get()
+                        .and_then(|gy| gy.lookup_as_of(key, txn.start))
+                    {
+                        if txn.rules.follows {
+                            return Ok((Change::Keep, (entry.delete_ts, true)));
+                        }
+                        return Err(txn.taken(None));
+                    }
                     return Err(LimboError::InternalError(
                         "versioned storage: a row locked that is in no leaf".into(),
                     ));
@@ -2738,7 +3438,14 @@ impl VTree {
         if newest <= seen {
             return Ok(Locked::Held);
         }
-        txn.locked.push((self.id, key.to_vec()));
+        if !removed {
+            txn.locked.push((self.id, key.to_vec()));
+        } else if self
+            .tree
+            .read_with(pool, d, key, |cell| Ok(cell.is_some()))?
+        {
+            txn.locked.push((self.id, key.to_vec()));
+        }
         Ok(Locked::Moved { removed })
     }
 
@@ -2760,24 +3467,34 @@ impl VTree {
             let mut heads = self.heads(key)?.lock();
             self.bind_budget(&clock.budget)?;
             let old_len = txn.redo.len();
-            let grew =
+            let grew = {
+                let cb = clock.budget.credit_budget();
+                let mut payer = CreditPayer {
+                    lease: &mut txn.credit_lease,
+                    budget: cb,
+                };
                 txn.redo
-                    .prepare_grow(op_len, &clock.budget, txn.budget_shard, &mut txn.charged)?;
+                    .prepare_grow(op_len, &mut payer, &mut txn.charged)?
+            };
             let before = match self.take(clock, txn, key, cell, &mut heads) {
                 Ok(before) => before,
                 Err(e) => {
                     if grew {
-                        txn.redo.shrink_to_budgeted(
-                            old_len,
-                            &clock.budget,
-                            txn.budget_shard,
-                            &mut txn.charged,
-                        )?;
+                        let cb = clock.budget.credit_budget();
+                        let mut payer = CreditPayer {
+                            lease: &mut txn.credit_lease,
+                            budget: cb,
+                        };
+                        txn.redo
+                            .shrink_to_budgeted(old_len, &mut payer, &mut txn.charged)?;
                     }
                     return Err(e);
                 }
             };
             txn.redo.push_put_unchecked_cap(self.id, key, value)?;
+            if let Some(head) = heads.get_mut(key) {
+                head.removed = false;
+            }
             let flags = Flags {
                 versioned: true,
                 removed: false,
@@ -2800,38 +3517,53 @@ impl VTree {
         let op_len = redo::remove_encoded_len(key.len())?;
         self.tree.modify(pool, d, key, |cell| {
             let mut heads = self.heads(key)?.lock();
-            let seen = Self::visible(clock, &txn.newest(), cell, heads.get(key))?;
+            let seen = self.visible(clock, &txn.newest(), key, cell, heads.get(key))?;
             if seen.is_none() {
-                // Nothing to remove, unless the cell is another's change, which conflicts.
+                // Nothing to remove, unless the cell (or graveyard) holds another's newer change.
                 if let Some(head) = heads.get(key) {
                     match clock.resolve(head.writer)? {
                         Writer::Open(id) if id != txn.id => return Err(txn.taken(Some(id))),
                         Writer::Committed(ts) if ts > txn.start => return Err(txn.taken(None)),
                         _ => {}
                     }
+                } else if self.graveyard_has_newer_delete(key, txn.start) {
+                    return Err(txn.taken(None));
                 }
                 return Ok((Change::Keep, None));
             }
+            if cell.is_none() && self.graveyard_has_newer_delete(key, txn.start) {
+                return Err(txn.taken(None));
+            }
             self.bind_budget(&clock.budget)?;
             let old_len = txn.redo.len();
-            let grew =
+            let grew = {
+                let cb = clock.budget.credit_budget();
+                let mut payer = CreditPayer {
+                    lease: &mut txn.credit_lease,
+                    budget: cb,
+                };
                 txn.redo
-                    .prepare_grow(op_len, &clock.budget, txn.budget_shard, &mut txn.charged)?;
+                    .prepare_grow(op_len, &mut payer, &mut txn.charged)?
+            };
             let before = match self.take(clock, txn, key, cell, &mut heads) {
                 Ok(before) => before,
                 Err(e) => {
                     if grew {
-                        txn.redo.shrink_to_budgeted(
-                            old_len,
-                            &clock.budget,
-                            txn.budget_shard,
-                            &mut txn.charged,
-                        )?;
+                        let cb = clock.budget.credit_budget();
+                        let mut payer = CreditPayer {
+                            lease: &mut txn.credit_lease,
+                            budget: cb,
+                        };
+                        txn.redo
+                            .shrink_to_budgeted(old_len, &mut payer, &mut txn.charged)?;
                     }
                     return Err(e);
                 }
             };
             txn.redo.push_remove_unchecked_cap(self.id, key)?;
+            if let Some(head) = heads.get_mut(key) {
+                head.removed = true;
+            }
             let flags = Flags {
                 versioned: true,
                 removed: true,
@@ -2850,9 +3582,9 @@ impl VTree {
                 })
             }
             Op::Remove { key, .. } => self.tree.modify(pool, d, key, |_| Ok((Change::Remove, ()))),
-            Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } => {
+            Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } | Op::Header(_) => {
                 Err(LimboError::InternalError(
-                    "versioned storage: a tree made, dropped or ordered replayed as a row change"
+                    "versioned storage: a tree DDL or header record replayed as a row change"
                         .into(),
                 ))
             }
@@ -2860,20 +3592,39 @@ impl VTree {
     }
 
     /// The rows whose cell isn't their version as of `ts` (a change of a transaction still open,
-    /// or committed after `ts`), each with that version: a checkpoint's list (decision 7). Asked
-    /// while no page can change.
+    /// committed after `ts`, or deleted into the graveyard after `ts`), each with that version: a
+    /// checkpoint's list (decision 7). Asked while no page can change.
     fn corrections(&self, clock: &Clock, ts: Ts, out: &mut Vec<Op>) -> Result<()> {
+        let mut covered: FxHashSet<Vec<u8>> = FxHashSet::default();
+        let has_gy = self.needs_graveyard(ts);
         for shard in &self.heads {
             let heads = shard.lock();
             for (key, head) in heads.iter() {
+                if has_gy {
+                    covered.insert(key.clone());
+                }
                 if matches!(clock.resolve(head.writer)?, Writer::Committed(w) if w <= ts) {
                     continue;
                 }
-                let then = head
-                    .older
-                    .iter()
-                    .find(|o| o.written <= ts)
-                    .and_then(|o| o.value.clone());
+                let then = if head.undo_head.is_some() {
+                    if let Some(undo) = self.undo.get() {
+                        let bank = undo.bank.read();
+                        match bank.resolve_as_of(head.undo_head, ts)? {
+                            Some(delta) => {
+                                if delta.is_removed() {
+                                    None
+                                } else {
+                                    Some(delta.payload.to_vec()?)
+                                }
+                            }
+                            None => self.lookup_graveyard_as_of(key, ts)?,
+                        }
+                    } else {
+                        self.lookup_graveyard_as_of(key, ts)?
+                    }
+                } else {
+                    self.lookup_graveyard_as_of(key, ts)?
+                };
                 out.push(match then {
                     Some(value) => Op::Put {
                         tree: self.id,
@@ -2885,6 +3636,23 @@ impl VTree {
                         key: key.clone(),
                     },
                 });
+            }
+        }
+        if has_gy {
+            if let Some(gy) = self.graveyard.get() {
+                gy.visit_as_of(.., ts, |key, entry| {
+                    if covered.contains(key) {
+                        return Ok(());
+                    }
+                    if let Some(value) = self.resolve_undo_as_of(entry.prev_handle, ts)? {
+                        out.push(Op::Put {
+                            tree: self.id,
+                            key: key.to_vec(),
+                            value,
+                        });
+                    }
+                    Ok(())
+                })?;
             }
         }
         Ok(())
@@ -2901,17 +3669,68 @@ impl VTree {
     }
 
     /// `f` on each of cells `cells` of `leaf` (a page under its latch) whose row `snap` sees, in
-    /// key order: its key and that row.
-    pub(super) fn leaf_rows(
+    /// key order: its key and that row. When `needs_graveyard(snap.start)` is true, merges any
+    /// graveyarded tombstones in `[low, high)` satisfying `include_graveyard` in comparator order.
+    pub(super) fn leaf_rows_bounded(
         &self,
         clock: &Clock,
         snap: &Snapshot,
         leaf: &[u8],
         cells: std::ops::Range<usize>,
+        low: Option<&[u8]>,
+        high: Option<&[u8]>,
+        mut include_graveyard: impl FnMut(&[u8]) -> Result<bool>,
         mut f: impl FnMut(&[u8], &[u8]) -> Result<()>,
     ) -> Result<()> {
+        if !self.needs_graveyard(snap.start) {
+            for i in cells {
+                let key = page::key(leaf, i)?;
+                let cell = Cell {
+                    flags: page::flags(leaf, i)?,
+                    value: page::value(leaf, i)?,
+                };
+                if cell.flags.versioned {
+                    let row = {
+                        let heads = self.heads(key)?.lock();
+                        self.visible(clock, snap, key, Some(cell), heads.get(key))?
+                    };
+                    if let Some(row) = row {
+                        f(key, &row)?;
+                    }
+                } else if !cell.flags.removed {
+                    f(key, cell.value)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let cmp = self.tree.compare();
+        let gy_rows = self.collect_graveyard_rows(snap.start, |k| {
+            let in_bounds = low.is_none_or(|l| cmp(k, l) != Order::Less)
+                && high.is_none_or(|h| cmp(k, h) == Order::Less);
+            if !in_bounds {
+                return Ok(false);
+            }
+            include_graveyard(k)
+        })?;
+        let mut gy_iter = gy_rows.into_iter().peekable();
+
         for i in cells {
             let key = page::key(leaf, i)?;
+            while let Some((gk, _)) = gy_iter.peek() {
+                match cmp(gk, key) {
+                    Order::Less => {
+                        if let Some((gk, gv)) = gy_iter.next() {
+                            f(&gk, &gv)?;
+                        }
+                    }
+                    Order::Equal => {
+                        let _ = gy_iter.next();
+                        break;
+                    }
+                    Order::Greater => break,
+                }
+            }
             let cell = Cell {
                 flags: page::flags(leaf, i)?,
                 value: page::value(leaf, i)?,
@@ -2919,7 +3738,7 @@ impl VTree {
             if cell.flags.versioned {
                 let row = {
                     let heads = self.heads(key)?.lock();
-                    Self::visible(clock, snap, Some(cell), heads.get(key))?
+                    self.visible(clock, snap, key, Some(cell), heads.get(key))?
                 };
                 if let Some(row) = row {
                     f(key, &row)?;
@@ -2927,6 +3746,9 @@ impl VTree {
             } else if !cell.flags.removed {
                 f(key, cell.value)?;
             }
+        }
+        for (gk, gv) in gy_iter {
+            f(&gk, &gv)?;
         }
         Ok(())
     }
@@ -2946,16 +3768,17 @@ impl VTree {
             Tree::check_row(key, v)?;
         }
         self.tree.modify(pool, d, key, |cell| {
-            let heads = self.heads(key)?.lock();
-            let Some(head) = heads.get(key).filter(|h| h.writer == txn.id) else {
+            let mut heads = self.heads(key)?.lock();
+            let Some(head) = heads.get_mut(key).filter(|h| h.writer == txn.id) else {
                 return Err(LimboError::InternalError(
                     "versioned storage: a savepoint's row its transaction doesn't hold".into(),
                 ));
             };
             let value = match value {
                 Some(value) => value.map(<[u8]>::to_vec),
-                None => head.older.first().and_then(|o| o.value.clone()),
+                None => self.resolve_undo_top_value(head.undo_head)?,
             };
+            head.removed = value.is_none();
             let change = match (value, cell) {
                 (Some(v), _) => Change::Put(
                     v,
@@ -2991,28 +3814,57 @@ impl VTree {
             let Some(head) = heads.get_mut(key) else {
                 return Ok((Change::Keep, ()));
             };
-            if head.writer != txn.id || head.older.is_empty() {
+            if head.writer != txn.id {
                 return Ok((Change::Keep, ()));
             }
-            let prior = head.older.remove(0);
-            head.writer = prior.written;
-            detached.charges.push((
-                prior.shard,
-                u64::try_from(prior.bytes()).unwrap_or(u64::MAX),
-            ));
-            let change = if head.older.is_empty() && prior.written == 0 {
-                // No snapshot needs anything older: the row is as it was before any.
+            if head.undo_head.is_none() {
+                // Brand-new key inserted by `txn` with no prior version: remove head and leaf cell.
                 if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
-                    removed_head.push_charges(removed_key.len(), &mut detached.charges);
+                    detached.bytes = detached.bytes.saturating_add(
+                        u64::try_from(head_entry_bytes(removed_key.len())).unwrap_or(u64::MAX),
+                    );
                     detached.detached = Some((removed_key, removed_head));
                 }
-                match (prior.value, cell) {
+                let change = match cell {
+                    Some(_) => Change::Remove,
+                    None => Change::Keep,
+                };
+                return Ok((change, ()));
+            }
+            let (prior_ts, prior_prev, prior_value) = {
+                let Some(undo) = self.undo.get() else {
+                    return Err(LimboError::Corrupt(
+                        "versioned storage: undo handle present without undo slab bank".into(),
+                    ));
+                };
+                let bank = undo.bank.read();
+                let delta = bank.get(head.undo_head)?;
+                let val = if delta.is_removed() {
+                    None
+                } else {
+                    Some(delta.payload.to_vec()?)
+                };
+                (delta.commit_ts, delta.prev, val)
+            };
+            head.writer = prior_ts;
+            head.undo_head = prior_prev;
+            head.older_len = head.older_len.saturating_sub(1);
+            head.removed = prior_value.is_none();
+            let change = if head.undo_head.is_none() && prior_ts == 0 {
+                // No snapshot needs anything older: the row is as it was before any.
+                if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
+                    detached.bytes = detached.bytes.saturating_add(
+                        u64::try_from(head_entry_bytes(removed_key.len())).unwrap_or(u64::MAX),
+                    );
+                    detached.detached = Some((removed_key, removed_head));
+                }
+                match (prior_value, cell) {
                     (Some(v), _) => Change::Put(v, Flags::default()),
                     (None, Some(_)) => Change::Remove,
                     (None, None) => Change::Keep,
                 }
             } else {
-                match prior.value {
+                match prior_value {
                     Some(v) => Change::Put(
                         v,
                         Flags {
@@ -3033,12 +3885,12 @@ impl VTree {
     }
 }
 
-/// Drops detached head/key payloads and settles detached `(shard, bytes)` charges strictly after
-/// `Tree::modify` returns on both `Ok` and `Err` (outside head-shard locks and leaf latches).
+/// Drops detached head/key payloads and settles detached head bytes strictly after `Tree::modify`
+/// returns on both `Ok` and `Err` (outside head-shard locks and leaf latches).
 struct DetachedCharges<'a> {
     budget: &'a Budget,
     detached: Option<(Vec<u8>, Head)>,
-    charges: Vec<(usize, u64)>,
+    bytes: u64,
 }
 
 impl<'a> DetachedCharges<'a> {
@@ -3046,7 +3898,7 @@ impl<'a> DetachedCharges<'a> {
         Self {
             budget,
             detached: None,
-            charges: Vec::new(),
+            bytes: 0,
         }
     }
 }
@@ -3054,7 +3906,9 @@ impl<'a> DetachedCharges<'a> {
 impl Drop for DetachedCharges<'_> {
     fn drop(&mut self) {
         drop(self.detached.take());
-        self.budget.release_charges(&self.charges);
+        if self.bytes > 0 {
+            self.budget.credit_budget().give(self.bytes);
+        }
     }
 }
 
@@ -3063,19 +3917,107 @@ impl Drop for VTree {
         let Some(budget) = self.budget.get() else {
             return;
         };
+        let mut total_head_bytes = 0u64;
         for shard in &self.heads {
-            // Drain the map and drop all keys, Heads, and Older payloads FIRST, then refund
-            // charges strictly outside head-shard locks.
+            // Drain the map and drop all keys and Heads FIRST, then refund charges strictly
+            // outside head-shard locks. `undo` and `graveyard` drop immediately after, freeing
+            // their segment/tombstone buffers before their `BudgetBacking::drop` refunds `Source`.
             let drained = std::mem::take(&mut *shard.lock());
             if drained.is_empty() {
                 continue;
             }
-            let mut charges = Vec::with_capacity(drained.len());
-            for (key, head) in &drained {
-                head.push_charges(key.len(), &mut charges);
+            for key in drained.keys() {
+                total_head_bytes = total_head_bytes
+                    .saturating_add(u64::try_from(head_entry_bytes(key.len())).unwrap_or(u64::MAX));
             }
             drop(drained);
-            budget.release_charges(&charges);
+        }
+        if total_head_bytes > 0 {
+            budget.credit_budget().give(total_head_bytes);
+        }
+    }
+}
+
+/// Maximum addressable tree IDs in [`TreeTable`], derived from SQLite's 32-bit root page space.
+#[inline]
+fn tree_table_capacity() -> usize {
+    usize::try_from(u32::MAX).unwrap_or(usize::MAX.saturating_sub(1))
+}
+
+/// Lock-free epoch-pinned tree slot entry stored inside [`TreeTable`].
+///
+/// Hot reads (`with_ref`) borrow `&VTree` with zero `RwLock`, zero `Arc::clone`, and zero
+/// refcount bouncing (`arc_swap::ArcSwapOption::load`), while `clear` drops the `Arc<VTree>`
+/// immediately once active operation epochs advance past `drop_epoch`.
+struct TreeSlotEntry {
+    #[cfg(not(shuttle))]
+    tree: arc_swap::ArcSwapOption<VTree>,
+    #[cfg(shuttle)]
+    tree: Mutex<Option<Arc<VTree>>>,
+}
+
+impl TreeSlotEntry {
+    fn new(tree: Arc<VTree>) -> Self {
+        #[cfg(not(shuttle))]
+        {
+            Self {
+                tree: arc_swap::ArcSwapOption::from(Some(tree)),
+            }
+        }
+        #[cfg(shuttle)]
+        {
+            Self {
+                tree: Mutex::new(Some(tree)),
+            }
+        }
+    }
+
+    #[inline]
+    fn with_ref<R>(&self, f: impl FnOnce(&VTree) -> Result<R>) -> Option<Result<R>> {
+        #[cfg(not(shuttle))]
+        {
+            let guard = self.tree.load();
+            guard.as_deref().map(f)
+        }
+        #[cfg(shuttle)]
+        {
+            let tree = self.tree.lock().clone()?;
+            Some(f(&tree))
+        }
+    }
+
+    #[inline]
+    fn clone_arc(&self) -> Option<Arc<VTree>> {
+        #[cfg(not(shuttle))]
+        {
+            self.tree.load_full()
+        }
+        #[cfg(shuttle)]
+        {
+            self.tree.lock().clone()
+        }
+    }
+
+    #[inline]
+    fn root_page(&self) -> Option<u64> {
+        #[cfg(not(shuttle))]
+        {
+            self.tree.load().as_deref().map(VTree::root)
+        }
+        #[cfg(shuttle)]
+        {
+            self.tree.lock().as_deref().map(VTree::root)
+        }
+    }
+
+    fn clear(&self) {
+        #[cfg(not(shuttle))]
+        {
+            drop(self.tree.swap(None));
+        }
+        #[cfg(shuttle)]
+        {
+            drop(self.tree.lock().take());
         }
     }
 }
@@ -3084,11 +4026,15 @@ impl Drop for VTree {
 pub struct Versioned {
     pub pool: Pool,
     pub clock: Clock,
-    /// Each tree by id; None once dropped (`AC-NS.2.5`). Trees are made and dropped while the
-    /// database runs ([`Versioned::make_tree`], [`Versioned::set_tree`]); an operation holds its
-    /// tree's `Arc`, so a drop never pulls a tree from under one already in it.
-    trees: RwLock<Vec<Option<Arc<VTree>>>>,
-    /// Monotonic count of mutations to `trees`, bumped under `trees.write()`.
+    /// Lock-free epoch-pinned segmented tree directory (`epoch_slots::TreeTable`, 1-based slot
+    /// IDs `id + 1`). Hot lookups run with zero `RwLock` and zero `Arc::clone`.
+    trees: TreeTable<TreeSlotEntry>,
+    /// Total allocated 0-based tree IDs (including dropped trees whose IDs are never reused).
+    tree_slots: AtomicUsize,
+    /// Cold DDL serializer guarding `make_tree`, `remake_tree`, and `drop_tree` (never taken by
+    /// hot reads or DML).
+    tree_ddl: Mutex<()>,
+    /// Monotonic count of mutations to `trees`, bumped under `tree_ddl`.
     catalog_epoch: AtomicU64,
     validation: Validation,
     /// The commits a validation may still check against, oldest first: each later than the low
@@ -3152,15 +4098,19 @@ impl Versioned {
         cmp: impl Fn(usize) -> super::blink::Comparator,
     ) -> Result<Self> {
         let budget = pool_budget(&pool);
-        let mut made = Vec::with_capacity(trees);
+        let table = TreeTable::new(tree_table_capacity())?;
         for i in 0..trees {
             let id = u64::try_from(i).map_err(|_| LimboError::IntegerOverflow)?;
-            made.push(Some(Arc::new(VTree::new(id, Tree::create(&pool, cmp(i))?))));
+            let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            let vt = Arc::new(VTree::new(id, Tree::create(&pool, cmp(i))?));
+            table.insert(slot_id, TreeSlotEntry::new(vt))?;
         }
         Ok(Self {
             pool,
             clock: Clock::within(budget),
-            trees: RwLock::new(made),
+            trees: table,
+            tree_slots: AtomicUsize::new(trees),
+            tree_ddl: Mutex::new(()),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: Mutex::new(VecDeque::new()),
@@ -3211,16 +4161,22 @@ impl Versioned {
         cmp: impl Fn(usize) -> super::blink::Comparator,
     ) -> Result<Self> {
         let budget = pool_budget(&pool);
-        let mut trees = Vec::with_capacity(roots.len());
+        let table = TreeTable::new(tree_table_capacity())?;
         for (i, &root) in roots.iter().enumerate() {
             let id = u64::try_from(i).map_err(|_| LimboError::IntegerOverflow)?;
             // Root 0, the data file's header, is never a tree's: the tree was dropped.
-            trees.push((root != 0).then(|| Arc::new(VTree::new(id, Tree::open(root, cmp(i))))));
+            if root != 0 {
+                let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                let vt = Arc::new(VTree::new(id, Tree::open(root, cmp(i))));
+                table.insert(slot_id, TreeSlotEntry::new(vt))?;
+            }
         }
         Ok(Self {
             pool,
             clock: Clock::within(budget),
-            trees: RwLock::new(trees),
+            trees: table,
+            tree_slots: AtomicUsize::new(roots.len()),
+            tree_ddl: Mutex::new(()),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: Mutex::new(VecDeque::new()),
@@ -3228,9 +4184,21 @@ impl Versioned {
         })
     }
 
+    /// Reclaims any dropped tree slots whose `drop_epoch` has been passed by all active operation
+    /// guards, dropping `TreeTable`'s `Arc<VTree>` outside all DDL locks.
+    fn reclaim_dropped_trees(&self) {
+        if self.trees.pending_retired_count() == 0 {
+            return;
+        }
+        let wm = self.clock.op_workers.gc_snapshot(&self.clock.visible);
+        let _ = self
+            .trees
+            .reclaim_retired_with(wm.min_active_epoch, |_, entry| entry.clear());
+    }
+
     /// Root-directory slots, including dropped trees whose IDs cannot be reused.
     pub(super) fn root_slots(&self) -> usize {
-        self.trees.read().len()
+        self.tree_slots.load(Ordering::Acquire)
     }
 
     /// Monotonic count of tree-directory mutations (`make_tree`, `remake_tree`, `drop_tree`).
@@ -3238,15 +4206,24 @@ impl Versioned {
         self.catalog_epoch.load(Ordering::Acquire)
     }
 
-    /// Each tree's root page and matching [`Versioned::catalog_epoch`], sampled together under
-    /// `trees`.
+    /// Each tree's root page and matching [`Versioned::catalog_epoch`], sampled consistently under
+    /// `tree_ddl`.
     pub(super) fn roots_with_epoch(&self) -> (Vec<u64>, u64) {
-        let trees = self.trees.read();
+        let _ddl = self.tree_ddl.lock();
         let epoch = self.catalog_epoch.load(Ordering::Acquire);
-        let roots = trees
-            .iter()
-            .map(|t| t.as_ref().map_or(0, |t| t.root()))
-            .collect();
+        let slots = self.tree_slots.load(Ordering::Acquire);
+        let mut roots = Vec::with_capacity(slots);
+        if let Ok(guard) = self.clock.op_workers.enter_reclaim_epoch() {
+            for i in 0..slots {
+                let slot_id = u64::try_from(i).unwrap_or(0).saturating_add(1);
+                let root = self
+                    .trees
+                    .get(slot_id, &guard)
+                    .and_then(TreeSlotEntry::root_page)
+                    .unwrap_or(0);
+                roots.push(root);
+            }
+        }
         (roots, epoch)
     }
 
@@ -3257,17 +4234,45 @@ impl Versioned {
 
     /// The trees not dropped.
     fn live(&self) -> Vec<Arc<VTree>> {
-        self.trees.read().iter().flatten().cloned().collect()
+        let slots = self.tree_slots.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        let Ok(guard) = self.clock.op_workers.enter_reclaim_epoch() else {
+            return out;
+        };
+        for i in 0..slots {
+            let slot_id = u64::try_from(i).unwrap_or(0).saturating_add(1);
+            if let Some(tree) = self
+                .trees
+                .get(slot_id, &guard)
+                .and_then(TreeSlotEntry::clone_arc)
+            {
+                out.push(tree);
+            }
+        }
+        out
+    }
+
+    /// Lock-free, zero-`RwLock`, zero-`Arc::clone` access to tree `id` inside an operation epoch.
+    #[inline]
+    pub fn with_tree<R>(&self, id: u64, f: impl FnOnce(&VTree) -> Result<R>) -> Result<R> {
+        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+        let guard = self.clock.op_workers.enter_reclaim_epoch()?;
+        let Some(entry) = self.trees.get(slot_id, &guard) else {
+            return Err(no_tree(id));
+        };
+        entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)))
     }
 
     /// Makes an empty tree ordered by `cmp` under the next id, which it returns (`AC-NS.2.5`).
     pub fn make_tree(&self, cmp: super::blink::Comparator) -> Result<u64> {
-        let mut trees = self.trees.write();
-        let id = u64::try_from(trees.len()).map_err(|_| LimboError::IntegerOverflow)?;
-        trees.push(Some(Arc::new(VTree::new(
-            id,
-            Tree::create(&self.pool, cmp)?,
-        ))));
+        let _ddl = self.tree_ddl.lock();
+        let next = self.tree_slots.load(Ordering::Acquire);
+        let id = u64::try_from(next).map_err(|_| LimboError::IntegerOverflow)?;
+        let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        let vt = Arc::new(VTree::new(id, Tree::create(&self.pool, cmp)?));
+        self.trees.insert(slot_id, TreeSlotEntry::new(vt))?;
+        let new_slots = next.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        self.tree_slots.store(new_slots, Ordering::Release);
         self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(id)
     }
@@ -3276,9 +4281,10 @@ impl Versioned {
     /// next (`AC-NS.2.5`). Ids between are of trees whose making failed before its record was
     /// durable: none of them is a tree.
     pub fn remake_tree(&self, id: u64, cmp: super::blink::Comparator) -> Result<()> {
-        let mut trees = self.trees.write();
+        let _ddl = self.tree_ddl.lock();
+        let cur_slots = self.tree_slots.load(Ordering::Acquire);
         let at = usize::try_from(id).map_err(|_| LimboError::IntegerOverflow)?;
-        if at < trees.len() {
+        if at < cur_slots {
             return Err(LimboError::Corrupt(format!(
                 "versioned storage: tree {id} made twice"
             )));
@@ -3286,14 +4292,17 @@ impl Versioned {
         // Each id between was handed out by a making that took a page for its root, and a
         // making that fails stops the database's durability (the redo log's poison), so a gap
         // wider than the pool's frames is damage, refused.
-        if at.saturating_sub(trees.len()) > self.pool.capacity() {
+        if at.saturating_sub(cur_slots) > self.pool.capacity() {
             return Err(LimboError::Corrupt(format!(
                 "versioned storage: tree {id} made past every tree the pages could hold"
             )));
         }
+        let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         let tree = Tree::create(&self.pool, cmp)?;
-        trees.resize(at, None);
-        trees.push(Some(Arc::new(VTree::new(id, tree))));
+        self.trees
+            .insert(slot_id, TreeSlotEntry::new(Arc::new(VTree::new(id, tree))))?;
+        let new_slots = at.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        self.tree_slots.store(new_slots, Ordering::Release);
         self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -3301,35 +4310,37 @@ impl Versioned {
     /// Drops tree `id` (`AC-NS.2.5`): later operations naming it are refused; its pages stay where
     /// they are, unreferenced.
     pub fn drop_tree(&self, id: u64) -> Result<()> {
-        let dropped = {
-            let mut trees = self.trees.write();
-            let slot = usize::try_from(id)
-                .ok()
-                .and_then(|i| trees.get_mut(i))
-                .filter(|t| t.is_some())
-                .ok_or_else(|| no_tree(id))?;
-            let dropped = slot.take();
+        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+        {
+            let _ddl = self.tree_ddl.lock();
+            if self
+                .trees
+                .drop_tree_advancing(slot_id, &self.clock.op_workers)?
+                .is_none()
+            {
+                return Err(no_tree(id));
+            }
             self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
-            dropped
-        };
-        // Drop the `Arc<VTree>` strictly outside `self.trees.write()` so `VTree::drop` never nests
-        // head-shard / budget locks inside the tree-directory write lock.
-        drop(dropped);
+        }
+        // Reclaim strictly outside `tree_ddl` so `VTree::drop` never nests head-shard or budget
+        // work inside the DDL lock.
+        self.reclaim_dropped_trees();
         Ok(())
     }
 
     /// Whether a transaction still open has changed a row of tree `id`: a drop then waits for it
     /// (`AC-NS.2.5`).
     pub fn open_changes(&self, id: u64) -> Result<bool> {
-        let t = self.tree(id)?;
-        for shard in &t.heads {
-            for head in shard.lock().values() {
-                if matches!(self.clock.resolve(head.writer)?, Writer::Open(_)) {
-                    return Ok(true);
+        self.with_tree(id, |t| {
+            for shard in &t.heads {
+                for head in shard.lock().values() {
+                    if matches!(self.clock.resolve(head.writer)?, Writer::Open(_)) {
+                        return Ok(true);
+                    }
                 }
             }
-        }
-        Ok(false)
+            Ok(false)
+        })
     }
 
     /// Clears the versions on every tree's cells, dropping removed rows' (recovery, which starts
@@ -3350,11 +4361,65 @@ impl Versioned {
         Ok(out)
     }
 
+    /// Lock-free lookup returning a cloned `Arc<VTree>` for callers that retain a tree handle.
     pub fn tree(&self, id: u64) -> Result<Arc<VTree>> {
-        usize::try_from(id)
-            .ok()
-            .and_then(|i| self.trees.read().get(i).cloned().flatten())
+        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+        let guard = self.clock.op_workers.enter_reclaim_epoch()?;
+        self.trees
+            .get(slot_id, &guard)
+            .and_then(TreeSlotEntry::clone_arc)
             .ok_or_else(|| no_tree(id))
+    }
+
+    /// Flushes any buffered [`TxnArena`] mutations (`put_buffered`, `remove_buffered`,
+    /// `set_header`) into the versioned B-link trees and `txn.redo` before validation & commit.
+    fn flush_buffered_arena(&self, txn: &mut Txn, d: &mut Descender) -> Result<()> {
+        if !txn.arena.as_ref().is_some_and(|a| !a.writes().is_empty()) {
+            return Ok(());
+        }
+        let Some(arena) = txn.arena.take() else {
+            return Ok(());
+        };
+        let res = (|| -> Result<()> {
+            for w in arena.writes() {
+                let key = arena.write_key(w).ok_or_else(|| {
+                    LimboError::Corrupt("versioned storage: arena key slice out of bounds".into())
+                })?;
+                let val = arena.write_value(w).ok_or_else(|| {
+                    LimboError::Corrupt("versioned storage: arena value slice out of bounds".into())
+                })?;
+                match w.kind() {
+                    WriteKind::Put => {
+                        self.with_tree(w.tree(), |t| {
+                            t.put(&self.pool, d, &self.clock, txn, key, val)?;
+                            Ok(())
+                        })?;
+                    }
+                    WriteKind::Remove => {
+                        self.with_tree(w.tree(), |t| {
+                            t.remove(&self.pool, d, &self.clock, txn, key)?;
+                            Ok(())
+                        })?;
+                    }
+                    WriteKind::HeaderUpdate => {
+                        let meta = HeaderMetadata::decode(val)?;
+                        let op_len = redo::header_encoded_len();
+                        let cb = self.clock.budget.credit_budget();
+                        let mut payer = CreditPayer {
+                            lease: &mut txn.credit_lease,
+                            budget: cb,
+                        };
+                        let _ = txn
+                            .redo
+                            .prepare_grow(op_len, &mut payer, &mut txn.charged)?;
+                        txn.redo.push_header_unchecked_cap(meta)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        txn.arena = Some(arena);
+        res
     }
 
     /// Commits `txn`: its changes visible to every snapshot from its timestamp on, which it
@@ -3365,17 +4430,46 @@ impl Versioned {
     }
 
     /// [`Versioned::commit`], running `prepare` off-lock BEFORE acquiring `Clock::publish` (after
-    /// `put_back_unwritten`), then passing the timestamp, encoded [`RedoBuf`], and prepared state
-    /// to `log` under the publish lock (`docs/design/engine.md §16.1`). A failure in `prepare`,
-    /// validation, or `log` rolls `txn` back.
+    /// flushing buffered arena writes and `put_back_unwritten`), then passing the timestamp,
+    /// encoded [`RedoBuf`], and prepared state to `log` under the publish lock
+    /// (`docs/design/engine.md §16.1`). A failure in flush, `prepare`, validation, or `log` rolls
+    /// `txn` back.
     pub fn commit_logged<P>(
         &self,
-        mut txn: Txn,
+        txn: Txn,
         d: &mut Descender,
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
         log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
     ) -> Result<Ts> {
+        self.commit_logged_inner(txn, d, false, prepare, log)
+            .map(|(ts, _)| ts)
+    }
+
+    /// [`Versioned::commit_logged`], additionally returning the warmed [`TxnScratch`] bundle (on
+    /// commit success) for connection-level reuse across transactions.
+    pub fn commit_logged_returning_scratch<P>(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        prepare: impl FnOnce(&RedoBuf) -> Result<P>,
+        log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
+    ) -> Result<(Ts, Option<TxnScratch>)> {
+        self.commit_logged_inner(txn, d, true, prepare, log)
+    }
+
+    fn commit_logged_inner<P>(
+        &self,
+        mut txn: Txn,
+        d: &mut Descender,
+        keep_scratch: bool,
+        prepare: impl FnOnce(&RedoBuf) -> Result<P>,
+        log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
+    ) -> Result<(Ts, Option<TxnScratch>)> {
         txn.check_budget(&self.clock.budget)?;
+        if let Err(e) = self.flush_buffered_arena(&mut txn, d) {
+            self.abort(txn, d)?;
+            return Err(e);
+        }
         if let Err(e) = self.put_back_unwritten(&mut txn, d) {
             self.abort(txn, d)?;
             return Err(e);
@@ -3400,7 +4494,7 @@ impl Versioned {
                 && self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen
             {
                 drop(reads);
-                self.clock.budget.release_on(txn.budget_shard, read_bytes);
+                self.clock.budget.credit_budget().give(read_bytes);
                 return Err(LimboError::SchemaConflict);
             }
             let mut recent = self.recent.lock();
@@ -3408,7 +4502,7 @@ impl Versioned {
                 Ok(out_first) => out_first,
                 Err(e) => {
                     drop(reads);
-                    self.clock.budget.release_on(txn.budget_shard, read_bytes);
+                    self.clock.budget.credit_budget().give(read_bytes);
                     return Err(e);
                 }
             };
@@ -3416,9 +4510,9 @@ impl Versioned {
             let kept = self.kept(&txn, reads, read_bytes, ts, out_first)?;
             if let Err(e) = log(ts, redo, prepared) {
                 if let Some(c) = kept {
-                    let charge = c.charge;
+                    let charge_bytes = c.charge_bytes;
                     drop(c);
-                    self.clock.budget.release(charge);
+                    self.clock.budget.credit_budget().give(charge_bytes);
                 }
                 return Err(e);
             }
@@ -3432,26 +4526,31 @@ impl Versioned {
             Ok(())
         });
         let ts = match published {
-            Ok(ts) => ts,
+            Ok(ts) => {
+                txn.finalized = true;
+                ts
+            }
             Err(e) => {
                 if !reached {
-                    self.clock.budget.release_on(txn.budget_shard, read_bytes);
+                    self.clock.budget.credit_budget().give(read_bytes);
                 }
                 self.abort(txn, d)?;
                 return Err(e);
             }
         };
         for (tree, key) in &txn.changed {
-            let t = self.tree(*tree)?;
-            let mut heads = t.heads(key)?.lock();
-            if let Some(head) = heads.get_mut(key) {
-                if head.writer == txn.id {
-                    head.writer = ts;
+            self.with_tree(*tree, |t| {
+                let mut heads = t.heads(key)?.lock();
+                if let Some(head) = heads.get_mut(key) {
+                    if head.writer == txn.id {
+                        head.writer = ts;
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
-        self.clock.forget(&mut txn)?;
-        Ok(ts)
+        let scratch = self.clock.forget(&mut txn, keep_scratch)?;
+        Ok((ts, scratch))
     }
 
     /// The rows `txn` locked and left as they were ([`VTree::lock`]) are no change of its: put back,
@@ -3468,7 +4567,10 @@ impl Versioned {
                     OpRef::Put { tree, key, .. } | OpRef::Remove { tree, key } => {
                         written.insert((tree, key));
                     }
-                    OpRef::Made { .. } | OpRef::Dropped { .. } | OpRef::Ordered { .. } => {}
+                    OpRef::Made { .. }
+                    | OpRef::Dropped { .. }
+                    | OpRef::Ordered { .. }
+                    | OpRef::Header(_) => {}
                 }
             }
             let mut back = FxHashSet::default();
@@ -3483,8 +4585,7 @@ impl Versioned {
             return Ok(());
         }
         for (tree, key) in &back {
-            self.tree(*tree)?
-                .restore(&self.pool, d, &self.clock, txn, key)?;
+            self.with_tree(*tree, |t| t.restore(&self.pool, d, &self.clock, txn, key))?;
         }
         let mut removed_keys = 0u64;
         let mut overflow = false;
@@ -3510,16 +4611,20 @@ impl Versioned {
         })?;
         txn.charged = after_keys;
         if removed_keys > 0 {
-            self.clock.budget.release_on(txn.budget_shard, removed_keys);
+            txn.release_credit(removed_keys);
         }
         let target_len = txn.changed.len();
+        let cb = self.clock.budget.credit_budget();
+        let mut payer = CreditPayer {
+            lease: &mut txn.credit_lease,
+            budget: cb,
+        };
         shrink_vec_budgeted(
             &mut txn.changed,
             target_len,
             &mut txn.changed_cap_charged,
             &mut txn.charged,
-            &self.clock.budget,
-            txn.budget_shard,
+            &mut payer,
             "a transaction's changes",
         )
     }
@@ -3528,15 +4633,31 @@ impl Versioned {
     /// (AUDIT 2.4, `AC-NS.2.1`). SSI must retain tracked reads and reject a transaction that
     /// lost its read evidence (`T-G8.4.3`). Returns the transaction intact when it needs the
     /// full commit path. Otherwise it releases the snapshot, transaction state and read charge.
-    pub fn end_unwritten(&self, mut txn: Txn) -> Result<Option<Txn>> {
+    pub fn end_unwritten(&self, txn: Txn) -> Result<Option<Txn>> {
+        self.end_unwritten_inner(txn, false).map(|(opt, _)| opt)
+    }
+
+    /// [`Versioned::end_unwritten`], returning the warmed [`TxnScratch`] bundle when ended early.
+    pub fn end_unwritten_returning_scratch(
+        &self,
+        txn: Txn,
+    ) -> Result<(Option<Txn>, Option<TxnScratch>)> {
+        self.end_unwritten_inner(txn, true)
+    }
+
+    fn end_unwritten_inner(
+        &self,
+        mut txn: Txn,
+        keep_scratch: bool,
+    ) -> Result<(Option<Txn>, Option<TxnScratch>)> {
         txn.check_budget(&self.clock.budget)?;
         let validate_reads =
             self.validation == Validation::Ssi && (txn.reads.lost || !txn.reads.is_empty());
-        if !txn.redo.is_empty() || !txn.changed.is_empty() || validate_reads {
-            return Ok(Some(txn));
+        if txn.wrote() || validate_reads {
+            return Ok((Some(txn), None));
         }
-        self.clock.forget(&mut txn)?;
-        Ok(None)
+        let scratch = self.clock.forget(&mut txn, keep_scratch)?;
+        Ok((None, scratch))
     }
 
     /// Keeps, for `txn`'s commit's validation, that it read tree `tree`'s keys from `from` to `to`,
@@ -3571,14 +4692,15 @@ impl Versioned {
                     None
                 }
             });
+        let cb = self.clock.budget.credit_budget();
+        let mut payer = CreditPayer {
+            lease: &mut txn.credit_lease,
+            budget: cb,
+        };
         if let Some((ahead, grown)) = joined {
-            return txn.reads.keep(
-                &self.clock.budget,
-                txn.budget_shard,
-                &mut txn.read_bytes,
-                tree,
-                grown,
-                |r| {
+            return txn
+                .reads
+                .keep(&mut payer, &mut txn.read_bytes, tree, grown, |r| {
                     if let Some(last) = r.spans.last_mut() {
                         if ahead {
                             last.to = to.map(<[u8]>::to_vec);
@@ -3586,8 +4708,7 @@ impl Versioned {
                             last.from = from.map(<[u8]>::to_vec);
                         }
                     }
-                },
-            );
+                });
         }
         let span = Span {
             tree,
@@ -3595,16 +4716,10 @@ impl Versioned {
             to: to.map(<[u8]>::to_vec),
         };
         let size = usize::try_from(span.bytes()).map_err(|_| LimboError::IntegerOverflow)?;
-        txn.reads.keep(
-            &self.clock.budget,
-            txn.budget_shard,
-            &mut txn.read_bytes,
-            tree,
-            size,
-            |r| {
+        txn.reads
+            .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
                 r.spans.push(span);
-            },
-        )
+            })
     }
 
     /// Whether `txn`'s commit may go ahead (decision 5), for SSI with the earliest commit it read
@@ -3688,42 +4803,66 @@ impl Versioned {
     /// writer's change (another's, or `txn`'s own) stands over a commit made since the snapshot
     /// that `txn` read past, and must not hide it.
     fn occ(&self, txn: &Txn, reads: &Reads, d: &mut Descender) -> Result<()> {
-        let moved = |head: &Head| -> Result<bool> {
+        let moved = |t: &VTree, head: &Head| -> Result<bool> {
             let newest = match self.clock.resolve(head.writer)? {
                 Writer::Committed(ts) => ts,
-                Writer::Open(_) | Writer::Aborted => head.older.first().map_or(0, |o| o.written),
+                Writer::Open(_) | Writer::Aborted => t.resolve_undo_top_ts(head.undo_head)?,
             };
             Ok(newest > txn.start)
         };
         for (tree, key) in &reads.points {
-            let t = self.tree(*tree)?;
-            let heads = t.heads(key)?.lock();
-            if let Some(head) = heads.get(key.as_slice()) {
-                if moved(head)? {
-                    return Err(LimboError::SerializationFailure);
+            let refused = self.with_tree(*tree, |t| {
+                let heads = t.heads(key)?.lock();
+                if let Some(head) = heads.get(key.as_slice()) {
+                    if moved(t, head)? {
+                        return Ok(true);
+                    }
                 }
+                Ok(t.graveyard_has_newer_delete(key.as_slice(), txn.start))
+            })?;
+            if refused {
+                return Err(LimboError::SerializationFailure);
             }
         }
         for s in &reads.spans {
-            let t = self.tree(s.tree)?;
-            let cmp = t.tree.compare();
-            let mut refused = false;
-            t.tree
-                .scan_with(&self.pool, d, s.from.as_deref(), |key, cell| {
-                    if s.to
-                        .as_deref()
-                        .is_some_and(|to| cmp(key, to) == Order::Greater)
-                    {
-                        return Ok(false);
-                    }
-                    if cell.flags.versioned {
-                        let heads = t.heads(key)?.lock();
-                        if let Some(head) = heads.get(key) {
-                            refused = moved(head)?;
+            let refused = self.with_tree(s.tree, |t| {
+                let cmp = t.tree.compare();
+                let mut hit = false;
+                t.tree
+                    .scan_with(&self.pool, d, s.from.as_deref(), |key, cell| {
+                        if s.to
+                            .as_deref()
+                            .is_some_and(|to| cmp(key, to) == Order::Greater)
+                        {
+                            return Ok(false);
                         }
+                        if cell.flags.versioned {
+                            let heads = t.heads(key)?.lock();
+                            if let Some(head) = heads.get(key) {
+                                hit = moved(t, head)?;
+                            }
+                        }
+                        Ok(!hit)
+                    })?;
+                if !hit && t.needs_graveyard(txn.start) {
+                    if let Some(gy) = t.graveyard.get() {
+                        gy.visit_as_of(.., txn.start, |key, _| {
+                            let in_span = s
+                                .from
+                                .as_deref()
+                                .is_none_or(|f| cmp(f, key) != Order::Greater)
+                                && s.to
+                                    .as_deref()
+                                    .is_none_or(|to| cmp(key, to) != Order::Greater);
+                            if in_span {
+                                hit = true;
+                            }
+                            Ok(())
+                        })?;
                     }
-                    Ok(!refused)
-                })?;
+                }
+                Ok(hit)
+            })?;
             if refused {
                 return Err(LimboError::SerializationFailure);
             }
@@ -3737,9 +4876,9 @@ impl Versioned {
         let oldest = self.clock.oldest_txn();
         while recent.front().is_some_and(|c| c.ts <= oldest) {
             if let Some(c) = recent.pop_front() {
-                let charge = c.charge;
+                let charge_bytes = c.charge_bytes;
                 drop(c);
-                self.clock.budget.release(charge);
+                self.clock.budget.credit_budget().give(charge_bytes);
             }
         }
     }
@@ -3770,7 +4909,7 @@ impl Versioned {
         let read_bytes = if keep && !reads.is_empty() {
             read_bytes
         } else {
-            self.clock.budget.release_on(txn.budget_shard, read_bytes);
+            self.clock.budget.credit_budget().give(read_bytes);
             0
         };
         if !keep {
@@ -3783,27 +4922,23 @@ impl Versioned {
                 n.saturating_add(size_of::<(u64, Vec<u8>)>())
                     .saturating_add(k.len())
             });
-        let writes = match self.clock.budget.reserve_on(
-            txn.budget_shard,
-            "a commit kept for validation",
-            size,
-        ) {
-            Ok(n) => n,
-            Err(e) => {
-                drop(reads);
-                self.clock.budget.release_on(txn.budget_shard, read_bytes);
-                return Err(e);
-            }
-        };
+        let size_u64 = u64::try_from(size).map_err(|_| LimboError::IntegerOverflow)?;
+        if let Err(e) = self
+            .clock
+            .budget
+            .credit_budget()
+            .take("a commit kept for validation", size_u64)
+        {
+            drop(reads);
+            self.clock.budget.credit_budget().give(read_bytes);
+            return Err(e);
+        }
         Ok(Some(Committed {
             ts,
             writes: txn.changed.clone(),
             reads,
             out_first,
-            charge: Charge {
-                shard: txn.budget_shard,
-                bytes: writes.saturating_add(read_bytes),
-            },
+            charge_bytes: size_u64.saturating_add(read_bytes),
         }))
     }
 
@@ -3812,22 +4947,40 @@ impl Versioned {
         self.recent.lock().len()
     }
 
-    /// Rolls `txn` back: each row it changed as it was before, last change first.
-    pub fn abort(&self, mut txn: Txn, d: &mut Descender) -> Result<()> {
+    /// Rolls `txn` back: each row it changed as it was before, last change first; buffered
+    /// [`TxnArena`] writes are discarded in O(1).
+    pub fn abort(&self, txn: Txn, d: &mut Descender) -> Result<()> {
+        self.abort_inner(txn, d, false).map(|_| ())
+    }
+
+    /// [`Versioned::abort`], returning the warmed [`TxnScratch`] bundle (with arena reset in O(1)
+    /// and unused credit parked) for connection-level reuse.
+    pub fn abort_returning_scratch(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+    ) -> Result<Option<TxnScratch>> {
+        self.abort_inner(txn, d, true)
+    }
+
+    fn abort_inner(
+        &self,
+        mut txn: Txn,
+        d: &mut Descender,
+        keep_scratch: bool,
+    ) -> Result<Option<TxnScratch>> {
         txn.check_budget(&self.clock.budget)?;
         for (tree, key) in txn.changed.iter().rev() {
-            self.tree(*tree)?
-                .restore(&self.pool, d, &self.clock, &txn, key)?;
+            self.with_tree(*tree, |t| t.restore(&self.pool, d, &self.clock, &txn, key))?;
         }
-        self.clock.set_aborted(&txn)?;
-        self.clock.forget(&mut txn)
+        self.clock.set_aborted(&mut txn)?;
+        self.clock.forget(&mut txn, keep_scratch)
     }
 
     /// Rolls `txn` back to `sp`, which stays good (SQLite's `ROLLBACK TO` keeps its savepoint):
-    /// each row it first changed after `sp` as it was before `txn` (as [`Versioned::abort`] puts
-    /// it), each row it changed before and after as `sp` found it, its later changes dropped from
-    /// its redo record. A failure leaves `txn` to [`Versioned::abort`], which still finds every
-    /// row it changed.
+    /// buffered [`TxnArena`] mutations roll back in O(1), each eager row first changed after `sp`
+    /// is restored to its pre-`txn` version, and each eager row changed before and after is reset
+    /// to its `sp` value. Monotonic `pg_next_oid_high_water` is preserved across rollback.
     pub fn rollback_to(&self, txn: &mut Txn, sp: Savepoint, d: &mut Descender) -> Result<()> {
         txn.check_budget(&self.clock.budget)?;
         if sp.txn != txn.id
@@ -3839,6 +4992,20 @@ impl Versioned {
                 "versioned storage: a savepoint not of this transaction, or rolled back past"
                     .into(),
             ));
+        }
+        // O(1) rollback of buffered `TxnArena` writes & header updates (preserving monotonic OID).
+        if let Some(ref mut arena) = txn.arena {
+            txn.pg_next_oid_high_water = txn
+                .pg_next_oid_high_water
+                .max(arena.pg_next_oid_high_water());
+            match sp.arena_mark {
+                Some(mark) => arena.rollback_to(mark)?,
+                None => {
+                    if let Some(ref mut lease) = txn.credit_lease {
+                        arena.reset(lease);
+                    }
+                }
+            }
         }
         {
             let kept_bytes = txn.redo.as_bytes().get(..sp.ops_bytes).ok_or_else(|| {
@@ -3871,7 +5038,10 @@ impl Versioned {
                     OpRef::Remove { tree, key } => {
                         then.insert((tree, key), None);
                     }
-                    OpRef::Made { .. } | OpRef::Dropped { .. } | OpRef::Ordered { .. } => continue,
+                    OpRef::Made { .. }
+                    | OpRef::Dropped { .. }
+                    | OpRef::Ordered { .. }
+                    | OpRef::Header(_) => continue,
                 }
             }
             if kept_count != sp.ops_count {
@@ -3888,7 +5058,10 @@ impl Versioned {
                     .ok_or(LimboError::IntegerOverflow)?;
                 let row = match op? {
                     OpRef::Put { tree, key, .. } | OpRef::Remove { tree, key } => (tree, key),
-                    OpRef::Made { .. } | OpRef::Dropped { .. } | OpRef::Ordered { .. } => continue,
+                    OpRef::Made { .. }
+                    | OpRef::Dropped { .. }
+                    | OpRef::Ordered { .. }
+                    | OpRef::Header(_) => continue,
                 };
                 if fresh_rows.contains(&row) || !seen.insert(row) {
                     continue;
@@ -3909,12 +5082,10 @@ impl Versioned {
                 ));
             }
             for ((tree, key), then) in &again {
-                self.tree(*tree)?
-                    .reset_own(&self.pool, d, txn, key, *then)?;
+                self.with_tree(*tree, |t| t.reset_own(&self.pool, d, txn, key, *then))?;
             }
             for (tree, key) in fresh.iter().rev() {
-                self.tree(*tree)?
-                    .restore(&self.pool, d, &self.clock, txn, key)?;
+                self.with_tree(*tree, |t| t.restore(&self.pool, d, &self.clock, txn, key))?;
             }
         }
 
@@ -3942,53 +5113,58 @@ impl Versioned {
         })?;
         txn.charged = after_keys;
         if removed_keys > 0 {
-            self.clock.budget.release_on(txn.budget_shard, removed_keys);
+            txn.release_credit(removed_keys);
         }
 
+        let cb = self.clock.budget.credit_budget();
+        let mut payer = CreditPayer {
+            lease: &mut txn.credit_lease,
+            budget: cb,
+        };
         shrink_vec_budgeted(
             &mut txn.changed,
             sp.changed,
             &mut txn.changed_cap_charged,
             &mut txn.charged,
-            &self.clock.budget,
-            txn.budget_shard,
+            &mut payer,
             "a transaction's changes",
         )?;
-        txn.redo.shrink_to_budgeted(
-            sp.ops_bytes,
-            &self.clock.budget,
-            txn.budget_shard,
-            &mut txn.charged,
-        )
+        txn.redo
+            .shrink_to_budgeted(sp.ops_bytes, &mut payer, &mut txn.charged)
     }
 
     /// Drops the versions no open snapshot can see: rows whose cell's version every snapshot sees
-    /// lose their heads (and their cells, if removed); others keep only the older versions still
-    /// visible to some snapshot. How many rows lost their heads.
+    /// lose their heads (and their cells, if removed); committed tombstones above `lwm` move out
+    /// of hot leaves into [`GraveyardIndex`]; surviving undo chains are Steam-compacted inside
+    /// [`UndoSlabBank`]; retired status slabs and dropped tree slots are epoch-reclaimed.
     pub fn collect(&self, d: &mut Descender) -> Result<usize> {
         let (open, visible) = self.clock.open_starts();
         let lwm = open.first().map_or(visible, |&oldest| oldest.min(visible));
         let mut collected = 0usize;
         for t in &self.live() {
+            // 1. Prune expired tombstones from GraveyardIndex first.
+            if let Some(gy) = t.graveyard.get() {
+                let _ = gy.prune_below(lwm);
+            }
+
+            // 2. Scan heads to identify ripe rows (`ts <= lwm`) and committed deletes (`ts > lwm`)
+            //    eligible to evacuate from hot leaves into GraveyardIndex.
             let mut ripe = Vec::new();
+            let mut gy_candidates = Vec::new();
             for shard in &t.heads {
-                let mut pruned_charges = Vec::new();
-                {
-                    let mut heads = shard.lock();
-                    for (key, head) in heads.iter_mut() {
-                        let cell = match self.clock.resolve(head.writer)? {
-                            Writer::Committed(ts) if ts <= lwm => {
-                                ripe.push(key.clone());
-                                continue;
-                            }
-                            Writer::Committed(ts) => Some(ts),
-                            Writer::Open(_) | Writer::Aborted => None,
-                        };
-                        head.prune(cell, &open, visible, &mut pruned_charges);
+                let heads = shard.lock();
+                for (key, head) in heads.iter() {
+                    if let Writer::Committed(ts) = self.clock.resolve(head.writer)? {
+                        if ts <= lwm {
+                            ripe.push(key.clone());
+                        } else if head.removed {
+                            gy_candidates.push(key.clone());
+                        }
                     }
                 }
-                self.clock.budget.release_charges(&pruned_charges);
             }
+
+            // 3. Collect ripe rows (`ts <= lwm`).
             for key in ripe {
                 let mut detached = DetachedCharges::new(&self.clock.budget);
                 let res = t.tree.modify(&self.pool, d, &key, |cell| {
@@ -4003,7 +5179,9 @@ impl Versioned {
                         return Ok((Change::Keep, false));
                     }
                     if let Some((removed_key, removed_head)) = heads.remove_entry(&key) {
-                        removed_head.push_charges(removed_key.len(), &mut detached.charges);
+                        detached.bytes = detached.bytes.saturating_add(
+                            u64::try_from(head_entry_bytes(removed_key.len())).unwrap_or(u64::MAX),
+                        );
                         detached.detached = Some((removed_key, removed_head));
                     }
                     let change = match cell {
@@ -4018,9 +5196,107 @@ impl Versioned {
                     collected = collected.saturating_add(1);
                 }
             }
-            // A shard left under a quarter full gives back all but twice its heads' room: the
-            // dynamic table's contraction (Cormen et al., *Introduction to Algorithms*, 3rd ed.,
-            // §17.4.2), so the room a load grew it to goes with the load's versions.
+
+            // 4. Evacuate committed delete tombstones (`ts > lwm`) from hot leaves to GraveyardIndex.
+            for key in gy_candidates {
+                let mut detached = DetachedCharges::new(&self.clock.budget);
+                let res = t.tree.modify(&self.pool, d, &key, |cell| {
+                    let Some(c) = cell else {
+                        return Ok((Change::Keep, false));
+                    };
+                    if !c.flags.removed {
+                        return Ok((Change::Keep, false));
+                    }
+                    let mut heads = t.heads(&key)?.lock();
+                    let Some(head) = heads.get(&key) else {
+                        return Ok((Change::Keep, false));
+                    };
+                    let Writer::Committed(ts) = self.clock.resolve(head.writer)? else {
+                        return Ok((Change::Keep, false));
+                    };
+                    if ts <= lwm {
+                        return Ok((Change::Keep, false));
+                    }
+                    let gy = t.ensure_graveyard(&self.clock.budget);
+                    match gy.move_tombstone_to_graveyard(&key, ts, head.undo_head) {
+                        Ok(()) => {
+                            if let Some((removed_key, removed_head)) = heads.remove_entry(&key) {
+                                detached.bytes = detached.bytes.saturating_add(
+                                    u64::try_from(head_entry_bytes(removed_key.len()))
+                                        .unwrap_or(u64::MAX),
+                                );
+                                detached.detached = Some((removed_key, removed_head));
+                            }
+                            Ok((Change::Remove, true))
+                        }
+                        Err(LimboError::MemoryBudget(_)) => Ok((Change::Keep, false)),
+                        Err(e) => Err(e),
+                    }
+                });
+                drop(detached);
+                if res? {
+                    collected = collected.saturating_add(1);
+                }
+            }
+
+            // 5. Per-head Steam interval compaction of UndoSlabBank under canonical lock order
+            //    `heads[0..SHARDS] -> graveyard -> undo.bank.write()`.
+            if let Some(undo) = t.undo.get() {
+                let mut shard_guards: Vec<_> = t.heads.iter().map(|s| s.lock()).collect();
+                let mut specs: Vec<PerHeadCompaction> = Vec::new();
+                let mut head_locations: Vec<(usize, Vec<u8>)> = Vec::new();
+                for (shard_idx, guard) in shard_guards.iter().enumerate() {
+                    for (key, head) in guard.iter() {
+                        if head.undo_head.is_none() {
+                            continue;
+                        }
+                        let cell_ts = match self.clock.resolve(head.writer)? {
+                            Writer::Committed(ts) => Some(ts),
+                            Writer::Open(_) | Writer::Aborted => None,
+                        };
+                        specs.push(PerHeadCompaction {
+                            head: head.undo_head,
+                            cell_ts,
+                            kept_count: head.older_len,
+                        });
+                        head_locations.push((shard_idx, key.clone()));
+                    }
+                }
+                let head_spec_count = specs.len();
+                if let Some(gy) = t.graveyard.get() {
+                    gy.collect_entries_for_compaction(&mut specs)?;
+                }
+
+                {
+                    let mut bank = undo.bank.write();
+                    let _ = bank.compact_for_per_head_snapshots(&open, visible, &mut specs)?;
+                }
+
+                for ((shard_idx, key), spec) in head_locations
+                    .iter()
+                    .zip(specs.iter().take(head_spec_count))
+                {
+                    if let Some(guard) = shard_guards.get_mut(*shard_idx) {
+                        if let Some(head) = guard.get_mut(key) {
+                            head.undo_head = spec.head;
+                            head.older_len = spec.kept_count;
+                        }
+                    }
+                }
+                if let Some(gy) = t.graveyard.get() {
+                    if let Some(gy_specs) = specs.get(head_spec_count..) {
+                        let mut idx = 0usize;
+                        let _ = gy.rewrite_handles(|old_handle| {
+                            let next = gy_specs.get(idx).map_or(old_handle, |s| s.head);
+                            idx = idx.saturating_add(1);
+                            Ok(next)
+                        })?;
+                    }
+                }
+                drop(shard_guards);
+            }
+
+            // 6. Contract sparse head shards (CLRS §17.4.2).
             for shard in &t.heads {
                 let mut heads = shard.lock();
                 let len = heads.len();
@@ -4029,6 +5305,9 @@ impl Versioned {
                 }
             }
         }
+        // 7. Epoch-reclaim completed status slabs and dropped tree slots.
+        self.clock.try_reclaim_status_slabs();
+        self.reclaim_dropped_trees();
         Ok(collected)
     }
 
@@ -4039,12 +5318,7 @@ impl Versioned {
 
     /// The heads' shards of every tree not dropped: what a collection visits besides its rows.
     pub fn head_shards(&self) -> usize {
-        self.trees
-            .read()
-            .iter()
-            .flatten()
-            .count()
-            .saturating_mul(SHARDS)
+        self.live().len().saturating_mul(SHARDS)
     }
 
     /// Rows with versions kept beside the pages, in every tree.
@@ -4058,17 +5332,29 @@ impl Versioned {
 
 impl Drop for Versioned {
     fn drop(&mut self) {
-        // Free kept `Committed` buffers FIRST, then release their charges, and drop non-retained
-        // `VTree` handles before `Budget::drop` runs so retained `Arc<VTree>` / `Txn` handles keep
-        // only their own live bytes charged to `Source`.
+        // Free kept `Committed` buffers FIRST, then release their charges, and clear every tree
+        // slot in `TreeTable` before `Budget::drop` runs so retained `Arc<VTree>` / `Txn` handles
+        // keep only their own live bytes charged to `Source`.
         let recent = std::mem::take(&mut *self.recent.lock());
-        let charges: Vec<Charge> = recent.iter().map(|c| c.charge).collect();
+        let total_recent: u64 = recent
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.charge_bytes));
         drop(recent);
-        for charge in charges {
-            self.clock.budget.release(charge);
+        if total_recent > 0 {
+            self.clock.budget.credit_budget().give(total_recent);
         }
-        let trees = std::mem::take(&mut *self.trees.write());
-        drop(trees);
+        let slots = self.tree_slots.load(Ordering::Acquire);
+        if let Ok(guard) = self.clock.op_workers.enter_reclaim_epoch() {
+            for i in 0..slots {
+                let slot_id = u64::try_from(i).unwrap_or(0).saturating_add(1);
+                if let Some(entry) = self.trees.get(slot_id, &guard) {
+                    entry.clear();
+                }
+            }
+        }
+        let _ = self
+            .trees
+            .reclaim_retired_with(u64::MAX, |_, entry| entry.clear());
     }
 }
 
@@ -4844,7 +6130,7 @@ mod tests {
 
     /// The bytes kept commits hold: with no transaction open, all the budget should hold.
     fn kept_bytes(v: &Versioned) -> u64 {
-        v.recent.lock().iter().map(|c| c.charge.bytes).sum()
+        v.recent.lock().iter().map(|c| c.charge_bytes).sum()
     }
 
     /// Older versions kept beside the pages, in every tree.
@@ -4852,7 +6138,7 @@ mod tests {
         v.live()
             .iter()
             .flat_map(|t| t.heads.iter())
-            .map(|s| s.lock().values().map(|h| h.older.len()).sum::<usize>())
+            .map(|s| s.lock().values().map(|h| h.older_len).sum::<usize>())
             .sum()
     }
 
@@ -4994,7 +6280,7 @@ mod tests {
         };
         // Room for the reader's version of every row, and as much again for the writers: a
         // budget the writers fill, so the refusals are exercised.
-        let version = head_entry_bytes(2) + size_of::<Older>() + width;
+        let version = head_entry_bytes(2) + RECORD_HEADER_BYTES + width;
         let budget = u64::try_from(version * usize::from(rows) * 2).unwrap();
         for validation in [Validation::Precision, Validation::Ssi] {
             let v = Arc::new(db().with_validation(validation).with_budget(budget));

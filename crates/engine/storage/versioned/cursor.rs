@@ -297,12 +297,14 @@ impl Rows {
         snap: &Snapshot,
         leaf: Leaf<'_>,
         after: bool,
+        include_graveyard: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<()> {
         self.copy = COPIES.fetch_add(1, AtomicOrdering::Relaxed);
         self.leaf = leaf.no;
         self.version = leaf.version;
+        let high = super::page::high(leaf.page)?;
         keep(&mut self.low, leaf.low);
-        keep(&mut self.high, super::page::high(leaf.page)?);
+        keep(&mut self.high, high);
         self.right = super::page::right(leaf.page)?;
         self.bytes.clear();
         self.at.clear();
@@ -316,7 +318,7 @@ impl Rows {
         } else if leaf.split < count {
             Some(super::page::key(leaf.page, leaf.split)?)
         } else {
-            super::page::high(leaf.page)?
+            high
         };
         keep(&mut self.edge, edge);
         let cells = if after {
@@ -325,12 +327,21 @@ impl Rows {
             0..leaf.split
         };
         let (bytes, at) = (&mut self.bytes, &mut self.at);
-        vt.leaf_rows(&db.v.clock, snap, leaf.page, cells, |key, value| {
-            at.push((bytes.len(), key.len(), value.len()));
-            bytes.extend_from_slice(key);
-            bytes.extend_from_slice(value);
-            Ok(())
-        })
+        vt.leaf_rows_bounded(
+            &db.v.clock,
+            snap,
+            leaf.page,
+            cells,
+            leaf.low,
+            high,
+            include_graveyard,
+            |key, value| {
+                at.push((bytes.len(), key.len(), value.len()));
+                bytes.extend_from_slice(key);
+                bytes.extend_from_slice(value);
+                Ok(())
+            },
+        )
     }
 }
 
@@ -454,7 +465,7 @@ impl VersionedCursor {
         access: Access,
         pager: Arc<Pager>,
     ) -> Result<Self> {
-        db.v.tree(tree)?;
+        db.v.with_tree(tree, |_| Ok(()))?;
         let root_page = i64::try_from(tree).map_err(|_| LimboError::IntegerOverflow)?;
         let (snap, txn) = match access {
             Access::Read(snap) => (snap, None),
@@ -558,50 +569,51 @@ impl VersionedCursor {
             snap,
             d,
             rows,
+            at,
+            conn,
             ..
         } = self;
         let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
-        let vt = db.v.tree(*tree)?;
         let pool = &db.v.pool;
-        let mut before = |key: &[u8]| order.before(point, key);
-        let (mut leaf, mut low) = match from {
-            Some(from) => from,
-            None => vt.tree().leaf_for(pool, d, &mut before)?,
-        };
-        let mut leaves = 0u64;
-        // The read kept runs from the point (for a probe, from the leaf's nearest key before it)
-        // to the row found, or to the end.
         let mut from_key: Option<Vec<u8>> = None;
-        let found = loop {
-            vt.tree().read_leaf(pool, leaf, low, &mut before, |l| {
-                rows.copy(&vt, db, snap, l, true)
-            })?;
-            if leaves == 0 {
-                from_key = match point {
-                    Point::First => None,
-                    Point::Below(k) | Point::Above(k) => Some(k.to_vec()),
-                    Point::Last | Point::Probe { .. } => rows.edge.clone(),
-                };
-            }
-            rows.join_chunks(db, d, snap, *tree)?;
-            if !rows.is_empty() {
-                self.at = At::Row(0);
-                break Some(rows.key(0)?.to_vec());
-            }
-            // Every row of the leaves right of this one is past the point, which is below this
-            // leaf's upper bound.
-            let Some(right) = rows.right else {
-                self.at = At::Nowhere;
-                break None;
+        let found = db.v.with_tree(*tree, |vt| {
+            let mut before = |key: &[u8]| order.before(point, key);
+            let (mut leaf, mut low) = match from {
+                Some(from) => from,
+                None => vt.tree().leaf_for(pool, d, &mut before)?,
             };
-            leaves = leaves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-            if leaves > pool.allocated() {
-                return Err(corrupt("right links that don't end"));
+            let mut leaves = 0u64;
+            loop {
+                vt.tree().read_leaf(pool, leaf, low, &mut before, |l| {
+                    rows.copy(vt, db, snap, l, true, |k| Ok(!order.before(point, k)?))
+                })?;
+                if leaves == 0 {
+                    from_key = match point {
+                        Point::First => None,
+                        Point::Below(k) | Point::Above(k) => Some(k.to_vec()),
+                        Point::Last | Point::Probe { .. } => rows.edge.clone(),
+                    };
+                }
+                rows.join_chunks(db, d, snap, *tree)?;
+                if !rows.is_empty() {
+                    *at = At::Row(0);
+                    return Ok(Some(rows.key(0)?.to_vec()));
+                }
+                // Every row of the leaves right of this one is past the point, which is below this
+                // leaf's upper bound.
+                let Some(right) = rows.right else {
+                    *at = At::Nowhere;
+                    return Ok(None);
+                };
+                leaves = leaves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                if leaves > pool.allocated() {
+                    return Err(corrupt("right links that don't end"));
+                }
+                leaf = right;
+                low = rows.high.take();
+                stop_if_interrupted(conn)?;
             }
-            leaf = right;
-            low = rows.high.take();
-            stop_if_interrupted(&self.conn)?;
-        };
+        })?;
         self.note(from_key.as_deref(), found.as_deref())?;
         Ok(found.is_some())
     }
@@ -616,51 +628,54 @@ impl VersionedCursor {
             snap,
             d,
             rows,
+            at,
             ..
         } = self;
         let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
-        let vt = db.v.tree(*tree)?;
         let pool = &db.v.pool;
-        // The point, then just short of the lower bound of each leaf found with no row before it:
-        // each lower than the last, so the walk ends within the leaves.
-        let mut bound: Option<Vec<u8>> = None;
-        let mut leaves = 0u64;
-        // The read kept runs from the row found, or the start, to the point (for a probe, to the
-        // leaf's nearest key at or past it).
         let mut to_key: Option<Vec<u8>> = None;
-        let found = loop {
-            {
-                let mut before = |key: &[u8]| match &bound {
-                    None => order.before(point, key),
-                    Some(b) => Ok(order.order(key, b)? == Ordering::Less),
+        let found = db.v.with_tree(*tree, |vt| {
+            // The point, then just short of the lower bound of each leaf found with no row before
+            // it: each lower than the last, so the walk ends within the leaves.
+            let mut bound: Option<Vec<u8>> = None;
+            let mut leaves = 0u64;
+            loop {
+                {
+                    let mut before = |key: &[u8]| match &bound {
+                        None => order.before(point, key),
+                        Some(b) => Ok(order.order(key, b)? == Ordering::Less),
+                    };
+                    let (leaf, low) = vt.tree().leaf_for(pool, d, &mut before)?;
+                    vt.tree().read_leaf(pool, leaf, low, &mut before, |l| {
+                        rows.copy(vt, db, snap, l, false, |k| match &bound {
+                            None => order.before(point, k),
+                            Some(b) => Ok(order.order(k, b)? == Ordering::Less),
+                        })
+                    })?;
+                    rows.join_chunks(db, d, snap, *tree)?;
+                }
+                if leaves == 0 {
+                    to_key = match point {
+                        Point::Last => None,
+                        Point::Below(k) | Point::Above(k) => Some(k.to_vec()),
+                        Point::First | Point::Probe { .. } => rows.edge.clone(),
+                    };
+                }
+                if let Some(last) = rows.len().checked_sub(1) {
+                    *at = At::Row(last);
+                    return Ok(Some(rows.key(last)?.to_vec()));
+                }
+                let Some(low) = rows.low.take() else {
+                    *at = At::Nowhere;
+                    return Ok(None);
                 };
-                let (leaf, low) = vt.tree().leaf_for(pool, d, &mut before)?;
-                vt.tree().read_leaf(pool, leaf, low, &mut before, |l| {
-                    rows.copy(&vt, db, snap, l, false)
-                })?;
-                rows.join_chunks(db, d, snap, *tree)?;
+                leaves = leaves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                if leaves > pool.allocated() {
+                    return Err(corrupt("lower bounds that don't end"));
+                }
+                bound = Some(low);
             }
-            if leaves == 0 {
-                to_key = match point {
-                    Point::Last => None,
-                    Point::Below(k) | Point::Above(k) => Some(k.to_vec()),
-                    Point::First | Point::Probe { .. } => rows.edge.clone(),
-                };
-            }
-            if let Some(last) = rows.len().checked_sub(1) {
-                self.at = At::Row(last);
-                break Some(rows.key(last)?.to_vec());
-            }
-            let Some(low) = rows.low.take() else {
-                self.at = At::Nowhere;
-                break None;
-            };
-            leaves = leaves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-            if leaves > pool.allocated() {
-                return Err(corrupt("lower bounds that don't end"));
-            }
-            bound = Some(low);
-        };
+        })?;
         self.note(found.as_deref(), to_key.as_deref())?;
         Ok(found.is_some())
     }

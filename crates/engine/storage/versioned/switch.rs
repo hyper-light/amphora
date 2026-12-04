@@ -21,7 +21,8 @@ use super::disk::{Disk, Files, Simulated};
 use super::durable::Database as VDatabase;
 use super::memory::Source;
 use super::pool::Room;
-use super::version::{Rules, Savepoint, Ts, UnwrittenRefusal, Validation};
+use super::txn_arena::HeaderMetadata;
+use super::version::{Rules, Savepoint, Ts, TxnScratch, UnwrittenRefusal, Validation};
 use crate::error::LimboError;
 use crate::sync::{Arc, Mutex, OnceLock};
 use crate::translate::collate::CollationSeq;
@@ -196,6 +197,12 @@ impl Storage {
     /// Snapshot of online redo lane-adaptation state and counters.
     pub fn adaptation_stats(&self) -> super::redo::AdaptationStats {
         self.db.adaptation_stats()
+    }
+
+    /// Current committed atomic database header metadata (`Op::Header`: `schema_cookie`,
+    /// `user_version`, `application_id`, monotonic `pg_next_oid`).
+    pub fn header_metadata(&self) -> HeaderMetadata {
+        self.db.header_metadata()
     }
 
     /// What it holds in memory now, by use.
@@ -469,6 +476,9 @@ pub struct Switch {
     /// ([`Switch::pager_read_begins`], lane g7s2-19, `AC-NS.2.1`): the schema checks of the
     /// transaction begun in that read are as old as it.
     header_at: Mutex<Option<Ts>>,
+    /// Warmed per-connection transaction scratch bundle (`TxnArena` + `CreditLease`) recycled
+    /// across consecutive transactions to eliminate steady-state slab/lease reallocations.
+    scratch: Mutex<Option<TxnScratch>>,
 }
 
 /// How many trees the transaction had made and dropped when a savepoint was taken: rolling back
@@ -513,7 +523,29 @@ impl Switch {
             failed: Mutex::new(None),
             level: Mutex::new(None),
             header_at: Mutex::new(None),
+            scratch: Mutex::new(None),
         }
+    }
+
+    /// Current committed atomic database header metadata (`Op::Header`).
+    pub fn header_metadata(&self) -> HeaderMetadata {
+        self.db.header_metadata()
+    }
+
+    /// Buffers an atomic [`HeaderMetadata`] update (`Op::Header`) in the connection's transaction.
+    pub fn set_header_metadata(&self, meta: HeaderMetadata) -> Result<()> {
+        let shared = self.txn()?;
+        let mut guard = shared.lock();
+        let txn = guard
+            .as_mut()
+            .ok_or_else(|| LimboError::TxError("versioned storage: no transaction".into()))?;
+        self.db.set_header(txn, meta)
+    }
+
+    /// Monotonically advances and durably persists `pg_next_oid` via [`Op::Header`] (`S1.5.4`).
+    pub fn advance_pg_next_oid(&self, next_oid: u32) -> Result<u32> {
+        let mut d = self.d.lock();
+        self.db.advance_pg_next_oid(&mut d, next_oid)
     }
 
     /// The level of the transactions this connection begins from now on, and of no transaction open
@@ -832,7 +864,12 @@ impl Switch {
         if let Some(error) = self.failed.lock().take() {
             return Err(error);
         }
-        let mut began = self.db.begin()?;
+        let scratch = self
+            .scratch
+            .lock()
+            .take()
+            .unwrap_or_else(|| TxnScratch::new(self.db.v.clock.budget()));
+        let mut began = self.db.begin_with_scratch(scratch)?;
         if let Some(level) = *self.level.lock() {
             began.isolate(level.rules());
         }
@@ -1115,24 +1152,36 @@ impl Switch {
         let mut gone = std::mem::take(&mut *self.undone.lock());
         let shared = self.txn.lock().take();
         let txn = shared.and_then(|s| s.lock().take());
+        let mut returned_scratch: Option<TxnScratch> = None;
         let ended = match txn {
             Some(txn) => {
                 let mut d = self.d.lock();
                 if rollback {
-                    self.db.abort(txn, &mut d)
+                    match self.db.abort_returning_scratch(txn, &mut d) {
+                        Ok(scratch) => {
+                            returned_scratch = scratch;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     let unwritten = match with {
-                        Some(_) => Ok(Some(txn)),
-                        None => self.db.end_unwritten(txn),
+                        Some(_) => Ok((Some(txn), None)),
+                        None => self.db.end_unwritten_returning_scratch(txn),
                     };
                     match unwritten {
-                        Ok(Some(txn)) => self
+                        Ok((Some(txn), _)) => self
                             .db
-                            .commit_with_routed(txn, &mut d, true, || {
+                            .commit_with_routed_returning_scratch(txn, &mut d, true, || {
                                 with.map_or(Ok(()), |with| with())
                             })
-                            .map(|_| ()),
-                        Ok(None) => Ok(()),
+                            .map(|(_, _, scratch)| {
+                                returned_scratch = scratch;
+                            }),
+                        Ok((None, scratch)) => {
+                            returned_scratch = scratch;
+                            Ok(())
+                        }
                         Err(e) => Err(e),
                     }
                 }
@@ -1140,6 +1189,9 @@ impl Switch {
             None if rollback => Ok(()),
             None => with.map_or(Ok(()), |with| with()),
         };
+        if let Some(scratch) = returned_scratch {
+            *self.scratch.lock() = Some(scratch);
+        }
         // A transaction that didn't commit leaves the trees it made named by no schema row: they
         // are dropped, a failed commit's too. A commit whose flush failed may be durable, but its
         // log is then refused (the redo log is poisoned), so its trees stay for recovery to judge.
