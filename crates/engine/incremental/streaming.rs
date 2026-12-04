@@ -2696,6 +2696,52 @@ fn envelope_entry_bytes(key_len: usize, val_len: usize) -> u64 {
     .unwrap_or(u64::MAX)
 }
 
+/// Borrowed primary-keyed base-table row `(key, row)` for initial snapshot hydration of a
+/// streaming DBSP view.
+///
+/// Carrying the storage primary key alongside the canonical encoded row lets [`DbspEngine`] seed
+/// its bounded base-table shadow store atomically so subsequent `CommitEnvelope` `Put`/`Remove`
+/// updates retract snapshot rows cleanly with zero ghost entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotRow<'a> {
+    pub key: &'a [u8],
+    pub row: &'a [u8],
+}
+
+impl<'a> SnapshotRow<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn new(key: &'a [u8], row: &'a [u8]) -> Self {
+        Self { key, row }
+    }
+}
+
+/// Borrowed primary-keyed initial snapshot for a single base table passed to
+/// [`DbspEngine::register_view_with_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableSnapshot<'a> {
+    pub table: TableId,
+    pub rows: &'a [SnapshotRow<'a>],
+}
+
+impl<'a> TableSnapshot<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn new(table: TableId, rows: &'a [SnapshotRow<'a>]) -> Self {
+        Self { table, rows }
+    }
+}
+
+/// Explicit per-table image tracking state inside [`DbspEngine`] (`no-implicit-states`).
+enum TableImageState {
+    /// Complete primary-key -> canonical encoded row image tracked under `envelope_budget`.
+    Keyed(FxHashMap<Vec<u8>, Vec<u8>>),
+    /// Table received unkeyed deltas via [`DbspEngine::step_committed_deltas`]; primary-key
+    /// mappings are unknown, so late snapshotless registration and envelope ingestion on this
+    /// table fail closed until a keyed snapshot is supplied.
+    Unkeyed,
+}
+
 /// Multi-view zero-copy streaming DBSP engine.
 ///
 /// Consumes committed [`CommitEnvelope`](crate::storage::versioned::commit_envelope::CommitEnvelope)
@@ -2706,13 +2752,14 @@ pub struct DbspEngine {
     next_view_id: ViewId,
     views: BTreeMap<ViewId, StreamingView>,
     watched_table_counts: FxHashMap<TableId, usize>,
-    /// Bounded primary-key to canonical encoded row image for tables ingested via `CommitEnvelope`.
-    envelope_table_rows: FxHashMap<TableId, FxHashMap<Vec<u8>, Vec<u8>>>,
-    /// Explicit memory budget capping `envelope_table_rows` (`CLAUDE.md §2–§3`).
+    /// Per-watched-table base-table image state bounded by `envelope_budget`.
+    table_images: FxHashMap<TableId, TableImageState>,
+    /// Explicit memory budget capping keyed rows in `table_images` (`CLAUDE.md §2–§3`).
     envelope_budget: ViewBudget,
     /// Reusable per-table delta slabs for `ingest_commit_envelope` (0 steady-state allocs).
     envelope_delta_slabs: FxHashMap<TableId, ZSetDeltaSlab>,
-    /// Highest committed timestamp applied so far; rejects out-of-order commit streams.
+    /// Highest committed timestamp applied so far; enforces strict monotonicity and gates
+    /// snapshotless late view registration on untracked tables.
     last_commit_ts: Option<u64>,
 }
 
@@ -2730,35 +2777,46 @@ impl DbspEngine {
         Self::with_envelope_budget(machine_bytes().unwrap_or(0))
     }
 
-    /// Creates an engine with an explicit caller-supplied byte budget for `envelope_table_rows`
-    /// (`CLAUDE.md §2–§3`).
+    /// Creates an engine with an explicit caller-supplied byte budget for tracked keyed base-table
+    /// images (`CLAUDE.md §2–§3`).
     #[must_use]
     pub fn with_envelope_budget(max_envelope_bytes: u64) -> Self {
         Self {
             next_view_id: 0,
             views: BTreeMap::new(),
             watched_table_counts: FxHashMap::default(),
-            envelope_table_rows: FxHashMap::default(),
+            table_images: FxHashMap::default(),
             envelope_budget: ViewBudget::new(max_envelope_bytes),
             envelope_delta_slabs: FxHashMap::default(),
             last_commit_ts: None,
         }
     }
 
-    /// Bytes currently held by the engine's `envelope_table_rows` base-table shadow store.
+    /// Bytes currently held by the engine's tracked keyed base-table shadow store.
     #[must_use]
     pub const fn envelope_held_bytes(&self) -> u64 {
         self.envelope_budget.held_bytes()
     }
 
-    /// Maximum byte budget configured for `envelope_table_rows`.
+    /// Maximum byte budget configured for tracked keyed base-table images.
     #[must_use]
     pub const fn envelope_limit_bytes(&self) -> u64 {
         self.envelope_budget.limit_bytes()
     }
 
+    /// Highest committed timestamp applied so far, if any commit has been applied.
+    #[must_use]
+    pub const fn last_commit_ts(&self) -> Option<u64> {
+        self.last_commit_ts
+    }
+
     /// Registers a streaming view bounded strictly by `max_view_bytes`, automatically hydrating it
-    /// from any currently tracked rows of its watched base tables in `envelope_table_rows`.
+    /// from currently tracked keyed table images.
+    ///
+    /// Fails closed with [`LimboError::InvalidArgument`] if commits have already been applied and
+    /// any watched table lacks a tracked keyed image (for example, after its last watcher was
+    /// unregistered or after unkeyed `step_committed_deltas` writes); callers must supply an
+    /// explicit keyed snapshot via [`Self::register_view_with_snapshot`].
     pub fn register_view(
         &mut self,
         name: impl Into<String>,
@@ -2769,63 +2827,158 @@ impl DbspEngine {
     }
 
     /// Registers a streaming view bounded strictly by `max_view_bytes`, hydrating watched tables
-    /// from `initial_tables` where supplied and falling back to currently tracked
-    /// `envelope_table_rows` for any remaining watched tables.
+    /// from keyed `initial_tables` where supplied and from live tracked keyed images for remaining
+    /// watched tables.
     ///
-    /// Hydration is charged strictly against `max_view_bytes`; if hydration fails, the engine
-    /// state is left untouched.
+    /// Keyed snapshots for untracked tables are seeded into the engine's base-table shadow store
+    /// and charged against `envelope_budget`, while view operator/materialized state is charged
+    /// against `max_view_bytes`. Any boundary validation, budget, or hydration failure leaves
+    /// engine state completely untouched.
     pub fn register_view_with_snapshot(
         &mut self,
         name: impl Into<String>,
         plan: StreamPlan,
         max_view_bytes: u64,
-        initial_tables: &[(TableId, &ZSetDeltaSlab)],
+        initial_tables: &[TableSnapshot<'_>],
     ) -> Result<ViewSubscription> {
         let view_id = self
             .next_view_id
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
 
+        let view_name = name.into();
         let watched = plan.watched_tables.clone();
-        let (mut view, sub) = StreamingView::from_plan(view_id, name.into(), plan, max_view_bytes)?;
 
-        let mut caller_snapshots: FxHashMap<TableId, &ZSetDeltaSlab> = FxHashMap::default();
-        for &(table, slab) in initial_tables {
-            if !slab.is_empty() {
-                caller_snapshots.insert(table, slab);
+        let mut caller_snapshots: FxHashMap<TableId, &[SnapshotRow<'_>]> = FxHashMap::default();
+        for snap in initial_tables {
+            if watched.binary_search(&snap.table).is_err() {
+                return Err(LimboError::InvalidArgument(format!(
+                    "initial snapshot supplied for unwatched table {} in view '{view_name}'",
+                    snap.table
+                )));
+            }
+            if caller_snapshots.insert(snap.table, snap.rows).is_some() {
+                return Err(LimboError::InvalidArgument(format!(
+                    "duplicate initial snapshot for table {} in view '{view_name}'",
+                    snap.table
+                )));
             }
         }
 
-        let mut env_snapshots: FxHashMap<TableId, ZSetDeltaSlab> = FxHashMap::default();
+        let mut staged_budget = self.envelope_budget;
+        let mut staged_new_images: FxHashMap<TableId, FxHashMap<Vec<u8>, Vec<u8>>> =
+            FxHashMap::default();
+        let mut hydration_slabs: FxHashMap<TableId, ZSetDeltaSlab> = FxHashMap::default();
+
         for &table in &watched {
-            if caller_snapshots.contains_key(&table) {
-                continue;
-            }
-            if let Some(rows) = self.envelope_table_rows.get(&table) {
-                if !rows.is_empty() {
-                    let mut slab = ZSetDeltaSlab::new();
-                    for row_bytes in rows.values() {
-                        slab.push_raw(row_bytes, 1)?;
+            if let Some(&rows) = caller_snapshots.get(&table) {
+                match self.table_images.get(&table) {
+                    Some(TableImageState::Keyed(existing)) => {
+                        let mut seen_keys: FxHashSet<&[u8]> = FxHashSet::default();
+                        for snap_row in rows {
+                            if !seen_keys.insert(snap_row.key) {
+                                return Err(LimboError::InvalidArgument(format!(
+                                    "duplicate primary key in initial snapshot for table {table}"
+                                )));
+                            }
+                            let matches_existing = existing
+                                .get(snap_row.key)
+                                .is_some_and(|cur| cur.as_slice() == snap_row.row);
+                            if !matches_existing {
+                                return Err(LimboError::InvalidArgument(format!(
+                                    "initial snapshot for already-tracked table {table} does not match live tracked image"
+                                )));
+                            }
+                        }
+                        if seen_keys.len() != existing.len() {
+                            return Err(LimboError::InvalidArgument(format!(
+                                "initial snapshot for already-tracked table {table} does not match live tracked image"
+                            )));
+                        }
+                        if !existing.is_empty() {
+                            let mut slab = ZSetDeltaSlab::new();
+                            for row_bytes in existing.values() {
+                                slab.push_raw(row_bytes, 1)?;
+                            }
+                            slab.consolidate()?;
+                            if !slab.is_empty() {
+                                hydration_slabs.insert(table, slab);
+                            }
+                        }
                     }
-                    slab.consolidate()?;
-                    if !slab.is_empty() {
-                        env_snapshots.insert(table, slab);
+                    Some(TableImageState::Unkeyed) | None => {
+                        let mut seeded: FxHashMap<Vec<u8>, Vec<u8>> = FxHashMap::default();
+                        let mut slab = ZSetDeltaSlab::new();
+                        for snap_row in rows {
+                            if seeded.contains_key(snap_row.key) {
+                                return Err(LimboError::InvalidArgument(format!(
+                                    "duplicate primary key in initial snapshot for table {table}"
+                                )));
+                            }
+                            staged_budget.try_charge(
+                                "dbsp_envelope_table_rows",
+                                envelope_entry_bytes(snap_row.key.len(), snap_row.row.len()),
+                            )?;
+                            seeded.insert(snap_row.key.to_vec(), snap_row.row.to_vec());
+                            slab.push_raw(snap_row.row, 1)?;
+                        }
+                        slab.consolidate()?;
+                        if !slab.is_empty() {
+                            hydration_slabs.insert(table, slab);
+                        }
+                        staged_new_images.insert(table, seeded);
+                    }
+                }
+            } else {
+                match self.table_images.get(&table) {
+                    Some(TableImageState::Keyed(existing)) => {
+                        if !existing.is_empty() {
+                            let mut slab = ZSetDeltaSlab::new();
+                            for row_bytes in existing.values() {
+                                slab.push_raw(row_bytes, 1)?;
+                            }
+                            slab.consolidate()?;
+                            if !slab.is_empty() {
+                                hydration_slabs.insert(table, slab);
+                            }
+                        }
+                    }
+                    Some(TableImageState::Unkeyed) => {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "cannot register view '{view_name}' on table {table} without an initial snapshot: \
+                             table was modified via unkeyed deltas and has no tracked image; \
+                             use register_view_with_snapshot"
+                        )));
+                    }
+                    None => {
+                        if let Some(ts) = self.last_commit_ts {
+                            return Err(LimboError::InvalidArgument(format!(
+                                "cannot register view '{view_name}' on untracked table {table} after commits \
+                                 have been applied (last_commit_ts={ts}); supply an initial snapshot via \
+                                 register_view_with_snapshot"
+                            )));
+                        }
+                        staged_new_images.insert(table, FxHashMap::default());
                     }
                 }
             }
         }
 
-        if !caller_snapshots.is_empty() || !env_snapshots.is_empty() {
+        let (mut view, sub) = StreamingView::from_plan(view_id, view_name, plan, max_view_bytes)?;
+
+        if !hydration_slabs.is_empty() {
             let mut hydration_refs: FxHashMap<TableId, &ZSetDeltaSlab> = FxHashMap::default();
-            for (&table, &slab) in &caller_snapshots {
-                hydration_refs.insert(table, slab);
-            }
-            for (&table, slab) in &env_snapshots {
+            for (&table, slab) in &hydration_slabs {
                 hydration_refs.insert(table, slab);
             }
             view.hydrate_initial(&hydration_refs)?;
         }
 
+        self.envelope_budget = staged_budget;
+        for (table, seeded) in staged_new_images {
+            self.table_images
+                .insert(table, TableImageState::Keyed(seeded));
+        }
         self.next_view_id = view_id;
         for table in watched {
             let count = self.watched_table_counts.entry(table).or_insert(0);
@@ -2846,7 +2999,7 @@ impl DbspEngine {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.watched_table_counts.remove(&table);
-                    if let Some(rows) = self.envelope_table_rows.remove(&table) {
+                    if let Some(TableImageState::Keyed(rows)) = self.table_images.remove(&table) {
                         for (k, v) in rows {
                             self.envelope_budget
                                 .release(envelope_entry_bytes(k.len(), v.len()));
@@ -2926,8 +3079,11 @@ impl DbspEngine {
     /// Feeds pre-built table [`ZSetDeltaSlab`]s gated strictly on [`CommitBatchHeader::visibility`].
     ///
     /// `InFlight` and `Aborted` batches are rejected at the boundary with 0 operator work and
-    /// 0 [`EventBell`] wakeups (`S10.2.2`). Out-of-order `commit_ts` values are refused with
-    /// [`LimboError::InvalidArgument`].
+    /// 0 [`EventBell`] wakeups (`S10.2.2`). Non-rising `commit_ts <= last_commit_ts` values are
+    /// refused with [`LimboError::InvalidArgument`] to prevent duplicate or out-of-order replays.
+    /// Non-empty unkeyed deltas invalidate any prior keyed envelope shadow image for the touched
+    /// tables (releasing their `envelope_budget` bytes) so subsequent envelope ingestion or
+    /// snapshotless late registration fails closed rather than diverging silently.
     pub fn step_committed_deltas(
         &mut self,
         batch: &CommitBatchHeader,
@@ -2940,13 +3096,12 @@ impl DbspEngine {
             }
         };
         if let Some(prev) = self.last_commit_ts {
-            if commit_ts < prev {
+            if commit_ts <= prev {
                 return Err(LimboError::InvalidArgument(format!(
-                    "dbsp commit_ts {commit_ts} regressed behind last applied commit_ts {prev}"
+                    "dbsp commit_ts {commit_ts} must strictly exceed last applied commit_ts {prev}"
                 )));
             }
         }
-        self.last_commit_ts = Some(commit_ts);
 
         let mut delta_map: FxHashMap<TableId, &ZSetDeltaSlab> = FxHashMap::default();
         for &(table, slab) in table_deltas {
@@ -2954,6 +3109,20 @@ impl DbspEngine {
                 delta_map.insert(table, slab);
             }
         }
+
+        for &table in delta_map.keys() {
+            if self.watched_table_counts.contains_key(&table) {
+                if let Some(TableImageState::Keyed(rows)) =
+                    self.table_images.insert(table, TableImageState::Unkeyed)
+                {
+                    for (k, v) in rows {
+                        self.envelope_budget
+                            .release(envelope_entry_bytes(k.len(), v.len()));
+                    }
+                }
+            }
+        }
+        self.last_commit_ts = Some(commit_ts);
 
         let mut views_notified = 0usize;
         let mut view_errors = Vec::new();
@@ -2977,9 +3146,13 @@ impl DbspEngine {
     ///
     /// Only `BatchVisibility::Committed(ts)` envelopes enter the circuit; `InFlight` and `Aborted`
     /// envelopes return [`StepOutcome::Ignored`] immediately with 0 deltas and 0 bell wakeups.
-    /// Validates `commit_ts > envelope.snap_ts()` and monotonic `commit_ts` ordering, charges all
-    /// base-table image growth against `envelope_budget`, and commits staged table images
-    /// atomically so any pre-step error leaves engine state untouched.
+    ///
+    /// Atomic refusal contract: validates `commit_ts > envelope.snap_ts()`, strict monotonicity
+    /// (`commit_ts > last_commit_ts`), keyed image tracking for every touched watched table, and
+    /// `envelope_budget` capacity across all ops before mutating any engine state. If any check or
+    /// budget charge fails, `table_images`, `envelope_budget`, `last_commit_ts`, and every view
+    /// remain untouched so the caller knows the commit was not applied and may retry at the same
+    /// `commit_ts`.
     pub fn ingest_commit_envelope(
         &mut self,
         batch: &CommitBatchHeader,
@@ -2999,9 +3172,9 @@ impl DbspEngine {
             )));
         }
         if let Some(prev) = self.last_commit_ts {
-            if commit_ts < prev {
+            if commit_ts <= prev {
                 return Err(LimboError::InvalidArgument(format!(
-                    "dbsp commit_ts {commit_ts} regressed behind last applied commit_ts {prev}"
+                    "dbsp commit_ts {commit_ts} must strictly exceed last applied commit_ts {prev}"
                 )));
             }
         }
@@ -3022,14 +3195,17 @@ impl DbspEngine {
                     if !self.watched_table_counts.contains_key(&tree) {
                         continue;
                     }
+                    let Some(TableImageState::Keyed(live_rows)) = self.table_images.get(&tree)
+                    else {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "cannot ingest CommitEnvelope into table {tree} without a tracked keyed image; \
+                             re-register with a keyed snapshot"
+                        )));
+                    };
                     let existing_len = match staged_tables.get(&tree).and_then(|m| m.get(key)) {
                         Some(Some(prev)) => Some(prev.len()),
                         Some(None) => None,
-                        None => self
-                            .envelope_table_rows
-                            .get(&tree)
-                            .and_then(|m| m.get(key))
-                            .map(Vec::len),
+                        None => live_rows.get(key).map(Vec::len),
                     };
 
                     let new_bytes = envelope_entry_bytes(key.len(), value.len());
@@ -3058,9 +3234,7 @@ impl DbspEngine {
                         Some(Some(prev)) => slab.push_raw(prev, -1)?,
                         Some(None) => {}
                         None => {
-                            if let Some(prev) =
-                                self.envelope_table_rows.get(&tree).and_then(|m| m.get(key))
-                            {
+                            if let Some(prev) = live_rows.get(key) {
                                 slab.push_raw(prev, -1)?;
                             }
                         }
@@ -3075,14 +3249,17 @@ impl DbspEngine {
                     if !self.watched_table_counts.contains_key(&tree) {
                         continue;
                     }
+                    let Some(TableImageState::Keyed(live_rows)) = self.table_images.get(&tree)
+                    else {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "cannot ingest CommitEnvelope into table {tree} without a tracked keyed image; \
+                             re-register with a keyed snapshot"
+                        )));
+                    };
                     let prev_present = match staged_tables.get(&tree).and_then(|m| m.get(key)) {
                         Some(Some(prev)) => Some(prev.len()),
                         Some(None) => None,
-                        None => self
-                            .envelope_table_rows
-                            .get(&tree)
-                            .and_then(|m| m.get(key))
-                            .map(Vec::len),
+                        None => live_rows.get(key).map(Vec::len),
                     };
                     if let Some(old_len) = prev_present {
                         staged_budget.release(envelope_entry_bytes(key.len(), old_len));
@@ -3094,9 +3271,7 @@ impl DbspEngine {
                             Some(Some(prev)) => slab.push_raw(prev, -1)?,
                             Some(None) => {}
                             None => {
-                                if let Some(prev) =
-                                    self.envelope_table_rows.get(&tree).and_then(|m| m.get(key))
-                                {
+                                if let Some(prev) = live_rows.get(key) {
                                     slab.push_raw(prev, -1)?;
                                 }
                             }
@@ -3119,14 +3294,15 @@ impl DbspEngine {
 
         // Atomic commit of staged base-table images, envelope budget, and commit watermark.
         for (tree, changes) in staged_tables {
-            let table_rows = self.envelope_table_rows.entry(tree).or_default();
-            for (key, maybe_val) in changes {
-                match maybe_val {
-                    Some(val) => {
-                        table_rows.insert(key, val);
-                    }
-                    None => {
-                        table_rows.remove(&key);
+            if let Some(TableImageState::Keyed(table_rows)) = self.table_images.get_mut(&tree) {
+                for (key, maybe_val) in changes {
+                    match maybe_val {
+                        Some(val) => {
+                            table_rows.insert(key, val);
+                        }
+                        None => {
+                            table_rows.remove(&key);
+                        }
                     }
                 }
             }

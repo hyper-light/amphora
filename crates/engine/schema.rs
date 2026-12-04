@@ -161,7 +161,12 @@ fn parse_dbsp_state_table_name(table_name: &str) -> Result<Option<DbspStateTable
             "malformed DBSP state table '{table_name}': empty view name"
         )));
     }
-    if version_str.is_empty() || !version_str.bytes().all(|b| b.is_ascii_digit()) {
+    if !version_str
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'1'..=b'9'))
+        || !version_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(LimboError::Corrupt(format!(
             "malformed DBSP state table '{table_name}': invalid version '{version_str}' (expected v{DBSP_CIRCUIT_VERSION})"
         )));
@@ -171,11 +176,6 @@ fn parse_dbsp_state_table_name(table_name: &str) -> Result<Option<DbspStateTable
             "malformed DBSP state table '{table_name}': invalid version '{version_str}' (expected v{DBSP_CIRCUIT_VERSION})"
         ))
     })?;
-    if stored_version == 0 {
-        return Err(LimboError::Corrupt(format!(
-            "malformed DBSP state table '{table_name}': version 0 is invalid (expected v{DBSP_CIRCUIT_VERSION})"
-        )));
-    }
     if stored_version != DBSP_CIRCUIT_VERSION {
         return Ok(Some(DbspStateTableName::Incompatible {
             view_name,
@@ -1334,6 +1334,13 @@ impl Schema {
         names
     }
 
+    /// Returns true if `view_name` refers to a persisted materialized view with an incompatible
+    /// DBSP circuit version.
+    pub fn is_incompatible_view(&self, view_name: &str) -> bool {
+        let name = normalize_ident(view_name);
+        self.incompatible_views.contains(&name)
+    }
+
     /// Returns the persisted main B-tree root page of an incompatible materialized view, if recorded.
     pub fn incompatible_view_root_page(&self, view_name: &str) -> Option<i64> {
         let name = normalize_ident(view_name);
@@ -1349,8 +1356,9 @@ impl Schema {
         } else if self.materialized_view_names.contains(&name)
             || self.incompatible_views.contains(&name)
         {
-            // Remove from tables
-            self.remove_table(&name);
+            if self.materialized_view_names.contains(&name) {
+                self.remove_table(&name);
+            }
 
             // Remove current-version DBSP state table and its indexes from in-memory schema
             let dbsp_table_name = format!("{DBSP_TABLE_PREFIX}{DBSP_CIRCUIT_VERSION}_{name}");
@@ -2979,7 +2987,7 @@ impl Schema {
     }
 
     /// Returns the type of schema object with the given name, if one exists.
-    /// Checks tables, views, and indexes.
+    /// Checks tables, views (including incompatible materialized views), and indexes.
     pub fn get_object_type(&self, name: &str) -> Option<SchemaObjectType> {
         let normalized_name = self.normalize_table_lookup_name(name);
 
@@ -2987,7 +2995,9 @@ impl Schema {
             return Some(SchemaObjectType::Table);
         }
 
-        if self.views.contains_key(&normalized_name) {
+        if self.views.contains_key(&normalized_name)
+            || self.incompatible_views.contains(&normalized_name)
+        {
             return Some(SchemaObjectType::View);
         }
 
@@ -9036,5 +9046,64 @@ mod without_rowid_index_tests {
         assert_eq!(compact.len(), 2);
         assert_eq!(compact[1].pos_in_table, 1);
         Ok(())
+    }
+
+    #[test]
+    fn dbsp_state_table_name_and_incompatible_view_object_type() {
+        assert!(matches!(
+            parse_dbsp_state_table_name("__turso_internal_dbsp_state_v2_mv"),
+            Ok(Some(DbspStateTableName::Compatible("mv")))
+        ));
+        assert!(matches!(
+            parse_dbsp_state_table_name("__turso_internal_dbsp_state_v1_mv"),
+            Ok(Some(DbspStateTableName::Incompatible {
+                view_name: "mv",
+                version: 1
+            }))
+        ));
+        assert!(matches!(
+            parse_dbsp_state_table_name("__turso_internal_dbsp_state_v10_mv"),
+            Ok(Some(DbspStateTableName::Incompatible {
+                view_name: "mv",
+                version: 10
+            }))
+        ));
+        assert!(matches!(
+            parse_dbsp_state_table_name("plain_table"),
+            Ok(None)
+        ));
+
+        for malformed in [
+            "__turso_internal_dbsp_state_v02_mv",
+            "__turso_internal_dbsp_state_v01_mv",
+            "__turso_internal_dbsp_state_v00_mv",
+            "__turso_internal_dbsp_state_v0_mv",
+            "__turso_internal_dbsp_state_vX_mv",
+            "__turso_internal_dbsp_state_v_mv",
+            "__turso_internal_dbsp_state_v2_",
+            "__turso_internal_dbsp_state_v2mv",
+        ] {
+            assert!(
+                matches!(
+                    parse_dbsp_state_table_name(malformed),
+                    Err(LimboError::Corrupt(_))
+                ),
+                "expected Corrupt for malformed DBSP state table name '{malformed}'"
+            );
+        }
+
+        let mut schema = Schema::new();
+        schema.incompatible_views.insert("mv_legacy".to_string());
+        schema
+            .incompatible_view_root_pages
+            .insert("mv_legacy".to_string(), 42);
+        assert_eq!(
+            schema.get_object_type("mv_legacy"),
+            Some(SchemaObjectType::View)
+        );
+        assert_eq!(
+            schema.get_object_type("MV_LEGACY"),
+            Some(SchemaObjectType::View)
+        );
     }
 }

@@ -1,8 +1,8 @@
 use amphora_engine::dbsp::{
     decode_values, encode_borrowed_record_into, hash_borrowed_record, BorrowedVal, DbspEngine,
-    FilterPredicate, Hash128, HashableRow, OrderDir, OrderKey, ProjectExpr, ProjectOp, StepOutcome,
-    StreamAgg, StreamPlanBuilder, TableId, ViewFault, ViewStatus, ZSetDeltaSlab,
-    DBSP_CIRCUIT_VERSION,
+    FilterPredicate, Hash128, HashableRow, OrderDir, OrderKey, ProjectExpr, ProjectOp, SnapshotRow,
+    StepOutcome, StreamAgg, StreamPlanBuilder, TableId, TableSnapshot, ViewFault, ViewStatus,
+    ZSetDeltaSlab, DBSP_CIRCUIT_VERSION,
 };
 use amphora_engine::storage::versioned::commit_envelope::{
     EnvelopeOp, EnvelopeSlabPool, EnvelopeSlice,
@@ -2014,11 +2014,22 @@ fn s10_2_1_dbsp_vs_full_recompute_differential_oracle() {
 
         // Mid-stream late view registration at batch 100 hydrated from current base-table snapshot.
         if batch_idx == 100 {
-            let mut snap_orders = ZSetDeltaSlab::new();
-            for (row_bytes, &w) in &oracle.orders {
-                snap_orders.push_raw(row_bytes, w).unwrap();
-            }
-            snap_orders.consolidate().unwrap();
+            let owned_snap: Vec<(Vec<u8>, Vec<u8>)> = oracle
+                .orders
+                .iter()
+                .enumerate()
+                .flat_map(|(idx, (row_bytes, &w))| {
+                    assert!(w > 0);
+                    (0..w).map(move |dup| {
+                        let key = format!("{idx}:{dup}").into_bytes();
+                        (key, row_bytes.clone())
+                    })
+                })
+                .collect();
+            let snap_rows: Vec<SnapshotRow<'_>> = owned_snap
+                .iter()
+                .map(|(k, r)| SnapshotRow::new(k.as_slice(), r.as_slice()))
+                .collect();
             let mut b = StreamPlanBuilder::new();
             let o = b.input(T_ORDERS);
             let a = b
@@ -2039,7 +2050,7 @@ fn s10_2_1_dbsp_vs_full_recompute_differential_oracle() {
                     "v_late_agg_grouped",
                     b.build(a).unwrap(),
                     BUDGET,
-                    &[(T_ORDERS, &snap_orders)],
+                    &[TableSnapshot::new(T_ORDERS, &snap_rows)],
                 )
                 .unwrap();
             assert_eq!(
@@ -2920,6 +2931,815 @@ fn f4_f5_f6_f7_f8_sql_oracle_numeric_eq_sum_overflow_budget_fencing_and_envelope
     dbsp_lt.sort();
     assert_eq!(dbsp_ne, sql_ne_rows);
     assert_eq!(dbsp_lt, sql_lt_rows);
+
+    conn.close().unwrap();
+}
+
+#[test]
+fn n1_incompatible_v1_view_blocks_create_table_drop_preserves_user_tables_and_rejects_leading_zero_v02(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let v2_path = dir.path().join("n1_v2.db");
+    let v1_path = dir.path().join("n1_v1.db");
+    let v02_path = dir.path().join("n1_v02.db");
+
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let opts_on =
+        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_views(true));
+    let opts_off = OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new());
+
+    {
+        let db = Database::open(io.clone(), v2_path.to_str().unwrap(), opts_on.clone()).unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO notes VALUES (1, 'alpha'), (2, 'beta')")
+            .unwrap();
+        conn.execute("CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER)")
+            .unwrap();
+        conn.execute("INSERT INTO sales VALUES (1, 'east', 100)")
+            .unwrap();
+        conn.execute(
+            "CREATE MATERIALIZED VIEW mv_totals AS SELECT region, SUM(amount) AS total FROM sales GROUP BY region",
+        )
+        .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.close().unwrap();
+    }
+
+    let v2_bytes = std::fs::read(&v2_path).unwrap();
+
+    // 1. Leading-zero version `_v02_` MUST fail closed with Corrupt on open (views ON and OFF).
+    //    Build a DB with a plain 34-char table (no materialized view) and rewrite its name in
+    //    sqlite_schema to `__turso_internal_dbsp_state_v02_mv` (34 bytes) so the ONLY possible
+    //    failure is `parse_dbsp_state_table_name` rejecting the non-canonical leading zero.
+    {
+        const PLACEHOLDER: &str = "a234567890123456789012345678901234";
+        const LEADING_ZERO: &str = "__turso_internal_dbsp_state_v02_mv";
+        assert_eq!(PLACEHOLDER.len(), LEADING_ZERO.len());
+
+        let seed_path = dir.path().join("n1_v02_seed.db");
+        {
+            let db =
+                Database::open(io.clone(), seed_path.to_str().unwrap(), opts_on.clone()).unwrap();
+            let conn = db.connect(ConnectOpts::new()).unwrap();
+            conn.execute(format!(
+                "CREATE TABLE {PLACEHOLDER} (id INTEGER PRIMARY KEY)"
+            ))
+            .unwrap();
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            conn.close().unwrap();
+        }
+        let mut v02_bytes = std::fs::read(&seed_path).unwrap();
+        let (replacements, pages) = replace_all_same_len(
+            &mut v02_bytes,
+            PLACEHOLDER.as_bytes(),
+            LEADING_ZERO.as_bytes(),
+        );
+        assert!(
+            replacements >= 2,
+            "expected >= 2 placeholder occurrences for _v02_ rewrite, got {replacements}"
+        );
+        recompute_page_checksums(&mut v02_bytes, &pages);
+        std::fs::write(&v02_path, &v02_bytes).unwrap();
+
+        for (label, opts) in [("views=on", opts_on.clone()), ("views=off", opts_off)] {
+            let res = Database::open(io.clone(), v02_path.to_str().unwrap(), opts);
+            assert!(
+                matches!(res, Err(LimboError::Corrupt(_))),
+                "_v02_ leading-zero DBSP state table must fail closed with Corrupt ({label}), got: {res:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&v02_path).unwrap(),
+            v02_bytes,
+            "Corrupt refusal on _v02_ must not mutate database file"
+        );
+    }
+
+    // 2. Incompatible v1 view MUST reserve its name in Schema::get_object_type so CREATE TABLE
+    //    and CREATE INDEX are refused, and DROP VIEW never touches user tables.
+    {
+        let mut v1_bytes = v2_bytes;
+        let (replacements, pages) = replace_all_same_len(
+            &mut v1_bytes,
+            b"__turso_internal_dbsp_state_v2_",
+            b"__turso_internal_dbsp_state_v1_",
+        );
+        assert!(replacements >= 2);
+        recompute_page_checksums(&mut v1_bytes, &pages);
+        std::fs::write(&v1_path, &v1_bytes).unwrap();
+
+        let db = Database::open(io.clone(), v1_path.to_str().unwrap(), opts_on.clone()).unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+
+        let create_tbl = conn.execute("CREATE TABLE mv_totals (a INTEGER)");
+        assert!(
+            matches!(create_tbl, Err(LimboError::ParseError(_))),
+            "CREATE TABLE <incompatible v1 view> must be refused with ParseError, got: {create_tbl:?}"
+        );
+        let create_idx = conn.execute("CREATE INDEX mv_totals ON notes(body)");
+        assert!(
+            matches!(create_idx, Err(LimboError::ParseError(_))),
+            "CREATE INDEX <incompatible v1 view> must be refused with ParseError, got: {create_idx:?}"
+        );
+        // IF NOT EXISTS is a safe no-op and must not create a colliding table.
+        conn.execute("CREATE TABLE IF NOT EXISTS mv_totals (a INTEGER)")
+            .unwrap();
+
+        // Separate user table created alongside the v1 view survives DROP VIEW untouched.
+        conn.execute("CREATE TABLE user_keep (k INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO user_keep VALUES (11, 'keep1'), (22, 'keep2')")
+            .unwrap();
+
+        conn.execute("DROP VIEW mv_totals").unwrap();
+
+        let mut keep_q = conn
+            .prepare("SELECT k, v FROM user_keep ORDER BY k")
+            .unwrap();
+        assert_eq!(
+            keep_q.run_collect_rows().unwrap(),
+            vec![
+                vec![Value::from_i64(11), Value::build_text("keep1")],
+                vec![Value::from_i64(22), Value::build_text("keep2")],
+            ]
+        );
+        drop(keep_q);
+
+        let mut notes_q = conn
+            .prepare("SELECT id, body FROM notes ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            notes_q.run_collect_rows().unwrap(),
+            vec![
+                vec![Value::from_i64(1), Value::build_text("alpha")],
+                vec![Value::from_i64(2), Value::build_text("beta")],
+            ]
+        );
+        drop(notes_q);
+
+        let mut ic = conn.prepare("PRAGMA integrity_check").unwrap();
+        assert_eq!(
+            ic.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text("ok")]]
+        );
+        drop(ic);
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.close().unwrap();
+
+        // Reopen and re-verify user tables and integrity_check stay clean.
+        let db2 = Database::open(io, v1_path.to_str().unwrap(), opts_on).unwrap();
+        let conn2 = db2.connect(ConnectOpts::new()).unwrap();
+        let mut keep_q2 = conn2
+            .prepare("SELECT k, v FROM user_keep ORDER BY k")
+            .unwrap();
+        assert_eq!(
+            keep_q2.run_collect_rows().unwrap(),
+            vec![
+                vec![Value::from_i64(11), Value::build_text("keep1")],
+                vec![Value::from_i64(22), Value::build_text("keep2")],
+            ]
+        );
+        drop(keep_q2);
+        let mut ic2 = conn2.prepare("PRAGMA integrity_check").unwrap();
+        assert_eq!(
+            ic2.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text("ok")]]
+        );
+        drop(ic2);
+        conn2.close().unwrap();
+    }
+}
+
+#[test]
+fn n2_keyed_snapshot_envelope_retraction_reregister_fail_closed_and_strict_commit_ts() {
+    const BUDGET: u64 = 1 << 20;
+    let mut pool = EnvelopeSlabPool::new(64 * 1024, 8).unwrap();
+
+    // --- S1: Keyed snapshot seeds envelope shadow image so UPDATE & DELETE retract cleanly ---
+    {
+        const T: TableId = 201;
+        let k1 = 1u64.to_le_bytes();
+        let k2 = 2u64.to_le_bytes();
+        let r1a = encode_val_row(&[Value::from_i64(1), Value::build_text("a")]);
+        let r1b = encode_val_row(&[Value::from_i64(1), Value::build_text("b")]);
+        let r2 = encode_val_row(&[Value::from_i64(2), Value::build_text("c")]);
+        let row1_bytes = (k1.len() + r1a.len() + 16) as u64;
+
+        // Envelope budget enforcement during snapshot seeding must be atomic.
+        let mut tight_env = DbspEngine::with_envelope_budget(row1_bytes - 1);
+        let tight_res = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            tight_env.register_view_with_snapshot(
+                "s1_over_env_budget",
+                b.build(i).unwrap(),
+                BUDGET,
+                &[TableSnapshot::new(T, &[SnapshotRow::new(&k1, &r1a)])],
+            )
+        };
+        assert!(
+            matches!(tight_res, Err(LimboError::MemoryBudget(_))),
+            "keyed snapshot exceeding envelope_budget must return MemoryBudget, got: {tight_res:?}"
+        );
+        assert_eq!(tight_env.envelope_held_bytes(), 0);
+
+        let mut engine = DbspEngine::new();
+        // Boundary checks: duplicate PK and unwatched table are refused with InvalidArgument.
+        let dup_pk_res = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine.register_view_with_snapshot(
+                "s1_dup_pk",
+                b.build(i).unwrap(),
+                BUDGET,
+                &[TableSnapshot::new(
+                    T,
+                    &[SnapshotRow::new(&k1, &r1a), SnapshotRow::new(&k1, &r1b)],
+                )],
+            )
+        };
+        assert!(matches!(dup_pk_res, Err(LimboError::InvalidArgument(_))));
+        assert_eq!(engine.envelope_held_bytes(), 0);
+
+        let unwatched_res = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine.register_view_with_snapshot(
+                "s1_unwatched",
+                b.build(i).unwrap(),
+                BUDGET,
+                &[TableSnapshot::new(T + 99, &[SnapshotRow::new(&k1, &r1a)])],
+            )
+        };
+        assert!(matches!(unwatched_res, Err(LimboError::InvalidArgument(_))));
+        assert_eq!(engine.envelope_held_bytes(), 0);
+
+        // Register view with keyed snapshot {k1 -> (1, 'a')}.
+        let v = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine
+                .register_view_with_snapshot(
+                    "s1_snap",
+                    b.build(i).unwrap(),
+                    BUDGET,
+                    &[TableSnapshot::new(T, &[SnapshotRow::new(&k1, &r1a)])],
+                )
+                .unwrap()
+        };
+        assert_eq!(engine.envelope_held_bytes(), row1_bytes);
+        assert_eq!(
+            engine.view_materialized_values(v.view_id()).unwrap(),
+            vec![(vec![Value::from_i64(1), Value::build_text("a")], 1)]
+        );
+
+        // Conflicting snapshot on already-tracked table fails closed; matching snapshot succeeds without double-charge.
+        let conflict_res = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine.register_view_with_snapshot(
+                "s1_conflict",
+                b.build(i).unwrap(),
+                BUDGET,
+                &[TableSnapshot::new(T, &[SnapshotRow::new(&k2, &r2)])],
+            )
+        };
+        assert!(matches!(conflict_res, Err(LimboError::InvalidArgument(_))));
+        assert_eq!(engine.envelope_held_bytes(), row1_bytes);
+
+        let matching_v = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine
+                .register_view_with_snapshot(
+                    "s1_match",
+                    b.build(i).unwrap(),
+                    BUDGET,
+                    &[TableSnapshot::new(T, &[SnapshotRow::new(&k1, &r1a)])],
+                )
+                .unwrap()
+        };
+        assert_eq!(engine.envelope_held_bytes(), row1_bytes);
+        assert!(engine.unregister_view(matching_v.view_id()));
+        assert_eq!(engine.envelope_held_bytes(), row1_bytes);
+
+        // Envelope UPDATE k1 -> (1, 'b'): must retract (1, 'a') and leave ONLY (1, 'b') (0 ghosts!).
+        let env_upd = pool
+            .encode(
+                2,
+                5,
+                &[EnvelopeOp::Put {
+                    tree: T,
+                    key: &k1,
+                    value: &r1b,
+                }],
+            )
+            .unwrap();
+        let h_upd = CommitBatchHeader::new();
+        h_upd.publish_committed(10).unwrap();
+        let out_upd = engine
+            .ingest_commit_envelope(&h_upd, pool.slice(env_upd).unwrap())
+            .unwrap();
+        assert!(matches!(
+            out_upd,
+            StepOutcome::Applied {
+                commit_ts: 10,
+                views_notified: 1,
+                ref view_errors
+            } if view_errors.is_empty()
+        ));
+        assert_eq!(engine.last_commit_ts(), Some(10));
+        assert_eq!(
+            engine.view_materialized_values(v.view_id()).unwrap(),
+            vec![(vec![Value::from_i64(1), Value::build_text("b")], 1)]
+        );
+
+        // Envelope DELETE k1: must retract (1, 'b') and return to [] with 0 held envelope bytes!
+        let env_del = pool
+            .encode(3, 10, &[EnvelopeOp::Remove { tree: T, key: &k1 }])
+            .unwrap();
+        let h_del = CommitBatchHeader::new();
+        h_del.publish_committed(20).unwrap();
+        let out_del = engine
+            .ingest_commit_envelope(&h_del, pool.slice(env_del).unwrap())
+            .unwrap();
+        assert!(matches!(
+            out_del,
+            StepOutcome::Applied {
+                commit_ts: 20,
+                views_notified: 1,
+                ref view_errors
+            } if view_errors.is_empty()
+        ));
+        assert_eq!(engine.view_status(v.view_id()), Some(ViewStatus::Active));
+        assert!(engine
+            .view_materialized_values(v.view_id())
+            .unwrap()
+            .is_empty());
+        assert_eq!(engine.envelope_held_bytes(), 0);
+    }
+
+    // --- S2: Unregister last watcher -> register_view fails closed; keyed snapshot recovers ---
+    {
+        const T: TableId = 202;
+        let mut engine = DbspEngine::new();
+        let v1 = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine
+                .register_view("s2_first", b.build(i).unwrap(), BUDGET)
+                .unwrap()
+        };
+        let k1 = 1u64.to_le_bytes();
+        let k2 = 2u64.to_le_bytes();
+        let r1 = encode_val_row(&[Value::from_i64(1)]);
+        let r2 = encode_val_row(&[Value::from_i64(2)]);
+
+        let env1 = pool
+            .encode(
+                1,
+                0,
+                &[
+                    EnvelopeOp::Put {
+                        tree: T,
+                        key: &k1,
+                        value: &r1,
+                    },
+                    EnvelopeOp::Put {
+                        tree: T,
+                        key: &k2,
+                        value: &r2,
+                    },
+                ],
+            )
+            .unwrap();
+        let h1 = CommitBatchHeader::new();
+        h1.publish_committed(10).unwrap();
+        engine
+            .ingest_commit_envelope(&h1, pool.slice(env1).unwrap())
+            .unwrap();
+        assert_eq!(engine.last_commit_ts(), Some(10));
+
+        assert!(engine.unregister_view(v1.view_id()));
+        assert_eq!(engine.envelope_held_bytes(), 0);
+
+        // Snapshotless register_view after commits on an untracked table MUST fail closed.
+        let rereg_err = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine.register_view("s2_reregistered", b.build(i).unwrap(), BUDGET)
+        };
+        assert!(
+            matches!(rereg_err, Err(LimboError::InvalidArgument(ref msg)) if msg.contains("register_view_with_snapshot")),
+            "register_view on untracked table after commits must fail closed with InvalidArgument, got: {rereg_err:?}"
+        );
+        assert_eq!(engine.envelope_held_bytes(), 0);
+
+        // Re-registering with the keyed snapshot restores full tracking and exact retraction.
+        let v2 = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine
+                .register_view_with_snapshot(
+                    "s2_reregistered_snap",
+                    b.build(i).unwrap(),
+                    BUDGET,
+                    &[TableSnapshot::new(
+                        T,
+                        &[SnapshotRow::new(&k1, &r1), SnapshotRow::new(&k2, &r2)],
+                    )],
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            engine.view_materialized_values(v2.view_id()).unwrap(),
+            vec![(vec![Value::from_i64(1)], 1), (vec![Value::from_i64(2)], 1),]
+        );
+        assert!(engine.envelope_held_bytes() > 0);
+
+        let env2 = pool
+            .encode(2, 10, &[EnvelopeOp::Remove { tree: T, key: &k2 }])
+            .unwrap();
+        let h2 = CommitBatchHeader::new();
+        h2.publish_committed(20).unwrap();
+        engine
+            .ingest_commit_envelope(&h2, pool.slice(env2).unwrap())
+            .unwrap();
+        assert_eq!(
+            engine.view_materialized_values(v2.view_id()).unwrap(),
+            vec![(vec![Value::from_i64(1)], 1)]
+        );
+
+        // Explicit empty snapshot for an untracked table after commits is accepted.
+        assert!(engine.unregister_view(v2.view_id()));
+        let v_empty = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine
+                .register_view_with_snapshot(
+                    "s2_empty_explicit",
+                    b.build(i).unwrap(),
+                    BUDGET,
+                    &[TableSnapshot::new(T, &[])],
+                )
+                .unwrap()
+        };
+        assert!(engine
+            .view_materialized_values(v_empty.view_id())
+            .unwrap()
+            .is_empty());
+    }
+
+    // --- Strict monotonic commit_ts (duplicate ts rejected) + unkeyed delta invalidation ---
+    {
+        const T: TableId = 203;
+        let mut engine = DbspEngine::new();
+        let v = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine
+                .register_view("v_mono", b.build(i).unwrap(), BUDGET)
+                .unwrap()
+        };
+        let mut slab = ZSetDeltaSlab::new();
+        slab.push_values(&[Value::from_i64(7)], 1).unwrap();
+        let h1 = CommitBatchHeader::new();
+        h1.publish_committed(100).unwrap();
+        engine.step_committed_deltas(&h1, &[(T, &slab)]).unwrap();
+        assert_eq!(engine.last_commit_ts(), Some(100));
+
+        // Duplicate commit_ts == 100 in step_committed_deltas MUST fail with InvalidArgument (no double-apply!).
+        let h_dup = CommitBatchHeader::new();
+        h_dup.publish_committed(100).unwrap();
+        let dup_res = engine.step_committed_deltas(&h_dup, &[(T, &slab)]);
+        assert!(
+            matches!(dup_res, Err(LimboError::InvalidArgument(_))),
+            "duplicate commit_ts in step_committed_deltas must be rejected with InvalidArgument, got: {dup_res:?}"
+        );
+        assert_eq!(
+            engine.view_materialized_values(v.view_id()).unwrap(),
+            vec![(vec![Value::from_i64(7)], 1)]
+        );
+
+        // After unkeyed step_committed_deltas on T, snapshotless register_view AND envelope ingestion fail closed.
+        let unkeyed_reg = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine.register_view("v_unkeyed_late", b.build(i).unwrap(), BUDGET)
+        };
+        assert!(matches!(unkeyed_reg, Err(LimboError::InvalidArgument(_))));
+
+        let k1 = 1u64.to_le_bytes();
+        let r1 = encode_val_row(&[Value::from_i64(7)]);
+        let env_bad = pool
+            .encode(1, 50, &[EnvelopeOp::Remove { tree: T, key: &k1 }])
+            .unwrap();
+        let h2 = CommitBatchHeader::new();
+        h2.publish_committed(200).unwrap();
+        let env_unkeyed_res = engine.ingest_commit_envelope(&h2, pool.slice(env_bad).unwrap());
+        assert!(
+            matches!(env_unkeyed_res, Err(LimboError::InvalidArgument(_))),
+            "ingest_commit_envelope on unkeyed-delta table must fail closed, got: {env_unkeyed_res:?}"
+        );
+        // Refusal did not advance last_commit_ts.
+        assert_eq!(engine.last_commit_ts(), Some(100));
+
+        // Re-seeding with a keyed snapshot restores envelope ingestion, and duplicate ts is rejected there too.
+        let v_reseeded = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine
+                .register_view_with_snapshot(
+                    "v_reseeded",
+                    b.build(i).unwrap(),
+                    BUDGET,
+                    &[TableSnapshot::new(T, &[SnapshotRow::new(&k1, &r1)])],
+                )
+                .unwrap()
+        };
+        let env_ok = pool
+            .encode(2, 100, &[EnvelopeOp::Remove { tree: T, key: &k1 }])
+            .unwrap();
+        engine
+            .ingest_commit_envelope(&h2, pool.slice(env_ok).unwrap())
+            .unwrap();
+        assert_eq!(engine.last_commit_ts(), Some(200));
+        assert!(engine
+            .view_materialized_values(v_reseeded.view_id())
+            .unwrap()
+            .is_empty());
+
+        let h2_dup = CommitBatchHeader::new();
+        h2_dup.publish_committed(200).unwrap();
+        let env_dup = pool
+            .encode(
+                3,
+                150,
+                &[EnvelopeOp::Put {
+                    tree: T,
+                    key: &k1,
+                    value: &r1,
+                }],
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.ingest_commit_envelope(&h2_dup, pool.slice(env_dup).unwrap()),
+            Err(LimboError::InvalidArgument(_))
+        ));
+    }
+
+    // --- Atomic envelope_budget refusal: last_commit_ts does NOT advance; retry at same ts succeeds ---
+    {
+        const T: TableId = 204;
+        let k1 = 1u64.to_le_bytes();
+        let k2 = 2u64.to_le_bytes();
+        let r1 = encode_val_row(&[Value::from_i64(1), Value::build_text("x")]);
+        let r2 = encode_val_row(&[Value::from_i64(2), Value::build_text("y")]);
+        let one_row_budget = (k1.len() + r1.len() + 16) as u64;
+
+        let mut engine = DbspEngine::with_envelope_budget(one_row_budget);
+        let v = {
+            let mut b = StreamPlanBuilder::new();
+            let i = b.input(T);
+            engine
+                .register_view("v_atomic", b.build(i).unwrap(), BUDGET)
+                .unwrap()
+        };
+        let env_over = pool
+            .encode(
+                1,
+                0,
+                &[
+                    EnvelopeOp::Put {
+                        tree: T,
+                        key: &k1,
+                        value: &r1,
+                    },
+                    EnvelopeOp::Put {
+                        tree: T,
+                        key: &k2,
+                        value: &r2,
+                    },
+                ],
+            )
+            .unwrap();
+        let h10 = CommitBatchHeader::new();
+        h10.publish_committed(10).unwrap();
+        assert!(matches!(
+            engine.ingest_commit_envelope(&h10, pool.slice(env_over).unwrap()),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert_eq!(engine.last_commit_ts(), None);
+        assert_eq!(engine.envelope_held_bytes(), 0);
+        assert!(engine
+            .view_materialized_values(v.view_id())
+            .unwrap()
+            .is_empty());
+
+        // Retry a fitting envelope at the same commit_ts=10 succeeds and advances watermark.
+        let env_fit = pool
+            .encode(
+                1,
+                0,
+                &[EnvelopeOp::Put {
+                    tree: T,
+                    key: &k1,
+                    value: &r1,
+                }],
+            )
+            .unwrap();
+        engine
+            .ingest_commit_envelope(&h10, pool.slice(env_fit).unwrap())
+            .unwrap();
+        assert_eq!(engine.last_commit_ts(), Some(10));
+        assert_eq!(engine.envelope_held_bytes(), one_row_budget);
+        assert_eq!(
+            engine.view_materialized_values(v.view_id()).unwrap(),
+            vec![(vec![Value::from_i64(1), Value::build_text("x")], 1)]
+        );
+    }
+}
+
+#[test]
+fn n2_envelope_differential_midstream_snapshot_and_reregister_vs_sql_oracle() {
+    const T_ITEMS: TableId = 301;
+    const BUDGET: u64 = 1 << 20;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("env_diff_oracle.db");
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open(
+        io,
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, grp TEXT, amt INTEGER)")
+        .unwrap();
+
+    let mut engine = DbspEngine::new();
+    let mut pool = EnvelopeSlabPool::new(128 * 1024, 16).unwrap();
+
+    // Seed initial pre-existing rows into SQL oracle and hydrate first view via keyed snapshot!
+    let mut live: BTreeMap<i64, (&'static str, i64)> = BTreeMap::new();
+    let groups = ["alpha", "beta", "gamma"];
+    for id in 1..=6i64 {
+        let grp = groups[(id as usize) % groups.len()];
+        let amt = id * 10;
+        conn.execute(format!("INSERT INTO items VALUES ({id}, '{grp}', {amt})"))
+            .unwrap();
+        live.insert(id, (grp, amt));
+    }
+
+    let build_agg_plan = || {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T_ITEMS);
+        let a = b
+            .aggregate(i, vec![1], vec![StreamAgg::CountAll, StreamAgg::Sum(2)])
+            .unwrap();
+        b.build(a).unwrap()
+    };
+
+    let make_owned_snap = |live: &BTreeMap<i64, (&'static str, i64)>| -> Vec<(Vec<u8>, Vec<u8>)> {
+        live.iter()
+            .map(|(&id, &(grp, amt))| {
+                (
+                    id.to_le_bytes().to_vec(),
+                    encode_val_row(&[
+                        Value::from_i64(id),
+                        Value::build_text(grp),
+                        Value::from_i64(amt),
+                    ]),
+                )
+            })
+            .collect()
+    };
+
+    let init_owned = make_owned_snap(&live);
+    let init_rows: Vec<SnapshotRow<'_>> = init_owned
+        .iter()
+        .map(|(k, r)| SnapshotRow::new(k.as_slice(), r.as_slice()))
+        .collect();
+    let mut active_view = engine
+        .register_view_with_snapshot(
+            "v_env_agg_0",
+            build_agg_plan(),
+            BUDGET,
+            &[TableSnapshot::new(T_ITEMS, &init_rows)],
+        )
+        .unwrap();
+
+    let assert_matches_sql = |engine: &DbspEngine, view_id: u64, step: usize| {
+        let mut stmt = conn
+            .prepare("SELECT grp, COUNT(*), SUM(amt) FROM items GROUP BY grp ORDER BY grp")
+            .unwrap();
+        let expected = stmt.run_collect_rows().unwrap();
+        let mut got: Vec<Vec<Value>> = engine
+            .view_materialized_values(view_id)
+            .unwrap()
+            .into_iter()
+            .map(|(vals, w)| {
+                assert_eq!(w, 1, "step {step}: aggregate row multiplicity must be 1");
+                vals
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got, expected,
+            "step {step}: envelope-fed DBSP view diverged from live SQL oracle"
+        );
+    };
+
+    assert_matches_sql(&engine, active_view.view_id(), 0);
+
+    let mut rng = ChaCha8Rng::seed_from_u64(0xE17E_2026);
+    let mut ts = 10u64;
+    for step in 1..=80usize {
+        let id = rng.random_range(1i64..=12i64);
+        let action = rng.random_range(0u8..3u8);
+        let key = id.to_le_bytes();
+        let env_handle = if action == 0 && live.contains_key(&id) {
+            conn.execute(format!("DELETE FROM items WHERE id = {id}"))
+                .unwrap();
+            live.remove(&id);
+            pool.encode(
+                step as u64,
+                ts - 5,
+                &[EnvelopeOp::Remove {
+                    tree: T_ITEMS,
+                    key: &key,
+                }],
+            )
+            .unwrap()
+        } else {
+            let grp = groups[rng.random_range(0..groups.len())];
+            let amt = rng.random_range(-50i64..=150i64);
+            if live.contains_key(&id) {
+                conn.execute(format!(
+                    "UPDATE items SET grp = '{grp}', amt = {amt} WHERE id = {id}"
+                ))
+                .unwrap();
+            } else {
+                conn.execute(format!("INSERT INTO items VALUES ({id}, '{grp}', {amt})"))
+                    .unwrap();
+            }
+            live.insert(id, (grp, amt));
+            let row = encode_val_row(&[
+                Value::from_i64(id),
+                Value::build_text(grp),
+                Value::from_i64(amt),
+            ]);
+            pool.encode(
+                step as u64,
+                ts - 5,
+                &[EnvelopeOp::Put {
+                    tree: T_ITEMS,
+                    key: &key,
+                    value: &row,
+                }],
+            )
+            .unwrap()
+        };
+        let hdr = CommitBatchHeader::new();
+        hdr.publish_committed(ts).unwrap();
+        let out = engine
+            .ingest_commit_envelope(&hdr, pool.slice(env_handle).unwrap())
+            .unwrap();
+        assert!(matches!(
+            out,
+            StepOutcome::Applied { ref view_errors, .. } if view_errors.is_empty()
+        ));
+        assert_matches_sql(&engine, active_view.view_id(), step);
+
+        // At steps 25 and 55, unregister sole watcher, verify snapshotless register_view refuses,
+        // then re-register with keyed snapshot and keep verifying envelope UPDATE/DELETE!
+        if step == 25 || step == 55 {
+            assert!(engine.unregister_view(active_view.view_id()));
+            assert_eq!(engine.envelope_held_bytes(), 0);
+            assert!(matches!(
+                engine.register_view("v_must_fail", build_agg_plan(), BUDGET),
+                Err(LimboError::InvalidArgument(_))
+            ));
+            let owned = make_owned_snap(&live);
+            let rows: Vec<SnapshotRow<'_>> = owned
+                .iter()
+                .map(|(k, r)| SnapshotRow::new(k.as_slice(), r.as_slice()))
+                .collect();
+            active_view = engine
+                .register_view_with_snapshot(
+                    format!("v_env_agg_{step}"),
+                    build_agg_plan(),
+                    BUDGET,
+                    &[TableSnapshot::new(T_ITEMS, &rows)],
+                )
+                .unwrap();
+            assert_matches_sql(&engine, active_view.view_id(), step);
+        }
+        ts += 10;
+    }
 
     conn.close().unwrap();
 }

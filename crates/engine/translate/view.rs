@@ -463,7 +463,7 @@ pub fn translate_drop_view(
             (
                 s.get_view(&normalized_view_name).is_some(),
                 s.is_materialized_view(&normalized_view_name),
-                s.incompatible_views.contains(&normalized_view_name),
+                s.is_incompatible_view(&normalized_view_name),
                 s.broken_views.contains(&normalized_view_name),
             )
         });
@@ -485,9 +485,12 @@ pub fn translate_drop_view(
     // clean up every associated DBSP state table and index (current or stale version).
     let dbsp_table_names: Vec<String> = if is_materialized_view || is_incompatible_view {
         let view_root_page = resolver.with_schema(database_id, |s| {
-            s.get_table(&normalized_view_name)
-                .and_then(|table| table.btree().map(|bt| bt.root_page))
-                .or_else(|| s.incompatible_view_root_page(&normalized_view_name))
+            if is_incompatible_view {
+                s.incompatible_view_root_page(&normalized_view_name)
+            } else {
+                s.get_table(&normalized_view_name)
+                    .and_then(|table| table.btree().map(|bt| bt.root_page))
+            }
         });
         if let Some(root) = view_root_page {
             if root > 0 {
