@@ -19,22 +19,27 @@
 //! alignment (128 bytes here), so a segment of at least two slab units holds a whole slab-aligned
 //! run the kernel can back with a large page; smaller ones are what a small pool needs.
 //!
-//! Which page leaves is CAR (Bansal & Modha, "CAR: Clock with Adaptive Replacement", FAST 2004):
-//! ARC's recency and frequency lists, their ghosts and its adaptive recency target (Megiddo &
-//! Modha, "ARC", FAST 2003), the lists as clocks, so a hit sets its frame's reference flag instead
-//! of moving a list entry under a lock. The policy's only constant is the pool's capacity. Misses
-//! reserve a frame under the residency lock, mark the page `Loading`, and drop the lock before
-//! calling `fill`, so disk I/O never stalls concurrent hits or misses on unrelated pages; a
-//! concurrent `fix` for the same loading page parks event-driven on `load_ready` until the load
-//! finishes or fails. A pinned frame is never chosen, and a pool whose every frame is pinned
-//! refuses a new page with [`LimboError::MemoryBudget`].
+//! Which page leaves is zero-lock `SIEVE` (Zhang et al., NSDI 2024) or `S3-FIFO` (Yang et al.,
+//! SOSP 2023) via [`super::sieve_page::EvictionRing`], reversible in place via
+//! [`SlabPool::set_eviction_policy`]. Hot hits resolve through a lock-free cache-line directory
+//! and touch the frame's visited/frequency counters without taking any eviction mutex or writing
+//! to a hot frame's cache line. Misses reserve a frame under the residency lock, mark the page
+//! `Loading`, and drop the lock before calling `fill`, so disk I/O never stalls concurrent hits
+//! or misses on unrelated pages; a concurrent `fix` for the same loading page parks event-driven
+//! on `load_ready` until the load finishes or fails. Eviction scans are strictly bounded to
+//! `<= 2 * frame_count` steps, kick dirty victims via [`EvictDecision::KickDirtyWriteback`], and
+//! refuse a pool whose every frame is pinned with [`LimboError::MemoryBudget`].
 
 use crate::storage::machine_profile::MachineProfile;
 use crate::storage::versioned::page::PAGE_SIZE;
-use crate::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::storage::versioned::sieve_page::{
+    touch_meta, EvictDecision, EvictStats, EvictionPolicy, EvictionRing, FrameMetaView, CLAIMED,
+    MAX_PINS,
+};
+use crate::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::sync::{Mutex, OnceLock};
 use crate::{BudgetFull, LimboError};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Range;
 
@@ -118,6 +123,8 @@ pub struct OptimisticFrame {
     words: [AtomicU64; PAGE_WORDS],
     pins: AtomicU32,
     referenced: AtomicBool,
+    freq: AtomicU8,
+    dirty: AtomicBool,
 }
 
 impl OptimisticFrame {
@@ -126,8 +133,10 @@ impl OptimisticFrame {
             seq: AtomicU64::new(0),
             tag: AtomicU64::new(EMPTY_TAG),
             words: std::array::from_fn(|_| AtomicU64::new(0)),
-            pins: AtomicU32::new(0),
+            pins: AtomicU32::new(CLAIMED),
             referenced: AtomicBool::new(false),
+            freq: AtomicU8::new(0),
+            dirty: AtomicBool::new(false),
         }
     }
 
@@ -236,8 +245,25 @@ impl OptimisticFrame {
         })
     }
 
+    /// Zero-lock `SIEVE`/`S3-FIFO` touch: zero dirty cache-line stores once hot.
+    #[inline]
     pub(crate) fn touch(&self) {
-        self.mark_referenced();
+        touch_meta(&self.referenced, &self.freq);
+    }
+
+    pub(crate) fn reset_eviction(&self) {
+        self.referenced.store(false, Ordering::Relaxed);
+        self.freq.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn carry_to_sieve(&self) {
+        let hit = self.freq.swap(0, Ordering::Relaxed) > 0;
+        self.referenced.store(hit, Ordering::Relaxed);
+    }
+
+    pub(crate) fn carry_to_s3fifo(&self) {
+        let hit = self.referenced.swap(false, Ordering::Relaxed);
+        self.freq.store(u8::from(hit), Ordering::Relaxed);
     }
 
     #[must_use]
@@ -245,22 +271,80 @@ impl OptimisticFrame {
         self.referenced.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn clear_referenced(&self) -> bool {
-        self.referenced.swap(false, Ordering::Relaxed)
+    pub(crate) fn clear_referenced(&self) {
+        self.referenced.store(false, Ordering::Relaxed);
     }
 
-    pub(crate) fn set_referenced(&self, value: bool) {
-        self.referenced.store(value, Ordering::Relaxed);
+    #[must_use]
+    pub(crate) fn freq(&self) -> u8 {
+        self.freq.load(Ordering::Relaxed)
     }
 
-    fn mark_referenced(&self) {
-        if !self.referenced.load(Ordering::Relaxed) {
-            self.referenced.store(true, Ordering::Relaxed);
+    pub(crate) fn set_freq(&self, freq: u8) {
+        self.freq.store(freq, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_dirty(&self, dirty: bool) {
+        self.dirty.store(dirty, Ordering::Release);
+    }
+
+    fn is_pinned(&self) -> bool {
+        (self.pins.load(Ordering::Acquire) & !CLAIMED) != 0
+            || (self.seq.load(Ordering::Relaxed) & 1) == 1
+    }
+
+    /// Claims an unpinned, unlatched frame for eviction in one CAS (never loops).
+    fn try_claim(&self) -> bool {
+        if (self.seq.load(Ordering::Acquire) & 1) == 1 {
+            return false;
         }
+        if self
+            .pins
+            .compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        if (self.seq.load(Ordering::Acquire) & 1) == 1 {
+            self.release_claim();
+            return false;
+        }
+        true
     }
 
-    fn pinned(&self) -> bool {
-        self.pins.load(Ordering::Acquire) != 0 || self.seq.load(Ordering::Relaxed) & 1 == 1
+    fn release_claim(&self) {
+        self.pins.fetch_and(!CLAIMED, Ordering::Release);
+    }
+
+    /// Publishes an admitted frame with `pins == 1` (clearing `CLAIMED`) for its loader's `Pinned`.
+    fn admit_pinned(&self) {
+        self.pins.store(1, Ordering::Release);
+    }
+
+    /// Lock-free atomic pin attempt: fails immediately while `CLAIMED` or at `MAX_PINS`.
+    fn try_pin(&self) -> Option<()> {
+        let mut cur = self.pins.load(Ordering::Acquire);
+        loop {
+            if (cur & CLAIMED) != 0 || cur == MAX_PINS {
+                return None;
+            }
+            let next = cur.checked_add(1)?;
+            match self
+                .pins
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(()),
+                Err(seen) => {
+                    cur = seen;
+                    std::hint::spin_loop();
+                }
+            }
+        }
     }
 }
 
@@ -506,16 +590,39 @@ pub struct Pinned<'p> {
 }
 
 impl<'p> Pinned<'p> {
-    /// Pins `frame`; called under the pool's lock, so only unpins race it and the count can't pass
-    /// `u32::MAX`.
-    fn take(frame: &'p OptimisticFrame, id: FrameId, page: PageId) -> crate::Result<Self> {
-        if frame.pins.load(Ordering::Acquire) == u32::MAX {
-            return Err(LimboError::InternalError(format!(
-                "seqlock pool: frame {} holds u32::MAX pins",
-                id.0
-            )));
+    /// Lock-free hot-hit pin: pins `frame`, re-verifies `tag == page` under the pin, and records
+    /// a zero-lock `SIEVE`/`S3-FIFO` touch. Returns `None` if `frame` is claimed, loading,
+    /// maxed out, or holds another page.
+    fn try_pin_resident(frame: &'p OptimisticFrame, id: FrameId, page: PageId) -> Option<Self> {
+        let pinned = Self::try_pin_resident_no_touch(frame, id, page)?;
+        frame.touch();
+        Some(pinned)
+    }
+
+    /// Lock-free pin without recording a hit (used when pinning a kicked dirty victim for
+    /// writeback so the writeback itself does not artificially heat the evicted page).
+    fn try_pin_resident_no_touch(
+        frame: &'p OptimisticFrame,
+        id: FrameId,
+        page: PageId,
+    ) -> Option<Self> {
+        frame.try_pin()?;
+        if frame.tag.load(Ordering::Acquire) == page.get() {
+            Some(Self { frame, id, page })
+        } else {
+            frame.pins.fetch_sub(1, Ordering::Release);
+            None
         }
-        frame.pins.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Pins a resident frame while holding `SlabPool::residency`.
+    fn take_locked(frame: &'p OptimisticFrame, id: FrameId, page: PageId) -> crate::Result<Self> {
+        frame.try_pin().ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "seqlock pool: frame {} cannot be pinned while resident",
+                id.0
+            ))
+        })?;
         Ok(Self { frame, id, page })
     }
 
@@ -539,6 +646,23 @@ impl<'p> Pinned<'p> {
     #[must_use]
     pub fn try_write_lock(&self) -> Option<WriteLatch<'_>> {
         self.frame.try_write_lock()
+    }
+
+    /// Marks the pinned frame dirty so eviction triggers [`EvictDecision::KickDirtyWriteback`]
+    /// instead of silently dropping unwritten changes.
+    pub fn mark_dirty(&self) {
+        self.frame.set_dirty(true);
+    }
+
+    /// Marks the pinned frame clean after its contents have been written back.
+    pub fn mark_clean(&self) {
+        self.frame.set_dirty(false);
+    }
+
+    /// Whether the pinned frame is currently marked dirty.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.frame.is_dirty()
     }
 }
 
@@ -736,10 +860,283 @@ impl FrameSlab {
     }
 }
 
+/// Associative ways per cache-line bucket in [`HitDir`]: 8 `u64` page keys fill exactly one
+/// 64-byte cache line, and the full `HitBucket` fills one 128-byte Apple Silicon / x86_64 line pair.
+const HIT_WAYS: usize = 8;
+
+/// Doubling levels in [`HitDir`], covering up to `2^27 * 8 = 2^30` slots lazily with zero upfront
+/// allocation while a pool is idle.
+const HIT_LEVELS: usize = 28;
+
+#[repr(C, align(128))]
+struct HitBucket {
+    pages: [AtomicU64; HIT_WAYS],
+    frames: [AtomicU32; HIT_WAYS],
+}
+
+impl HitBucket {
+    fn empty() -> Self {
+        Self {
+            pages: std::array::from_fn(|_| AtomicU64::new(EMPTY_TAG)),
+            frames: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+}
+
+/// SplitMix64 mixing hash (Steele, Lea, Flood, OOPSLA 2014) mapping arbitrary `PageId` values
+/// uniformly across power-of-two [`HitDir`] buckets.
+#[inline]
+fn hash_page(page: u64) -> usize {
+    let mut z = page.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z ^= z.wrapping_shr(30);
+    z = z.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z ^= z.wrapping_shr(27);
+    usize::try_from(z & u64::from(u32::MAX)).unwrap_or(0)
+}
+
+/// Lock-free cache-line-aligned resident page directory for [`SlabPool::fix`] hot hits.
+///
+/// Writers are already serialized under `SlabPool::residency`; readers never lock and validate
+/// every hit against `OptimisticFrame::tag` under a `CLAIMED`-checked atomic pin, so stale or
+/// colliding entries simply fall back to `residency` with zero safety or linearizability risk.
+struct HitDir {
+    levels: [OnceLock<Box<[HitBucket]>>; HIT_LEVELS],
+    /// `0` when empty; `lvl >= 1` indexes `levels[lvl - 1]` with `1 << (lvl - 1)` buckets.
+    active_level: AtomicU8,
+}
+
+impl HitDir {
+    fn new() -> Self {
+        Self {
+            levels: std::array::from_fn(|_| OnceLock::new()),
+            active_level: AtomicU8::new(0),
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, page: PageId) -> Option<FrameId> {
+        let lvl = usize::from(self.active_level.load(Ordering::Acquire));
+        let idx = lvl.checked_sub(1)?;
+        let table = self.levels.get(idx)?.get()?;
+        let mask = table.len().checked_sub(1)?;
+        let bucket = table.get(hash_page(page.get()) & mask)?;
+        let target = page.get();
+        for (p_slot, f_slot) in bucket.pages.iter().zip(bucket.frames.iter()) {
+            if p_slot.load(Ordering::Acquire) == target {
+                let raw = f_slot.load(Ordering::Acquire);
+                if let Some(fid) = raw.checked_sub(1) {
+                    return Some(FrameId(fid));
+                }
+            }
+        }
+        None
+    }
+
+    fn write_entry(table: &[HitBucket], page: PageId, frame: FrameId) {
+        let Some(mask) = table.len().checked_sub(1) else {
+            return;
+        };
+        let hash = hash_page(page.get());
+        let Some(bucket) = table.get(hash & mask) else {
+            return;
+        };
+        let target = page.get();
+        let encoded = frame.0.saturating_add(1);
+        let mut empty_way: Option<usize> = None;
+        for way in 0..HIT_WAYS {
+            let Some(p_slot) = bucket.pages.get(way) else {
+                continue;
+            };
+            let cur = p_slot.load(Ordering::Relaxed);
+            if cur == target {
+                if let Some(f_slot) = bucket.frames.get(way) {
+                    f_slot.store(encoded, Ordering::Release);
+                }
+                return;
+            }
+            if cur == EMPTY_TAG && empty_way.is_none() {
+                empty_way = Some(way);
+            }
+        }
+        let way = empty_way.unwrap_or_else(|| hash.wrapping_shr(16) & HIT_WAYS.saturating_sub(1));
+        if let (Some(p_slot), Some(f_slot)) = (bucket.pages.get(way), bucket.frames.get(way)) {
+            f_slot.store(encoded, Ordering::Release);
+            p_slot.store(target, Ordering::Release);
+        }
+    }
+
+    /// Ensures the active level stays at `<= 25%` load factor (mean `<= 2` items per 8-way bucket)
+    /// so steady-state hot hits stay 100% lock-free.
+    fn ensure_capacity(&self, target_residents: usize, pages: &HashMap<PageId, PageState>) {
+        // 4x resident slots divided across `HIT_WAYS`-slot buckets -> <= 25% load factor.
+        let need_buckets = target_residents
+            .saturating_mul(4)
+            .div_ceil(HIT_WAYS)
+            .max(1)
+            .next_power_of_two();
+        let max_idx = HIT_LEVELS.saturating_sub(1);
+        let need_idx = usize::try_from(need_buckets.trailing_zeros())
+            .unwrap_or(max_idx)
+            .min(max_idx);
+        let cur_lvl = usize::from(self.active_level.load(Ordering::Acquire));
+        if need_idx.saturating_add(1) <= cur_lvl {
+            return;
+        }
+        let Some(cell) = self.levels.get(need_idx) else {
+            return;
+        };
+        if cell.get().is_none() {
+            let len = 1usize.checked_shl(u32::try_from(need_idx).unwrap_or(0));
+            let Some(bucket_count) = len else {
+                return;
+            };
+            let mut buckets = Vec::new();
+            if buckets.try_reserve_exact(bucket_count).is_err() {
+                return;
+            }
+            buckets.resize_with(bucket_count, HitBucket::empty);
+            for (&p, &state) in pages {
+                if let PageState::Resident(fid) = state {
+                    Self::write_entry(&buckets, p, fid);
+                }
+            }
+            let _ = cell.set(buckets.into_boxed_slice());
+        }
+        if let Ok(next_lvl) = u8::try_from(need_idx.saturating_add(1)) {
+            self.active_level.store(next_lvl, Ordering::Release);
+        }
+    }
+
+    fn insert(&self, page: PageId, frame: FrameId) {
+        let lvl = usize::from(self.active_level.load(Ordering::Acquire));
+        let Some(idx) = lvl.checked_sub(1) else {
+            return;
+        };
+        if let Some(table) = self.levels.get(idx).and_then(OnceLock::get) {
+            Self::write_entry(table, page, frame);
+        }
+    }
+
+    fn remove(&self, page: PageId) {
+        let lvl = usize::from(self.active_level.load(Ordering::Acquire));
+        let Some(idx) = lvl.checked_sub(1) else {
+            return;
+        };
+        let Some(table) = self.levels.get(idx).and_then(OnceLock::get) else {
+            return;
+        };
+        let Some(mask) = table.len().checked_sub(1) else {
+            return;
+        };
+        let Some(bucket) = table.get(hash_page(page.get()) & mask) else {
+            return;
+        };
+        let target = page.get();
+        for (p_slot, f_slot) in bucket.pages.iter().zip(bucket.frames.iter()) {
+            if p_slot.load(Ordering::Relaxed) == target {
+                p_slot.store(EMPTY_TAG, Ordering::Release);
+                f_slot.store(0, Ordering::Release);
+                return;
+            }
+        }
+    }
+}
+
+/// [`FrameMetaView`] adapter connecting [`SlabPool`]'s [`FrameSegments`] to [`EvictionRing`].
+struct SlabFrameView<'a> {
+    segments: &'a FrameSegments,
+    frame_count: usize,
+    admit_with_pin: bool,
+}
+
+impl SlabFrameView<'_> {
+    fn frame(&self, frame: u32) -> crate::Result<&OptimisticFrame> {
+        let id = FrameId(frame);
+        self.segments.get(id).ok_or_else(|| lost(id))
+    }
+}
+
+impl FrameMetaView for SlabFrameView<'_> {
+    fn frame_count(&self) -> usize {
+        self.frame_count
+    }
+
+    fn reset_on_admit(&mut self, frame: u32) -> crate::Result<()> {
+        let f = self.frame(frame)?;
+        f.reset_eviction();
+        f.set_dirty(false);
+        if self.admit_with_pin {
+            f.admit_pinned();
+        } else {
+            f.release_claim();
+        }
+        Ok(())
+    }
+
+    fn carry_to_sieve(&mut self, frame: u32) -> crate::Result<()> {
+        self.frame(frame)?.carry_to_sieve();
+        Ok(())
+    }
+
+    fn carry_to_s3fifo(&mut self, frame: u32) -> crate::Result<()> {
+        self.frame(frame)?.carry_to_s3fifo();
+        Ok(())
+    }
+
+    fn is_pinned(&mut self, frame: u32) -> crate::Result<bool> {
+        Ok(self.frame(frame)?.is_pinned())
+    }
+
+    fn visited(&self, frame: u32) -> crate::Result<bool> {
+        Ok(self.frame(frame)?.is_referenced())
+    }
+
+    fn clear_visited(&mut self, frame: u32) -> crate::Result<()> {
+        self.frame(frame)?.clear_referenced();
+        Ok(())
+    }
+
+    fn freq(&self, frame: u32) -> crate::Result<u8> {
+        Ok(self.frame(frame)?.freq())
+    }
+
+    fn set_freq(&mut self, frame: u32, freq: u8) -> crate::Result<()> {
+        self.frame(frame)?.set_freq(freq);
+        Ok(())
+    }
+
+    fn try_claim(&mut self, frame: u32) -> crate::Result<bool> {
+        Ok(self.frame(frame)?.try_claim())
+    }
+
+    fn release_claim(&mut self, frame: u32) -> crate::Result<()> {
+        self.frame(frame)?.release_claim();
+        Ok(())
+    }
+
+    fn is_dirty(&self, frame: u32) -> crate::Result<bool> {
+        Ok(self.frame(frame)?.is_dirty())
+    }
+}
+
+fn encode_policy(policy: EvictionPolicy) -> u8 {
+    match policy {
+        EvictionPolicy::Sieve => 0,
+        EvictionPolicy::S3Fifo => 1,
+    }
+}
+
+fn decode_policy(raw: u8) -> EvictionPolicy {
+    match raw {
+        1 => EvictionPolicy::S3Fifo,
+        _ => EvictionPolicy::Sieve,
+    }
+}
+
 /// Lifecycle state of a page tracked by [`SlabPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageState {
-    /// Loaded and readable; present in the CAR clocks.
+    /// Loaded and readable; present in the [`EvictionRing`].
     Resident(FrameId),
     /// Reserved by an in-flight loader running `fill` outside `SlabPool::residency`.
     Loading(FrameId),
@@ -748,15 +1145,18 @@ enum PageState {
 /// Frames for pages, at most a byte budget's worth, read without a lock (module docs).
 pub struct SlabPool {
     segments: FrameSegments,
+    hit_dir: HitDir,
     residency: parking_lot::Mutex<Residency>,
     load_ready: parking_lot::Condvar,
+    policy_bits: AtomicU8,
+    eviction_locks: AtomicU64,
 }
 
 struct Residency {
     pages: HashMap<PageId, PageState>,
     resident_count: usize,
-    policy: EvictionPolicy,
-    /// Frames made and holding no page.
+    ring: EvictionRing,
+    /// Frames made and holding no page (each kept in `CLAIMED` pin state until admitted).
     free: Vec<FrameId>,
     /// Frames made: `0..grown`.
     grown: u32,
@@ -779,12 +1179,14 @@ impl<'p> LoadingFlight<'p> {
 
     fn commit(mut self) -> crate::Result<Pinned<'p>> {
         let mut guard = self.pool.residency.lock();
+        self.pool.eviction_locks.fetch_add(1, Ordering::Relaxed);
         let residency = &mut *guard;
-        if let Err(err) = residency.policy.reserve_admission() {
-            // Clean up under the lock we already hold, then disarm Drop.
-            if let Some(latch) = self.latch.take() {
-                latch.retag_page(None);
-                drop(latch);
+        // Drop the write latch so `seq` becomes even before clearing `CLAIMED` or waking waiters.
+        let latch = self.latch.take();
+        if let Err(err) = residency.ring.grow_to(residency.grown) {
+            if let Some(l) = latch {
+                l.retag_page(None);
+                drop(l);
             }
             if residency.pages.get(&self.page) == Some(&PageState::Loading(self.id)) {
                 residency.pages.remove(&self.page);
@@ -794,32 +1196,43 @@ impl<'p> LoadingFlight<'p> {
             self.pool.load_ready.notify_all();
             return Err(err);
         }
-        let pinned = match Pinned::take(self.frame, self.id, self.page) {
-            Ok(pinned) => pinned,
-            Err(err) => {
-                if let Some(latch) = self.latch.take() {
-                    latch.retag_page(None);
-                    drop(latch);
-                }
-                if residency.pages.get(&self.page) == Some(&PageState::Loading(self.id)) {
-                    residency.pages.remove(&self.page);
-                }
-                residency.free.push(self.id);
-                self.active = false;
-                self.pool.load_ready.notify_all();
-                return Err(err);
-            }
+        drop(latch);
+        let mut view = SlabFrameView {
+            segments: &self.pool.segments,
+            frame_count: residency.ring.frame_count(),
+            admit_with_pin: true,
         };
-        residency.policy.admit(self.page, self.id);
+        if let Err(err) = residency
+            .ring
+            .admit_with(&mut view, self.id.0, self.page.get())
+        {
+            if let Some(l) = self.frame.try_write_lock() {
+                l.retag_page(None);
+            }
+            self.frame.pins.store(CLAIMED, Ordering::Release);
+            if residency.pages.get(&self.page) == Some(&PageState::Loading(self.id)) {
+                residency.pages.remove(&self.page);
+            }
+            residency.free.push(self.id);
+            self.active = false;
+            self.pool.load_ready.notify_all();
+            return Err(err);
+        }
         residency
             .pages
             .insert(self.page, PageState::Resident(self.id));
         residency.resident_count = residency.resident_count.saturating_add(1);
-        // Drop the write latch so `seq` becomes even before waking waiters or returning `Pinned`.
-        drop(self.latch.take());
+        self.pool
+            .hit_dir
+            .ensure_capacity(residency.resident_count, &residency.pages);
+        self.pool.hit_dir.insert(self.page, self.id);
         self.active = false;
         self.pool.load_ready.notify_all();
-        Ok(pinned)
+        Ok(Pinned {
+            frame: self.frame,
+            id: self.id,
+            page: self.page,
+        })
     }
 }
 
@@ -843,9 +1256,19 @@ impl Drop for LoadingFlight<'_> {
 
 impl SlabPool {
     /// A pool of at most `budget_bytes` of frames (no more than `profile`'s memory limit), its
-    /// segments sized from `profile`'s slab unit; [`LimboError::MemoryBudget`] if that holds no
-    /// frame. Frame indices are `u32`s, so a budget past `u32::MAX` frames holds that many.
+    /// segments sized from `profile`'s slab unit, using zero-lock [`EvictionPolicy::Sieve`] by
+    /// default; [`LimboError::MemoryBudget`] if that holds no frame. Frame indices are `u32`s, so
+    /// a budget past `u32::MAX` frames holds that many.
     pub fn new(profile: &MachineProfile, budget_bytes: u64) -> crate::Result<Self> {
+        Self::new_with_policy(profile, budget_bytes, EvictionPolicy::Sieve)
+    }
+
+    /// Like [`Self::new`], selecting an initial [`EvictionPolicy`] (`Sieve` or `S3Fifo`).
+    pub fn new_with_policy(
+        profile: &MachineProfile,
+        budget_bytes: u64,
+        policy: EvictionPolicy,
+    ) -> crate::Result<Self> {
         let budget = budget_bytes.min(profile.memory_limit_bytes);
         let frames = budget.checked_div(bytes_of(1)).unwrap_or(0);
         let capacity = u32::try_from(frames).unwrap_or(u32::MAX);
@@ -859,34 +1282,95 @@ impl SlabPool {
         }
         Ok(Self {
             segments: FrameSegments::new(profile.slab_align_bytes(), capacity),
+            hit_dir: HitDir::new(),
             residency: parking_lot::Mutex::new(Residency {
                 pages: HashMap::new(),
                 resident_count: 0,
-                policy: EvictionPolicy::new(usize::try_from(capacity).unwrap_or(usize::MAX)),
+                ring: EvictionRing::new_growable(policy),
                 free: Vec::new(),
                 grown: 0,
             }),
             load_ready: parking_lot::Condvar::new(),
+            policy_bits: AtomicU8::new(encode_policy(policy)),
+            eviction_locks: AtomicU64::new(0),
         })
     }
 
-    /// Page `page`, pinned in a frame: found there, or put in a free frame, a new one, or the one
-    /// the policy evicts, and filled by `fill` under the frame's write latch outside the pool's
-    /// residency lock before any reader can see it. Concurrent hits and misses on unrelated pages
-    /// never block behind `fill`; a concurrent `fix` for the same loading page waits event-driven
-    /// until the load settles. A `fill` that fails leaves the page out and its error returned.
-    /// [`LimboError::MemoryBudget`] if every frame the budget holds is pinned or loading.
+    /// Current eviction policy (`Sieve` or `S3Fifo`).
+    #[must_use]
+    pub fn eviction_policy(&self) -> EvictionPolicy {
+        decode_policy(self.policy_bits.load(Ordering::Acquire))
+    }
+
+    /// Switches eviction policy in place (`Sieve <-> S3Fifo`), preserving all resident frames.
+    pub fn set_eviction_policy(&self, policy: EvictionPolicy) -> crate::Result<()> {
+        let mut residency = self.residency.lock();
+        let mut view = SlabFrameView {
+            segments: &self.segments,
+            frame_count: residency.ring.frame_count(),
+            admit_with_pin: false,
+        };
+        residency.ring.switch_policy_with(&mut view, policy)?;
+        self.policy_bits
+            .store(encode_policy(policy), Ordering::Release);
+        Ok(())
+    }
+
+    /// Eviction scan statistics accumulated by the underlying [`EvictionRing`].
+    #[must_use]
+    pub fn eviction_stats(&self) -> EvictStats {
+        self.residency.lock().ring.stats()
+    }
+
+    /// Total cold-path residency/eviction mutex acquisitions (hot hits acquire zero locks).
+    #[must_use]
+    pub fn eviction_lock_acquisitions(&self) -> u64 {
+        self.eviction_locks.load(Ordering::Acquire)
+    }
+
+    /// Page `page`, pinned in a frame: hot hits resolve through [`HitDir`] with zero mutex
+    /// acquisitions and zero allocations. Misses load through `fill` outside the residency lock,
+    /// and refuse dirty-only pools with [`LimboError::Busy`] (use [`Self::fix_with_writeback`]
+    /// when dirty frames are present). [`LimboError::MemoryBudget`] if every frame is pinned.
     pub fn fix<F>(&self, page: PageId, fill: F) -> crate::Result<Pinned<'_>>
     where
         F: FnOnce(&WriteLatch<'_>) -> crate::Result<()>,
     {
+        self.fix_with_writeback(page, fill, |_, _| Err(LimboError::Busy))
+    }
+
+    /// Like [`Self::fix`], invoking `writeback` outside the residency lock whenever eviction
+    /// returns [`EvictDecision::KickDirtyWriteback`] for a dirty victim frame.
+    pub fn fix_with_writeback<F, W>(
+        &self,
+        page: PageId,
+        fill: F,
+        mut writeback: W,
+    ) -> crate::Result<Pinned<'_>>
+    where
+        F: FnOnce(&WriteLatch<'_>) -> crate::Result<()>,
+        W: FnMut(PageId, &OptimisticFrame) -> crate::Result<()>,
+    {
+        // Fast path: 100% lock-free hot cache hit with zero eviction mutexes and zero allocs.
+        if let Some(id) = self.hit_dir.lookup(page) {
+            if let Some(frame) = self.segments.get(id) {
+                if let Some(pinned) = Pinned::try_pin_resident(frame, id, page) {
+                    return Ok(pinned);
+                }
+            }
+        }
+
+        let mut dirty_kicks = 0u32;
+        let max_kicks = self.segments.capacity().max(1);
         let flight = loop {
             let mut guard = self.residency.lock();
+            self.eviction_locks.fetch_add(1, Ordering::Relaxed);
             match guard.pages.get(&page).copied() {
                 Some(PageState::Resident(id)) => {
                     let frame = self.segments.get(id).ok_or_else(|| lost(id))?;
-                    frame.mark_referenced();
-                    return Pinned::take(frame, id, page);
+                    self.hit_dir.insert(page, id);
+                    frame.touch();
+                    return Pinned::take_locked(frame, id, page);
                 }
                 Some(PageState::Loading(_)) => {
                     self.load_ready.wait(&mut guard);
@@ -903,14 +1387,75 @@ impl SlabPool {
                 .pages
                 .try_reserve(1)
                 .map_err(|_| LimboError::OutOfMemory)?;
-            residency.policy.reserve_admission()?;
-            let unseen = !residency.policy.is_ghost(page);
-            let id = match residency.free.pop() {
-                Some(id) => id,
-                None => match self.grow(residency)? {
-                    Some(id) => id,
-                    None => self.evict(residency, unseen)?,
-                },
+            let id = if let Some(id) = residency.free.pop() {
+                id
+            } else if let Some(id) = self.grow(residency)? {
+                id
+            } else {
+                let mut view = SlabFrameView {
+                    segments: &self.segments,
+                    frame_count: residency.ring.frame_count(),
+                    admit_with_pin: false,
+                };
+                match residency.ring.evict_with(&mut view) {
+                    Ok(EvictDecision::Evict { frame_idx }) => {
+                        self.finish_evicted_frame(residency, FrameId(frame_idx))?
+                    }
+                    Ok(EvictDecision::KickDirtyWriteback { frame_idx }) => {
+                        if dirty_kicks >= max_kicks {
+                            return Err(LimboError::Busy);
+                        }
+                        dirty_kicks = dirty_kicks.saturating_add(1);
+                        let victim_frame = FrameId(frame_idx);
+                        let Some(victim_page) =
+                            residency.ring.last_page(frame_idx).and_then(PageId::new)
+                        else {
+                            return Err(lost(victim_frame));
+                        };
+                        let Some(frame) = self.segments.get(victim_frame) else {
+                            return Err(lost(victim_frame));
+                        };
+                        let Some(dirty_pin) =
+                            Pinned::try_pin_resident_no_touch(frame, victim_frame, victim_page)
+                        else {
+                            continue;
+                        };
+                        drop(guard);
+                        if let Err(err) = writeback(victim_page, dirty_pin.frame()) {
+                            drop(dirty_pin);
+                            return Err(err);
+                        }
+                        dirty_pin.mark_clean();
+                        drop(dirty_pin);
+
+                        let mut guard2 = self.residency.lock();
+                        self.eviction_locks.fetch_add(1, Ordering::Relaxed);
+                        if guard2.free.try_reserve(1).is_ok() {
+                            if let Some(frame2) = self.segments.get(victim_frame) {
+                                if guard2.pages.get(&victim_page)
+                                    == Some(&PageState::Resident(victim_frame))
+                                    && !frame2.is_dirty()
+                                    && frame2.try_claim()
+                                {
+                                    let _ = guard2.ring.remove_kicked(frame_idx)?;
+                                    let ready =
+                                        self.finish_evicted_frame(&mut guard2, victim_frame)?;
+                                    guard2.free.push(ready);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Err(LimboError::Busy) => {
+                        return Err(LimboError::MemoryBudget(Box::new(BudgetFull {
+                            what: "seqlock pool frame (every frame pinned)",
+                            asked: bytes_of(1),
+                            held: bytes_of(u64::from(residency.grown)),
+                            limit: bytes_of(u64::from(self.segments.capacity())),
+                        })));
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             let Some(frame) = self.segments.get(id) else {
                 residency.free.push(id);
@@ -921,7 +1466,8 @@ impl SlabPool {
                 return Err(lost(id));
             };
             latch.retag_page(Some(page));
-            frame.set_referenced(false);
+            frame.reset_eviction();
+            frame.set_dirty(false);
             residency.pages.insert(page, PageState::Loading(id));
             break LoadingFlight {
                 pool: self,
@@ -945,9 +1491,7 @@ impl SlabPool {
     /// [`OptimisticFrame::try_read_cell_words`]).
     ///
     /// A hit is a request to the replacement policy, as a [`Self::fix`] that finds its page is:
-    /// it sets the frame's reference flag. The caller of the `fix` that loaded a page reads it
-    /// through [`Pinned::frame`] instead, which sets nothing, so the loading request's own reads
-    /// are not counted as a second use (Johnson & Shasha's correlated references, 2Q, VLDB 1994).
+    /// it updates the frame's zero-lock `SIEVE`/`S3-FIFO` metadata without taking any mutex.
     pub fn read_cell_words(
         &self,
         at: FrameId,
@@ -957,7 +1501,7 @@ impl SlabPool {
     ) -> Result<u64, ReadRefused> {
         let frame = self.segments.get(at).ok_or(ReadRefused::NotResident)?;
         let generation = frame.try_read_cell_words(page, word_range, out)?;
-        frame.mark_referenced();
+        frame.touch();
         Ok(generation)
     }
 
@@ -994,50 +1538,38 @@ impl SlabPool {
         }
     }
 
-    /// The next frame never made, its segment made first if this is its first frame; None once
-    /// the budget's frames are all made.
+    /// The next frame never made, its segment and eviction link grown first; `None` once the
+    /// budget's frames are all made.
     fn grow(&self, residency: &mut Residency) -> crate::Result<Option<FrameId>> {
         if residency.grown >= self.segments.capacity() {
             return Ok(None);
         }
         let id = FrameId(residency.grown);
+        let next_grown = residency.grown.checked_add(1).ok_or_else(|| lost(id))?;
         self.segments.ensure_segment(id)?;
-        residency.grown = residency.grown.checked_add(1).ok_or_else(|| lost(id))?;
+        residency.ring.grow_to(next_grown)?;
+        residency.grown = next_grown;
         Ok(Some(id))
     }
 
-    /// The frame of the page the policy evicts, out of the residency map and holding no page, so
-    /// a reader still holding the page's old frame index is told it is not resident whatever
-    /// the frame does next; refused when every frame is pinned or loading.
-    fn evict(&self, residency: &mut Residency, unseen: bool) -> crate::Result<FrameId> {
-        let victim = residency
-            .policy
-            .replace(|_, id, force| match self.segments.get(id) {
-                Some(frame) if !frame.pinned() => {
-                    if !force && frame.referenced.swap(false, Ordering::Relaxed) {
-                        Candidate::Referenced
-                    } else {
-                        Candidate::Cold
-                    }
-                }
-                _ => Candidate::Pinned,
-            })?;
-        let Some((victim_page, victim_frame)) = victim else {
-            return Err(LimboError::MemoryBudget(Box::new(BudgetFull {
-                what: "seqlock pool frame (every frame pinned)",
-                asked: bytes_of(1),
-                held: bytes_of(u64::from(residency.grown)),
-                limit: bytes_of(u64::from(self.segments.capacity())),
-            })));
+    /// Finalizes eviction of a `CLAIMED` victim frame: removes it from `pages` and `hit_dir`,
+    /// decrements `resident_count`, and clears its tag under its write latch.
+    fn finish_evicted_frame(
+        &self,
+        residency: &mut Residency,
+        victim_frame: FrameId,
+    ) -> crate::Result<FrameId> {
+        let Some(victim_page) = residency
+            .ring
+            .last_page(victim_frame.0)
+            .and_then(PageId::new)
+        else {
+            return Err(lost(victim_frame));
         };
         if residency.pages.remove(&victim_page).is_some() {
             residency.resident_count = residency.resident_count.saturating_sub(1);
         }
-        if unseen {
-            residency.policy.trim_ghosts();
-        }
-        // Unpinned, so no writer holds it: only pinned frames are latched, and pins are taken
-        // under this lock.
+        self.hit_dir.remove(victim_page);
         let latch = self
             .segments
             .get(victim_frame)
@@ -1084,383 +1616,4 @@ fn lost(id: FrameId) -> LimboError {
         "seqlock pool: frame {} is not where it was made",
         id.0
     ))
-}
-
-/// A resident page and its frame, stamped for O(1) lazy deletion on external eviction/reclaim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Resident {
-    page: PageId,
-    frame: FrameId,
-    stamp: u64,
-}
-
-/// Which ghost list a page evicted from a clock goes to: CAR's B1 (from the recency clock T1) or
-/// B2 (from the frequency clock T2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ghost {
-    Recent,
-    Frequent,
-}
-
-/// What the pool says of a frame at a clock's hand.
-pub(crate) enum Candidate {
-    /// Pinned or latched: never evicted, its turn passed.
-    Pinned,
-    /// Hit since the hand last passed (its flag now cleared): a second chance, in T2.
-    Referenced,
-    /// Evictable cold candidate.
-    Cold,
-}
-
-/// CAR (Bansal & Modha, FAST 2004, Fig. 2) over `capacity` frames: T1 and T2 as clocks (head the
-/// hand, tail the newest), B1 and B2 as ghost lists, and `target_recent` ARC's adaptive target
-/// for T1's length (`p`). Supports O(1) external removal (`reclaim` / `reusable`) via stamped
-/// entries with bounded compaction.
-pub(crate) struct EvictionPolicy {
-    capacity: usize,
-    target_recent: usize,
-    recent: VecDeque<Resident>,
-    frequent: VecDeque<Resident>,
-    recent_live: usize,
-    frequent_live: usize,
-    present: HashMap<PageId, (Ghost, u64)>,
-    stamp: u64,
-    ghosts: Ghosts,
-}
-
-impl EvictionPolicy {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            target_recent: 0,
-            recent: VecDeque::new(),
-            frequent: VecDeque::new(),
-            recent_live: 0,
-            frequent_live: 0,
-            present: HashMap::new(),
-            stamp: 0,
-            ghosts: Ghosts::default(),
-        }
-    }
-
-    pub(crate) fn set_capacity(&mut self, capacity: usize) {
-        self.capacity = capacity;
-        self.target_recent = self.target_recent.min(capacity);
-    }
-
-    #[must_use]
-    pub(crate) fn is_ghost(&self, page: PageId) -> bool {
-        self.ghosts.of(page).is_some()
-    }
-
-    /// Room for [`Self::admit`]'s pushes, so admission can't fail after a frame is filled.
-    pub(crate) fn reserve_admission(&mut self) -> crate::Result<()> {
-        reserve(&mut self.recent)?;
-        reserve(&mut self.frequent)?;
-        self.present
-            .try_reserve(1)
-            .map_err(|_| LimboError::OutOfMemory)
-    }
-
-    /// Puts `page` in `frame` into T1, or, if it was a ghost, into T2 with the target moved
-    /// toward the list that would have kept it (CAR's lines 14-20). After `reserve_admission`.
-    pub(crate) fn admit(&mut self, page: PageId, frame: FrameId) {
-        if let Some((old_side, _)) = self.present.remove(&page) {
-            self.shrink_live(old_side);
-        }
-        let ghost = self.ghosts.of(page);
-        let recent_ghosts = self.ghosts.len(Ghost::Recent);
-        let frequent_ghosts = self.ghosts.len(Ghost::Frequent);
-        self.stamp = self.stamp.wrapping_add(1);
-        let stamp = self.stamp;
-        let resident = Resident { page, frame, stamp };
-        match ghost {
-            None => {
-                self.present.insert(page, (Ghost::Recent, stamp));
-                self.recent.push_back(resident);
-                self.recent_live = self.recent_live.saturating_add(1);
-                self.compact_clock(Ghost::Recent);
-                return;
-            }
-            Some(Ghost::Recent) => {
-                let step = frequent_ghosts
-                    .checked_div(recent_ghosts)
-                    .unwrap_or(0)
-                    .max(1);
-                self.target_recent = self.target_recent.saturating_add(step).min(self.capacity);
-            }
-            Some(Ghost::Frequent) => {
-                let step = recent_ghosts
-                    .checked_div(frequent_ghosts)
-                    .unwrap_or(0)
-                    .max(1);
-                self.target_recent = self.target_recent.saturating_sub(step);
-            }
-        }
-        self.ghosts.take(page);
-        self.present.insert(page, (Ghost::Frequent, stamp));
-        self.frequent.push_back(resident);
-        self.frequent_live = self.frequent_live.saturating_add(1);
-        self.compact_clock(Ghost::Frequent);
-    }
-
-    /// Removes `page` evicted outside [`Self::replace`] (e.g., `reclaim` or shared-pool
-    /// `reusable`) in O(1), optionally recording it in its ghost list.
-    pub(crate) fn remove_external(&mut self, page: PageId, record_ghost: bool) {
-        let Some((side, _)) = self.present.remove(&page) else {
-            return;
-        };
-        self.shrink_live(side);
-        self.compact_clock(side);
-        if record_ghost && self.ghosts.reserve(side).is_ok() {
-            self.ghosts.push(side, page);
-            self.trim_ghosts();
-        }
-    }
-
-    /// CAR's `replace` (lines 23-39): moves the hands until a cold, unpinned page leaves T1 (to B1)
-    /// while T1 is at least its target, else T2 (to B2). Pinned pages keep their place and are
-    /// passed; a referenced one is passed into T2's tail. The hands move at most twice the
-    /// resident count plus one (a flag set again by readers can't keep them moving); then the
-    /// first unpinned page leaves (`force == true`), whatever its flag. None when every page is
-    /// pinned.
-    pub(crate) fn replace(
-        &mut self,
-        mut candidate: impl FnMut(PageId, FrameId, bool) -> Candidate,
-    ) -> crate::Result<Option<(PageId, FrameId)>> {
-        let resident = self.recent_live.saturating_add(self.frequent_live);
-        if resident == 0 {
-            return Ok(None);
-        }
-        let moves = resident.saturating_mul(2).saturating_add(1);
-        for _ in 0..moves {
-            let from_recent = self.recent_live > 0
-                && (self.recent_live >= self.target_recent.max(1) || self.frequent_live == 0);
-            let side = if from_recent {
-                Ghost::Recent
-            } else {
-                Ghost::Frequent
-            };
-            reserve(&mut self.frequent)?;
-            self.ghosts.reserve(side)?;
-            let Some(head) = self.pop_live(side) else {
-                break;
-            };
-            match candidate(head.page, head.frame, false) {
-                Candidate::Pinned => {
-                    if from_recent {
-                        self.recent.push_back(head);
-                    } else {
-                        self.frequent.push_back(head);
-                    }
-                }
-                Candidate::Referenced => {
-                    if from_recent {
-                        self.recent_live = self.recent_live.saturating_sub(1);
-                        self.frequent_live = self.frequent_live.saturating_add(1);
-                        self.present
-                            .insert(head.page, (Ghost::Frequent, head.stamp));
-                    }
-                    self.frequent.push_back(head);
-                }
-                Candidate::Cold => {
-                    self.present.remove(&head.page);
-                    self.shrink_live(side);
-                    self.ghosts.push(side, head.page);
-                    return Ok(Some((head.page, head.frame)));
-                }
-            }
-        }
-        for side in [Ghost::Recent, Ghost::Frequent] {
-            self.compact_clock(side);
-            let len = match side {
-                Ghost::Recent => self.recent.len(),
-                Ghost::Frequent => self.frequent.len(),
-            };
-            for _ in 0..len {
-                let Some(head) = self.pop_live(side) else {
-                    break;
-                };
-                match candidate(head.page, head.frame, true) {
-                    Candidate::Pinned => {
-                        if matches!(side, Ghost::Recent) {
-                            self.recent.push_back(head);
-                        } else {
-                            self.frequent.push_back(head);
-                        }
-                    }
-                    Candidate::Cold | Candidate::Referenced => {
-                        self.ghosts.reserve(side)?;
-                        self.present.remove(&head.page);
-                        self.shrink_live(side);
-                        self.ghosts.push(side, head.page);
-                        return Ok(Some((head.page, head.frame)));
-                    }
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// CAR's directory replacement (lines 7-10), after an eviction for a page in no ghost list:
-    /// T1 and B1 together, and all four together, stay within one and two capacities.
-    pub(crate) fn trim_ghosts(&mut self) {
-        let recent_side = self
-            .recent_live
-            .saturating_add(self.ghosts.len(Ghost::Recent));
-        let all = recent_side
-            .saturating_add(self.frequent_live)
-            .saturating_add(self.ghosts.len(Ghost::Frequent));
-        if recent_side >= self.capacity {
-            self.ghosts.discard_oldest(Ghost::Recent);
-        } else if all >= self.capacity.saturating_mul(2) {
-            self.ghosts.discard_oldest(Ghost::Frequent);
-        }
-    }
-
-    fn pop_live(&mut self, side: Ghost) -> Option<Resident> {
-        let queue = match side {
-            Ghost::Recent => &mut self.recent,
-            Ghost::Frequent => &mut self.frequent,
-        };
-        while let Some(head) = queue.pop_front() {
-            if self.present.get(&head.page) == Some(&(side, head.stamp)) {
-                return Some(head);
-            }
-        }
-        None
-    }
-
-    fn shrink_live(&mut self, side: Ghost) {
-        match side {
-            Ghost::Recent => self.recent_live = self.recent_live.saturating_sub(1),
-            Ghost::Frequent => self.frequent_live = self.frequent_live.saturating_sub(1),
-        }
-    }
-
-    fn compact_clock(&mut self, side: Ghost) {
-        let Self {
-            present,
-            recent,
-            frequent,
-            recent_live,
-            frequent_live,
-            ..
-        } = self;
-        let (queue, live) = match side {
-            Ghost::Recent => (recent, *recent_live),
-            Ghost::Frequent => (frequent, *frequent_live),
-        };
-        if queue.len() > live.saturating_mul(2).saturating_add(1) {
-            queue.retain(|r| present.get(&r.page) == Some(&(side, r.stamp)));
-        }
-    }
-}
-
-/// B1 and B2: pages recently evicted, oldest at each queue's front. A page leaving a list early
-/// (a ghost hit) leaves its queue entry stale, told apart by its stamp; a queue is compacted when
-/// its stale entries outnumber its live ones, so it stays under twice its list's length plus one.
-#[derive(Default)]
-struct Ghosts {
-    index: HashMap<PageId, (Ghost, u64)>,
-    recent: VecDeque<(PageId, u64)>,
-    frequent: VecDeque<(PageId, u64)>,
-    recent_len: usize,
-    frequent_len: usize,
-    stamp: u64,
-}
-
-impl Ghosts {
-    fn of(&self, page: PageId) -> Option<Ghost> {
-        self.index.get(&page).map(|(ghost, _)| *ghost)
-    }
-
-    fn len(&self, ghost: Ghost) -> usize {
-        match ghost {
-            Ghost::Recent => self.recent_len,
-            Ghost::Frequent => self.frequent_len,
-        }
-    }
-
-    /// Room for one [`Self::push`] onto `ghost`'s list.
-    fn reserve(&mut self, ghost: Ghost) -> crate::Result<()> {
-        self.index
-            .try_reserve(1)
-            .map_err(|_| LimboError::OutOfMemory)?;
-        match ghost {
-            Ghost::Recent => reserve(&mut self.recent),
-            Ghost::Frequent => reserve(&mut self.frequent),
-        }
-    }
-
-    /// Adds `page` as `ghost`'s newest. After [`Self::reserve`].
-    fn push(&mut self, ghost: Ghost, page: PageId) {
-        // A u64 stamp a push: it would take centuries of pushes to come around.
-        self.stamp = self.stamp.wrapping_add(1);
-        let stamp = self.stamp;
-        if let Some((was, _)) = self.index.insert(page, (ghost, stamp)) {
-            self.shrink(was);
-        }
-        let (queue, len) = self.list(ghost);
-        queue.push_back((page, stamp));
-        *len = len.saturating_add(1);
-        self.compact(ghost);
-    }
-
-    /// Takes `page` out of its list, if in one.
-    fn take(&mut self, page: PageId) {
-        if let Some((ghost, _)) = self.index.remove(&page) {
-            self.shrink(ghost);
-            self.compact(ghost);
-        }
-    }
-
-    /// Drops `ghost`'s oldest page; stale entries ahead of it go with it.
-    fn discard_oldest(&mut self, ghost: Ghost) {
-        loop {
-            let (queue, _) = self.list(ghost);
-            let Some((page, stamp)) = queue.pop_front() else {
-                return;
-            };
-            if self.index.get(&page) == Some(&(ghost, stamp)) {
-                self.index.remove(&page);
-                self.shrink(ghost);
-                return;
-            }
-        }
-    }
-
-    fn shrink(&mut self, ghost: Ghost) {
-        let (_, len) = self.list(ghost);
-        *len = len.saturating_sub(1);
-    }
-
-    fn compact(&mut self, ghost: Ghost) {
-        let Self {
-            index,
-            recent,
-            frequent,
-            recent_len,
-            frequent_len,
-            ..
-        } = self;
-        let (queue, live) = match ghost {
-            Ghost::Recent => (recent, *recent_len),
-            Ghost::Frequent => (frequent, *frequent_len),
-        };
-        if queue.len() > live.saturating_mul(2).saturating_add(1) {
-            queue.retain(|(page, stamp)| index.get(page) == Some(&(ghost, *stamp)));
-        }
-    }
-
-    fn list(&mut self, ghost: Ghost) -> (&mut VecDeque<(PageId, u64)>, &mut usize) {
-        match ghost {
-            Ghost::Recent => (&mut self.recent, &mut self.recent_len),
-            Ghost::Frequent => (&mut self.frequent, &mut self.frequent_len),
-        }
-    }
-}
-
-fn reserve<T>(queue: &mut VecDeque<T>) -> crate::Result<()> {
-    queue.try_reserve(1).map_err(|_| LimboError::OutOfMemory)
 }

@@ -953,6 +953,11 @@ pub trait IoRingBackend: Send {
 
     /// Returns read-only access to the backend's registered slab banks.
     fn slab_registry(&self) -> &SlabBankRegistry;
+
+    /// Returns the registered OS file handle at `file_idx`, when backed by live OS files.
+    fn registered_file(&self, _file_idx: u16) -> Option<&std::fs::File> {
+        None
+    }
 }
 
 /// Validates a slice, file index, and file offset range at the submission boundary.
@@ -1364,15 +1369,24 @@ impl IoRingBackend for PosixRingBackend {
     fn slab_registry(&self) -> &SlabBankRegistry {
         &self.slabs
     }
+
+    fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
+        self.files.get(usize::from(file_idx))
+    }
 }
 
-/// Unflushed write record inside [`SimulatedIoRing`] storing a byte slice into the file's
-/// pre-allocated pending arena so steady-state writes perform zero heap allocations.
+/// Unflushed write or truncation record inside [`SimulatedIoRing`]; writes store a byte slice
+/// into the file's pre-allocated pending arena so steady-state writes perform zero heap allocs.
 #[derive(Clone, Copy, Debug)]
-struct SimPendingMeta {
-    file_off: u64,
-    arena_start: usize,
-    arena_len: usize,
+enum SimPendingOp {
+    Write {
+        file_off: u64,
+        arena_start: usize,
+        arena_len: usize,
+    },
+    Truncate {
+        len: u64,
+    },
 }
 
 #[derive(Default)]
@@ -1380,7 +1394,7 @@ struct SimFile {
     durable: Vec<u8>,
     volatile: Vec<u8>,
     pending_arena: Vec<u8>,
-    pending_meta: Vec<SimPendingMeta>,
+    pending_meta: Vec<SimPendingOp>,
 }
 
 impl SimFile {
@@ -1589,28 +1603,43 @@ impl SimulatedIoRing {
         for file in &mut self.files {
             let mut image = file.durable.clone();
             for meta in &file.pending_meta {
-                let end = meta.arena_start.saturating_add(meta.arena_len);
-                let data = file.pending_arena.get(meta.arena_start..end).unwrap_or(&[]);
-                let sectors = data.len().div_ceil(LOGICAL_SECTOR_BYTES);
-                let mode = next_u64().checked_rem(3).unwrap_or(0);
-                let kept_sectors = match mode {
-                    0 => 0,
-                    1 => sectors,
-                    _ => {
-                        let span = u64::try_from(sectors.saturating_add(1)).unwrap_or(1);
-                        let raw = next_u64().checked_rem(span).unwrap_or(0);
-                        usize::try_from(raw).unwrap_or(0)
+                match *meta {
+                    SimPendingOp::Write {
+                        file_off,
+                        arena_start,
+                        arena_len,
+                    } => {
+                        let end = arena_start.saturating_add(arena_len);
+                        let data = file.pending_arena.get(arena_start..end).unwrap_or(&[]);
+                        let sectors = data.len().div_ceil(LOGICAL_SECTOR_BYTES);
+                        let mode = next_u64().checked_rem(3).unwrap_or(0);
+                        let kept_sectors = match mode {
+                            0 => 0,
+                            1 => sectors,
+                            _ => {
+                                let span = u64::try_from(sectors.saturating_add(1)).unwrap_or(1);
+                                let raw = next_u64().checked_rem(span).unwrap_or(0);
+                                usize::try_from(raw).unwrap_or(0)
+                            }
+                        };
+                        let kept_bytes = kept_sectors
+                            .saturating_mul(LOGICAL_SECTOR_BYTES)
+                            .min(data.len());
+                        if kept_bytes > 0 && kept_bytes < data.len() {
+                            torn_here = torn_here.saturating_add(1);
+                        }
+                        if kept_bytes > 0 {
+                            let prefix = data.get(..kept_bytes).unwrap_or(&[]);
+                            SimFile::put_slice(&mut image, file_off, prefix)?;
+                        }
                     }
-                };
-                let kept_bytes = kept_sectors
-                    .saturating_mul(LOGICAL_SECTOR_BYTES)
-                    .min(data.len());
-                if kept_bytes > 0 && kept_bytes < data.len() {
-                    torn_here = torn_here.saturating_add(1);
-                }
-                if kept_bytes > 0 {
-                    let prefix = data.get(..kept_bytes).unwrap_or(&[]);
-                    SimFile::put_slice(&mut image, meta.file_off, prefix)?;
+                    SimPendingOp::Truncate { len } => {
+                        if next_u64().is_multiple_of(2) {
+                            let cut =
+                                usize::try_from(len).map_err(|_| LimboError::IntegerOverflow)?;
+                            image.truncate(cut);
+                        }
+                    }
                 }
             }
             file.durable = image.clone();
@@ -1623,6 +1652,47 @@ impl SimulatedIoRing {
         self.crashed = false;
         self.fault = None;
         Ok(())
+    }
+
+    /// Current volatile byte length of simulated file `file_idx`.
+    pub(crate) fn file_len(&self, file_idx: u16) -> Result<u64> {
+        if self.crashed {
+            return Err(IoRingError::FaultInjected {
+                stage: FaultStage::Submission,
+            }
+            .into());
+        }
+        let file = self
+            .files
+            .get(usize::from(file_idx))
+            .ok_or(IoRingError::InvalidFile { file_idx })?;
+        u64::try_from(file.volatile.len()).map_err(|_| LimboError::IntegerOverflow)
+    }
+
+    /// Truncates simulated file `file_idx` to `len` bytes (durable once synced; randomly kept or
+    /// dropped on [`Self::power_cut`]).
+    pub(crate) fn truncate_file(&mut self, file_idx: u16, len: u64) -> Result<()> {
+        if self.crashed {
+            return Err(IoRingError::FaultInjected {
+                stage: FaultStage::Submission,
+            }
+            .into());
+        }
+        let cut = usize::try_from(len).map_err(|_| LimboError::IntegerOverflow)?;
+        let file = self
+            .files
+            .get_mut(usize::from(file_idx))
+            .ok_or(IoRingError::InvalidFile { file_idx })?;
+        file.volatile.truncate(cut);
+        file.pending_meta.push(SimPendingOp::Truncate { len });
+        Ok(())
+    }
+
+    /// Resets crashed/fault state without losing unflushed volatile OS page cache.
+    #[cfg(test)]
+    pub(crate) fn restart_process(&mut self) {
+        self.crashed = false;
+        self.fault = None;
     }
 
     /// Inspects the durable byte image of simulated file `file_idx`.
@@ -1795,7 +1865,7 @@ impl SimulatedIoRing {
                     done = done.saturating_add(step);
                 }
                 if write_bytes > 0 {
-                    file.pending_meta.push(SimPendingMeta {
+                    file.pending_meta.push(SimPendingOp::Write {
                         file_off: op.file_off,
                         arena_start,
                         arena_len: write_bytes,
@@ -2880,6 +2950,10 @@ mod macos_kqueue {
         fn slab_registry(&self) -> &SlabBankRegistry {
             &self.shared.slabs
         }
+
+        fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
+            self.shared.files.get(usize::from(file_idx))
+        }
     }
 
     #[cfg(test)]
@@ -3604,6 +3678,10 @@ mod linux_uring {
 
         fn slab_registry(&self) -> &SlabBankRegistry {
             &self.slabs
+        }
+
+        fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
+            self.files.get(usize::from(file_idx))
         }
     }
 
@@ -4662,6 +4740,10 @@ mod windows_ioring {
         fn slab_registry(&self) -> &SlabBankRegistry {
             &self.slabs
         }
+
+        fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
+            self.files.get(usize::from(file_idx))
+        }
     }
 
     struct IocpOpSlot {
@@ -5176,6 +5258,10 @@ mod windows_ioring {
 
         fn slab_registry(&self) -> &SlabBankRegistry {
             &self.slabs
+        }
+
+        fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
+            self.files.get(usize::from(file_idx))
         }
     }
 

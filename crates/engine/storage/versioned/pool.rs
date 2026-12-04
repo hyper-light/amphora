@@ -42,12 +42,12 @@ use super::disk::{Disk, File};
 use super::memory::Source;
 use super::page::PAGE_SIZE;
 use super::seqlock_pool::{
-    Candidate, EvictionPolicy, FrameId, FrameSlab, OptimisticFrame, PageId, ReadRefused,
-    ReadSnapshot, WriteLatch,
+    FrameId, FrameSlab, OptimisticFrame, PageId, ReadRefused, ReadSnapshot, WriteLatch,
 };
+use super::sieve_page::{EvictDecision, EvictStats, EvictionPolicy, EvictionRing, FrameMetaView};
 use crate::error::LimboError;
 use crate::storage::machine_profile::MachineProfile;
-use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::Result;
 use std::collections::HashMap;
@@ -318,9 +318,13 @@ pub struct Pool {
     /// [`MachineProfile::slab_align_bytes`], replacing per-page `Box<[u8]>` allocations and
     /// enabling lock-free seqlock reads.
     slab: FrameSlab,
-    /// CAR scan-resistant eviction policy over resident pages (locked only on miss/evict/reclaim,
-    /// never on read/write hits).
-    car: Mutex<EvictionPolicy>,
+    /// Zero-lock `SIEVE` / `S3-FIFO` eviction ring over resident frames (locked only on cold
+    /// miss/evict/reclaim/policy-switch, never on read or write hits).
+    eviction: Mutex<EvictionRing>,
+    /// Lock-free mirror of `eviction.policy()` (`0 = Sieve`, `1 = S3Fifo`).
+    policy_bits: AtomicU8,
+    /// Total cold-path `eviction` mutex acquisitions (hot hits acquire zero eviction locks).
+    eviction_locks: AtomicU64,
     /// The frames the pool may make at most: the room's count, or its slots' width for a shared
     /// room, whose source decides at each run.
     capacity: usize,
@@ -330,9 +334,6 @@ pub struct Pool {
     made: AtomicUsize,
     /// Frames holding a page buffer now.
     buffers: AtomicU64,
-    /// Resident frames currently marked dirty (used by CFLRU to skip clean-only CAR passes in O(1)
-    /// when every resident frame is dirty).
-    dirty_frames: AtomicU64,
     /// The bytes taken from `source` and not given back yet: given back as page buffers are let
     /// go, and the rest when the pool drops.
     taken: AtomicU64,
@@ -488,7 +489,6 @@ pub struct DirectPageWrite<'a> {
     latch: Option<WriteLatch<'a>>,
     frame: &'a Frame,
     slot: &'a Slot,
-    dirty_frames: &'a AtomicU64,
     dirty_epoch: &'a AtomicU64,
     epoch: u64,
     words_written: usize,
@@ -563,9 +563,7 @@ impl<'a> DirectPageWrite<'a> {
 impl Drop for DirectPageWrite<'_> {
     fn drop(&mut self) {
         if let Some(wl) = self.latch.take() {
-            if !self.frame.dirty.swap(true, Ordering::AcqRel) {
-                self.dirty_frames.fetch_add(1, Ordering::Relaxed);
-            }
+            self.frame.dirty.store(true, Ordering::Release);
             self.slot.written.store(low(self.epoch), Ordering::Release);
             record_dirty_epoch(self.dirty_epoch, self.epoch);
             drop(wl);
@@ -679,6 +677,153 @@ fn record_dirty_epoch(dirty_epoch: &AtomicU64, epoch: u64) {
     }
 }
 
+fn encode_policy(policy: EvictionPolicy) -> u8 {
+    match policy {
+        EvictionPolicy::Sieve => 0,
+        EvictionPolicy::S3Fifo => 1,
+    }
+}
+
+fn decode_policy(raw: u8) -> EvictionPolicy {
+    match raw {
+        1 => EvictionPolicy::S3Fifo,
+        _ => EvictionPolicy::Sieve,
+    }
+}
+
+/// [`FrameMetaView`] adapter connecting [`Pool`]'s frames and slab-backed [`OptimisticFrame`]s
+/// to [`EvictionRing`], acquiring only non-blocking `try_write` latches under `Pool::eviction`.
+struct PoolFrameView<'a> {
+    pool: &'a Pool,
+    frame_count: usize,
+    claimed: Option<Latched<'a>>,
+}
+
+impl<'a> PoolFrameView<'a> {
+    fn new(pool: &'a Pool, frame_count: usize) -> Self {
+        Self {
+            pool,
+            frame_count,
+            claimed: None,
+        }
+    }
+
+    fn frame(&self, frame: u32) -> Option<&'a Frame> {
+        let i = usize::try_from(frame).ok()?;
+        self.pool.frame_loaded(i)
+    }
+
+    fn opt(&self, frame: u32) -> Option<&'a OptimisticFrame> {
+        let fr = self.frame(frame)?;
+        let fid = fr.slab_id()?;
+        self.pool.slab.get(fid)
+    }
+}
+
+impl FrameMetaView for PoolFrameView<'_> {
+    fn frame_count(&self) -> usize {
+        self.frame_count
+    }
+
+    fn reset_on_admit(&mut self, frame: u32) -> Result<()> {
+        if let Some(opt) = self.opt(frame) {
+            opt.reset_eviction();
+        }
+        Ok(())
+    }
+
+    fn carry_to_sieve(&mut self, frame: u32) -> Result<()> {
+        if let Some(opt) = self.opt(frame) {
+            opt.carry_to_sieve();
+        }
+        Ok(())
+    }
+
+    fn carry_to_s3fifo(&mut self, frame: u32) -> Result<()> {
+        if let Some(opt) = self.opt(frame) {
+            opt.carry_to_s3fifo();
+        }
+        Ok(())
+    }
+
+    fn is_pinned(&mut self, frame: u32) -> Result<bool> {
+        self.claimed = None;
+        let Ok(i) = usize::try_from(frame) else {
+            return Ok(true);
+        };
+        let Some(fr) = self.pool.frame_loaded(i) else {
+            return Ok(true);
+        };
+        if fr.tag.load(Ordering::Acquire) == 0 {
+            return Ok(true);
+        }
+        let Some(g) = fr.page.try_write() else {
+            return Ok(true);
+        };
+        if g.is_none() || fr.tag.load(Ordering::Acquire) == 0 {
+            return Ok(true);
+        }
+        self.claimed = Some((i, g));
+        Ok(false)
+    }
+
+    fn visited(&self, frame: u32) -> Result<bool> {
+        Ok(self.opt(frame).is_some_and(OptimisticFrame::is_referenced))
+    }
+
+    fn clear_visited(&mut self, frame: u32) -> Result<()> {
+        if let Some(opt) = self.opt(frame) {
+            opt.clear_referenced();
+        }
+        self.claimed = None;
+        Ok(())
+    }
+
+    fn freq(&self, frame: u32) -> Result<u8> {
+        Ok(self.opt(frame).map_or(0, OptimisticFrame::freq))
+    }
+
+    fn set_freq(&mut self, frame: u32, freq: u8) -> Result<()> {
+        if let Some(opt) = self.opt(frame) {
+            opt.set_freq(freq);
+        }
+        self.claimed = None;
+        Ok(())
+    }
+
+    fn try_claim(&mut self, frame: u32) -> Result<bool> {
+        let Ok(i) = usize::try_from(frame) else {
+            return Ok(false);
+        };
+        if self.claimed.as_ref().is_some_and(|(idx, _)| *idx == i) {
+            return Ok(true);
+        }
+        self.claimed = None;
+        let Some(fr) = self.pool.frame_loaded(i) else {
+            return Ok(false);
+        };
+        let Some(g) = fr.page.try_write() else {
+            return Ok(false);
+        };
+        if g.is_none() || fr.tag.load(Ordering::Acquire) == 0 {
+            return Ok(false);
+        }
+        self.claimed = Some((i, g));
+        Ok(true)
+    }
+
+    fn release_claim(&mut self, _frame: u32) -> Result<()> {
+        self.claimed = None;
+        Ok(())
+    }
+
+    fn is_dirty(&self, frame: u32) -> Result<bool> {
+        Ok(self
+            .frame(frame)
+            .is_some_and(|fr| fr.dirty.load(Ordering::Acquire)))
+    }
+}
+
 /// The low 32 bits.
 fn low(v: u64) -> u32 {
     u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0)
@@ -764,19 +909,19 @@ impl Pool {
             None => slab_align,
         };
         let slab_cap = u32::try_from(frames).unwrap_or(u32::MAX);
-        let car_cap = if source.is_some() { 0 } else { frames };
         let stripes = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
             .next_power_of_two();
         Self {
             runs,
             slab: FrameSlab::new(effective_align, slab_cap),
-            car: Mutex::new(EvictionPolicy::new(car_cap)),
+            eviction: Mutex::new(EvictionRing::new_growable(EvictionPolicy::Sieve)),
+            policy_bits: AtomicU8::new(encode_policy(EvictionPolicy::Sieve)),
+            eviction_locks: AtomicU64::new(0),
             capacity: frames,
             source,
             made: AtomicUsize::new(0),
             buffers: AtomicU64::new(0),
-            dirty_frames: AtomicU64::new(0),
             taken: AtomicU64::new(0),
             growing: parking_lot::Mutex::new(0),
             run_ready: parking_lot::Condvar::new(),
@@ -865,6 +1010,34 @@ impl Pool {
     /// Turns this pool's read-ahead runs on or off ([`read_ahead_switch`] gives where it starts).
     pub fn set_read_ahead(&self, on: bool) {
         self.read_ahead.store(on, Ordering::Relaxed);
+    }
+
+    /// Current eviction policy (`Sieve` or `S3Fifo`).
+    #[must_use]
+    pub fn eviction_policy(&self) -> EvictionPolicy {
+        decode_policy(self.policy_bits.load(Ordering::Acquire))
+    }
+
+    /// Switches eviction policy in place (`Sieve <-> S3Fifo`), keeping all resident frames.
+    pub fn set_eviction_policy(&self, policy: EvictionPolicy) -> Result<()> {
+        let mut ring = self.eviction.lock();
+        let mut view = PoolFrameView::new(self, ring.frame_count());
+        ring.switch_policy_with(&mut view, policy)?;
+        self.policy_bits
+            .store(encode_policy(policy), Ordering::Release);
+        Ok(())
+    }
+
+    /// Eviction scan statistics from the underlying [`EvictionRing`].
+    #[must_use]
+    pub fn eviction_stats(&self) -> EvictStats {
+        self.eviction.lock().stats()
+    }
+
+    /// Total cold-path `Pool::eviction` mutex acquisitions (hot read/write hits acquire zero).
+    #[must_use]
+    pub fn eviction_lock_acquisitions(&self) -> u64 {
+        self.eviction_locks.load(Ordering::Acquire)
     }
 
     /// A new page's number, its frame zeroed. Without a disk, `DatabaseFull` once every frame
@@ -1330,7 +1503,7 @@ impl Pool {
                 if fr.referenced.swap(false, Ordering::Relaxed) {
                     continue;
                 }
-                self.evict(fr, &g)?;
+                self.evict(i, fr, &g, false)?;
             }
             let detached = self.detach_page(fr, &mut g);
             drop(g);
@@ -1495,7 +1668,6 @@ impl Pool {
                     latch: Some(wl),
                     frame,
                     slot,
-                    dirty_frames: &self.dirty_frames,
                     dirty_epoch: &self.dirty_epoch,
                     epoch: self.epoch.load(Ordering::Acquire),
                     words_written: 0,
@@ -1540,22 +1712,25 @@ impl Pool {
             .ok_or(LimboError::IntegerOverflow)
     }
 
-    /// Re-admits `fr`'s still-resident page into CAR if `evict` failed (e.g., disk spill error)
-    /// after `evict_car` had popped it from the CAR clocks.
-    fn restore_car_if_resident(&self, i: usize, fr: &Frame) {
+    /// Re-admits `fr`'s still-resident page into `EvictionRing` if `evict` failed (e.g., disk
+    /// spill error) after the frame had already been popped from the eviction ring.
+    fn restore_eviction_if_resident(&self, i: usize, fr: &Frame) {
         let page = fr.tag.load(Ordering::Acquire);
-        let (Some(pid), Ok(idx)) = (PageId::new(page), u32::try_from(i)) else {
+        let Ok(idx) = u32::try_from(i) else {
             return;
         };
-        let mut car = self.car.lock();
-        if self.source.is_some() {
-            let active = usize::try_from(self.buffers.load(Ordering::Acquire))
-                .unwrap_or(usize::MAX)
-                .max(1);
-            car.set_capacity(active);
+        if page == 0 {
+            return;
         }
-        if car.reserve_admission().is_ok() {
-            car.admit(pid, FrameId::from_index(idx));
+        let mut ring = self.eviction.lock();
+        self.eviction_locks.fetch_add(1, Ordering::Relaxed);
+        let Ok(made) = u32::try_from(self.frames_made()) else {
+            return;
+        };
+        let need = idx.saturating_add(1).max(made);
+        if ring.grow_to(need).is_ok() {
+            let mut view = PoolFrameView::new(self, ring.frame_count());
+            let _ = ring.admit_with(&mut view, idx, page);
         }
     }
 
@@ -1572,16 +1747,16 @@ impl Pool {
         if slot.frame().is_some() {
             return Ok(());
         }
-        let (i, g) = self.victim(page, !zero && self.reused(slot))?;
+        let ((i, g), already_unlinked) = self.victim(!zero && self.reused(slot))?;
         let fr = self.frame(i)?;
-        if let Err(err) = self.evict(fr, &g) {
-            self.restore_car_if_resident(i, fr);
+        if let Err(err) = self.evict(i, fr, &g, already_unlinked) {
+            if already_unlinked {
+                self.restore_eviction_if_resident(i, fr);
+            }
             return Err(err);
         }
         if zero {
-            if !fr.dirty.swap(true, Ordering::AcqRel) {
-                self.dirty_frames.fetch_add(1, Ordering::Relaxed);
-            }
+            fr.dirty.store(true, Ordering::Release);
             record_dirty_epoch(&self.dirty_epoch, self.epoch.load(Ordering::Acquire));
             return self.install_bytes(page, slot, (i, fr, g), None, true);
         }
@@ -1605,9 +1780,44 @@ impl Pool {
         self.install_bytes(page, slot, (i, fr, g), Some(&buf), true)
     }
 
+    /// Writes `fr`'s dirty page to `File::Spill` under its exclusive latch (`held`) and marks it
+    /// clean; no-op when `fr` is already clean or empty.
+    fn spill_frame(&self, fr: &Frame, held: &Option<FrameId>) -> Result<()> {
+        let old = fr.tag.load(Ordering::Acquire);
+        if old == 0 || !fr.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let old_slot = self.slots.get(old).ok_or_else(|| {
+            LimboError::InternalError(format!("versioned storage: page {old} has no slot"))
+        })?;
+        let fid = held.ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "versioned storage: resident page {old} has no slab frame"
+            ))
+        })?;
+        let opt = self.slab_frame(fid)?;
+        let disk = self.disk.as_ref().ok_or(LimboError::DatabaseFull)?;
+        let mut bytes = [0u8; PAGE_SIZE];
+        opt.read_bytes_locked(&mut bytes);
+        disk.write_at(File::Spill, page_offset(old)?, &bytes)?;
+        old_slot.sum.store(checksum(&bytes), Ordering::Relaxed);
+        old_slot.flags.fetch_or(SPILLED, Ordering::Release);
+        self.spilled.fetch_add(1, Ordering::Relaxed);
+        fr.dirty.store(false, Ordering::Release);
+        self.cleaned.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Frame `fr`'s page put out, under its exclusive latch (`held`): written to the spill file
-    /// first if dirty, removed from CAR if still listed, and its `OptimisticFrame` retagged empty.
-    fn evict(&self, fr: &Frame, held: &Option<FrameId>) -> Result<()> {
+    /// first if dirty, removed from `EvictionRing` if not already unlinked, and its
+    /// `OptimisticFrame` retagged empty.
+    fn evict(
+        &self,
+        i: usize,
+        fr: &Frame,
+        held: &Option<FrameId>,
+        already_unlinked: bool,
+    ) -> Result<()> {
         let old = fr.tag.load(Ordering::Acquire);
         if old == 0 {
             return Ok(());
@@ -1621,17 +1831,13 @@ impl Pool {
             ))
         })?;
         let opt = self.slab_frame(fid)?;
-        if fr.dirty.load(Ordering::Relaxed) {
-            let disk = self.disk.as_ref().ok_or(LimboError::DatabaseFull)?;
-            let mut bytes = [0u8; PAGE_SIZE];
-            opt.read_bytes_locked(&mut bytes);
-            disk.write_at(File::Spill, page_offset(old)?, &bytes)?;
-            old_slot.sum.store(checksum(&bytes), Ordering::Relaxed);
-            old_slot.flags.fetch_or(SPILLED, Ordering::Release);
-            self.spilled.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Some(old_pid) = PageId::new(old) {
-            self.car.lock().remove_external(old_pid, true);
+        self.spill_frame(fr, held)?;
+        if !already_unlinked {
+            if let Ok(idx) = u32::try_from(i) {
+                let mut ring = self.eviction.lock();
+                self.eviction_locks.fetch_add(1, Ordering::Relaxed);
+                let _ = ring.remove(idx, true)?;
+            }
         }
         let wl = opt.try_write_lock().ok_or_else(|| {
             LimboError::InternalError(format!(
@@ -1655,11 +1861,6 @@ impl Pool {
             .store(low(evictions).max(1), Ordering::Release);
         old_slot.frame.store(0, Ordering::Release);
         fr.tag.store(0, Ordering::Release);
-        if fr.dirty.swap(false, Ordering::AcqRel) {
-            let _ = self
-                .dirty_frames
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-        }
         Ok(())
     }
 
@@ -1677,7 +1878,8 @@ impl Pool {
     }
 
     /// Writes `bytes` (or zeroes if `None`) into frame `i`'s [`OptimisticFrame`], bumps its
-    /// generation past [`Pool::evicted_version`], admits `page` into CAR, and publishes `slot`.
+    /// generation past [`Pool::evicted_version`], admits `page` into `EvictionRing`, and
+    /// publishes `slot`.
     fn install_bytes(
         &self,
         page: u64,
@@ -1716,23 +1918,30 @@ impl Pool {
         }
         wl.advance_to_even(target_seq);
         wl.retag_page(Some(pid));
-        opt.set_referenced(false);
         {
-            let mut car = self.car.lock();
-            if self.source.is_some() {
-                let active = usize::try_from(self.buffers.load(Ordering::Acquire))
-                    .unwrap_or(usize::MAX)
-                    .max(1);
-                car.set_capacity(active);
-            }
-            if let Err(err) = car.reserve_admission() {
+            let mut ring = self.eviction.lock();
+            self.eviction_locks.fetch_add(1, Ordering::Relaxed);
+            let made =
+                u32::try_from(self.frames_made()).map_err(|_| LimboError::IntegerOverflow)?;
+            let need = idx
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?
+                .max(made);
+            if let Err(err) = ring.grow_to(need) {
                 wl.retag_page(None);
                 drop(wl);
-                drop(car);
+                drop(ring);
                 self.release_unused_frame(i, fr, g);
                 return Err(err);
             }
-            car.admit(pid, FrameId::from_index(idx));
+            let mut view = PoolFrameView::new(self, ring.frame_count());
+            if let Err(err) = ring.admit_with(&mut view, idx, page) {
+                wl.retag_page(None);
+                drop(wl);
+                drop(ring);
+                self.release_unused_frame(i, fr, g);
+                return Err(err);
+            }
         }
         fr.tag.store(page, Ordering::Release);
         fr.referenced.store(referenced, Ordering::Relaxed);
@@ -1810,8 +2019,8 @@ impl Pool {
                 break;
             };
             let fj = self.frame(j)?;
-            if let Err(err) = self.evict(fj, &gj) {
-                self.restore_car_if_resident(j, fj);
+            if let Err(err) = self.evict(j, fj, &gj, false) {
+                self.restore_eviction_if_resident(j, fj);
                 for (.., idx, frame, guard) in run {
                     self.release_unused_frame(idx, frame, guard);
                 }
@@ -1999,80 +2208,61 @@ impl Pool {
         Ok(())
     }
 
-    /// Evicts one resident frame using CAR (clean pages first when `clean_only` is true, then any
-    /// unlatched page), acquiring only non-blocking `try_write` latches under `self.car`.
-    fn evict_car(&self, incoming_page: u64, clean_only: bool) -> Result<Option<Latched<'_>>> {
-        if clean_only
-            && self.dirty_frames.load(Ordering::Acquire) >= self.buffers.load(Ordering::Acquire)
-        {
-            return Ok(None);
-        }
-        let mut car = self.car.lock();
-        if self.source.is_some() {
-            let active = usize::try_from(self.buffers.load(Ordering::Acquire))
-                .unwrap_or(usize::MAX)
-                .max(1);
-            car.set_capacity(active);
-        }
-        let unseen = PageId::new(incoming_page).is_none_or(|pid| !car.is_ghost(pid));
-        let mut picked: Option<Latched<'_>> = None;
-        let victim = car.replace(|resident_page, frame_idx, force| {
-            let Ok(i) = usize::try_from(frame_idx.index()) else {
-                return Candidate::Pinned;
+    /// Evicts one resident frame using `sieve_page::EvictionRing` (`SIEVE` or `S3-FIFO`) with
+    /// bounded `<= 2 * frame_count` scan steps, kicking dirty victims via
+    /// [`EvictDecision::KickDirtyWriteback`] and writing them to `File::Spill` strictly outside
+    /// `Pool::eviction`.
+    fn evict_ring(&self) -> Result<Option<Latched<'_>>> {
+        let max_kicks = self.frames_made().max(1);
+        for _ in 0..max_kicks {
+            let kicked = {
+                let mut ring = self.eviction.lock();
+                self.eviction_locks.fetch_add(1, Ordering::Relaxed);
+                let mut view = PoolFrameView::new(self, ring.frame_count());
+                match ring.evict_with(&mut view) {
+                    Ok(EvictDecision::Evict { .. }) => {
+                        let picked = view.claimed.take();
+                        drop(ring);
+                        return Ok(picked);
+                    }
+                    Ok(EvictDecision::KickDirtyWriteback { frame_idx }) => frame_idx,
+                    Err(LimboError::Busy) => return Ok(None),
+                    Err(err) => return Err(err),
+                }
             };
+            let i = usize::try_from(kicked).map_err(|_| LimboError::IntegerOverflow)?;
             let Some(fr) = self.frame_loaded(i) else {
-                return Candidate::Pinned;
+                continue;
             };
-            if fr.tag.load(Ordering::Acquire) != resident_page.get() {
-                return Candidate::Pinned;
+            let Some(g) = fr.page.try_write() else {
+                continue;
+            };
+            if g.is_none() || fr.tag.load(Ordering::Acquire) == 0 {
+                continue;
             }
-            if clean_only && fr.dirty.load(Ordering::Relaxed) {
-                return Candidate::Pinned;
-            }
-            let Some(guard) = fr.page.try_write() else {
-                return Candidate::Pinned;
-            };
-            let Some(fid) = *guard else {
-                return Candidate::Pinned;
-            };
-            if fr.tag.load(Ordering::Acquire) != resident_page.get()
-                || (clean_only && fr.dirty.load(Ordering::Relaxed))
+            self.spill_frame(fr, &g)?;
             {
-                return Candidate::Pinned;
+                let mut ring = self.eviction.lock();
+                self.eviction_locks.fetch_add(1, Ordering::Relaxed);
+                let _ = ring.remove_kicked(kicked)?;
             }
-            let Some(opt) = self.slab.get(fid) else {
-                return Candidate::Pinned;
-            };
-            if !force && opt.clear_referenced() {
-                return Candidate::Referenced;
-            }
-            picked = Some((i, guard));
-            Candidate::Cold
-        })?;
-        if victim.is_some() {
-            if unseen {
-                car.trim_ghosts();
-            }
-            return Ok(picked);
+            return Ok(Some((i, g)));
         }
         Ok(None)
     }
 
-    /// A frame to load into, under its exclusive latch. Shared pools grow only on working-set
-    /// evidence ([`Pool::reusable`]); once at capacity (or fixed-size `Room::Frames` full),
-    /// backed pools evict via CAR (clean frames first, then dirty frames).
-    fn victim(&self, page: u64, reused: bool) -> Result<Latched<'_>> {
+    /// A frame to load into, under its exclusive latch, plus whether it has already been unlinked
+    /// from `EvictionRing`. Shared pools grow only on working-set evidence ([`Pool::reusable`]);
+    /// once at capacity (or fixed-size `Room::Frames` full), backed pools evict via `EvictionRing`.
+    fn victim(&self, reused: bool) -> Result<(Latched<'_>, bool)> {
         let mut hot = false;
         if self.disk.is_some() && self.source.is_some() && !reused {
             match self.reusable()? {
-                Clean::Cold(cold) => return Ok(cold),
+                Clean::Cold(cold) => return Ok((cold, false)),
                 Clean::Hot => hot = true,
                 Clean::None => {}
             }
         }
-        // A source refusing a page to a frame made would refuse one to a frame of a new run: a
-        // never-used frame is taken only when none is listed. A refusal is kept for the error if
-        // CAR, below, finds no frame holding a page either.
         let mut empty = self.take_empty()?;
         if let Empty::None = empty {
             empty = self.take_unused()?;
@@ -2082,7 +2272,7 @@ impl Pool {
                 if hot {
                     self.age_clean()?;
                 }
-                return Ok(taken);
+                return Ok((taken, false));
             }
             Empty::Refused(short) => Some(short),
             Empty::None => None,
@@ -2094,11 +2284,8 @@ impl Pool {
         if n == 0 {
             return Err(short.unwrap_or_else(|| self.refused("a page pool's first frame")));
         }
-        if let Some(cold) = self.evict_car(page, true)? {
-            return Ok(cold);
-        }
-        if let Some(cold) = self.evict_car(page, false)? {
-            return Ok(cold);
+        if let Some(cold) = self.evict_ring()? {
+            return Ok((cold, true));
         }
         Err(short.unwrap_or_else(|| self.refused("a page pool frame while every frame is latched")))
     }
@@ -2285,11 +2472,7 @@ impl Pool {
             opt.read_bytes_locked(&mut bytes);
             slot.sum.store(checksum(&bytes), Ordering::Relaxed);
             slot.flags.fetch_and(!SPILLED, Ordering::Release);
-            if fr.dirty.swap(false, Ordering::AcqRel) {
-                let _ = self
-                    .dirty_frames
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-            }
+            fr.dirty.store(false, Ordering::Release);
             self.cleaned.fetch_add(1, Ordering::AcqRel);
             clean = clean.saturating_add(1);
         }

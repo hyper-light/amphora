@@ -47,10 +47,10 @@ use std::mem::{offset_of, size_of};
 
 /// Set in a frame's pin word while the evictor holds it: taken only when no pin is held, and
 /// refusing pins until the frame is admitted again.
-const CLAIMED: u32 = 0x8000_0000;
+pub(crate) const CLAIMED: u32 = 0x8000_0000;
 
 /// The most pins a frame holds at once: every bit of the pin word below [`CLAIMED`].
-const MAX_PINS: u32 = 0x7FFF_FFFF;
+pub(crate) const MAX_PINS: u32 = 0x7FFF_FFFF;
 
 /// `S3-FIFO`'s access counter saturates at three: two bits per object (Yang et al., SOSP 2023,
 /// §4).
@@ -66,6 +66,18 @@ const SMALL_SHARE: u32 = 10;
 pub fn sieve_touch(visited: &AtomicBool) {
     if !visited.load(Ordering::Relaxed) {
         visited.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Zero-lock `SIEVE` + `S3-FIFO` frame hit update: performs zero stores once hot.
+#[inline]
+pub(crate) fn touch_meta(visited: &AtomicBool, freq: &AtomicU8) {
+    sieve_touch(visited);
+    let cur = freq.load(Ordering::Relaxed);
+    if cur < FREQ_CAP {
+        if let Some(next) = cur.checked_add(1) {
+            freq.store(next, Ordering::Relaxed);
+        }
     }
 }
 
@@ -91,13 +103,7 @@ impl FrameMeta {
     }
 
     fn touch(&self) {
-        sieve_touch(&self.visited);
-        let freq = self.freq.load(Ordering::Relaxed);
-        if freq < FREQ_CAP {
-            if let Some(next) = freq.checked_add(1) {
-                self.freq.store(next, Ordering::Relaxed);
-            }
-        }
+        touch_meta(&self.visited, &self.freq);
     }
 
     fn pinned(&self) -> bool {
@@ -276,10 +282,93 @@ struct Fifo {
     len: u32,
 }
 
+/// Internal per-frame metadata view allowing [`EvictionRing`] to drive both [`FrameTable`] and
+/// live buffer pools (`seqlock_pool::SlabPool`, `pool::Pool`) through one eviction engine.
+pub(crate) trait FrameMetaView {
+    fn frame_count(&self) -> usize;
+    fn reset_on_admit(&mut self, frame: u32) -> Result<()>;
+    fn carry_to_sieve(&mut self, frame: u32) -> Result<()>;
+    fn carry_to_s3fifo(&mut self, frame: u32) -> Result<()>;
+    fn is_pinned(&mut self, frame: u32) -> Result<bool>;
+    fn visited(&self, frame: u32) -> Result<bool>;
+    fn clear_visited(&mut self, frame: u32) -> Result<()>;
+    fn freq(&self, frame: u32) -> Result<u8>;
+    fn set_freq(&mut self, frame: u32, freq: u8) -> Result<()>;
+    fn try_claim(&mut self, frame: u32) -> Result<bool>;
+    fn release_claim(&mut self, frame: u32) -> Result<()>;
+    fn is_dirty(&self, frame: u32) -> Result<bool>;
+}
+
+struct TableView<'a>(&'a FrameTable);
+
+impl FrameMetaView for TableView<'_> {
+    fn frame_count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn reset_on_admit(&mut self, frame: u32) -> Result<()> {
+        let meta = self.0.meta(frame)?;
+        meta.visited.store(false, Ordering::Relaxed);
+        meta.freq.store(0, Ordering::Relaxed);
+        meta.dirty.store(false, Ordering::Release);
+        meta.release_claim();
+        Ok(())
+    }
+
+    fn carry_to_sieve(&mut self, frame: u32) -> Result<()> {
+        let meta = self.0.meta(frame)?;
+        let hit = meta.freq.swap(0, Ordering::Relaxed) > 0;
+        meta.visited.store(hit, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn carry_to_s3fifo(&mut self, frame: u32) -> Result<()> {
+        let meta = self.0.meta(frame)?;
+        let hit = meta.visited.swap(false, Ordering::Relaxed);
+        meta.freq.store(u8::from(hit), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn is_pinned(&mut self, frame: u32) -> Result<bool> {
+        Ok(self.0.meta(frame)?.pinned())
+    }
+
+    fn visited(&self, frame: u32) -> Result<bool> {
+        Ok(self.0.meta(frame)?.visited.load(Ordering::Relaxed))
+    }
+
+    fn clear_visited(&mut self, frame: u32) -> Result<()> {
+        self.0.meta(frame)?.visited.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn freq(&self, frame: u32) -> Result<u8> {
+        Ok(self.0.meta(frame)?.freq.load(Ordering::Relaxed))
+    }
+
+    fn set_freq(&mut self, frame: u32, freq: u8) -> Result<()> {
+        self.0.meta(frame)?.freq.store(freq, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn try_claim(&mut self, frame: u32) -> Result<bool> {
+        Ok(self.0.meta(frame)?.try_claim())
+    }
+
+    fn release_claim(&mut self, frame: u32) -> Result<()> {
+        self.0.meta(frame)?.release_claim();
+        Ok(())
+    }
+
+    fn is_dirty(&self, frame: u32) -> Result<bool> {
+        Ok(self.0.meta(frame)?.dirty.load(Ordering::Acquire))
+    }
+}
+
 /// The pages `S3-FIFO`'s small FIFO evicted most recently, as many as the main FIFO holds: a
 /// ring of page numbers and their positions, never more entries than the ring's slots.
 struct Ghost {
-    pages: Box<[Option<u64>]>,
+    pages: Vec<Option<u64>>,
     next: usize,
     members: HashMap<u64, usize>,
 }
@@ -287,10 +376,38 @@ struct Ghost {
 impl Ghost {
     fn new(capacity: usize) -> Self {
         Self {
-            pages: vec![None; capacity].into_boxed_slice(),
+            pages: vec![None; capacity],
             next: 0,
             members: HashMap::with_capacity(capacity),
         }
+    }
+
+    fn empty() -> Self {
+        Self {
+            pages: Vec::new(),
+            next: 0,
+            members: HashMap::new(),
+        }
+    }
+
+    fn grow_capacity(&mut self, new_cap: usize) -> Result<()> {
+        let old_len = self.pages.len();
+        if new_cap <= old_len {
+            return Ok(());
+        }
+        let extra = new_cap.saturating_sub(old_len);
+        self.pages
+            .try_reserve(extra)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let member_extra = new_cap.saturating_sub(self.members.len());
+        self.members
+            .try_reserve(member_extra)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        self.pages.resize(new_cap, None);
+        if self.next < old_len && old_len > 0 {
+            self.next = old_len;
+        }
+        Ok(())
     }
 
     fn remember(&mut self, page: u64) {
@@ -330,7 +447,7 @@ impl Ghost {
 /// The evictor's queues over a [`FrameTable`]'s frames; one owner mutates it.
 pub struct EvictionRing {
     policy: EvictionPolicy,
-    links: Box<[Link]>,
+    links: Vec<Link>,
     sieve: Fifo,
     hand: Option<u32>,
     small: Fifo,
@@ -348,7 +465,7 @@ impl EvictionRing {
                 "eviction ring: a pool needs at least one frame".to_string(),
             ));
         }
-        let small_target = (frame_count / SMALL_SHARE).max(1);
+        let small_target = frame_count.checked_div(SMALL_SHARE).unwrap_or(0).max(1);
         let main_target = frame_count.saturating_sub(small_target).max(1);
         let ghost = usize::try_from(main_target).map_err(|_| LimboError::IntegerOverflow)?;
         let free = Link {
@@ -360,7 +477,7 @@ impl EvictionRing {
         let count = usize::try_from(frame_count).map_err(|_| LimboError::IntegerOverflow)?;
         Ok(Self {
             policy,
-            links: vec![free; count].into_boxed_slice(),
+            links: vec![free; count],
             sieve: Fifo::default(),
             hand: None,
             small: Fifo::default(),
@@ -369,6 +486,57 @@ impl EvictionRing {
             ghost: Ghost::new(ghost),
             stats: EvictStats::default(),
         })
+    }
+
+    /// Empty growable ring (0 bytes allocated until frames are grown lazily by a buffer pool).
+    pub(crate) fn new_growable(policy: EvictionPolicy) -> Self {
+        Self {
+            policy,
+            links: Vec::new(),
+            sieve: Fifo::default(),
+            hand: None,
+            small: Fifo::default(),
+            main: Fifo::default(),
+            small_target: 1,
+            ghost: Ghost::empty(),
+            stats: EvictStats::default(),
+        }
+    }
+
+    /// Extends the ring lazily to cover `frame_count` frames, updating `S3-FIFO` targets.
+    pub(crate) fn grow_to(&mut self, frame_count: u32) -> Result<()> {
+        let target_len = usize::try_from(frame_count).map_err(|_| LimboError::IntegerOverflow)?;
+        if target_len <= self.links.len() {
+            return Ok(());
+        }
+        let small_target = frame_count.checked_div(SMALL_SHARE).unwrap_or(0).max(1);
+        let main_target = frame_count.saturating_sub(small_target).max(1);
+        let ghost_cap = usize::try_from(main_target).map_err(|_| LimboError::IntegerOverflow)?;
+        let extra = target_len.saturating_sub(self.links.len());
+        self.links
+            .try_reserve(extra)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        self.ghost.grow_capacity(ghost_cap)?;
+        let free = Link {
+            newer: None,
+            older: None,
+            queue: Queue::Free,
+            page: 0,
+        };
+        self.links.resize(target_len, free);
+        self.small_target = small_target;
+        Ok(())
+    }
+
+    /// Number of frame slots currently tracked by the ring.
+    pub(crate) fn frame_count(&self) -> usize {
+        self.links.len()
+    }
+
+    /// Page number last stored on `frame_idx` (remains readable immediately after `Evict`).
+    pub(crate) fn last_page(&self, frame_idx: u32) -> Option<u64> {
+        let idx = usize::try_from(frame_idx).ok()?;
+        self.links.get(idx).map(|link| link.page)
     }
 
     /// The policy choosing victims now.
@@ -389,12 +557,12 @@ impl EvictionRing {
         }
     }
 
-    fn check(&self, frames: &FrameTable) -> Result<()> {
-        if frames.len() != self.links.len() {
+    fn check_view(&self, frame_count: usize) -> Result<()> {
+        if frame_count != self.links.len() {
             return Err(LimboError::InvalidArgument(format!(
                 "eviction ring of {} frames given a table of {}",
                 self.links.len(),
-                frames.len()
+                frame_count
             )));
         }
         Ok(())
@@ -487,17 +655,23 @@ impl EvictionRing {
     /// enters at the head unvisited, clean and unpinned, `S3-FIFO` sending it to the main FIFO
     /// when its ghost remembers `page`.
     pub fn admit(&mut self, frames: &FrameTable, frame_idx: u32, page: u64) -> Result<()> {
-        self.check(frames)?;
+        self.admit_with(&mut TableView(frames), frame_idx, page)
+    }
+
+    /// Pool-internal [`Self::admit`] over any [`FrameMetaView`].
+    pub(crate) fn admit_with(
+        &mut self,
+        frames: &mut impl FrameMetaView,
+        frame_idx: u32,
+        page: u64,
+    ) -> Result<()> {
+        self.check_view(frames.frame_count())?;
         if self.link(frame_idx)?.queue != Queue::Free {
             return Err(LimboError::InvalidArgument(format!(
                 "eviction ring: frame {frame_idx} already holds a page"
             )));
         }
-        let meta = frames.meta(frame_idx)?;
-        meta.visited.store(false, Ordering::Relaxed);
-        meta.freq.store(0, Ordering::Relaxed);
-        meta.dirty.store(false, Ordering::Release);
-        meta.release_claim();
+        frames.reset_on_admit(frame_idx)?;
         self.link_mut(frame_idx)?.page = page;
         let queue = match self.policy {
             EvictionPolicy::Sieve => Queue::Sieve,
@@ -507,13 +681,58 @@ impl EvictionRing {
         self.push_head(queue, frame_idx)
     }
 
+    /// Removes `frame_idx` from whichever queue holds it (for external reclamation or after a
+    /// dirty write-back kick), advancing `SIEVE`'s hand when needed and optionally remembering a
+    /// small-FIFO page in the ghost. Returns `None` if the frame is already free.
+    pub(crate) fn remove(&mut self, frame_idx: u32, remember_ghost: bool) -> Result<Option<u64>> {
+        let Some(link) = usize::try_from(frame_idx)
+            .ok()
+            .and_then(|at| self.links.get(at))
+            .copied()
+        else {
+            return Ok(None);
+        };
+        if link.queue == Queue::Free {
+            return Ok(None);
+        }
+        if self.hand == Some(frame_idx) {
+            self.hand = self
+                .sieve_next(frame_idx)?
+                .filter(|next| *next != frame_idx);
+        }
+        self.unlink(frame_idx)?;
+        if remember_ghost && link.queue == Queue::Small {
+            self.ghost.remember(link.page);
+        }
+        Ok(Some(link.page))
+    }
+
+    /// Completes eviction of a dirty frame returned by [`EvictDecision::KickDirtyWriteback`]
+    /// once its caller has written it back clean.
+    pub(crate) fn remove_kicked(&mut self, frame_idx: u32) -> Result<Option<u64>> {
+        let removed = self.remove(frame_idx, true)?;
+        if removed.is_some() {
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+        }
+        Ok(removed)
+    }
+
     /// Switches the policy in place, keeping every resident frame: `SIEVE`'s queue becomes the
     /// main FIFO in the same order, and `S3-FIFO`'s main then small FIFOs become `SIEVE`'s queue.
     /// Each frame's history is carried into the new policy's terms and the old policy's state
     /// cleared: `SIEVE` never lowers a frequency and `S3-FIFO` never clears a visited bit, so
     /// either left as it was would count hits the hand already passed.
     pub fn switch_policy(&mut self, frames: &FrameTable, policy: EvictionPolicy) -> Result<()> {
-        self.check(frames)?;
+        self.switch_policy_with(&mut TableView(frames), policy)
+    }
+
+    /// Pool-internal [`Self::switch_policy`] over any [`FrameMetaView`].
+    pub(crate) fn switch_policy_with(
+        &mut self,
+        frames: &mut impl FrameMetaView,
+        policy: EvictionPolicy,
+    ) -> Result<()> {
+        self.check_view(frames.frame_count())?;
         let moves: &[(Queue, Queue)] = match (self.policy, policy) {
             (EvictionPolicy::Sieve, EvictionPolicy::Sieve)
             | (EvictionPolicy::S3Fifo, EvictionPolicy::S3Fifo) => return Ok(()),
@@ -533,19 +752,17 @@ impl EvictionRing {
                 left = left.saturating_sub(1);
             }
         }
-        for (link, meta) in self.links.iter().zip(frames.frames.iter()) {
+        for idx in 0..self.links.len() {
+            let Some(link) = self.links.get(idx) else {
+                continue;
+            };
             if link.queue == Queue::Free {
                 continue;
             }
+            let frame = u32::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?;
             match policy {
-                EvictionPolicy::Sieve => {
-                    let hit = meta.freq.swap(0, Ordering::Relaxed) > 0;
-                    meta.visited.store(hit, Ordering::Relaxed);
-                }
-                EvictionPolicy::S3Fifo => {
-                    let hit = meta.visited.swap(false, Ordering::Relaxed);
-                    meta.freq.store(u8::from(hit), Ordering::Relaxed);
-                }
+                EvictionPolicy::Sieve => frames.carry_to_sieve(frame)?,
+                EvictionPolicy::S3Fifo => frames.carry_to_s3fifo(frame)?,
             }
         }
         self.hand = None;
@@ -556,7 +773,12 @@ impl EvictionRing {
 
     /// Chooses a victim in at most twice as many steps as there are resident frames.
     pub fn evict(&mut self, frames: &FrameTable) -> Result<EvictDecision> {
-        self.check(frames)?;
+        self.evict_with(&mut TableView(frames))
+    }
+
+    /// Pool-internal [`Self::evict`] over any [`FrameMetaView`].
+    pub(crate) fn evict_with(&mut self, frames: &mut impl FrameMetaView) -> Result<EvictDecision> {
+        self.check_view(frames.frame_count())?;
         let mut steps = 0u64;
         let outcome = match self.policy {
             EvictionPolicy::Sieve => self.evict_sieve(frames, &mut steps),
@@ -582,7 +804,11 @@ impl EvictionRing {
         Ok(self.link(frame)?.newer.or(self.sieve.tail))
     }
 
-    fn evict_sieve(&mut self, frames: &FrameTable, steps: &mut u64) -> Result<EvictDecision> {
+    fn evict_sieve(
+        &mut self,
+        frames: &mut impl FrameMetaView,
+        steps: &mut u64,
+    ) -> Result<EvictDecision> {
         let resident = u64::from(self.sieve.len);
         let budget = resident.saturating_mul(2);
         let mut cursor = self.hand.or(self.sieve.tail);
@@ -593,22 +819,21 @@ impl EvictionRing {
             let forced = *steps >= resident;
             *steps = steps.saturating_add(1);
             let next = self.sieve_next(frame)?;
-            let meta = frames.meta(frame)?;
-            if meta.pinned() {
+            if frames.is_pinned(frame)? {
                 cursor = next;
                 continue;
             }
-            if !forced && meta.visited.load(Ordering::Relaxed) {
-                meta.visited.store(false, Ordering::Relaxed);
+            if !forced && frames.visited(frame)? {
+                frames.clear_visited(frame)?;
                 cursor = next;
                 continue;
             }
-            if !meta.try_claim() {
+            if !frames.try_claim(frame)? {
                 cursor = next;
                 continue;
             }
-            if meta.dirty.load(Ordering::Acquire) {
-                meta.release_claim();
+            if frames.is_dirty(frame)? {
+                frames.release_claim(frame)?;
                 self.hand = next;
                 return Ok(EvictDecision::KickDirtyWriteback { frame_idx: frame });
             }
@@ -625,7 +850,11 @@ impl EvictionRing {
     /// dirty, or pinned in a race with the claim) goes to its queue's head. It names the first
     /// dirty victim only when it found no clean one; failing both, the second pass takes the
     /// coldest frame no one pins.
-    fn evict_s3fifo(&mut self, frames: &FrameTable, steps: &mut u64) -> Result<EvictDecision> {
+    fn evict_s3fifo(
+        &mut self,
+        frames: &mut impl FrameMetaView,
+        steps: &mut u64,
+    ) -> Result<EvictDecision> {
         let resident = u64::from(self.small.len.saturating_add(self.main.len));
         let mut small_looks = self.small.len;
         let mut first_dirty = None;
@@ -644,17 +873,16 @@ impl EvictionRing {
             if from_small {
                 small_looks = small_looks.saturating_sub(1);
             }
-            let meta = frames.meta(frame)?;
-            if meta.pinned() {
+            if frames.is_pinned(frame)? {
                 self.requeue(queue, queue, frame)?;
                 continue;
             }
-            let freq = meta.freq.load(Ordering::Relaxed);
+            let freq = frames.freq(frame)?;
             if let Some(less) = freq.checked_sub(1) {
                 if from_small {
-                    meta.freq.store(0, Ordering::Relaxed);
+                    frames.set_freq(frame, 0)?;
                 } else {
-                    meta.freq.store(less, Ordering::Relaxed);
+                    frames.set_freq(frame, less)?;
                 }
                 self.requeue(queue, Queue::Main, frame)?;
                 continue;
@@ -679,7 +907,7 @@ impl EvictionRing {
     /// FIFO's head, in at most `resident` steps.
     fn evict_coldest(
         &mut self,
-        frames: &FrameTable,
+        frames: &mut impl FrameMetaView,
         steps: &mut u64,
         resident: u64,
     ) -> Result<EvictDecision> {
@@ -694,14 +922,10 @@ impl EvictionRing {
                 looked = looked.saturating_add(1);
                 *steps = steps.saturating_add(1);
                 cursor = self.link(frame)?.newer;
-                let meta = frames.meta(frame)?;
-                if meta.pinned() {
+                if frames.is_pinned(frame)? {
                     continue;
                 }
-                let rank = (
-                    meta.dirty.load(Ordering::Acquire),
-                    meta.freq.load(Ordering::Relaxed),
-                );
+                let rank = (frames.is_dirty(frame)?, frames.freq(frame)?);
                 if coldest.is_none_or(|(least, _, _)| rank < least) {
                     coldest = Some((rank, queue, frame));
                     if rank == (false, 0) {
@@ -722,13 +946,12 @@ impl EvictionRing {
 
     /// Claims `frame` and takes it out of `queue`, remembering a small-FIFO page in the ghost;
     /// a frame not taken stays where it is.
-    fn take(&mut self, frames: &FrameTable, queue: Queue, frame: u32) -> Result<Taken> {
-        let meta = frames.meta(frame)?;
-        if !meta.try_claim() {
+    fn take(&mut self, frames: &mut impl FrameMetaView, queue: Queue, frame: u32) -> Result<Taken> {
+        if !frames.try_claim(frame)? {
             return Ok(Taken::Pinned);
         }
-        if meta.dirty.load(Ordering::Acquire) {
-            meta.release_claim();
+        if frames.is_dirty(frame)? {
+            frames.release_claim(frame)?;
             return Ok(Taken::Dirty);
         }
         let page = self.link(frame)?.page;

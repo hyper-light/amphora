@@ -1,12 +1,18 @@
-//! Amphora: the versioned storage's files (Amphora's `docs/design/engine.md`, decisions 6 to 8),
-//! behind a seam: positional reads and writes, flushes, lengths and cuts of a database's files
-//! ([`File`]): its data file, its two checkpoint journals, and two redo files for each of its log's
-//! lanes. [`Files`] keeps them in a directory; [`Simulated`] keeps them in memory, its writes
-//! durable only once flushed, and can crash after any number of operations, keeping of each write
-//! since its file's last flush all of it, none of it, or a prefix of its sectors, as a power cut
-//! may (CLAUDE.md §9: a simulator beside the real thing). On Linux, `uring` (the engine's
-//! `io_uring` feature) writes and flushes a log's bytes in one submission.
+//! Amphora: the versioned storage's files (Amphora's `docs/design/engine.md`, decisions 6 to 8;
+//! `docs/CONCURRENCY_DESIGN_PT2.md` Item 6.2), behind a seam: positional reads and writes,
+//! flushes, lengths and cuts of a database's files ([`File`]): its data file, its two checkpoint
+//! journals, two redo files for each of its log's lanes, and its spill file.
+//!
+//! Both [`Files`] (on macOS `arm64`, Linux `io_uring`, Windows `CreateIoRing`+IOCP, and Posix
+//! fallback) and [`Simulated`] execute reads, writes, and linked write+sync barriers through
+//! [`super::io_ring::IoRingBackend`] registered slab banks with zero steady-state heap
+//! allocations and NVMe FDP [`WriteStreamHint`] stream tagging.
 
+use super::io_ring::{
+    self, BackendCapabilities, FaultStage, IoCompletion, IoRingBackend, IoRingConfig, IoRingError,
+    ProbeOverride, RegisteredSlice, SimulatedIoRing, WriteStreamHint,
+};
+use super::page::PAGE_SIZE;
 use crate::error::LimboError;
 use crate::sync::Mutex;
 use crate::Result;
@@ -35,7 +41,7 @@ const FIXED: usize = 3;
 
 impl File {
     /// Its place among `lanes` lanes' files; refused past them.
-    pub(super) fn index(self, lanes: usize) -> Result<usize> {
+    fn index(self, lanes: usize) -> Result<usize> {
         match self {
             File::Data => Ok(0),
             File::Journal => Ok(1),
@@ -57,12 +63,21 @@ impl File {
     }
 
     /// How many files `lanes` lanes make.
-    pub(super) fn count(lanes: usize) -> Result<usize> {
+    fn count(lanes: usize) -> Result<usize> {
         lanes
             .checked_mul(2)
             .and_then(|n| n.checked_add(FIXED))
             .and_then(|n| n.checked_add(1))
             .ok_or(LimboError::IntegerOverflow)
+    }
+
+    /// NVMe FDP placement hint for writes targeting this database file.
+    const fn stream_hint(self) -> WriteStreamHint {
+        match self {
+            File::Redo { .. } => WriteStreamHint::VirtualLogAppend,
+            File::Spill => WriteStreamHint::BufferSpill,
+            File::Data | File::Journal | File::JournalNext => WriteStreamHint::CheckpointImage,
+        }
     }
 }
 
@@ -117,8 +132,252 @@ pub trait Disk: Send + Sync {
     }
 }
 
-pub(super) fn io(what: &str, e: std::io::Error) -> LimboError {
+fn io(what: &str, e: std::io::Error) -> LimboError {
     LimboError::InternalError(format!("versioned storage: {what}: {e}"))
+}
+
+/// Minimum power-of-two ring depth for one synchronous linked write+sync submission plus one spare
+/// slot.
+const RING_QUEUE_DEPTH: u32 = 2;
+
+/// Registered slab bank state shared by [`Files`] channels and [`Simulated`] for zero-allocation
+/// steady-state reads, writes, and linked write+sync barriers through [`IoRingBackend`].
+struct RingSlot {
+    bank_idx: u16,
+    bank_len: usize,
+    next_token: u32,
+}
+
+impl RingSlot {
+    const fn new(bank_idx: u16, bank_len: usize) -> Self {
+        Self {
+            bank_idx,
+            bank_len,
+            next_token: 1,
+        }
+    }
+
+    fn next_token(&mut self) -> u32 {
+        let tok = self.next_token;
+        self.next_token = tok.wrapping_add(1).max(1);
+        tok
+    }
+
+    fn await_one<B: IoRingBackend + ?Sized>(
+        backend: &mut B,
+        expected_token: u32,
+    ) -> Result<IoCompletion> {
+        let mut out = [IoCompletion::ok(0, 0); 1];
+        let n = backend.flush_and_wait(1, &mut out)?;
+        if n != 1 {
+            return Err(LimboError::InternalError(format!(
+                "versioned storage: io_ring returned {n} completions, expected 1"
+            )));
+        }
+        let Some(comp) = out.first().copied() else {
+            return Err(LimboError::InternalError(
+                "versioned storage: missing io_ring completion".into(),
+            ));
+        };
+        if comp.token != expected_token {
+            return Err(LimboError::InternalError(format!(
+                "versioned storage: io_ring completion token mismatch ({} != {expected_token})",
+                comp.token
+            )));
+        }
+        if let Some(err) = comp.err {
+            return Err(LimboError::from(err));
+        }
+        Ok(comp)
+    }
+
+    fn read_at<B: IoRingBackend + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        file_idx: u16,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let chunk_cap = self.bank_len.max(1);
+        let mut done = 0usize;
+        while done < buf.len() {
+            let step = buf.len().saturating_sub(done).min(chunk_cap);
+            let len_u32 = u32::try_from(step).map_err(|_| LimboError::IntegerOverflow)?;
+            let at = offset
+                .checked_add(u64::try_from(done).map_err(|_| LimboError::IntegerOverflow)?)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let token = self.next_token();
+            backend.submit_read(
+                token,
+                at,
+                RegisteredSlice {
+                    file_idx,
+                    buf_idx: self.bank_idx,
+                    buf_offset: 0,
+                    len: len_u32,
+                },
+            )?;
+            let comp = Self::await_one(backend, token)?;
+            let got = usize::try_from(comp.bytes)
+                .map_err(|_| LimboError::IntegerOverflow)?
+                .min(step);
+            if got == 0 {
+                break;
+            }
+            let end = done.checked_add(got).ok_or(LimboError::IntegerOverflow)?;
+            let dst = buf.get_mut(done..end).ok_or(LimboError::IntegerOverflow)?;
+            backend
+                .slab_registry()
+                .read_bytes(self.bank_idx, 0, dst)
+                .map_err(LimboError::from)?;
+            done = end;
+            if got < step {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_at<B: IoRingBackend + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        file_idx: u16,
+        offset: u64,
+        data: &[u8],
+        hint: WriteStreamHint,
+        sync: bool,
+    ) -> Result<()> {
+        if data.is_empty() {
+            if !sync {
+                return Ok(());
+            }
+            let token = self.next_token();
+            backend.submit_write_and_sync(
+                token,
+                offset,
+                RegisteredSlice {
+                    file_idx,
+                    buf_idx: self.bank_idx,
+                    buf_offset: 0,
+                    len: 0,
+                },
+                hint,
+                true,
+            )?;
+            let _ = Self::await_one(backend, token)?;
+            return Ok(());
+        }
+
+        let chunk_cap = self.bank_len.max(1);
+        let mut done = 0usize;
+        while done < data.len() {
+            let remaining = data.len().saturating_sub(done);
+            let step = remaining.min(chunk_cap);
+            let is_last = step == remaining;
+            let end = done.checked_add(step).ok_or(LimboError::IntegerOverflow)?;
+            let chunk = data.get(done..end).ok_or(LimboError::IntegerOverflow)?;
+            backend
+                .slab_registry()
+                .write_bytes(self.bank_idx, 0, chunk)
+                .map_err(LimboError::from)?;
+            let len_u32 = u32::try_from(step).map_err(|_| LimboError::IntegerOverflow)?;
+            let at = offset
+                .checked_add(u64::try_from(done).map_err(|_| LimboError::IntegerOverflow)?)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let token = self.next_token();
+            backend.submit_write_and_sync(
+                token,
+                at,
+                RegisteredSlice {
+                    file_idx,
+                    buf_idx: self.bank_idx,
+                    buf_offset: 0,
+                    len: len_u32,
+                },
+                hint,
+                sync && is_last,
+            )?;
+            let comp = Self::await_one(backend, token)?;
+            let wrote = usize::try_from(comp.bytes)
+                .map_err(|_| LimboError::IntegerOverflow)?
+                .min(step);
+            if wrote == 0 {
+                return Err(LimboError::from(IoRingError::WriteZero));
+            }
+            done = done.checked_add(wrote).ok_or(LimboError::IntegerOverflow)?;
+        }
+        Ok(())
+    }
+}
+
+/// One registered-buffer [`IoRingBackend`] channel guarding a disjoint subset of database files
+/// so parallel redo lanes never serialize on each other or on checkpoint/spill I/O.
+struct RingChannel {
+    backend: Box<dyn IoRingBackend>,
+    slot: RingSlot,
+}
+
+impl RingChannel {
+    fn open(files: Vec<std::fs::File>, probe: ProbeOverride) -> Result<Self> {
+        let max_files = u16::try_from(files.len()).map_err(|_| LimboError::IntegerOverflow)?;
+        let config = IoRingConfig::for_host(RING_QUEUE_DEPTH, 1, max_files)?;
+        let bank_len = config.alignment_bytes.max(PAGE_SIZE);
+        let mut backend = io_ring::open_backend_with_probe(files, config, None, probe)?;
+        let bank_idx = backend.register_slab_bank(bank_len)?;
+        Ok(Self {
+            backend,
+            slot: RingSlot::new(bank_idx, bank_len),
+        })
+    }
+
+    fn file(&self, local_idx: u16) -> Result<&std::fs::File> {
+        self.backend
+            .registered_file(local_idx)
+            .ok_or_else(|| LimboError::InternalError("versioned storage: a missing file".into()))
+    }
+}
+
+/// Per-lane redo ring channel opened lazily on first active I/O so unused lanes hold zero file
+/// descriptors, zero kernel ring descriptors, and zero worker threads on high-core-count hosts.
+enum LaneChannel {
+    Unopened {
+        dir: std::path::PathBuf,
+        lane: usize,
+        probe: ProbeOverride,
+    },
+    Active(RingChannel),
+}
+
+impl LaneChannel {
+    fn turn_path(dir: &std::path::Path, lane: usize, turn: usize) -> std::path::PathBuf {
+        dir.join(redo_name(lane, turn))
+    }
+
+    fn unopened_len(dir: &std::path::Path, lane: usize, turn: usize) -> Result<Option<u64>> {
+        match std::fs::metadata(Self::turn_path(dir, lane, turn)) {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io("a length", e)),
+        }
+    }
+
+    fn ensure_active(&mut self) -> Result<&mut RingChannel> {
+        if let Self::Unopened { dir, lane, probe } = self {
+            let f0 = io_ring::open_ring_file(&Self::turn_path(dir, *lane, 0), true)?;
+            let f1 = io_ring::open_ring_file(&Self::turn_path(dir, *lane, 1), true)?;
+            let ch = RingChannel::open(vec![f0, f1], *probe)?;
+            *self = Self::Active(ch);
+        }
+        match self {
+            Self::Active(ch) => Ok(ch),
+            Self::Unopened { .. } => Err(LimboError::InternalError(
+                "versioned storage: redo ring channel failed to activate".into(),
+            )),
+        }
+    }
 }
 
 /// A redo file's name in a directory.
@@ -136,9 +395,12 @@ fn lane_of(name: &str) -> Option<usize> {
 }
 
 /// The files in a directory: `data`, `journal`, `journal-next`, each lane's `redo-<lane>-0`
-/// and `redo-<lane>-1`, and `spill`.
+/// and `redo-<lane>-1`, and `spill`, executing reads, writes, and linked flushes through
+/// registered-buffer [`IoRingBackend`] channels with zero duplicate file descriptors.
 pub struct Files {
-    files: Vec<std::fs::File>,
+    base_ring: Mutex<RingChannel>,
+    lane_rings: Vec<Mutex<LaneChannel>>,
+    caps: BackendCapabilities,
     lanes: usize,
 }
 
@@ -146,6 +408,16 @@ impl Files {
     /// Opens (creating) the files in `dir`, with `lanes` lanes, or as many as it already holds if
     /// more: a lane's records are never left unread.
     pub fn open(dir: &std::path::Path, lanes: usize) -> Result<Self> {
+        Self::open_with_probe(dir, lanes, ProbeOverride::Auto)
+    }
+
+    /// Opens the files in `dir` with an explicit [`ProbeOverride`] so callers and tests (`S6.2.1`)
+    /// can verify automatic fallback transitions deterministically on any host.
+    pub fn open_with_probe(
+        dir: &std::path::Path,
+        lanes: usize,
+        probe: ProbeOverride,
+    ) -> Result<Self> {
         check_lanes(lanes)?;
         let mut held = lanes;
         for entry in std::fs::read_dir(dir).map_err(|e| io("a directory", e))? {
@@ -154,47 +426,71 @@ impl Files {
                 held = held.max(lane.checked_add(1).ok_or(LimboError::IntegerOverflow)?);
             }
         }
-        let open = |name: &str| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dir.join(name))
-                .map_err(|e| io(name, e))
-        };
-        let mut files = Vec::with_capacity(File::count(held)?);
-        for name in ["data", "journal", "journal-next"] {
-            files.push(open(name)?);
+        let open = |name: &str| io_ring::open_ring_file(&dir.join(name), true);
+
+        let mut base_files = Vec::with_capacity(FIXED.saturating_add(1));
+        for name in ["data", "journal", "journal-next", "spill"] {
+            base_files.push(open(name)?);
         }
+
+        let dir_buf = dir.to_path_buf();
+        let mut lane_rings = Vec::with_capacity(held);
         for lane in 0..held {
-            for turn in 0..2 {
-                files.push(open(&redo_name(lane, turn))?);
-            }
+            lane_rings.push(Mutex::new(LaneChannel::Unopened {
+                dir: dir_buf.clone(),
+                lane,
+                probe,
+            }));
         }
-        files.push(open("spill")?);
-        Ok(Self { files, lanes: held })
+
+        let base_channel = RingChannel::open(base_files, probe)?;
+        let caps = base_channel.backend.capabilities();
+        Ok(Self {
+            base_ring: Mutex::new(base_channel),
+            lane_rings,
+            caps,
+            lanes: held,
+        })
     }
 
-    pub(super) fn file(&self, file: File) -> Result<&std::fs::File> {
-        self.files
-            .get(file.index(self.lanes)?)
-            .ok_or_else(|| LimboError::InternalError("versioned storage: a missing file".into()))
+    /// Capabilities and typed fallback status probed when opening the underlying [`IoRingBackend`].
+    #[must_use]
+    pub const fn capabilities(&self) -> BackendCapabilities {
+        self.caps
     }
-}
-#[cfg(unix)]
-fn pread(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-    let mut done = 0usize;
-    while done < buf.len() {
-        let at = offset.saturating_add(u64::try_from(done).unwrap_or(u64::MAX));
-        let rest = buf.get_mut(done..).unwrap_or_default();
-        match f.read_at(rest, at)? {
-            0 => break,
-            n => done = done.saturating_add(n),
+
+    fn lane_ring(&self, lane: usize, turn: usize) -> Result<(&Mutex<LaneChannel>, u16)> {
+        if lane >= self.lanes || turn >= 2 {
+            return Err(LimboError::InternalError(format!(
+                "versioned storage: no redo lane {lane} among {}",
+                self.lanes
+            )));
+        }
+        let mu = self.lane_rings.get(lane).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: a missing redo ring".into())
+        })?;
+        let local = u16::try_from(turn).map_err(|_| LimboError::IntegerOverflow)?;
+        Ok((mu, local))
+    }
+
+    fn with_active_ring<T>(
+        &self,
+        file: File,
+        f: impl FnOnce(&mut RingChannel, u16) -> Result<T>,
+    ) -> Result<T> {
+        match file {
+            File::Data => f(&mut self.base_ring.lock(), 0),
+            File::Journal => f(&mut self.base_ring.lock(), 1),
+            File::JournalNext => f(&mut self.base_ring.lock(), 2),
+            File::Spill => f(&mut self.base_ring.lock(), 3),
+            File::Redo { lane, turn } => {
+                let (mu, local) = self.lane_ring(lane, turn)?;
+                let mut guard = mu.lock();
+                let ch = guard.ensure_active()?;
+                f(ch, local)
+            }
         }
     }
-    Ok(done)
 }
 
 /// `bufs` read back to back from `offset` with `preadv`: one call, again for what a call left
@@ -244,69 +540,39 @@ fn preadv(f: &std::fs::File, offset: u64, bufs: &mut [&mut [u8]]) -> std::io::Re
     Ok(done)
 }
 
-#[cfg(unix)]
-fn pwrite(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    f.write_all_at(data, offset)
-}
-
-#[cfg(windows)]
-fn pread(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::os::windows::fs::FileExt;
-    let mut done = 0usize;
-    while done < buf.len() {
-        let at = offset.saturating_add(u64::try_from(done).unwrap_or(u64::MAX));
-        let rest = buf.get_mut(done..).unwrap_or_default();
-        match f.seek_read(rest, at)? {
-            0 => break,
-            n => done = done.saturating_add(n),
-        }
-    }
-    Ok(done)
-}
-
-#[cfg(windows)]
-fn pwrite(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    let mut done = 0usize;
-    while done < data.len() {
-        let at = offset.saturating_add(u64::try_from(done).unwrap_or(u64::MAX));
-        let rest = data.get(done..).unwrap_or_default();
-        match f.seek_write(rest, at)? {
-            0 => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
-            n => done = done.saturating_add(n),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn pread(_: &std::fs::File, _: u64, _: &mut [u8]) -> std::io::Result<usize> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "positional reads on this platform",
-    ))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn pwrite(_: &std::fs::File, _: u64, _: &[u8]) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "positional writes on this platform",
-    ))
-}
-
 impl Disk for Files {
     fn lanes(&self) -> usize {
         self.lanes
     }
 
     fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        pread(self.file(file)?, offset, buf).map_err(|e| io("a read", e))
+        if let File::Redo { lane, turn } = file {
+            let (mu, local) = self.lane_ring(lane, turn)?;
+            let mut guard = mu.lock();
+            if let LaneChannel::Unopened { dir, .. } = &*guard {
+                if LaneChannel::unopened_len(dir, lane, turn)?.unwrap_or(0) == 0 {
+                    return Ok(0);
+                }
+            }
+            let ch = guard.ensure_active()?;
+            return ch.slot.read_at(&mut *ch.backend, local, offset, buf);
+        }
+        self.with_active_ring(file, |ch, local_idx| {
+            ch.slot.read_at(&mut *ch.backend, local_idx, offset, buf)
+        })
     }
 
     fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
-        pwrite(self.file(file)?, offset, data).map_err(|e| io("a write", e))
+        self.with_active_ring(file, |ch, local_idx| {
+            ch.slot.write_at(
+                &mut *ch.backend,
+                local_idx,
+                offset,
+                data,
+                file.stream_hint(),
+                false,
+            )
+        })
     }
 
     fn reads_runs(&self) -> bool {
@@ -316,89 +582,159 @@ impl Disk for Files {
     /// One `preadv` (Unix): the kernel scatters the run into the buffers.
     #[cfg(unix)]
     fn read_run(&self, file: File, offset: u64, bufs: &mut [&mut [u8]]) -> Result<usize> {
-        preadv(self.file(file)?, offset, bufs).map_err(|e| io("a read of a run", e))
+        if let File::Redo { lane, turn } = file {
+            let (mu, local) = self.lane_ring(lane, turn)?;
+            let mut guard = mu.lock();
+            if let LaneChannel::Unopened { dir, .. } = &*guard {
+                if LaneChannel::unopened_len(dir, lane, turn)?.unwrap_or(0) == 0 {
+                    return Ok(0);
+                }
+            }
+            let ch = guard.ensure_active()?;
+            return preadv(ch.file(local)?, offset, bufs).map_err(|e| io("a read of a run", e));
+        }
+        self.with_active_ring(file, |ch, local_idx| {
+            preadv(ch.file(local_idx)?, offset, bufs).map_err(|e| io("a read of a run", e))
+        })
     }
 
     fn sync(&self, file: File) -> Result<()> {
-        self.file(file)?.sync_data().map_err(|e| io("a flush", e))
+        if let File::Redo { lane, turn } = file {
+            let (mu, local) = self.lane_ring(lane, turn)?;
+            let mut guard = mu.lock();
+            if let LaneChannel::Unopened { dir, .. } = &*guard {
+                if LaneChannel::unopened_len(dir, lane, turn)?.is_none() {
+                    return Ok(());
+                }
+            }
+            let ch = guard.ensure_active()?;
+            return ch
+                .slot
+                .write_at(&mut *ch.backend, local, 0, &[], file.stream_hint(), true);
+        }
+        self.with_active_ring(file, |ch, local_idx| {
+            ch.slot.write_at(
+                &mut *ch.backend,
+                local_idx,
+                0,
+                &[],
+                file.stream_hint(),
+                true,
+            )
+        })
+    }
+
+    fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+        self.with_active_ring(file, |ch, local_idx| {
+            ch.slot.write_at(
+                &mut *ch.backend,
+                local_idx,
+                offset,
+                data,
+                file.stream_hint(),
+                true,
+            )
+        })
     }
 
     fn len(&self, file: File) -> Result<u64> {
-        Ok(self
-            .file(file)?
-            .metadata()
-            .map_err(|e| io("a length", e))?
-            .len())
+        if let File::Redo { lane, turn } = file {
+            let (mu, local) = self.lane_ring(lane, turn)?;
+            let guard = mu.lock();
+            return match &*guard {
+                LaneChannel::Unopened { dir, .. } => {
+                    Ok(LaneChannel::unopened_len(dir, lane, turn)?.unwrap_or(0))
+                }
+                LaneChannel::Active(ch) => Ok(ch
+                    .file(local)?
+                    .metadata()
+                    .map_err(|e| io("a length", e))?
+                    .len()),
+            };
+        }
+        self.with_active_ring(file, |ch, local_idx| {
+            Ok(ch
+                .file(local_idx)?
+                .metadata()
+                .map_err(|e| io("a length", e))?
+                .len())
+        })
     }
 
     fn truncate(&self, file: File, len: u64) -> Result<()> {
-        self.file(file)?.set_len(len).map_err(|e| io("a cut", e))
+        if let File::Redo { lane, turn } = file {
+            let (mu, local) = self.lane_ring(lane, turn)?;
+            let mut guard = mu.lock();
+            if let LaneChannel::Unopened { dir, .. } = &*guard {
+                if len == 0 && LaneChannel::unopened_len(dir, lane, turn)?.unwrap_or(0) == 0 {
+                    return Ok(());
+                }
+            }
+            let ch = guard.ensure_active()?;
+            return ch.file(local)?.set_len(len).map_err(|e| io("a cut", e));
+        }
+        self.with_active_ring(file, |ch, local_idx| {
+            ch.file(local_idx)?.set_len(len).map_err(|e| io("a cut", e))
+        })
     }
 }
 
 /// Bytes a simulated power cut keeps or loses together.
-const SECTOR: usize = 512;
-
-/// A simulated file: what is durable, what reads see now, and the writes since the last flush.
-#[derive(Clone, Default)]
-struct SimFile {
-    durable: Vec<u8>,
-    now: Vec<u8>,
-    pending: Vec<Pending>,
-}
-
-/// A write or cut since a file's last flush.
-#[derive(Clone)]
-enum Pending {
-    Write(u64, Vec<u8>),
-    Cut(u64),
-}
-
-fn put(bytes: &mut Vec<u8>, offset: u64, data: &[u8]) -> Result<()> {
-    let start = usize::try_from(offset).map_err(|_| LimboError::IntegerOverflow)?;
-    let end = start
-        .checked_add(data.len())
-        .ok_or(LimboError::IntegerOverflow)?;
-    if bytes.len() < end {
-        bytes.resize(end, 0);
-    }
-    bytes
-        .get_mut(start..end)
-        .ok_or(LimboError::IntegerOverflow)?
-        .copy_from_slice(data);
-    Ok(())
-}
+#[cfg(test)]
+const SECTOR: usize = io_ring::LOGICAL_SECTOR_BYTES;
 
 struct SimState {
-    files: Vec<SimFile>,
+    ring: SimulatedIoRing,
+    slot: RingSlot,
     /// Operations left before the simulated crash (None: never).
     budget: Option<u64>,
     crashed: bool,
-    seed: u64,
     /// Operations done, crashed or not.
     done: u64,
 }
 
-/// The files in memory, for tests: durable once flushed, crashing on demand.
+/// The files in memory, for tests: durable once flushed, crashing on demand, backed by
+/// [`SimulatedIoRing`] with registered slabs, NVMe FDP stream telemetry, and lifecycle fault
+/// injection.
 pub struct Simulated {
     state: Mutex<SimState>,
+    caps: BackendCapabilities,
     lanes: usize,
 }
 
 impl Simulated {
     /// Empty files for a log of `lanes` lanes; a power cut's losses drawn from `seed`.
     pub fn new(seed: u64, lanes: usize) -> Result<Self> {
+        Self::new_with_probe(seed, lanes, ProbeOverride::Auto)
+    }
+
+    /// Empty simulated files with an explicit [`ProbeOverride`] (`S6.2.1`).
+    pub fn new_with_probe(seed: u64, lanes: usize, probe: ProbeOverride) -> Result<Self> {
         check_lanes(lanes)?;
+        let file_count =
+            u16::try_from(File::count(lanes)?).map_err(|_| LimboError::IntegerOverflow)?;
+        let config = IoRingConfig::for_host(RING_QUEUE_DEPTH, 1, file_count)?.with_fdp_hints(true);
+        let bank_len = config.alignment_bytes.max(PAGE_SIZE);
+        let mut ring = SimulatedIoRing::open_with_probe(file_count, config, seed, None, probe)?;
+        let bank_idx = ring.register_slab_bank(bank_len)?;
+        let caps = ring.capabilities();
         Ok(Self {
             state: Mutex::new(SimState {
-                files: vec![SimFile::default(); File::count(lanes)?],
+                ring,
+                slot: RingSlot::new(bank_idx, bank_len),
                 budget: None,
                 crashed: false,
-                seed: seed | 1,
                 done: 0,
             }),
+            caps,
             lanes,
         })
+    }
+
+    /// Capabilities and typed fallback status reported by the backing [`SimulatedIoRing`].
+    #[must_use]
+    pub const fn capabilities(&self) -> BackendCapabilities {
+        self.caps
     }
 
     /// The operations asked of it so far: a workload's count, to crash it at each.
@@ -411,60 +747,45 @@ impl Simulated {
         self.state.lock().budget = Some(ops);
     }
 
+    /// Arms a deterministic [`SimulatedIoRing`] lifecycle fault after `ops` operations at `stage`.
+    pub fn inject_fault_after(&self, ops: u64, stage: FaultStage) {
+        self.state.lock().ring.inject_fault_after(ops, stage);
+    }
+
+    /// Disarms any pending [`SimulatedIoRing`] fault trigger.
+    pub fn clear_fault(&self) {
+        self.state.lock().ring.clear_fault();
+    }
+
+    /// Number of writes tagged with NVMe FDP placement hint `hint`.
+    pub fn stream_write_count(&self, hint: WriteStreamHint) -> u64 {
+        self.state.lock().ring.stream_write_count(hint)
+    }
+
+    /// Total durability sync barriers executed by the backing [`SimulatedIoRing`].
+    pub fn sync_count(&self) -> u64 {
+        self.state.lock().ring.sync_count()
+    }
+
+    /// Total partial-sector torn writes injected across power cuts and `WriteBeforeSync` faults.
+    pub fn torn_write_count(&self) -> u64 {
+        self.state.lock().ring.torn_write_count()
+    }
+
     /// A new process can use the disk again. The OS still holds every unflushed write.
     #[cfg(test)]
     pub(super) fn restart_process(&self) {
         let mut state = self.state.lock();
         state.budget = None;
         state.crashed = false;
+        state.ring.restart_process();
     }
 
     /// The power cut: each file back to what was flushed, plus, of each write since, all, none or
     /// a prefix of its sectors (cuts since are kept or not); operations work again.
     pub fn power_cut(&self) -> Result<()> {
         let mut s = self.state.lock();
-        let mut seed = s.seed;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for f in &mut s.files {
-            let mut image = f.durable.clone();
-            for p in &f.pending {
-                match p {
-                    Pending::Write(offset, data) => {
-                        let sectors = data.len().div_ceil(SECTOR);
-                        let kept = match next() % 3 {
-                            0 => 0,
-                            1 => sectors,
-                            _ => usize::try_from(
-                                next()
-                                    .checked_rem(
-                                        u64::try_from(sectors.saturating_add(1)).unwrap_or(1),
-                                    )
-                                    .unwrap_or(0),
-                            )
-                            .unwrap_or(0),
-                        };
-                        let bytes = kept.saturating_mul(SECTOR).min(data.len());
-                        put(&mut image, *offset, data.get(..bytes).unwrap_or_default())?;
-                    }
-                    Pending::Cut(len) => {
-                        if next().is_multiple_of(2) {
-                            image.truncate(
-                                usize::try_from(*len).map_err(|_| LimboError::IntegerOverflow)?,
-                            );
-                        }
-                    }
-                }
-            }
-            f.durable = image.clone();
-            f.now = image;
-            f.pending.clear();
-        }
-        s.seed = seed;
+        s.ring.power_cut()?;
         s.budget = None;
         s.crashed = false;
         Ok(())
@@ -489,10 +810,8 @@ impl Simulated {
         Ok(())
     }
 
-    fn file(s: &mut SimState, lanes: usize, file: File) -> Result<&mut SimFile> {
-        s.files
-            .get_mut(file.index(lanes)?)
-            .ok_or_else(|| LimboError::InternalError("versioned storage: a missing file".into()))
+    fn file_idx(lanes: usize, file: File) -> Result<u16> {
+        u16::try_from(file.index(lanes)?).map_err(|_| LimboError::IntegerOverflow)
     }
 }
 
@@ -504,14 +823,9 @@ impl Disk for Simulated {
     fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        let f = Self::file(&mut s, self.lanes, file)?;
-        let start = usize::try_from(offset).map_err(|_| LimboError::IntegerOverflow)?;
-        let have = f.now.get(start..).unwrap_or_default();
-        let n = have.len().min(buf.len());
-        buf.get_mut(..n)
-            .ok_or(LimboError::IntegerOverflow)?
-            .copy_from_slice(have.get(..n).unwrap_or_default());
-        Ok(n)
+        let idx = Self::file_idx(self.lanes, file)?;
+        let state = &mut *s;
+        state.slot.read_at(&mut state.ring, idx, offset, buf)
     }
 
     fn reads_runs(&self) -> bool {
@@ -522,18 +836,16 @@ impl Disk for Simulated {
     fn read_run(&self, file: File, offset: u64, bufs: &mut [&mut [u8]]) -> Result<usize> {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        let f = Self::file(&mut s, self.lanes, file)?;
-        let mut at = usize::try_from(offset).map_err(|_| LimboError::IntegerOverflow)?;
+        let idx = Self::file_idx(self.lanes, file)?;
+        let state = &mut *s;
         let mut done = 0usize;
         for buf in bufs.iter_mut() {
-            let have = f.now.get(at..).unwrap_or_default();
-            let n = have.len().min(buf.len());
-            buf.get_mut(..n)
-                .ok_or(LimboError::IntegerOverflow)?
-                .copy_from_slice(have.get(..n).unwrap_or_default());
-            done = done.saturating_add(n);
-            at = at.saturating_add(n);
-            if n < buf.len() {
+            let at = offset
+                .checked_add(u64::try_from(done).map_err(|_| LimboError::IntegerOverflow)?)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let got = state.slot.read_at(&mut state.ring, idx, at, buf)?;
+            done = done.checked_add(got).ok_or(LimboError::IntegerOverflow)?;
+            if got < buf.len() {
                 break;
             }
         }
@@ -543,36 +855,69 @@ impl Disk for Simulated {
     fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        let f = Self::file(&mut s, self.lanes, file)?;
-        put(&mut f.now, offset, data)?;
-        f.pending.push(Pending::Write(offset, data.to_vec()));
-        Ok(())
+        let idx = Self::file_idx(self.lanes, file)?;
+        let state = &mut *s;
+        state.slot.write_at(
+            &mut state.ring,
+            idx,
+            offset,
+            data,
+            file.stream_hint(),
+            false,
+        )
     }
 
     fn sync(&self, file: File) -> Result<()> {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        let f = Self::file(&mut s, self.lanes, file)?;
-        f.durable = f.now.clone();
-        f.pending.clear();
-        Ok(())
+        let idx = Self::file_idx(self.lanes, file)?;
+        let state = &mut *s;
+        state
+            .slot
+            .write_at(&mut state.ring, idx, 0, &[], file.stream_hint(), true)
+    }
+
+    fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+        let mut s = self.state.lock();
+        let idx = Self::file_idx(self.lanes, file)?;
+        let hint = file.stream_hint();
+        if s.budget.is_some() {
+            // Preserve the exact write-vs-sync crash boundary when an operation budget is armed.
+            Self::spend(&mut s)?;
+            let state = &mut *s;
+            state
+                .slot
+                .write_at(&mut state.ring, idx, offset, data, hint, false)?;
+            Self::spend(&mut s)?;
+            let state = &mut *s;
+            return state
+                .slot
+                .write_at(&mut state.ring, idx, offset, &[], hint, true);
+        }
+        s.done = s.done.saturating_add(2);
+        if s.crashed {
+            return Err(LimboError::InternalError(
+                "versioned storage: the simulated disk crashed".into(),
+            ));
+        }
+        let state = &mut *s;
+        state
+            .slot
+            .write_at(&mut state.ring, idx, offset, data, hint, true)
     }
 
     fn len(&self, file: File) -> Result<u64> {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        let f = Self::file(&mut s, self.lanes, file)?;
-        u64::try_from(f.now.len()).map_err(|_| LimboError::IntegerOverflow)
+        let idx = Self::file_idx(self.lanes, file)?;
+        s.ring.file_len(idx)
     }
 
     fn truncate(&self, file: File, len: u64) -> Result<()> {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        let f = Self::file(&mut s, self.lanes, file)?;
-        f.now
-            .truncate(usize::try_from(len).map_err(|_| LimboError::IntegerOverflow)?);
-        f.pending.push(Pending::Cut(len));
-        Ok(())
+        let idx = Self::file_idx(self.lanes, file)?;
+        s.ring.truncate_file(idx, len)
     }
 }
 
