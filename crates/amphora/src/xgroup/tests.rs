@@ -1544,3 +1544,142 @@ fn t_t1_9_r30_a_recovered_transaction_resolves_at_its_one_stamp() {
     assert_eq!(stamps(&mut groups), vec![at; 3]);
     assert!(groups.iter().all(|g| g.held().is_empty()));
 }
+
+/// T-T1.10.1 (recovery by anchor, flat in group count): a new incarnation told what the old one
+/// left recovers it in that transaction's groups alone. Do: 16 and then 4,096 groups in memory,
+/// both protocols; a transaction writing a key in groups 3, 5 and 9 (anchored at 3) whose every
+/// lock lands (under Parallel Commits with the anchor's staging record) but whose coordinator
+/// crashes before any reply; a new incarnation started knowing it. Expect: the very same steps at
+/// both sizes, each to the registry or to groups 3, 5 and 9; the transaction finished, recovered,
+/// committed under Parallel Commits (every lock was in place with its staging record) and aborted
+/// under two-phase commit (never decided), its values present or absent alike in all three
+/// groups, no lock left anywhere, and the incarnation ready. A transaction left by another
+/// coordinator, or naming a group that isn't one, is refused before anything is sent.
+#[test]
+fn t_t1_10_1_a_new_incarnation_told_what_was_left_recovers_it_in_its_groups_alone() {
+    use std::collections::VecDeque;
+    let route = |key: &[u8]| key.first().map_or(0, |g| GroupId::from(*g));
+    let written = [3u8, 5, 9];
+    for protocol in [Protocol::TwoPhase, Protocol::Parallel] {
+        let mut steps_at = Vec::new();
+        for count in [16u32, 4_096] {
+            let config = Config {
+                id: 7,
+                protocol,
+                registry: 0,
+                groups: (0..count).collect(),
+                in_flight: 1,
+            };
+            let mut groups: Vec<Memory> = (0..count).map(|_| Memory::default()).collect();
+            let (mut old, first) = Coordinator::start_knowing(config.clone(), Vec::new()).unwrap();
+            let mut queue: VecDeque<Event> = first.into();
+            let mut left = Vec::new();
+            while let Some(event) = queue.pop_front() {
+                match event {
+                    Event::Send(send) => {
+                        let at = usize::try_from(send.group).unwrap();
+                        let reply = apply(send.group, &mut groups[at], &send.envelope).unwrap();
+                        if !matches!(send.envelope.step, Step::Lock { .. }) {
+                            queue.extend(old.reply(send.id, Ok(reply), None).unwrap());
+                        }
+                    }
+                    Event::Ready => {
+                        let txn = Txn {
+                            reads: Vec::new(),
+                            writes: written
+                                .iter()
+                                .map(|&g| (vec![g], Some(vec![g, 1])))
+                                .collect(),
+                            conds: Vec::new(),
+                        };
+                        let (id, events) = old.begin(txn, route).unwrap();
+                        left.push(Left {
+                            txn: id,
+                            anchor: 3,
+                            groups: vec![3, 5, 9],
+                        });
+                        queue.extend(events);
+                    }
+                    other => panic!("{protocol:?}: the first incarnation heard {other:?}"),
+                }
+            }
+            drop(old);
+            let (mut new, first) = Coordinator::start_knowing(config, left).unwrap();
+            let mut queue: VecDeque<Event> = first.into();
+            let mut steps = Vec::new();
+            let mut finished = Vec::new();
+            let mut ready = false;
+            while let Some(event) = queue.pop_front() {
+                match event {
+                    Event::Send(send) => {
+                        let at = usize::try_from(send.group).unwrap();
+                        let reply = apply(send.group, &mut groups[at], &send.envelope).unwrap();
+                        steps.push((send.group, send.envelope.step));
+                        queue.extend(new.reply(send.id, Ok(reply), None).unwrap());
+                    }
+                    Event::Finished {
+                        outcome, recovered, ..
+                    } => finished.push((outcome, recovered)),
+                    Event::Ready => ready = true,
+                    other => panic!("{protocol:?}: the new incarnation heard {other:?}"),
+                }
+            }
+            assert!(ready && new.ready(), "{protocol:?} at {count}");
+            let committed = protocol == Protocol::Parallel;
+            let outcome = if committed {
+                Outcome::Committed
+            } else {
+                Outcome::Aborted
+            };
+            assert_eq!(finished, vec![(outcome, true)], "{protocol:?} at {count}");
+            for g in written {
+                let expected = committed.then(|| vec![g, 1]);
+                assert_eq!(
+                    groups[usize::from(g)].data().get(&vec![g]).cloned(),
+                    expected,
+                    "{protocol:?} at {count}: group {g}"
+                );
+            }
+            for (g, group) in groups.iter().enumerate() {
+                assert!(
+                    group.held().is_empty(),
+                    "{protocol:?} at {count}: group {g}"
+                );
+            }
+            let touched: BTreeSet<GroupId> = steps.iter().map(|(g, _)| *g).collect();
+            assert_eq!(
+                touched,
+                BTreeSet::from([0, 3, 5, 9]),
+                "{protocol:?} at {count}"
+            );
+            steps_at.push(steps);
+        }
+        assert_eq!(
+            steps_at[0], steps_at[1],
+            "{protocol:?}: flat in group count"
+        );
+    }
+    let config = Config {
+        id: 7,
+        protocol: Protocol::Parallel,
+        registry: 0,
+        groups: vec![0, 1],
+        in_flight: 1,
+    };
+    let other = Left {
+        txn: TxnId {
+            coordinator: 8,
+            epoch: 1,
+            seq: 0,
+        },
+        anchor: 1,
+        groups: vec![1],
+    };
+    assert!(Coordinator::start_knowing(config.clone(), vec![other]).is_err());
+    let outside = Left {
+        txn: txn(0),
+        anchor: 1,
+        groups: vec![1, 2],
+    };
+    assert!(Coordinator::start_knowing(config, vec![outside]).is_err());
+}

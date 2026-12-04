@@ -26,12 +26,27 @@ pub struct Config {
     pub protocol: Protocol,
     /// The group that hands out its incarnations.
     pub registry: GroupId,
-    /// Every group: a new incarnation looks in each for what the old one left.
+    /// Every group a key may route to. An incarnation begun by [`Coordinator::start`] looks in
+    /// each for what earlier ones left; one begun by [`Coordinator::start_knowing`] asks only the
+    /// groups it is told of.
     pub groups: Vec<GroupId>,
     /// The most transactions it runs at once; past it [`Coordinator::begin`] refuses `Full`. Its
     /// shell derives it from what each group admits ([`super::sql::Cluster`]).
     pub in_flight: usize,
 }
+
+/// A transaction an earlier incarnation left unfinished, as the coordinator's shell kept it from
+/// before its first step went out until it finished ([`Event::Finished`]): its anchor and every
+/// group its steps go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    pub txn: TxnId,
+    pub anchor: GroupId,
+    pub groups: Vec<GroupId>,
+}
+
+/// Transactions left unfinished, each with its anchor and the groups to resolve it in.
+type Found = BTreeMap<TxnId, (GroupId, BTreeSet<GroupId>)>;
 
 /// A transaction: keys it reads and keys it writes (`None` deletes). A key may be both: it is read
 /// as committed before the transaction and written by it.
@@ -161,10 +176,14 @@ struct Sent {
 }
 
 enum State {
-    Starting,
+    /// Waiting on the registry for its epoch, knowing what earlier incarnations left (from
+    /// [`Coordinator::start_knowing`]) or not, when it scans every group for it.
+    Starting {
+        known: Option<Found>,
+    },
     Scanning {
         waiting: BTreeSet<GroupId>,
-        found: BTreeMap<TxnId, (GroupId, BTreeSet<GroupId>)>,
+        found: Found,
     },
     Recovering,
     Running,
@@ -285,8 +304,48 @@ pub(super) fn validate(txn: &Txn) -> Result<(), Refusal> {
 }
 
 impl Coordinator {
-    /// A new incarnation: it asks the registry for its epoch, then recovers what earlier ones left.
+    /// A new incarnation: it asks the registry for its epoch, then looks in every group for what
+    /// earlier ones left and recovers it: recovery costs the cluster's group count.
     pub fn start(config: Config) -> Result<(Self, Vec<Event>), Refusal> {
+        Self::starting(config, None)
+    }
+
+    /// A new incarnation whose shell kept every transaction earlier ones began until it finished:
+    /// it asks the registry for its epoch, then recovers each of `left` by asking its anchor and
+    /// resolving it in its groups, and looks nowhere else. Recovery costs what was in flight, never
+    /// the cluster's group count; a step of an earlier incarnation lands only in its
+    /// transaction's groups, each fenced by the first recovery step it takes. Refused if one is
+    /// another coordinator's, names a group that isn't one, or names its transaction twice.
+    pub fn start_knowing(config: Config, left: Vec<Left>) -> Result<(Self, Vec<Event>), Refusal> {
+        let mut known = Found::new();
+        for Left {
+            txn,
+            anchor,
+            groups,
+        } in left
+        {
+            if txn.coordinator != config.id {
+                return Err(broken("a transaction left is another coordinator's"));
+            }
+            let groups: BTreeSet<GroupId> = groups.into_iter().collect();
+            if !groups.contains(&anchor) {
+                return Err(broken(
+                    "a transaction left has its anchor outside its groups",
+                ));
+            }
+            if let Some(group) = groups.iter().find(|g| !config.groups.contains(g)) {
+                return Err(broken(&format!(
+                    "a transaction left names group {group}, which isn't one"
+                )));
+            }
+            if known.insert(txn, (anchor, groups)).is_some() {
+                return Err(broken("a transaction is left twice"));
+            }
+        }
+        Self::starting(config, Some(known))
+    }
+
+    fn starting(config: Config, known: Option<Found>) -> Result<(Self, Vec<Event>), Refusal> {
         if !config.groups.contains(&config.registry) {
             return Err(broken("the registry is not among the groups"));
         }
@@ -296,7 +355,7 @@ impl Coordinator {
         let mut coordinator = Self {
             config,
             epoch: 0,
-            state: State::Starting,
+            state: State::Starting { known },
             next_seq: 0,
             runs: BTreeMap::new(),
             sent: BTreeMap::new(),
@@ -403,7 +462,7 @@ impl Coordinator {
                     "a newer incarnation of this coordinator took over".into(),
                 ));
             }
-            State::Starting | State::Scanning { .. } | State::Recovering => {
+            State::Starting { .. } | State::Scanning { .. } | State::Recovering => {
                 return Err(Refusal::Unavailable(
                     "the coordinator is recovering what its last incarnation left".into(),
                 ));
@@ -551,7 +610,17 @@ impl Coordinator {
         if epoch == 0 {
             return Err(broken("the registry answered incarnation 0"));
         }
+        let State::Starting { known } = &mut self.state else {
+            return Err(broken("the registry answered an incarnation already begun"));
+        };
+        let known = known.take();
         self.epoch = epoch;
+        if let Some(known) = known {
+            if known.keys().any(|txn| txn.epoch >= epoch) {
+                return Err(broken("a transaction left is not an earlier incarnation's"));
+            }
+            return self.recover(out, known);
+        }
         let groups = self.config.groups.clone();
         self.state = State::Scanning {
             waiting: groups.iter().copied().collect(),
@@ -605,6 +674,13 @@ impl Coordinator {
             State::Scanning { found, .. } => found,
             _ => BTreeMap::new(),
         };
+        self.recover(out, found)
+    }
+
+    /// Recovers each transaction left, asking its anchor first ([`Step::RecoverAt`]); ready once
+    /// none is left.
+    fn recover(&mut self, out: &mut Vec<Event>, found: Found) -> Result<(), Refusal> {
+        self.state = State::Recovering;
         for (txn, (anchor, groups)) in found {
             self.runs.insert(
                 txn,

@@ -19,7 +19,9 @@
 //!
 //! What makes a crash safe: every decision lives in a group. A coordinator's incarnation is an
 //! epoch the registry group hands out ([`Step::Begin`]); a new incarnation fences the old one in
-//! every group ([`Step::Scan`]) and finishes what it left ([`Step::Recover`], [`Step::Prevent`]).
+//! every group ([`Step::Scan`]) and finishes what it left ([`Step::Recover`], [`Step::Prevent`]),
+//! or, when its shell kept what the old one began ([`Left`]), fences and finishes it only in those
+//! transactions' groups ([`Coordinator::start_knowing`]).
 //! A group refuses a late step of a transaction it has finished (its done row) and of one below
 //! the coordinator's floor (the oldest transaction it still runs), which bounds the done rows.
 
@@ -33,7 +35,9 @@ pub mod detock_scc;
 pub mod lan;
 pub mod sql;
 
-pub use coordinator::{Answer, Config, Coordinator, Counts, Event, Lost, Protocol, Send, Txn, Why};
+pub use coordinator::{
+    Answer, Config, Coordinator, Counts, Event, Left, Lost, Protocol, Send, Txn, Why,
+};
 pub use sql::{Cluster, Member, Route};
 
 /// A group's number among the fixed groups a cluster has.

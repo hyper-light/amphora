@@ -18,7 +18,10 @@
 //!
 //! Waits close per transaction (the design's §5.1 Risk 5): a transaction needs only its own home
 //! regions' pieces and the earlier writers of its own keys, so a transaction homed in `{US, EU}`
-//! never waits on `AP`'s log, and a single-home one never waits on another region's.
+//! never waits on `AP`'s log, and a single-home one never waits on another region's. A piece late
+//! past its learned straggler deadline ([`DetockReplica::stragglers`]) is refused to its client as
+//! [`DetockError::Unavailable`] rather than left to hang, and new transactions homed in its region
+//! are refused before any log takes them ([`TxnMeta::admit`]).
 
 use std::collections::BTreeMap;
 
@@ -55,6 +58,10 @@ pub enum DetockError {
     /// The cycle breaker's scratch disagrees with its graph: a defect, refused rather than run.
     #[error("the cycle breaker's scratch fell out of step at node {node}")]
     OutOfStep { node: u32 },
+    /// The transaction waits on `regions`' pieces past their learned straggler deadline, or is
+    /// new and homed in such a region.
+    #[error("transaction {txn} waits on regions {regions:?} past their learned straggler deadline")]
+    Unavailable { txn: u64, regions: RegionSet },
 }
 
 /// A region's place among a cluster's regions, below [`RegionSet::CAPACITY`].
@@ -114,6 +121,16 @@ impl RegionSet {
     #[must_use]
     pub fn is_subset(self, of: Self) -> bool {
         self.0 & !of.0 == 0
+    }
+
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
     }
 
     #[must_use]
@@ -555,6 +572,20 @@ impl TxnMeta {
             txn_id: self.id,
         }
     }
+
+    /// Admits the transaction unless it is homed in a region `straggling` names
+    /// ([`DetockReplica::stragglers`]): refused before any log takes a piece of it, it holds
+    /// nothing anywhere. One homed only in reachable regions is admitted.
+    pub fn admit(&self, straggling: RegionSet) -> Result<(), DetockError> {
+        let blocked = self.homes.intersection(straggling);
+        if blocked.is_empty() {
+            return Ok(());
+        }
+        Err(DetockError::Unavailable {
+            txn: self.id,
+            regions: blocked,
+        })
+    }
 }
 
 /// A transaction's part in one home region's log: the keys it writes there.
@@ -746,6 +777,42 @@ impl DetockReplica {
     #[must_use]
     pub fn pending(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Refuses into `out`, at this replica's clock `now`, each pending transaction still missing
+    /// a piece past its learned straggler deadline: its opportunistic timestamp, by which every
+    /// home log has most likely taken the piece, plus the learned delay from that log to `here`
+    /// ([`Rfc6298OwdEstimator::learned_owd`], RFC 6298's mean + 4 × deviation). A log with no
+    /// sample to `here` sets no deadline. A refused transaction stays pending: a replica holding
+    /// every piece runs it, so dropping it here could split the replicas, and it runs here too
+    /// once the piece arrives. Returns the regions refused pieces wait on, for [`TxnMeta::admit`].
+    pub fn stragglers(
+        &self,
+        now: u64,
+        here: RegionIx,
+        owd: &Rfc6298OwdEstimator,
+        out: &mut Vec<DetockError>,
+    ) -> RegionSet {
+        out.clear();
+        let mut straggling = RegionSet::default();
+        for (&txn, pending) in &self.pending {
+            let late = pending
+                .meta
+                .homes
+                .iter()
+                .filter(|&log| !pending.arrived.contains(log))
+                .filter(|&log| {
+                    owd.learned_owd(log, here)
+                        .and_then(|delay| pending.meta.opportunistic_ts.checked_add(delay))
+                        .is_some_and(|deadline| now > deadline)
+                })
+                .fold(RegionSet::default(), RegionSet::with);
+            if !late.is_empty() {
+                straggling = straggling.union(late);
+                out.push(DetockError::Unavailable { txn, regions: late });
+            }
+        }
+        straggling
     }
 
     /// Takes one batch of one log. Batches of a log apply in their order; one ahead of a gap is

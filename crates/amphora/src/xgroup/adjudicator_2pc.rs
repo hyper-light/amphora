@@ -14,8 +14,14 @@
 //!   whose coordinator is gone asks only that intent's anchor group, and a restarted coordinator
 //!   asks only its own in-flight transactions' anchors: recovery costs what is in flight, never
 //!   the cluster's group count.
+//! - **Reclaiming records**: a missing record reads as aborted (presumed abort, Mohan, Lindsay &
+//!   Obermarck, "Transaction Management in the R* Distributed Database Management System", ACM
+//!   TODS 1986), so a group lets a decided record go once its transaction is out of flight and,
+//!   committed, every intent of it is settled (CockroachDB drops a transaction record once its
+//!   intents are resolved). A full table makes room from the oldest such records, and from the
+//!   oldest prevention marks, whose anchors decided before they could be needed again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A group's number, below [`Limits::groups`].
 pub type GroupId = u64;
@@ -158,7 +164,48 @@ struct Adjudicator {
     values: BTreeMap<Key, u64>,
     intents: BTreeMap<Key, Intent>,
     records: BTreeMap<u128, AnchorRecord>,
+    /// Decided records that may go, oldest first: one entry per record as it is decided out of
+    /// flight, so never more than `records`.
+    reclaimable: VecDeque<u128>,
     prevented: BTreeSet<u128>,
+    /// `prevented`, oldest first.
+    prevented_order: VecDeque<u128>,
+}
+
+impl Adjudicator {
+    /// Room for one more record: the oldest reclaimable records go until there is, each checked
+    /// again as it goes (decided, and its transaction not in flight). False when none may go.
+    fn room_for_record(&mut self, limit: usize, in_flight: &BTreeMap<u128, GroupId>) -> bool {
+        while self.records.len() >= limit {
+            let Some(txn) = self.reclaimable.pop_front() else {
+                return false;
+            };
+            let decided = matches!(
+                self.records.get(&txn),
+                Some(AnchorRecord::Committed(_) | AnchorRecord::Aborted)
+            );
+            if decided && !in_flight.contains_key(&txn) {
+                self.records.remove(&txn);
+            }
+        }
+        true
+    }
+
+    /// Marks `txn`'s write here refused for good, the oldest mark going if the table is full.
+    fn prevent(&mut self, txn: u128, limit: usize) -> bool {
+        if self.prevented.contains(&txn) {
+            return true;
+        }
+        if self.prevented.len() >= limit {
+            let Some(oldest) = self.prevented_order.pop_front() else {
+                return false;
+            };
+            self.prevented.remove(&oldest);
+        }
+        self.prevented.insert(txn);
+        self.prevented_order.push_back(txn);
+        true
+    }
 }
 
 /// An open record's state, or its decision.
@@ -255,14 +302,18 @@ impl Cluster {
             });
         }
         let limit = self.limits.records_per_group;
-        let group = self.touch(anchor)?;
+        self.touch(anchor)?;
+        let Self {
+            groups, in_flight, ..
+        } = self;
+        let group = groups.entry(anchor).or_default();
         if group.records.contains_key(&txn_id) {
             return Err(AdjudicatorError::Exists {
                 txn: txn_id,
                 anchor,
             });
         }
-        if group.records.len() >= limit {
+        if !group.room_for_record(limit, in_flight) {
             return Err(AdjudicatorError::Full {
                 group: anchor,
                 what: "anchor records",
@@ -367,11 +418,27 @@ impl Cluster {
     /// Ends a staged transaction: its record turns `Committed`, each participant's intents turn
     /// into values, and it leaves the registry. A wounded one ends `Aborted`, its intents gone.
     pub fn finish(&mut self, txn: &Txn) -> Result<Outcome, AdjudicatorError> {
+        let me = txn.header.txn_id;
+        // Settled everywhere here only if it wrote to every participant it staged; a write named
+        // by `stage`'s `also` may still be landing, and needs the record to commit when it does.
+        let record = self
+            .groups
+            .get(&txn.header.anchor_group)
+            .and_then(|anchor| anchor.records.get(&me));
+        let settles_all = match record {
+            Some(AnchorRecord::Staging { participants }) => participants
+                .iter()
+                .all(|group| txn.participants.contains(group)),
+            Some(AnchorRecord::Committed(_)) | None => false,
+            Some(AnchorRecord::Pending | AnchorRecord::Aborted) => true,
+        };
         let outcome = self.commit(txn)?;
         for group in txn.participants() {
-            self.settle(group, txn.header.txn_id, outcome)?;
+            self.settle(group, me, outcome)?;
         }
-        self.in_flight.remove(&txn.header.txn_id);
+        if self.in_flight.remove(&me).is_some() && (settles_all || outcome == Outcome::Aborted) {
+            self.reclaimable(txn.header.anchor_group, me);
+        }
         Ok(outcome)
     }
 
@@ -421,7 +488,9 @@ impl Cluster {
         for group in txn.participants() {
             self.settle(group, me, outcome)?;
         }
-        self.in_flight.remove(&me);
+        if self.in_flight.remove(&me).is_some() && outcome == Outcome::Aborted {
+            self.reclaimable(txn.header.anchor_group, me);
+        }
         Ok(outcome)
     }
 
@@ -443,6 +512,14 @@ impl Cluster {
                 coordinator_epoch: stale,
                 commit_hlc_min: 0,
             };
+            // Wounded while in flight and its client gone: decided already, it leaves flight now.
+            let record = self
+                .groups
+                .get(&anchor)
+                .and_then(|g| g.records.get(&txn_id));
+            if matches!(record, Some(AnchorRecord::Aborted)) {
+                self.reclaimable(anchor, txn_id);
+            }
             let outcome = match self.decision(header)? {
                 Decision::Final(outcome) => outcome,
                 Decision::Pending | Decision::Staging => {
@@ -528,14 +605,13 @@ impl Cluster {
             match found {
                 Some(hlc) => commit_hlc = Some(commit_hlc.map_or(hlc, |seen| seen.max(hlc))),
                 None => {
-                    if group.prevented.len() >= limit {
+                    if !group.prevent(txn, limit) {
                         return Err(AdjudicatorError::Full {
                             group: participant,
                             what: "prevention marks",
                             limit,
                         });
                     }
-                    group.prevented.insert(txn);
                     missing = true;
                 }
             }
@@ -546,12 +622,18 @@ impl Cluster {
         })
     }
 
-    /// Records `outcome` at the transaction's anchor.
+    /// Records `outcome` at the transaction's anchor. One decided out of flight (by recovery, or
+    /// presumed aborted) may go from now on: every caller settles its intents by the decision or
+    /// leaves them to read as aborted, which a missing record also reads as.
     fn decide(&mut self, header: IntentHeader, outcome: Outcome) -> Result<(), AdjudicatorError> {
         let limit = self.limits.records_per_group;
         let anchor = header.anchor_group;
-        let group = self.groups.entry(anchor).or_default();
-        if !group.records.contains_key(&header.txn_id) && group.records.len() >= limit {
+        let txn = header.txn_id;
+        let Self {
+            groups, in_flight, ..
+        } = self;
+        let group = groups.entry(anchor).or_default();
+        if !group.records.contains_key(&txn) && !group.room_for_record(limit, in_flight) {
             return Err(AdjudicatorError::Full {
                 group: anchor,
                 what: "anchor records",
@@ -559,13 +641,25 @@ impl Cluster {
             });
         }
         group.records.insert(
-            header.txn_id,
+            txn,
             match outcome {
                 Outcome::Committed(hlc) => AnchorRecord::Committed(hlc),
                 Outcome::Aborted => AnchorRecord::Aborted,
             },
         );
+        if !in_flight.contains_key(&txn) {
+            group.reclaimable.push_back(txn);
+        }
         Ok(())
+    }
+
+    /// `txn`'s decided record at `anchor` may go from now on.
+    fn reclaimable(&mut self, anchor: GroupId, txn: u128) {
+        self.groups
+            .entry(anchor)
+            .or_default()
+            .reclaimable
+            .push_back(txn);
     }
 
     /// Applies a decision to one group's intents of `txn`: committed ones become values,

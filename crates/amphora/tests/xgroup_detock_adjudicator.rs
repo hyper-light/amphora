@@ -474,6 +474,97 @@ fn s4_3_2_single_region_and_unaffected_multi_home_never_wait_on_a_partitioned_re
     assert_eq!(states[0], states[2], "AP catches up to the same state");
 }
 
+/// Risk 5(c) (AC-T1.11.3): cut AP off with three `{US, AP}` transactions logged at opportunistic
+/// timestamp 1, the US replica having learned AP -> US from one 100-tick sample (RFC 6298's first
+/// sample: 100 + 4 × 50, so the deadline is 1 + 300 = 301). Expect nothing refused at clock 301;
+/// at 302 each `{US, AP}` one refused `Unavailable` on AP and still pending; the US-only and
+/// `{US, EU}` ones run and never refused; a new `{US, AP}` one refused before any log takes it
+/// while `{US}` and `{US, EU}` ones are admitted; no sample, no refusal; and, AP healed, the three
+/// run once each and nothing is refused.
+#[test]
+fn risk_5c_a_straggler_past_its_learned_deadline_is_refused_and_reachable_ones_are_untouched() {
+    let (us, eu, ap) = (region(0), region(1), region(2));
+    let mut est = Rfc6298OwdEstimator::new(3).unwrap();
+    est.observe(ap, us, 100).unwrap();
+    est.observe(eu, us, 40).unwrap();
+    let mut logs = [
+        RegionalLog::new(us, 64),
+        RegionalLog::new(eu, 64),
+        RegionalLog::new(ap, 64),
+    ];
+    let meta = |id: u64, origin: RegionIx, homes: &[RegionIx]| TxnMeta {
+        id,
+        origin,
+        opportunistic_ts: 1,
+        homes: RegionSet::of(homes),
+    };
+    for id in 1..=3u64 {
+        let stuck = meta(id, us, &[us, ap]);
+        logs[0].receive(piece(stuck, key_in(us, 10 + id))).unwrap();
+        logs[2].receive(piece(stuck, key_in(ap, 10 + id))).unwrap();
+    }
+    logs[0]
+        .receive(piece(meta(4, us, &[us]), key_in(us, 20)))
+        .unwrap();
+    let pair = meta(5, us, &[us, eu]);
+    logs[0].receive(piece(pair, key_in(us, 21))).unwrap();
+    logs[1].receive(piece(pair, key_in(eu, 21))).unwrap();
+    let batches: Vec<LogBatch> = logs.iter_mut().map(|log| log.close(1)).collect();
+    let mut replica = DetockReplica::new(3, replica_limits()).unwrap();
+    let mut ready = Vec::new();
+    let mut ran = BTreeSet::new();
+    for batch in &batches[..2] {
+        replica.deliver(batch.clone()).unwrap();
+        replica.run_ready(&mut ready).unwrap();
+        ran.extend(ready.iter().map(|r| r.meta.id));
+    }
+    assert_eq!(
+        ran,
+        BTreeSet::from([4, 5]),
+        "the reachable transactions ran"
+    );
+    let mut refused = Vec::new();
+    assert_eq!(
+        replica.stragglers(301, us, &est, &mut refused),
+        RegionSet::default()
+    );
+    assert!(refused.is_empty(), "nothing is refused at the deadline");
+    let straggling = replica.stragglers(302, us, &est, &mut refused);
+    assert_eq!(straggling, RegionSet::of(&[ap]));
+    let on_ap = |txn: u64| DetockError::Unavailable {
+        txn,
+        regions: RegionSet::of(&[ap]),
+    };
+    assert_eq!(refused, vec![on_ap(1), on_ap(2), on_ap(3)]);
+    assert_eq!(
+        replica.pending(),
+        3,
+        "refused to their clients, still pending"
+    );
+    assert_eq!(meta(6, us, &[us, ap]).admit(straggling), Err(on_ap(6)));
+    assert_eq!(meta(7, us, &[us]).admit(straggling), Ok(()));
+    assert_eq!(meta(8, eu, &[us, eu]).admit(straggling), Ok(()));
+    let blind = Rfc6298OwdEstimator::new(3).unwrap();
+    assert_eq!(
+        replica.stragglers(u64::MAX, us, &blind, &mut refused),
+        RegionSet::default()
+    );
+    assert!(refused.is_empty(), "no sample, no deadline");
+    replica.deliver(batches[2].clone()).unwrap();
+    replica.run_ready(&mut ready).unwrap();
+    assert_eq!(
+        ready.iter().map(|r| r.meta.id).collect::<BTreeSet<_>>(),
+        BTreeSet::from([1, 2, 3]),
+        "healed, the waiting ones run"
+    );
+    assert_eq!(replica.pending(), 0);
+    assert_eq!(
+        replica.stragglers(u64::MAX, us, &est, &mut refused),
+        RegionSet::default()
+    );
+    assert!(refused.is_empty());
+}
+
 /// The homes a transaction declares, from any of its pieces in the stream.
 fn meta_homes(stream: &[LogBatch], txn: u64) -> RegionSet {
     stream
@@ -757,6 +848,218 @@ fn an_unknown_group_and_full_tables_are_refused_by_name() {
         cluster.abort(&a),
         Err(AdjudicatorError::Staging { .. })
     ));
+}
+
+/// What one transaction of the reclamation run does before it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Commit,
+    ClientAbort,
+    /// A younger one holds a key the older needs: wounded, it aborts and its writes go.
+    Wounded,
+    /// The coordinator dies with every intent down and no staging: recovery aborts it.
+    CrashUnstaged,
+    /// The coordinator dies staged with its last write still in flight: recovery aborts it and
+    /// marks the write's group, so the write landing late is refused.
+    CrashLastWriteInFlight,
+    /// The coordinator dies staged with every intent down: recovery commits it.
+    CrashStaged,
+}
+
+/// T-T1.10.1 (anchor and prevention-mark reclamation): do 5,000 cross-group transactions over 8
+/// groups that keep only 16 records each, ending by commit, client abort, wound, and three kinds
+/// of coordinator crash with late writes; expect no refusal at all (none `Full`), every key to
+/// read as an oracle of the committed writes says after each transaction, no late write ever to
+/// land, no intent left behind, and the early transactions' records gone (reclaimed).
+#[test]
+fn t_t1_10_1_decided_records_are_reclaimed_so_5000_transactions_fit_16_record_tables() {
+    let groups = 8u64;
+    let mut cluster = Cluster::new(Limits {
+        groups,
+        intents_per_group: 64,
+        records_per_group: 16,
+        in_flight: 4,
+    });
+    let mut rng = Rng(0x5000_0016);
+    let mut oracle: BTreeMap<(GroupId, u64), u64> = BTreeMap::new();
+    let mut anchors: BTreeMap<u128, GroupId> = BTreeMap::new();
+    let mut seen: BTreeMap<String, u64> = BTreeMap::new();
+    let mut next_id = 0u128;
+    let mut fresh = || {
+        next_id += 1;
+        next_id
+    };
+    for t in 0..5_000u64 {
+        let fate = match rng.below(12) {
+            0 => Fate::ClientAbort,
+            1 => Fate::Wounded,
+            2 => Fate::CrashUnstaged,
+            3 => Fate::CrashLastWriteInFlight,
+            4 => Fate::CrashStaged,
+            _ => Fate::Commit,
+        };
+        let mut chosen = BTreeSet::new();
+        let width = 2 + rng.below(2);
+        while (chosen.len() as u64) < width {
+            chosen.insert(rng.below(groups));
+        }
+        let writes: Vec<Write> = chosen
+            .iter()
+            .map(|&g| (g, rng.below(4), t * 10 + g + 1))
+            .collect();
+        let anchor = writes[0].0;
+        let id = fresh();
+        anchors.insert(id, anchor);
+        let mut txn = cluster.begin(id, anchor, t * 2 + 1, t).unwrap();
+        let land = if fate == Fate::CrashLastWriteInFlight {
+            writes.len() - 1
+        } else {
+            writes.len()
+        };
+        for &(g, key, value) in &writes[..land] {
+            assert_eq!(cluster.write(&mut txn, g, key, value), Ok(Step::Done));
+        }
+        let committed = match fate {
+            Fate::Commit => {
+                assert_eq!(cluster.stage(&txn, &[]), Ok(Step::Done));
+                assert_eq!(cluster.finish(&txn), Ok(Outcome::Committed(t)));
+                true
+            }
+            Fate::ClientAbort => {
+                assert_eq!(cluster.abort(&txn), Ok(Outcome::Aborted));
+                false
+            }
+            Fate::Wounded => {
+                // An older transaction (a lower priority stamp) wants the first key.
+                let older = fresh();
+                anchors.insert(older, anchor);
+                let mut elder = cluster.begin(older, anchor, t * 2, t).unwrap();
+                let (g, key, value) = writes[0];
+                assert_eq!(cluster.write(&mut elder, g, key, value + 7), Ok(Step::Done));
+                assert_eq!(cluster.stage(&txn, &[]), Ok(Step::Wounded));
+                assert_eq!(cluster.abort(&txn), Ok(Outcome::Aborted));
+                assert_eq!(cluster.stage(&elder, &[]), Ok(Step::Done));
+                assert_eq!(cluster.finish(&elder), Ok(Outcome::Committed(t)));
+                oracle.insert((g, key), value + 7);
+                false
+            }
+            Fate::CrashUnstaged => {
+                assert_eq!(
+                    cluster.recover_in_flight(),
+                    Ok(vec![(id, Outcome::Aborted)])
+                );
+                false
+            }
+            Fate::CrashLastWriteInFlight => {
+                let last = writes[writes.len() - 1].0;
+                assert_eq!(cluster.stage(&txn, &[last]), Ok(Step::Done));
+                assert_eq!(
+                    cluster.recover_in_flight(),
+                    Ok(vec![(id, Outcome::Aborted)])
+                );
+                false
+            }
+            Fate::CrashStaged => {
+                assert_eq!(cluster.stage(&txn, &[]), Ok(Step::Done));
+                assert_eq!(
+                    cluster.recover_in_flight(),
+                    Ok(vec![(id, Outcome::Committed(t))])
+                );
+                true
+            }
+        };
+        *seen.entry(format!("{fate:?}")).or_default() += 1;
+        if committed {
+            for &(g, key, value) in &writes {
+                oracle.insert((g, key), value);
+            }
+        }
+        if matches!(fate, Fate::CrashUnstaged | Fate::CrashLastWriteInFlight) {
+            // The dead coordinator's writes land late: none may ever be read.
+            for &(g, key, value) in &writes {
+                let mut late = txn.clone();
+                let step = cluster.write(&mut late, g, key, value + 1_000_000).unwrap();
+                assert!(
+                    matches!(step, Step::Done | Step::Prevented),
+                    "{fate:?}: {step:?}"
+                );
+            }
+        }
+        for &(g, key, _) in &writes {
+            assert_eq!(
+                cluster.read(g, key).unwrap(),
+                oracle.get(&(g, key)).copied(),
+                "transaction {t} ({fate:?}): group {g} key {key}"
+            );
+        }
+        for g in 0..groups {
+            for key in 0..4 {
+                if cluster.intents_at(g) == 0 {
+                    break;
+                }
+                cluster.read(g, key).unwrap();
+            }
+            assert_eq!(cluster.intents_at(g), 0, "transaction {t}: group {g}");
+        }
+    }
+    for fate in [
+        "Commit",
+        "ClientAbort",
+        "Wounded",
+        "CrashUnstaged",
+        "CrashLastWriteInFlight",
+        "CrashStaged",
+    ] {
+        assert!(
+            seen.get(fate).copied().unwrap_or(0) > 100,
+            "non-vacuous: {seen:?}"
+        );
+    }
+    let kept = anchors
+        .iter()
+        .filter(|&(&id, &anchor)| cluster.record(id, anchor).is_some())
+        .count();
+    assert!(
+        kept <= 16 * 8,
+        "each group keeps at most its 16 records: {kept} kept"
+    );
+    assert!(
+        anchors.len() > 5_000,
+        "non-vacuous: {} records made",
+        anchors.len()
+    );
+}
+
+/// T-T1.10.1 (reclamation keeps what a landing write needs): stage a transaction anchored at
+/// group 0 that names group 2, whose write is still in flight, and finish it committed at 10;
+/// then finish 16 more anchored at group 0, which keeps 2 records. Expect its record to stay
+/// committed through them while theirs are reclaimed, and its write, landing after them, to read
+/// as committed: a reclaimed record would read as aborted and lose it.
+#[test]
+fn t_t1_10_1_a_committed_record_whose_staged_write_is_still_landing_is_kept() {
+    let mut cluster = Cluster::new(Limits {
+        groups: 4,
+        intents_per_group: 4,
+        records_per_group: 2,
+        in_flight: 2,
+    });
+    let mut first = cluster.begin(1, 0, 0, 10).unwrap();
+    let landing = first.clone();
+    assert_eq!(cluster.write(&mut first, 1, 7, 70), Ok(Step::Done));
+    assert_eq!(cluster.stage(&first, &[2]), Ok(Step::Done));
+    assert_eq!(cluster.finish(&first), Ok(Outcome::Committed(10)));
+    for id in 2..=17u128 {
+        let mut txn = cluster.begin(id, 0, 1, 20).unwrap();
+        assert_eq!(cluster.write(&mut txn, 3, 9, 1), Ok(Step::Done));
+        assert_eq!(cluster.stage(&txn, &[]), Ok(Step::Done));
+        assert_eq!(cluster.finish(&txn), Ok(Outcome::Committed(20)));
+    }
+    assert_eq!(cluster.record(1, 0), Some(AnchorRecord::Committed(10)));
+    assert_eq!(cluster.record(2, 0), None, "non-vacuous: the others went");
+    let mut late = landing;
+    assert_eq!(cluster.write(&mut late, 2, 8, 80), Ok(Step::Done));
+    assert_eq!(cluster.read(2, 8), Ok(Some(80)));
+    assert_eq!(cluster.read(1, 7), Ok(Some(70)));
 }
 
 struct Client {
