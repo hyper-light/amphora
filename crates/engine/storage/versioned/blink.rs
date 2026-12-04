@@ -111,12 +111,17 @@ impl FastInnerPage {
         }
         let (mut lo, mut hi) = (0usize, self.seps.len());
         while lo < hi {
-            let mid = lo.wrapping_add(hi.wrapping_sub(lo) >> 1);
+            let Some(mid) = hi.checked_sub(lo).and_then(|d| lo.checked_add(d >> 1)) else {
+                break;
+            };
             let Some(&(sep, child)) = self.seps.get(mid) else {
                 break;
             };
             match sep.cmp(&target_be) {
-                Order::Less => lo = mid.wrapping_add(1),
+                Order::Less => match mid.checked_add(1) {
+                    Some(next) => lo = next,
+                    None => break,
+                },
                 Order::Greater => hi = mid,
                 Order::Equal => {
                     return InnerStep::Child {
@@ -126,12 +131,9 @@ impl FastInnerPage {
                 }
             }
         }
-        let child = if lo == 0 {
-            self.first
-        } else {
-            self.seps
-                .get(lo.wrapping_sub(1))
-                .map_or(self.first, |&(_, child)| child)
+        let child = match lo.checked_sub(1) {
+            Some(prev) => self.seps.get(prev).map_or(self.first, |&(_, child)| child),
+            None => self.first,
         };
         InnerStep::Child {
             child,
@@ -775,11 +777,14 @@ fn optimistic_leaf_lookup_bytes(
     }
     let (mut lo, mut hi) = (0usize, hdr.count);
     while lo < hi {
-        let mid = lo.wrapping_add(hi.wrapping_sub(lo) >> 1);
+        let mid = hi
+            .checked_sub(lo)
+            .and_then(|d| lo.checked_add(d >> 1))
+            .ok_or(ReadRefused::OutOfFrame)?;
         let cell_off = snap_slot_offset(snap, mid)?;
         let (flags, ord, key_end) = snap_cmp_key_bytes(snap, cell_off, key, None, key_buf)?;
         match ord {
-            Order::Less => lo = mid.wrapping_add(1),
+            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
             Order::Greater => hi = mid,
             Order::Equal => {
                 if flags.removed {
@@ -842,7 +847,10 @@ fn optimistic_leaf_lookup_bytes_u64(
     }
     let (mut lo, mut hi) = (0usize, hdr.count);
     while lo < hi {
-        let mid = lo.wrapping_add(hi.wrapping_sub(lo) >> 1);
+        let mid = hi
+            .checked_sub(lo)
+            .and_then(|d| lo.checked_add(d >> 1))
+            .ok_or(ReadRefused::OutOfFrame)?;
         let cell_off = snap_slot_offset(snap, mid)?;
         let ch = snap.read_u16(cell_off)?;
         let klen = usize::from(ch & KEY_LEN_MASK);
@@ -863,7 +871,7 @@ fn optimistic_leaf_lookup_bytes_u64(
             (cell_key.cmp(&target_be.to_be_bytes()), end)
         };
         match ord {
-            Order::Less => lo = mid.wrapping_add(1),
+            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
             Order::Greater => hi = mid,
             Order::Equal => {
                 let flags = page::Flags {
@@ -1752,187 +1760,220 @@ impl Tree {
                 Ok(())
             };
 
-        for (idx, &(key, value)) in rows.iter().enumerate() {
-            if let Some(prev) = prev_key {
-                if key <= prev {
-                    break;
-                }
-            }
-            if key.len() > usize::from(KEY_LEN_MASK) {
-                break;
-            }
-            // Enforce leaf upper bound `key < high_key`.
-            if hdr.high_off != 0 {
-                let past = match (
-                    high_u64,
-                    <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes),
-                ) {
-                    (Some(h), Some(k)) => k >= h,
-                    _ => {
-                        let (_, _, hlen, _) = direct_key_at(&w, hdr.high_off, key_buf)?;
-                        let high = key_buf
-                            .get(..hlen)
-                            .ok_or_else(|| corrupt_page("high key past scratch"))?;
-                        key.cmp(high) != Order::Less
+        let loop_res: Result<()> = (|| {
+            for (idx, &(key, value)) in rows.iter().enumerate() {
+                if let Some(prev) = prev_key {
+                    if key <= prev {
+                        break;
                     }
-                };
-                if past {
+                }
+                if key.len() > usize::from(KEY_LEN_MASK) {
                     break;
                 }
-            }
+                // Enforce leaf upper bound `key < high_key`.
+                if hdr.high_off != 0 {
+                    let past = match (
+                        high_u64,
+                        <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes),
+                    ) {
+                        (Some(h), Some(k)) => k >= h,
+                        _ => {
+                            let (_, _, hlen, _) = direct_key_at(&w, hdr.high_off, key_buf)?;
+                            let high = key_buf
+                                .get(..hlen)
+                                .ok_or_else(|| corrupt_page("high key past scratch"))?;
+                            key.cmp(high) != Order::Less
+                        }
+                    };
+                    if past {
+                        break;
+                    }
+                }
 
-            // Locate insertion slot for `idx > 0`: O(1) when appending at tail (`ins_idx == count`).
-            if idx > 0 && ins_idx < count {
-                let slot_off = direct_slot_offset(&w, ins_idx)?;
-                let ord = match <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes) {
-                    Some(k_be) => {
-                        let ch = direct_u16(&w, slot_off)?;
-                        let klen = usize::from(ch & KEY_LEN_MASK);
-                        let start = slot_off.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
-                        if klen == 8 {
-                            let end = start.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
-                            if end > page::PAGE_SIZE {
-                                return Err(corrupt_page("a key past the page"));
+                // Locate insertion slot for `idx > 0`: O(1) when appending at tail (`ins_idx == count`).
+                if idx > 0 && ins_idx < count {
+                    let slot_off = direct_slot_offset(&w, ins_idx)?;
+                    let ord = match <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes) {
+                        Some(k_be) => {
+                            let ch = direct_u16(&w, slot_off)?;
+                            let klen = usize::from(ch & KEY_LEN_MASK);
+                            let start =
+                                slot_off.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+                            if klen == 8 {
+                                let end =
+                                    start.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
+                                if end > page::PAGE_SIZE {
+                                    return Err(corrupt_page("a key past the page"));
+                                }
+                                k_be.cmp(&w.read_u64_be(start)?)
+                            } else {
+                                let (_, _, slen, _) = direct_key_at(&w, slot_off, key_buf)?;
+                                let sk = key_buf
+                                    .get(..slen)
+                                    .ok_or_else(|| corrupt_page("key past scratch"))?;
+                                key.cmp(sk)
                             }
-                            k_be.cmp(&w.read_u64_be(start)?)
-                        } else {
+                        }
+                        None => {
                             let (_, _, slen, _) = direct_key_at(&w, slot_off, key_buf)?;
                             let sk = key_buf
                                 .get(..slen)
                                 .ok_or_else(|| corrupt_page("key past scratch"))?;
                             key.cmp(sk)
                         }
-                    }
-                    None => {
-                        let (_, _, slen, _) = direct_key_at(&w, slot_off, key_buf)?;
-                        let sk = key_buf
-                            .get(..slen)
-                            .ok_or_else(|| corrupt_page("key past scratch"))?;
-                        key.cmp(sk)
-                    }
-                };
-                match ord {
-                    Order::Less => {}
-                    Order::Equal => break,
-                    Order::Greater => {
-                        let sub_hdr = PageHeader {
-                            kind: hdr.kind,
-                            level: hdr.level,
-                            count,
-                            content,
-                            high_off: hdr.high_off,
-                            right: hdr.right,
-                            first: hdr.first,
-                        };
-                        match direct_search_leaf(&w, &sub_hdr, key, true, cmp, key_buf, val_buf)? {
-                            Ok(_) => break,
-                            Err(at) => ins_idx = at,
+                    };
+                    match ord {
+                        Order::Less => {}
+                        Order::Equal => break,
+                        Order::Greater => {
+                            let sub_hdr = PageHeader {
+                                kind: hdr.kind,
+                                level: hdr.level,
+                                count,
+                                content,
+                                high_off: hdr.high_off,
+                                right: hdr.right,
+                                first: hdr.first,
+                            };
+                            match direct_search_leaf(
+                                &w, &sub_hdr, key, true, cmp, key_buf, val_buf,
+                            )? {
+                                Ok(_) => break,
+                                Err(at) => ins_idx = at,
+                            }
                         }
                     }
                 }
-            }
 
-            let after = count.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-            let floor = direct_slot_pos(after)?;
-            let cell_len = 2usize
-                .checked_add(key.len())
-                .and_then(|n| n.checked_add(2))
-                .and_then(|n| n.checked_add(value.len()))
-                .ok_or(LimboError::IntegerOverflow)?;
-            if cell_len > key_buf.len() {
-                break;
-            }
-            let Some(cell_at) = content.checked_sub(cell_len).filter(|&a| a >= floor) else {
-                break;
-            };
+                // Pre-validate every offset, integer narrowing, scratch pack, and page bound BEFORE
+                // calling `on_accept` or mutating any slot so no error can leave a shifted slot
+                // table with a stale header count.
+                let after = count.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                let next_ins_idx = ins_idx.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                let next_inserted = inserted.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                let floor = direct_slot_pos(after)?;
+                let cell_len = 2usize
+                    .checked_add(key.len())
+                    .and_then(|n| n.checked_add(2))
+                    .and_then(|n| n.checked_add(value.len()))
+                    .ok_or(LimboError::IntegerOverflow)?;
+                if cell_len > key_buf.len() {
+                    break;
+                }
+                let Some(cell_at) = content.checked_sub(cell_len).filter(|&a| a >= floor) else {
+                    break;
+                };
+                let cell_end = cell_at
+                    .checked_add(cell_len)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                if cell_end > page::PAGE_SIZE || floor > page::PAGE_SIZE {
+                    return Err(corrupt_page("leaf batch cell past page"));
+                }
+                let k_hdr =
+                    u16::try_from(key.len()).map_err(|_| LimboError::IntegerOverflow)? | flag_bits;
+                let v_len = u16::try_from(value.len()).map_err(|_| LimboError::IntegerOverflow)?;
+                let at_u16 = u16::try_from(cell_at).map_err(|_| LimboError::IntegerOverflow)?;
+                let key_end = 2usize
+                    .checked_add(key.len())
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let val_start = key_end.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+                let slot_pos = direct_slot_pos(ins_idx)?;
+                let total_shift_bytes = if ins_idx < count {
+                    let shift_slots = count
+                        .checked_sub(ins_idx)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    let bytes = shift_slots
+                        .checked_mul(PAGE_SLOT)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    let dst_end = slot_pos
+                        .checked_add(bytes)
+                        .and_then(|n| n.checked_add(PAGE_SLOT))
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    if dst_end > page::PAGE_SIZE {
+                        return Err(corrupt_page("leaf batch slot shift past page"));
+                    }
+                    bytes
+                } else {
+                    let slot_end = slot_pos
+                        .checked_add(PAGE_SLOT)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    if slot_end > page::PAGE_SIZE {
+                        return Err(corrupt_page("leaf batch slot past page"));
+                    }
+                    0
+                };
+                key_buf
+                    .get_mut(..2)
+                    .ok_or_else(|| corrupt_page("cell scratch header"))?
+                    .copy_from_slice(&k_hdr.to_le_bytes());
+                key_buf
+                    .get_mut(2..key_end)
+                    .ok_or_else(|| corrupt_page("cell scratch key"))?
+                    .copy_from_slice(key);
+                key_buf
+                    .get_mut(key_end..val_start)
+                    .ok_or_else(|| corrupt_page("cell scratch vlen"))?
+                    .copy_from_slice(&v_len.to_le_bytes());
+                if !value.is_empty() {
+                    key_buf
+                        .get_mut(val_start..cell_len)
+                        .ok_or_else(|| corrupt_page("cell scratch value"))?
+                        .copy_from_slice(value);
+                }
 
-            match on_accept(idx) {
-                Ok(true) => {}
-                Ok(false) => {
+                if !on_accept(idx)? {
                     if idx == 0 {
                         declined_first = true;
                     }
                     break;
                 }
-                Err(e) => {
-                    if inserted > 0 {
-                        let _ = flush_header(&mut w, count, content);
+
+                let cell_bytes = key_buf
+                    .get(..cell_len)
+                    .ok_or_else(|| corrupt_page("cell scratch slice"))?;
+                w.write_at(cell_at, cell_bytes)?;
+
+                if total_shift_bytes > 0 {
+                    let mut rem = total_shift_bytes;
+                    while rem > 0 {
+                        let take = rem.min(val_buf.len());
+                        let off = rem.checked_sub(take).ok_or(LimboError::IntegerOverflow)?;
+                        let src_start = slot_pos
+                            .checked_add(off)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                        let src_end = src_start
+                            .checked_add(take)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                        let dst_start = src_start
+                            .checked_add(PAGE_SLOT)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                        let slice = val_buf
+                            .get_mut(..take)
+                            .ok_or_else(|| corrupt_page("slot shift scratch"))?;
+                        w.read_at(src_start..src_end, slice)?;
+                        w.write_at(dst_start, slice)?;
+                        rem = off;
                     }
-                    return Err(e);
                 }
-            }
+                w.write_at(slot_pos, &at_u16.to_le_bytes())?;
 
-            let k_hdr =
-                u16::try_from(key.len()).map_err(|_| LimboError::IntegerOverflow)? | flag_bits;
-            let v_len = u16::try_from(value.len()).map_err(|_| LimboError::IntegerOverflow)?;
-            let at_u16 = u16::try_from(cell_at).map_err(|_| LimboError::IntegerOverflow)?;
-            let key_end = 2usize
-                .checked_add(key.len())
-                .ok_or(LimboError::IntegerOverflow)?;
-            let val_start = key_end.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
-            key_buf
-                .get_mut(..2)
-                .ok_or_else(|| corrupt_page("cell scratch header"))?
-                .copy_from_slice(&k_hdr.to_le_bytes());
-            key_buf
-                .get_mut(2..key_end)
-                .ok_or_else(|| corrupt_page("cell scratch key"))?
-                .copy_from_slice(key);
-            key_buf
-                .get_mut(key_end..val_start)
-                .ok_or_else(|| corrupt_page("cell scratch vlen"))?
-                .copy_from_slice(&v_len.to_le_bytes());
-            if !value.is_empty() {
-                key_buf
-                    .get_mut(val_start..cell_len)
-                    .ok_or_else(|| corrupt_page("cell scratch value"))?
-                    .copy_from_slice(value);
+                count = after;
+                ins_idx = next_ins_idx;
+                content = cell_at;
+                inserted = next_inserted;
+                prev_key = Some(key);
             }
-            let cell_bytes = key_buf
-                .get(..cell_len)
-                .ok_or_else(|| corrupt_page("cell scratch slice"))?;
-            w.write_at(cell_at, cell_bytes)?;
-
-            let slot_pos = direct_slot_pos(ins_idx)?;
-            if ins_idx < count {
-                let shift_slots = count
-                    .checked_sub(ins_idx)
-                    .ok_or(LimboError::IntegerOverflow)?;
-                let total_bytes = shift_slots
-                    .checked_mul(PAGE_SLOT)
-                    .ok_or(LimboError::IntegerOverflow)?;
-                let mut rem = total_bytes;
-                while rem > 0 {
-                    let take = rem.min(val_buf.len());
-                    let off = rem.checked_sub(take).ok_or(LimboError::IntegerOverflow)?;
-                    let src_start = slot_pos
-                        .checked_add(off)
-                        .ok_or(LimboError::IntegerOverflow)?;
-                    let src_end = src_start
-                        .checked_add(take)
-                        .ok_or(LimboError::IntegerOverflow)?;
-                    let dst_start = src_start
-                        .checked_add(PAGE_SLOT)
-                        .ok_or(LimboError::IntegerOverflow)?;
-                    let slice = val_buf
-                        .get_mut(..take)
-                        .ok_or_else(|| corrupt_page("slot shift scratch"))?;
-                    w.read_at(src_start..src_end, slice)?;
-                    w.write_at(dst_start, slice)?;
-                    rem = off;
-                }
-            }
-            w.write_at(slot_pos, &at_u16.to_le_bytes())?;
-
-            count = after;
-            ins_idx = ins_idx.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-            content = cell_at;
-            inserted = inserted.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-            prev_key = Some(key);
-        }
+            Ok(())
+        })();
 
         if inserted > 0 {
-            flush_header(&mut w, count, content)?;
+            if let Err(flush_err) = flush_header(&mut w, count, content) {
+                return Err(loop_res.err().unwrap_or(flush_err));
+            }
+        }
+        loop_res?;
+
+        if inserted > 0 {
             Ok(LeafBatchOutcome::Inserted(inserted))
         } else if declined_first {
             Ok(LeafBatchOutcome::ExistingFirst)

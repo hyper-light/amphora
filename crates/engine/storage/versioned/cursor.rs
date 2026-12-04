@@ -939,6 +939,23 @@ impl VersionedCursor {
         rowid
     }
 
+    fn note_rowid_bumps(&self, obs: Option<(i64, i64)>, alloc: Option<(i64, i64)>) {
+        if obs.is_none() && alloc.is_none() {
+            return;
+        }
+        if let Some(shared) = &self.txn {
+            let mut guard = shared.lock();
+            if let Some(txn) = guard.as_mut() {
+                if let Some((before, after)) = obs {
+                    txn.note_rowid_bump(self.tree, before, after);
+                }
+                if let Some((before, after)) = alloc {
+                    txn.note_rowid_bump(self.tree, before, after);
+                }
+            }
+        }
+    }
+
     /// Lock-free monotonic rowid allocation backed by the table tree's per-tree `RowidAllocator`,
     /// lazily seeded once from [`VersionedCursor::largest_rowid`] without recording an SSI tail
     /// range read (`AC-NS.2.1`). Returns `Ok(None)` only at `i64::MAX` for random fallback.
@@ -952,21 +969,24 @@ impl VersionedCursor {
         &mut self,
         after: Option<i64>,
     ) -> Result<Option<(i64, Option<i64>)>> {
-        if let Some(allocated) = self.db.v.with_tree(self.tree, |vt| {
-            if let Some(seen) = after {
-                vt.observe_rowid(seen);
-            }
-            Ok(vt.try_next_rowid())
-        })? {
-            return Ok(allocated);
-        }
-        let seed = match (self.largest_rowid()?, after) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        self.db
+        if let Some(res) = self
+            .db
             .v
-            .with_tree(self.tree, |vt| Ok(vt.init_and_next_rowid(seed)))
+            .with_tree(self.tree, |vt| Ok(vt.try_next_rowid_after(after)))?
+        {
+            let alloc_bump = res.allocated.map(|(next, prev)| (prev.unwrap_or(0), next));
+            self.note_rowid_bumps(res.observed, alloc_bump);
+            return Ok(res.allocated);
+        }
+        let seed = self.largest_rowid()?;
+        let res =
+            self.db.v.with_tree(
+                self.tree,
+                |vt| Ok(vt.init_and_next_rowid_after(seed, after)),
+            )?;
+        let alloc_bump = res.allocated.map(|(next, prev)| (prev.unwrap_or(0), next));
+        self.note_rowid_bumps(res.observed, alloc_bump);
+        Ok(res.allocated)
     }
 
     /// Lock-free contiguous block reservation of `count` strictly disjoint auto-generated rowids
@@ -977,17 +997,26 @@ impl VersionedCursor {
         let Ok(count_i64) = i64::try_from(count) else {
             return Ok(None);
         };
-        if let Some(base_max) = self
+        let base_max = if let Some(base_max) = self
             .db
             .v
             .with_tree(self.tree, |vt| Ok(vt.try_next_rowid_block(count_i64)))?
         {
-            return Ok(base_max);
+            base_max
+        } else {
+            let seed = self.largest_rowid()?;
+            self.db.v.with_tree(self.tree, |vt| {
+                Ok(vt.init_and_next_rowid_block(seed, count_i64))
+            })?
+        };
+        if count_i64 > 0 {
+            if let Some(base) = base_max {
+                if let Some(end) = base.checked_add(count_i64) {
+                    self.note_rowid_bumps(None, Some((base, end)));
+                }
+            }
         }
-        let seed = self.largest_rowid()?;
-        self.db.v.with_tree(self.tree, |vt| {
-            Ok(vt.init_and_next_rowid_block(seed, count_i64))
-        })
+        Ok(base_max)
     }
 
     /// Keeps, for the transaction's commit's validation, that the cursor read the keys from
@@ -1796,10 +1825,13 @@ impl VersionedCursor {
         self.txn.clone().ok_or(LimboError::ReadOnly)
     }
 
-    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    fn put(&mut self, key: &[u8], value: &[u8], rowid_bump: Option<(i64, i64)>) -> Result<()> {
         let txn = self.txn()?;
         let mut txn = txn.lock();
         let txn = txn.as_mut().ok_or_else(ended)?;
+        if let Some((before, after)) = rowid_bump {
+            txn.note_rowid_bump(self.tree, before, after);
+        }
         self.db.put(&mut self.d, txn, self.tree, key, value)?;
         self.order.check()
     }
@@ -1863,7 +1895,7 @@ impl VersionedCursor {
             ));
         }
         let new = record.get_payload();
-        self.put(new, &[])?;
+        self.put(new, &[], None)?;
         self.at = At::Put(new.to_vec());
         Ok(())
     }
@@ -1887,14 +1919,17 @@ impl VersionedCursor {
             return Ok(super::version::BatchInsertOutcome::AllInserted);
         }
         self.leave();
-        self.db.v.with_tree(self.tree, |vt| {
-            vt.observe_rowid(max_rowid);
-            Ok(())
-        })?;
+        let obs_bump = self
+            .db
+            .v
+            .with_tree(self.tree, |vt| Ok(vt.observe_rowid(max_rowid)))?;
         let shared = self.txn()?;
         let outcome = {
             let mut guard = shared.lock();
             let txn = guard.as_mut().ok_or_else(ended)?;
+            if let Some((before, after)) = obs_bump {
+                txn.note_rowid_bump(self.tree, before, after);
+            }
             self.db
                 .put_sorted_fresh_rowid_batch(&mut self.d, txn, self.tree, rows)?
         };
@@ -1915,40 +1950,43 @@ impl VersionedCursor {
 
     fn insert_key(&mut self, key: &BTreeKey<'_>) -> Result<()> {
         self.leave();
-        let (k, value): (Vec<u8>, &[u8]) = match (key, self.order.index.clone()) {
-            (BTreeKey::TableRowId((rowid, record)), None) => {
-                let record = record.ok_or_else(|| {
-                    LimboError::InternalError("a table's row inserted without its record".into())
-                })?;
-                self.db.v.with_tree(self.tree, |vt| {
-                    vt.observe_rowid(*rowid);
-                    Ok(())
-                })?;
-                (rowid_key(*rowid).to_vec(), record.get_payload())
-            }
-            (BTreeKey::IndexKey(record), Some(info)) => {
-                let new = record.get_payload();
-                // A record equal on the index's columns to the one the cursor is on (where the
-                // executor's seek placed it) replaces it: by removal first if its bytes differ,
-                // as the tree orders such records apart (the module's note).
-                let old = match self.current_key()? {
-                    Some(old) if old != new && KeyOrder::same_columns(&info, old, new)? => {
-                        Some(old.to_vec())
-                    }
-                    _ => None,
-                };
-                if let Some(old) = old {
-                    self.remove(&old)?;
+        let (k, value, obs_bump): (Vec<u8>, &[u8], Option<(i64, i64)>) =
+            match (key, self.order.index.clone()) {
+                (BTreeKey::TableRowId((rowid, record)), None) => {
+                    let record = record.ok_or_else(|| {
+                        LimboError::InternalError(
+                            "a table's row inserted without its record".into(),
+                        )
+                    })?;
+                    let obs_bump = self
+                        .db
+                        .v
+                        .with_tree(self.tree, |vt| Ok(vt.observe_rowid(*rowid)))?;
+                    (rowid_key(*rowid).to_vec(), record.get_payload(), obs_bump)
                 }
-                (new.to_vec(), &[])
-            }
-            _ => {
-                return Err(LimboError::InternalError(
-                    "a key of the other kind of tree inserted".into(),
-                ))
-            }
-        };
-        self.put(&k, value)?;
+                (BTreeKey::IndexKey(record), Some(info)) => {
+                    let new = record.get_payload();
+                    // A record equal on the index's columns to the one the cursor is on (where the
+                    // executor's seek placed it) replaces it: by removal first if its bytes differ,
+                    // as the tree orders such records apart (the module's note).
+                    let old = match self.current_key()? {
+                        Some(old) if old != new && KeyOrder::same_columns(&info, old, new)? => {
+                            Some(old.to_vec())
+                        }
+                        _ => None,
+                    };
+                    if let Some(old) = old {
+                        self.remove(&old)?;
+                    }
+                    (new.to_vec(), &[], None)
+                }
+                _ => {
+                    return Err(LimboError::InternalError(
+                        "a key of the other kind of tree inserted".into(),
+                    ))
+                }
+            };
+        self.put(&k, value, obs_bump)?;
         self.at = At::Put(k);
         Ok(())
     }
@@ -2195,7 +2233,7 @@ impl VersionedCursor {
             (pin.key.clone(), pin.value.clone())
         };
         self.record_stale();
-        self.put(&key, &value)?;
+        self.put(&key, &value, None)?;
         self.at = At::Put(key);
         Ok(())
     }

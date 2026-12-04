@@ -1284,6 +1284,177 @@ fn s1_4_4_d_concurrent_blink_splits_eviction_and_optimistic_readers_zero_torn_re
     }
 }
 
+/// Byte-order concurrent B-link split + `FastInnerCache` + eviction stress test (`AC-NS.2.1`):
+/// exercises `descend_leaf_u64`, `descend_fast_u64`, `optimistic_leaf_lookup_bytes_u64`, and
+/// `inner_epoch` invalidation under concurrent pseudorandom leaf/inner/root splits using
+/// long-lived reader `Descender`s (never reset mid-run), both in-memory and on a 24-frame backed
+/// pool under heavy eviction/spilling.
+#[test]
+fn s1_4_4_e_byte_order_concurrent_splits_eviction_and_long_lived_descenders() {
+    fn run_byte_order_race(
+        evict_frames: Option<usize>,
+        per_writer: u64,
+        min_reads_per_reader: u64,
+    ) {
+        const WRITERS: u64 = 6;
+        const READERS: u64 = 6;
+        let total = (WRITERS * per_writer) as usize;
+        let pool = match evict_frames {
+            Some(frames) => {
+                let disk: Arc<dyn Disk> = Arc::new(Simulated::new(7, 1).unwrap());
+                Arc::new(Pool::backed(frames, disk, 0).unwrap())
+            }
+            None => Arc::new(Pool::new(16_000)),
+        };
+        let tree = Arc::new(Tree::create(&pool, blink_cmp()).unwrap());
+        tree.mark_byte_order();
+        let committed: Vec<AtomicU64> = (0..total).map(|_| AtomicU64::new(0)).collect();
+        let last: Vec<AtomicU64> = (0..WRITERS).map(|_| AtomicU64::new(u64::MAX)).collect();
+        let remaining = AtomicU64::new(WRITERS);
+        let done = AtomicBool::new(false);
+        let torn = AtomicU64::new(0);
+        let lost = AtomicU64::new(0);
+        let reads = AtomicU64::new(0);
+        let checked = AtomicU64::new(0);
+        let start = Barrier::new((WRITERS + READERS) as usize);
+
+        std::thread::scope(|s| {
+            for w in 0..WRITERS {
+                let (pool, tree, committed, last, remaining, done, start) =
+                    (&pool, &tree, &committed, &last, &remaining, &done, &start);
+                s.spawn(move || {
+                    let mut d = Descender::new();
+                    start.wait();
+                    // `per_writer` is prime: `i -> (i * 7919) % per_writer` permutes every slot so
+                    // leaf, inner, and root splits land across the entire key range.
+                    for i in 0..per_writer {
+                        let j = (i.wrapping_mul(7_919)) % per_writer;
+                        let k = j * WRITERS + w;
+                        let val = encode_crc_value(k, 1);
+                        loop {
+                            match tree.put(pool, &mut d, &k.to_be_bytes(), &val) {
+                                Ok(_) => break,
+                                Err(LimboError::MemoryBudget(_)) => std::thread::yield_now(),
+                                Err(err) => panic!("byte-order put key {k}: {err}"),
+                            }
+                        }
+                        committed[k as usize].store(1, Ordering::Release);
+                        last[w as usize].store(k, Ordering::Release);
+                    }
+                    if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        done.store(true, Ordering::Release);
+                    }
+                });
+            }
+            for r in 0..READERS {
+                let (pool, tree, committed, last, done, torn, lost, reads, checked, start) = (
+                    &pool, &tree, &committed, &last, &done, &torn, &lost, &reads, &checked, &start,
+                );
+                s.spawn(move || {
+                    // Long-lived Descender kept for the entire thread so `fast_inner` stays warm
+                    // and tracks every `inner_epoch` bump across leaf, inner, and root splits.
+                    let mut d = Descender::new();
+                    let mut rng = Rng(0x5EED_FACE_0001 ^ (r + 1));
+                    start.wait();
+                    let mut iter = 0u64;
+                    while !done.load(Ordering::Acquire) || iter < min_reads_per_reader {
+                        let k = if iter.is_multiple_of(2) {
+                            let w = rng.below(WRITERS);
+                            let recent = last[w as usize].load(Ordering::Acquire);
+                            if recent == u64::MAX {
+                                rng.below(total as u64)
+                            } else {
+                                recent
+                            }
+                        } else {
+                            rng.below(total as u64)
+                        };
+                        let floor = committed[k as usize].load(Ordering::Acquire);
+                        let res =
+                            match tree.read_with(
+                                pool,
+                                &mut d,
+                                &k.to_be_bytes(),
+                                |cell| match cell {
+                                    Some(c) => Ok(Some(verify_crc_value(k, c.value))),
+                                    None => Ok(None),
+                                },
+                            ) {
+                                Ok(res) => res,
+                                Err(LimboError::MemoryBudget(_)) => {
+                                    std::thread::yield_now();
+                                    continue;
+                                }
+                                Err(err) => panic!("byte-order read key {k}: {err}"),
+                            };
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        iter += 1;
+                        if floor > 0 {
+                            checked.fetch_add(1, Ordering::Relaxed);
+                        }
+                        match res {
+                            Some(Some(gen)) => {
+                                if gen < floor {
+                                    lost.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Some(None) => {
+                                torn.fetch_add(1, Ordering::Relaxed);
+                            }
+                            None => {
+                                if floor > 0 {
+                                    lost.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(
+            torn.load(Ordering::Relaxed),
+            0,
+            "evict={evict_frames:?}: torn reads"
+        );
+        assert_eq!(
+            lost.load(Ordering::Relaxed),
+            0,
+            "evict={evict_frames:?}: lost updates"
+        );
+        assert!(
+            checked.load(Ordering::Relaxed) > 0,
+            "evict={evict_frames:?}: checked > 0"
+        );
+        assert!(
+            reads.load(Ordering::Relaxed) >= READERS * min_reads_per_reader,
+            "evict={evict_frames:?}: sufficient reads"
+        );
+        if evict_frames.is_some() {
+            let counts = pool.counts();
+            assert!(
+                counts.evictions > 0 && counts.spilled > 0 && counts.misses > 0,
+                "expected eviction pressure on byte-order backed pool: {counts:?}"
+            );
+        }
+        // Final full sweep through a long-lived Descender.
+        let mut d = Descender::new();
+        for k in 0..total as u64 {
+            let val = tree.get(&pool, &mut d, &k.to_be_bytes()).unwrap().unwrap();
+            assert_eq!(
+                verify_crc_value(k, &val),
+                Some(1),
+                "final byte-order key {k}"
+            );
+        }
+    }
+
+    // Part 1: In-memory byte-order tree (prime keys_per_writer = 997 => 5,982 keys).
+    run_byte_order_race(None, 997, 4_000);
+    // Part 2: 24-frame backed Simulated pool forcing heavy eviction & spilling (prime 397 => 2,382 keys).
+    run_byte_order_race(Some(24), 397, 2_000);
+}
+
 /// CC-1.INT-ZERO-ALLOC Deliverable 2: verifies dirty-range `PageWrite` (`write_range`/`dirty_range`/
 /// `finish`) and zero-shadow-copy `DirectPageWrite` (`Pool::write_direct`) flush strictly the
 /// modified bytes/words (e.g. 8 B / 1 word vs 4096 B / 512 words baseline, 0 B 4 KiB copy-in),

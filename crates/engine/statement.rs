@@ -2233,7 +2233,7 @@ impl Statement {
                 let text = String::from_utf8_lossy(token.value);
                 let index = if let Some(digits) = text.strip_prefix('?') {
                     if digits.is_empty() {
-                        max_index + 1
+                        max_index.saturating_add(1)
                     } else {
                         digits.parse().unwrap_or(0)
                     }

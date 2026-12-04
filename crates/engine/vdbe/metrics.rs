@@ -140,7 +140,7 @@ impl StatementMetrics {
 
     /// Get total row operations
     pub fn total_row_ops(&self) -> u64 {
-        self.rows_read + self.rows_written
+        self.rows_read.saturating_add(self.rows_written)
     }
 
     /// Merge another metrics instance into this one (for aggregation)

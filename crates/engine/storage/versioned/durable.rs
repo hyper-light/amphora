@@ -1814,6 +1814,7 @@ impl Database {
                     return Ok(BatchInsertOutcome::ConflictAt { pos, inserted: pos });
                 }
                 let _ = self.put(d, txn, tree, key, value)?;
+                txn.note_fww_subsumed();
                 pos = pos.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
             }
         }
@@ -5693,10 +5694,9 @@ mod tests {
     }
 
     /// AC-NS.2.1 & T-T1.3.1: Leaf-batched sorted fresh rowid inserts preserve exact duplicate
-    /// conflict reporting, overflow payloads, savepoint rollback SSI predicate tracking, and
-    /// full crash recovery across reopen.
+    /// conflict reporting, overflow payloads, savepoint rollback, and crash recovery across reopen.
     #[test]
-    fn leaf_batched_rowid_insert_preserves_ssi_savepoint_rollback_conflict_and_reopen() {
+    fn leaf_batched_rowid_insert_preserves_conflict_overflow_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("batch_ssi.db");
         let big = "Z".repeat(6_000);
@@ -5769,5 +5769,322 @@ mod tests {
             sql_rows(&reopened, "PRAGMA integrity_check"),
             vec![vec![crate::Value::build_text("ok")]]
         );
+    }
+
+    /// AC-NS.2.1: Rolling back a leaf-batched multi-row `INSERT` (including overflow rows) to a
+    /// `SAVEPOINT` must preserve point-read validation across all three serializable modes
+    /// (`Precision`, `OCC`, and `SSI`) so a two-connection G2 write skew is always refused with
+    /// `SerializationFailure`.
+    #[test]
+    fn leaf_batched_rowid_insert_savepoint_rollback_refuses_g2_write_skew_precision_occ_and_ssi() {
+        use super::super::version::{Rules, Validation};
+
+        // Part 1: Two-connection SQL G2 write-skew check on default SQLite (`Validation::Precision`)
+        // and PostgreSQL `SERIALIZABLE` (`Validation::Ssi`), covering both inline and overflow rows.
+        let big = "W".repeat(6_000);
+        for (label, postgres, batch_sql) in [
+            (
+                "sqlite-precision-inline",
+                false,
+                "INSERT INTO a VALUES (1, 'T1'), (2, 'T1')".to_string(),
+            ),
+            (
+                "sqlite-precision-overflow",
+                false,
+                format!("INSERT INTO a VALUES (1, '{big}'), (2, 'T1')"),
+            ),
+            (
+                "postgres-ssi-inline",
+                true,
+                "INSERT INTO a VALUES (1, 'T1'), (2, 'T1')".to_string(),
+            ),
+        ] {
+            let io: Arc<dyn crate::io::IO> = Arc::new(crate::MemoryIO::new());
+            let dialect: Arc<dyn crate::Dialect> = if postgres {
+                Arc::new(crate::PostgresDialect::new())
+            } else {
+                Arc::new(crate::SqliteDialect)
+            };
+            let db = crate::Database::open_file(io, ":memory:", dialect).unwrap();
+            let setup = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            setup
+                .execute("CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            setup
+                .execute("CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+
+            let t1 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let t2 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+
+            if postgres {
+                t1.set_isolation(super::super::switch::Level::Serializable);
+                t2.set_isolation(super::super::switch::Level::Serializable);
+            }
+            t1.execute("BEGIN").unwrap();
+            assert_eq!(
+                sql_rows(&t1, "SELECT count(*) FROM b WHERE id = 99"),
+                vec![vec![crate::Value::from_i64(0)]]
+            );
+            t1.execute("SAVEPOINT s").unwrap();
+            t1.execute(&batch_sql).unwrap();
+            t1.execute("ROLLBACK TO s").unwrap();
+            t1.execute("RELEASE s").unwrap();
+            t1.execute("INSERT INTO b VALUES (1, 'T1 saw a.1 free')")
+                .unwrap();
+
+            t2.execute("BEGIN").unwrap();
+            assert_eq!(
+                sql_rows(&t2, "SELECT count(*) FROM b WHERE id = 1"),
+                vec![vec![crate::Value::from_i64(0)]]
+            );
+            t2.execute("INSERT INTO a VALUES (1, 'T2')").unwrap();
+            t2.execute("COMMIT").unwrap();
+
+            let t1_commit = t1.execute("COMMIT");
+            assert!(
+                matches!(t1_commit, Err(LimboError::SerializationFailure)),
+                "{label}: expected SerializationFailure on G2 write skew after ROLLBACK TO, got {t1_commit:?}"
+            );
+            assert_eq!(
+                sql_rows(&setup, "SELECT id, v FROM a ORDER BY id"),
+                vec![vec![
+                    crate::Value::from_i64(1),
+                    crate::Value::build_text("T2")
+                ]],
+                "{label}: final table a"
+            );
+            assert!(
+                sql_rows(&setup, "SELECT id, v FROM b ORDER BY id").is_empty(),
+                "{label}: final table b must stay empty"
+            );
+        }
+
+        // Part 2: Direct `durable::Database` (per-txn `Rules`) AND `Versioned::with_validation`
+        // (DB-default `Rules::default()`) two-transaction G2 checks across ALL THREE serializable
+        // validation modes (`Precision`, `Occ`, `Ssi`).
+        let key1 = 1i64.to_be_bytes();
+        let key2 = 2i64.to_be_bytes();
+        for validation in [Validation::Precision, Validation::Occ, Validation::Ssi] {
+            // 2a. `durable::Database::put_sorted_fresh_rowid_batch` + `rollback_to` with per-txn rules.
+            let disk = Arc::new(Simulated::new(7, 1).unwrap());
+            let db = Database::open(disk, 2_000, 2, cmp).unwrap();
+            db.v.mark_tree_byte_order(0);
+            db.v.mark_tree_byte_order(1);
+
+            let mut d1 = Descender::new();
+            let mut d2 = Descender::new();
+            let mut t1 = db.begin().unwrap();
+            let mut t2 = db.begin().unwrap();
+            t1.isolate(Rules {
+                validation: Some(validation),
+                waits: false,
+                follows: false,
+            });
+            t2.isolate(Rules {
+                validation: Some(validation),
+                waits: false,
+                follows: false,
+            });
+
+            let sp = t1.savepoint();
+            let outcome = db
+                .put_sorted_fresh_rowid_batch(
+                    &mut d1,
+                    &mut t1,
+                    0,
+                    &[(&key1, b"T1-1"), (&key2, b"T1-2")],
+                )
+                .unwrap();
+            assert_eq!(
+                outcome,
+                super::super::version::BatchInsertOutcome::AllInserted,
+                "{validation:?} (durable): batch insert outcome"
+            );
+            db.rollback_to(&mut d1, &mut t1, sp).unwrap();
+            let _ = db.put(&mut d1, &mut t1, 1, &key1, b"T1-b1").unwrap();
+
+            let seen_b1 = db.v.with_tree(1, |vt| {
+                vt.read(&db.v.pool, &mut d2, &db.v.clock, &mut t2, &key1)
+            });
+            assert_eq!(
+                seen_b1.unwrap(),
+                None,
+                "{validation:?} (durable): T2 sees b.1 absent"
+            );
+            let _ = db.put(&mut d2, &mut t2, 0, &key1, b"T2-a1").unwrap();
+            db.commit(t2, &mut d2, db.lane(), false).unwrap();
+
+            let res = db.commit(t1, &mut d1, db.lane(), false);
+            assert!(
+                matches!(res, Err(LimboError::SerializationFailure)),
+                "{validation:?} (durable): expected SerializationFailure after batch SAVEPOINT rollback, got {res:?}"
+            );
+
+            // 2b. `Versioned::with_validation(validation)` DB-default (`Rules::default()`).
+            let v = super::super::version::Versioned::new(128, 2, |_| cmp())
+                .unwrap()
+                .with_validation(validation);
+            let (a, b) = (0u64, 1u64);
+            v.mark_tree_byte_order(a);
+            v.mark_tree_byte_order(b);
+            let mut d1 = Descender::new();
+            let mut d2 = Descender::new();
+            let mut t1 = v.clock.begin().unwrap();
+            let mut t2 = v.clock.begin().unwrap();
+            let sp = t1.savepoint();
+            let outcome = v
+                .with_tree(a, |vt| {
+                    vt.put_sorted_fresh_batch(
+                        &v.pool,
+                        &mut d1,
+                        &v.clock,
+                        &mut t1,
+                        &[(&key1, b"T1-1"), (&key2, b"T1-2")],
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                outcome,
+                super::super::version::BatchInsertOutcome::AllInserted,
+                "{validation:?} (db-default): batch insert outcome"
+            );
+            v.rollback_to(&mut t1, sp, &mut d1).unwrap();
+            v.with_tree(b, |vt| {
+                vt.set(&v.pool, &mut d1, &v.clock, &mut t1, &key1, b"T1-b1")
+            })
+            .unwrap();
+            let seen_b1 = v
+                .with_tree(b, |vt| vt.read(&v.pool, &mut d2, &v.clock, &mut t2, &key1))
+                .unwrap();
+            assert_eq!(
+                seen_b1, None,
+                "{validation:?} (db-default): T2 sees b.1 absent"
+            );
+            v.with_tree(a, |vt| {
+                vt.set(&v.pool, &mut d2, &v.clock, &mut t2, &key1, b"T2-a1")
+            })
+            .unwrap();
+            v.commit(t2, &mut d2).unwrap();
+            let res = v.commit(t1, &mut d1);
+            assert!(
+                matches!(res, Err(LimboError::SerializationFailure)),
+                "{validation:?} (db-default): expected SerializationFailure after batch SAVEPOINT rollback, got {res:?}"
+            );
+        }
+
+        // Part 3: Budget refusal while preserving FWW-subsumed reads in `rollback_to` must leave
+        // the transaction intact (not half-truncated) so rollback is atomic.
+        {
+            let v = super::super::version::Versioned::new(128, 1, |_| cmp())
+                .unwrap()
+                .with_budget(16 * 1024);
+            let a = 0u64;
+            v.mark_tree_byte_order(a);
+            let mut d = Descender::new();
+            let mut txn = v.clock.begin().unwrap();
+            let sp = txn.savepoint();
+            let mut keys = Vec::new();
+            let mut rows = Vec::new();
+            for i in 1i64..=32 {
+                keys.push(i.to_be_bytes());
+            }
+            for k in &keys {
+                rows.push((k.as_slice(), b"val".as_slice()));
+            }
+            let outcome = v
+                .with_tree(a, |vt| {
+                    vt.put_sorted_fresh_batch(&v.pool, &mut d, &v.clock, &mut txn, &rows)
+                })
+                .unwrap();
+            assert_eq!(
+                outcome,
+                super::super::version::BatchInsertOutcome::AllInserted
+            );
+            // Exhaust remaining global budget so `rollback_to`'s read preservation cannot allocate.
+            let mut drained = 0u64;
+            for step in [4096u64, 512, 64, 16, 1] {
+                while v
+                    .clock
+                    .budget()
+                    .credit_budget()
+                    .take("test-drain", step)
+                    .is_ok()
+                {
+                    drained += step;
+                }
+            }
+            let redo_before = txn.redo_bytes().len();
+            let ops_before = txn.redo_op_count();
+            let rb = v.rollback_to(&mut txn, sp, &mut d);
+            assert!(
+                matches!(rb, Err(LimboError::MemoryBudget(_))),
+                "expected MemoryBudget refusal on exhausted budget, got {rb:?}"
+            );
+            // Transaction redo buffer must remain untouched (no half-applied rollback).
+            assert_eq!(txn.redo_bytes().len(), redo_before);
+            assert_eq!(txn.redo_op_count(), ops_before);
+            // Release drained credit and verify rollback now succeeds cleanly.
+            v.clock.budget().credit_budget().give(drained);
+            v.rollback_to(&mut txn, sp, &mut d).unwrap();
+            assert_eq!(txn.redo_bytes().len(), 0);
+            assert_eq!(txn.redo_op_count(), 0);
+            v.abort(txn, &mut d).unwrap();
+        }
+
+        // Part 4: Concurrent explicit rowid commits prevent a rolling-back writer from rewinding
+        // `RowidAllocator` below a concurrently committed rowid (`AC-NS.2.1`), both when the
+        // concurrent commit is above the rolled-back range and when it falls inside `(before, after]`.
+        {
+            let io: Arc<dyn crate::io::IO> = Arc::new(crate::MemoryIO::new());
+            let db =
+                crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+            let c1 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let c2 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            c1.execute("CREATE TABLE r(id INTEGER PRIMARY KEY, u INTEGER UNIQUE)")
+                .unwrap();
+            c1.execute("INSERT INTO r VALUES (1, 10)").unwrap();
+
+            // c1 reserves rowids 2, 3, 4 in an uncommitted transaction, while c2 commits explicit
+            // rowid 10. When c1 rolls back, `max_rowid` stays at 10 so the next auto rowid is 11.
+            c1.execute("BEGIN").unwrap();
+            c1.execute("INSERT INTO r(u) VALUES (20), (30), (40)")
+                .unwrap();
+            c2.execute("INSERT INTO r VALUES (10, 99)").unwrap();
+            c1.execute("ROLLBACK").unwrap();
+            c1.execute("INSERT INTO r(u) VALUES (50)").unwrap();
+            assert_eq!(
+                sql_rows(&c1, "SELECT id FROM r WHERE u = 50"),
+                vec![vec![crate::Value::from_i64(11)]]
+            );
+
+            // Direct `RowidAllocator` floor check when a concurrent commit lands strictly inside
+            // another transaction's uncommitted reservation `(1, 4]`: rewind must stop at 3.
+            let disk = Arc::new(Simulated::new(11, 1).unwrap());
+            let vdb = Database::open(disk, 2_000, 1, cmp).unwrap();
+            vdb.v
+                .with_tree(0, |vt| {
+                    assert_eq!(vt.init_and_next_rowid_block(Some(1), 3), Some(1));
+                    // Concurrent writer explicitly observes and commits rowid 3 inside (1, 4].
+                    assert_eq!(vt.observe_rowid(3), Some((3, 3)));
+                    vt.note_committed_rowid(3);
+                    // First writer rolls back its reservation (1, 4]: must clamp at floor 3.
+                    vt.rewind_rowid(1, 4);
+                    let res = vt.try_next_rowid_after(None).unwrap();
+                    assert_eq!(res.allocated, Some((4, Some(3))));
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 }

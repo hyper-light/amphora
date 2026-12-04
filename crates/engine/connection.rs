@@ -3400,7 +3400,7 @@ impl Connection {
                         let (backing_table_name, seq_name) = entry;
                         let normalized = crate::util::normalize_ident(&seq_name);
                         if inner.fresh.sequences.contains_key(&normalized) {
-                            *idx += 1;
+                            *idx = idx.saturating_add(1);
                             *stmt = None;
                             *meta = None;
                             *seq = None;
@@ -3440,7 +3440,7 @@ impl Connection {
                         }
                         let sequence = seq.take().expect("sequence set above");
                         inner.fresh.sequences.insert(normalized, Arc::new(sequence));
-                        *idx += 1;
+                        *idx = idx.saturating_add(1);
                         *stmt = None;
                         *meta = None;
                         *watermark_stmt = None;
@@ -7025,7 +7025,7 @@ impl Connection {
                     let already_present =
                         self.with_schema(MAIN_DB_ID, |s| s.get_sequence(&normalized).is_some());
                     if already_present {
-                        *idx += 1;
+                        *idx = idx.saturating_add(1);
                         *stmt = None;
                         *meta = None;
                         *seq = None;
@@ -7069,7 +7069,7 @@ impl Connection {
                             .sequences
                             .insert(normalized.clone(), Arc::new(sequence));
                     })?;
-                    *idx += 1;
+                    *idx = idx.saturating_add(1);
                     *stmt = None;
                     *meta = None;
                     *watermark_stmt = None;
@@ -7323,7 +7323,7 @@ impl Connection {
                                 s.get_btree_table(&backing_table_name).is_some()
                             });
                             if !has_backing {
-                                *idx += 1;
+                                *idx = idx.saturating_add(1);
                                 continue;
                             }
                             let seq = self
@@ -7367,7 +7367,7 @@ impl Connection {
                                     value > last_used_id || (value == last_used_id && is_called)
                                 });
                             if next_id_is_above_last_used {
-                                *idx += 1;
+                                *idx = idx.saturating_add(1);
                                 *sub = SyncRowStep::Start;
                                 continue;
                             }
@@ -7398,7 +7398,7 @@ impl Connection {
                                     first_unsafe,
                                 );
                             }
-                            *idx += 1;
+                            *idx = idx.saturating_add(1);
                             *sub = SyncRowStep::Start;
                         }
                     }
@@ -8151,7 +8151,7 @@ impl Connection {
         };
         // ROLLBACK TO keeps the target savepoint itself on the stack;
         // only nested savepoints above it are discarded.
-        savepoints.truncate(target_idx + 1);
+        savepoints.truncate(target_idx.saturating_add(1));
         Some(info)
     }
 
