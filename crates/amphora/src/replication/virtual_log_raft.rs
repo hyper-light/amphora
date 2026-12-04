@@ -944,27 +944,19 @@ impl HyperRaftLoglet {
         Ok(self.tail.lock()?.takes_appends().is_ok())
     }
 
-    /// Whether another leader's entries took position `pos` from this member: an append there
-    /// can never commit.
+    /// Whether another leader's entries took position `pos` from this member, or the group
+    /// committed a seal before `pos`: an append there can never commit.
     pub fn refused(&self, pos: LogPos) -> Result<bool> {
-        Ok(self
-            .tail
-            .lock()?
+        let st = self.tail.lock()?;
+        Ok(st
             .refused
-            .is_some_and(|(from, through)| pos.0 >= from && pos.0 <= through))
+            .is_some_and(|(from, through)| pos.0 >= from && pos.0 <= through)
+            || matches!(st.phase, Phase::Sealed { at } if pos.0 > at))
     }
 
     /// The fence [`VirtualLog::compact_through`] never crosses.
     pub fn materialized_pos(&self) -> LogPos {
         LogPos(self.tail.materialized.load(Ordering::Acquire))
-    }
-
-    /// Highest local position ever issued by this member (including refused or pending tickets).
-    fn highest_issued_pos(&self) -> Result<LogPos> {
-        let st = self.tail.lock()?;
-        let next_issued = st.next_pos.saturating_sub(1);
-        let refused_through = st.refused.map_or(0, |(_, through)| through);
-        Ok(LogPos(st.durable.max(next_issued).max(refused_through)))
     }
 
     /// Bounded wait horizon for sealing: the larger of Amphora's documented session horizon and
@@ -1255,14 +1247,6 @@ impl ReplicatedLoglet {
         }
     }
 
-    fn highest_issued_pos(&self) -> Result<LogPos> {
-        match self {
-            Self::HyperRaft(loglet) => loglet.highest_issued_pos(),
-            Self::LazyOrder(loglet) => Ok(loglet.durable_pos()),
-            Self::FastPath(loglet) => Ok(loglet.durable_pos()),
-        }
-    }
-
     fn seal_wait_bound(&self) -> Duration {
         match self {
             Self::HyperRaft(loglet) => loglet.seal_wait_bound(),
@@ -1416,9 +1400,6 @@ struct OwnedSegment {
     base: u64,
     sealed: AtomicBool,
     sealed_end: AtomicU64,
-    /// Highest global position issued by this segment at seal time (`>= sealed_end`).
-    /// Positions in `(sealed_end, issued_end]` were issued by this segment and refused/uncommitted.
-    issued_end: AtomicU64,
     log: ReplicatedLoglet,
 }
 
@@ -1439,20 +1420,6 @@ struct SwappableVirtualLogInner {
     changed: Condvar,
 }
 
-/// Resolution of a global log position across the segment chain (`no-implicit-states`).
-enum PositionOwner<'a> {
-    /// Global position 0 or no owning segment exists.
-    None,
-    /// Position belongs to segment `idx` at local position `local`.
-    Segment {
-        idx: usize,
-        seg: &'a OwnedSegment,
-        local: LogPos,
-    },
-    /// Position falls in `(sealed_end, issued_end]` of a sealed segment and was never committed.
-    RefusedBySealed,
-}
-
 /// RAII transition guard for [`SwappableVirtualLog::hot_swap_until`] and
 /// [`SwappableVirtualLog::seal_for_reconfig_until`]: guarantees `ReconfigState.lifecycle` can
 /// never remain wedged in `SwapLifecycle::Swapping` on any error or early-return exit.
@@ -1460,7 +1427,6 @@ struct SwapGuard<'a> {
     inner: &'a SwappableVirtualLogInner,
     cur_seg: Option<&'a OwnedSegment>,
     sealed_at: Option<u64>,
-    issued_at: u64,
     active: bool,
 }
 
@@ -1470,7 +1436,6 @@ impl<'a> SwapGuard<'a> {
             inner,
             cur_seg: None,
             sealed_at: None,
-            issued_at: 0,
             active: true,
         }
     }
@@ -1478,11 +1443,6 @@ impl<'a> SwapGuard<'a> {
     fn note_sealed(&mut self, cur_seg: &'a OwnedSegment, global_end: u64) {
         self.cur_seg = Some(cur_seg);
         self.sealed_at = Some(global_end);
-        self.issued_at = self.issued_at.max(global_end);
-    }
-
-    fn note_issued(&mut self, global_issued: u64) {
-        self.issued_at = self.issued_at.max(global_issued);
     }
 
     fn finish_swap(mut self, next_idx: usize, prev_hlc: u64, record: SwapRecord) -> Result<()> {
@@ -1523,8 +1483,6 @@ impl Drop for SwapGuard<'_> {
             Some(at) => {
                 if let Some(seg) = self.cur_seg {
                     seg.sealed_end.store(at, Ordering::Release);
-                    seg.issued_end
-                        .fetch_max(self.issued_at.max(at), Ordering::AcqRel);
                     seg.sealed.store(true, Ordering::Release);
                 }
                 SwapLifecycle::Sealed { at }
@@ -1591,7 +1549,6 @@ impl SwappableVirtualLog {
             base: 0,
             sealed: AtomicBool::new(false),
             sealed_end: AtomicU64::new(0),
-            issued_end: AtomicU64::new(0),
             log: initial,
         };
         let slot0 = slots.first().ok_or_else(|| {
@@ -1746,20 +1703,13 @@ impl SwappableVirtualLog {
         let next_base = global_end
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
-        let local_issued = cur_seg.log.highest_issued_pos()?.0.max(local_end.0);
-        let global_issued = cur_seg
-            .base
-            .checked_add(local_issued)
-            .ok_or(LimboError::IntegerOverflow)?;
-        guard.note_issued(global_issued);
         let prev_hlc = cur_seg.log.last_hlc()?;
         let next_idx = cur_idx.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
 
-        // Publish seal and issued bounds on the outgoing segment BEFORE installing the successor
-        // and publishing `active = next_idx`, so every reader observing `active == next_idx` sees
-        // `cur_seg`'s exact closed and refused-ticket boundaries and the initialized successor.
+        // Publish seal bounds on the outgoing segment BEFORE installing the successor and
+        // publishing `active = next_idx`, so every reader observing `active == next_idx` sees
+        // `cur_seg`'s exact closed boundary and the initialized successor.
         cur_seg.sealed_end.store(global_end, Ordering::Release);
-        cur_seg.issued_end.store(global_issued, Ordering::Release);
         cur_seg.sealed.store(true, Ordering::Release);
 
         let slot = self.inner.segments.get(next_idx).ok_or_else(|| {
@@ -1769,7 +1719,6 @@ impl SwappableVirtualLog {
             base: global_end,
             sealed: AtomicBool::new(false),
             sealed_end: AtomicU64::new(0),
-            issued_end: AtomicU64::new(0),
             log: next,
         })
         .map_err(|_| {
@@ -1818,11 +1767,12 @@ impl SwappableVirtualLog {
             let seg = self.segment(idx)?;
             match seg.log.append(payload, hlc_ts) {
                 Ok(local_ticket) => {
+                    let local = local_ticket.local_pos();
                     let global = seg
                         .base
-                        .checked_add(local_ticket.pos().0)
+                        .checked_add(local)
                         .ok_or(LimboError::IntegerOverflow)?;
-                    return Ok(LogTicket::new(LogPos(global)));
+                    return Ok(LogTicket::for_segment(idx, local, global));
                 }
                 Err(LimboError::ReadOnly) => {
                     let st = self.wait_until_not_swapping(self.lock_reconfig()?, deadline)?;
@@ -1856,70 +1806,39 @@ impl SwappableVirtualLog {
             .base
             .checked_add(local_end.0)
             .ok_or(LimboError::IntegerOverflow)?;
-        let local_issued = seg.log.highest_issued_pos()?.0.max(local_end.0);
-        let global_issued = seg
-            .base
-            .checked_add(local_issued)
-            .ok_or(LimboError::IntegerOverflow)?;
-        guard.note_issued(global_issued);
         let prev_hlc = seg.log.last_hlc()?;
         seg.sealed_end.store(global_end, Ordering::Release);
-        seg.issued_end.store(global_issued, Ordering::Release);
         seg.sealed.store(true, Ordering::Release);
 
         guard.finish_sealed(prev_hlc, global_end)?;
         Ok(LogPos(global_end))
     }
 
-    fn owner_of(&self, global_pos: LogPos) -> Result<PositionOwner<'_>> {
-        if global_pos.0 == 0 {
-            return Ok(PositionOwner::None);
+    fn bound_segment(&self, seg_idx: usize, local: u64, global: LogPos) -> Result<&OwnedSegment> {
+        let Some(seg) = self.inner.segments.get(seg_idx).and_then(OnceLock::get) else {
+            return Err(LimboError::InvalidArgument(format!(
+                "swappable log: ticket segment {seg_idx} is not installed"
+            )));
+        };
+        if seg.base.checked_add(local) != Some(global.0) {
+            return Err(LimboError::InvalidArgument(format!(
+                "swappable log: ticket (segment={seg_idx}, local={local}, pos={}) does not match segment base {}",
+                global.0, seg.base
+            )));
         }
-        let max_idx = self.inner.active.load(Ordering::Acquire);
-        for idx in 0..=max_idx {
-            let seg = self.segment(idx)?;
-            if global_pos.0 <= seg.base {
-                continue;
-            }
-            let is_sealed = seg.sealed.load(Ordering::Acquire);
-            if !is_sealed {
-                let local = global_pos
-                    .0
-                    .checked_sub(seg.base)
-                    .ok_or(LimboError::IntegerOverflow)?;
-                return Ok(PositionOwner::Segment {
-                    idx,
-                    seg,
-                    local: LogPos(local),
-                });
-            }
-            let sealed_end = seg.sealed_end.load(Ordering::Acquire);
-            if global_pos.0 <= sealed_end {
-                let local = global_pos
-                    .0
-                    .checked_sub(seg.base)
-                    .ok_or(LimboError::IntegerOverflow)?;
-                return Ok(PositionOwner::Segment {
-                    idx,
-                    seg,
-                    local: LogPos(local),
-                });
-            }
-            let issued_end = seg.issued_end.load(Ordering::Acquire);
-            if global_pos.0 <= issued_end {
-                return Ok(PositionOwner::RefusedBySealed);
-            }
-        }
-        Ok(PositionOwner::None)
+        Ok(seg)
     }
 
-    /// Resolves the segment holding a committed durable record at `global_pos`, skipping sealed
-    /// segments whose `sealed_end < global_pos`.
-    fn committed_owner_of(&self, global_pos: LogPos) -> Result<Option<(&OwnedSegment, LogPos)>> {
+    /// Resolves the segment holding a committed durable record at `global_pos` among segments
+    /// `0..=max_idx`, skipping sealed segments whose `sealed_end < global_pos`.
+    fn committed_owner_of(
+        &self,
+        global_pos: LogPos,
+        max_idx: usize,
+    ) -> Result<Option<(usize, &OwnedSegment, LogPos)>> {
         if global_pos.0 == 0 {
             return Ok(None);
         }
-        let max_idx = self.inner.active.load(Ordering::Acquire);
         for idx in 0..=max_idx {
             let seg = self.segment(idx)?;
             if global_pos.0 <= seg.base {
@@ -1931,18 +1850,37 @@ impl SwappableVirtualLog {
                     .0
                     .checked_sub(seg.base)
                     .ok_or(LimboError::IntegerOverflow)?;
-                return Ok(Some((seg, LogPos(local))));
+                return Ok(Some((idx, seg, LogPos(local))));
             }
         }
         Ok(None)
     }
 
-    pub fn refused(&self, pos: LogPos) -> Result<bool> {
-        match self.owner_of(pos)? {
-            PositionOwner::None => Ok(false),
-            PositionOwner::RefusedBySealed => Ok(true),
-            PositionOwner::Segment { seg, local, .. } => seg.log.refused(local),
+    /// Whether `ticket`'s append was permanently refused (either overwritten/rejected by its
+    /// segment or left past the seal boundary of its sealed segment).
+    pub fn refused(&self, ticket: LogTicket) -> Result<bool> {
+        let global = ticket.pos();
+        if global.0 == 0 {
+            return Ok(false);
         }
+        if let Some(seg_idx) = ticket.bound_segment() {
+            let local = ticket.local_pos();
+            if local == 0 {
+                return Ok(false);
+            }
+            let seg = self.bound_segment(seg_idx, local, global)?;
+            if seg.sealed.load(Ordering::Acquire)
+                && global.0 > seg.sealed_end.load(Ordering::Acquire)
+            {
+                return Ok(true);
+            }
+            return seg.log.refused(LogPos(local));
+        }
+        let max_idx = self.inner.active.load(Ordering::Acquire);
+        let Some((_, seg, local)) = self.committed_owner_of(global, max_idx)? else {
+            return Ok(false);
+        };
+        seg.log.refused(local)
     }
 
     pub fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
@@ -1974,7 +1912,8 @@ impl SwappableVirtualLog {
     }
 
     fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
-        let Some((seg, local)) = self.committed_owner_of(pos)? else {
+        let max_idx = self.inner.active.load(Ordering::Acquire);
+        let Some((_, seg, local)) = self.committed_owner_of(pos, max_idx)? else {
             return Ok(None);
         };
         seg.log.hlc_at(local)
@@ -1988,23 +1927,45 @@ impl VirtualLog for SwappableVirtualLog {
 
     fn await_durable(&self, ticket: LogTicket, deadline: Instant) -> Result<LogPos> {
         let global = ticket.pos();
+        if global.0 == 0 {
+            return Err(LimboError::InvalidArgument(
+                "swappable log: ticket position 0 has no owning segment".into(),
+            ));
+        }
+        if let Some(seg_idx) = ticket.bound_segment() {
+            let local = ticket.local_pos();
+            if local == 0 {
+                return Err(LimboError::InvalidArgument(
+                    "swappable log: ticket local position 0 is invalid".into(),
+                ));
+            }
+            let seg = self.bound_segment(seg_idx, local, global)?;
+            if seg.sealed.load(Ordering::Acquire)
+                && global.0 > seg.sealed_end.load(Ordering::Acquire)
+            {
+                return Err(LimboError::ReadOnly);
+            }
+            let local_durable = seg
+                .log
+                .await_durable(LogTicket::new(LogPos(local)), deadline)?;
+            return seg
+                .base
+                .checked_add(local_durable.0)
+                .map(LogPos)
+                .ok_or(LimboError::IntegerOverflow);
+        }
         loop {
-            let (idx, seg, local) = match self.owner_of(global)? {
-                PositionOwner::None => {
-                    return Err(LimboError::InvalidArgument(format!(
-                        "swappable log: ticket position {} has no owning segment",
-                        global.0
-                    )));
+            let max_idx = self.inner.active.load(Ordering::Acquire);
+            let Some((idx, seg, local)) = self.committed_owner_of(global, max_idx)? else {
+                let st = self.wait_until_not_swapping(self.lock_reconfig()?, deadline)?;
+                if st.lifecycle == SwapLifecycle::Open && st.active > max_idx {
+                    continue;
                 }
-                PositionOwner::RefusedBySealed => return Err(LimboError::ReadOnly),
-                PositionOwner::Segment { idx, seg, local } => (idx, seg, local),
+                return Err(LimboError::ReadOnly);
             };
             match seg.log.await_durable(LogTicket::new(local), deadline) {
                 Ok(_) => return Ok(global),
                 Err(LimboError::ReadOnly) => {
-                    if seg.log.refused(local)? {
-                        return Err(LimboError::ReadOnly);
-                    }
                     let st = self.wait_until_not_swapping(self.lock_reconfig()?, deadline)?;
                     if st.lifecycle == SwapLifecycle::Open && st.active > idx {
                         continue;
@@ -2122,7 +2083,7 @@ impl VirtualLog for SwappableVirtualLog {
 /// Extension trait for [`VirtualLog`] implementations wired into [`CommitPipeline`].
 pub trait PipelineLog: VirtualLog {
     fn member_id(&self) -> u64;
-    fn refused(&self, pos: LogPos) -> Result<bool>;
+    fn refused(&self, ticket: LogTicket) -> Result<bool>;
     fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>>;
     fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos>;
 }
@@ -2132,8 +2093,8 @@ impl PipelineLog for HyperRaftLoglet {
         self.id()
     }
 
-    fn refused(&self, pos: LogPos) -> Result<bool> {
-        HyperRaftLoglet::refused(self, pos)
+    fn refused(&self, ticket: LogTicket) -> Result<bool> {
+        HyperRaftLoglet::refused(self, LogPos(ticket.local_pos()))
     }
 
     fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
@@ -2150,8 +2111,8 @@ impl PipelineLog for ReplicatedLoglet {
         self.id()
     }
 
-    fn refused(&self, pos: LogPos) -> Result<bool> {
-        ReplicatedLoglet::refused(self, pos)
+    fn refused(&self, ticket: LogTicket) -> Result<bool> {
+        ReplicatedLoglet::refused(self, LogPos(ticket.local_pos()))
     }
 
     fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
@@ -2169,8 +2130,8 @@ impl PipelineLog for SwappableVirtualLog {
         self.segment(idx).map_or(0, |seg| seg.log.id())
     }
 
-    fn refused(&self, pos: LogPos) -> Result<bool> {
-        SwappableVirtualLog::refused(self, pos)
+    fn refused(&self, ticket: LogTicket) -> Result<bool> {
+        SwappableVirtualLog::refused(self, ticket)
     }
 
     fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
@@ -2305,7 +2266,7 @@ impl<L: PipelineLog> CommitPipeline<L> {
         let pos = match self.loglet.await_durable(ticket, deadline) {
             Ok(pos) => pos,
             Err(e) => {
-                if self.loglet.refused(ticket.pos())? {
+                if self.loglet.refused(ticket)? {
                     batch.publish_aborted()?;
                 }
                 return Err(e);
@@ -2817,7 +2778,6 @@ mod tests {
                 base: 1,
                 sealed: AtomicBool::new(false),
                 sealed_end: AtomicU64::new(0),
-                issued_end: AtomicU64::new(0),
                 log: ReplicatedLoglet::from(bogus),
             })
             .unwrap_or_else(|_| panic!("slot 1 unexpectedly occupied"));
@@ -2935,14 +2895,12 @@ mod tests {
         let seg1 = test_lazy_loglet();
         let cur_seg = swappable.segment(0).unwrap();
         cur_seg.sealed_end.store(1, Ordering::Release);
-        cur_seg.issued_end.store(1, Ordering::Release);
         cur_seg.sealed.store(true, Ordering::Release);
         swappable.inner.segments[1]
             .set(OwnedSegment {
                 base: 1,
                 sealed: AtomicBool::new(false),
                 sealed_end: AtomicU64::new(0),
-                issued_end: AtomicU64::new(0),
                 log: ReplicatedLoglet::from(Arc::clone(&seg1)),
             })
             .unwrap_or_else(|_| panic!("slot 1 occupied"));
@@ -3036,7 +2994,7 @@ mod tests {
         let _ = seg1.append(b"seg1-first", 200).unwrap();
         assert_eq!(seg1.durable_pos(), LogPos(1));
 
-        // Ticket 7 (in `(sealed_end=6, issued_end=7]`) MUST NOT be remapped to seg1 local 1!
+        // Ticket 7 (from seg0, past `sealed_end=6`) MUST NOT be remapped to seg1 local 1!
         let deadline = Instant::now() + Duration::from_secs(5);
         assert!(
             matches!(
@@ -3046,17 +3004,301 @@ mod tests {
             "refused ticket 7 must return ReadOnly, not commit against seg1"
         );
         assert!(
-            swappable.refused(LogPos(7)).unwrap(),
-            "refused(7) must be true after hot_swap"
+            swappable.refused(tickets[6]).unwrap(),
+            "refused(seg0 ticket 7) must be true after hot_swap"
         );
-        // Refused ticket 5 and 6 (within sealed_end) still report refused(pos) == true.
-        assert!(swappable.refused(LogPos(5)).unwrap());
-        assert!(swappable.refused(LogPos(6)).unwrap());
+        // Refused ticket 5 and 6 (within sealed_end) still report refused == true.
+        assert!(swappable.refused(tickets[4]).unwrap());
+        assert!(swappable.refused(tickets[5]).unwrap());
         // Committed ticket 4 remains valid and not refused.
-        assert!(!swappable.refused(LogPos(4)).unwrap());
+        assert!(!swappable.refused(tickets[3]).unwrap());
         assert_eq!(
             swappable.await_durable(tickets[3], deadline).unwrap(),
             LogPos(4)
         );
+    }
+
+    /// Wave-2 P2 regression: after a HyperRaft hot-swap whose outgoing segment sealed at `6`
+    /// with refused tickets through `7`, a real append through `SwappableVirtualLog` landing on
+    /// the successor at global position `7` MUST succeed (`await_durable == Ok(LogPos(7))`,
+    /// `refused == false`, served by `read_durable`, and `CommitPipeline::replicate` publishes
+    /// `Committed`), while the stale `seg0` ticket at global position `7` stays refused
+    /// (`await_durable == Err(ReadOnly)`, `refused == true`, and `CommitPipeline::settle`
+    /// publishes `Aborted`).
+    #[test]
+    fn successor_append_in_sealed_issued_gap_is_not_refused() {
+        let tail = leading_tail(1);
+        let raft_loglet = HyperRaftLoglet {
+            tail: Arc::clone(&tail),
+        };
+        let swappable = SwappableVirtualLog::new(ReplicatedLoglet::from(raft_loglet), 3).unwrap();
+
+        let mut old_tickets = Vec::new();
+        for pos in 1..=8u64 {
+            let env = envelope(pos);
+            let hlc = HlcTimestamp::MIN_RAW + pos * 10;
+            let t = swappable.append(&env, hlc).unwrap();
+            assert_eq!(t.pos(), LogPos(pos));
+            assert_eq!(t.segment(), 0);
+            assert_eq!(t.local_pos(), pos);
+            old_tickets.push(t);
+        }
+        for pos in 1..=4u64 {
+            let env = envelope(pos);
+            let data = frame(KIND_ENTRY, pos, HlcTimestamp::MIN_RAW + pos * 10, &env).unwrap();
+            let ctx = 1u64.to_le_bytes();
+            tail.commit(&EntryRef {
+                index: pos,
+                term: 1,
+                kind: EntryType::EntryNormal,
+                context: &ctx,
+                data: &data,
+            })
+            .unwrap();
+        }
+        for pos in 5..=6u64 {
+            let env = envelope(pos + 100);
+            let data = frame(KIND_ENTRY, pos, HlcTimestamp::MIN_RAW + pos * 10 + 1, &env).unwrap();
+            let ctx = 2u64.to_le_bytes();
+            tail.commit(&EntryRef {
+                index: pos,
+                term: 2,
+                kind: EntryType::EntryNormal,
+                context: &ctx,
+                data: &data,
+            })
+            .unwrap();
+        }
+        let seal = frame(KIND_SEAL, 0, HlcTimestamp::MIN_RAW + 61, &[]).unwrap();
+        let ctx2 = 2u64.to_le_bytes();
+        tail.commit(&EntryRef {
+            index: 7,
+            term: 2,
+            kind: EntryType::EntryNormal,
+            context: &ctx2,
+            data: &seal,
+        })
+        .unwrap();
+
+        let seg1 = test_lazy_loglet();
+        let swap = swappable
+            .hot_swap(ReplicatedLoglet::from(Arc::clone(&seg1)))
+            .unwrap();
+        assert_eq!(swap.sealed_at, LogPos(6));
+        assert_eq!(swap.next_base, LogPos(7));
+
+        let legit_env = envelope(777);
+        let t_seg1 = swappable
+            .append(&legit_env, HlcTimestamp::MIN_RAW + 200)
+            .unwrap();
+        assert_eq!(t_seg1.pos(), LogPos(7));
+        assert_eq!(t_seg1.segment(), 1);
+        assert_eq!(t_seg1.local_pos(), 1);
+        assert_eq!(seg1.durable_pos(), LogPos(1));
+        assert_eq!(swappable.durable_pos(), LogPos(7));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            swappable.await_durable(t_seg1, deadline).unwrap(),
+            LogPos(7),
+            "durable successor append at global pos 7 must not be refused"
+        );
+        assert!(
+            !swappable.refused(t_seg1).unwrap(),
+            "durable successor append at global pos 7 must report refused == false"
+        );
+        let records = swappable.read_durable(LogPos(6)).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].pos, LogPos(7));
+        assert_eq!(records[0].payload, legit_env);
+
+        // Stale tickets from seg0 at global positions 7 and 8 remain refused.
+        assert!(matches!(
+            swappable.await_durable(old_tickets[6], deadline),
+            Err(LimboError::ReadOnly)
+        ));
+        assert!(
+            swappable.refused(old_tickets[6]).unwrap(),
+            "stale seg0 ticket at global pos 7 must remain refused == true"
+        );
+        assert!(matches!(
+            swappable.await_durable(old_tickets[7], deadline),
+            Err(LimboError::ReadOnly)
+        ));
+        assert!(
+            swappable.refused(old_tickets[7]).unwrap(),
+            "stale seg0 ticket at global pos 8 must remain refused == true"
+        );
+
+        // End-to-end CommitPipeline settlement on the same SwappableVirtualLog:
+        // - stale seg0 ticket 7 settles as ReadOnly + BatchVisibility::Aborted;
+        // - durable seg1 ticket 7 settles as Committed + indexed;
+        // - end-to-end `replicate` landing at global pos 8 (also in seg0's sealed..issued gap)
+        //   commits and indexes without aborting, while stale seg0 ticket 8 aborts.
+        let pipeline = CommitPipeline::new(swappable.clone(), 1 << 20);
+        let stale_batch_7 = CommitBatchHeader::new();
+        assert!(matches!(
+            pipeline.settle(
+                old_tickets[6],
+                HlcTimestamp::MIN_RAW + 70,
+                deadline,
+                &stale_batch_7,
+            ),
+            Err(LimboError::ReadOnly)
+        ));
+        assert_eq!(stale_batch_7.visibility(), BatchVisibility::Aborted);
+
+        let legit_batch_7 = CommitBatchHeader::new();
+        let committed_7 = pipeline
+            .settle(
+                t_seg1,
+                HlcTimestamp::MIN_RAW + 200,
+                deadline,
+                &legit_batch_7,
+            )
+            .unwrap();
+        assert_eq!(committed_7.pos, LogPos(7));
+        assert!(committed_7.indexed);
+        assert_eq!(
+            legit_batch_7.visibility(),
+            BatchVisibility::Committed(HlcTimestamp::MIN_RAW + 200)
+        );
+
+        let legit_env_8 = envelope(888);
+        let legit_batch_8 = CommitBatchHeader::new();
+        let committed_8 = pipeline
+            .replicate(&legit_env_8, 1_000, deadline, &legit_batch_8)
+            .unwrap();
+        assert_eq!(committed_8.pos, LogPos(8));
+        assert!(committed_8.indexed);
+        assert_eq!(
+            legit_batch_8.visibility(),
+            BatchVisibility::Committed(committed_8.hlc)
+        );
+
+        let stale_batch_8 = CommitBatchHeader::new();
+        assert!(matches!(
+            pipeline.settle(
+                old_tickets[7],
+                HlcTimestamp::MIN_RAW + 80,
+                deadline,
+                &stale_batch_8,
+            ),
+            Err(LimboError::ReadOnly)
+        ));
+        assert_eq!(stale_batch_8.visibility(), BatchVisibility::Aborted);
+
+        // Malformed segment-bound tickets are rejected with typed InvalidArgument.
+        assert!(matches!(
+            swappable.await_durable(LogTicket::for_segment(99, 1, 1), deadline),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            swappable.await_durable(LogTicket::for_segment(1, 1, 99), deadline),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            swappable.refused(LogTicket::for_segment(1, 1, 99)),
+            Err(LimboError::InvalidArgument(_))
+        ));
+    }
+
+    /// Multi-hop hot-swap (`seg0 -> seg1 (HyperRaft, base > 0) -> seg2`): verifies segment-tagged
+    /// `LogTicket` disambiguation holds with non-zero segment bases across multiple reconfigurations.
+    #[test]
+    fn multi_hop_swap_preserves_segment_bound_ticket_identity() {
+        let seg0 = test_lazy_loglet();
+        let swappable = SwappableVirtualLog::new(ReplicatedLoglet::from(seg0), 4).unwrap();
+        let t0_1 = swappable.append(b"seg0-1", 10).unwrap();
+        let t0_2 = swappable.append(b"seg0-2", 20).unwrap();
+        assert_eq!(t0_1.segment(), 0);
+        assert_eq!(t0_2.pos(), LogPos(2));
+
+        let tail1 = leading_tail(1);
+        let raft1 = HyperRaftLoglet {
+            tail: Arc::clone(&tail1),
+        };
+        let swap1 = swappable.hot_swap(ReplicatedLoglet::from(raft1)).unwrap();
+        assert_eq!(swap1.sealed_at, LogPos(2));
+        assert_eq!(swap1.next_base, LogPos(3));
+
+        // Append local 1..=4 on seg1 (global 3..=6).
+        let mut seg1_tickets = Vec::new();
+        for local in 1..=4u64 {
+            let t = swappable.append(b"seg1", 100 + local * 10).unwrap();
+            assert_eq!(t.segment(), 1);
+            assert_eq!(t.local_pos(), local);
+            assert_eq!(t.pos(), LogPos(2 + local));
+            seg1_tickets.push(t);
+        }
+        // Commit local 1..=2 by proposer 1, overwrite local 3 + KIND_SEAL by proposer 2.
+        for local in 1..=2u64 {
+            let data = frame(KIND_ENTRY, local, 100 + local * 10, b"seg1").unwrap();
+            let ctx = 1u64.to_le_bytes();
+            tail1
+                .commit(&EntryRef {
+                    index: local,
+                    term: 1,
+                    kind: EntryType::EntryNormal,
+                    context: &ctx,
+                    data: &data,
+                })
+                .unwrap();
+        }
+        let other3 = frame(KIND_ENTRY, 3, 131, b"seg1-other").unwrap();
+        let ctx2 = 2u64.to_le_bytes();
+        tail1
+            .commit(&EntryRef {
+                index: 3,
+                term: 2,
+                kind: EntryType::EntryNormal,
+                context: &ctx2,
+                data: &other3,
+            })
+            .unwrap();
+        let seal1 = frame(KIND_SEAL, 0, 132, &[]).unwrap();
+        tail1
+            .commit(&EntryRef {
+                index: 4,
+                term: 2,
+                kind: EntryType::EntryNormal,
+                context: &ctx2,
+                data: &seal1,
+            })
+            .unwrap();
+
+        let seg2 = test_lazy_loglet();
+        let swap2 = swappable.hot_swap(ReplicatedLoglet::from(seg2)).unwrap();
+        assert_eq!(swap2.sealed_at, LogPos(5));
+        assert_eq!(swap2.next_base, LogPos(6));
+
+        let t2_1 = swappable.append(b"seg2-legit", 300).unwrap();
+        assert_eq!(t2_1.segment(), 2);
+        assert_eq!(t2_1.local_pos(), 1);
+        assert_eq!(t2_1.pos(), LogPos(6));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Same global pos 6: seg1's refused local 4 is refused; seg2's durable local 1 succeeds.
+        assert!(matches!(
+            swappable.await_durable(seg1_tickets[3], deadline),
+            Err(LimboError::ReadOnly)
+        ));
+        assert!(swappable.refused(seg1_tickets[3]).unwrap());
+        assert_eq!(swappable.await_durable(t2_1, deadline).unwrap(), LogPos(6));
+        assert!(!swappable.refused(t2_1).unwrap());
+
+        // Earlier segments' committed & overwritten tickets retain exact per-segment status.
+        assert_eq!(swappable.await_durable(t0_1, deadline).unwrap(), LogPos(1));
+        assert!(!swappable.refused(t0_1).unwrap());
+        assert_eq!(
+            swappable.await_durable(seg1_tickets[1], deadline).unwrap(),
+            LogPos(4)
+        );
+        assert!(!swappable.refused(seg1_tickets[1]).unwrap());
+        assert!(matches!(
+            swappable.await_durable(seg1_tickets[2], deadline),
+            Err(LimboError::ReadOnly)
+        ));
+        assert!(swappable.refused(seg1_tickets[2]).unwrap());
     }
 }

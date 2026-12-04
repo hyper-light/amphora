@@ -1513,7 +1513,7 @@ fn decompress_columnar_chunk_to_raw(data: &[u8], max_rows: usize, out: &mut Vec<
     let (kind, enc) = decode_columnar_wire(data, max_rows)?;
     let col = enc
         .decode()
-        .map_err(|_| corrupt("columnar chunk decode failed"))?;
+        .map_err(|e| corrupt(&format!("columnar chunk decode failed: {e}")))?;
     let mut st_buf = Vec::new();
     let mut val_buf = Vec::new();
     let is_valid = |i: usize| {
@@ -1741,7 +1741,7 @@ fn eval_encoded_int_filter(
                     push_valid_mask_all(packed.len, valid, out_mask)?;
                 } else {
                     col_pack::unpack(packed, unpack_buf)
-                        .map_err(|_| corrupt("horizontal packed unpack failed"))?;
+                        .map_err(|e| corrupt(&format!("horizontal packed unpack failed: {e}")))?;
                     out_mask
                         .try_reserve(unpack_buf.len())
                         .map_err(|_| LimboError::OutOfMemory)?;
@@ -1769,9 +1769,10 @@ fn eval_encoded_int_filter(
             if deltas.len != expected_len || deltas.len > max_rows {
                 return Err(corrupt("IntDelta length mismatch"));
             }
-            col_pack::unpack(deltas, unpack_buf).map_err(|_| corrupt("delta unpack failed"))?;
+            col_pack::unpack(deltas, unpack_buf)
+                .map_err(|e| corrupt(&format!("delta unpack failed: {e}")))?;
             col_pack::delta_decode(unpack_buf, bases)
-                .map_err(|_| corrupt("delta decode failed"))?;
+                .map_err(|e| corrupt(&format!("delta decode failed: {e}")))?;
             out_mask
                 .try_reserve(unpack_buf.len())
                 .map_err(|_| LimboError::OutOfMemory)?;
@@ -1784,7 +1785,7 @@ fn eval_encoded_int_filter(
         _ => {
             let decoded = enc
                 .decode()
-                .map_err(|_| corrupt("columnar int filter decode failed"))?;
+                .map_err(|e| corrupt(&format!("columnar int filter decode failed: {e}")))?;
             let ColValues::Int(vs) = decoded.values else {
                 return Err(corrupt("expected Int values in columnar filter"));
             };
@@ -8127,7 +8128,7 @@ impl Block for Packed {
                     let (kind, enc) = decode_columnar_wire(bytes, remaining)?;
                     let decoded = enc
                         .decode()
-                        .map_err(|_| corrupt("columnar chunk decode failed"))?;
+                        .map_err(|e| corrupt(&format!("columnar chunk decode failed: {e}")))?;
                     let is_valid = |i: usize| {
                         decoded
                             .valid
@@ -14019,5 +14020,101 @@ mod tests {
                 Err(LimboError::Corrupt(_))
             ));
         }
+    }
+
+    #[test]
+    fn p4_columnar_chunk_decode_preserves_codec_error_detail() {
+        // Hostile IntRle with zero-length run passes wire validation and fails during cascade
+        // decode with a specific `CodecError`; both chunk decompression and encoded int filter
+        // must surface the `CodecError` cause detail inside `LimboError::Corrupt`.
+        let mut wire = vec![COL_KIND_INT];
+        push_leb(&mut wire, 4); // header len
+        push_leb(&mut wire, 3); // 3 nodes: root + values + lengths
+        wire.push(NODE_INT_RLE);
+        push_leb(&mut wire, 4); // rle len
+        push_leb(&mut wire, 1); // values node
+        push_leb(&mut wire, 2); // lengths node
+        wire.push(NODE_INT_ONE);
+        push_u64_le(&mut wire, 42);
+        push_leb(&mut wire, 1);
+        wire.push(NODE_INT_ONE);
+        push_u64_le(&mut wire, 0); // zero-length run -> CodecError::Corrupt(...)
+        push_leb(&mut wire, 1);
+
+        let (_, mut enc) = decode_columnar_wire(&wire, 4).unwrap();
+        let expected_detail = enc.decode().unwrap_err().to_string();
+        assert!(!expected_detail.is_empty());
+
+        let mut raw_out = Vec::new();
+        let err = decompress_columnar_chunk_to_raw(&wire, 4, &mut raw_out).unwrap_err();
+        let LimboError::Corrupt(msg) = err else {
+            panic!("expected Corrupt from decompress_columnar_chunk_to_raw, got {err:?}");
+        };
+        assert!(
+            msg.contains(&expected_detail),
+            "decompress error `{msg}` must carry CodecError detail `{expected_detail}`"
+        );
+
+        let mut out_mask = Vec::new();
+        let mut bitmask_buf = Vec::new();
+        let mut unpack_buf = Vec::new();
+        let filter_err = eval_encoded_int_filter(
+            &mut enc,
+            4,
+            IntFilterOp::Eq,
+            42,
+            &mut out_mask,
+            &mut bitmask_buf,
+            &mut unpack_buf,
+        )
+        .unwrap_err();
+        let LimboError::Corrupt(filter_msg) = filter_err else {
+            panic!("expected Corrupt from eval_encoded_int_filter, got {filter_err:?}");
+        };
+        assert!(
+            filter_msg.contains(&expected_detail),
+            "filter error `{filter_msg}` must carry CodecError detail `{expected_detail}`"
+        );
+
+        // Wrap the same hostile columnar chunk inside a 4-row Packed v2 block to exercise
+        // `visit_column` and `rows` (scan paths).
+        let mut block_wire = PACKED_V2_TAG.to_vec();
+        push_leb(&mut block_wire, 4); // n = 4 rows
+        let mut keys = Vec::new();
+        for k in 1u8..=4u8 {
+            push_leb(&mut keys, 0); // shared prefix length
+            push_leb(&mut keys, 1); // rest length
+            keys.push(k);
+        }
+        push_leb(&mut block_wire, keys.len());
+        block_wire.extend_from_slice(&keys);
+        push_leb(&mut block_wire, 1);
+        block_wire.push(1); // first key
+        push_leb(&mut block_wire, 1);
+        block_wire.push(4); // last key
+        block_wire.push(1); // Payload::Columnar
+        push_leb(&mut block_wire, 1); // 1 column
+        push_leb(&mut block_wire, 1); // 1 chunk
+        block_wire.push(2); // Chunk::Columnar
+        push_leb(&mut block_wire, wire.len());
+        block_wire.extend_from_slice(&wire);
+        block_wire.push(0); // has_arities = 0
+
+        let blk = Packed::decode(&block_wire, &mut 0).unwrap();
+        let LimboError::Corrupt(visit_msg) = blk.visit_column(0, &mut |_, _| Ok(())).unwrap_err()
+        else {
+            panic!("expected Corrupt from visit_column");
+        };
+        assert!(
+            visit_msg.contains(&expected_detail),
+            "visit_column error `{visit_msg}` must carry CodecError detail `{expected_detail}`"
+        );
+        let LimboError::Corrupt(rows_msg) = blk.rows(&mut |_, _, _| Ok(true)).unwrap_err() else {
+            panic!("expected Corrupt from rows");
+        };
+        assert!(
+            rows_msg.contains(&expected_detail),
+            "rows error `{rows_msg}` must carry CodecError detail `{expected_detail}`"
+        );
     }
 }

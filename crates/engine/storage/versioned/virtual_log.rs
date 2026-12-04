@@ -27,27 +27,60 @@ use super::disk::{Disk, File};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LogPos(pub u64);
 
-/// An append's claim on its durability: the loglet of a chain it went to, its position there and
-/// its position in the whole log.
+/// An append's claim on its durability: optionally the specific loglet/segment in a chain it went
+/// to, its position there, and its position in the whole log.
+///
+/// Tickets created via [`Self::for_segment`] are bound to a specific segment (`bound_segment()`
+/// returns `Some(idx)`), while position-only tickets created via [`Self::new`] carry no segment
+/// binding (`bound_segment()` returns `None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LogTicket {
-    loglet: usize,
+    loglet: Option<usize>,
     local: u64,
     pos: u64,
 }
 
 impl LogTicket {
     /// A loglet's ticket for its entry at `pos`; a chain maps it into the whole log.
-    pub fn new(pos: LogPos) -> Self {
+    pub const fn new(pos: LogPos) -> Self {
         Self {
-            loglet: 0,
+            loglet: None,
             local: pos.0,
             pos: pos.0,
         }
     }
 
-    pub fn pos(self) -> LogPos {
+    /// A segment-bound ticket stamped with the exact segment index `loglet`, segment-local
+    /// position `local`, and global log position `pos`.
+    pub const fn for_segment(loglet: usize, local: u64, pos: u64) -> Self {
+        Self {
+            loglet: Some(loglet),
+            local,
+            pos,
+        }
+    }
+
+    pub const fn pos(self) -> LogPos {
         LogPos(self.pos)
+    }
+
+    /// Segment index stamped on this ticket (`0` for an unbound single-loglet ticket).
+    pub const fn segment(&self) -> usize {
+        match self.loglet {
+            Some(idx) => idx,
+            None => 0,
+        }
+    }
+
+    /// Exact segment binding if this ticket was issued for a specific segment (`Some(idx)`), or
+    /// `None` for a position-only ticket created via [`Self::new`].
+    pub const fn bound_segment(&self) -> Option<usize> {
+        self.loglet
+    }
+
+    /// Segment-local position stamped on this ticket.
+    pub const fn local_pos(&self) -> u64 {
+        self.local
     }
 }
 
@@ -965,14 +998,13 @@ impl<'l> VirtualLogChain<'l> {
     fn append_to(&self, i: usize, payload: &[u8], hlc_ts: u64) -> Result<LogTicket> {
         let link = self.link(i)?;
         let t = link.log.append(payload, hlc_ts)?;
-        Ok(LogTicket {
-            loglet: i,
-            local: t.local,
-            pos: link
-                .base
+        Ok(LogTicket::for_segment(
+            i,
+            t.local,
+            link.base
                 .checked_add(t.local)
                 .ok_or(LimboError::IntegerOverflow)?,
-        })
+        ))
     }
 }
 
@@ -996,7 +1028,7 @@ impl VirtualLog for VirtualLogChain<'_> {
     }
 
     fn await_durable(&self, ticket: LogTicket, deadline: Instant) -> Result<LogPos> {
-        let link = self.link(ticket.loglet)?;
+        let link = self.link(ticket.segment())?;
         let local = link
             .log
             .await_durable(LogTicket::new(LogPos(ticket.local)), deadline)?;
@@ -1081,5 +1113,34 @@ impl VirtualLog for VirtualLogChain<'_> {
             top = top.max(link.log.last_hlc()?);
         }
         Ok(top)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_ticket_disambiguates_segment_bound_and_unbound_tickets() {
+        let unbound = LogTicket::new(LogPos(7));
+        assert_eq!(unbound.pos(), LogPos(7));
+        assert_eq!(unbound.segment(), 0);
+        assert_eq!(unbound.bound_segment(), None);
+        assert_eq!(unbound.local_pos(), 7);
+
+        let seg0 = LogTicket::for_segment(0, 7, 7);
+        let seg1 = LogTicket::for_segment(1, 1, 7);
+        assert_eq!(seg0.pos(), LogPos(7));
+        assert_eq!(seg0.segment(), 0);
+        assert_eq!(seg0.bound_segment(), Some(0));
+        assert_eq!(seg0.local_pos(), 7);
+
+        assert_eq!(seg1.pos(), LogPos(7));
+        assert_eq!(seg1.segment(), 1);
+        assert_eq!(seg1.bound_segment(), Some(1));
+        assert_eq!(seg1.local_pos(), 1);
+
+        assert_ne!(seg0, seg1);
+        assert_ne!(seg0, unbound);
     }
 }
