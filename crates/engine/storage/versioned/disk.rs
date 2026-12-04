@@ -340,34 +340,170 @@ impl RingChannel {
     }
 }
 
+/// Anchors a database directory to its identity at [`Files::open`] time so lazy `File::Spill`,
+/// `File::Redo`, and Windows `File::Data` read channels never drift across `chdir` (or, on Unix,
+/// across directory renames).
+struct DirAnchor {
+    #[cfg(unix)]
+    dir_fd: std::os::fd::OwnedFd,
+    #[cfg(not(unix))]
+    dir: std::path::PathBuf,
+}
+
+impl DirAnchor {
+    #[cfg(unix)]
+    fn open(dir: &std::path::Path) -> Result<Self> {
+        use rustix::fs::{self, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let dir_fd = loop {
+            match fs::open(dir, flags, Mode::empty()) {
+                Ok(fd) => break fd,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io("a directory", e.into())),
+            }
+        };
+        Ok(Self { dir_fd })
+    }
+
+    #[cfg(not(unix))]
+    fn open(dir: &std::path::Path) -> Result<Self> {
+        let dir = std::fs::canonicalize(dir).map_err(|e| io("a directory", e))?;
+        Ok(Self { dir })
+    }
+
+    #[cfg(unix)]
+    fn open_file(&self, name: &str) -> Result<std::fs::File> {
+        use rustix::fs::{self, Mode, OFlags};
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC;
+        let mode = Mode::RUSR
+            .union(Mode::WUSR)
+            .union(Mode::RGRP)
+            .union(Mode::WGRP)
+            .union(Mode::ROTH)
+            .union(Mode::WOTH);
+        let fd = loop {
+            match fs::openat(&self.dir_fd, name, flags, mode) {
+                Ok(fd) => break fd,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io(name, e.into())),
+            }
+        };
+        Ok(std::fs::File::from(fd))
+    }
+
+    #[cfg(not(unix))]
+    fn open_file(&self, name: &str) -> Result<std::fs::File> {
+        io_ring::open_ring_file(&self.dir.join(name), true)
+    }
+
+    #[cfg(unix)]
+    fn existing_len(&self, name: &str) -> Result<Option<u64>> {
+        use rustix::fs::{self, AtFlags};
+        loop {
+            match fs::statat(&self.dir_fd, name, AtFlags::empty()) {
+                Ok(stat) => {
+                    let len =
+                        u64::try_from(stat.st_size).map_err(|_| LimboError::IntegerOverflow)?;
+                    return Ok(Some(len));
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(io("a length", e.into())),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn existing_len(&self, name: &str) -> Result<Option<u64>> {
+        match std::fs::metadata(self.dir.join(name)) {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io("a length", e)),
+        }
+    }
+}
+
 /// Lazily opened single-file [`RingChannel`] used for `File::Spill` and per-shard Windows
 /// `File::Data` read channels so unused files/shards hold zero extra worker threads or ring fds.
 enum LazyFileRing {
+    /// Holds the eagerly opened file handle from [`Files::open`], preserving open-fd identity
+    /// across `chdir` and directory renames while deferring ring/worker activation.
+    Prepared {
+        file: std::fs::File,
+        probe: ProbeOverride,
+    },
+    /// Opens a fresh independent handle through [`DirAnchor`] on activation (used by Windows
+    /// per-shard `File::Data` readers, each needing its own `FILE_OBJECT` for IOCP, and as the
+    /// retry state if [`RingChannel::open`] fails while activating [`Self::Prepared`]).
     Unopened {
-        path: std::path::PathBuf,
         probe: ProbeOverride,
     },
     Active(RingChannel),
 }
 
 impl LazyFileRing {
-    fn unopened_len(path: &std::path::Path) -> Result<Option<u64>> {
-        match std::fs::metadata(path) {
-            Ok(meta) => Ok(Some(meta.len())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io("a length", e)),
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    #[cfg(not(unix))]
+    fn file_len(&self, dir: &DirAnchor, name: &str) -> Result<u64> {
+        match self {
+            Self::Prepared { file, .. } => {
+                Ok(file.metadata().map_err(|e| io("a length", e))?.len())
+            }
+            Self::Unopened { .. } => Ok(dir.existing_len(name)?.unwrap_or(0)),
+            Self::Active(ch) => Ok(ch.file(0)?.metadata().map_err(|e| io("a length", e))?.len()),
         }
     }
 
-    fn ensure_active(&mut self) -> Result<&mut RingChannel> {
-        if let Self::Unopened { path, probe } = self {
-            let file = io_ring::open_ring_file(path, true)?;
-            let ch = RingChannel::open(vec![file], *probe)?;
+    fn inactive_len(&self, dir: &DirAnchor, name: &str) -> Result<Option<u64>> {
+        match self {
+            Self::Prepared { file, .. } => {
+                Ok(Some(file.metadata().map_err(|e| io("a length", e))?.len()))
+            }
+            Self::Unopened { .. } => dir.existing_len(name),
+            Self::Active(ch) => Ok(Some(
+                ch.file(0)?.metadata().map_err(|e| io("a length", e))?.len(),
+            )),
+        }
+    }
+
+    fn ensure_active(&mut self, dir: &DirAnchor, name: &str) -> Result<&mut RingChannel> {
+        if !self.is_active() {
+            let (file, probe) = match std::mem::replace(
+                self,
+                Self::Unopened {
+                    probe: ProbeOverride::Auto,
+                },
+            ) {
+                Self::Prepared { file, probe } => {
+                    *self = Self::Unopened { probe };
+                    (file, probe)
+                }
+                Self::Unopened { probe } => {
+                    *self = Self::Unopened { probe };
+                    let file = dir.open_file(name)?;
+                    (file, probe)
+                }
+                Self::Active(ch) => {
+                    *self = Self::Active(ch);
+                    return match self {
+                        Self::Active(ch) => Ok(ch),
+                        Self::Prepared { .. } | Self::Unopened { .. } => {
+                            Err(LimboError::InternalError(
+                                "versioned storage: file ring channel failed to activate".into(),
+                            ))
+                        }
+                    };
+                }
+            };
+            let ch = RingChannel::open(vec![file], probe)?;
             *self = Self::Active(ch);
         }
         match self {
             Self::Active(ch) => Ok(ch),
-            Self::Unopened { .. } => Err(LimboError::InternalError(
+            Self::Prepared { .. } | Self::Unopened { .. } => Err(LimboError::InternalError(
                 "versioned storage: file ring channel failed to activate".into(),
             )),
         }
@@ -426,7 +562,7 @@ struct ShardedReadRings {
 
 #[cfg(not(unix))]
 impl ShardedReadRings {
-    fn new(path: std::path::PathBuf, probe: ProbeOverride) -> Result<Self> {
+    fn new(probe: ProbeOverride) -> Result<Self> {
         let count = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
@@ -435,17 +571,14 @@ impl ShardedReadRings {
             .try_reserve_exact(count)
             .map_err(|_| LimboError::OutOfMemory)?;
         for _ in 0..count {
-            shards.push(Mutex::new(LazyFileRing::Unopened {
-                path: path.clone(),
-                probe,
-            }));
+            shards.push(Mutex::new(LazyFileRing::Unopened { probe }));
         }
         Ok(Self {
             shards: shards.into_boxed_slice(),
         })
     }
 
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    fn read_at(&self, dir: &DirAnchor, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let n = self.shards.len();
         if n == 0 {
             return Err(LimboError::InternalError(
@@ -457,7 +590,7 @@ impl ShardedReadRings {
             let idx = start.wrapping_add(step).checked_rem(n).unwrap_or(0);
             if let Some(mu) = self.shards.get(idx) {
                 if let Some(mut guard) = mu.try_lock() {
-                    let ch = guard.ensure_active()?;
+                    let ch = guard.ensure_active(dir, "data")?;
                     return ch.slot.read_at(&mut *ch.backend, 0, offset, buf);
                 }
             }
@@ -466,7 +599,7 @@ impl ShardedReadRings {
             LimboError::InternalError("versioned storage: missing data read shard".into())
         })?;
         let mut guard = mu.lock();
-        let ch = guard.ensure_active()?;
+        let ch = guard.ensure_active(dir, "data")?;
         ch.slot.read_at(&mut *ch.backend, 0, offset, buf)
     }
 }
@@ -474,31 +607,15 @@ impl ShardedReadRings {
 /// Per-lane redo ring channel opened lazily on first active I/O so unused lanes hold zero file
 /// descriptors, zero kernel ring descriptors, and zero worker threads on high-core-count hosts.
 enum LaneChannel {
-    Unopened {
-        dir: std::path::PathBuf,
-        lane: usize,
-        probe: ProbeOverride,
-    },
+    Unopened { probe: ProbeOverride },
     Active(RingChannel),
 }
 
 impl LaneChannel {
-    fn turn_path(dir: &std::path::Path, lane: usize, turn: usize) -> std::path::PathBuf {
-        dir.join(redo_name(lane, turn))
-    }
-
-    fn unopened_len(dir: &std::path::Path, lane: usize, turn: usize) -> Result<Option<u64>> {
-        match std::fs::metadata(Self::turn_path(dir, lane, turn)) {
-            Ok(meta) => Ok(Some(meta.len())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io("a length", e)),
-        }
-    }
-
-    fn ensure_active(&mut self) -> Result<&mut RingChannel> {
-        if let Self::Unopened { dir, lane, probe } = self {
-            let f0 = io_ring::open_ring_file(&Self::turn_path(dir, *lane, 0), true)?;
-            let f1 = io_ring::open_ring_file(&Self::turn_path(dir, *lane, 1), true)?;
+    fn ensure_active(&mut self, dir: &DirAnchor, lane: usize) -> Result<&mut RingChannel> {
+        if let Self::Unopened { probe } = self {
+            let f0 = dir.open_file(&redo_name(lane, 0))?;
+            let f1 = dir.open_file(&redo_name(lane, 1))?;
             let ch = RingChannel::open(vec![f0, f1], *probe)?;
             *self = Self::Active(ch);
         }
@@ -532,6 +649,7 @@ fn lane_of(name: &str) -> Option<usize> {
 /// `File::Data` never serialize behind `base_ring` (lock-free `pread`/`preadv` on Unix; per-core
 /// lazy sharded ring channels on Windows).
 pub struct Files {
+    dir: DirAnchor,
     base_ring: Mutex<RingChannel>,
     spill_ring: Mutex<LazyFileRing>,
     #[cfg(unix)]
@@ -558,19 +676,23 @@ impl Files {
         probe: ProbeOverride,
     ) -> Result<Self> {
         check_lanes(lanes)?;
+        let anchor = DirAnchor::open(dir)?;
         let mut held = lanes;
-        for entry in std::fs::read_dir(dir).map_err(|e| io("a directory", e))? {
+        #[cfg(unix)]
+        let entries = std::fs::read_dir(dir).map_err(|e| io("a directory", e))?;
+        #[cfg(not(unix))]
+        let entries = std::fs::read_dir(&anchor.dir).map_err(|e| io("a directory", e))?;
+        for entry in entries {
             let entry = entry.map_err(|e| io("a directory", e))?;
             if let Some(lane) = entry.file_name().to_str().and_then(lane_of) {
                 held = held.max(lane.checked_add(1).ok_or(LimboError::IntegerOverflow)?);
             }
         }
-        let open = |name: &str| io_ring::open_ring_file(&dir.join(name), true);
 
-        let data_file = open("data")?;
-        let journal_file = open("journal")?;
-        let journal_next_file = open("journal-next")?;
-        let spill_file = open("spill")?;
+        let data_file = anchor.open_file("data")?;
+        let journal_file = anchor.open_file("journal")?;
+        let journal_next_file = anchor.open_file("journal-next")?;
+        let spill_file = anchor.open_file("spill")?;
         #[cfg(unix)]
         let base_read_files = BaseReadFiles {
             data: data_file.try_clone().map_err(|e| io("data", e))?,
@@ -580,29 +702,24 @@ impl Files {
                 .map_err(|e| io("journal-next", e))?,
             spill: spill_file.try_clone().map_err(|e| io("spill", e))?,
         };
-        drop(spill_file);
 
         let base_files = vec![data_file, journal_file, journal_next_file];
 
-        let dir_buf = dir.to_path_buf();
         let mut lane_rings = Vec::with_capacity(held);
-        for lane in 0..held {
-            lane_rings.push(Mutex::new(LaneChannel::Unopened {
-                dir: dir_buf.clone(),
-                lane,
-                probe,
-            }));
+        for _ in 0..held {
+            lane_rings.push(Mutex::new(LaneChannel::Unopened { probe }));
         }
 
         let base_channel = RingChannel::open(base_files, probe)?;
         let caps = base_channel.backend.capabilities();
-        let spill_ring = Mutex::new(LazyFileRing::Unopened {
-            path: dir.join("spill"),
+        let spill_ring = Mutex::new(LazyFileRing::Prepared {
+            file: spill_file,
             probe,
         });
         #[cfg(not(unix))]
-        let data_read_rings = ShardedReadRings::new(dir.join("data"), probe)?;
+        let data_read_rings = ShardedReadRings::new(probe)?;
         Ok(Self {
+            dir: anchor,
             base_ring: Mutex::new(base_channel),
             spill_ring,
             #[cfg(unix)]
@@ -646,13 +763,13 @@ impl Files {
             File::JournalNext => f(&mut self.base_ring.lock(), 2),
             File::Spill => {
                 let mut guard = self.spill_ring.lock();
-                let ch = guard.ensure_active()?;
+                let ch = guard.ensure_active(&self.dir, "spill")?;
                 f(ch, 0)
             }
             File::Redo { lane, turn } => {
                 let (mu, local) = self.lane_ring(lane, turn)?;
                 let mut guard = mu.lock();
-                let ch = guard.ensure_active()?;
+                let ch = guard.ensure_active(&self.dir, lane)?;
                 f(ch, local)
             }
         }
@@ -743,28 +860,26 @@ impl Disk for Files {
         }
         #[cfg(not(unix))]
         if file == File::Data {
-            return self.data_read_rings.read_at(offset, buf);
+            return self.data_read_rings.read_at(&self.dir, offset, buf);
         }
         #[cfg(not(unix))]
         if file == File::Spill {
             let mut guard = self.spill_ring.lock();
-            if let LazyFileRing::Unopened { path, .. } = &*guard {
-                if LazyFileRing::unopened_len(path)?.unwrap_or(0) == 0 {
-                    return Ok(0);
-                }
+            if !guard.is_active() && guard.inactive_len(&self.dir, "spill")?.unwrap_or(0) == 0 {
+                return Ok(0);
             }
-            let ch = guard.ensure_active()?;
+            let ch = guard.ensure_active(&self.dir, "spill")?;
             return ch.slot.read_at(&mut *ch.backend, 0, offset, buf);
         }
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
-            if let LaneChannel::Unopened { dir, .. } = &*guard {
-                if LaneChannel::unopened_len(dir, lane, turn)?.unwrap_or(0) == 0 {
-                    return Ok(0);
-                }
+            if matches!(*guard, LaneChannel::Unopened { .. })
+                && self.dir.existing_len(&redo_name(lane, turn))?.unwrap_or(0) == 0
+            {
+                return Ok(0);
             }
-            let ch = guard.ensure_active()?;
+            let ch = guard.ensure_active(&self.dir, lane)?;
             return ch.slot.read_at(&mut *ch.backend, local, offset, buf);
         }
         self.with_active_ring(file, |ch, local_idx| {
@@ -798,12 +913,12 @@ impl Disk for Files {
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
-            if let LaneChannel::Unopened { dir, .. } = &*guard {
-                if LaneChannel::unopened_len(dir, lane, turn)?.unwrap_or(0) == 0 {
-                    return Ok(0);
-                }
+            if matches!(*guard, LaneChannel::Unopened { .. })
+                && self.dir.existing_len(&redo_name(lane, turn))?.unwrap_or(0) == 0
+            {
+                return Ok(0);
             }
-            let ch = guard.ensure_active()?;
+            let ch = guard.ensure_active(&self.dir, lane)?;
             return preadv(ch.file(local)?, offset, bufs).map_err(|e| io("a read of a run", e));
         }
         self.with_active_ring(file, |ch, local_idx| {
@@ -815,12 +930,12 @@ impl Disk for Files {
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
-            if let LaneChannel::Unopened { dir, .. } = &*guard {
-                if LaneChannel::unopened_len(dir, lane, turn)?.is_none() {
-                    return Ok(());
-                }
+            if matches!(*guard, LaneChannel::Unopened { .. })
+                && self.dir.existing_len(&redo_name(lane, turn))?.is_none()
+            {
+                return Ok(());
             }
-            let ch = guard.ensure_active()?;
+            let ch = guard.ensure_active(&self.dir, lane)?;
             return ch
                 .slot
                 .write_at(&mut *ch.backend, local, 0, &[], file.stream_hint(), true);
@@ -858,21 +973,14 @@ impl Disk for Files {
         #[cfg(not(unix))]
         if file == File::Spill {
             let guard = self.spill_ring.lock();
-            return match &*guard {
-                LazyFileRing::Unopened { path, .. } => {
-                    Ok(LazyFileRing::unopened_len(path)?.unwrap_or(0))
-                }
-                LazyFileRing::Active(ch) => {
-                    Ok(ch.file(0)?.metadata().map_err(|e| io("a length", e))?.len())
-                }
-            };
+            return guard.file_len(&self.dir, "spill");
         }
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let guard = mu.lock();
             return match &*guard {
-                LaneChannel::Unopened { dir, .. } => {
-                    Ok(LaneChannel::unopened_len(dir, lane, turn)?.unwrap_or(0))
+                LaneChannel::Unopened { .. } => {
+                    Ok(self.dir.existing_len(&redo_name(lane, turn))?.unwrap_or(0))
                 }
                 LaneChannel::Active(ch) => Ok(ch
                     .file(local)?
@@ -893,23 +1001,28 @@ impl Disk for Files {
     fn truncate(&self, file: File, len: u64) -> Result<()> {
         if file == File::Spill {
             let mut guard = self.spill_ring.lock();
-            if let LazyFileRing::Unopened { path, .. } = &*guard {
-                if len == 0 && LazyFileRing::unopened_len(path)?.unwrap_or(0) == 0 {
-                    return Ok(());
-                }
+            if let LazyFileRing::Prepared { file: f, .. } = &*guard {
+                return f.set_len(len).map_err(|e| io("a cut", e));
             }
-            let ch = guard.ensure_active()?;
+            if !guard.is_active()
+                && len == 0
+                && guard.inactive_len(&self.dir, "spill")?.unwrap_or(0) == 0
+            {
+                return Ok(());
+            }
+            let ch = guard.ensure_active(&self.dir, "spill")?;
             return ch.file(0)?.set_len(len).map_err(|e| io("a cut", e));
         }
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
-            if let LaneChannel::Unopened { dir, .. } = &*guard {
-                if len == 0 && LaneChannel::unopened_len(dir, lane, turn)?.unwrap_or(0) == 0 {
-                    return Ok(());
-                }
+            if matches!(*guard, LaneChannel::Unopened { .. })
+                && len == 0
+                && self.dir.existing_len(&redo_name(lane, turn))?.unwrap_or(0) == 0
+            {
+                return Ok(());
             }
-            let ch = guard.ensure_active()?;
+            let ch = guard.ensure_active(&self.dir, lane)?;
             return ch.file(local)?.set_len(len).map_err(|e| io("a cut", e));
         }
         self.with_active_ring(file, |ch, local_idx| {

@@ -125,6 +125,7 @@ pub struct OptimisticFrame {
     referenced: AtomicBool,
     freq: AtomicU8,
     dirty: AtomicBool,
+    mutation_epoch: AtomicU64,
 }
 
 impl OptimisticFrame {
@@ -137,6 +138,7 @@ impl OptimisticFrame {
             referenced: AtomicBool::new(false),
             freq: AtomicU8::new(0),
             dirty: AtomicBool::new(false),
+            mutation_epoch: AtomicU64::new(0),
         }
     }
 
@@ -157,6 +159,34 @@ impl OptimisticFrame {
         fence(Ordering::Acquire);
         if self.seq.load(Ordering::Relaxed) == seq {
             Some(seq)
+        } else {
+            None
+        }
+    }
+
+    /// Advances the frame's mutation epoch on an actual page content, dirty-mark, or residency
+    /// change. Acquiring [`Self::try_write_lock`] solely for read-only inspection does not call
+    /// this.
+    #[inline]
+    pub(crate) fn bump_mutation_epoch(&self) {
+        self.mutation_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The mutation epoch of `expected` if this frame currently holds `expected` unlatched;
+    /// `None` if latched, changed mid-check, or holding another page.
+    ///
+    /// Unlike [`Self::consistent_generation`], read-only `WriteLatch` acquisitions do not advance
+    /// this epoch.
+    #[must_use]
+    pub(crate) fn consistent_mutation_epoch(&self, expected: PageId) -> Option<u64> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & 1 == 1 || self.tag.load(Ordering::Relaxed) != expected.get() {
+            return None;
+        }
+        let epoch = self.mutation_epoch.load(Ordering::SeqCst);
+        fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) == seq {
+            Some(epoch)
         } else {
             None
         }
@@ -291,6 +321,13 @@ impl OptimisticFrame {
 
     pub(crate) fn set_dirty(&self, dirty: bool) {
         self.dirty.store(dirty, Ordering::SeqCst);
+    }
+
+    /// Advances the mutation epoch before setting `dirty = true` so concurrent writeback sees
+    /// either the bumped epoch before `take_dirty` or `dirty == true` after `take_dirty`.
+    pub(crate) fn mark_dirty(&self) {
+        self.bump_mutation_epoch();
+        self.dirty.store(true, Ordering::SeqCst);
     }
 
     /// Atomically clears the dirty flag with `SeqCst` ordering and returns its prior state.
@@ -485,6 +522,9 @@ impl WriteLatch<'_> {
         };
         let end = at.checked_add(words.len()).ok_or(refused)?;
         let dest = self.frame.words.get(at..end).ok_or(refused)?;
+        if !words.is_empty() {
+            self.frame.bump_mutation_epoch();
+        }
         for (slot, word) in dest.iter().zip(words) {
             slot.store(*word, Ordering::Relaxed);
         }
@@ -514,6 +554,7 @@ impl WriteLatch<'_> {
             .and_then(|w| w.checked_add(1))
             .ok_or(refused)?;
         let slots = self.frame.words.get(start_word..end_word).ok_or(refused)?;
+        self.frame.bump_mutation_epoch();
         let mut read = 0usize;
         for (idx, slot) in slots.iter().enumerate() {
             let word_idx = start_word.checked_add(idx).ok_or(refused)?;
@@ -542,6 +583,7 @@ impl WriteLatch<'_> {
 
     /// Stores all `PAGE_SIZE` bytes of `bytes` as little-endian words.
     pub(crate) fn write_bytes(&self, bytes: &[u8; PAGE_SIZE]) {
+        self.frame.bump_mutation_epoch();
         for (slot, chunk) in self.frame.words.iter().zip(bytes.as_chunks::<8>().0) {
             slot.store(u64::from_le_bytes(*chunk), Ordering::Relaxed);
         }
@@ -549,6 +591,7 @@ impl WriteLatch<'_> {
 
     /// Zeroes every word of the page.
     pub(crate) fn fill_zero(&self) {
+        self.frame.bump_mutation_epoch();
         for slot in &self.frame.words {
             slot.store(0, Ordering::Relaxed);
         }
@@ -575,6 +618,7 @@ impl WriteLatch<'_> {
     }
 
     pub(crate) fn retag_page(&self, page: Option<PageId>) {
+        self.frame.bump_mutation_epoch();
         self.frame
             .tag
             .store(page.map_or(EMPTY_TAG, PageId::get), Ordering::Relaxed);
@@ -656,7 +700,7 @@ impl<'p> Pinned<'p> {
     /// Marks the pinned frame dirty so eviction triggers [`EvictDecision::KickDirtyWriteback`]
     /// instead of silently dropping unwritten changes.
     pub fn mark_dirty(&self) {
-        self.frame.set_dirty(true);
+        self.frame.mark_dirty();
     }
 
     /// Marks the pinned frame clean after its contents have been written back.
@@ -1168,7 +1212,7 @@ struct Residency {
 }
 
 /// RAII guard restoring a frame's dirty flag if writeback returns `Err`, unwinds via panic, or
-/// observes a concurrent generation change before completion.
+/// observes a concurrent mutation epoch change before completion.
 struct DirtyWritebackGuard<'a> {
     frame: &'a OptimisticFrame,
     restore: bool,
@@ -1443,8 +1487,8 @@ impl SlabPool {
                         };
                         drop(guard);
                         // Clear `dirty` atomically BEFORE reading/writing page contents so any
-                        // concurrent writer modifying bytes and setting `dirty = true` either
-                        // happened-before `seq_before` or leaves `dirty == true` / advances `seq`.
+                        // concurrent writer modifying bytes or marking dirty either happened-before
+                        // `mut_before` or leaves `dirty == true` / advances `mutation_epoch`.
                         if !dirty_pin.frame().take_dirty() {
                             drop(dirty_pin);
                             continue;
@@ -1453,7 +1497,8 @@ impl SlabPool {
                             frame: dirty_pin.frame(),
                             restore: true,
                         };
-                        let Some(seq_before) = dirty_pin.frame().consistent_generation(victim_page)
+                        let Some(mut_before) =
+                            dirty_pin.frame().consistent_mutation_epoch(victim_page)
                         else {
                             drop(dirty_guard);
                             drop(dirty_pin);
@@ -1464,7 +1509,9 @@ impl SlabPool {
                             drop(dirty_pin);
                             return Err(err);
                         }
-                        if dirty_pin.frame().consistent_generation(victim_page) == Some(seq_before)
+                        if !dirty_pin.frame().is_dirty()
+                            && dirty_pin.frame().consistent_mutation_epoch(victim_page)
+                                == Some(mut_before)
                         {
                             dirty_guard.restore = false;
                         }
@@ -1478,12 +1525,13 @@ impl SlabPool {
                                 if guard2.pages.get(&victim_page)
                                     == Some(&PageState::Resident(victim_frame))
                                     && !frame2.is_dirty()
-                                    && frame2.consistent_generation(victim_page) == Some(seq_before)
+                                    && frame2.consistent_mutation_epoch(victim_page)
+                                        == Some(mut_before)
                                     && frame2.try_claim()
                                 {
                                     if frame2.is_dirty()
-                                        || frame2.consistent_generation(victim_page)
-                                            != Some(seq_before)
+                                        || frame2.consistent_mutation_epoch(victim_page)
+                                            != Some(mut_before)
                                     {
                                         frame2.release_claim();
                                     } else {

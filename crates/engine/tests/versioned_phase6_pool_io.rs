@@ -1451,3 +1451,161 @@ fn p6_live_disk_files_concurrent_data_reads_and_zero_allocs() {
         (READERS * READS_PER_THREAD) as u64
     );
 }
+
+fn assert_read_only_latched_writeback_makes_progress(policy: EvictionPolicy) {
+    let pool = slab_pool(1, policy);
+    assert_eq!(pool.stats().capacity_frames, 1);
+    let page = page_id(1);
+    let incoming = page_id(2);
+    let pin = pool
+        .fix(page, |latch| {
+            latch.write_words(0, &[37]).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    pin.mark_dirty();
+    drop(pin);
+
+    let mut saves = Vec::new();
+    let loaded = pool
+        .fix_with_writeback(
+            incoming,
+            |_| Ok(()),
+            |victim, frame| {
+                assert_eq!(victim, page);
+                let read = frame
+                    .try_write_lock()
+                    .ok_or_else(|| LimboError::InternalError("expected unlatched victim".into()))?;
+                let mut bytes = [0u8; 8];
+                read.read_bytes_locked(0..8, &mut bytes).unwrap();
+                saves.push(u64::from_le_bytes(bytes));
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|err| panic!("{policy:?}: read-only latched writeback failed: {err:?}"));
+
+    assert_eq!(
+        saves,
+        vec![37],
+        "{policy:?}: read-only latched writeback must persist once without spurious retries"
+    );
+    assert_eq!(loaded.page(), incoming);
+    assert_eq!(pool.resident(page), None);
+    assert!(pool.resident(incoming).is_some());
+}
+
+/// Regression (`AC-T1.1.1`, `AC-T1.3.1`): a `fix_with_writeback` callback that acquires
+/// `OptimisticFrame::try_write_lock` purely to read a consistent copy (`read_bytes_locked`)
+/// must persist the victim once and load the incoming page without returning `Err(LimboError::Busy)`
+/// under `EvictionPolicy::Sieve`.
+#[test]
+fn p6_read_only_latched_writeback_makes_progress_sieve() {
+    assert_read_only_latched_writeback_makes_progress(EvictionPolicy::Sieve);
+}
+
+/// Same as [`p6_read_only_latched_writeback_makes_progress_sieve`] under `EvictionPolicy::S3Fifo`.
+#[test]
+fn p6_read_only_latched_writeback_makes_progress_s3fifo() {
+    assert_read_only_latched_writeback_makes_progress(EvictionPolicy::S3Fifo);
+}
+
+/// Regression (`AC-T1.1.1`, `AC-T1.3.1`): a concurrent `write_byte_range` mutation during a
+/// read-only latched writeback still advances the frame's mutation epoch and prevents evicting
+/// unwritten bytes under BOTH `Sieve` and `S3Fifo`.
+#[test]
+fn p6_latched_writeback_still_detects_concurrent_byte_range_mutation() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    for policy in [EvictionPolicy::Sieve, EvictionPolicy::S3Fifo] {
+        for call_mark_dirty in [true, false] {
+            let pool = slab_pool(1, policy);
+            let disk: Mutex<HashMap<u64, u64>> = Mutex::new(HashMap::new());
+            {
+                let p1 = pool
+                    .fix(page_id(1), |latch| {
+                        latch.write_words(0, &[0x1111]).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+                p1.mark_dirty();
+            }
+
+            let (copied_tx, copied_rx) = mpsc::channel::<()>();
+            let (written_tx, written_rx) = mpsc::channel::<()>();
+            std::thread::scope(|s| {
+                let pool_ref = &pool;
+                let writer = s.spawn(move || {
+                    copied_rx.recv().unwrap();
+                    let p1 = pool_ref
+                        .fix(page_id(1), |_| panic!("page 1 must remain resident"))
+                        .unwrap();
+                    let latch = p1.try_write_lock().unwrap();
+                    latch.write_byte_range(0, &0x2222u64.to_le_bytes()).unwrap();
+                    drop(latch);
+                    if call_mark_dirty {
+                        p1.mark_dirty();
+                    }
+                    written_tx.send(()).unwrap();
+                });
+                let mut first = true;
+                let loaded = pool.fix_with_writeback(
+                    page_id(2),
+                    |_| Ok(()),
+                    |victim, frame| {
+                        let read = frame.try_write_lock().ok_or(LimboError::Busy)?;
+                        let mut bytes = [0u8; 8];
+                        read.read_bytes_locked(0..8, &mut bytes).unwrap();
+                        drop(read);
+                        disk.lock()
+                            .unwrap()
+                            .insert(victim.get(), u64::from_le_bytes(bytes));
+                        if first {
+                            first = false;
+                            copied_tx.send(()).unwrap();
+                            written_rx.recv().unwrap();
+                        }
+                        Ok(())
+                    },
+                );
+                match loaded {
+                    Ok(p2) => drop(p2),
+                    Err(LimboError::Busy) => {}
+                    Err(other) => panic!(
+                        "{policy:?} mark_dirty={call_mark_dirty}: unexpected error {other:?}"
+                    ),
+                }
+                writer.join().unwrap();
+            });
+
+            let p1 = pool
+                .fix_with_writeback(
+                    page_id(1),
+                    |latch| {
+                        let val = *disk.lock().unwrap().get(&1).unwrap();
+                        latch.write_words(0, &[val]).unwrap();
+                        Ok(())
+                    },
+                    |victim, frame| {
+                        let read = frame.try_write_lock().ok_or(LimboError::Busy)?;
+                        let mut bytes = [0u8; 8];
+                        read.read_bytes_locked(0..8, &mut bytes).unwrap();
+                        drop(read);
+                        disk.lock()
+                            .unwrap()
+                            .insert(victim.get(), u64::from_le_bytes(bytes));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let mut word = [0u64; 1];
+            p1.frame()
+                .try_read_cell_words(page_id(1), 0..1, &mut word)
+                .unwrap();
+            assert_eq!(
+                word[0], 0x2222,
+                "{policy:?} mark_dirty={call_mark_dirty}: concurrent write_byte_range mutation was lost"
+            );
+        }
+    }
+}
