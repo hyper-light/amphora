@@ -800,7 +800,9 @@ impl KeyPartitionedMaterializer {
     /// the log's compaction fence move over what every worker applied and every sink received.
     /// A record that does not decode is refused before anything is applied; the failure at the
     /// earliest record, a worker's or a sink's, is returned, and what failed is handed again by
-    /// the next call.
+    /// the next call. Empty `records` changes nothing and returns this materializer's `applied`
+    /// with the shared overlay's materialized timestamp ([`LogTailOverlay::materialized_ts`]),
+    /// which need not be the timestamp of the record at `applied`.
     pub fn materialize(
         &mut self,
         records: &[LogRecord],

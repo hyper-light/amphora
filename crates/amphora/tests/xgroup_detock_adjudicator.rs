@@ -214,10 +214,10 @@ fn ac_t1_11_3_a_piece_sent_again_after_its_batch_closed_is_refused_and_the_log_a
     assert_eq!(replica.pending(), 1, "only transaction 7, waiting on log B");
 }
 
-/// AC-T1.11.3 (the log's memory of what it logged is bounded, never re-accepting evicted keys):
-/// a log holding 1 piece back remembers the latest `limit` logged keys above an evicted floor.
-/// Expect a re-send of the latest refused `DuplicatePiece`, a re-send of the evicted key refused
-/// fail-closed `StalePiece` (never logged twice), and a newer piece above the floor accepted.
+/// AC-T1.11.3 (the log's memory of what it logged is bounded): do log txns 1, 2 and later 3 in a
+/// log holding 1 piece back, re-sending pieces after each. Expect a re-send of the last logged
+/// transaction refused `DuplicatePiece`, re-stamped or not, and a piece of one logged before it
+/// taken like any late piece, never refused for its timestamp.
 #[test]
 fn ac_t1_11_3_a_regional_log_knows_again_only_its_last_limit_pieces() {
     let a = region(0);
@@ -239,15 +239,20 @@ fn ac_t1_11_3_a_regional_log_knows_again_only_its_last_limit_pieces() {
     );
     assert_eq!(
         log.receive(Piece {
+            txn: single_home(2, 9, a),
+            keys: vec![2].into(),
+        }),
+        Err(DetockError::DuplicatePiece { txn: 2, log: 0 }),
+        "re-stamped"
+    );
+    assert_eq!(
+        log.receive(Piece {
             txn: single_home(1, 1, a),
             keys: vec![1].into(),
         }),
-        Err(DetockError::StalePiece {
-            txn: 1,
-            log: 0,
-            floor: single_home(1, 1, a).tie_key(),
-        })
+        Ok(())
     );
+    assert_eq!(log.close(2).pieces, vec![piece(single_home(1, 1, a), 1)]);
     assert_eq!(
         log.receive(Piece {
             txn: single_home(3, 3, a),
@@ -268,16 +273,13 @@ fn ac_t1_11_3_a_regional_log_knows_again_only_its_last_limit_pieces() {
             txn: single_home(2, 2, a),
             keys: vec![2].into(),
         }),
-        Err(DetockError::StalePiece {
-            txn: 2,
-            log: 0,
-            floor: single_home(2, 2, a).tie_key(),
-        })
+        Ok(())
     );
 }
 
 /// AC-T1.11.3 (w2-v34 P2): do run single-home txn 1, log `limit` (=1) other piece, then re-send
-/// txn 1's piece. Expect txn 1 refused `StalePiece` and executed exactly once at the replica.
+/// txn 1's piece, which the log no longer knows and takes. Expect the replica to skip the repeat
+/// and txn 1 executed exactly once.
 #[test]
 fn ac_t1_11_3_resend_past_limit_window_never_executes_single_home_txn_twice() {
     let a = region(0);
@@ -305,19 +307,14 @@ fn ac_t1_11_3_resend_past_limit_window_never_executes_single_home_txn_twice() {
         txn: t1,
         keys: vec![10].into(),
     });
-    assert_eq!(
-        resend,
-        Err(DetockError::StalePiece {
-            txn: 1,
-            log: 0,
-            floor: t1.tie_key(),
-        })
-    );
+    assert_eq!(resend, Ok(()));
+    let skipped = replica.counts().duplicates_ignored;
     assert_eq!(
         replica.deliver(log.close(3)),
         Ok(Delivery::Applied),
-        "an empty batch after the refused re-send applies cleanly"
+        "the batch repeating txn 1's piece applies"
     );
+    assert_eq!(replica.counts().duplicates_ignored, skipped + 1);
     replica.run_ready(&mut out).unwrap();
     executed_1 += out.iter().filter(|r| r.meta.id == 1).count();
     assert_eq!(
@@ -327,8 +324,9 @@ fn ac_t1_11_3_resend_past_limit_window_never_executes_single_home_txn_twice() {
 }
 
 /// AC-T1.11.3 (w2-v34 P2): do log multi-home txn 7 (homes a, b; b's piece not yet arrived), log
-/// 1 other piece past `limit` (=1), re-send txn 7's piece to log a, then log single-home txn 9.
-/// Expect the re-send refused `StalePiece`, the log to keep applying, and txn 9 to run.
+/// 1 other piece past `limit` (=1), re-send txn 7's piece to log a, which the log no longer knows
+/// and takes, then log single-home txn 9. Expect the replica to skip the repeat, the log to keep
+/// applying, and txn 9 to run.
 #[test]
 fn ac_t1_11_3_resend_past_limit_window_of_pending_multi_home_txn_never_wedges_log() {
     let (a, b) = (region(0), region(1));
@@ -357,15 +355,9 @@ fn ac_t1_11_3_resend_past_limit_window_of_pending_multi_home_txn_never_wedges_lo
         txn: t7,
         keys: vec![1].into(),
     });
-    assert_eq!(
-        resend,
-        Err(DetockError::StalePiece {
-            txn: 7,
-            log: 0,
-            floor: t7.tie_key(),
-        })
-    );
+    assert_eq!(resend, Ok(()));
     let b2 = log.close(7);
+    assert_eq!(b2.pieces, vec![piece(t7, 1)]);
     log.receive(Piece {
         txn: single_home(9, 8, a),
         keys: vec![3].into(),
@@ -521,6 +513,229 @@ fn ac_t1_11_3_replica_skips_matching_repeat_of_pending_or_executed_piece_and_rej
     assert_eq!(replica.pending(), 0);
 }
 
+/// AC-T1.11.3 (w3-v34 P2): do log multi-home txn 7 (homes a, b; ts 5) in log a and single-home
+/// txn 8 after it on the same key; log b, holding 2 pieces back, logs single-home txns at ts 10,
+/// 11 and 12 before txn 7's piece reaches it late. Expect log b to take the late piece and refuse
+/// its retry `DuplicatePiece`, the replica to run 1, 2, 3, then 7 before 8, each once, nothing
+/// left pending, no region straggling, and a new transaction homed in b admitted.
+#[test]
+fn late_piece_of_multi_home_txn_is_logged_and_runs() {
+    let (a, b) = (region(0), region(1));
+    let mut log_a = RegionalLog::new(a, 2);
+    let mut log_b = RegionalLog::new(b, 2);
+    let t7 = TxnMeta {
+        id: 7,
+        origin: a,
+        opportunistic_ts: 5,
+        homes: RegionSet::of(&[a, b]),
+    };
+    log_a.receive(piece(t7, 1)).unwrap();
+    let mut batches = vec![log_a.close(5)];
+    log_a.receive(piece(single_home(8, 6, a), 1)).unwrap();
+    batches.push(log_a.close(6));
+    for (id, ts) in [(1, 10), (2, 11), (3, 12)] {
+        log_b
+            .receive(piece(single_home(id, ts, b), 100 + id))
+            .unwrap();
+        batches.push(log_b.close(ts));
+    }
+    assert_eq!(
+        log_b.receive(piece(t7, 50)),
+        Ok(()),
+        "a late piece is logged"
+    );
+    assert_eq!(
+        log_b.receive(piece(t7, 50)),
+        Err(DetockError::DuplicatePiece { txn: 7, log: 1 })
+    );
+    let late = log_b.close(13);
+    assert_eq!(late.pieces, vec![piece(t7, 50)]);
+    batches.push(late);
+    let mut replica = DetockReplica::new(2, replica_limits()).unwrap();
+    let mut out = Vec::new();
+    let mut ran_ids = Vec::new();
+    for batch in batches {
+        assert_eq!(replica.deliver(batch), Ok(Delivery::Applied));
+        replica.run_ready(&mut out).unwrap();
+        ran_ids.extend(ran(&out));
+    }
+    assert_eq!(ran_ids, vec![1, 2, 3, 7, 8]);
+    assert_eq!(replica.pending(), 0);
+    let mut owd = Rfc6298OwdEstimator::new(2).unwrap();
+    owd.observe(b, a, 1).unwrap();
+    let mut refused = Vec::new();
+    let straggling = replica.stragglers(1_000, a, &owd, &mut refused);
+    assert_eq!(straggling, RegionSet::default());
+    assert!(refused.is_empty());
+    assert_eq!(single_home(99, 1_001, b).admit(straggling), Ok(()));
+}
+
+/// AC-T1.11.3 (w3-v34 P2, P3): do send multi-home txn 7's piece (ts 5) to log b, then a retry
+/// re-stamped to ts 20 while the first is held and again once its batch closed, then log txn 9.
+/// Expect both retries refused `DuplicatePiece` by transaction id, txn 7 logged once, every batch
+/// applied at the replica, and txns 7 and 9 run once each.
+#[test]
+fn restamped_retry_rejected_while_held_or_remembered_and_never_wedges() {
+    let (a, b) = (region(0), region(1));
+    let mut log_a = RegionalLog::new(a, 2);
+    let mut log_b = RegionalLog::new(b, 2);
+    let t7 = TxnMeta {
+        id: 7,
+        origin: a,
+        opportunistic_ts: 5,
+        homes: RegionSet::of(&[a, b]),
+    };
+    let restamped = TxnMeta {
+        opportunistic_ts: 20,
+        ..t7
+    };
+    let refused = Err(DetockError::DuplicatePiece { txn: 7, log: 1 });
+    log_a.receive(piece(t7, 1)).unwrap();
+    log_b.receive(piece(t7, 50)).unwrap();
+    assert_eq!(log_b.receive(piece(restamped, 50)), refused, "while held");
+    let b0 = log_b.close(5);
+    assert_eq!(b0.pieces, vec![piece(t7, 50)]);
+    assert_eq!(log_b.receive(piece(restamped, 50)), refused, "once logged");
+    let t9 = single_home(9, 21, b);
+    log_b.receive(piece(t9, 109)).unwrap();
+    let b1 = log_b.close(21);
+    assert_eq!(b1.pieces, vec![piece(t9, 109)]);
+    let mut replica = DetockReplica::new(2, replica_limits()).unwrap();
+    let mut out = Vec::new();
+    let mut ran_ids = Vec::new();
+    for batch in [log_a.close(5), b0, b1] {
+        assert_eq!(replica.deliver(batch), Ok(Delivery::Applied));
+        replica.run_ready(&mut out).unwrap();
+        ran_ids.extend(ran(&out));
+    }
+    assert_eq!(ran_ids, vec![7, 9]);
+    assert_eq!(replica.pending(), 0);
+}
+
+/// AC-T1.11.3 (w3-v34 P3: one effect on every replica): log a's batch 1 repeats txn 1 of its
+/// batch 0, re-stamped or exact; log b's batch 0 runs txn 2. Do deliver them, with room for one
+/// pending transaction, in both interleavings of log b, and on one log with and without a
+/// `run_ready` between log a's batches. Expect every replica to refuse the re-stamped repeat
+/// `Mismatch`, skip the exact one, and run txn 1 exactly once.
+#[test]
+fn replica_interleaving_and_run_ready_timing_never_diverge() {
+    let (a, b) = (region(0), region(1));
+    let t1 = single_home(1, 1, a);
+    let batch = |log, seq, meta, key| LogBatch {
+        log,
+        seq,
+        pieces: vec![piece(meta, key)],
+    };
+    let a0 = batch(a, 0, t1, 10);
+    let b0 = batch(b, 0, single_home(2, 2, b), 20);
+    let restamped = batch(a, 1, single_home(1, 9, a), 10);
+    let exact = batch(a, 1, t1, 10);
+    for (repeat, expected) in [
+        (restamped, Err(DetockError::Mismatch { txn: 1 })),
+        (exact, Ok(Delivery::Applied)),
+    ] {
+        for order in [
+            [a0.clone(), repeat.clone(), b0.clone()],
+            [a0.clone(), b0.clone(), repeat.clone()],
+        ] {
+            let limits = ReplicaLimits {
+                pending_txns: 1,
+                held_batches: 4,
+            };
+            let mut replica = DetockReplica::new(2, limits).unwrap();
+            let mut out = Vec::new();
+            let mut ran_ids = Vec::new();
+            for next in order {
+                let is_repeat = next.log == a && next.seq == 1;
+                let delivered = replica.deliver(next);
+                if is_repeat {
+                    assert_eq!(delivered, expected, "the repeat, interleaved");
+                } else {
+                    assert_eq!(delivered, Ok(Delivery::Applied));
+                }
+                replica.run_ready(&mut out).unwrap();
+                ran_ids.extend(ran(&out));
+            }
+            ran_ids.sort_unstable();
+            assert_eq!(ran_ids, vec![1, 2], "each ran once");
+        }
+        for run_between in [false, true] {
+            let mut replica = DetockReplica::new(1, replica_limits()).unwrap();
+            let mut out = Vec::new();
+            let mut ran_ids = Vec::new();
+            assert_eq!(replica.deliver(a0.clone()), Ok(Delivery::Applied));
+            if run_between {
+                replica.run_ready(&mut out).unwrap();
+                ran_ids.extend(ran(&out));
+            }
+            assert_eq!(
+                replica.deliver(repeat.clone()),
+                expected,
+                "the repeat, run_between {run_between}"
+            );
+            replica.run_ready(&mut out).unwrap();
+            ran_ids.extend(ran(&out));
+            assert_eq!(ran_ids, vec![1], "txn 1 ran once");
+        }
+    }
+}
+
+/// AC-T1.11.3 (w3-v34 P4): do run single-home txn 1 (log a) and multi-home txn 7 (logs a, b),
+/// then deliver repeats of their pieces with the same metadata but other keys, then with the same
+/// keys. Expect each conflicting repeat refused `DuplicatePiece` though its transaction already
+/// ran, the exact repeats skipped, and nothing run twice.
+#[test]
+fn executed_repeat_with_different_keys_returns_duplicate_piece() {
+    let (a, b) = (region(0), region(1));
+    let t1 = single_home(1, 1, a);
+    let t7 = TxnMeta {
+        id: 7,
+        origin: a,
+        opportunistic_ts: 2,
+        homes: RegionSet::of(&[a, b]),
+    };
+    let mut replica = DetockReplica::new(2, replica_limits()).unwrap();
+    let mut out = Vec::new();
+    let mut ran_ids = Vec::new();
+    for batch in [
+        LogBatch {
+            log: a,
+            seq: 0,
+            pieces: vec![piece(t1, 10), piece(t7, 11)],
+        },
+        LogBatch {
+            log: b,
+            seq: 0,
+            pieces: vec![piece(t7, 12)],
+        },
+    ] {
+        assert_eq!(replica.deliver(batch), Ok(Delivery::Applied));
+        replica.run_ready(&mut out).unwrap();
+        ran_ids.extend(ran(&out));
+    }
+    assert_eq!(ran_ids, vec![1, 7]);
+    let repeat = |log, meta, key| LogBatch {
+        log,
+        seq: 1,
+        pieces: vec![piece(meta, key)],
+    };
+    assert_eq!(
+        replica.deliver(repeat(a, t1, 99)),
+        Err(DetockError::DuplicatePiece { txn: 1, log: 0 })
+    );
+    assert_eq!(
+        replica.deliver(repeat(b, t7, 99)),
+        Err(DetockError::DuplicatePiece { txn: 7, log: 1 })
+    );
+    let skipped = replica.counts().duplicates_ignored;
+    assert_eq!(replica.deliver(repeat(a, t1, 10)), Ok(Delivery::Applied));
+    assert_eq!(replica.deliver(repeat(b, t7, 12)), Ok(Delivery::Applied));
+    assert_eq!(replica.counts().duplicates_ignored, skipped + 2);
+    replica.run_ready(&mut out).unwrap();
+    assert!(out.is_empty(), "nothing runs twice");
+    assert_eq!(replica.counts().executed, 2);
+}
+
 #[test]
 fn rfc6298_owd_matches_hand_worked_samples_and_single_home_needs_no_lookahead() {
     let (us, eu, ap) = (region(0), region(1), region(2));
@@ -613,8 +828,14 @@ fn base(from: RegionIx, to: RegionIx) -> u64 {
 
 const TICK: u64 = 1_000;
 
-/// Turns piece arrivals into each region's batches: a log closes a batch every `TICK`.
-fn close_logs(regions: &[RegionIx], mut arrivals: Vec<(u64, Piece)>) -> Vec<(u64, LogBatch)> {
+/// Turns piece arrivals into each region's batches: a log holding `limit` pieces back closes a
+/// batch every `TICK`. Also returns how many pieces reached their log after more than `limit`
+/// pieces with a later tie key were logged there: late past the log's memory of what it logged.
+fn close_logs(
+    regions: &[RegionIx],
+    mut arrivals: Vec<(u64, Piece)>,
+    limit: usize,
+) -> (Vec<(u64, LogBatch)>, usize) {
     arrivals.sort_by_key(|(at, piece)| (*at, piece.txn.id));
     let end = arrivals
         .iter()
@@ -624,8 +845,10 @@ fn close_logs(regions: &[RegionIx], mut arrivals: Vec<(u64, Piece)>) -> Vec<(u64
         + 2 * TICK;
     let mut logs: Vec<RegionalLog> = regions
         .iter()
-        .map(|&r| RegionalLog::new(r, 1 << 16))
+        .map(|&r| RegionalLog::new(r, limit))
         .collect();
+    let mut logged: Vec<Vec<TieKey>> = vec![Vec::new(); regions.len()];
+    let mut past_memory = 0;
     let mut batches = Vec::new();
     let mut next = 0;
     let mut now = 0;
@@ -636,17 +859,22 @@ fn close_logs(regions: &[RegionIx], mut arrivals: Vec<(u64, Piece)>) -> Vec<(u64
                 .iter()
                 .position(|&r| piece.txn.homes.contains(r) && r == home_of(&piece))
                 .unwrap();
+            let key = piece.txn.tie_key();
+            if logged[log].iter().filter(|&&later| later > key).count() > limit {
+                past_memory += 1;
+            }
             logs[log].receive(piece).unwrap();
             next += 1;
         }
-        for log in &mut logs {
+        for (log, keys) in logs.iter_mut().zip(&mut logged) {
             let batch = log.close(now);
+            keys.extend(batch.pieces.iter().map(|piece| piece.txn.tie_key()));
             batches.push((now, batch));
         }
         now += TICK;
     }
     assert_eq!(next, arrivals.len());
-    batches
+    (batches, past_memory)
 }
 
 /// The region a piece's keys are homed in: tests encode it in the key's low bits.
@@ -692,9 +920,11 @@ fn replay(
     (replica, state, ran)
 }
 
-/// S4.3.1: do 500 circular US/EU pairs with a fifth inverted by WAN jitter; expect every
-/// transaction to run once with no abort, each inverted pair to be one broken cycle, and every
-/// replica to end equal to an oracle that orders each pair by its tie key.
+/// S4.3.1: do 500 circular US/EU pairs with a fifth inverted by WAN jitter, through logs holding
+/// 32 pieces back, far fewer than each logs, so inverted pieces arrive late past what their log
+/// remembers; expect every late piece logged, every transaction to run once with no abort, each
+/// inverted pair to be one broken cycle, and every replica to end equal to an oracle that orders
+/// each pair by its tie key.
 #[test]
 fn s4_3_1_cross_region_deadlock_storm_commits_all_and_replicas_agree_bit_for_bit() {
     let (us, eu, ap) = (region(0), region(1), region(2));
@@ -762,7 +992,14 @@ fn s4_3_1_cross_region_deadlock_storm_commits_all_and_replicas_agree_bit_for_bit
         }
     }
     assert!(inverted > 50, "non-vacuous: {inverted} pairs inverted");
-    let batches = close_logs(&regions, arrivals);
+    let limit = 32;
+    let pieces = arrivals.len();
+    assert!(limit < pieces / regions.len(), "a log logs past its limit");
+    let (batches, past_memory) = close_logs(&regions, arrivals, limit);
+    assert!(
+        past_memory > 0,
+        "non-vacuous: {past_memory} pieces arrived past their log's memory"
+    );
     for at in regions {
         let (replica, state, ran) = replay(at, &batches, &mut rng);
         let counts = replica.counts();
