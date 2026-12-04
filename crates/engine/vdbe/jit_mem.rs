@@ -430,6 +430,13 @@ mod platform {
                 return Err(CodeArenaError::Stale);
             }
             let entry = self.base.as_ptr().wrapping_add(offset);
+            // Arm ARM B2.2.5: a thread other than the writer synchronizes its context before it
+            // fetches newly written instructions.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            // SAFETY: barrier only.
+            unsafe {
+                std::arch::asm!("isb", options(nostack));
+            }
             // SAFETY: the slot holds a kernel `copy_patch` stitched from its verified stencils for
             // this ISA, executable and cache-coherent since `write_slot`, and pinned against
             // reuse by the caller's guard. The kernel reads and writes only `frame` and the

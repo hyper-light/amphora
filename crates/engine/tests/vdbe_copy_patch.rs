@@ -575,3 +575,42 @@ fn s9_1_4_fifty_thousand_plans_evict_under_pins_without_stale_code() {
         "an evicted ticket still pinned"
     );
 }
+
+/// S9.1.4: a one-slot arena refuses a stitch with `AllSlotsPinned` while its kernel runs, and
+/// evicts it (refusing the old ticket as stale) once the pin is gone.
+#[test]
+fn s9_1_4_a_pinned_slot_is_never_evicted_and_a_full_arena_refuses() {
+    let slot_bytes = match Executor::new(1, ExecPolicy::Os).arena_error() {
+        Some(CodeArenaError::BudgetTooSmall { slot_bytes, .. }) => slot_bytes,
+        other => panic!("a 1-byte budget gave {other:?}"),
+    };
+    let executor = Executor::new(slot_bytes, ExecPolicy::Os);
+    let (old_plan, new_plan) = (plus_plan(11), plus_plan(22));
+    let old = executor.compile(&old_plan).unwrap();
+    let pinned = executor.pin(&old).unwrap();
+    assert_eq!(
+        executor.compile(&new_plan),
+        Err(CodeArenaError::AllSlotsPinned { slots: 1 })
+    );
+    let mut batch = plus_batch(&old_plan);
+    let mut agg = AggState::default();
+    assert_eq!(
+        pinned
+            .run(&old_plan, &mut batch, Dialect::Sqlite, &mut agg)
+            .unwrap(),
+        Tier1Run::Ran(plus_expected(11))
+    );
+    drop(pinned);
+    let new = executor.compile(&new_plan).unwrap();
+    assert_eq!(executor.pin(&old).err(), Some(CodeArenaError::Stale));
+    let mut batch = plus_batch(&new_plan);
+    assert_eq!(
+        executor
+            .pin(&new)
+            .unwrap()
+            .run(&new_plan, &mut batch, Dialect::Sqlite, &mut agg)
+            .unwrap(),
+        Tier1Run::Ran(plus_expected(22))
+    );
+    assert_eq!(TierStats::get(&executor.stats().evictions), 1);
+}
