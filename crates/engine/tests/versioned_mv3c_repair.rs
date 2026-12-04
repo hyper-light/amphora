@@ -27,8 +27,8 @@
 use amphora_engine::storage::versioned::credit_lease::HierarchicalBudget;
 use amphora_engine::storage::versioned::mv3c_repair::{
     key_in_bounds, spans_overlap, AbortReason, CommittedWrite, ConflictWitness, KeyRangeOrPoint,
-    RepairPlan, RepairTracker, SnapshotConflictCheck, StmtCheckpoint, StmtDepEdge, StmtReadEntry,
-    StmtReadSpan, REPAIR_BUDGET_TAG,
+    PartialRollbackPlan, RepairPlan, RepairTracker, SnapshotConflictCheck, StmtCheckpoint,
+    StmtDepEdge, StmtReadEntry, StmtReadSpan, REPAIR_BUDGET_TAG,
 };
 use amphora_engine::storage::versioned::resolver::{
     IntervalArena, ReadPoint, ResolveRequest, ResolverShard, ShardBudgetConfig, WriteKey,
@@ -347,7 +347,9 @@ fn s7_1_1_ten_stmt_prefix_preservation_suffix_repair_and_zero_repair_allocs() {
     // Pass 1 (cold arena): execute all 10 statements at snap_old.
     let mut outputs: Vec<u64> = Vec::with_capacity(16);
     let mut exec_counts = [0u32; 10];
-    tracker.begin_txn(&mut credit, snap_old, 10_000_000);
+    tracker
+        .begin_txn(&mut credit, snap_old, 10_000_000)
+        .expect("begin_txn");
     for s in 0..10u16 {
         run_stmt(
             s,
@@ -374,32 +376,34 @@ fn s7_1_1_ten_stmt_prefix_preservation_suffix_repair_and_zero_repair_allocs() {
         let earliest = tracker.earliest_conflicting_stmt(Some(&arena), &witness);
         assert_eq!(earliest, Some(8));
         let p = tracker.plan_repair(&arena, &witness, &window.as_slice(), snap_new, 50_000);
-        tracker
-            .apply_repair(&mut arena, p, snap_new, 50_000)
-            .expect("apply_repair");
+        if let RepairPlan::PartialRollback(ref rb) = p {
+            tracker
+                .apply_repair(&mut arena, rb, 50_000)
+                .expect("apply_repair");
+        }
         p
     });
     assert_eq!(
         plan_and_apply_allocs, 0,
         "plan_repair + apply_repair must perform 0 heap allocations"
     );
-    let (from_stmt, truncate_outputs_to) = match plan {
-        RepairPlan::PartialRollback {
-            from_stmt,
-            truncate_outputs_to,
-            ..
-        } => (from_stmt, truncate_outputs_to),
+    let rb = match plan {
+        RepairPlan::PartialRollback(rb) => rb,
         other => panic!("expected PartialRollback at stmt 8, got {other:?}"),
     };
-    assert_eq!(from_stmt, 8);
-    assert_eq!(truncate_outputs_to, 8);
-    outputs.truncate(truncate_outputs_to as usize);
+    assert_eq!(rb.from_stmt(), 8);
+    assert_eq!(rb.truncate_outputs_to(), 8);
+    assert_eq!(rb.checked_from_ts(), snap_old);
+    assert_eq!(rb.checked_to_ts(), snap_new);
+    assert_eq!(tracker.effective_snap_ts(), Some(snap_new));
+    let from_stmt = rb.from_stmt();
+    outputs.truncate(rb.truncate_outputs_to() as usize);
 
     // Re-execute ONLY statements 8..10 on snap_new.
     for s in from_stmt..10u16 {
         run_stmt(
             s,
-            snap_new,
+            rb.checked_to_ts(),
             &store,
             &mut arena,
             &mut tracker,
@@ -416,20 +420,15 @@ fn s7_1_1_ten_stmt_prefix_preservation_suffix_repair_and_zero_repair_allocs() {
     let window2 = store.window_vec();
     let (plan2, full_repair_and_reexec_allocs) = allocations_in(|| {
         let p = tracker.plan_repair(&arena, &witness, &window2.as_slice(), snap_new2, 100_000);
-        tracker
-            .apply_repair(&mut arena, p, snap_new2, 100_000)
-            .expect("apply_repair round 2");
-        if let RepairPlan::PartialRollback {
-            from_stmt,
-            truncate_outputs_to,
-            ..
-        } = p
-        {
-            outputs.truncate(truncate_outputs_to as usize);
-            for s in from_stmt..10u16 {
+        if let RepairPlan::PartialRollback(ref rb2) = p {
+            tracker
+                .apply_repair(&mut arena, rb2, 100_000)
+                .expect("apply_repair round 2");
+            outputs.truncate(rb2.truncate_outputs_to() as usize);
+            for s in rb2.from_stmt()..10u16 {
                 run_stmt(
                     s,
-                    snap_new2,
+                    rb2.checked_to_ts(),
                     &store,
                     &mut arena,
                     &mut tracker,
@@ -445,14 +444,14 @@ fn s7_1_1_ten_stmt_prefix_preservation_suffix_repair_and_zero_repair_allocs() {
         full_repair_and_reexec_allocs, 0,
         "steady-state repair + suffix re-execution must perform 0 heap allocations"
     );
-    assert!(matches!(
-        plan2,
-        RepairPlan::PartialRollback {
-            from_stmt: 8,
-            truncate_outputs_to: 8,
-            ..
-        }
-    ));
+    let rb2 = match plan2 {
+        RepairPlan::PartialRollback(rb2) => rb2,
+        other => panic!("expected PartialRollback round 2, got {other:?}"),
+    };
+    assert_eq!(rb2.from_stmt(), 8);
+    assert_eq!(rb2.truncate_outputs_to(), 8);
+    assert_eq!(rb2.checked_from_ts(), snap_new);
+    assert_eq!(rb2.checked_to_ts(), snap_new2);
 
     // Validate clean against snap_new2 and commit.
     assert_eq!(
@@ -512,7 +511,9 @@ fn s7_1_1_ten_stmt_prefix_preservation_suffix_repair_and_zero_repair_allocs() {
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
     let (_, next_txn_allocs) = allocations_in(|| {
-        tracker.begin_txn(&mut credit, commit_ts, 10_000_000);
+        tracker
+            .begin_txn(&mut credit, commit_ts, 10_000_000)
+            .expect("begin_txn next");
         outputs.clear();
         let mut counts2 = [0u32; 10];
         for s in 0..10u16 {
@@ -546,7 +547,7 @@ fn s7_1_2a_cross_stmt_data_dependency_pulls_back_to_earliest_producer() {
 
     // Case 1: Stmt 0 reads X into a variable consumed by stmt 4; conflict hits X.
     // Must resolve to stmt 0 -> FullAbort { reason: ConflictAtFirstStmt }.
-    tracker.begin_txn(&mut credit, 10, 5_000_000);
+    tracker.begin_txn(&mut credit, 10, 5_000_000).unwrap();
     for s in 0..6u16 {
         tracker
             .begin_stmt(&mut credit, &arena, u32::from(s))
@@ -603,7 +604,7 @@ fn s7_1_2a_cross_stmt_data_dependency_pulls_back_to_earliest_producer() {
     // Rolling back `3..5` rolls back `4` -> pulls target to `1` -> pulls in `2` -> pulls target to `0`.
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
-    tracker.begin_txn(&mut credit, 20, 5_000_000);
+    tracker.begin_txn(&mut credit, 20, 5_000_000).unwrap();
     for s in 0..5u16 {
         tracker
             .begin_stmt(&mut credit, &arena, u32::from(s))
@@ -626,7 +627,7 @@ fn s7_1_2a_cross_stmt_data_dependency_pulls_back_to_earliest_producer() {
     // Also tests out-of-order edge `(0, 1)` recorded AFTER stmt 6 survives truncation to stmt 6.
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
-    tracker.begin_txn(&mut credit, 30, 5_000_000);
+    tracker.begin_txn(&mut credit, 30, 5_000_000).unwrap();
     for s in 0..10u16 {
         tracker
             .begin_stmt(&mut credit, &arena, u32::from(s))
@@ -651,15 +652,15 @@ fn s7_1_2a_cross_stmt_data_dependency_pulls_back_to_earliest_producer() {
         Some(6)
     );
     let plan = tracker.plan_repair(&arena, &witness_k7, &w_k7.as_slice(), 31, 100);
-    assert!(matches!(
-        plan,
-        RepairPlan::PartialRollback {
-            from_stmt: 6,
-            truncate_outputs_to: 6,
-            ..
-        }
-    ));
-    tracker.apply_repair(&mut arena, plan, 31, 100).unwrap();
+    let rb = match plan {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback at stmt 6, got {other:?}"),
+    };
+    assert_eq!(rb.from_stmt(), 6);
+    assert_eq!(rb.truncate_outputs_to(), 6);
+    assert_eq!(rb.checked_from_ts(), 30);
+    assert_eq!(rb.checked_to_ts(), 31);
+    tracker.apply_repair(&mut arena, &rb, 100).unwrap();
     assert_eq!(
         tracker.dep_edges(),
         &[StmtDepEdge {
@@ -697,7 +698,7 @@ fn s7_1_2b_snapshot_mixing_safety_and_write_skew_prevention() {
     // Part 1 (Brief S7.1.2b): Stmt 0 writes cold A, stmt 1 reads Y, stmt 8 conflicts on Z.
     // Concurrently Y ALSO changed between snap_old=10 and snap_new=12.
     // Witness names ONLY Z -> snapshot-validity pullback must pull repair back to stmt 1!
-    tracker.begin_txn(&mut credit, 10, 5_000_000);
+    tracker.begin_txn(&mut credit, 10, 5_000_000).unwrap();
     for s in 0..10u16 {
         tracker
             .begin_stmt(&mut credit, &arena, u32::from(s))
@@ -729,14 +730,12 @@ fn s7_1_2b_snapshot_mixing_safety_and_write_skew_prevention() {
         Some(8)
     );
     let plan = tracker.plan_repair(&arena, &witness_z, &concurrent.as_slice(), 12, 100);
-    assert!(matches!(
-        plan,
-        RepairPlan::PartialRollback {
-            from_stmt: 1,
-            truncate_outputs_to: 1,
-            ..
-        }
-    ));
+    let rb = match plan {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback at stmt 1, got {other:?}"),
+    };
+    assert_eq!(rb.from_stmt(), 1);
+    assert_eq!(rb.truncate_outputs_to(), 1);
 
     // Part 2: Classic write-skew (G2-item) invariant `X + Y >= 1`.
     let mut store = MvKvStore::new();
@@ -747,7 +746,7 @@ fn s7_1_2b_snapshot_mixing_safety_and_write_skew_prevention() {
     ]);
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
-    tracker.begin_txn(&mut credit, snap_old, 5_000_000);
+    tracker.begin_txn(&mut credit, snap_old, 5_000_000).unwrap();
 
     let mut x_val = 0u64;
     let mut y_val = 0u64;
@@ -814,17 +813,16 @@ fn s7_1_2b_snapshot_mixing_safety_and_write_skew_prevention() {
         snap_new,
         100,
     );
-    assert!(matches!(
-        plan,
-        RepairPlan::PartialRollback { from_stmt: 1, .. }
-    ));
-    tracker
-        .apply_repair(&mut arena, plan, snap_new, 100)
-        .unwrap();
+    let rb = match plan {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback at stmt 1, got {other:?}"),
+    };
+    assert_eq!(rb.from_stmt(), 1);
+    tracker.apply_repair(&mut arena, &rb, 100).unwrap();
     for s in 1..5u16 {
         exec_write_skew_stmt(
             s,
-            snap_new,
+            rb.checked_to_ts(),
             &store,
             &mut arena,
             &mut tracker,
@@ -851,7 +849,7 @@ fn s7_1_2b_snapshot_mixing_safety_and_write_skew_prevention() {
     // Concurrent insert of b"m" inside [b"a", b"z"] must pull repair back from 5 -> 1!
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
-    tracker.begin_txn(&mut credit, 50, 5_000_000);
+    tracker.begin_txn(&mut credit, 50, 5_000_000).unwrap();
     for s in 0..6u16 {
         tracker
             .begin_stmt(&mut credit, &arena, u32::from(s))
@@ -891,17 +889,17 @@ fn s7_1_2b_snapshot_mixing_safety_and_write_skew_prevention() {
         52,
         100,
     );
-    assert!(matches!(
-        phantom_plan,
-        RepairPlan::PartialRollback { from_stmt: 1, .. }
-    ));
+    match phantom_plan {
+        RepairPlan::PartialRollback(rb) => assert_eq!(rb.from_stmt(), 1),
+        other => panic!("expected PartialRollback at stmt 1, got {other:?}"),
+    }
 
     // Part 4: Blind-write WW conflict pullback!
     // Stmt 0 writes cold, stmt 2 blind-writes W (no read!), stmt 5 conflicts on hot.
     // Concurrent txn modifies W and hot -> must pull back from 5 -> 2 (no silent lost update!).
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
-    tracker.begin_txn(&mut credit, 60, 5_000_000);
+    tracker.begin_txn(&mut credit, 60, 5_000_000).unwrap();
     for s in 0..6u16 {
         tracker
             .begin_stmt(&mut credit, &arena, u32::from(s))
@@ -934,10 +932,10 @@ fn s7_1_2b_snapshot_mixing_safety_and_write_skew_prevention() {
         62,
         100,
     );
-    assert!(matches!(
-        ww_plan,
-        RepairPlan::PartialRollback { from_stmt: 2, .. }
-    ));
+    match ww_plan {
+        RepairPlan::PartialRollback(rb) => assert_eq!(rb.from_stmt(), 2),
+        other => panic!("expected PartialRollback at stmt 2, got {other:?}"),
+    }
 }
 
 /// S7.1.3 (Externalized output guard):
@@ -954,7 +952,7 @@ fn s7_1_3_externalized_output_guard_forces_full_abort() {
 
     // Case 1 (Brief S7.1.3): Stmt 0 flushes client DataRows (`externalized_outputs > 0`),
     // conflict hits stmt 5 -> must return FullAbort { reason: ExternalizedOutput }.
-    tracker.begin_txn(&mut credit, 10, 5_000_000);
+    tracker.begin_txn(&mut credit, 10, 5_000_000).unwrap();
     tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
     arena.put(&mut credit, tree, b"k0", b"v0").unwrap();
     tracker.mark_outputs_externalized(3).unwrap();
@@ -989,15 +987,11 @@ fn s7_1_3_externalized_output_guard_forces_full_abort() {
             reason: AbortReason::ExternalizedOutput,
         }
     );
-    assert!(matches!(
-        tracker.apply_repair(&mut arena, plan, 11, 100),
-        Err(LimboError::TxError(_))
-    ));
 
     // Case 2: Rows flushed DURING stmt 5 itself (not before stmt 5) -> still ExternalizedOutput!
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
-    tracker.begin_txn(&mut credit, 20, 5_000_000);
+    tracker.begin_txn(&mut credit, 20, 5_000_000).unwrap();
     for s in 0..6u16 {
         tracker
             .begin_stmt(&mut credit, &arena, u32::from(s))
@@ -1030,10 +1024,10 @@ fn s7_1_3_externalized_output_guard_forces_full_abort() {
     );
 
     // Case 3: Buffered (unflushed) outputs with externalized_outputs == 0 allow partial rollback
-    // and report the exact `truncate_outputs_to` offset.
+    // and report the exact `truncate_outputs_to` offset; externalizing before apply refuses it.
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
-    tracker.begin_txn(&mut credit, 30, 5_000_000);
+    tracker.begin_txn(&mut credit, 30, 5_000_000).unwrap();
     let buffered_offsets = [0u32, 2, 5, 9, 14, 20];
     for (s, &out_len) in buffered_offsets.iter().enumerate() {
         tracker.begin_stmt(&mut credit, &arena, out_len).unwrap();
@@ -1048,25 +1042,27 @@ fn s7_1_3_externalized_output_guard_forces_full_abort() {
         key: b"hot",
         commit_ts: 31,
     }];
+    let rb = match tracker.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"hot"),
+        &w_hot3.as_slice(),
+        31,
+        100,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback at stmt 4, got {other:?}"),
+    };
+    assert_eq!(rb.from_stmt(), 4);
+    assert_eq!(rb.truncate_outputs_to(), 14);
+    tracker.mark_outputs_externalized(1).unwrap();
     assert!(matches!(
-        tracker.plan_repair(
-            &arena,
-            &ConflictWitness::point(tree, b"hot"),
-            &w_hot3.as_slice(),
-            31,
-            100,
-        ),
-        RepairPlan::PartialRollback {
-            from_stmt: 4,
-            truncate_outputs_to: 14,
-            ..
-        }
+        tracker.apply_repair(&mut arena, &rb, 100),
+        Err(LimboError::TxError(_))
     ));
 }
 
 /// Deadline-derived retry budget: verifies zero picked max-retry constants (bounded strictly by
-/// caller-supplied `deadline_budget_ns`), deterministic virtual-clock behavior, zero-budget abort,
-/// and both monotonic and incremental elapsed-time tracking.
+/// caller-supplied finite `deadline_budget_ns`) and deterministic monotonic virtual-clock behavior.
 #[test]
 fn deadline_derived_retry_budget_bounds_repairs_with_zero_picked_constants() {
     let budget = HierarchicalBudget::new(2 * MIB, 4);
@@ -1076,7 +1072,7 @@ fn deadline_derived_retry_budget_bounds_repairs_with_zero_picked_constants() {
     let tree = 5u64;
 
     // 1. Zero deadline budget immediately returns BudgetExhausted.
-    tracker.begin_txn(&mut credit, 10, 0);
+    tracker.begin_txn(&mut credit, 10, 0).unwrap();
     tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
     tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
     tracker
@@ -1104,7 +1100,7 @@ fn deadline_derived_retry_budget_bounds_repairs_with_zero_picked_constants() {
     // without hitting any hardcoded retry count (e.g., 3/5/8/16/32), then aborts cleanly at 10_000.
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
-    tracker.begin_txn(&mut credit, 100, 10_000);
+    tracker.begin_txn(&mut credit, 100, 10_000).unwrap();
     tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
     arena.put(&mut credit, tree, b"cold", b"1").unwrap();
     tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
@@ -1132,10 +1128,9 @@ fn deadline_derived_retry_budget_bounds_repairs_with_zero_picked_constants() {
             clock_ns,
         );
         match plan {
-            RepairPlan::PartialRollback { from_stmt: 1, .. } => {
-                tracker
-                    .apply_repair(&mut arena, plan, snap, clock_ns)
-                    .unwrap();
+            RepairPlan::PartialRollback(rb) => {
+                assert_eq!(rb.from_stmt(), 1);
+                tracker.apply_repair(&mut arena, &rb, clock_ns).unwrap();
                 tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
                 tracker
                     .record_read_point(&mut credit, tree, b"hot")
@@ -1156,40 +1151,46 @@ fn deadline_derived_retry_budget_bounds_repairs_with_zero_picked_constants() {
         "expected exact deadline-derived count (99 * 100 < 10_000)"
     );
     assert_eq!(tracker.repair_attempts(), 99);
+    assert_eq!(tracker.elapsed_repair_ns(), 9900);
 
-    // 3. Incremental elapsed tracking via `record_repair_elapsed_ns`.
+    // 3. Single cumulative monotonic clock enforces exact boundary (`300 < 500`, `500 >= 500`).
     tracker.reset(&mut credit);
     arena.reset(&mut credit);
-    tracker.begin_txn(&mut credit, 200, 500);
+    tracker.begin_txn(&mut credit, 200, 500).unwrap();
     tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
     tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
     tracker
         .record_read_point(&mut credit, tree, b"hot")
         .unwrap();
-    tracker.record_repair_elapsed_ns(300).unwrap();
     let cw2 = [CommittedWrite {
         tree,
         key: b"hot",
         commit_ts: 201,
     }];
-    assert!(matches!(
-        tracker.plan_repair(
-            &arena,
-            &ConflictWitness::point(tree, b"hot"),
-            &cw2.as_slice(),
-            201,
-            0,
-        ),
-        RepairPlan::PartialRollback { from_stmt: 1, .. }
-    ));
-    tracker.record_repair_elapsed_ns(200).unwrap();
+    let rb = match tracker.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"hot"),
+        &cw2.as_slice(),
+        201,
+        300,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback at 300ns, got {other:?}"),
+    };
+    assert_eq!(rb.from_stmt(), 1);
+    tracker.apply_repair(&mut arena, &rb, 300).unwrap();
+    assert_eq!(tracker.elapsed_repair_ns(), 300);
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker
+        .record_read_point(&mut credit, tree, b"hot")
+        .unwrap();
     assert_eq!(
         tracker.plan_repair(
             &arena,
             &ConflictWitness::point(tree, b"hot"),
             &cw2.as_slice(),
-            201,
-            0,
+            202,
+            500,
         ),
         RepairPlan::FullAbort {
             reason: AbortReason::BudgetExhausted,
@@ -1284,7 +1285,7 @@ fn range_predicate_and_escalation_witnesses_and_interval_math() {
         }
     );
 
-    tracker.begin_txn(&mut credit, 10, 5_000_000);
+    tracker.begin_txn(&mut credit, 10, 5_000_000).unwrap();
     // Stmt 0: touches tree_a [a..c]
     tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
     tracker
@@ -1361,12 +1362,13 @@ fn range_predicate_and_escalation_witnesses_and_interval_math() {
 
     // Foreign arena rejected atomically on apply_repair without mutating tracker!
     let valid_plan = tracker.plan_repair(&arena, &w_range, &empty_w.as_slice(), 11, 0);
+    let valid_rb = match valid_plan {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback at stmt 2, got {other:?}"),
+    };
+    assert_eq!(valid_rb.from_stmt(), 2);
     assert!(matches!(
-        valid_plan,
-        RepairPlan::PartialRollback { from_stmt: 2, .. }
-    ));
-    assert!(matches!(
-        tracker.apply_repair(&mut foreign_arena, valid_plan, 11, 0),
+        tracker.apply_repair(&mut foreign_arena, &valid_rb, 0),
         Err(LimboError::TxError(_))
     ));
     assert_eq!(
@@ -1386,10 +1388,10 @@ fn range_predicate_and_escalation_witnesses_and_interval_math() {
         10,
         11,
     ));
-    assert!(matches!(
-        tracker.plan_repair(&arena, &w_range, &interval_arena, 11, 0),
-        RepairPlan::PartialRollback { from_stmt: 2, .. }
-    ));
+    match tracker.plan_repair(&arena, &w_range, &interval_arena, 11, 0) {
+        RepairPlan::PartialRollback(rb) => assert_eq!(rb.from_stmt(), 2),
+        other => panic!("expected PartialRollback at stmt 2, got {other:?}"),
+    }
 
     // Verify ResolverShard integration pattern: ResolverShard rejects after concurrent write,
     // and ConflictWitness routes cleanly to RepairTracker.
@@ -1441,7 +1443,7 @@ fn credit_lease_budget_refusal_atomic_and_zero_leak_on_drop() {
         assert_eq!(tracker.charged_bytes(), 0);
         assert_eq!(tracker.capacity_bytes(), 0);
 
-        tracker.begin_txn(&mut credit, 1, 1_000_000);
+        tracker.begin_txn(&mut credit, 1, 1_000_000).unwrap();
         tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
         let mut refused = false;
         for i in 0u32..500 {
@@ -1481,7 +1483,7 @@ fn credit_lease_budget_refusal_atomic_and_zero_leak_on_drop() {
         assert_eq!(tracker.capacity_bytes(), 0);
 
         // Allocate again and verify Drop returns 100% of charged bytes to HierarchicalBudget.
-        tracker.begin_txn(&mut credit, 2, 1_000_000);
+        tracker.begin_txn(&mut credit, 2, 1_000_000).unwrap();
         tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
         tracker.record_read_point(&mut credit, 1, b"hello").unwrap();
         assert!(tracker.charged_bytes() > 0);
@@ -1501,7 +1503,7 @@ fn public_checkpoint_and_read_descriptor_fields_and_compactness() {
     let arena = TxnArena::new(&budget);
     let mut tracker = RepairTracker::new(&budget);
 
-    tracker.begin_txn(&mut credit, 5, 1_000_000);
+    tracker.begin_txn(&mut credit, 5, 1_000_000).unwrap();
     let idx = tracker.begin_stmt(&mut credit, &arena, 7).unwrap();
     assert_eq!(idx, 0);
     tracker.record_read_point(&mut credit, 1, b"abc").unwrap();
@@ -1789,7 +1791,7 @@ fn randomized_serializability_oracle_1200_seeded_schedules() {
 
         arena.reset(&mut credit);
         tracker.reset(&mut credit);
-        tracker.begin_txn(&mut credit, snap_0, deadline_ns);
+        tracker.begin_txn(&mut credit, snap_0, deadline_ns).unwrap();
 
         let mut vars: Vec<u64> = Vec::with_capacity(usize::from(stmt_count));
         let mut outputs: Vec<u64> = Vec::with_capacity(usize::from(stmt_count));
@@ -1949,11 +1951,9 @@ fn randomized_serializability_oracle_1200_seeded_schedules() {
             let direct_with_deps = tracker.earliest_conflicting_stmt(Some(&arena), &witness);
             let plan = tracker.plan_repair(&arena, &witness, &window.as_slice(), head_ts, clock_ns);
             match plan {
-                RepairPlan::PartialRollback {
-                    from_stmt,
-                    truncate_outputs_to,
-                    ..
-                } => {
+                RepairPlan::PartialRollback(rb) => {
+                    let from_stmt = rb.from_stmt();
+                    let truncate_outputs_to = rb.truncate_outputs_to();
                     if let Some(d) = direct_with_deps {
                         if from_stmt < d {
                             total_snapshot_pullbacks += 1;
@@ -1967,12 +1967,10 @@ fn randomized_serializability_oracle_1200_seeded_schedules() {
                     {
                         total_dep_pullbacks += 1;
                     }
-                    tracker
-                        .apply_repair(&mut arena, plan, head_ts, clock_ns)
-                        .unwrap();
+                    tracker.apply_repair(&mut arena, &rb, clock_ns).unwrap();
                     outputs.truncate(truncate_outputs_to as usize);
                     vars.truncate(usize::from(from_stmt));
-                    cur_snap = head_ts;
+                    cur_snap = rb.checked_to_ts();
                     start_stmt = from_stmt;
                     repairs_this_txn += 1;
                     total_partial_rollbacks += 1;
@@ -2058,7 +2056,7 @@ fn ryow_overwrite_unwind_and_header_metadata_conflict_repair() {
     let mut tracker = RepairTracker::new(&budget);
     let tree = 7u64;
 
-    tracker.begin_txn(&mut credit, 10, 5_000_000);
+    tracker.begin_txn(&mut credit, 10, 5_000_000).unwrap();
     // Stmt 0: header update + write shared = v1.
     tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
     arena
@@ -2089,11 +2087,12 @@ fn ryow_overwrite_unwind_and_header_metadata_conflict_repair() {
         11,
         100,
     );
-    assert!(matches!(
-        plan,
-        RepairPlan::PartialRollback { from_stmt: 2, .. }
-    ));
-    tracker.apply_repair(&mut arena, plan, 11, 100).unwrap();
+    let rb = match plan {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback at stmt 2, got {other:?}"),
+    };
+    assert_eq!(rb.from_stmt(), 2);
+    tracker.apply_repair(&mut arena, &rb, 100).unwrap();
     assert_eq!(arena.get(tree, b"shared"), Some(BufferedLookup::Put(b"v2")));
     assert_eq!(
         arena.latest_header().unwrap().map(|h| h.schema_cookie),
@@ -2143,7 +2142,7 @@ fn shared_tracker_ewma_contraction_after_burst() {
         let mut tracker = RepairTracker::new_shared(Arc::clone(&budget));
 
         // Burst transaction: 40 statements, 400 reads.
-        tracker.begin_txn(&mut credit, 1, 5_000_000);
+        tracker.begin_txn(&mut credit, 1, 5_000_000).unwrap();
         for s in 0..40u16 {
             tracker
                 .begin_stmt(&mut credit, &arena, u32::from(s))
@@ -2160,7 +2159,7 @@ fn shared_tracker_ewma_contraction_after_burst() {
         // Steady-state small transactions (1 stmt, 1 read): EWMA decays and contracts capacity.
         for ts in 2u64..=40 {
             tracker.reset(&mut credit);
-            tracker.begin_txn(&mut credit, ts, 5_000_000);
+            tracker.begin_txn(&mut credit, ts, 5_000_000).unwrap();
             tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
             tracker.record_read_point(&mut credit, 1, b"sm").unwrap();
         }
@@ -2173,4 +2172,749 @@ fn shared_tracker_ewma_contraction_after_burst() {
         assert_eq!(tracker.charged_bytes(), tracker.capacity_bytes());
     }
     assert_eq!(budget.global_used(), 0);
+}
+
+/// Regression (P2-7.1 review blocker): a concurrent commit touching a kept-prefix read key `X`
+/// between `plan_repair(h1)` and `apply_repair(&rb)` can never be skipped because `apply_repair`
+/// installs the plan's sealed `checked_to_ts()` (`h1`), so commit-time validation at `h2` always
+/// scans `(h1, h2]` and catches the stale prefix read (`0` anomalies).
+#[test]
+fn p2_commit_between_plan_and_apply_installs_validated_snapshot_and_catches_prefix_conflict() {
+    let budget = HierarchicalBudget::new(8 * MIB, 4);
+    let mut credit = budget.acquire_lease().expect("acquire lease");
+    let mut arena = TxnArena::new(&budget);
+    let mut tracker = RepairTracker::new(&budget);
+    let tree = 1u64;
+
+    tracker.begin_txn(&mut credit, 10, 5_000_000).unwrap();
+
+    // Stmt 0: reads X at snapshot 10, writes A.
+    tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
+    tracker.record_read_point(&mut credit, tree, b"X").unwrap();
+    arena
+        .put(&mut credit, tree, b"A", &2u64.to_le_bytes())
+        .unwrap();
+
+    // Stmt 1: reads Z at snapshot 10, writes B.
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker.record_read_point(&mut credit, tree, b"Z").unwrap();
+    arena
+        .put(&mut credit, tree, b"B", &6u64.to_le_bytes())
+        .unwrap();
+    let expected_mark = tracker.checkpoints()[1].mark;
+
+    // Concurrent T1 commits Z at ts 11; plan validates prefix stmt 0 over (10, 11].
+    let window_h1 = [CommittedWrite {
+        tree,
+        key: b"Z",
+        commit_ts: 11,
+    }];
+    let witness_h1 = tracker
+        .validate_against(&arena, &window_h1.as_slice(), 11)
+        .expect("Z conflict at head 11");
+    let plan = tracker.plan_repair(&arena, &witness_h1, &window_h1.as_slice(), 11, 0);
+    let rb: PartialRollbackPlan = match plan {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback at stmt 1, got {other:?}"),
+    };
+    assert_eq!(rb.from_stmt(), 1);
+    assert_eq!(rb.rollback_mark(), expected_mark);
+    assert_eq!(rb.truncate_outputs_to(), 1);
+    assert_eq!(rb.checked_from_ts(), 10);
+    assert_eq!(rb.checked_to_ts(), 11);
+
+    // Concurrent T2 commits X at ts 12 BEFORE apply_repair runs.
+    let window_h2 = [
+        CommittedWrite {
+            tree,
+            key: b"Z",
+            commit_ts: 11,
+        },
+        CommittedWrite {
+            tree,
+            key: b"X",
+            commit_ts: 12,
+        },
+    ];
+
+    // Applying installs strictly `rb.checked_to_ts()` (11), NEVER unvalidated head 12.
+    let (apply_res, apply_allocs) = allocations_in(|| tracker.apply_repair(&mut arena, &rb, 0));
+    apply_res.expect("apply_repair installs validated snapshot 11");
+    assert_eq!(
+        apply_allocs, 0,
+        "apply_repair must perform 0 heap allocations"
+    );
+    assert_eq!(tracker.effective_snap_ts(), Some(11));
+
+    // Re-execute stmt 1 and validate at head 12: `(11, 12]` MUST catch T2's commit on X!
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker.record_read_point(&mut credit, tree, b"Z").unwrap();
+    arena
+        .put(&mut credit, tree, b"B", &101u64.to_le_bytes())
+        .unwrap();
+    let commit_check = tracker.validate_against(&arena, &window_h2.as_slice(), 12);
+    let witness_x = commit_check.expect(
+        "validation over (11, 12] must catch T2's concurrent commit on kept-prefix read key X",
+    );
+    assert_eq!(witness_x, ConflictWitness::point(tree, b"X"));
+
+    // Re-planning at head 12 catches stmt 0's invalidated read of X -> FullAbort.
+    assert_eq!(
+        tracker.plan_repair(&arena, &witness_x, &window_h2.as_slice(), 12, 100),
+        RepairPlan::FullAbort {
+            reason: AbortReason::ConflictAtFirstStmt,
+        }
+    );
+}
+
+/// Regression (P2-7.1 review blocker): sealed `PartialRollbackPlan` values from prior transactions,
+/// prior repair epochs (both advancing and same-snapshot), mutated tracker states, idle trackers,
+/// or foreign `RepairTracker` instances are all refused atomically with typed `LimboError::TxError`.
+#[test]
+fn p2_stale_plans_rejected_across_txn_repair_epoch_mutation_and_foreign_tracker() {
+    let budget = HierarchicalBudget::new(4 * MIB, 4);
+    let mut credit = budget.acquire_lease().expect("acquire lease");
+    let mut arena = TxnArena::new(&budget);
+    let mut tracker = RepairTracker::new(&budget);
+    let tree = 9u64;
+
+    let setup_two_stmts =
+        |credit: &mut _, arena: &mut TxnArena<'_>, tracker: &mut RepairTracker<'_>, snap: u64| {
+            arena.reset(credit);
+            tracker.reset(credit);
+            tracker.begin_txn(credit, snap, 5_000_000).unwrap();
+            tracker.begin_stmt(credit, arena, 0).unwrap();
+            tracker.record_read_point(credit, tree, b"X").unwrap();
+            arena.put(credit, tree, b"A", b"1").unwrap();
+            tracker.begin_stmt(credit, arena, 1).unwrap();
+            tracker.record_read_point(credit, tree, b"Z").unwrap();
+            arena.put(credit, tree, b"B", b"2").unwrap();
+        };
+
+    // 1. Plan from a prior repair epoch (snapshot advanced 10 -> 11) is rejected on replay.
+    setup_two_stmts(&mut credit, &mut arena, &mut tracker, 10);
+    let w_z11 = [CommittedWrite {
+        tree,
+        key: b"Z",
+        commit_ts: 11,
+    }];
+    let plan_10_to_11 = match tracker.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"Z"),
+        &w_z11.as_slice(),
+        11,
+        10,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback, got {other:?}"),
+    };
+    tracker
+        .apply_repair(&mut arena, &plan_10_to_11, 10)
+        .unwrap();
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker.record_read_point(&mut credit, tree, b"Z").unwrap();
+    assert!(matches!(
+        tracker.apply_repair(&mut arena, &plan_10_to_11, 20),
+        Err(LimboError::TxError(_))
+    ));
+    assert_eq!(tracker.effective_snap_ts(), Some(11));
+    assert_eq!(tracker.checkpoints().len(), 2);
+
+    // 2. Plan from a prior repair epoch with UNCHANGED snapshot (10 -> 10) is ALSO rejected!
+    setup_two_stmts(&mut credit, &mut arena, &mut tracker, 10);
+    let empty_w: [CommittedWrite<'_>; 0] = [];
+    let plan_10_to_10 = match tracker.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"Z"),
+        &empty_w.as_slice(),
+        10,
+        10,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback, got {other:?}"),
+    };
+    tracker
+        .apply_repair(&mut arena, &plan_10_to_10, 10)
+        .unwrap();
+    assert_eq!(tracker.effective_snap_ts(), Some(10));
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker.record_read_point(&mut credit, tree, b"Z").unwrap();
+    assert!(matches!(
+        tracker.apply_repair(&mut arena, &plan_10_to_10, 20),
+        Err(LimboError::TxError(_))
+    ));
+    assert_eq!(tracker.checkpoints().len(), 2);
+
+    // 3. Intervening mutation (new dependency edge, new stmt, or new read) invalidates plan!
+    setup_two_stmts(&mut credit, &mut arena, &mut tracker, 10);
+    tracker.begin_stmt(&mut credit, &arena, 2).unwrap();
+    tracker.record_read_point(&mut credit, tree, b"W").unwrap();
+    let plan_stmt2 = match tracker.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"W"),
+        &empty_w.as_slice(),
+        11,
+        10,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback at stmt 2, got {other:?}"),
+    };
+    assert_eq!(plan_stmt2.from_stmt(), 2);
+    // Adding dependency (0 -> 2) after planning changes pullback closure; apply must refuse!
+    tracker.record_dependency(&mut credit, 0, 2).unwrap();
+    assert!(matches!(
+        tracker.apply_repair(&mut arena, &plan_stmt2, 10),
+        Err(LimboError::TxError(_))
+    ));
+    assert_eq!(tracker.effective_snap_ts(), Some(10));
+    assert_eq!(tracker.checkpoints().len(), 3);
+
+    // 4. Plan from a prior transaction is rejected after reset + begin_txn (same snap_ts = 10)
+    //    AND rejected while idle AND rejected after direct begin_txn without reset!
+    setup_two_stmts(&mut credit, &mut arena, &mut tracker, 10);
+    let plan_txn1 = match tracker.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"Z"),
+        &w_z11.as_slice(),
+        11,
+        10,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback, got {other:?}"),
+    };
+    tracker.reset(&mut credit);
+    assert!(matches!(
+        tracker.apply_repair(&mut arena, &plan_txn1, 10),
+        Err(LimboError::TxError(_))
+    ));
+    // Re-begin a brand-new txn with identical snap_ts=10 and identical checkpoint layout.
+    tracker.begin_txn(&mut credit, 10, 5_000_000).unwrap();
+    tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
+    tracker.record_read_point(&mut credit, tree, b"X").unwrap();
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker.record_read_point(&mut credit, tree, b"Z").unwrap();
+    assert!(matches!(
+        tracker.apply_repair(&mut arena, &plan_txn1, 10),
+        Err(LimboError::TxError(_))
+    ));
+    assert_eq!(tracker.effective_snap_ts(), Some(10));
+
+    // Plan taken in txn2 then overwritten by direct begin_txn (without explicit reset).
+    let plan_txn2 = match tracker.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"Z"),
+        &w_z11.as_slice(),
+        11,
+        10,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback, got {other:?}"),
+    };
+    tracker.begin_txn(&mut credit, 10, 5_000_000).unwrap();
+    tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    assert!(matches!(
+        tracker.apply_repair(&mut arena, &plan_txn2, 10),
+        Err(LimboError::TxError(_))
+    ));
+
+    // 5. Plan from a foreign RepairTracker sharing the SAME arena and identical checkpoints!
+    let mut tracker_a = RepairTracker::new(&budget);
+    let mut tracker_b = RepairTracker::new(&budget);
+    arena.reset(&mut credit);
+    tracker_a.begin_txn(&mut credit, 10, 5_000_000).unwrap();
+    tracker_b.begin_txn(&mut credit, 10, 5_000_000).unwrap();
+    tracker_a.begin_stmt(&mut credit, &arena, 0).unwrap();
+    tracker_b.begin_stmt(&mut credit, &arena, 0).unwrap();
+    tracker_a
+        .record_read_point(&mut credit, tree, b"X")
+        .unwrap();
+    tracker_b
+        .record_read_point(&mut credit, tree, b"X")
+        .unwrap();
+    tracker_a.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker_b.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker_a
+        .record_read_point(&mut credit, tree, b"Z")
+        .unwrap();
+    tracker_b
+        .record_read_point(&mut credit, tree, b"Z")
+        .unwrap();
+    let foreign_plan = match tracker_a.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"Z"),
+        &w_z11.as_slice(),
+        11,
+        10,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected PartialRollback on tracker_a, got {other:?}"),
+    };
+    assert!(matches!(
+        tracker_b.apply_repair(&mut arena, &foreign_plan, 10),
+        Err(LimboError::TxError(_))
+    ));
+    assert_eq!(tracker_b.effective_snap_ts(), Some(10));
+    assert_eq!(tracker_b.checkpoints().len(), 2);
+}
+
+/// Regression (P2-7.1 review P4): non-finite deadline (`u64::MAX`) is refused at `begin_txn`,
+/// stalled/non-advancing elapsed clocks (including repeated `0`) cannot spin unboundedly, and
+/// backwards clocks fail closed atomically.
+#[test]
+fn p4_non_finite_deadline_and_stalled_clock_bound_repairs() {
+    let budget = HierarchicalBudget::new(2 * MIB, 4);
+    let mut credit = budget.acquire_lease().expect("acquire lease");
+    let mut arena = TxnArena::new(&budget);
+    let mut tracker = RepairTracker::new(&budget);
+    let tree = 12u64;
+
+    // 1. Non-finite u64::MAX budget refused cleanly on idle tracker.
+    assert!(matches!(
+        tracker.begin_txn(&mut credit, 10, u64::MAX),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert!(!tracker.is_active());
+
+    // Refusing u64::MAX while active leaves the active transaction completely untouched.
+    tracker.begin_txn(&mut credit, 10, 10_000).unwrap();
+    tracker.begin_stmt(&mut credit, &arena, 0).unwrap();
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker
+        .record_read_point(&mut credit, tree, b"hot")
+        .unwrap();
+    assert!(matches!(
+        tracker.begin_txn(&mut credit, 20, u64::MAX),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(tracker.effective_snap_ts(), Some(10));
+    assert_eq!(tracker.deadline_budget_ns(), Some(10_000));
+    assert_eq!(tracker.checkpoints().len(), 2);
+
+    // 2. Stalled `elapsed_ns = 0` on repeated repairs cannot spin past 1 attempt.
+    let w1 = [CommittedWrite {
+        tree,
+        key: b"hot",
+        commit_ts: 11,
+    }];
+    let rb0 = match tracker.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"hot"),
+        &w1.as_slice(),
+        11,
+        0,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected first repair at elapsed=0 to succeed, got {other:?}"),
+    };
+    tracker.apply_repair(&mut arena, &rb0, 0).unwrap();
+    assert_eq!(tracker.repair_attempts(), 1);
+    assert_eq!(tracker.elapsed_repair_ns(), 0);
+
+    // Re-execute stmt 1 and retry with stalled elapsed_ns = 0 -> immediate BudgetExhausted!
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker
+        .record_read_point(&mut credit, tree, b"hot")
+        .unwrap();
+    let w2 = [CommittedWrite {
+        tree,
+        key: b"hot",
+        commit_ts: 12,
+    }];
+    assert_eq!(
+        tracker.plan_repair(
+            &arena,
+            &ConflictWitness::point(tree, b"hot"),
+            &w2.as_slice(),
+            12,
+            0,
+        ),
+        RepairPlan::FullAbort {
+            reason: AbortReason::BudgetExhausted,
+        }
+    );
+
+    // 3. Advancing clock (elapsed_ns = 500 > 0) succeeds, then stalled 500 or backwards 400 fails.
+    let rb1 = match tracker.plan_repair(
+        &arena,
+        &ConflictWitness::point(tree, b"hot"),
+        &w2.as_slice(),
+        12,
+        500,
+    ) {
+        RepairPlan::PartialRollback(rb) => rb,
+        other => panic!("expected repair with advancing elapsed=500, got {other:?}"),
+    };
+    // Backwards elapsed between plan (500) and apply (450) rejected atomically!
+    assert!(matches!(
+        tracker.apply_repair(&mut arena, &rb1, 450),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(tracker.effective_snap_ts(), Some(11));
+    // Deadline expiry between plan (500) and apply (10_000) rejected atomically!
+    assert!(matches!(
+        tracker.apply_repair(&mut arena, &rb1, 10_000),
+        Err(LimboError::TxError(_))
+    ));
+    assert_eq!(tracker.effective_snap_ts(), Some(11));
+    // Valid advancing apply (600 > 500, < 10_000) succeeds and records 600.
+    tracker.apply_repair(&mut arena, &rb1, 600).unwrap();
+    assert_eq!(tracker.elapsed_repair_ns(), 600);
+    assert_eq!(tracker.repair_attempts(), 2);
+
+    tracker.begin_stmt(&mut credit, &arena, 1).unwrap();
+    tracker
+        .record_read_point(&mut credit, tree, b"hot")
+        .unwrap();
+    let w3 = [CommittedWrite {
+        tree,
+        key: b"hot",
+        commit_ts: 13,
+    }];
+    // Stalled (600) and backwards (599) clocks both abort cleanly with BudgetExhausted.
+    assert_eq!(
+        tracker.plan_repair(
+            &arena,
+            &ConflictWitness::point(tree, b"hot"),
+            &w3.as_slice(),
+            13,
+            600,
+        ),
+        RepairPlan::FullAbort {
+            reason: AbortReason::BudgetExhausted,
+        }
+    );
+    assert_eq!(
+        tracker.plan_repair(
+            &arena,
+            &ConflictWitness::point(tree, b"hot"),
+            &w3.as_slice(),
+            13,
+            599,
+        ),
+        RepairPlan::FullAbort {
+            reason: AbortReason::BudgetExhausted,
+        }
+    );
+}
+
+/// Randomized serializability oracle (P2-7.1 review regression): injects concurrent commits —
+/// including kept-prefix read/write keys — strictly BETWEEN `plan_repair(h1)` and
+/// `apply_repair(&rb)` across 800 seeded schedules. Proves `apply_repair` installs `h1`,
+/// commit-time validation over `(h1, h2]` catches every prefix invalidation, and every committed
+/// transaction is 100% bit-identical to an independent strict-serial execution (`0` anomalies).
+#[test]
+fn randomized_serializability_oracle_concurrent_commits_between_plan_and_apply() {
+    let budget = HierarchicalBudget::new(8 * MIB, 4);
+    let mut credit = budget.acquire_lease().expect("acquire lease");
+    let mut arena = TxnArena::new(&budget);
+    let mut tracker = RepairTracker::new(&budget);
+
+    let mut total_mid_plan_apply_commits = 0u64;
+    let mut total_mid_plan_prefix_caught = 0u64;
+    let mut total_repaired_commits = 0u64;
+    let mut total_aborts = 0u64;
+
+    const SEEDS: u64 = 800;
+    for seed in 0..SEEDS {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB1AD_7100_0000_0000 ^ seed);
+        let mut store = MvKvStore::new();
+
+        let mut init_ops = Vec::new();
+        for tree in 1u64..=2 {
+            for k in 0u8..24 {
+                if rng.random_bool(0.8) {
+                    let v = rng.random_range(1u64..=50);
+                    init_ops.push((tree, sim_key(k).to_vec(), Some(v.to_le_bytes().to_vec())));
+                }
+            }
+        }
+        let snap_0 = store.commit_ops(&init_ops);
+
+        let stmt_count = rng.random_range(4u16..=10);
+        let mut program = Vec::with_capacity(usize::from(stmt_count));
+        for s in 0..stmt_count {
+            let tree = rng.random_range(1u64..=2);
+            let dep_producer = if s > 0 && rng.random_bool(0.20) {
+                Some(rng.random_range(0..s))
+            } else {
+                None
+            };
+            let kind = rng.random_range(0u8..10);
+            let stmt = match kind {
+                0..=4 => {
+                    let (rk, wk) = if s >= stmt_count / 2 && rng.random_bool(0.70) {
+                        (rng.random_range(18u8..24), rng.random_range(18u8..24))
+                    } else {
+                        (rng.random_range(0u8..18), rng.random_range(0u8..18))
+                    };
+                    SimStmt::ReadAndWrite {
+                        tree,
+                        read_k: rk,
+                        write_k: wk,
+                        delta: rng.random_range(1u64..=9),
+                        dep_producer,
+                    }
+                }
+                5..=6 => {
+                    let a = rng.random_range(0u8..20);
+                    let b = a.saturating_add(rng.random_range(0u8..=4)).min(23);
+                    SimStmt::RangeSumWrite {
+                        tree,
+                        lo: a,
+                        hi: b,
+                        write_k: rng.random_range(0u8..24),
+                        dep_producer,
+                    }
+                }
+                7 => SimStmt::BlindPut {
+                    tree,
+                    write_k: rng.random_range(0u8..24),
+                    val: rng.random_range(1u64..=99),
+                },
+                8 => SimStmt::BlindRemove {
+                    tree,
+                    write_k: rng.random_range(0u8..24),
+                },
+                _ => SimStmt::ConditionalGuard {
+                    tree,
+                    k1: rng.random_range(0u8..24),
+                    k2: rng.random_range(0u8..24),
+                    threshold: rng.random_range(5u64..=60),
+                },
+            };
+            program.push(stmt);
+        }
+
+        let deadline_ns = rng.random_range(1000u64..=4000);
+        arena.reset(&mut credit);
+        tracker.reset(&mut credit);
+        tracker.begin_txn(&mut credit, snap_0, deadline_ns).unwrap();
+
+        let mut vars: Vec<u64> = Vec::with_capacity(usize::from(stmt_count));
+        let mut outputs: Vec<u64> = Vec::with_capacity(usize::from(stmt_count));
+        let mut cur_snap = snap_0;
+        let mut start_stmt = 0u16;
+        let mut clock_ns = 0u64;
+        let mut repairs_this_txn = 0u32;
+        let mut pending_mid_prefix_from_stmt: Option<u16> = None;
+
+        let committed_ts: Option<u64> = loop {
+            for s in start_stmt..stmt_count {
+                let got = tracker
+                    .begin_stmt(&mut credit, &arena, outputs.len() as u32)
+                    .unwrap();
+                assert_eq!(got, s);
+
+                match program[usize::from(s)] {
+                    SimStmt::ReadAndWrite {
+                        tree,
+                        read_k,
+                        write_k,
+                        delta,
+                        dep_producer,
+                    } => {
+                        if let Some(p) = dep_producer {
+                            tracker.record_dependency(&mut credit, p, s).unwrap();
+                        }
+                        let rk = sim_key(read_k);
+                        tracker.record_read_point(&mut credit, tree, &rk).unwrap();
+                        let rv = store.get_ryow_u64(&arena, tree, &rk, cur_snap);
+                        let dv = dep_producer.map_or(0, |p| vars[usize::from(p)]);
+                        let out = rv.wrapping_add(dv).wrapping_add(delta);
+                        arena
+                            .put(&mut credit, tree, &sim_key(write_k), &out.to_le_bytes())
+                            .unwrap();
+                        vars.push(out);
+                        outputs.push(out);
+                    }
+                    SimStmt::RangeSumWrite {
+                        tree,
+                        lo,
+                        hi,
+                        write_k,
+                        dep_producer,
+                    } => {
+                        if let Some(p) = dep_producer {
+                            tracker.record_dependency(&mut credit, p, s).unwrap();
+                        }
+                        let lo_k = sim_key(lo);
+                        let hi_k = sim_key(hi);
+                        tracker
+                            .record_read_span(
+                                &mut credit,
+                                tree,
+                                Bound::Included(lo_k.as_slice()),
+                                Bound::Included(hi_k.as_slice()),
+                            )
+                            .unwrap();
+                        let sum = store.scan_sum_ryow(
+                            &arena,
+                            tree,
+                            Bound::Included(lo_k.as_slice()),
+                            Bound::Included(hi_k.as_slice()),
+                            cur_snap,
+                        );
+                        let dv = dep_producer.map_or(0, |p| vars[usize::from(p)]);
+                        let out = sum.wrapping_add(dv).wrapping_add(1);
+                        arena
+                            .put(&mut credit, tree, &sim_key(write_k), &out.to_le_bytes())
+                            .unwrap();
+                        vars.push(out);
+                        outputs.push(out);
+                    }
+                    SimStmt::BlindPut { tree, write_k, val } => {
+                        arena
+                            .put(&mut credit, tree, &sim_key(write_k), &val.to_le_bytes())
+                            .unwrap();
+                        vars.push(val);
+                        outputs.push(val);
+                    }
+                    SimStmt::BlindRemove { tree, write_k } => {
+                        arena.remove(&mut credit, tree, &sim_key(write_k)).unwrap();
+                        vars.push(0);
+                        outputs.push(0);
+                    }
+                    SimStmt::ConditionalGuard {
+                        tree,
+                        k1,
+                        k2,
+                        threshold,
+                    } => {
+                        let sk1 = sim_key(k1);
+                        let sk2 = sim_key(k2);
+                        tracker.record_read_point(&mut credit, tree, &sk1).unwrap();
+                        tracker.record_read_point(&mut credit, tree, &sk2).unwrap();
+                        let v1 = store.get_ryow_u64(&arena, tree, &sk1, cur_snap);
+                        let v2 = store.get_ryow_u64(&arena, tree, &sk2, cur_snap);
+                        let fired = if v1.wrapping_add(v2) >= threshold {
+                            arena
+                                .put(&mut credit, tree, &sk2, &0u64.to_le_bytes())
+                                .unwrap();
+                            1u64
+                        } else {
+                            0u64
+                        };
+                        vars.push(fired);
+                        outputs.push(fired);
+                    }
+                }
+                clock_ns += 25;
+            }
+
+            // Inject an initial concurrent commit on attempt 0 to trigger partial rollback.
+            if repairs_this_txn == 0 {
+                let c_tree = rng.random_range(1u64..=2);
+                let c_key = rng.random_range(18u8..24);
+                let val = Some(rng.random_range(1u64..=100).to_le_bytes().to_vec());
+                let _ = store.commit_ops(&[(c_tree, sim_key(c_key).to_vec(), val)]);
+            }
+
+            let h1 = store.head_ts();
+            let window_h1 = store.window_vec();
+            let conflict = tracker.validate_against(&arena, &window_h1.as_slice(), h1);
+            let Some(witness) = conflict else {
+                assert!(
+                    pending_mid_prefix_from_stmt.is_none(),
+                    "seed {seed}: kept-prefix key modified in (h1, h2] must NEVER validate clean"
+                );
+                let commit_ts = store.commit_arena(&arena);
+                if repairs_this_txn > 0 {
+                    total_repaired_commits += 1;
+                }
+                break Some(commit_ts);
+            };
+            if let Some(prev_from) = pending_mid_prefix_from_stmt.take() {
+                if tracker
+                    .earliest_conflicting_stmt(Some(&arena), &witness)
+                    .is_some_and(|stmt| stmt < prev_from)
+                {
+                    total_mid_plan_prefix_caught += 1;
+                }
+            }
+
+            let plan = tracker.plan_repair(&arena, &witness, &window_h1.as_slice(), h1, clock_ns);
+            match plan {
+                RepairPlan::PartialRollback(rb) => {
+                    assert_eq!(rb.checked_to_ts(), h1);
+
+                    // Inject a concurrent commit strictly BETWEEN `plan_repair(h1)` and
+                    // `apply_repair(&rb)`! On half of the rounds, target an actual kept-prefix
+                    // read key to stress-test the exact `(h1, h2]` window closed by P2.
+                    if rng.random_bool(0.75) {
+                        let prefix_hit = if rng.random_bool(0.55) {
+                            tracker
+                                .read_points()
+                                .iter()
+                                .find(|rp| rp.stmt_idx < rb.from_stmt())
+                                .and_then(|rp| {
+                                    tracker
+                                        .resolve_read_point(*rp)
+                                        .map(|k| (rp.tree, k.to_vec()))
+                                })
+                        } else {
+                            None
+                        };
+                        let targeted_prefix = prefix_hit.is_some();
+                        let (mid_tree, mid_key) = prefix_hit.unwrap_or_else(|| {
+                            (
+                                rng.random_range(1u64..=2),
+                                sim_key(rng.random_range(0u8..24)).to_vec(),
+                            )
+                        });
+                        let mid_val = Some(rng.random_range(1u64..=100).to_le_bytes().to_vec());
+                        let h2 = store.commit_ops(&[(mid_tree, mid_key, mid_val)]);
+                        assert!(h2 > h1);
+                        total_mid_plan_apply_commits += 1;
+                        if targeted_prefix {
+                            pending_mid_prefix_from_stmt = Some(rb.from_stmt());
+                        }
+                    }
+
+                    // Apply sealed plan: MUST install `h1` (never `h2`), preserving `(h1, h2]`
+                    // validation on the next `validate_against`.
+                    tracker.apply_repair(&mut arena, &rb, clock_ns).unwrap();
+                    assert_eq!(tracker.effective_snap_ts(), Some(h1));
+                    outputs.truncate(rb.truncate_outputs_to() as usize);
+                    vars.truncate(usize::from(rb.from_stmt()));
+                    cur_snap = rb.checked_to_ts();
+                    start_stmt = rb.from_stmt();
+                    repairs_this_txn += 1;
+                }
+                RepairPlan::FullAbort { .. } => {
+                    total_aborts += 1;
+                    break None;
+                }
+            }
+        };
+
+        if let Some(commit_ts) = committed_ts {
+            let pre_commit_state = store.snapshot_map(commit_ts - 1);
+            let (expected_state, expected_outputs) =
+                execute_serial_oracle(&pre_commit_state, &program);
+            let actual_state = store.snapshot_map(commit_ts);
+            assert_eq!(
+                actual_state, expected_state,
+                "SERIALIZABILITY ANOMALY (state mismatch) with mid-plan commit on seed {seed}"
+            );
+            assert_eq!(
+                outputs, expected_outputs,
+                "SERIALIZABILITY ANOMALY (output mismatch) with mid-plan commit on seed {seed}"
+            );
+        }
+    }
+
+    assert!(
+        total_mid_plan_apply_commits >= 100,
+        "non-vacuity: expected >= 100 mid-plan/apply commits, got {total_mid_plan_apply_commits}"
+    );
+    assert!(
+        total_mid_plan_prefix_caught >= 25,
+        "non-vacuity: expected >= 25 mid-plan prefix conflicts caught, got {total_mid_plan_prefix_caught}"
+    );
+    assert!(
+        total_repaired_commits >= 50,
+        "non-vacuity: expected >= 50 repaired commits, got {total_repaired_commits}"
+    );
+    assert!(total_aborts > 0);
 }

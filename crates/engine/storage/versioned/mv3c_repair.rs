@@ -18,11 +18,17 @@ use super::memory::Source;
 use super::resolver::{IntervalArena, ReadPoint, ReadSpan};
 use super::txn_arena::{BufferedWrite, SavepointMark, SpanBound, TxnArena};
 use crate::error::LimboError;
+use crate::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use crate::sync::Arc;
 use crate::Result;
 use std::fmt;
 use std::mem::size_of;
 use std::ops::Bound;
+
+fn next_tracker_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+}
 
 /// Memory budget category tag charged to [`CreditLease::reserve`] on every tracker buffer growth.
 pub const REPAIR_BUDGET_TAG: &str = "mv3c_repair";
@@ -148,7 +154,7 @@ pub enum AbortReason {
     /// The earliest invalidated statement (after conflict, snapshot-validity, and dataflow
     /// pullback) is statement `0`, leaving no valid prefix to preserve.
     ConflictAtFirstStmt,
-    /// Elapsed repair time reached or exceeded the caller-supplied `deadline_budget_ns`.
+    /// Elapsed repair time reached `deadline_budget_ns` or failed to advance monotonically.
     BudgetExhausted,
     /// No active transaction or statement checkpoints exist.
     NoCheckpoints,
@@ -158,16 +164,70 @@ pub enum AbortReason {
     NonMonotonicSnapshot,
 }
 
+/// Opaque, sealed partial-rollback plan produced exclusively by [`RepairTracker::plan_repair`].
+///
+/// Binds the rollback target (`from_stmt`, `rollback_mark`, `truncate_outputs_to`) to the owning
+/// [`RepairTracker`], transaction generation, state epoch, and validated snapshot window
+/// `(checked_from_ts, checked_to_ts]`. External callers cannot construct or mutate this type, and
+/// [`RepairTracker::apply_repair`] installs strictly `checked_to_ts()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartialRollbackPlan {
+    tracker_id: u64,
+    txn_generation: u64,
+    state_epoch: u64,
+    checked_from_ts: u64,
+    checked_to_ts: u64,
+    planned_elapsed_ns: u64,
+    rollback_mark: SavepointMark,
+    truncate_outputs_to: u32,
+    from_stmt: u16,
+}
+
+impl PartialRollbackPlan {
+    /// Earliest invalidated statement index (`> 0`); statements `0..from_stmt()` survive.
+    #[inline]
+    #[must_use]
+    pub const fn from_stmt(&self) -> u16 {
+        self.from_stmt
+    }
+
+    /// [`TxnArena`] savepoint mark to roll back to before re-executing `from_stmt()..N`.
+    #[inline]
+    #[must_use]
+    pub const fn rollback_mark(&self) -> SavepointMark {
+        self.rollback_mark
+    }
+
+    /// Unflushed client output buffer length to truncate back to before re-executing `from_stmt()..N`.
+    #[inline]
+    #[must_use]
+    pub const fn truncate_outputs_to(&self) -> u32 {
+        self.truncate_outputs_to
+    }
+
+    /// Transaction's `effective_snap_ts` at planning time (lower bound of validated window).
+    #[inline]
+    #[must_use]
+    pub const fn checked_from_ts(&self) -> u64 {
+        self.checked_from_ts
+    }
+
+    /// Refreshed snapshot validated over `(checked_from_ts(), checked_to_ts()]` for the kept
+    /// prefix; [`RepairTracker::apply_repair`] installs this exact snapshot.
+    #[inline]
+    #[must_use]
+    pub const fn checked_to_ts(&self) -> u64 {
+        self.checked_to_ts
+    }
+}
+
 /// Explicit decision produced by [`RepairTracker::plan_repair`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairPlan {
-    /// Truncate buffered writes, reads, dependencies, and unflushed outputs back to `from_stmt`
-    /// and re-execute `from_stmt..N` on the refreshed snapshot (`0` heap allocations).
-    PartialRollback {
-        from_stmt: u16,
-        rollback_mark: SavepointMark,
-        truncate_outputs_to: u32,
-    },
+    /// Truncate buffered writes, reads, dependencies, and unflushed outputs back to
+    /// `plan.from_stmt()` and re-execute `from_stmt..N` on `plan.checked_to_ts()` (`0` heap
+    /// allocations).
+    PartialRollback(PartialRollbackPlan),
     /// Partial repair cannot safely proceed; abort cleanly and return `SerializationFailure`/`40001`.
     FullAbort { reason: AbortReason },
 }
@@ -391,6 +451,9 @@ enum TxnPhase {
 /// during conflict resolution, repair planning, and suffix rollback.
 pub struct RepairTracker<'a> {
     budget: BudgetRef<'a>,
+    tracker_id: u64,
+    txn_generation: u64,
+    state_epoch: u64,
     phase: TxnPhase,
     checkpoints: Vec<StmtCheckpoint>,
     bytes: Vec<u8>,
@@ -410,6 +473,7 @@ pub struct RepairTracker<'a> {
 impl fmt::Debug for RepairTracker<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RepairTracker")
+            .field("txn_generation", &self.txn_generation)
             .field("phase", &self.phase)
             .field("checkpoints_len", &self.checkpoints.len())
             .field("bytes_len", &self.bytes.len())
@@ -431,6 +495,9 @@ impl<'a> RepairTracker<'a> {
     fn with_budget_ref(budget: BudgetRef<'a>) -> Self {
         Self {
             budget,
+            tracker_id: next_tracker_id(),
+            txn_generation: 0,
+            state_epoch: 0,
             phase: TxnPhase::Idle,
             checkpoints: Vec::new(),
             bytes: Vec::new(),
@@ -458,17 +525,25 @@ impl RepairTracker<'static> {
 }
 
 impl RepairTracker<'_> {
-    /// Starts tracking a new transaction at snapshot `snap_ts` with caller-supplied repair time
-    /// budget `deadline_budget_ns` (derived from transaction/statement timeout).
+    /// Starts tracking a new transaction at snapshot `snap_ts` with a finite caller-supplied
+    /// repair time budget `deadline_budget_ns` (derived from transaction/statement timeout; `0`
+    /// disables partial repair, while `u64::MAX` is refused as non-finite).
     pub fn begin_txn(
         &mut self,
         credit: &mut CreditLease<'_>,
         snap_ts: u64,
         deadline_budget_ns: u64,
-    ) {
+    ) -> Result<()> {
+        if deadline_budget_ns == u64::MAX {
+            return Err(LimboError::InvalidArgument(
+                "mv3c_repair: deadline_budget_ns must be finite (< u64::MAX)".into(),
+            ));
+        }
         if self.phase != TxnPhase::Idle {
             self.reset(credit);
         }
+        self.txn_generation = self.txn_generation.wrapping_add(1);
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         self.phase = TxnPhase::Active {
             effective_snap_ts: snap_ts,
             deadline_budget_ns,
@@ -476,6 +551,7 @@ impl RepairTracker<'_> {
             externalized_outputs: 0,
             repair_attempts: 0,
         };
+        Ok(())
     }
 
     /// Clears per-transaction logical lengths in O(1) while retaining warm buffer capacity.
@@ -511,6 +587,8 @@ impl RepairTracker<'_> {
         self.read_spans.clear();
         self.dep_edges.clear();
         self.deps_monotonic = true;
+        self.txn_generation = self.txn_generation.wrapping_add(1);
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         self.phase = TxnPhase::Idle;
 
         if was_active {
@@ -526,6 +604,8 @@ impl RepairTracker<'_> {
         self.read_spans = Vec::new();
         self.dep_edges = Vec::new();
         self.deps_monotonic = true;
+        self.txn_generation = self.txn_generation.wrapping_add(1);
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         self.phase = TxnPhase::Idle;
 
         let returned = self.charged_bytes;
@@ -587,6 +667,7 @@ impl RepairTracker<'_> {
             externalized_outputs,
             dep_mask_offset,
         });
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         Ok(stmt_idx)
     }
 
@@ -628,6 +709,7 @@ impl RepairTracker<'_> {
             len,
             stmt_idx,
         });
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -672,6 +754,7 @@ impl RepairTracker<'_> {
             end: end_bound,
             stmt_idx,
         });
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -714,6 +797,7 @@ impl RepairTracker<'_> {
             self.deps_monotonic = false;
         }
         self.dep_edges.push(StmtDepEdge { producer, consumer });
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -731,22 +815,10 @@ impl RepairTracker<'_> {
                 "mv3c_repair: begin_txn must be called before mark_outputs_externalized".into(),
             ));
         };
-        *externalized_outputs = externalized_outputs.saturating_add(count);
-        Ok(())
-    }
-
-    /// Adds `delta_ns` of measured repair execution time against the active transaction's
-    /// caller-supplied `deadline_budget_ns`.
-    pub fn record_repair_elapsed_ns(&mut self, delta_ns: u64) -> Result<()> {
-        let TxnPhase::Active {
-            elapsed_repair_ns, ..
-        } = &mut self.phase
-        else {
-            return Err(LimboError::TxError(
-                "mv3c_repair: begin_txn must be called before record_repair_elapsed_ns".into(),
-            ));
-        };
-        *elapsed_repair_ns = elapsed_repair_ns.saturating_add(delta_ns);
+        if count > 0 {
+            *externalized_outputs = externalized_outputs.saturating_add(count);
+            self.state_epoch = self.state_epoch.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -884,8 +956,11 @@ impl RepairTracker<'_> {
             };
         }
 
-        let total_elapsed = elapsed_repair_ns.max(elapsed_ns);
-        if total_elapsed >= deadline_budget_ns || repair_attempts == u32::MAX {
+        if elapsed_ns >= deadline_budget_ns
+            || elapsed_ns < elapsed_repair_ns
+            || (repair_attempts > 0 && elapsed_ns <= elapsed_repair_ns)
+            || repair_attempts == u32::MAX
+        {
             return RepairPlan::FullAbort {
                 reason: AbortReason::BudgetExhausted,
             };
@@ -896,48 +971,38 @@ impl RepairTracker<'_> {
                 reason: AbortReason::NoCheckpoints,
             };
         };
-        if cp.externalized_outputs > 0 {
-            return RepairPlan::FullAbort {
-                reason: AbortReason::ExternalizedOutput,
-            };
-        }
 
-        RepairPlan::PartialRollback {
-            from_stmt: c2,
+        RepairPlan::PartialRollback(PartialRollbackPlan {
+            tracker_id: self.tracker_id,
+            txn_generation: self.txn_generation,
+            state_epoch: self.state_epoch,
+            checked_from_ts: effective_snap_ts,
+            checked_to_ts: snap_new,
+            planned_elapsed_ns: elapsed_ns,
             rollback_mark: cp.mark,
             truncate_outputs_to: cp.outputs_len,
-        }
+            from_stmt: c2,
+        })
     }
 
-    /// Applies a [`RepairPlan::PartialRollback`] in-place to `arena` and `self` with `0` heap
-    /// allocations, advancing `effective_snap_ts` to `snap_new`.
+    /// Applies a sealed [`PartialRollbackPlan`] in-place to `arena` and `self` with `0` heap
+    /// allocations, advancing `effective_snap_ts` strictly to `plan.checked_to_ts()`.
     ///
-    /// Rolls back `arena` before mutating tracker state so any validation or savepoint error
-    /// leaves `self` untouched.
+    /// Rejects plans from another tracker, a prior transaction, a stale tracker state, or a
+    /// mismatched snapshot window, and rolls back `arena` before mutating tracker state so any
+    /// error leaves `self` untouched.
     pub fn apply_repair(
         &mut self,
         arena: &mut TxnArena<'_>,
-        plan: RepairPlan,
-        snap_new: u64,
+        plan: &PartialRollbackPlan,
         elapsed_ns: u64,
     ) -> Result<()> {
-        let RepairPlan::PartialRollback {
-            from_stmt,
-            rollback_mark,
-            truncate_outputs_to,
-        } = plan
-        else {
-            return Err(LimboError::TxError(
-                "mv3c_repair: cannot apply FullAbort as a partial rollback".into(),
-            ));
-        };
-
         let TxnPhase::Active {
             effective_snap_ts,
             deadline_budget_ns,
-            elapsed_repair_ns,
             externalized_outputs,
             repair_attempts,
+            ..
         } = self.phase
         else {
             return Err(LimboError::TxError(
@@ -945,23 +1010,38 @@ impl RepairTracker<'_> {
             ));
         };
 
+        if plan.tracker_id != self.tracker_id {
+            return Err(LimboError::TxError(
+                "mv3c_repair: repair plan belongs to a different RepairTracker".into(),
+            ));
+        }
+        if plan.txn_generation != self.txn_generation {
+            return Err(LimboError::TxError(
+                "mv3c_repair: repair plan belongs to a previous transaction".into(),
+            ));
+        }
         if externalized_outputs > 0 {
             return Err(LimboError::TxError(
                 "mv3c_repair: cannot partially roll back past externalized outputs".into(),
             ));
         }
-        if snap_new < effective_snap_ts {
-            return Err(LimboError::InvalidArgument(
-                "mv3c_repair: refreshed snapshot cannot precede effective snapshot".into(),
-            ));
-        }
-        if from_stmt == 0 {
+        if plan.checked_from_ts != effective_snap_ts {
             return Err(LimboError::TxError(
-                "mv3c_repair: partial rollback requires from_stmt > 0".into(),
+                "mv3c_repair: repair plan snapshot window does not match active effective snapshot"
+                    .into(),
             ));
         }
-        let total_elapsed = elapsed_repair_ns.max(elapsed_ns);
-        if total_elapsed >= deadline_budget_ns {
+        if plan.state_epoch != self.state_epoch {
+            return Err(LimboError::TxError(
+                "mv3c_repair: repair plan is stale for the current tracker state".into(),
+            ));
+        }
+        if elapsed_ns < plan.planned_elapsed_ns {
+            return Err(LimboError::InvalidArgument(
+                "mv3c_repair: elapsed_ns must be monotonically non-decreasing".into(),
+            ));
+        }
+        if elapsed_ns >= deadline_budget_ns {
             return Err(LimboError::TxError(
                 "mv3c_repair: repair deadline budget exhausted".into(),
             ));
@@ -970,21 +1050,12 @@ impl RepairTracker<'_> {
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
 
-        let from_idx = usize::from(from_stmt);
+        let from_idx = usize::from(plan.from_stmt);
         let Some(cp) = self.checkpoints.get(from_idx).copied() else {
             return Err(LimboError::TxError(
                 "mv3c_repair: partial rollback target statement out of range".into(),
             ));
         };
-        if cp.stmt_idx != from_stmt
-            || cp.mark != rollback_mark
-            || cp.outputs_len != truncate_outputs_to
-            || cp.externalized_outputs > 0
-        {
-            return Err(LimboError::TxError(
-                "mv3c_repair: repair plan does not match active statement checkpoint".into(),
-            ));
-        }
 
         let rp_start = usize::try_from(cp.read_points_start).map_err(|_| LimboError::TooBig)?;
         let rs_start = usize::try_from(cp.read_spans_start).map_err(|_| LimboError::TooBig)?;
@@ -1000,7 +1071,7 @@ impl RepairTracker<'_> {
         let bytes_len = self.bytes_len_before(rp_start, rs_start);
 
         // Mutate arena first so a foreign/stale SavepointMark leaves tracker state untouched.
-        arena.rollback_to(rollback_mark)?;
+        arena.rollback_to(plan.rollback_mark)?;
 
         self.read_points.truncate(rp_start);
         self.read_spans.truncate(rs_start);
@@ -1008,16 +1079,17 @@ impl RepairTracker<'_> {
         if self.deps_monotonic {
             self.dep_edges.truncate(dep_off);
         } else {
-            self.dep_edges.retain(|edge| edge.consumer < from_stmt);
+            self.dep_edges.retain(|edge| edge.consumer < plan.from_stmt);
             if self.dep_edges.is_empty() {
                 self.deps_monotonic = true;
             }
         }
         self.checkpoints.truncate(from_idx);
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         self.phase = TxnPhase::Active {
-            effective_snap_ts: snap_new,
+            effective_snap_ts: plan.checked_to_ts,
             deadline_budget_ns,
-            elapsed_repair_ns: total_elapsed,
+            elapsed_repair_ns: elapsed_ns,
             externalized_outputs,
             repair_attempts: next_attempts,
         };
