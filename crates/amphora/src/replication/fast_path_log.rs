@@ -13,7 +13,7 @@
 //!   overlapping/disrupted clock uncertainty intervals collide.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -279,6 +279,8 @@ pub struct FastPathLoglet {
     durable: AtomicU64,
     materialized: AtomicU64,
     max_hlc: AtomicU64,
+    sealed: AtomicBool,
+    sealed_at: AtomicU64,
     durable_bell: EventBell,
 }
 
@@ -339,8 +341,17 @@ impl FastPathLoglet {
             durable: AtomicU64::new(0),
             materialized: AtomicU64::new(0),
             max_hlc: AtomicU64::new(0),
+            sealed: AtomicBool::new(false),
+            sealed_at: AtomicU64::new(0),
             durable_bell: EventBell::new(),
         })
+    }
+
+    /// Number of threads currently parked waiting on this loglet's durability bell.
+    #[inline]
+    #[must_use]
+    pub fn durable_waiter_count(&self) -> usize {
+        self.durable_bell.waiter_count()
     }
 
     #[inline]
@@ -595,10 +606,9 @@ impl FastPathLoglet {
             .metrics
             .total_round_trips
             .saturating_add(u64::from(round_trips));
-        drop(st);
-
         self.durable.store(next_pos, Ordering::Release);
         self.max_hlc.fetch_max(commit_ts_ns, Ordering::AcqRel);
+        drop(st);
         let _ = self.durable_bell.ring_all();
 
         Ok(FastPathReceipt {
@@ -750,10 +760,9 @@ impl VirtualLog for FastPathLoglet {
         st.held_bytes = after_bytes;
         st.metrics.fast_path_commits = st.metrics.fast_path_commits.saturating_add(1);
         st.metrics.total_round_trips = st.metrics.total_round_trips.saturating_add(1);
-        drop(st);
-
         self.durable.store(next_pos, Ordering::Release);
         self.max_hlc.fetch_max(hlc_ts, Ordering::AcqRel);
+        drop(st);
         let _ = self.durable_bell.ring_all();
         Ok(LogTicket::new(LogPos(next_pos)))
     }
@@ -764,6 +773,10 @@ impl VirtualLog for FastPathLoglet {
             let epoch = self.durable_bell.epoch();
             if self.durable.load(Ordering::Acquire) >= want {
                 return Ok(LogPos(want));
+            }
+            if self.sealed.load(Ordering::Acquire) && want > self.sealed_at.load(Ordering::Acquire)
+            {
+                return Err(LimboError::ReadOnly);
             }
             if self.durable_bell.wait_until(epoch, deadline).is_none() {
                 return Err(LimboError::Busy);
@@ -820,6 +833,11 @@ impl VirtualLog for FastPathLoglet {
         st.in_flight.clear();
         st.held_bytes = st.held_bytes.saturating_sub(freed);
         st.lifecycle = Lifecycle::Sealed { at };
+        self.durable.store(at, Ordering::Release);
+        self.sealed_at.store(at, Ordering::Release);
+        self.sealed.store(true, Ordering::Release);
+        drop(st);
+        let _ = self.durable_bell.ring_all();
         Ok(LogPos(at))
     }
 

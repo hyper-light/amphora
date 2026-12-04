@@ -50,6 +50,10 @@ const KIND_ENTRY: u8 = 1;
 const KIND_SEAL: u8 = 2;
 /// `kind(1) + pos(8) + hlc(8)`.
 const FRAME_HEADER: usize = 17;
+/// Protocol session wait horizon matching `docs/design/local-owner-transport.md` ("The tests'
+/// budgets": `SESSION_MAX`, 30 s, five times the slowest measured run under high load). Bounds
+/// reconfiguration waits when no tighter caller deadline or longer Raft election timeout applies.
+const RECONFIG_WAIT_HORIZON: Duration = Duration::from_secs(30);
 
 fn frame(kind: u8, pos: u64, hlc: u64, payload: &[u8]) -> Result<Vec<u8>> {
     let len = payload
@@ -200,6 +204,7 @@ impl TailState {
 struct Tail {
     id: u64,
     budget: u64,
+    election_timeout: Duration,
     state: Mutex<TailState>,
     changed: Condvar,
     durable: AtomicU64,
@@ -557,9 +562,11 @@ impl RaftLogGroup {
         let mut members = Vec::with_capacity(files.len());
         let mut tails = Vec::with_capacity(files.len());
         for (id, file) in voters.iter().copied().zip(files) {
+            let core = core_settings(id, voters.len(), &settings)?;
             let tail = Arc::new(Tail {
                 id,
                 budget: settings.tail_bytes,
+                election_timeout: core.quiet,
                 state: Mutex::new(TailState {
                     phase: Phase::Open,
                     lead: None,
@@ -589,7 +596,6 @@ impl RaftLogGroup {
                     ..ConfState::default()
                 },
             };
-            let core = core_settings(id, voters.len(), &settings)?;
             let replica = Replica::open(
                 &core,
                 group,
@@ -953,6 +959,20 @@ impl HyperRaftLoglet {
         LogPos(self.tail.materialized.load(Ordering::Acquire))
     }
 
+    /// Highest local position ever issued by this member (including refused or pending tickets).
+    fn highest_issued_pos(&self) -> Result<LogPos> {
+        let st = self.tail.lock()?;
+        let next_issued = st.next_pos.saturating_sub(1);
+        let refused_through = st.refused.map_or(0, |(_, through)| through);
+        Ok(LogPos(st.durable.max(next_issued).max(refused_through)))
+    }
+
+    /// Bounded wait horizon for sealing: the larger of Amphora's documented session horizon and
+    /// two Raft election timeouts (`[election_tick, 2 * election_tick)`).
+    fn seal_wait_bound(&self) -> Duration {
+        RECONFIG_WAIT_HORIZON.max(self.tail.election_timeout.saturating_mul(2))
+    }
+
     /// The timestamp of the kept durable record at `pos`, if the tail still holds it.
     fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
         let st = self.tail.lock()?;
@@ -1053,7 +1073,7 @@ impl VirtualLog for HyperRaftLoglet {
             if st.durable >= pos {
                 return Ok(LogPos(pos));
             }
-            if st.phase == Phase::Stopped {
+            if st.phase == Phase::Stopped || matches!(st.phase, Phase::Sealed { at } if pos > at) {
                 return Err(LimboError::ReadOnly);
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1122,6 +1142,8 @@ impl VirtualLog for HyperRaftLoglet {
                 self.tail.bell.ring();
             }
         }
+        let started = Instant::now();
+        let wait_bound = self.seal_wait_bound();
         loop {
             match st.phase {
                 Phase::Sealed { at } => return Ok(LogPos(at)),
@@ -1134,7 +1156,16 @@ impl VirtualLog for HyperRaftLoglet {
             if st.kept >= self.tail.budget {
                 return Err(LimboError::Busy);
             }
-            st = self.tail.changed.wait(st).map_err(|_| poisoned())?;
+            let left = wait_bound.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(LimboError::Busy);
+            }
+            st = self
+                .tail
+                .changed
+                .wait_timeout(st, left)
+                .map_err(|_| poisoned())?
+                .0;
         }
     }
 
@@ -1221,6 +1252,33 @@ impl ReplicatedLoglet {
             Self::HyperRaft(loglet) => loglet.hlc_at(pos),
             Self::LazyOrder(loglet) => hlc_at_via_read(loglet.as_ref(), pos),
             Self::FastPath(loglet) => hlc_at_via_read(loglet.as_ref(), pos),
+        }
+    }
+
+    fn highest_issued_pos(&self) -> Result<LogPos> {
+        match self {
+            Self::HyperRaft(loglet) => loglet.highest_issued_pos(),
+            Self::LazyOrder(loglet) => Ok(loglet.durable_pos()),
+            Self::FastPath(loglet) => Ok(loglet.durable_pos()),
+        }
+    }
+
+    fn seal_wait_bound(&self) -> Duration {
+        match self {
+            Self::HyperRaft(loglet) => loglet.seal_wait_bound(),
+            Self::LazyOrder(loglet) => RECONFIG_WAIT_HORIZON
+                .max(Duration::from_nanos(loglet.target_seal_ns()).saturating_mul(2)),
+            Self::FastPath(_) => RECONFIG_WAIT_HORIZON,
+        }
+    }
+
+    /// Number of threads currently parked waiting on this loglet's durability bell.
+    #[must_use]
+    pub fn durable_waiter_count(&self) -> usize {
+        match self {
+            Self::HyperRaft(_) => 0,
+            Self::LazyOrder(loglet) => loglet.durable_waiter_count(),
+            Self::FastPath(loglet) => loglet.durable_waiter_count(),
         }
     }
 }
@@ -1358,12 +1416,16 @@ struct OwnedSegment {
     base: u64,
     sealed: AtomicBool,
     sealed_end: AtomicU64,
+    /// Highest global position issued by this segment at seal time (`>= sealed_end`).
+    /// Positions in `(sealed_end, issued_end]` were issued by this segment and refused/uncommitted.
+    issued_end: AtomicU64,
     log: ReplicatedLoglet,
 }
 
 struct ReconfigState {
     lifecycle: SwapLifecycle,
     active: usize,
+    swapping_waiters: usize,
     swaps: Vec<SwapRecord>,
 }
 
@@ -1372,8 +1434,106 @@ struct SwappableVirtualLogInner {
     active: AtomicUsize,
     hlc_floor: AtomicU64,
     materialized: AtomicU64,
+    swap_wait_bound: Option<Duration>,
     reconfig: Mutex<ReconfigState>,
     changed: Condvar,
+}
+
+/// Resolution of a global log position across the segment chain (`no-implicit-states`).
+enum PositionOwner<'a> {
+    /// Global position 0 or no owning segment exists.
+    None,
+    /// Position belongs to segment `idx` at local position `local`.
+    Segment {
+        idx: usize,
+        seg: &'a OwnedSegment,
+        local: LogPos,
+    },
+    /// Position falls in `(sealed_end, issued_end]` of a sealed segment and was never committed.
+    RefusedBySealed,
+}
+
+/// RAII transition guard for [`SwappableVirtualLog::hot_swap_until`] and
+/// [`SwappableVirtualLog::seal_for_reconfig_until`]: guarantees `ReconfigState.lifecycle` can
+/// never remain wedged in `SwapLifecycle::Swapping` on any error or early-return exit.
+struct SwapGuard<'a> {
+    inner: &'a SwappableVirtualLogInner,
+    cur_seg: Option<&'a OwnedSegment>,
+    sealed_at: Option<u64>,
+    issued_at: u64,
+    active: bool,
+}
+
+impl<'a> SwapGuard<'a> {
+    fn new(inner: &'a SwappableVirtualLogInner) -> Self {
+        Self {
+            inner,
+            cur_seg: None,
+            sealed_at: None,
+            issued_at: 0,
+            active: true,
+        }
+    }
+
+    fn note_sealed(&mut self, cur_seg: &'a OwnedSegment, global_end: u64) {
+        self.cur_seg = Some(cur_seg);
+        self.sealed_at = Some(global_end);
+        self.issued_at = self.issued_at.max(global_end);
+    }
+
+    fn note_issued(&mut self, global_issued: u64) {
+        self.issued_at = self.issued_at.max(global_issued);
+    }
+
+    fn finish_swap(mut self, next_idx: usize, prev_hlc: u64, record: SwapRecord) -> Result<()> {
+        let mut st = self.inner.reconfig.lock().map_err(|_| poisoned())?;
+        self.inner.hlc_floor.fetch_max(prev_hlc, Ordering::AcqRel);
+        self.inner.active.store(next_idx, Ordering::Release);
+        st.active = next_idx;
+        st.lifecycle = SwapLifecycle::Open;
+        st.swaps.push(record);
+        self.active = false;
+        drop(st);
+        self.inner.changed.notify_all();
+        Ok(())
+    }
+
+    fn finish_sealed(mut self, prev_hlc: u64, global_end: u64) -> Result<()> {
+        let mut st = self.inner.reconfig.lock().map_err(|_| poisoned())?;
+        self.inner.hlc_floor.fetch_max(prev_hlc, Ordering::AcqRel);
+        st.lifecycle = SwapLifecycle::Sealed { at: global_end };
+        self.active = false;
+        drop(st);
+        self.inner.changed.notify_all();
+        Ok(())
+    }
+}
+
+impl Drop for SwapGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = self
+            .inner
+            .reconfig
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.lifecycle = match self.sealed_at {
+            Some(at) => {
+                if let Some(seg) = self.cur_seg {
+                    seg.sealed_end.store(at, Ordering::Release);
+                    seg.issued_end
+                        .fetch_max(self.issued_at.max(at), Ordering::AcqRel);
+                    seg.sealed.store(true, Ordering::Release);
+                }
+                SwapLifecycle::Sealed { at }
+            }
+            None => SwapLifecycle::Open,
+        };
+        drop(st);
+        self.inner.changed.notify_all();
+    }
 }
 
 /// Live Delos-style virtual log supporting lossless online hot-swaps across [`HyperRaftLoglet`],
@@ -1386,8 +1546,8 @@ struct SwappableVirtualLogInner {
 /// The hot append and read paths resolve the active segment via an atomic index into a
 /// caller-bounded `Box<[OnceLock<OwnedSegment>]>` without touching the reconfiguration lock.
 /// During [`Self::hot_swap`], any concurrent writer that collides with the outgoing segment's seal
-/// parks on a condition variable and retries seamlessly on the successor segment with zero dropped
-/// commits and zero duplicate global positions.
+/// parks on a condition variable with a bounded wait deadline and retries seamlessly on the
+/// successor segment with zero dropped commits and zero duplicate global positions.
 #[derive(Clone)]
 pub struct SwappableVirtualLog {
     inner: Arc<SwappableVirtualLogInner>,
@@ -1397,6 +1557,29 @@ impl SwappableVirtualLog {
     /// Opens a swappable virtual log with `initial` as segment `0` and room for `max_segments`
     /// total segments (`max_segments - 1` live hot-swaps).
     pub fn new(initial: ReplicatedLoglet, max_segments: usize) -> Result<Self> {
+        Self::build(initial, max_segments, None)
+    }
+
+    /// Opens a swappable virtual log with an explicit non-zero bound on reconfiguration waits
+    /// (`append`, `hot_swap`, `seal_for_reconfig`).
+    pub fn with_swap_wait_bound(
+        initial: ReplicatedLoglet,
+        max_segments: usize,
+        swap_wait_bound: Duration,
+    ) -> Result<Self> {
+        if swap_wait_bound.is_zero() {
+            return Err(LimboError::InvalidArgument(
+                "swappable log: swap_wait_bound must be non-zero".into(),
+            ));
+        }
+        Self::build(initial, max_segments, Some(swap_wait_bound))
+    }
+
+    fn build(
+        initial: ReplicatedLoglet,
+        max_segments: usize,
+        swap_wait_bound: Option<Duration>,
+    ) -> Result<Self> {
         if max_segments == 0 {
             return Err(LimboError::InvalidArgument(
                 "swappable log: max_segments must be at least 1".into(),
@@ -1408,6 +1591,7 @@ impl SwappableVirtualLog {
             base: 0,
             sealed: AtomicBool::new(false),
             sealed_end: AtomicU64::new(0),
+            issued_end: AtomicU64::new(0),
             log: initial,
         };
         let slot0 = slots.first().ok_or_else(|| {
@@ -1422,9 +1606,11 @@ impl SwappableVirtualLog {
                 active: AtomicUsize::new(0),
                 hlc_floor: AtomicU64::new(0),
                 materialized: AtomicU64::new(0),
+                swap_wait_bound,
                 reconfig: Mutex::new(ReconfigState {
                     lifecycle: SwapLifecycle::Open,
                     active: 0,
+                    swapping_waiters: 0,
                     swaps: Vec::new(),
                 }),
                 changed: Condvar::new(),
@@ -1434,6 +1620,43 @@ impl SwappableVirtualLog {
 
     fn lock_reconfig(&self) -> Result<MutexGuard<'_, ReconfigState>> {
         self.inner.reconfig.lock().map_err(|_| poisoned())
+    }
+
+    fn default_wait_deadline(&self) -> Instant {
+        let bound = match self.inner.swap_wait_bound {
+            Some(d) => d,
+            None => {
+                let idx = self.inner.active.load(Ordering::Acquire);
+                self.segment(idx)
+                    .map_or(RECONFIG_WAIT_HORIZON, |seg| seg.log.seal_wait_bound())
+            }
+        };
+        let now = Instant::now();
+        now.checked_add(bound)
+            .or_else(|| now.checked_add(RECONFIG_WAIT_HORIZON))
+            .unwrap_or(now)
+    }
+
+    fn wait_until_not_swapping<'a>(
+        &'a self,
+        mut st: MutexGuard<'a, ReconfigState>,
+        deadline: Instant,
+    ) -> Result<MutexGuard<'a, ReconfigState>> {
+        while st.lifecycle == SwapLifecycle::Swapping {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LimboError::Busy);
+            }
+            st.swapping_waiters = st.swapping_waiters.saturating_add(1);
+            match self.inner.changed.wait_timeout(st, left) {
+                Ok((mut guard, _)) => {
+                    guard.swapping_waiters = guard.swapping_waiters.saturating_sub(1);
+                    st = guard;
+                }
+                Err(_) => return Err(poisoned()),
+            }
+        }
+        Ok(st)
     }
 
     fn segment(&self, index: usize) -> Result<&OwnedSegment> {
@@ -1450,6 +1673,14 @@ impl SwappableVirtualLog {
     pub fn active_kind(&self) -> Result<LogletKind> {
         let idx = self.inner.active.load(Ordering::Acquire);
         Ok(self.segment(idx)?.log.kind())
+    }
+
+    /// Number of threads currently parked waiting on the active segment's durability bell.
+    #[must_use]
+    pub fn active_durable_waiter_count(&self) -> usize {
+        let idx = self.inner.active.load(Ordering::Acquire);
+        self.segment(idx)
+            .map_or(0, |seg| seg.log.durable_waiter_count())
     }
 
     /// Number of segments installed (`1` plus completed hot-swaps).
@@ -1472,17 +1703,20 @@ impl SwappableVirtualLog {
     /// Seals the current active segment at its exact durable position `L` and installs `next` to
     /// serve global positions `L + 1..` without dropping or duplicating any concurrent append.
     pub fn hot_swap(&self, next: ReplicatedLoglet) -> Result<SwapRecord> {
+        self.hot_swap_until(next, self.default_wait_deadline())
+    }
+
+    /// Bounded-deadline variant of [`Self::hot_swap`]: returns [`LimboError::Busy`] if another
+    /// reconfiguration does not finish by `deadline`.
+    pub fn hot_swap_until(&self, next: ReplicatedLoglet, deadline: Instant) -> Result<SwapRecord> {
         if next.durable_pos() != LogPos(0) {
             return Err(LimboError::InvalidArgument(
                 "swappable log: replacement loglet must be empty".into(),
             ));
         }
         let to_kind = next.kind();
-        let cur_idx = {
-            let mut st = self.lock_reconfig()?;
-            while st.lifecycle == SwapLifecycle::Swapping {
-                st = self.inner.changed.wait(st).map_err(|_| poisoned())?;
-            }
+        let (cur_idx, mut guard) = {
+            let mut st = self.wait_until_not_swapping(self.lock_reconfig()?, deadline)?;
             if matches!(st.lifecycle, SwapLifecycle::Sealed { .. }) {
                 return Err(LimboError::ReadOnly);
             }
@@ -1497,22 +1731,13 @@ impl SwappableVirtualLog {
                 )));
             }
             st.lifecycle = SwapLifecycle::Swapping;
-            st.active
+            (st.active, SwapGuard::new(&self.inner))
         };
 
         let cur_seg = self.segment(cur_idx)?;
         let from_kind = cur_seg.log.kind();
-        let seal_res = cur_seg.log.seal_for_reconfig();
-        let local_end = match seal_res {
-            Ok(end) => end,
-            Err(err) => {
-                if let Ok(mut st) = self.lock_reconfig() {
-                    st.lifecycle = SwapLifecycle::Open;
-                    self.inner.changed.notify_all();
-                }
-                return Err(err);
-            }
-        };
+        let local_end = cur_seg.log.seal_for_reconfig()?;
+        guard.note_sealed(cur_seg, cur_seg.base.saturating_add(local_end.0));
 
         let global_end = cur_seg
             .base
@@ -1521,13 +1746,20 @@ impl SwappableVirtualLog {
         let next_base = global_end
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
+        let local_issued = cur_seg.log.highest_issued_pos()?.0.max(local_end.0);
+        let global_issued = cur_seg
+            .base
+            .checked_add(local_issued)
+            .ok_or(LimboError::IntegerOverflow)?;
+        guard.note_issued(global_issued);
         let prev_hlc = cur_seg.log.last_hlc()?;
         let next_idx = cur_idx.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
 
-        // Seal bounds on the outgoing segment BEFORE publishing `active = next_idx` so every
-        // reader observing `active == next_idx` sees `cur_seg`'s exact closed boundary and the
-        // initialized successor slot.
+        // Publish seal and issued bounds on the outgoing segment BEFORE installing the successor
+        // and publishing `active = next_idx`, so every reader observing `active == next_idx` sees
+        // `cur_seg`'s exact closed and refused-ticket boundaries and the initialized successor.
         cur_seg.sealed_end.store(global_end, Ordering::Release);
+        cur_seg.issued_end.store(global_issued, Ordering::Release);
         cur_seg.sealed.store(true, Ordering::Release);
 
         let slot = self.inner.segments.get(next_idx).ok_or_else(|| {
@@ -1537,14 +1769,12 @@ impl SwappableVirtualLog {
             base: global_end,
             sealed: AtomicBool::new(false),
             sealed_end: AtomicU64::new(0),
+            issued_end: AtomicU64::new(0),
             log: next,
         })
         .map_err(|_| {
             LimboError::InternalError(format!("swappable log: slot {next_idx} already occupied"))
         })?;
-
-        self.inner.hlc_floor.fetch_max(prev_hlc, Ordering::AcqRel);
-        self.inner.active.store(next_idx, Ordering::Release);
 
         let record = SwapRecord {
             from_kind,
@@ -1552,12 +1782,7 @@ impl SwappableVirtualLog {
             sealed_at: LogPos(global_end),
             next_base: LogPos(next_base),
         };
-        let mut st = self.lock_reconfig()?;
-        st.active = next_idx;
-        st.lifecycle = SwapLifecycle::Open;
-        st.swaps.push(record);
-        drop(st);
-        self.inner.changed.notify_all();
+        guard.finish_swap(next_idx, prev_hlc, record)?;
 
         tracing::info!(
             target: "amphora.replication.loglet",
@@ -1571,7 +1796,126 @@ impl SwappableVirtualLog {
         Ok(record)
     }
 
-    fn owner_of(&self, global_pos: LogPos) -> Result<Option<(&OwnedSegment, LogPos)>> {
+    /// Bounded-deadline variant of [`VirtualLog::append`]: returns [`LimboError::Busy`] if a
+    /// colliding reconfiguration does not finish by `deadline`.
+    pub fn append_until(
+        &self,
+        payload: &[u8],
+        hlc_ts: u64,
+        deadline: Instant,
+    ) -> Result<LogTicket> {
+        loop {
+            // Load `active` before `hlc_floor` to pair with `finish_swap`'s store order
+            // (`hlc_floor` before `active`), ensuring every retry and new append on a successor
+            // sees the sealed predecessor's HLC floor.
+            let idx = self.inner.active.load(Ordering::Acquire);
+            let floor = self.inner.hlc_floor.load(Ordering::Acquire);
+            if hlc_ts <= floor {
+                return Err(LimboError::InvalidArgument(format!(
+                    "swappable log: hlc {hlc_ts} does not follow sealed floor {floor}"
+                )));
+            }
+            let seg = self.segment(idx)?;
+            match seg.log.append(payload, hlc_ts) {
+                Ok(local_ticket) => {
+                    let global = seg
+                        .base
+                        .checked_add(local_ticket.pos().0)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    return Ok(LogTicket::new(LogPos(global)));
+                }
+                Err(LimboError::ReadOnly) => {
+                    let st = self.wait_until_not_swapping(self.lock_reconfig()?, deadline)?;
+                    if st.lifecycle == SwapLifecycle::Open && st.active > idx {
+                        continue;
+                    }
+                    return Err(LimboError::ReadOnly);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Bounded-deadline variant of [`VirtualLog::seal_for_reconfig`]: returns [`LimboError::Busy`]
+    /// if an in-flight reconfiguration does not finish by `deadline`.
+    pub fn seal_for_reconfig_until(&self, deadline: Instant) -> Result<LogPos> {
+        let (cur_idx, mut guard) = {
+            let mut st = self.wait_until_not_swapping(self.lock_reconfig()?, deadline)?;
+            if let SwapLifecycle::Sealed { at } = st.lifecycle {
+                return Ok(LogPos(at));
+            }
+            st.lifecycle = SwapLifecycle::Swapping;
+            (st.active, SwapGuard::new(&self.inner))
+        };
+
+        let seg = self.segment(cur_idx)?;
+        let local_end = seg.log.seal_for_reconfig()?;
+        guard.note_sealed(seg, seg.base.saturating_add(local_end.0));
+
+        let global_end = seg
+            .base
+            .checked_add(local_end.0)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let local_issued = seg.log.highest_issued_pos()?.0.max(local_end.0);
+        let global_issued = seg
+            .base
+            .checked_add(local_issued)
+            .ok_or(LimboError::IntegerOverflow)?;
+        guard.note_issued(global_issued);
+        let prev_hlc = seg.log.last_hlc()?;
+        seg.sealed_end.store(global_end, Ordering::Release);
+        seg.issued_end.store(global_issued, Ordering::Release);
+        seg.sealed.store(true, Ordering::Release);
+
+        guard.finish_sealed(prev_hlc, global_end)?;
+        Ok(LogPos(global_end))
+    }
+
+    fn owner_of(&self, global_pos: LogPos) -> Result<PositionOwner<'_>> {
+        if global_pos.0 == 0 {
+            return Ok(PositionOwner::None);
+        }
+        let max_idx = self.inner.active.load(Ordering::Acquire);
+        for idx in 0..=max_idx {
+            let seg = self.segment(idx)?;
+            if global_pos.0 <= seg.base {
+                continue;
+            }
+            let is_sealed = seg.sealed.load(Ordering::Acquire);
+            if !is_sealed {
+                let local = global_pos
+                    .0
+                    .checked_sub(seg.base)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                return Ok(PositionOwner::Segment {
+                    idx,
+                    seg,
+                    local: LogPos(local),
+                });
+            }
+            let sealed_end = seg.sealed_end.load(Ordering::Acquire);
+            if global_pos.0 <= sealed_end {
+                let local = global_pos
+                    .0
+                    .checked_sub(seg.base)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                return Ok(PositionOwner::Segment {
+                    idx,
+                    seg,
+                    local: LogPos(local),
+                });
+            }
+            let issued_end = seg.issued_end.load(Ordering::Acquire);
+            if global_pos.0 <= issued_end {
+                return Ok(PositionOwner::RefusedBySealed);
+            }
+        }
+        Ok(PositionOwner::None)
+    }
+
+    /// Resolves the segment holding a committed durable record at `global_pos`, skipping sealed
+    /// segments whose `sealed_end < global_pos`.
+    fn committed_owner_of(&self, global_pos: LogPos) -> Result<Option<(&OwnedSegment, LogPos)>> {
         if global_pos.0 == 0 {
             return Ok(None);
         }
@@ -1594,10 +1938,11 @@ impl SwappableVirtualLog {
     }
 
     pub fn refused(&self, pos: LogPos) -> Result<bool> {
-        let Some((seg, local)) = self.owner_of(pos)? else {
-            return Ok(false);
-        };
-        seg.log.refused(local)
+        match self.owner_of(pos)? {
+            PositionOwner::None => Ok(false),
+            PositionOwner::RefusedBySealed => Ok(true),
+            PositionOwner::Segment { seg, local, .. } => seg.log.refused(local),
+        }
     }
 
     pub fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
@@ -1612,21 +1957,14 @@ impl SwappableVirtualLog {
             match seg.log.wait_durable_past(LogPos(local_after), deadline) {
                 Ok(_) => return Ok(self.durable_pos()),
                 Err(LimboError::ReadOnly) => {
-                    let mut st = self.lock_reconfig()?;
-                    while st.lifecycle == SwapLifecycle::Swapping {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            return Err(LimboError::Busy);
-                        }
-                        st = self
-                            .inner
-                            .changed
-                            .wait_timeout(st, left)
-                            .map_err(|_| poisoned())?
-                            .0;
-                    }
+                    let st = self.wait_until_not_swapping(self.lock_reconfig()?, deadline)?;
                     if st.lifecycle == SwapLifecycle::Open && st.active > idx {
                         continue;
+                    }
+                    drop(st);
+                    let cur = self.durable_pos();
+                    if cur > after {
+                        return Ok(cur);
                     }
                     return Err(LimboError::ReadOnly);
                 }
@@ -1636,7 +1974,7 @@ impl SwappableVirtualLog {
     }
 
     fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
-        let Some((seg, local)) = self.owner_of(pos)? else {
+        let Some((seg, local)) = self.committed_owner_of(pos)? else {
             return Ok(None);
         };
         seg.log.hlc_at(local)
@@ -1645,28 +1983,29 @@ impl SwappableVirtualLog {
 
 impl VirtualLog for SwappableVirtualLog {
     fn append(&self, payload: &[u8], hlc_ts: u64) -> Result<LogTicket> {
-        let floor = self.inner.hlc_floor.load(Ordering::Acquire);
-        if hlc_ts <= floor {
-            return Err(LimboError::InvalidArgument(format!(
-                "swappable log: hlc {hlc_ts} does not follow sealed floor {floor}"
-            )));
-        }
+        self.append_until(payload, hlc_ts, self.default_wait_deadline())
+    }
+
+    fn await_durable(&self, ticket: LogTicket, deadline: Instant) -> Result<LogPos> {
+        let global = ticket.pos();
         loop {
-            let idx = self.inner.active.load(Ordering::Acquire);
-            let seg = self.segment(idx)?;
-            match seg.log.append(payload, hlc_ts) {
-                Ok(local_ticket) => {
-                    let global = seg
-                        .base
-                        .checked_add(local_ticket.pos().0)
-                        .ok_or(LimboError::IntegerOverflow)?;
-                    return Ok(LogTicket::new(LogPos(global)));
+            let (idx, seg, local) = match self.owner_of(global)? {
+                PositionOwner::None => {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "swappable log: ticket position {} has no owning segment",
+                        global.0
+                    )));
                 }
+                PositionOwner::RefusedBySealed => return Err(LimboError::ReadOnly),
+                PositionOwner::Segment { idx, seg, local } => (idx, seg, local),
+            };
+            match seg.log.await_durable(LogTicket::new(local), deadline) {
+                Ok(_) => return Ok(global),
                 Err(LimboError::ReadOnly) => {
-                    let mut st = self.lock_reconfig()?;
-                    while st.lifecycle == SwapLifecycle::Swapping {
-                        st = self.inner.changed.wait(st).map_err(|_| poisoned())?;
+                    if seg.log.refused(local)? {
+                        return Err(LimboError::ReadOnly);
                     }
+                    let st = self.wait_until_not_swapping(self.lock_reconfig()?, deadline)?;
                     if st.lifecycle == SwapLifecycle::Open && st.active > idx {
                         continue;
                     }
@@ -1675,18 +2014,6 @@ impl VirtualLog for SwappableVirtualLog {
                 Err(err) => return Err(err),
             }
         }
-    }
-
-    fn await_durable(&self, ticket: LogTicket, deadline: Instant) -> Result<LogPos> {
-        let global = ticket.pos();
-        let Some((seg, local)) = self.owner_of(global)? else {
-            return Err(LimboError::InvalidArgument(format!(
-                "swappable log: ticket position {} has no owning segment",
-                global.0
-            )));
-        };
-        let _ = seg.log.await_durable(LogTicket::new(local), deadline)?;
-        Ok(global)
     }
 
     fn compact_through(&self, materialized_durable_pos: LogPos) -> Result<()> {
@@ -1731,43 +2058,7 @@ impl VirtualLog for SwappableVirtualLog {
     }
 
     fn seal_for_reconfig(&self) -> Result<LogPos> {
-        let cur_idx = {
-            let mut st = self.lock_reconfig()?;
-            while st.lifecycle == SwapLifecycle::Swapping {
-                st = self.inner.changed.wait(st).map_err(|_| poisoned())?;
-            }
-            if let SwapLifecycle::Sealed { at } = st.lifecycle {
-                return Ok(LogPos(at));
-            }
-            st.lifecycle = SwapLifecycle::Swapping;
-            st.active
-        };
-
-        let seg = self.segment(cur_idx)?;
-        let local_end = match seg.log.seal_for_reconfig() {
-            Ok(end) => end,
-            Err(err) => {
-                if let Ok(mut st) = self.lock_reconfig() {
-                    st.lifecycle = SwapLifecycle::Open;
-                    self.inner.changed.notify_all();
-                }
-                return Err(err);
-            }
-        };
-        let global_end = seg
-            .base
-            .checked_add(local_end.0)
-            .ok_or(LimboError::IntegerOverflow)?;
-        let prev_hlc = seg.log.last_hlc()?;
-        seg.sealed_end.store(global_end, Ordering::Release);
-        seg.sealed.store(true, Ordering::Release);
-        self.inner.hlc_floor.fetch_max(prev_hlc, Ordering::AcqRel);
-
-        let mut st = self.lock_reconfig()?;
-        st.lifecycle = SwapLifecycle::Sealed { at: global_end };
-        drop(st);
-        self.inner.changed.notify_all();
-        Ok(LogPos(global_end))
+        self.seal_for_reconfig_until(self.default_wait_deadline())
     }
 
     fn note_materialized(&self, pos: LogPos) {
@@ -2176,6 +2467,7 @@ mod tests {
         Arc::new(Tail {
             id,
             budget: 1 << 20,
+            election_timeout: Duration::from_millis(200),
             state: Mutex::new(TailState {
                 phase: Phase::Open,
                 lead: Some(1),
@@ -2468,5 +2760,303 @@ mod tests {
             pipe.get_as_of(1, b"k", hlc2),
             Err(LimboError::Busy)
         ));
+    }
+
+    fn test_lazy_loglet() -> Arc<LazyOrderLoglet> {
+        Arc::new(
+            LazyOrderLoglet::new(crate::replication::lazy_log::LazyLogConfig {
+                mode: crate::replication::lazy_log::LogOrderingMode::LazyOnRead,
+                shard_count: 2,
+                replicas_per_shard: 3,
+                memory_budget_bytes: 16 << 20,
+                target_seal_ns: 25_000_000,
+                initial_seal_bytes_per_sec: Some(16 << 20),
+            })
+            .unwrap(),
+        )
+    }
+
+    fn test_fastpath_loglet() -> Arc<FastPathLoglet> {
+        let clock = Arc::new(
+            crate::replication::bounded_clock::SimulatedBoundedClock::new(
+                1_700_000_000_000_000_000,
+                250_000,
+                5_000_000,
+            )
+            .unwrap(),
+        );
+        Arc::new(
+            FastPathLoglet::new(
+                crate::replication::fast_path_log::FastPathConfig {
+                    replica_count: 3,
+                    local_replica: 1,
+                    memory_budget_bytes: 16 << 20,
+                    max_in_flight_proposals: 64,
+                },
+                clock,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// P4 (no-implicit-states): if `hot_swap` fails AFTER `seal_for_reconfig` succeeded (for
+    /// example because the replacement slot was already occupied), the RAII guard must transition
+    /// `ReconfigState.lifecycle` out of `Swapping` to `Sealed` and wake all waiters rather than
+    /// leaving the log wedged in `Swapping` forever.
+    #[test]
+    fn p4_hot_swap_error_after_seal_never_leaves_swapping_stuck() {
+        let seg0 = test_lazy_loglet();
+        let swappable = SwappableVirtualLog::new(ReplicatedLoglet::from(seg0), 2).unwrap();
+        let t1 = swappable.append(b"one", 10).unwrap();
+        assert_eq!(t1.pos(), LogPos(1));
+
+        // Pre-occupy slot 1 so `hot_swap` succeeds sealing seg0 and then fails at `slot.set`.
+        let bogus = test_lazy_loglet();
+        swappable.inner.segments[1]
+            .set(OwnedSegment {
+                base: 1,
+                sealed: AtomicBool::new(false),
+                sealed_end: AtomicU64::new(0),
+                issued_end: AtomicU64::new(0),
+                log: ReplicatedLoglet::from(bogus),
+            })
+            .unwrap_or_else(|_| panic!("slot 1 unexpectedly occupied"));
+
+        let err = swappable.hot_swap(ReplicatedLoglet::from(test_lazy_loglet()));
+        assert!(
+            matches!(err, Err(LimboError::InternalError(_))),
+            "expected slot-occupied error, got {err:?}"
+        );
+
+        let lifecycle = swappable.lock_reconfig().unwrap().lifecycle;
+        assert_eq!(
+            lifecycle,
+            SwapLifecycle::Sealed { at: 1 },
+            "lifecycle must never remain stuck in Swapping after post-seal failure"
+        );
+        // Subsequent append and hot_swap must return ReadOnly immediately rather than parking.
+        assert!(matches!(
+            swappable.append(b"two", 20),
+            Err(LimboError::ReadOnly)
+        ));
+        assert!(matches!(
+            swappable.hot_swap(ReplicatedLoglet::from(test_lazy_loglet())),
+            Err(LimboError::ReadOnly)
+        ));
+    }
+
+    /// P4 (CLAUDE.md §2): every reconfiguration wait in `append`, `hot_swap`, and
+    /// `seal_for_reconfig` must respect its bounded deadline and return `Err(LimboError::Busy)`
+    /// rather than parking forever if `Swapping` does not complete.
+    #[test]
+    fn p4_bounded_swapping_waits_return_busy_on_timeout() {
+        let seg0 = test_fastpath_loglet();
+        let swappable = SwappableVirtualLog::with_swap_wait_bound(
+            ReplicatedLoglet::from(Arc::clone(&seg0)),
+            3,
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        let _ = swappable.append(b"seed", 10).unwrap();
+
+        // Seal seg0 so `append` collides with `ReadOnly` and enters `wait_until_not_swapping`,
+        // while holding `lifecycle == Swapping`.
+        assert_eq!(seg0.seal_for_reconfig().unwrap(), LogPos(1));
+        {
+            let mut st = swappable.lock_reconfig().unwrap();
+            st.lifecycle = SwapLifecycle::Swapping;
+        }
+
+        assert!(matches!(
+            swappable.append(b"blocked", 20),
+            Err(LimboError::Busy)
+        ));
+        assert!(matches!(
+            swappable.hot_swap(ReplicatedLoglet::from(test_lazy_loglet())),
+            Err(LimboError::Busy)
+        ));
+        assert!(matches!(
+            swappable.seal_for_reconfig(),
+            Err(LimboError::Busy)
+        ));
+
+        // Explicit past deadline returns Busy immediately without waiting.
+        let expired = Instant::now();
+        assert!(matches!(
+            swappable.append_until(b"expired", 20, expired),
+            Err(LimboError::Busy)
+        ));
+        assert!(matches!(
+            swappable.hot_swap_until(ReplicatedLoglet::from(test_lazy_loglet()), expired),
+            Err(LimboError::Busy)
+        ));
+        assert!(matches!(
+            swappable.seal_for_reconfig_until(expired),
+            Err(LimboError::Busy)
+        ));
+    }
+
+    /// UNPROVEN #2 (HLC floor retry check): a writer that passes the initial floor check while
+    /// `hlc_floor == 0`, collides with a concurrent seal (`ReadOnly`), parks inside
+    /// `wait_until_not_swapping`, and retries on the empty successor segment MUST re-check
+    /// `hlc_floor` inside the loop and reject an HLC below the sealed segment's `last_hlc`.
+    #[test]
+    fn p4_hlc_floor_rechecked_on_append_retry_across_hot_swap() {
+        let seg0 = test_fastpath_loglet();
+        let swappable =
+            SwappableVirtualLog::new(ReplicatedLoglet::from(Arc::clone(&seg0)), 3).unwrap();
+        let _ = swappable.append(b"hi", 100).unwrap();
+
+        // Enter Swapping and seal seg0 BEFORE advancing `hlc_floor`. On FastPathLoglet,
+        // `lifecycle != Open` is checked before `hlc_ts <= last_hlc`, so writer W with HLC 50
+        // passes the pre-loop `hlc_floor == 0` check, gets `ReadOnly` from seg0, and parks in
+        // `wait_until_not_swapping`.
+        {
+            let mut st = swappable.lock_reconfig().unwrap();
+            st.lifecycle = SwapLifecycle::Swapping;
+        }
+        assert_eq!(seg0.seal_for_reconfig().unwrap(), LogPos(1));
+
+        let w_log = swappable.clone();
+        let writer = std::thread::spawn(move || w_log.append(b"stale", 50));
+
+        // Wait deterministically until writer W has passed the first loop check, hit ReadOnly on
+        // seg0, and parked on `changed` while `hlc_floor` is still 0.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while swappable.lock_reconfig().unwrap().swapping_waiters == 0 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "writer did not park in wait_until_not_swapping"
+            );
+            std::thread::yield_now();
+        }
+
+        // Complete the swap to an empty successor with `hlc_floor = 100`.
+        let seg1 = test_lazy_loglet();
+        let cur_seg = swappable.segment(0).unwrap();
+        cur_seg.sealed_end.store(1, Ordering::Release);
+        cur_seg.issued_end.store(1, Ordering::Release);
+        cur_seg.sealed.store(true, Ordering::Release);
+        swappable.inner.segments[1]
+            .set(OwnedSegment {
+                base: 1,
+                sealed: AtomicBool::new(false),
+                sealed_end: AtomicU64::new(0),
+                issued_end: AtomicU64::new(0),
+                log: ReplicatedLoglet::from(Arc::clone(&seg1)),
+            })
+            .unwrap_or_else(|_| panic!("slot 1 occupied"));
+        swappable.inner.hlc_floor.fetch_max(100, Ordering::AcqRel);
+        swappable.inner.active.store(1, Ordering::Release);
+        {
+            let mut st = swappable.lock_reconfig().unwrap();
+            st.active = 1;
+            st.lifecycle = SwapLifecycle::Open;
+        }
+        swappable.inner.changed.notify_all();
+
+        let res = writer.join().unwrap();
+        assert!(
+            matches!(res, Err(LimboError::InvalidArgument(_))),
+            "stale HLC 50 retrying onto empty successor with floor 100 must be rejected, got {res:?}"
+        );
+        assert_eq!(
+            seg1.durable_pos(),
+            LogPos(0),
+            "successor segment must not accept a stale HLC entry"
+        );
+    }
+
+    /// UNPROVEN #1 (`owner_of` refused-ticket boundary): a HyperRaft segment whose tickets `5..=7`
+    /// were refused on leader loss and that sealed at `6` (`issued_end == 7`) must NOT remap
+    /// refused ticket `7` to the successor segment after `hot_swap` even once the successor makes
+    /// its own first record durable.
+    #[test]
+    fn p4_owner_of_refused_hyperraft_tickets_in_sealed_to_issued_never_remapped_to_successor() {
+        let tail = leading_tail(1);
+        let raft_loglet = HyperRaftLoglet {
+            tail: Arc::clone(&tail),
+        };
+        let swappable = SwappableVirtualLog::new(ReplicatedLoglet::from(raft_loglet), 3).unwrap();
+
+        // Append tickets 1..=7 on leader 1.
+        let mut tickets = Vec::new();
+        for pos in 1..=7u64 {
+            let t = swappable.append(b"entry", pos * 10).unwrap();
+            assert_eq!(t.pos(), LogPos(pos));
+            tickets.push(t);
+        }
+        // Commit 1..=4 by proposer 1.
+        for pos in 1..=4u64 {
+            let data = frame(KIND_ENTRY, pos, pos * 10, b"entry").unwrap();
+            let ctx = 1u64.to_le_bytes();
+            tail.commit(&EntryRef {
+                index: pos,
+                term: 1,
+                kind: EntryType::EntryNormal,
+                context: &ctx,
+                data: &data,
+            })
+            .unwrap();
+        }
+        // Another leader (proposer 2) commits entries 5 and 6, refusing leader 1's tickets 5..=7,
+        // and then commits KIND_SEAL at position 6.
+        for pos in 5..=6u64 {
+            let data = frame(KIND_ENTRY, pos, pos * 10 + 1, b"other").unwrap();
+            let ctx = 2u64.to_le_bytes();
+            tail.commit(&EntryRef {
+                index: pos,
+                term: 2,
+                kind: EntryType::EntryNormal,
+                context: &ctx,
+                data: &data,
+            })
+            .unwrap();
+        }
+        let seal = frame(KIND_SEAL, 0, 61, &[]).unwrap();
+        let ctx2 = 2u64.to_le_bytes();
+        tail.commit(&EntryRef {
+            index: 7,
+            term: 2,
+            kind: EntryType::EntryNormal,
+            context: &ctx2,
+            data: &seal,
+        })
+        .unwrap();
+
+        // Hot-swap onto a fresh LazyOrder successor segment.
+        let seg1 = test_lazy_loglet();
+        let swap = swappable
+            .hot_swap(ReplicatedLoglet::from(Arc::clone(&seg1)))
+            .unwrap();
+        assert_eq!(swap.sealed_at, LogPos(6));
+        assert_eq!(swap.next_base, LogPos(7));
+
+        // Another writer makes seg1's first record durable (local 1).
+        let _ = seg1.append(b"seg1-first", 200).unwrap();
+        assert_eq!(seg1.durable_pos(), LogPos(1));
+
+        // Ticket 7 (in `(sealed_end=6, issued_end=7]`) MUST NOT be remapped to seg1 local 1!
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(
+            matches!(
+                swappable.await_durable(tickets[6], deadline),
+                Err(LimboError::ReadOnly)
+            ),
+            "refused ticket 7 must return ReadOnly, not commit against seg1"
+        );
+        assert!(
+            swappable.refused(LogPos(7)).unwrap(),
+            "refused(7) must be true after hot_swap"
+        );
+        // Refused ticket 5 and 6 (within sealed_end) still report refused(pos) == true.
+        assert!(swappable.refused(LogPos(5)).unwrap());
+        assert!(swappable.refused(LogPos(6)).unwrap());
+        // Committed ticket 4 remains valid and not refused.
+        assert!(!swappable.refused(LogPos(4)).unwrap());
+        assert_eq!(
+            swappable.await_durable(tickets[3], deadline).unwrap(),
+            LogPos(4)
+        );
     }
 }

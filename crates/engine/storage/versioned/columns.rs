@@ -36,7 +36,9 @@ use crate::storage::sqlite3_ondisk::{read_varint, varint_len, write_varint};
 use crate::sync::{Arc, Mutex, RwLock};
 use crate::types::SerialType;
 use crate::Result;
-use amphora_columnar::cascade::{Node as ColNode, Tree as ColTree};
+use amphora_columnar::cascade::{
+    Node as ColNode, Tree as ColTree, MAX_TREE_NODES as COL_MAX_TREE_NODES,
+};
 use amphora_columnar::fsst::{SymbolTable as FsstSymbolTable, MAX_SYMBOLS, MAX_SYMBOL_LEN};
 use amphora_columnar::pack::{
     self as col_pack, FilterOp as ColFilterOp, Layout as ColLayout, Packed as ColPacked,
@@ -985,14 +987,50 @@ fn columnar_chunk_kind(data: &[u8]) -> Option<u8> {
     }
 }
 
-fn check_child_node(at: usize, child: usize, node_count: usize) -> Result<()> {
+fn check_child_node(
+    at: usize,
+    child: usize,
+    node_count: usize,
+    referenced: &mut u16,
+) -> Result<()> {
     if child <= at || child >= node_count {
         return Err(corrupt("invalid child node index in columnar chunk"));
     }
+    let shift = u32::try_from(child).map_err(|_| corrupt("child node index overflow"))?;
+    let bit = 1u16
+        .checked_shl(shift)
+        .ok_or_else(|| corrupt("child node index exceeds cascade bound"))?;
+    if *referenced & bit != 0 {
+        return Err(corrupt("columnar child node referenced more than once"));
+    }
+    *referenced |= bit;
     Ok(())
 }
 
-fn validate_packed_wire(bytes: &[u8], at: &mut usize) -> Result<usize> {
+fn root_tag_matches_kind(kind: u8, tag: u8) -> bool {
+    match kind {
+        COL_KIND_INT => matches!(
+            tag,
+            NODE_INT_RAW
+                | NODE_INT_ONE
+                | NODE_INT_PACKED
+                | NODE_INT_DELTA
+                | NODE_INT_RLE
+                | NODE_INT_DICT
+        ),
+        COL_KIND_REAL => matches!(
+            tag,
+            NODE_DBL_RAW | NODE_DBL_ONE | NODE_DBL_RLE | NODE_DBL_DICT | NODE_DBL_DECIMAL
+        ),
+        COL_KIND_TEXT => matches!(
+            tag,
+            NODE_STR_RAW | NODE_STR_ONE | NODE_STR_DICT | NODE_STR_FSST
+        ),
+        _ => false,
+    }
+}
+
+fn validate_packed_wire(bytes: &[u8], at: &mut usize, max_rows: usize) -> Result<usize> {
     let layout_byte = *take(bytes, at, 1)?
         .first()
         .ok_or_else(|| corrupt("missing packed layout"))?;
@@ -1011,6 +1049,9 @@ fn validate_packed_wire(bytes: &[u8], at: &mut usize) -> Result<usize> {
     }
     let _base = read_u64_le(bytes, at)?;
     let len = read_leb(bytes, at)?;
+    if len > max_rows {
+        return Err(corrupt("packed node length exceeds chunk row count"));
+    }
     let max_alloc = usize::try_from(isize::MAX).unwrap_or(usize::MAX);
     let unit = match layout {
         ColLayout::Horizontal => col_pack::GROUP,
@@ -1036,8 +1077,9 @@ fn validate_packed_wire(bytes: &[u8], at: &mut usize) -> Result<usize> {
 }
 
 /// Validates a [`Chunk::Columnar`] wire payload in `O(data.len())` with zero heap allocations
-/// before `known_size` or `decode` reserves any memory.
-fn validate_columnar_wire(data: &[u8]) -> Result<()> {
+/// against `max_rows`, returning the verified chunk row count (`1..=max_rows`) before
+/// `known_size`, `decode`, or fused filtering reserves any memory.
+fn validate_columnar_wire(data: &[u8], max_rows: usize) -> Result<usize> {
     let mut at = 0usize;
     let header = *take(data, &mut at, 1)?
         .first()
@@ -1050,8 +1092,8 @@ fn validate_columnar_wire(data: &[u8]) -> Result<()> {
         return Err(corrupt("unknown columnar chunk kind"));
     }
     let len = read_leb(data, &mut at)?;
-    if len == 0 {
-        return Err(corrupt("empty columnar chunk row count"));
+    if len == 0 || len > max_rows {
+        return Err(corrupt("columnar chunk row count out of bounds"));
     }
     if header & COL_FLAG_HAS_VALID != 0 {
         let word_bits = usize::try_from(u64::BITS).unwrap_or(64);
@@ -1062,79 +1104,126 @@ fn validate_columnar_wire(data: &[u8]) -> Result<()> {
         let _ = take(data, &mut at, word_bytes)?;
     }
     let node_count = read_leb(data, &mut at)?;
-    if node_count == 0 || node_count > data.len().saturating_sub(at) {
+    if node_count == 0
+        || node_count > COL_MAX_TREE_NODES
+        || node_count > data.len().saturating_sub(at)
+    {
         return Err(corrupt("invalid node count in columnar chunk"));
     }
     let word_size = std::mem::size_of::<u64>();
+    let max_alloc = usize::try_from(isize::MAX).unwrap_or(usize::MAX);
+    let max_total_rows = len
+        .checked_mul(node_count)
+        .ok_or_else(|| corrupt("columnar total node rows overflow"))?;
+    let mut referenced: u16 = 1u16;
+    let mut total_node_rows = 0usize;
     for idx in 0..node_count {
         let tag = *take(data, &mut at, 1)?
             .first()
             .ok_or_else(|| corrupt("missing columnar node tag"))?;
-        match tag {
+        if idx == 0 && !root_tag_matches_kind(kind, tag) {
+            return Err(corrupt("root columnar node tag mismatches column kind"));
+        }
+        let node_rows = match tag {
             NODE_INT_RAW | NODE_DBL_RAW => {
                 let n = read_leb(data, &mut at)?;
+                if n > len || (idx == 0 && n != len) {
+                    return Err(corrupt("raw node length exceeds chunk row count"));
+                }
                 let byte_len = n
                     .checked_mul(word_size)
                     .ok_or_else(|| corrupt("raw node length overflow"))?;
                 let _ = take(data, &mut at, byte_len)?;
+                n
             }
             NODE_INT_ONE | NODE_DBL_ONE => {
                 let _ = read_u64_le(data, &mut at)?;
-                let _ = read_leb(data, &mut at)?;
+                let n = read_leb(data, &mut at)?;
+                if n > len || (idx == 0 && n != len) {
+                    return Err(corrupt("constant node length exceeds chunk row count"));
+                }
+                n
             }
             NODE_INT_PACKED => {
-                let _ = validate_packed_wire(data, &mut at)?;
+                let plen = validate_packed_wire(data, &mut at, len)?;
+                if idx == 0 && plen != len {
+                    return Err(corrupt("root packed node length mismatch"));
+                }
+                plen
             }
             NODE_INT_DELTA => {
-                let dlen = validate_packed_wire(data, &mut at)?;
+                let dlen = validate_packed_wire(data, &mut at, len)?;
+                if idx == 0 && dlen != len {
+                    return Err(corrupt("root delta node length mismatch"));
+                }
                 let base_count = col_pack::delta_bases(dlen);
                 let base_bytes = base_count
                     .checked_mul(word_size)
                     .ok_or_else(|| corrupt("delta bases length overflow"))?;
                 let _ = take(data, &mut at, base_bytes)?;
+                dlen
             }
             NODE_INT_RLE | NODE_DBL_RLE => {
-                let _ = read_leb(data, &mut at)?;
+                let rle_len = read_leb(data, &mut at)?;
+                if rle_len > len || (idx == 0 && rle_len != len) {
+                    return Err(corrupt("rle node length exceeds chunk row count"));
+                }
                 let values = read_leb(data, &mut at)?;
                 let lengths = read_leb(data, &mut at)?;
-                check_child_node(idx, values, node_count)?;
-                check_child_node(idx, lengths, node_count)?;
+                check_child_node(idx, values, node_count, &mut referenced)?;
+                check_child_node(idx, lengths, node_count, &mut referenced)?;
+                rle_len
             }
             NODE_INT_DICT | NODE_DBL_DICT | NODE_STR_DICT => {
                 let dict = read_leb(data, &mut at)?;
                 let codes = read_leb(data, &mut at)?;
-                check_child_node(idx, dict, node_count)?;
-                check_child_node(idx, codes, node_count)?;
+                check_child_node(idx, dict, node_count, &mut referenced)?;
+                check_child_node(idx, codes, node_count, &mut referenced)?;
+                len
             }
             NODE_DBL_DECIMAL => {
                 let digits = read_leb(data, &mut at)?;
                 let exponents = read_leb(data, &mut at)?;
-                check_child_node(idx, digits, node_count)?;
-                check_child_node(idx, exponents, node_count)?;
+                check_child_node(idx, digits, node_count, &mut referenced)?;
+                check_child_node(idx, exponents, node_count, &mut referenced)?;
                 let patch_count = read_leb(data, &mut at)?;
                 let max_patches = data
                     .len()
                     .saturating_sub(at)
                     .checked_div(word_size.saturating_add(1))
                     .unwrap_or(0);
-                if patch_count > max_patches {
-                    return Err(corrupt("decimal patch count exceeds remaining bytes"));
+                if patch_count > len || patch_count > max_patches {
+                    return Err(corrupt("decimal patch count exceeds bound"));
                 }
                 for _ in 0..patch_count {
-                    let _ = read_leb(data, &mut at)?;
+                    let row_idx = read_leb(data, &mut at)?;
+                    if row_idx >= len {
+                        return Err(corrupt("decimal patch index exceeds chunk row count"));
+                    }
                     let _ = read_u64_le(data, &mut at)?;
                 }
+                len
             }
             NODE_STR_RAW => {
                 let blen = read_leb(data, &mut at)?;
                 let _ = take(data, &mut at, blen)?;
                 let lengths = read_leb(data, &mut at)?;
-                check_child_node(idx, lengths, node_count)?;
+                check_child_node(idx, lengths, node_count, &mut referenced)?;
+                len
             }
             NODE_STR_ONE => {
                 let blen = read_leb(data, &mut at)?;
                 let _ = take(data, &mut at, blen)?;
-                let _ = read_leb(data, &mut at)?;
+                let n = read_leb(data, &mut at)?;
+                if n > len || (idx == 0 && n != len) {
+                    return Err(corrupt(
+                        "string constant node length exceeds chunk row count",
+                    ));
+                }
+                if blen.checked_mul(n).is_none_or(|b| b > max_alloc) {
+                    return Err(corrupt("string constant node byte length overflow"));
+                }
+                n
             }
             NODE_STR_FSST => {
                 let sym_count = usize::from(
@@ -1159,15 +1248,30 @@ fn validate_columnar_wire(data: &[u8]) -> Result<()> {
                 let blen = read_leb(data, &mut at)?;
                 let _ = take(data, &mut at, blen)?;
                 let lengths = read_leb(data, &mut at)?;
-                check_child_node(idx, lengths, node_count)?;
+                check_child_node(idx, lengths, node_count, &mut referenced)?;
+                len
             }
             _ => return Err(corrupt("unknown columnar node tag")),
+        };
+        total_node_rows = total_node_rows
+            .checked_add(node_rows)
+            .ok_or_else(|| corrupt("columnar total node rows overflow"))?;
+        if total_node_rows > max_total_rows {
+            return Err(corrupt("columnar total node rows exceed bound"));
         }
+    }
+    let all_nodes = u32::try_from(node_count)
+        .ok()
+        .and_then(|s| 1u16.checked_shl(s))
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| corrupt("columnar node mask overflow"))?;
+    if referenced != all_nodes {
+        return Err(corrupt("unreferenced node in columnar chunk"));
     }
     if at != data.len() {
         return Err(corrupt("trailing bytes in columnar chunk"));
     }
-    Ok(())
+    Ok(len)
 }
 
 fn decode_packed_wire(bytes: &[u8], at: &mut usize) -> Result<ColPacked> {
@@ -1207,8 +1311,8 @@ fn decode_packed_wire(bytes: &[u8], at: &mut usize) -> Result<ColPacked> {
     })
 }
 
-fn decode_columnar_wire(data: &[u8]) -> Result<(u8, ColEncoded)> {
-    validate_columnar_wire(data)?;
+fn decode_columnar_wire(data: &[u8], max_rows: usize) -> Result<(u8, ColEncoded)> {
+    let _ = validate_columnar_wire(data, max_rows)?;
     let mut at = 0usize;
     let header = *take(data, &mut at, 1)?
         .first()
@@ -1405,8 +1509,8 @@ fn try_compress_columnar_to_fit(raw: &[u8], max_total: usize) -> Option<Vec<u8>>
     }
 }
 
-fn decompress_columnar_chunk_to_raw(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    let (kind, enc) = decode_columnar_wire(data)?;
+fn decompress_columnar_chunk_to_raw(data: &[u8], max_rows: usize, out: &mut Vec<u8>) -> Result<()> {
+    let (kind, enc) = decode_columnar_wire(data, max_rows)?;
     let col = enc
         .decode()
         .map_err(|_| corrupt("columnar chunk decode failed"))?;
@@ -1494,7 +1598,8 @@ fn valid_bitmap_bit(valid: Option<&[u64]>, i: usize) -> bool {
         .is_some_and(|w| w.checked_shr(bi).unwrap_or(0) & 1 != 0)
 }
 
-fn push_valid_mask_all(len: usize, valid: Option<&[u64]>, out: &mut Vec<bool>) {
+fn push_valid_mask_all(len: usize, valid: Option<&[u64]>, out: &mut Vec<bool>) -> Result<()> {
+    out.try_reserve(len).map_err(|_| LimboError::OutOfMemory)?;
     match valid {
         None => out.resize(out.len().saturating_add(len), true),
         Some(words) => {
@@ -1503,6 +1608,7 @@ fn push_valid_mask_all(len: usize, valid: Option<&[u64]>, out: &mut Vec<bool>) {
             }
         }
     }
+    Ok(())
 }
 
 fn signed_distance_filter_op(op: IntFilterOp, d_target: u64) -> ColFilterOp {
@@ -1521,6 +1627,7 @@ fn signed_distance_filter_op(op: IntFilterOp, d_target: u64) -> ColFilterOp {
 /// interleaved, without ever round-tripping through SQLite serial-type byte records.
 fn eval_encoded_int_filter(
     enc: &mut ColEncoded,
+    max_rows: usize,
     op: IntFilterOp,
     target: i64,
     out_mask: &mut Vec<bool>,
@@ -1529,31 +1636,42 @@ fn eval_encoded_int_filter(
 ) -> Result<()> {
     let valid = enc.valid.as_deref();
     let expected_len = enc.len;
+    if expected_len == 0 || expected_len > max_rows {
+        return Err(corrupt(
+            "columnar int filter row count exceeds block row count",
+        ));
+    }
     let Some(root) = enc.tree.nodes.first_mut() else {
         return Err(corrupt("columnar chunk has no root node"));
     };
     match root {
         ColNode::IntOne { value, len } => {
-            if *len != expected_len {
+            if *len != expected_len || *len > max_rows {
                 return Err(corrupt("IntOne length mismatch"));
             }
             if eval_i64_op(op, value.cast_signed(), target) {
-                push_valid_mask_all(*len, valid, out_mask);
+                push_valid_mask_all(*len, valid, out_mask)?;
             } else {
+                out_mask
+                    .try_reserve(*len)
+                    .map_err(|_| LimboError::OutOfMemory)?;
                 out_mask.resize(out_mask.len().saturating_add(*len), false);
             }
             Ok(())
         }
         ColNode::IntPacked(packed) => {
-            if packed.len != expected_len {
+            if packed.len != expected_len || packed.len > max_rows {
                 return Err(corrupt("IntPacked length mismatch"));
             }
             let min_i64 = packed.base.cast_signed();
             if target < min_i64 {
                 let all_match = matches!(op, IntFilterOp::Ne | IntFilterOp::Gt | IntFilterOp::Ge);
                 if all_match {
-                    push_valid_mask_all(packed.len, valid, out_mask);
+                    push_valid_mask_all(packed.len, valid, out_mask)?;
                 } else {
+                    out_mask
+                        .try_reserve(packed.len)
+                        .map_err(|_| LimboError::OutOfMemory)?;
                     out_mask.resize(out_mask.len().saturating_add(packed.len), false);
                 }
                 return Ok(());
@@ -1568,15 +1686,21 @@ fn eval_encoded_int_filter(
                     .map_err(|_| corrupt("fastlanes packed range check failed"))?
                 {
                     ColRangeMatch::None => {
+                        out_mask
+                            .try_reserve(packed.len)
+                            .map_err(|_| LimboError::OutOfMemory)?;
                         out_mask.resize(out_mask.len().saturating_add(packed.len), false);
                     }
                     ColRangeMatch::All => {
-                        push_valid_mask_all(packed.len, valid, out_mask);
+                        push_valid_mask_all(packed.len, valid, out_mask)?;
                     }
                     ColRangeMatch::Partial => {
                         let _ =
                             col_pack::filter_interleaved_bitmask(packed, filter_op, bitmask_buf)
                                 .map_err(|_| corrupt("fastlanes fused bitmask filter failed"))?;
+                        out_mask
+                            .try_reserve(packed.len)
+                            .map_err(|_| LimboError::OutOfMemory)?;
                         let word_bits = usize::try_from(u64::BITS).unwrap_or(64);
                         for i in 0..packed.len {
                             let wi = i.checked_div(word_bits).unwrap_or(usize::MAX);
@@ -1609,12 +1733,18 @@ fn eval_encoded_int_filter(
                     }
                 };
                 if all_none {
+                    out_mask
+                        .try_reserve(packed.len)
+                        .map_err(|_| LimboError::OutOfMemory)?;
                     out_mask.resize(out_mask.len().saturating_add(packed.len), false);
                 } else if all_hit {
-                    push_valid_mask_all(packed.len, valid, out_mask);
+                    push_valid_mask_all(packed.len, valid, out_mask)?;
                 } else {
                     col_pack::unpack(packed, unpack_buf)
                         .map_err(|_| corrupt("horizontal packed unpack failed"))?;
+                    out_mask
+                        .try_reserve(unpack_buf.len())
+                        .map_err(|_| LimboError::OutOfMemory)?;
                     for (i, &d) in unpack_buf.iter().enumerate() {
                         out_mask.push(filter_op.matches(d) && valid_bitmap_bit(valid, i));
                     }
@@ -1623,9 +1753,12 @@ fn eval_encoded_int_filter(
             Ok(())
         }
         ColNode::IntRaw(v) => {
-            if v.len() != expected_len {
+            if v.len() != expected_len || v.len() > max_rows {
                 return Err(corrupt("IntRaw length mismatch"));
             }
+            out_mask
+                .try_reserve(v.len())
+                .map_err(|_| LimboError::OutOfMemory)?;
             for (i, &x) in v.iter().enumerate() {
                 out_mask
                     .push(eval_i64_op(op, x.cast_signed(), target) && valid_bitmap_bit(valid, i));
@@ -1633,12 +1766,15 @@ fn eval_encoded_int_filter(
             Ok(())
         }
         ColNode::IntDelta { bases, deltas } => {
-            if deltas.len != expected_len {
+            if deltas.len != expected_len || deltas.len > max_rows {
                 return Err(corrupt("IntDelta length mismatch"));
             }
             col_pack::unpack(deltas, unpack_buf).map_err(|_| corrupt("delta unpack failed"))?;
             col_pack::delta_decode(unpack_buf, bases)
                 .map_err(|_| corrupt("delta decode failed"))?;
+            out_mask
+                .try_reserve(unpack_buf.len())
+                .map_err(|_| LimboError::OutOfMemory)?;
             for (i, &x) in unpack_buf.iter().enumerate() {
                 out_mask
                     .push(eval_i64_op(op, x.cast_signed(), target) && valid_bitmap_bit(valid, i));
@@ -1652,6 +1788,12 @@ fn eval_encoded_int_filter(
             let ColValues::Int(vs) = decoded.values else {
                 return Err(corrupt("expected Int values in columnar filter"));
             };
+            if vs.len() != expected_len || vs.len() > max_rows {
+                return Err(corrupt("columnar int filter decoded length mismatch"));
+            }
+            out_mask
+                .try_reserve(vs.len())
+                .map_err(|_| LimboError::OutOfMemory)?;
             for (i, &x) in vs.iter().enumerate() {
                 let ok = decoded
                     .valid
@@ -1725,7 +1867,7 @@ impl Chunk {
         CHUNK_HEAD.saturating_add(self.as_bytes().len())
     }
 
-    fn decompress_into(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn decompress_into(&self, max_rows: usize, out: &mut Vec<u8>) -> Result<()> {
         match self {
             Self::Raw(b) => {
                 out.clear();
@@ -1750,7 +1892,7 @@ impl Chunk {
                 }
                 Ok(())
             }
-            Self::Columnar(b) => decompress_columnar_chunk_to_raw(b, out),
+            Self::Columnar(b) => decompress_columnar_chunk_to_raw(b, max_rows, out),
         }
     }
 
@@ -1774,23 +1916,27 @@ impl Chunk {
         }
     }
 
-    fn parse<'a>(bytes: &'a [u8], at: &mut usize, is_column_chunk: bool) -> Result<(u8, &'a [u8])> {
+    fn parse<'a>(
+        bytes: &'a [u8],
+        at: &mut usize,
+        is_column_chunk: bool,
+        max_rows: usize,
+    ) -> Result<(u8, &'a [u8], Option<usize>)> {
         let tag = *take(bytes, at, 1)?
             .first()
             .ok_or_else(|| corrupt("missing chunk encoding tag"))?;
         let len = read_leb(bytes, at)?;
         let data = take(bytes, at, len)?;
-        match tag {
-            0 => validate_raw_chunk(data, is_column_chunk)?,
+        let rows = match tag {
+            0 => validate_raw_chunk(data, is_column_chunk, max_rows)?,
             1 => {
                 validate_lz4_chunk(data)?;
+                None
             }
-            2 if is_column_chunk => {
-                validate_columnar_wire(data)?;
-            }
+            2 if is_column_chunk => Some(validate_columnar_wire(data, max_rows)?),
             _ => return Err(corrupt("unknown chunk encoding tag")),
-        }
-        Ok((tag, data))
+        };
+        Ok((tag, data, rows))
     }
 
     fn from_parsed(tag: u8, data: &[u8]) -> Result<Self> {
@@ -1803,7 +1949,7 @@ impl Chunk {
     }
 }
 
-fn validate_column_chunk_bytes(data: &[u8]) -> Result<()> {
+fn validate_column_chunk_bytes(data: &[u8], max_rows: usize) -> Result<usize> {
     let mut p = 0usize;
     let st_len = read_leb(data, &mut p)?;
     if st_len == 0 {
@@ -1818,7 +1964,16 @@ fn validate_column_chunk_bytes(data: &[u8]) -> Result<()> {
     let mut body = data
         .get(st_end..)
         .ok_or_else(|| corrupt("column chunk values past end"))?;
+    let mut rows = 0usize;
     while !hdr.is_empty() {
+        rows = rows
+            .checked_add(1)
+            .ok_or_else(|| corrupt("raw column chunk row count overflow"))?;
+        if rows > max_rows {
+            return Err(corrupt(
+                "raw column chunk row count exceeds block row count",
+            ));
+        }
         let (st, len) = read_varint(hdr)?;
         if !SerialType::u64_is_valid_serial_type(st) {
             return Err(corrupt("reserved serial type in column chunk"));
@@ -1841,17 +1996,21 @@ fn validate_column_chunk_bytes(data: &[u8]) -> Result<()> {
     if !body.is_empty() {
         return Err(corrupt("column chunk has trailing unconsumed value bytes"));
     }
-    Ok(())
+    Ok(rows)
 }
 
-fn validate_raw_chunk(data: &[u8], is_column_chunk: bool) -> Result<()> {
+fn validate_raw_chunk(
+    data: &[u8],
+    is_column_chunk: bool,
+    max_rows: usize,
+) -> Result<Option<usize>> {
     if data.is_empty() {
         return Err(corrupt("empty chunk payload"));
     }
     if is_column_chunk {
-        validate_column_chunk_bytes(data)?;
+        return Ok(Some(validate_column_chunk_bytes(data, max_rows)?));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn read_lz4_ext_len(compressed: &[u8], at: &mut usize, base: usize, what: &str) -> Result<usize> {
@@ -3330,6 +3489,7 @@ const PACKED_VECS: usize = 5;
 /// Streaming cursor decoding one column chunk at a time without inflating the whole column.
 struct ColumnCursor<'a> {
     chunks: &'a [Chunk],
+    max_rows: usize,
     next_chunk: usize,
     buf: Vec<u8>,
     st_pos: usize,
@@ -3342,10 +3502,12 @@ struct ColumnCursor<'a> {
 impl<'a> ColumnCursor<'a> {
     fn new(
         stream: &'a ColumnStream,
+        max_rows: usize,
         #[cfg(test)] counter: Option<&'a std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self {
             chunks: &stream.chunks,
+            max_rows,
             next_chunk: 0,
             buf: Vec::new(),
             st_pos: 0,
@@ -3367,7 +3529,7 @@ impl<'a> ColumnCursor<'a> {
             .next_chunk
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
-        chunk.decompress_into(&mut self.buf)?;
+        chunk.decompress_into(self.max_rows, &mut self.buf)?;
         #[cfg(test)]
         if let Some(c) = self.counter {
             c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3460,7 +3622,7 @@ impl<'a> ArityCursor<'a> {
                 .next_chunk
                 .checked_add(1)
                 .ok_or(LimboError::IntegerOverflow)?;
-            chunk.decompress_into(&mut self.buf)?;
+            chunk.decompress_into(0, &mut self.buf)?;
             self.pos = 0;
             if self.buf.is_empty() {
                 return Err(corrupt("empty arity chunk"));
@@ -3510,6 +3672,7 @@ struct ColumnarRowReader<'a> {
 
 impl<'a> ColumnarRowReader<'a> {
     fn new(
+        max_rows: usize,
         columns: &'a [ColumnStream],
         arities: Option<&'a [Chunk]>,
         #[cfg(test)] counters: Option<&'a [std::sync::atomic::AtomicU64]>,
@@ -3518,10 +3681,13 @@ impl<'a> ColumnarRowReader<'a> {
         let cursors = columns
             .iter()
             .enumerate()
-            .map(|(c, s)| ColumnCursor::new(s, counters.and_then(|arr| arr.get(c))))
+            .map(|(c, s)| ColumnCursor::new(s, max_rows, counters.and_then(|arr| arr.get(c))))
             .collect();
         #[cfg(not(test))]
-        let cursors = columns.iter().map(ColumnCursor::new).collect();
+        let cursors = columns
+            .iter()
+            .map(|s| ColumnCursor::new(s, max_rows))
+            .collect();
         Self {
             cursors,
             arity_cursor: arities.map(ArityCursor::new),
@@ -3585,6 +3751,7 @@ fn reconstruct_columnar_into_opaque(
         return Ok(());
     }
     let mut reader = ColumnarRowReader::new(
+        n,
         columns,
         arities,
         #[cfg(test)]
@@ -3899,6 +4066,9 @@ impl Packed {
                     if chunk_count == 0 {
                         return Err(corrupt("column with zero chunks in non-empty block"));
                     }
+                    if chunk_count > n {
+                        return Err(corrupt("chunk count exceeds block row count"));
+                    }
                     let max_chunks = bytes
                         .len()
                         .saturating_sub(*at)
@@ -3909,10 +4079,40 @@ impl Packed {
                     }
                     on_event(V2Event::ColumnStart)?;
                     total = total.saturating_add(COLUMN_HEAD);
-                    for _ in 0..chunk_count {
-                        let (tag, data) = Chunk::parse(bytes, at, true)?;
+                    let mut known_rows = 0usize;
+                    let mut lz4_chunks = 0usize;
+                    for chunk_idx in 0..chunk_count {
+                        let trailing = chunk_count.saturating_sub(chunk_idx).saturating_sub(1);
+                        let reserved_min = lz4_chunks.saturating_add(trailing);
+                        let max_chunk_rows = n
+                            .checked_sub(known_rows)
+                            .and_then(|rem| rem.checked_sub(reserved_min))
+                            .filter(|&m| m > 0)
+                            .ok_or_else(|| {
+                                corrupt("column chunk row counts exceed block row count")
+                            })?;
+                        let (tag, data, chunk_rows) =
+                            Chunk::parse(bytes, at, true, max_chunk_rows)?;
+                        match chunk_rows {
+                            Some(rows) => {
+                                known_rows = known_rows
+                                    .checked_add(rows)
+                                    .ok_or_else(|| corrupt("column row count overflow"))?;
+                            }
+                            None => {
+                                lz4_chunks = lz4_chunks.saturating_add(1);
+                            }
+                        }
                         total = total.saturating_add(CHUNK_HEAD).saturating_add(data.len());
                         on_event(V2Event::ColumnChunk(tag, data))?;
+                    }
+                    if lz4_chunks == 0 && known_rows != n {
+                        return Err(corrupt(
+                            "column chunk row counts do not match block row count",
+                        ));
+                    }
+                    if lz4_chunks > 0 && known_rows.saturating_add(lz4_chunks) > n {
+                        return Err(corrupt("column chunk row counts exceed block row count"));
                     }
                 }
                 let has_arities = *take(bytes, at, 1)?
@@ -3938,7 +4138,7 @@ impl Packed {
                         }
                         total = total.saturating_add(VEC_HEAD);
                         for _ in 0..chunk_count {
-                            let (tag, data) = Chunk::parse(bytes, at, false)?;
+                            let (tag, data, _) = Chunk::parse(bytes, at, false, n)?;
                             total = total.saturating_add(CHUNK_HEAD).saturating_add(data.len());
                             on_event(V2Event::ArityChunk(tag, data))?;
                         }
@@ -7866,6 +8066,7 @@ impl Block for Packed {
                     return self.keys(&mut |i, k| f(i, k, &[1]));
                 }
                 let mut reader = ColumnarRowReader::new(
+                    self.n,
                     columns,
                     arities.as_deref(),
                     #[cfg(test)]
@@ -7922,7 +8123,8 @@ impl Block for Packed {
                     if let Some(c) = self.column_decompressions.get(col) {
                         c.fetch_add(1, AtomicOrdering::Relaxed);
                     }
-                    let (kind, enc) = decode_columnar_wire(bytes)?;
+                    let remaining = self.n.saturating_sub(row_idx);
+                    let (kind, enc) = decode_columnar_wire(bytes, remaining)?;
                     let decoded = enc
                         .decode()
                         .map_err(|_| corrupt("columnar chunk decode failed"))?;
@@ -7993,7 +8195,8 @@ impl Block for Packed {
                     }
                 }
                 Chunk::Raw(_) | Chunk::Lz4(_) => {
-                    chunk.decompress_into(&mut raw_buf)?;
+                    let remaining = self.n.saturating_sub(row_idx);
+                    chunk.decompress_into(remaining, &mut raw_buf)?;
                     #[cfg(test)]
                     if let Some(c) = self.column_decompressions.get(col) {
                         c.fetch_add(1, AtomicOrdering::Relaxed);
@@ -8080,9 +8283,11 @@ impl Block for Packed {
             let Chunk::Columnar(bytes) = chunk else {
                 return Ok(None);
             };
-            let (_, mut enc) = decode_columnar_wire(bytes)?;
+            let remaining = self.n.saturating_sub(mask.len());
+            let (_, mut enc) = decode_columnar_wire(bytes, remaining)?;
             eval_encoded_int_filter(
                 &mut enc,
+                remaining,
                 op,
                 target,
                 &mut mask,
@@ -13683,5 +13888,136 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn p2_eval_encoded_int_filter_and_validate_columnar_wire_bound_row_counts() {
+        // 1. Direct `eval_encoded_int_filter` rejects `len > max_rows` before resizing `out_mask`.
+        for hostile_len in [1usize << 61, 16_777_216usize, 101usize] {
+            let mut enc = ColEncoded {
+                codec: ColCodec::FastLanes,
+                len: hostile_len,
+                valid: None,
+                tree: ColTree {
+                    nodes: vec![ColNode::IntOne {
+                        value: 7,
+                        len: hostile_len,
+                    }],
+                },
+            };
+            let mut out_mask = Vec::new();
+            let mut bitmask_buf = Vec::new();
+            let mut unpack_buf = Vec::new();
+            let err = eval_encoded_int_filter(
+                &mut enc,
+                100,
+                IntFilterOp::Eq,
+                7,
+                &mut out_mask,
+                &mut bitmask_buf,
+                &mut unpack_buf,
+            );
+            assert!(
+                matches!(err, Err(LimboError::Corrupt(_))),
+                "eval_encoded_int_filter must reject IntOne len={hostile_len} > 100, got {err:?}"
+            );
+            assert!(
+                out_mask.is_empty() && out_mask.capacity() == 0,
+                "out_mask must not allocate when eval_encoded_int_filter rejects hostile length"
+            );
+
+            // Width-0 IntPacked hostile length must also be refused before any allocation.
+            let mut enc_packed = ColEncoded {
+                codec: ColCodec::FastLanes,
+                len: hostile_len,
+                valid: None,
+                tree: ColTree {
+                    nodes: vec![ColNode::IntPacked(ColPacked {
+                        layout: ColLayout::Interleaved,
+                        width: 0,
+                        base: 7,
+                        len: hostile_len,
+                        words: Vec::new(),
+                    })],
+                },
+            };
+            let err = eval_encoded_int_filter(
+                &mut enc_packed,
+                100,
+                IntFilterOp::Eq,
+                7,
+                &mut out_mask,
+                &mut bitmask_buf,
+                &mut unpack_buf,
+            );
+            assert!(
+                matches!(err, Err(LimboError::Corrupt(_))),
+                "eval_encoded_int_filter must reject Packed len={hostile_len} > 100, got {err:?}"
+            );
+            assert!(out_mask.is_empty() && out_mask.capacity() == 0);
+        }
+
+        // 2. Direct `validate_columnar_wire` rejects IntDelta excess length, DblDecimal out-of-bounds
+        //    patch index, duplicate child references, and orphan nodes.
+        {
+            // IntDelta with deltas.len = 200 > header len = 100.
+            let mut wire = vec![COL_KIND_INT];
+            push_leb(&mut wire, 100);
+            push_leb(&mut wire, 1);
+            wire.push(NODE_INT_DELTA);
+            wire.push(1); // Interleaved
+            wire.push(0); // width = 0
+            push_u64_le(&mut wire, 0);
+            push_leb(&mut wire, 200);
+            for _ in 0..col_pack::delta_bases(200) {
+                push_u64_le(&mut wire, 0);
+            }
+            assert!(matches!(
+                validate_columnar_wire(&wire, 100),
+                Err(LimboError::Corrupt(_))
+            ));
+        }
+        {
+            // DblDecimal with patch row_idx == len (out of bounds).
+            let mut wire = vec![COL_KIND_REAL];
+            push_leb(&mut wire, 4);
+            push_leb(&mut wire, 3);
+            wire.push(NODE_DBL_DECIMAL);
+            push_leb(&mut wire, 1);
+            push_leb(&mut wire, 2);
+            push_leb(&mut wire, 1); // 1 patch
+            push_leb(&mut wire, 4); // row_idx == len (OOB)
+            push_u64_le(&mut wire, 1.0f64.to_bits());
+            wire.push(NODE_INT_ONE);
+            push_u64_le(&mut wire, 1);
+            push_leb(&mut wire, 4);
+            wire.push(NODE_INT_ONE);
+            push_u64_le(&mut wire, 0);
+            push_leb(&mut wire, 4);
+            assert!(matches!(
+                validate_columnar_wire(&wire, 4),
+                Err(LimboError::Corrupt(_))
+            ));
+        }
+        {
+            // Duplicate child node reference (`values == lengths == 1`) with orphan node 2.
+            let mut wire = vec![COL_KIND_INT];
+            push_leb(&mut wire, 4);
+            push_leb(&mut wire, 3);
+            wire.push(NODE_INT_RLE);
+            push_leb(&mut wire, 4);
+            push_leb(&mut wire, 1);
+            push_leb(&mut wire, 1);
+            wire.push(NODE_INT_ONE);
+            push_u64_le(&mut wire, 1);
+            push_leb(&mut wire, 1);
+            wire.push(NODE_INT_ONE);
+            push_u64_le(&mut wire, 4);
+            push_leb(&mut wire, 1);
+            assert!(matches!(
+                validate_columnar_wire(&wire, 4),
+                Err(LimboError::Corrupt(_))
+            ));
+        }
     }
 }

@@ -15,7 +15,7 @@
 //!   sealing before readers can hit a tail-latency cliff.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -218,6 +218,8 @@ pub struct LazyOrderLoglet {
     last_seal_bytes: AtomicU64,
     live_seal_bps: AtomicU64,
     io_seal_bps: AtomicU64,
+    sealed: AtomicBool,
+    sealed_at: AtomicU64,
     durable_bell: EventBell,
 }
 
@@ -288,6 +290,8 @@ impl LazyOrderLoglet {
             last_seal_bytes: AtomicU64::new(0),
             live_seal_bps: AtomicU64::new(0),
             io_seal_bps: AtomicU64::new(initial_io_bps),
+            sealed: AtomicBool::new(false),
+            sealed_at: AtomicU64::new(0),
             durable_bell: EventBell::new(),
         })
     }
@@ -296,6 +300,19 @@ impl LazyOrderLoglet {
     #[must_use]
     pub const fn mode(&self) -> LogOrderingMode {
         self.mode
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn target_seal_ns(&self) -> u64 {
+        self.target_seal_ns
+    }
+
+    /// Number of threads currently parked waiting on this loglet's durability bell.
+    #[inline]
+    #[must_use]
+    pub fn durable_waiter_count(&self) -> usize {
+        self.durable_bell.waiter_count()
     }
 
     fn lock_ordered(&self) -> Result<MutexGuard<'_, OrderedState>> {
@@ -876,6 +893,10 @@ impl LazyOrderLoglet {
                 ewma_update(&self.live_seal_bps, sample);
             }
         }
+        if close_for_reconfig {
+            self.sealed_at.store(frontier, Ordering::Release);
+            self.sealed.store(true, Ordering::Release);
+        }
         let _ = self.durable_bell.ring_all();
         Ok(LogPos(frontier))
     }
@@ -975,6 +996,10 @@ impl VirtualLog for LazyOrderLoglet {
             let epoch = self.durable_bell.epoch();
             if self.durable_total.load(Ordering::Acquire) >= want {
                 return Ok(LogPos(want));
+            }
+            if self.sealed.load(Ordering::Acquire) && want > self.sealed_at.load(Ordering::Acquire)
+            {
+                return Err(LimboError::ReadOnly);
             }
             if self.durable_bell.wait_until(epoch, deadline).is_none() {
                 return Err(LimboError::Busy);

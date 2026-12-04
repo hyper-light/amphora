@@ -49,7 +49,7 @@ use amphora_engine::storage::versioned::log_overlay::{
     KeyPartitionedMaterializer, MaterializeTarget, OverlayHit,
 };
 use amphora_engine::storage::versioned::resolver::{BatchVisibility, CommitBatchHeader, EventBell};
-use amphora_engine::storage::versioned::virtual_log::{LogPos, VirtualLog};
+use amphora_engine::storage::versioned::virtual_log::{LogPos, LogTicket, VirtualLog};
 use hyper_block::buf::Alignment;
 use hyper_block::sim::SimDevice;
 
@@ -813,4 +813,207 @@ fn phase8_lazy_log_durable_pos_read_durable_linearizability() {
     assert_eq!(log.durable_pos(), LogPos(total));
     let final_records = log.read_durable(LogPos(0)).unwrap();
     assert_eq!(final_records.len(), usize::try_from(total).unwrap());
+}
+
+fn make_lazy_loglet() -> Arc<LazyOrderLoglet> {
+    Arc::new(
+        LazyOrderLoglet::new(LazyLogConfig {
+            mode: LogOrderingMode::LazyOnRead,
+            shard_count: 4,
+            replicas_per_shard: 3,
+            memory_budget_bytes: 32 << 20,
+            target_seal_ns: 25_000_000,
+            initial_seal_bytes_per_sec: Some(16 << 20),
+        })
+        .unwrap(),
+    )
+}
+
+fn make_fastpath_loglet() -> Arc<FastPathLoglet> {
+    let clock = Arc::new(
+        SimulatedBoundedClock::new(1_700_000_000_000_000_000, 250_000, 5_000_000).unwrap(),
+    );
+    Arc::new(
+        FastPathLoglet::new(
+            FastPathConfig {
+                replica_count: 3,
+                local_replica: 1,
+                memory_budget_bytes: 32 << 20,
+                max_in_flight_proposals: 64,
+            },
+            clock,
+        )
+        .unwrap(),
+    )
+}
+
+/// P3 regression: a waiter parked on `SwappableVirtualLog::wait_durable_past` or `await_durable`
+/// across a `hot_swap` away from `LazyOrderLoglet` or `FastPathLoglet` must wake immediately when
+/// the successor commits (`< 50 ms` after durability, not stalling to the 3 s deadline).
+#[test]
+fn p3_hot_swap_from_lazy_and_fastpath_wakes_wait_durable_past_and_await_durable_immediately() {
+    type LogletFactory = fn() -> ReplicatedLoglet;
+    let scenarios: [(&str, LogletFactory, LogletFactory); 2] = [
+        (
+            "LazyOrder -> LazyOrder",
+            || ReplicatedLoglet::from(make_lazy_loglet()),
+            || ReplicatedLoglet::from(make_lazy_loglet()),
+        ),
+        (
+            "FastPath -> FastPath",
+            || ReplicatedLoglet::from(make_fastpath_loglet()),
+            || ReplicatedLoglet::from(make_fastpath_loglet()),
+        ),
+    ];
+
+    for (label, mk_first, mk_next) in scenarios {
+        // 1. Direct loglet seal wakes blocked `await_durable` with `Err(LimboError::ReadOnly)`.
+        {
+            let seg = mk_first();
+            let t1 = seg.append(b"one", 1).unwrap();
+            let p1 = seg
+                .await_durable(t1, Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(p1, LogPos(1));
+
+            let entered = Arc::new(Barrier::new(2));
+            let wait_seg = seg.clone();
+            let wait_entered = Arc::clone(&entered);
+            let waiter = std::thread::spawn(move || {
+                wait_entered.wait();
+                let started = Instant::now();
+                let res = wait_seg.await_durable(
+                    LogTicket::new(LogPos(2)),
+                    Instant::now() + Duration::from_secs(3),
+                );
+                (res, started.elapsed())
+            });
+            entered.wait();
+            let park_deadline = Instant::now() + Duration::from_secs(5);
+            while seg.durable_waiter_count() == 0 {
+                assert!(
+                    Instant::now() < park_deadline,
+                    "{label} direct seal waiter did not park on durable_bell"
+                );
+                std::thread::yield_now();
+            }
+
+            let seal_at = Instant::now();
+            assert_eq!(seg.seal_for_reconfig().unwrap(), LogPos(1));
+            let (res, elapsed) = waiter.join().unwrap();
+            let after_seal = seal_at.elapsed();
+            assert!(
+                matches!(res, Err(LimboError::ReadOnly)),
+                "{label} direct seal must wake await_durable(2) with ReadOnly, got {res:?} after {elapsed:?}"
+            );
+            assert!(
+                after_seal < Duration::from_millis(50),
+                "{label} direct seal wake took {after_seal:?} (>= 50 ms)"
+            );
+        }
+
+        // 2. `SwappableVirtualLog::wait_durable_past` follows hot_swap immediately.
+        {
+            let log = SwappableVirtualLog::new(mk_first(), 4).unwrap();
+            let t1 = log.append(b"one", 1).unwrap();
+            let p1 = log
+                .await_durable(t1, Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(p1, LogPos(1));
+
+            let entered = Arc::new(Barrier::new(2));
+            let waiter_log = log.clone();
+            let waiter_entered = Arc::clone(&entered);
+            let waiter = std::thread::spawn(move || {
+                waiter_entered.wait();
+                let started = Instant::now();
+                let res = waiter_log.wait_durable_past(p1, Instant::now() + Duration::from_secs(3));
+                (res, started.elapsed())
+            });
+            entered.wait();
+            let park_deadline = Instant::now() + Duration::from_secs(5);
+            while log.active_durable_waiter_count() == 0 {
+                assert!(
+                    Instant::now() < park_deadline,
+                    "{label} wait_durable_past waiter did not park on active durable_bell"
+                );
+                std::thread::yield_now();
+            }
+
+            let swap = log.hot_swap(mk_next()).unwrap();
+            assert_eq!(swap.sealed_at, LogPos(1));
+            assert_eq!(swap.next_base, LogPos(2));
+
+            let t2 = log.append(b"two", 2).unwrap();
+            let p2 = log
+                .await_durable(t2, Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            let durable_at = Instant::now();
+            assert_eq!(p2, LogPos(2));
+
+            let (res, elapsed) = waiter.join().unwrap();
+            let after_durable = durable_at.elapsed();
+            assert_eq!(
+                res.unwrap(),
+                LogPos(2),
+                "{label} wait_durable_past must follow hot_swap and return pos 2"
+            );
+            assert!(
+                after_durable < Duration::from_millis(50),
+                "{label} wait_durable_past woke {after_durable:?} after record 2 durable (total {elapsed:?})"
+            );
+        }
+
+        // 3. `SwappableVirtualLog::await_durable` follows hot_swap seamlessly for future global pos.
+        {
+            let log = SwappableVirtualLog::new(mk_first(), 4).unwrap();
+            let t1 = log.append(b"one", 1).unwrap();
+            let p1 = log
+                .await_durable(t1, Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(p1, LogPos(1));
+
+            let entered = Arc::new(Barrier::new(2));
+            let waiter_log = log.clone();
+            let waiter_entered = Arc::clone(&entered);
+            let waiter = std::thread::spawn(move || {
+                waiter_entered.wait();
+                let started = Instant::now();
+                let res = waiter_log.await_durable(
+                    LogTicket::new(LogPos(2)),
+                    Instant::now() + Duration::from_secs(3),
+                );
+                (res, started.elapsed())
+            });
+            entered.wait();
+            let park_deadline = Instant::now() + Duration::from_secs(5);
+            while log.active_durable_waiter_count() == 0 {
+                assert!(
+                    Instant::now() < park_deadline,
+                    "{label} await_durable waiter did not park on active durable_bell"
+                );
+                std::thread::yield_now();
+            }
+
+            let _ = log.hot_swap(mk_next()).unwrap();
+            let t2 = log.append(b"two", 2).unwrap();
+            let p2 = log
+                .await_durable(t2, Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            let durable_at = Instant::now();
+            assert_eq!(p2, LogPos(2));
+
+            let (res, elapsed) = waiter.join().unwrap();
+            let after_durable = durable_at.elapsed();
+            assert_eq!(
+                res.unwrap(),
+                LogPos(2),
+                "{label} await_durable must follow hot_swap and return pos 2"
+            );
+            assert!(
+                after_durable < Duration::from_millis(50),
+                "{label} await_durable woke {after_durable:?} after record 2 durable (total {elapsed:?})"
+            );
+        }
+    }
 }

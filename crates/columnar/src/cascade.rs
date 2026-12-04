@@ -134,6 +134,11 @@ pub enum Node {
     },
 }
 
+/// Maximum nodes any cascade [`Tree`] can contain: derived from the 3 two-child branching schemes
+/// (`Rle`, `Dict`, `Decimal`), each usable at most once along any root-to-leaf path (`1 + 2 + 4 +
+/// 8 = 15`; `Double -> Decimal -> 2 * Int(Rle/Dict -> Dict/Rle -> leaves)`).
+pub const MAX_TREE_NODES: usize = (1usize << 4) - 1;
+
 /// An encoded column's nodes; the first is the column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tree {
@@ -198,7 +203,9 @@ impl Tree {
 
     /// Decodes every node, last to first, and returns the column's values.
     pub fn decode(&self) -> Result<Values, CodecError> {
-        let mut done: Vec<Option<Data>> = Vec::with_capacity(self.nodes.len());
+        let mut done: Vec<Option<Data>> = Vec::new();
+        done.try_reserve_exact(self.nodes.len())
+            .map_err(|_| CodecError::Overflow)?;
         done.resize_with(self.nodes.len(), || None);
         for (at, node) in self.nodes.iter().enumerate().rev() {
             let data = decode_node(at, node, &mut done)?;
@@ -262,7 +269,9 @@ fn expand<T: Copy>(values: &[T], lengths: &[u64], len: usize) -> Result<Vec<T>, 
             "run lengths do not add up to the column",
         ));
     }
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| CodecError::Overflow)?;
     for (&v, &l) in values.iter().zip(lengths) {
         out.extend(std::iter::repeat_n(
             v,
@@ -274,23 +283,18 @@ fn expand<T: Copy>(values: &[T], lengths: &[u64], len: usize) -> Result<Vec<T>, 
 
 /// Each code looked up in `dict`; a code past its end refuses the whole lookup.
 fn lookup<T: Copy + Default>(dict: &[T], codes: &[u64]) -> Result<Vec<T>, CodecError> {
-    let mut bad = false;
-    let out = codes
-        .iter()
-        .map(
-            |&c| match usize::try_from(c).ok().and_then(|c| dict.get(c)) {
-                Some(&v) => v,
-                None => {
-                    bad = true;
-                    T::default()
-                }
-            },
-        )
-        .collect();
-    if bad {
-        return Err(CodecError::Corrupt(
-            "a dictionary code past the dictionary's end",
-        ));
+    let mut out = Vec::new();
+    out.try_reserve_exact(codes.len())
+        .map_err(|_| CodecError::Overflow)?;
+    for &c in codes {
+        let v = usize::try_from(c)
+            .ok()
+            .and_then(|c| dict.get(c))
+            .copied()
+            .ok_or(CodecError::Corrupt(
+                "a dictionary code past the dictionary's end",
+            ))?;
+        out.push(v);
     }
     Ok(out)
 }
@@ -304,7 +308,13 @@ const POW10: [f64; 23] = [
 fn decode_node(at: usize, node: &Node, done: &mut [Option<Data>]) -> Result<Data, CodecError> {
     Ok(match node {
         Node::IntRaw(v) => Data::Int(v.clone()),
-        Node::IntOne { value, len } => Data::Int(vec![*value; *len]),
+        Node::IntOne { value, len } => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(*len)
+                .map_err(|_| CodecError::Overflow)?;
+            out.resize(*len, *value);
+            Data::Int(out)
+        }
         Node::IntPacked(p) => {
             let mut out = Vec::new();
             pack::unpack(p, &mut out)?;
@@ -331,7 +341,13 @@ fn decode_node(at: usize, node: &Node, done: &mut [Option<Data>]) -> Result<Data
             Data::Int(lookup(&dict, &codes)?)
         }
         Node::DblRaw(v) => Data::Dbl(v.clone()),
-        Node::DblOne { value, len } => Data::Dbl(vec![*value; *len]),
+        Node::DblOne { value, len } => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(*len)
+                .map_err(|_| CodecError::Overflow)?;
+            out.resize(*len, *value);
+            Data::Dbl(out)
+        }
         Node::DblRle {
             len,
             values,
@@ -358,22 +374,15 @@ fn decode_node(at: usize, node: &Node, done: &mut [Option<Data>]) -> Result<Data
                     "decimal digits and exponents differ in number",
                 ));
             }
-            let mut bad = false;
-            let mut out: Vec<f64> = digits
-                .iter()
-                .zip(&exponents)
-                .map(
-                    |(&d, &e)| match usize::try_from(e).ok().and_then(|e| POW10.get(e)) {
-                        Some(p) => (d.cast_signed() as f64) / p,
-                        None => {
-                            bad = true;
-                            0.0
-                        }
-                    },
-                )
-                .collect();
-            if bad {
-                return Err(CodecError::Corrupt("a decimal exponent past 22"));
+            let mut out: Vec<f64> = Vec::new();
+            out.try_reserve_exact(digits.len())
+                .map_err(|_| CodecError::Overflow)?;
+            for (&d, &e) in digits.iter().zip(&exponents) {
+                let p = usize::try_from(e)
+                    .ok()
+                    .and_then(|e| POW10.get(e))
+                    .ok_or(CodecError::Corrupt("a decimal exponent past 22"))?;
+                out.push((d.cast_signed() as f64) / p);
             }
             for &(i, v) in patches {
                 *out.get_mut(i)
@@ -383,7 +392,11 @@ fn decode_node(at: usize, node: &Node, done: &mut [Option<Data>]) -> Result<Data
         }
         Node::StrRaw { bytes, lengths } => {
             let lengths = take_int(done, at, *lengths)?;
-            let mut offsets = Vec::with_capacity(lengths.len().saturating_add(1));
+            let offset_count = lengths.len().checked_add(1).ok_or(CodecError::Overflow)?;
+            let mut offsets = Vec::new();
+            offsets
+                .try_reserve_exact(offset_count)
+                .map_err(|_| CodecError::Overflow)?;
             offsets.push(0usize);
             let mut end = 0usize;
             for l in lengths {
@@ -404,10 +417,17 @@ fn decode_node(at: usize, node: &Node, done: &mut [Option<Data>]) -> Result<Data
             })
         }
         Node::StrOne { value, len } => {
-            let mut s = Strings {
-                bytes: Vec::with_capacity(value.len().saturating_mul(*len)),
-                offsets: Vec::with_capacity(len.saturating_add(1)),
-            };
+            let total_bytes = value.len().checked_mul(*len).ok_or(CodecError::Overflow)?;
+            let total_offsets = len.checked_add(1).ok_or(CodecError::Overflow)?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(total_bytes)
+                .map_err(|_| CodecError::Overflow)?;
+            let mut offsets = Vec::new();
+            offsets
+                .try_reserve_exact(total_offsets)
+                .map_err(|_| CodecError::Overflow)?;
+            let mut s = Strings { bytes, offsets };
             s.offsets.push(0);
             for _ in 0..*len {
                 s.push(value);
@@ -417,10 +437,25 @@ fn decode_node(at: usize, node: &Node, done: &mut [Option<Data>]) -> Result<Data
         Node::StrDict { dict, codes } => {
             let codes = take_int(done, at, *codes)?;
             let dict = take_str(done, at, *dict)?;
-            let mut s = Strings {
-                bytes: Vec::new(),
-                offsets: Vec::with_capacity(codes.len().saturating_add(1)),
-            };
+            let offset_count = codes.len().checked_add(1).ok_or(CodecError::Overflow)?;
+            let mut total_bytes = 0usize;
+            for &c in &codes {
+                let entry = usize::try_from(c).ok().and_then(|c| dict.get(c)).ok_or(
+                    CodecError::Corrupt("a dictionary code past the dictionary's end"),
+                )?;
+                total_bytes = total_bytes
+                    .checked_add(entry.len())
+                    .ok_or(CodecError::Overflow)?;
+            }
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(total_bytes)
+                .map_err(|_| CodecError::Overflow)?;
+            let mut offsets = Vec::new();
+            offsets
+                .try_reserve_exact(offset_count)
+                .map_err(|_| CodecError::Overflow)?;
+            let mut s = Strings { bytes, offsets };
             s.offsets.push(0);
             for c in codes {
                 let entry = usize::try_from(c).ok().and_then(|c| dict.get(c)).ok_or(

@@ -386,3 +386,84 @@ fn t_cs_3_1_corrupt_encodings_refused() {
     assert!(wide.decode().is_err());
     let _ = short.decode();
 }
+
+/// Hostile `IntOne` / `DblOne` / `StrOne` / `IntRle` / `DblRle` overflow lengths return typed
+/// `Err(CodecError::Overflow)` instead of panicking on allocation (CLAUDE.md §1, §3).
+#[test]
+fn t_cs_3_1_hostile_node_lengths_return_overflow_never_panic() {
+    let huge = 1usize << 61;
+    let cases = [
+        (
+            "IntOne",
+            Tree {
+                nodes: vec![Node::IntOne {
+                    value: 42,
+                    len: huge,
+                }],
+            },
+        ),
+        (
+            "DblOne",
+            Tree {
+                nodes: vec![Node::DblOne {
+                    value: 1.5,
+                    len: huge,
+                }],
+            },
+        ),
+        (
+            "StrOne huge len",
+            Tree {
+                nodes: vec![Node::StrOne {
+                    value: b"abc".to_vec(),
+                    len: huge,
+                }],
+            },
+        ),
+        (
+            "StrOne byte mul overflow",
+            Tree {
+                nodes: vec![Node::StrOne {
+                    value: b"abcd".to_vec(),
+                    len: usize::MAX,
+                }],
+            },
+        ),
+        (
+            "IntRle huge len",
+            Tree {
+                nodes: vec![
+                    Node::IntRle {
+                        len: huge,
+                        values: 1,
+                        lengths: 2,
+                    },
+                    Node::IntRaw(vec![7]),
+                    Node::IntRaw(vec![huge as u64]),
+                ],
+            },
+        ),
+        (
+            "DblRle huge len",
+            Tree {
+                nodes: vec![
+                    Node::DblRle {
+                        len: huge,
+                        values: 1,
+                        lengths: 2,
+                    },
+                    Node::DblRaw(vec![3.25]),
+                    Node::IntRaw(vec![huge as u64]),
+                ],
+            },
+        ),
+    ];
+
+    for (name, tree) in cases {
+        assert_eq!(
+            tree.decode(),
+            Err(CodecError::Overflow),
+            "{name} must return typed Overflow without panicking"
+        );
+    }
+}

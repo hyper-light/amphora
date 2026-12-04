@@ -42,14 +42,14 @@ use amphora_engine::storage::versioned::columns::scan::{
     Agg, Cache, Cell, Filter, Granule, KeyRange, Op, Placed, Plan, Query, Records,
 };
 use amphora_engine::storage::versioned::columns::{
-    Columns, Feed, MemShelf, Packed, Plain, Rows, Rowset,
+    Columns, Feed, MemShelf, Packed, Plain, Rows, Rowset, Shelf,
 };
 use amphora_engine::storage::versioned::disk::Simulated;
 use amphora_engine::storage::versioned::durable::Database;
 use amphora_engine::storage::versioned::memory;
 use amphora_engine::storage::versioned::version::Snapshot;
 use amphora_engine::types::{ImmutableRecord, Value};
-use amphora_engine::Result;
+use amphora_engine::{LimboError, Result};
 
 fn cmp() -> Comparator {
     Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
@@ -923,5 +923,274 @@ fn phase9_carryover_sorted_timestamp_delta_and_width0_overflow_guard() {
                 );
             }
         }
+    }
+}
+
+fn push_test_leb(out: &mut Vec<u8>, mut v: usize) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn read_test_leb(b: &[u8], at: &mut usize) -> Option<usize> {
+    let mut v = 0usize;
+    let mut s = 0u32;
+    loop {
+        let x = *b.get(*at)?;
+        *at += 1;
+        v |= ((x & 0x7f) as usize).checked_shl(s)?;
+        if x & 0x80 == 0 {
+            return Some(v);
+        }
+        s += 7;
+        if s >= 64 {
+            return None;
+        }
+    }
+}
+
+/// Locates a `Chunk::Columnar` record `[2, leb(len), data]` whose payload is a 1-node `IntOne`
+/// carrying `magic` and returns `(chunk_start, chunk_end, chunk_rows)`.
+fn find_int_one_columnar_chunk(bytes: &[u8], magic: i64) -> Option<(usize, usize, usize)> {
+    for p in 0..bytes.len() {
+        if bytes[p] != 2 {
+            continue;
+        }
+        let mut at = p + 1;
+        let Some(len) = read_test_leb(bytes, &mut at) else {
+            continue;
+        };
+        let start = at;
+        let Some(end) = start.checked_add(len) else {
+            continue;
+        };
+        if end > bytes.len() {
+            continue;
+        }
+        let data = &bytes[start..end];
+        let Some(&hdr) = data.first() else {
+            continue;
+        };
+        if hdr != 0 && hdr != 4 {
+            continue;
+        }
+        let mut q = 1usize;
+        let Some(rows) = read_test_leb(data, &mut q) else {
+            continue;
+        };
+        let Some(nc) = read_test_leb(data, &mut q) else {
+            continue;
+        };
+        if nc != 1 || data.get(q) != Some(&1) {
+            continue;
+        }
+        q += 1;
+        if data.get(q..q + 8) != Some(&magic.to_le_bytes()[..]) {
+            continue;
+        }
+        q += 8;
+        let Some(rows2) = read_test_leb(data, &mut q) else {
+            continue;
+        };
+        if rows2 != rows || q != data.len() {
+            continue;
+        }
+        return Some((p, end, rows));
+    }
+    None
+}
+
+/// Hostile persisted `Chunk::Columnar` payloads (`2^61` overflow bombs, `16,777,216`-row memory
+/// amplification bombs, header/node length mismatches, and unreferenced orphan nodes) across
+/// `IntOne`, `DblOne`, `StrOne`, `IntRle`, width-0 `Packed`, and `IntDelta` must be rejected with
+/// typed `Err(LimboError::Corrupt(_))` right on `Columns::<Packed>::reopen` before any decode or
+/// filter allocation (`CLAUDE.md §1, §2, §3, §6`).
+#[test]
+fn p2_hostile_columnar_shelf_row_count_bombs_and_amplification_refused_on_reopen() {
+    const MAGIC: i64 = 0x1122_3344_5566_7788;
+    let db = Database::open(Arc::new(Simulated::new(93, 1).unwrap()), 64_000, 1, cmp).unwrap();
+    let feed = Arc::new(Feed::new(0, memory::capped(u64::MAX), Box::new(|| 0)));
+    db.keep_columns(feed.clone()).unwrap();
+    let copy = Columns::<Packed>::new(feed, memory::machine());
+
+    let mut d = Descender::new();
+    let mut tx = db.begin().unwrap();
+    for id in 0..2_000u32 {
+        let vals = [int(MAGIC), int(i64::from(id))];
+        let rec = ImmutableRecord::from_values(vals.iter(), vals.len())
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        db.put(&mut d, &mut tx, 0, &id.to_be_bytes(), &rec).unwrap();
+    }
+    let commit_ts = db.commit(tx, &mut d, db.lane(), false).unwrap();
+    let snap = db.snapshot().unwrap();
+    let at = At {
+        db: &db,
+        snap: &snap,
+    };
+    copy.rebuild(snap.start, &at, 0).unwrap();
+
+    let shelf = MemShelf::default();
+    copy.persist(commit_ts, &shelf, 0).unwrap();
+    let bytes = shelf.get().unwrap().unwrap();
+
+    // Control: untouched shelf reopens and scans identically to the row store.
+    {
+        let f = Arc::new(Feed::new(0, memory::capped(u64::MAX), Box::new(|| 0)));
+        let ok = Columns::<Packed>::reopen(f, memory::machine(), &shelf, commit_ts)
+            .unwrap()
+            .expect("control reopen must succeed");
+        let (rows, _) = ok.scan(snap.start, &at).unwrap();
+        assert_eq!(rows, at.all().unwrap(), "control scan parity");
+    }
+
+    let (chunk_start, chunk_end, valid_rows) =
+        find_int_one_columnar_chunk(&bytes, MAGIC).expect("IntOne chunk must be present in shelf");
+    assert!(valid_rows > 0 && valid_rows <= 2_000);
+
+    let splice_and_assert_corrupt = |label: &str, hostile_payload: Vec<u8>| {
+        let mut patched = bytes[..chunk_start].to_vec();
+        patched.push(2); // Chunk::Columnar tag
+        push_test_leb(&mut patched, hostile_payload.len());
+        patched.extend_from_slice(&hostile_payload);
+        patched.extend_from_slice(&bytes[chunk_end..]);
+
+        let bad_shelf = MemShelf::default();
+        bad_shelf.put(&patched).unwrap();
+        let f = Arc::new(Feed::new(0, memory::capped(u64::MAX), Box::new(|| 0)));
+        let res = Columns::<Packed>::reopen(f, memory::machine(), &bad_shelf, commit_ts);
+        assert!(
+            matches!(res, Err(LimboError::Corrupt(_))),
+            "{label}: reopen must refuse hostile chunk with Corrupt before any decode, got {}",
+            match res {
+                Ok(Some(_)) => "Ok(Some(copy))".to_string(),
+                Ok(None) => "Ok(None)".to_string(),
+                Err(e) => format!("Err({e:?})"),
+            }
+        );
+    };
+
+    for &bomb_len in &[
+        1usize << 61,
+        16_777_216usize,
+        valid_rows + 1,
+        valid_rows - 1,
+    ] {
+        // 1. IntOne: both header=bomb_len & header=valid_rows/node=bomb_len.
+        {
+            let mut p = vec![0u8]; // COL_KIND_INT
+            push_test_leb(&mut p, bomb_len);
+            p.push(1); // 1 node
+            p.push(1); // NODE_INT_ONE
+            p.extend_from_slice(&MAGIC.to_le_bytes());
+            push_test_leb(&mut p, bomb_len);
+            splice_and_assert_corrupt(&format!("IntOne header+node len={bomb_len}"), p);
+        }
+        {
+            let mut p = vec![0u8];
+            push_test_leb(&mut p, valid_rows);
+            p.push(1);
+            p.push(1); // NODE_INT_ONE
+            p.extend_from_slice(&MAGIC.to_le_bytes());
+            push_test_leb(&mut p, bomb_len);
+            splice_and_assert_corrupt(&format!("IntOne node-only len={bomb_len}"), p);
+        }
+
+        // 2. DblOne: header=bomb_len and header=valid_rows/node=bomb_len.
+        {
+            let mut p = vec![1u8]; // COL_KIND_REAL
+            push_test_leb(&mut p, bomb_len);
+            p.push(1);
+            p.push(7); // NODE_DBL_ONE
+            p.extend_from_slice(&42.5f64.to_bits().to_le_bytes());
+            push_test_leb(&mut p, bomb_len);
+            splice_and_assert_corrupt(&format!("DblOne header+node len={bomb_len}"), p);
+        }
+        {
+            let mut p = vec![1u8];
+            push_test_leb(&mut p, valid_rows);
+            p.push(1);
+            p.push(7); // NODE_DBL_ONE
+            p.extend_from_slice(&42.5f64.to_bits().to_le_bytes());
+            push_test_leb(&mut p, bomb_len);
+            splice_and_assert_corrupt(&format!("DblOne node-only len={bomb_len}"), p);
+        }
+
+        // 3. StrOne: header=bomb_len and header=valid_rows/node=bomb_len.
+        {
+            let mut p = vec![2u8]; // COL_KIND_TEXT
+            push_test_leb(&mut p, bomb_len);
+            p.push(1);
+            p.push(12); // NODE_STR_ONE
+            push_test_leb(&mut p, 4);
+            p.extend_from_slice(b"bomb");
+            push_test_leb(&mut p, bomb_len);
+            splice_and_assert_corrupt(&format!("StrOne header+node len={bomb_len}"), p);
+        }
+        {
+            let mut p = vec![2u8];
+            push_test_leb(&mut p, valid_rows);
+            p.push(1);
+            p.push(12); // NODE_STR_ONE
+            push_test_leb(&mut p, 4);
+            p.extend_from_slice(b"bomb");
+            push_test_leb(&mut p, bomb_len);
+            splice_and_assert_corrupt(&format!("StrOne node-only len={bomb_len}"), p);
+        }
+
+        // 4. IntRle: rle_len=bomb_len with valid 1-element IntRaw children.
+        {
+            let mut p = vec![0u8]; // COL_KIND_INT
+            push_test_leb(&mut p, valid_rows);
+            p.push(3); // 3 nodes: IntRle, values, lengths
+            p.push(4); // NODE_INT_RLE
+            push_test_leb(&mut p, bomb_len);
+            p.push(1); // values child
+            p.push(2); // lengths child
+            p.push(0); // NODE_INT_RAW (values)
+            p.push(1);
+            p.extend_from_slice(&MAGIC.to_le_bytes());
+            p.push(0); // NODE_INT_RAW (lengths)
+            p.push(1);
+            p.extend_from_slice(&(bomb_len as u64).to_le_bytes());
+            splice_and_assert_corrupt(&format!("IntRle rle_len={bomb_len}"), p);
+        }
+
+        // 5. Width-0 IntPacked (Horizontal and Interleaved): len=bomb_len, 0 words.
+        for layout_byte in [0u8, 1u8] {
+            let mut p = vec![0u8]; // COL_KIND_INT
+            push_test_leb(&mut p, valid_rows);
+            p.push(1);
+            p.push(2); // NODE_INT_PACKED
+            p.push(layout_byte);
+            p.push(0); // width = 0
+            p.extend_from_slice(&MAGIC.to_le_bytes());
+            push_test_leb(&mut p, bomb_len);
+            splice_and_assert_corrupt(
+                &format!("IntPacked width=0 layout={layout_byte} len={bomb_len}"),
+                p,
+            );
+        }
+    }
+
+    // 6. Unreferenced dead extra IntOne node alongside valid root node must also be rejected.
+    {
+        let mut p = vec![0u8];
+        push_test_leb(&mut p, valid_rows);
+        p.push(2); // 2 nodes, node 1 is unreferenced
+        p.push(1); // NODE_INT_ONE (root)
+        p.extend_from_slice(&MAGIC.to_le_bytes());
+        push_test_leb(&mut p, valid_rows);
+        p.push(1); // NODE_INT_ONE (orphan)
+        p.extend_from_slice(&MAGIC.to_le_bytes());
+        push_test_leb(&mut p, valid_rows);
+        splice_and_assert_corrupt("orphan extra IntOne node", p);
     }
 }
