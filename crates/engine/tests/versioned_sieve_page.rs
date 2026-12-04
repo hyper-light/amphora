@@ -275,6 +275,80 @@ fn policy_switch_is_reversible_and_keeps_residents() {
     assert!(matches!(ring.evict(&frames), Err(LimboError::Busy)));
 }
 
+/// Four reader threads touch, pin and unpin frames while one evictor scans and re-admits: a
+/// frame a scan evicts is never one a reader holds, it refuses pins until a page is admitted into
+/// it, and every scan stays within its step bound.
+#[test]
+fn concurrent_readers_never_hold_an_evicted_frame() {
+    use std::sync::atomic::{AtomicU32, Ordering as Mem};
+    /// Stops the readers however the evictor ends, so a failed assertion fails the test instead
+    /// of leaving the scope waiting on readers that never stop.
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Mem::Relaxed);
+        }
+    }
+    const N: u32 = 64;
+    for policy in [EvictionPolicy::Sieve, EvictionPolicy::S3Fifo] {
+        let frames = FrameTable::new(N).unwrap();
+        let holders: Vec<AtomicU32> = (0..N).map(|_| AtomicU32::new(0)).collect();
+        let stop = AtomicBool::new(false);
+        let mut ring = EvictionRing::new(policy, N).unwrap();
+        for f in 0..N {
+            ring.admit(&frames, f, u64::from(f)).unwrap();
+        }
+        std::thread::scope(|s| {
+            let readers: Vec<_> = (0..4u64)
+                .map(|t| {
+                    let (frames, holders, stop) = (&frames, &holders, &stop);
+                    s.spawn(move || {
+                        let mut rng = Rng(0xC0C0 + t);
+                        let mut held = 0u64;
+                        while !stop.load(Mem::Relaxed) {
+                            let f = rng.below(u64::from(N)) as u32;
+                            frames.touch(f).unwrap();
+                            if let Ok(pin) = frames.pin(f) {
+                                holders[f as usize].fetch_add(1, Mem::SeqCst);
+                                held += 1;
+                                std::hint::spin_loop();
+                                holders[f as usize].fetch_sub(1, Mem::SeqCst);
+                                drop(pin);
+                            }
+                        }
+                        held
+                    })
+                })
+                .collect();
+            let stopper = StopOnDrop(&stop);
+            let mut page = u64::from(N);
+            let mut evictions = 0u64;
+            for _ in 0..20_000 {
+                match ring.evict(&frames) {
+                    Ok(EvictDecision::Evict { frame_idx }) => {
+                        assert_eq!(holders[frame_idx as usize].load(Mem::SeqCst), 0);
+                        assert!(matches!(frames.pin(frame_idx), Err(LimboError::Busy)));
+                        ring.admit(&frames, frame_idx, page).unwrap();
+                        page += 1;
+                        evictions += 1;
+                    }
+                    Ok(other) => panic!("no frame here is dirty: {other:?}"),
+                    Err(LimboError::Busy) => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            drop(stopper);
+            let held: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+            assert!(
+                evictions > 0 && held > 0,
+                "{policy:?}: {evictions} evictions, {held} pins"
+            );
+        });
+        assert_eq!(ring.resident(), N);
+        assert!(ring.stats().max_scan_steps <= 2 * u64::from(N));
+    }
+}
+
 /// A pool of frames under one policy, driven one access at a time.
 struct Pool {
     frames: FrameTable,
