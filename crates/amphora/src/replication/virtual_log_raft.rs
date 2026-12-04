@@ -1866,7 +1866,10 @@ impl SwappableVirtualLog {
         if let Some(seg_idx) = ticket.bound_segment() {
             let local = ticket.local_pos();
             if local == 0 {
-                return Ok(false);
+                return Err(LimboError::InvalidArgument(format!(
+                    "swappable log: segment-bound ticket at global {} has local position 0",
+                    global.0
+                )));
             }
             let seg = self.bound_segment(seg_idx, local, global)?;
             if seg.sealed.load(Ordering::Acquire)
@@ -1967,7 +1970,11 @@ impl VirtualLog for SwappableVirtualLog {
                 Ok(_) => return Ok(global),
                 Err(LimboError::ReadOnly) => {
                     let st = self.wait_until_not_swapping(self.lock_reconfig()?, deadline)?;
-                    if st.lifecycle == SwapLifecycle::Open && st.active > idx {
+                    if st.lifecycle == SwapLifecycle::Open
+                        && st.active > idx
+                        && (!seg.sealed.load(Ordering::Acquire)
+                            || global.0 > seg.sealed_end.load(Ordering::Acquire))
+                    {
                         continue;
                     }
                     return Err(LimboError::ReadOnly);
@@ -3300,5 +3307,29 @@ mod tests {
             Err(LimboError::ReadOnly)
         ));
         assert!(swappable.refused(seg1_tickets[2]).unwrap());
+
+        // An unbound ticket pointing to a refused position inside a sealed segment must return
+        // `ReadOnly` immediately rather than spinning past its deadline.
+        let short_deadline = Instant::now() + Duration::from_millis(500);
+        assert!(matches!(
+            swappable.await_durable(LogTicket::new(LogPos(5)), short_deadline),
+            Err(LimboError::ReadOnly)
+        ));
+        // Malformed segment-bound tickets with local == 0 fail closed in both await_durable and
+        // refused.
+        let bad_local0 = LogTicket::for_segment(1, 0, 99);
+        let bad_seg99 = LogTicket::for_segment(99, 0, 5);
+        assert!(matches!(
+            swappable.await_durable(bad_local0, short_deadline),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            swappable.refused(bad_local0),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            swappable.refused(bad_seg99),
+            Err(LimboError::InvalidArgument(_))
+        ));
     }
 }

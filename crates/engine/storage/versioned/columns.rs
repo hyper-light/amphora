@@ -1683,7 +1683,7 @@ fn eval_encoded_int_filter(
             packed.base = 0;
             if packed.layout == ColLayout::Interleaved {
                 match col_pack::packed_range_match(packed, filter_op)
-                    .map_err(|_| corrupt("fastlanes packed range check failed"))?
+                    .map_err(|e| corrupt(&format!("fastlanes packed range check failed: {e}")))?
                 {
                     ColRangeMatch::None => {
                         out_mask
@@ -1697,7 +1697,9 @@ fn eval_encoded_int_filter(
                     ColRangeMatch::Partial => {
                         let _ =
                             col_pack::filter_interleaved_bitmask(packed, filter_op, bitmask_buf)
-                                .map_err(|_| corrupt("fastlanes fused bitmask filter failed"))?;
+                                .map_err(|e| {
+                                    corrupt(&format!("fastlanes fused bitmask filter failed: {e}"))
+                                })?;
                         out_mask
                             .try_reserve(packed.len)
                             .map_err(|_| LimboError::OutOfMemory)?;
