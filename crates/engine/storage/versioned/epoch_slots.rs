@@ -1,0 +1,1563 @@
+//! Lockless epoch-pinned [`TreeTable`], 128-byte cache-line-isolated [`WorkerSlot`] watermarks,
+//! and lock-free bounded [`TxnStatusTable`] (`docs/CONCURRENCY_DESIGN.md`, Phase 1 Item 1.1).
+//!
+//! # Memory-Ordering Contract (`EpochGuard::enter` vs `WorkerTable::gc_snapshot`)
+//!
+//! `WorkerTable::gc_snapshot` MUST load `visible` and `global_epoch` and issue
+//! [`asymmetric_gc_barrier`] **BEFORE** scanning any [`WorkerSlot`]. Conversely,
+//! [`EpochGuard::enter`] publishes the initial `(epoch, snap_ts)` into the worker's private cache
+//! line, issues `fence(SeqCst)`, and then reads the final `(epoch, snap_ts)` from
+//! `(global_epoch, visible)`:
+//!
+//! - If GC's `SeqCst` barrier precedes `enter`'s `SeqCst` fence in the total `SeqCst` order, GC's
+//!   `visible` / `global_epoch` loads precede `enter`'s post-fence loads, so
+//!   `gc.visible <= guard.snap_ts` and `gc.global_epoch <= guard.epoch`.
+//! - If `enter`'s `SeqCst` fence precedes GC's `SeqCst` barrier, `enter`'s pre-fence stores to
+//!   `(slot.epoch, slot.snap_ts)` are observed by GC's post-barrier scan (or a later monotonic
+//!   refinement `<= guard`'s returned values), so `gc.low_watermark <= guard.snap_ts` and
+//!   `gc.min_active_epoch <= guard.epoch`.
+//!
+//! In every interleaving, GC can never compute a watermark higher than any live [`EpochGuard`]'s
+//! snapshot timestamp or reclamation epoch.
+
+use crate::error::LimboError;
+use crate::sync::atomic::{self, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use crate::sync::{Mutex, OnceLock};
+use crate::Result;
+use std::marker::PhantomData;
+
+/// Sentinel stored in [`WorkerSlot`] timestamp fields when no snapshot is pinned.
+/// Valid snapshot timestamps lie strictly in `0..TS_UNPINNED`.
+pub const TS_UNPINNED: u64 = u64::MAX;
+
+/// Sentinel stored in [`WorkerSlot`] epoch fields and uninitialized drop/retire epochs.
+/// Valid reclamation epochs lie strictly in `0..EPOCH_UNPINNED`.
+pub const EPOCH_UNPINNED: u64 = u64::MAX;
+
+/// Status word in [`TxnStatusTable`] encoding an in-flight transaction.
+pub const STATUS_OPEN: u64 = 0;
+
+/// Status word in [`TxnStatusTable`] encoding an unallocated slot (`TxnStatus::Unknown`).
+/// Valid commit timestamps lie strictly in `1..STATUS_EMPTY`.
+pub const STATUS_EMPTY: u64 = u64::MAX.saturating_sub(1);
+
+/// Status word in [`TxnStatusTable`] encoding an aborted transaction.
+pub const STATUS_ABORTED: u64 = u64::MAX;
+
+/// Number of power-of-two segment buckets in [`TreeTable`], matching `u64::BITS` (64).
+const TREE_BUCKETS: usize = 64;
+
+const TREE_EMPTY: u8 = 0;
+const TREE_INITIALIZING: u8 = 1;
+const TREE_LIVE: u8 = 2;
+const TREE_DROPPING: u8 = 3;
+const TREE_DROPPED: u8 = 4;
+const TREE_RECLAIMED: u8 = 5;
+
+/// High bit set in `StatusSlab::slab_id` when a ring slot is unmapped and waiting exclusively
+/// for generation `slab_id & !SLAB_FREE_BIT`, preventing ABA and out-of-order slab stealing.
+const SLAB_FREE_BIT: u64 = 1u64 << 63;
+const SLAB_RECYCLING: u64 = u64::MAX;
+
+const PHASE_ACTIVE: u8 = 0;
+const PHASE_SEALING: u8 = 1;
+const PHASE_RETIRED: u8 = 2;
+const PHASE_RECYCLING: u8 = 3;
+
+/// Active memory-barrier strategy used by [`asymmetric_gc_barrier`].
+///
+/// All five supported targets (macOS arm64, Linux amd64/arm64, Windows amd64/arm64) currently use
+/// [`GcBarrierKind::PortableSeqCst`] in 100% safe Rust (`CLAUDE.md §12`), pairing symmetrically
+/// with [`EpochGuard::enter`]'s `SeqCst` fence. Kernel asymmetric barriers (`membarrier` on Linux
+/// and `FlushProcessWriteBuffers` on Windows) plug into [`asymmetric_gc_barrier`] behind `cfg`
+/// once the OS seam is added to `CLAUDE.md §12`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcBarrierKind {
+    /// Portable `atomic::fence(Ordering::SeqCst)` pairing with `EpochGuard::enter`.
+    PortableSeqCst,
+}
+
+/// Reports the barrier strategy active on this platform.
+#[must_use]
+pub const fn gc_barrier_kind() -> GcBarrierKind {
+    GcBarrierKind::PortableSeqCst
+}
+
+/// Named OS asymmetric-barrier seam invoked by [`WorkerTable::gc_snapshot`] immediately after
+/// loading `visible` and `global_epoch` and strictly before scanning any [`WorkerSlot`].
+///
+/// Platform dispatch seam for Linux `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)`, Windows
+/// `FlushProcessWriteBuffers`, and macOS arm64 / portable `fence(SeqCst)`. Currently executes the
+/// 100% safe-Rust `SeqCst` hardware fence on every target (`CLAUDE.md §12`).
+#[inline]
+pub fn asymmetric_gc_barrier() {
+    #[cfg(target_os = "linux")]
+    {
+        atomic::fence(Ordering::SeqCst);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        atomic::fence(Ordering::SeqCst);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        atomic::fence(Ordering::SeqCst);
+    }
+}
+
+/// Cache-line-isolated per-worker watermark and reclamation state.
+///
+/// Aligned to 128 bytes to prevent false sharing across both 128 B Apple Silicon L1/L2 cache
+/// lines and 64 B x86_64 adjacent-line spatial prefetcher pairs (`docs/CONCURRENCY_DESIGN.md §0`).
+#[repr(align(128))]
+pub struct WorkerSlot {
+    /// Active primary snapshot timestamp, or [`TS_UNPINNED`] when idle.
+    snap_ts: AtomicU64,
+    /// Optional secondary snapshot timestamp for PostgreSQL EvalPlanQual (`Clock::follow`),
+    /// or [`TS_UNPINNED`] when inactive.
+    epq_snap_ts: AtomicU64,
+    /// Active reclamation epoch, or [`EPOCH_UNPINNED`] when unpinned.
+    epoch: AtomicU64,
+    /// Lock-free active writer generation/bitset (0 = not writing).
+    writing_gen: AtomicU64,
+    /// Ownership claim bit for [`WorkerTable::acquire`] / [`WorkerLease`].
+    in_use: AtomicBool,
+}
+
+impl WorkerSlot {
+    fn new() -> Self {
+        Self {
+            snap_ts: AtomicU64::new(TS_UNPINNED),
+            epq_snap_ts: AtomicU64::new(TS_UNPINNED),
+            epoch: AtomicU64::new(EPOCH_UNPINNED),
+            writing_gen: AtomicU64::new(0),
+            in_use: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns the currently pinned primary snapshot timestamp, or `None` if unpinned.
+    #[inline]
+    #[must_use]
+    pub fn active_snap_ts(&self) -> Option<u64> {
+        let ts = self.snap_ts.load(Ordering::Acquire);
+        if ts == TS_UNPINNED {
+            None
+        } else {
+            Some(ts)
+        }
+    }
+
+    /// Returns the currently pinned secondary EvalPlanQual snapshot timestamp, or `None`.
+    #[inline]
+    #[must_use]
+    pub fn active_epq_snap_ts(&self) -> Option<u64> {
+        let ts = self.epq_snap_ts.load(Ordering::Acquire);
+        if ts == TS_UNPINNED {
+            None
+        } else {
+            Some(ts)
+        }
+    }
+
+    /// Returns the currently pinned reclamation epoch, or `None` if unpinned.
+    #[inline]
+    #[must_use]
+    pub fn active_epoch(&self) -> Option<u64> {
+        let ep = self.epoch.load(Ordering::Acquire);
+        if ep == EPOCH_UNPINNED {
+            None
+        } else {
+            Some(ep)
+        }
+    }
+
+    /// Returns the current writer generation/bitset word (`0` when not writing).
+    #[inline]
+    #[must_use]
+    pub fn writing_gen(&self) -> u64 {
+        self.writing_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns whether this slot is currently leased to a [`WorkerLease`].
+    #[inline]
+    #[must_use]
+    pub fn is_in_use(&self) -> bool {
+        self.in_use.load(Ordering::Acquire)
+    }
+}
+
+/// Cache-line-padded atomic counter so `global_epoch` (read on every `EpochGuard::enter`,
+/// mutated only on cold DDL/reclaim) never false-shares with `acquire_hint`.
+#[repr(align(128))]
+struct PaddedAtomicU64(AtomicU64);
+
+#[repr(align(128))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+/// Watermark snapshot computed by [`WorkerTable::gc_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcWatermark {
+    /// `visible` commit timestamp sampled before the GC barrier and slot scan.
+    pub visible: u64,
+    /// `global_epoch` sampled before the GC barrier and slot scan.
+    pub global_epoch: u64,
+    /// Safe version-collection watermark: `<= visible` and `<=` every active `snap_ts` and
+    /// `epq_snap_ts` across all workers.
+    pub low_watermark: u64,
+    /// Safe epoch-reclamation bound: `<= global_epoch` and `<=` every active worker's `epoch`.
+    /// Dropped structures with `drop_epoch < min_active_epoch` are safe to reclaim.
+    pub min_active_epoch: u64,
+    /// Number of slots observed with an active [`EpochGuard`] pin during the scan.
+    pub active_guards: usize,
+    /// Number of slots observed leased (`in_use == true`) during the scan.
+    pub active_workers: usize,
+    /// Number of slots observed with nonzero `writing_gen` during the scan.
+    pub active_writers: usize,
+}
+
+/// Bounded, lock-free table of cache-line-isolated [`WorkerSlot`]s owning the domain's
+/// monotonic reclamation epoch.
+pub struct WorkerTable {
+    global_epoch: PaddedAtomicU64,
+    acquire_hint: PaddedAtomicUsize,
+    slots: Box<[WorkerSlot]>,
+}
+
+impl WorkerTable {
+    /// Creates a bounded table with `capacity` worker slots. Refuses `capacity == 0`.
+    pub fn new(capacity: usize) -> Result<Self> {
+        if capacity == 0 {
+            return Err(LimboError::InvalidArgument(
+                "worker table capacity must be at least 1".into(),
+            ));
+        }
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        slots.resize_with(capacity, WorkerSlot::new);
+        Ok(Self {
+            global_epoch: PaddedAtomicU64(AtomicU64::new(1)),
+            acquire_hint: PaddedAtomicUsize(AtomicUsize::new(0)),
+            slots: slots.into_boxed_slice(),
+        })
+    }
+
+    /// Configured maximum number of concurrent [`WorkerLease`]s.
+    #[inline]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Current reclamation epoch.
+    #[inline]
+    #[must_use]
+    pub fn current_epoch(&self) -> u64 {
+        self.global_epoch.0.load(Ordering::Acquire)
+    }
+
+    /// Advances `global_epoch` by 1 and returns the new epoch. Refuses overflow before reaching
+    /// [`EPOCH_UNPINNED`].
+    pub fn advance_epoch(&self) -> Result<u64> {
+        let mut cur = self.global_epoch.0.load(Ordering::Acquire);
+        loop {
+            let next = cur
+                .checked_add(1)
+                .filter(|&v| v < EPOCH_UNPINNED)
+                .ok_or(LimboError::IntegerOverflow)?;
+            match self.global_epoch.0.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(next),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Exposes the underlying `global_epoch` atomic for coordinated epoch-advancing drops.
+    #[inline]
+    #[must_use]
+    pub fn global_epoch(&self) -> &AtomicU64 {
+        &self.global_epoch.0
+    }
+
+    /// Acquires an exclusive [`WorkerLease`] over a free [`WorkerSlot`].
+    ///
+    /// Returns [`LimboError::Busy`] when all `capacity` slots are currently leased (never grows
+    /// unboundedly).
+    pub fn acquire(&self) -> Result<WorkerLease<'_>> {
+        let cap = self.slots.len();
+        let start = self
+            .acquire_hint
+            .0
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_rem(cap)
+            .unwrap_or(0);
+        for offset in 0..cap {
+            let raw = start.saturating_add(offset);
+            let idx = if raw >= cap {
+                raw.saturating_sub(cap)
+            } else {
+                raw
+            };
+            let Some(slot) = self.slots.get(idx) else {
+                continue;
+            };
+            if !slot.in_use.load(Ordering::Relaxed)
+                && slot
+                    .in_use
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return Ok(WorkerLease {
+                    table: self,
+                    slot_index: idx,
+                });
+            }
+        }
+        Err(LimboError::Busy)
+    }
+
+    /// Returns a shared reference to slot `index`, or `None` if out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn slot(&self, index: usize) -> Option<&WorkerSlot> {
+        self.slots.get(index)
+    }
+
+    /// Computes a race-free GC watermark across all workers against a monotonically non-decreasing
+    /// `visible` commit clock.
+    ///
+    /// Loads `visible` and `self.global_epoch` and executes [`asymmetric_gc_barrier`] strictly
+    /// **before** scanning any [`WorkerSlot`]. Within each slot, reads `snap_ts` before
+    /// `epq_snap_ts` (pairing with [`EpochGuard::follow_epq`]'s reverse-order `Release` stores)
+    /// so no EvalPlanQual transition can expose a gap.
+    #[must_use]
+    pub fn gc_snapshot(&self, visible: &AtomicU64) -> GcWatermark {
+        let vis = visible.load(Ordering::Acquire);
+        let cur_epoch = self.global_epoch.0.load(Ordering::Acquire);
+        asymmetric_gc_barrier();
+
+        let mut low_watermark = vis;
+        let mut min_active_epoch = cur_epoch;
+        let mut active_guards = 0usize;
+        let mut active_workers = 0usize;
+        let mut active_writers = 0usize;
+
+        for slot in self.slots.iter() {
+            if slot.in_use.load(Ordering::Acquire) {
+                active_workers = active_workers.saturating_add(1);
+            }
+            if slot.writing_gen.load(Ordering::Acquire) != 0 {
+                active_writers = active_writers.saturating_add(1);
+            }
+            // Read `snap_ts` before `epq_snap_ts` so `follow_epq` (which stores `epq_snap_ts`
+            // with `Release` before updating `snap_ts`) never leaves a window where GC misses the
+            // preserved statement snapshot.
+            let ts = slot.snap_ts.load(Ordering::Acquire);
+            let epq = slot.epq_snap_ts.load(Ordering::Acquire);
+            let ep = slot.epoch.load(Ordering::Acquire);
+
+            if ts != TS_UNPINNED {
+                low_watermark = low_watermark.min(ts);
+            }
+            if epq != TS_UNPINNED {
+                low_watermark = low_watermark.min(epq);
+            }
+            if ep != EPOCH_UNPINNED {
+                min_active_epoch = min_active_epoch.min(ep);
+            }
+            if ts != TS_UNPINNED || epq != TS_UNPINNED || ep != EPOCH_UNPINNED {
+                active_guards = active_guards.saturating_add(1);
+            }
+        }
+
+        GcWatermark {
+            visible: vis,
+            global_epoch: cur_epoch,
+            low_watermark,
+            min_active_epoch,
+            active_guards,
+            active_workers,
+            active_writers,
+        }
+    }
+}
+
+/// Exclusive lock-free lease on one [`WorkerSlot`].
+///
+/// Stores `slot_index` explicitly (never `thread_local!`), so moving and dropping a lease on a
+/// different OS thread always releases the exact leased slot.
+pub struct WorkerLease<'a> {
+    table: &'a WorkerTable,
+    slot_index: usize,
+}
+
+impl WorkerLease<'_> {
+    /// Index of the leased [`WorkerSlot`] within its [`WorkerTable`].
+    #[inline]
+    #[must_use]
+    pub fn slot_index(&self) -> usize {
+        self.slot_index
+    }
+
+    /// Pins this worker's epoch and snapshot timestamp against `visible` with zero locks.
+    #[inline]
+    pub fn enter(&mut self, visible: &AtomicU64) -> Result<EpochGuard<'_>> {
+        EpochGuard::enter(self, visible)
+    }
+
+    /// Publishes an active writer generation/bitset on this worker's private cache line.
+    #[inline]
+    pub fn set_writing_gen(&mut self, generation: u64) {
+        if let Some(slot) = self.table.slots.get(self.slot_index) {
+            slot.writing_gen.store(generation, Ordering::Release);
+        }
+    }
+
+    /// Clears this worker's active writer generation back to `0`.
+    #[inline]
+    pub fn clear_writing_gen(&mut self) {
+        self.set_writing_gen(0);
+    }
+
+    /// Reads this worker's current writer generation/bitset word.
+    #[inline]
+    #[must_use]
+    pub fn writing_gen(&self) -> u64 {
+        self.table
+            .slots
+            .get(self.slot_index)
+            .map_or(0, WorkerSlot::writing_gen)
+    }
+}
+
+impl Drop for WorkerLease<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.table.slots.get(self.slot_index) {
+            slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
+            slot.writing_gen.store(0, Ordering::Release);
+            slot.in_use.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Lifetime-bound epoch and snapshot pin over a worker's private [`WorkerSlot`].
+///
+/// Exclusively borrows the owning [`WorkerLease`] so two guards cannot alias one slot, while
+/// storing `slot_index` directly so cross-thread `Drop` is 100% sound without `thread_local!`.
+pub struct EpochGuard<'a> {
+    table: &'a WorkerTable,
+    slot_index: usize,
+    snap_ts: u64,
+    epq_snap_ts: Option<u64>,
+    epoch: u64,
+    _exclusive: PhantomData<&'a mut WorkerSlot>,
+}
+
+impl<'a> EpochGuard<'a> {
+    /// Opens an epoch and snapshot pin with wait-free O(1) stores to the worker's own cache line
+    /// against a monotonically non-decreasing `visible` commit clock.
+    ///
+    /// Publishes initial `(ep0, v0)` before `fence(SeqCst)`, then re-reads `(ep1, v1)` after the
+    /// fence and publishes any monotonic advance (`v1 >= v0`, `ep1 >= ep0`). Because any
+    /// concurrent [`WorkerTable::gc_snapshot`] either precedes our fence (and read
+    /// `vis <= v1, cur_ep <= ep1`) or follows our fence (and observes `slot <= v1, slot <= ep1`),
+    /// GC can never miss this guard's returned `(snap_ts, epoch)`.
+    pub fn enter(lease: &'a mut WorkerLease<'_>, visible: &AtomicU64) -> Result<Self> {
+        let table = lease.table;
+        let slot_index = lease.slot_index;
+        let slot = table.slots.get(slot_index).ok_or_else(|| {
+            LimboError::InternalError("epoch_slots: missing leased worker slot".into())
+        })?;
+
+        let ep0 = table.global_epoch.0.load(Ordering::Acquire);
+        let v0 = visible.load(Ordering::Acquire);
+        if ep0 == EPOCH_UNPINNED || v0 == TS_UNPINNED {
+            return Err(LimboError::IntegerOverflow);
+        }
+
+        slot.epoch.store(ep0, Ordering::Release);
+        slot.snap_ts.store(v0, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+
+        let ep1 = table.global_epoch.0.load(Ordering::Acquire);
+        let v1 = visible.load(Ordering::Acquire);
+        if ep1 == EPOCH_UNPINNED || v1 == TS_UNPINNED {
+            slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        if ep1 != ep0 {
+            slot.epoch.store(ep1, Ordering::Release);
+        }
+        if v1 != v0 {
+            slot.snap_ts.store(v1, Ordering::Release);
+        }
+
+        Ok(Self {
+            table,
+            slot_index,
+            snap_ts: v1,
+            epq_snap_ts: None,
+            epoch: ep1,
+            _exclusive: PhantomData,
+        })
+    }
+
+    /// Slot index backing this guard.
+    #[inline]
+    #[must_use]
+    pub fn slot_index(&self) -> usize {
+        self.slot_index
+    }
+
+    /// Active primary snapshot timestamp protected by this guard.
+    #[inline]
+    #[must_use]
+    pub fn snap_ts(&self) -> u64 {
+        self.snap_ts
+    }
+
+    /// Active secondary EvalPlanQual snapshot timestamp, if pinned.
+    #[inline]
+    #[must_use]
+    pub fn epq_snap_ts(&self) -> Option<u64> {
+        self.epq_snap_ts
+    }
+
+    /// Active reclamation epoch protected by this guard.
+    #[inline]
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Pins a secondary EvalPlanQual snapshot timestamp from `visible` onto this worker's
+    /// dedicated `epq_snap_ts` slot without altering `snap_ts` and without touching any mutex.
+    pub fn pin_epq(&mut self, visible: &AtomicU64) -> Result<u64> {
+        let slot = self.table.slots.get(self.slot_index).ok_or_else(|| {
+            LimboError::InternalError("epoch_slots: missing guard worker slot".into())
+        })?;
+        let v0 = visible.load(Ordering::Acquire);
+        if v0 == TS_UNPINNED {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let prev = self.epq_snap_ts.unwrap_or(TS_UNPINNED);
+        slot.epq_snap_ts.store(v0, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        let v1 = visible.load(Ordering::Acquire);
+        if v1 == TS_UNPINNED {
+            slot.epq_snap_ts.store(prev, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        if v1 != v0 {
+            slot.epq_snap_ts.store(v1, Ordering::Release);
+        }
+        self.epq_snap_ts = Some(v1);
+        Ok(v1)
+    }
+
+    /// PostgreSQL EvalPlanQual (`Clock::follow`) transition: preserves the original statement
+    /// snapshot in `epq_snap_ts` (if not already pinned) and advances `snap_ts` to `visible`
+    /// atomically without any gap where GC could advance past the preserved snapshot.
+    pub fn follow_epq(&mut self, visible: &AtomicU64) -> Result<u64> {
+        let slot = self.table.slots.get(self.slot_index).ok_or_else(|| {
+            LimboError::InternalError("epoch_slots: missing guard worker slot".into())
+        })?;
+        let v0 = visible.load(Ordering::Acquire);
+        if v0 == TS_UNPINNED {
+            return Err(LimboError::IntegerOverflow);
+        }
+
+        let prev_epq = self.epq_snap_ts;
+        let prev_snap = self.snap_ts;
+
+        // Publish `epq_snap_ts` BEFORE updating `snap_ts` (matching `gc_snapshot`'s read order:
+        // `snap_ts` then `epq_snap_ts`).
+        if prev_epq.is_none() {
+            slot.epq_snap_ts.store(prev_snap, Ordering::Release);
+            atomic::fence(Ordering::SeqCst);
+        }
+
+        slot.snap_ts.store(v0, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        let v1 = visible.load(Ordering::Acquire);
+        if v1 == TS_UNPINNED {
+            slot.snap_ts.store(prev_snap, Ordering::Release);
+            if prev_epq.is_none() {
+                slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
+            }
+            return Err(LimboError::IntegerOverflow);
+        }
+        if v1 != v0 {
+            slot.snap_ts.store(v1, Ordering::Release);
+        }
+        if prev_epq.is_none() {
+            self.epq_snap_ts = Some(prev_snap);
+        }
+        self.snap_ts = v1;
+        Ok(v1)
+    }
+
+    /// Releases the secondary EvalPlanQual snapshot pin while keeping `snap_ts` and `epoch` live.
+    #[inline]
+    pub fn clear_epq(&mut self) {
+        if let Some(slot) = self.table.slots.get(self.slot_index) {
+            slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
+        }
+        self.epq_snap_ts = None;
+    }
+
+    /// Advances `snap_ts` to `visible` and clears any secondary EPQ pin (`READ COMMITTED`
+    /// statement boundary `Clock::renew`).
+    pub fn renew(&mut self, visible: &AtomicU64) -> Result<u64> {
+        let slot = self.table.slots.get(self.slot_index).ok_or_else(|| {
+            LimboError::InternalError("epoch_slots: missing guard worker slot".into())
+        })?;
+        let v0 = visible.load(Ordering::Acquire);
+        if v0 == TS_UNPINNED {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let prev_snap = self.snap_ts;
+        slot.snap_ts.store(v0, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        let v1 = visible.load(Ordering::Acquire);
+        if v1 == TS_UNPINNED {
+            slot.snap_ts.store(prev_snap, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        }
+        if v1 != v0 {
+            slot.snap_ts.store(v1, Ordering::Release);
+        }
+        slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
+        self.snap_ts = v1;
+        self.epq_snap_ts = None;
+        Ok(v1)
+    }
+
+    /// Publishes an active writer generation/bitset on this guard's worker slot.
+    #[inline]
+    pub fn set_writing_gen(&mut self, generation: u64) {
+        if let Some(slot) = self.table.slots.get(self.slot_index) {
+            slot.writing_gen.store(generation, Ordering::Release);
+        }
+    }
+
+    /// Clears this guard's active writer generation back to `0`.
+    #[inline]
+    pub fn clear_writing_gen(&mut self) {
+        self.set_writing_gen(0);
+    }
+
+    /// Reads this guard's current writer generation/bitset word.
+    #[inline]
+    #[must_use]
+    pub fn writing_gen(&self) -> u64 {
+        self.table
+            .slots
+            .get(self.slot_index)
+            .map_or(0, WorkerSlot::writing_gen)
+    }
+}
+
+impl Drop for EpochGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.table.slots.get(self.slot_index) {
+            slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+            slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
+        }
+    }
+}
+
+/// Explicit lifecycle state of one slot inside [`TreeTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeSlotState {
+    Empty,
+    Initializing,
+    Live,
+    Dropping,
+    Dropped { drop_epoch: u64 },
+    Reclaimed,
+}
+
+struct TreeSlot<T> {
+    state: AtomicU8,
+    drop_epoch: AtomicU64,
+    value: OnceLock<T>,
+}
+
+impl<T> TreeSlot<T> {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(TREE_EMPTY),
+            drop_epoch: AtomicU64::new(EPOCH_UNPINNED),
+            value: OnceLock::new(),
+        }
+    }
+
+    fn inspect_state(&self) -> TreeSlotState {
+        match self.state.load(Ordering::Acquire) {
+            TREE_EMPTY => TreeSlotState::Empty,
+            TREE_INITIALIZING => TreeSlotState::Initializing,
+            TREE_LIVE => TreeSlotState::Live,
+            TREE_DROPPING => TreeSlotState::Dropping,
+            TREE_DROPPED => TreeSlotState::Dropped {
+                drop_epoch: self.drop_epoch.load(Ordering::Acquire),
+            },
+            TREE_RECLAIMED => TreeSlotState::Reclaimed,
+            _ => TreeSlotState::Empty,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RetiredTree {
+    id: u64,
+    drop_epoch: u64,
+}
+
+/// Append-only, power-of-two segmented, epoch-pinned tree directory (`pool.rs::Slots` layout).
+///
+/// Hot reads (`get`) execute with **zero locks, zero `Arc::clone`, zero heap allocations, and
+/// zero writes**, returning `&'g T` lifetime-bound to the caller's [`EpochGuard`]. Segments never
+/// move or reallocate once published.
+pub struct TreeTable<T> {
+    max_trees: usize,
+    next_id: AtomicU64,
+    buckets: [OnceLock<Box<[TreeSlot<T>]>>; TREE_BUCKETS],
+    pending_retired: AtomicUsize,
+    retired: Mutex<Vec<RetiredTree>>,
+}
+
+impl<T> TreeTable<T> {
+    /// Creates a bounded tree table supporting IDs `1..=max_trees`. Refuses `0` and `usize::MAX`.
+    pub fn new(max_trees: usize) -> Result<Self> {
+        if max_trees == 0 || max_trees == usize::MAX {
+            return Err(LimboError::InvalidArgument(
+                "tree table max_trees must be in 1..usize::MAX".into(),
+            ));
+        }
+        Ok(Self {
+            max_trees,
+            next_id: AtomicU64::new(1),
+            buckets: std::array::from_fn(|_| OnceLock::new()),
+            pending_retired: AtomicUsize::new(0),
+            retired: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Configured maximum tree ID (`1..=capacity`).
+    #[inline]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.max_trees
+    }
+
+    /// Maps tree ID (`>= 1`) to `(bucket_index, slot_offset)` matching `pool.rs::Slots::at`.
+    #[inline]
+    fn locate(&self, id: u64) -> Option<(usize, usize)> {
+        if id == 0 {
+            return None;
+        }
+        let max_id = u64::try_from(self.max_trees).ok()?;
+        if id > max_id {
+            return None;
+        }
+        let b_u32 = 63u32.checked_sub(id.leading_zeros())?;
+        let first = 1u64.checked_shl(b_u32)?;
+        let b = usize::try_from(b_u32).ok()?;
+        let offset = usize::try_from(id.checked_sub(first)?).ok()?;
+        Some((b, offset))
+    }
+
+    fn slot_ref(&self, id: u64) -> Option<&TreeSlot<T>> {
+        let (b, offset) = self.locate(id)?;
+        self.buckets.get(b)?.get()?.get(offset)
+    }
+
+    fn ensure_slot(&self, id: u64) -> Result<&TreeSlot<T>> {
+        if id == 0 {
+            return Err(LimboError::InvalidArgument(
+                "tree id must be at least 1".into(),
+            ));
+        }
+        let max_id = u64::try_from(self.max_trees).map_err(|_| LimboError::IntegerOverflow)?;
+        if id > max_id {
+            return Err(LimboError::DatabaseFull);
+        }
+        let (b, offset) = self.locate(id).ok_or(LimboError::IntegerOverflow)?;
+        let cell = self.buckets.get(b).ok_or(LimboError::IntegerOverflow)?;
+        if cell.get().is_none() {
+            let b_u32 = u32::try_from(b).map_err(|_| LimboError::IntegerOverflow)?;
+            let first = 1u64.checked_shl(b_u32).ok_or(LimboError::IntegerOverflow)?;
+            let remaining = max_id
+                .checked_sub(first)
+                .and_then(|d| d.checked_add(1))
+                .ok_or(LimboError::IntegerOverflow)?;
+            let bucket_len =
+                usize::try_from(first.min(remaining)).map_err(|_| LimboError::IntegerOverflow)?;
+            let mut slice = Vec::new();
+            slice
+                .try_reserve_exact(bucket_len)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            slice.resize_with(bucket_len, TreeSlot::new);
+            let _ = cell.set(slice.into_boxed_slice());
+        }
+        cell.get()
+            .and_then(|s| s.get(offset))
+            .ok_or(LimboError::IntegerOverflow)
+    }
+
+    /// Inserts `value` at explicit `id` (`1..=capacity`).
+    ///
+    /// Returns [`LimboError::InvalidArgument`] for `id == 0`, [`LimboError::DatabaseFull`] for
+    /// `id > capacity`, and [`LimboError::Conflict`] if `id` is already occupied.
+    pub fn insert(&self, id: u64, value: T) -> Result<()> {
+        let slot = self.ensure_slot(id)?;
+        if slot
+            .state
+            .compare_exchange(
+                TREE_EMPTY,
+                TREE_INITIALIZING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(LimboError::Conflict(format!(
+                "tree slot {id} is already occupied"
+            )));
+        }
+        if slot.value.set(value).is_err() {
+            return Err(LimboError::InternalError(
+                "epoch_slots: tree slot OnceLock already initialized".into(),
+            ));
+        }
+        slot.state.store(TREE_LIVE, Ordering::Release);
+        Ok(())
+    }
+
+    /// Monotonically allocates the next free tree ID (`1..=capacity`), skipping any IDs already
+    /// populated via [`TreeTable::insert`]. Returns [`LimboError::DatabaseFull`] when exhausted.
+    pub fn allocate(&self, value: T) -> Result<u64> {
+        let max_id = u64::try_from(self.max_trees).map_err(|_| LimboError::IntegerOverflow)?;
+        loop {
+            let mut cur = self.next_id.load(Ordering::Acquire);
+            let id = loop {
+                if cur > max_id {
+                    return Err(LimboError::DatabaseFull);
+                }
+                let next = cur.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                match self.next_id.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break cur,
+                    Err(observed) => cur = observed,
+                }
+            };
+
+            let slot = self.ensure_slot(id)?;
+            if slot
+                .state
+                .compare_exchange(
+                    TREE_EMPTY,
+                    TREE_INITIALIZING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                if slot.value.set(value).is_err() {
+                    return Err(LimboError::InternalError(
+                        "epoch_slots: allocated tree slot OnceLock already initialized".into(),
+                    ));
+                }
+                slot.state.store(TREE_LIVE, Ordering::Release);
+                return Ok(id);
+            }
+        }
+    }
+
+    /// Lock-free, zero-`Arc` lookup of tree `id`, returning `&'g T` lifetime-bound to `_guard`.
+    ///
+    /// Returns `None` if `id` is out of bounds, empty, dropped, or reclaimed.
+    #[inline]
+    #[must_use]
+    pub fn get<'g>(&'g self, id: u64, _guard: &'g EpochGuard<'_>) -> Option<&'g T> {
+        let slot = self.slot_ref(id)?;
+        if slot.state.load(Ordering::Acquire) != TREE_LIVE {
+            return None;
+        }
+        slot.value.get()
+    }
+
+    /// Returns the current lifecycle state of slot `id`, or `None` if `id` is out of range or its
+    /// segment has not been allocated.
+    #[must_use]
+    pub fn state(&self, id: u64) -> Option<TreeSlotState> {
+        self.slot_ref(id).map(TreeSlot::inspect_state)
+    }
+
+    /// Transitions a live tree `id` to `Dropped` recording `current_epoch`.
+    ///
+    /// Returns `Ok(true)` if transitioned from `Live`, `Ok(false)` if absent or already dropped.
+    /// Callers must advance the global epoch strictly after `drop_tree` returns so reclamation
+    /// waits until all readers pinned at or before `current_epoch` exit.
+    pub fn drop_tree(&self, id: u64, current_epoch: u64) -> Result<bool> {
+        if current_epoch == EPOCH_UNPINNED {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let Some(slot) = self.slot_ref(id) else {
+            return Ok(false);
+        };
+        if slot.state.load(Ordering::Acquire) != TREE_LIVE {
+            return Ok(false);
+        }
+        let mut retired = self.retired.lock();
+        retired
+            .try_reserve(1)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        if slot
+            .state
+            .compare_exchange(
+                TREE_LIVE,
+                TREE_DROPPING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Ok(false);
+        }
+        slot.drop_epoch.store(current_epoch, Ordering::Release);
+        slot.state.store(TREE_DROPPED, Ordering::Release);
+        retired.push(RetiredTree {
+            id,
+            drop_epoch: current_epoch,
+        });
+        self.pending_retired.fetch_add(1, Ordering::Release);
+        Ok(true)
+    }
+
+    /// Atomically transitions tree `id` out of `Live`, issues a `SeqCst` fence, advances
+    /// `workers`'s global epoch, and records the pre-advance epoch as `drop_epoch`.
+    ///
+    /// Guarantees that every [`EpochGuard`] created after this epoch bump observes `None` on
+    /// [`TreeTable::get`], while every pre-drop reader holds `guard.epoch() <= drop_epoch` so
+    /// [`TreeTable::reclaim_retired`] waits until the last pre-drop guard closes.
+    pub fn drop_tree_advancing(&self, id: u64, workers: &WorkerTable) -> Result<Option<u64>> {
+        let Some(slot) = self.slot_ref(id) else {
+            return Ok(None);
+        };
+        if slot.state.load(Ordering::Acquire) != TREE_LIVE {
+            return Ok(None);
+        }
+        let mut retired = self.retired.lock();
+        retired
+            .try_reserve(1)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        if slot
+            .state
+            .compare_exchange(
+                TREE_LIVE,
+                TREE_DROPPING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Ok(None);
+        }
+        atomic::fence(Ordering::SeqCst);
+        let new_epoch = match workers.advance_epoch() {
+            Ok(ep) => ep,
+            Err(err) => {
+                slot.state.store(TREE_LIVE, Ordering::Release);
+                return Err(err);
+            }
+        };
+        let drop_epoch = new_epoch.saturating_sub(1);
+        slot.drop_epoch.store(drop_epoch, Ordering::Release);
+        slot.state.store(TREE_DROPPED, Ordering::Release);
+        retired.push(RetiredTree { id, drop_epoch });
+        self.pending_retired.fetch_add(1, Ordering::Release);
+        Ok(Some(drop_epoch))
+    }
+
+    /// Number of dropped trees awaiting epoch reclamation.
+    #[inline]
+    #[must_use]
+    pub fn pending_retired_count(&self) -> usize {
+        self.pending_retired.load(Ordering::Acquire)
+    }
+
+    /// Reclaims every dropped tree whose `drop_epoch < min_active_epoch`, returning the retired
+    /// tree IDs.
+    #[must_use]
+    pub fn reclaim_retired(&self, min_active_epoch: u64) -> Vec<u64> {
+        self.reclaim_retired_with(min_active_epoch, |_, _| {})
+    }
+
+    /// Reclaims every dropped tree strictly satisfying `min_active_epoch > drop_epoch`, invoking
+    /// `on_reclaim(id, &T)` exactly once per retired tree outside all internal locks so callers
+    /// can release backing pages/buffers safely.
+    #[must_use]
+    pub fn reclaim_retired_with<F>(&self, min_active_epoch: u64, mut on_reclaim: F) -> Vec<u64>
+    where
+        F: FnMut(u64, &T),
+    {
+        if self.pending_retired.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let ready: Vec<u64> = {
+            let mut retired = self.retired.lock();
+            let mut eligible = Vec::new();
+            retired.retain(|entry| {
+                if entry.drop_epoch != EPOCH_UNPINNED && min_active_epoch > entry.drop_epoch {
+                    eligible.push(entry.id);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.pending_retired.store(retired.len(), Ordering::Release);
+            eligible
+        };
+
+        let mut reclaimed = Vec::with_capacity(ready.len());
+        for id in ready {
+            if let Some(slot) = self.slot_ref(id) {
+                if slot
+                    .state
+                    .compare_exchange(
+                        TREE_DROPPED,
+                        TREE_RECLAIMED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    if let Some(val) = slot.value.get() {
+                        on_reclaim(id, val);
+                    }
+                    reclaimed.push(id);
+                }
+            }
+        }
+        reclaimed
+    }
+}
+
+/// Decoded transaction status returned by [`TxnStatusTable::resolve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnStatus {
+    /// Transaction ID has not begun yet or its slab has already been epoch-reclaimed.
+    Unknown,
+    /// Transaction is currently in-flight (`STATUS_OPEN`).
+    Open,
+    /// Transaction committed at the given commit timestamp (`1..STATUS_EMPTY`).
+    Committed(u64),
+    /// Transaction aborted (`STATUS_ABORTED`).
+    Aborted,
+}
+
+#[inline]
+fn decode_txn_status(raw: u64) -> TxnStatus {
+    match raw {
+        STATUS_OPEN => TxnStatus::Open,
+        STATUS_ABORTED => TxnStatus::Aborted,
+        STATUS_EMPTY => TxnStatus::Unknown,
+        ts => TxnStatus::Committed(ts),
+    }
+}
+
+/// Cache-line-isolated slab metadata in [`TxnStatusTable`]'s bounded ring.
+///
+/// `open_count` is mutated strictly via balanced `fetch_add(1)` / `fetch_sub(1)` pairs (never
+/// overwritten with `store(0)` during recycling) so a preempted straggler `begin` rolling back on
+/// a recycled ring slot can never underflow `open_count`.
+#[repr(align(128))]
+struct StatusSlab {
+    /// Active mapped `slab_id` (`< SLAB_FREE_BIT`), `SLAB_FREE_BIT | expected_slab_id` when free
+    /// and awaiting that exact monotonic generation, or `SLAB_RECYCLING` while wiping.
+    slab_id: AtomicU64,
+    phase: AtomicU8,
+    open_count: AtomicUsize,
+    finalized_count: AtomicUsize,
+    retire_epoch: AtomicU64,
+    entries: OnceLock<Box<[AtomicU64]>>,
+}
+
+impl StatusSlab {
+    fn new(initial_slab_id: u64) -> Self {
+        Self {
+            slab_id: AtomicU64::new(SLAB_FREE_BIT | initial_slab_id),
+            phase: AtomicU8::new(PHASE_ACTIVE),
+            open_count: AtomicUsize::new(0),
+            finalized_count: AtomicUsize::new(0),
+            retire_epoch: AtomicU64::new(EPOCH_UNPINNED),
+            entries: OnceLock::new(),
+        }
+    }
+
+    fn ensure_entries(&self, slab_len: usize) -> Result<&[AtomicU64]> {
+        if let Some(entries) = self.entries.get() {
+            return Ok(entries);
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(slab_len)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        buf.resize_with(slab_len, || AtomicU64::new(STATUS_EMPTY));
+        let _ = self.entries.set(buf.into_boxed_slice());
+        self.entries
+            .get()
+            .map(Box::as_ref)
+            .ok_or_else(|| LimboError::InternalError("epoch_slots: missing slab entries".into()))
+    }
+}
+
+/// Lock-free, bounded, epoch-reclaimed direct-indexed transaction status table.
+///
+/// Replaces `Clock::states: Vec<Mutex<FxHashMap<u64, State>>>` with a fixed ring of `max_slabs`
+/// direct-indexed `AtomicU64` slabs (`slab_len` entries each). Every hot operation (`begin`,
+/// `commit`, `abort`, `resolve`, `resolve_pinned`) uses zero locks, zero `FxHashMap`, and zero
+/// `Arc`.
+pub struct TxnStatusTable {
+    slab_len: usize,
+    slab_len_u64: u64,
+    slab_shift: Option<u32>,
+    slab_mask: u64,
+    max_slabs: usize,
+    max_slabs_u64: u64,
+    ring_mask: Option<u64>,
+    slabs: Box<[StatusSlab]>,
+}
+
+impl TxnStatusTable {
+    /// Creates a bounded table with `max_slabs` reusable slabs of `slab_len` entries each.
+    /// Refuses zero dimensions or overflowing `slab_len * max_slabs`.
+    pub fn new(slab_len: usize, max_slabs: usize) -> Result<Self> {
+        if slab_len == 0 || max_slabs == 0 {
+            return Err(LimboError::InvalidArgument(
+                "txn status table slab_len and max_slabs must be at least 1".into(),
+            ));
+        }
+        if slab_len.checked_mul(max_slabs).is_none() {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let slab_len_u64 = u64::try_from(slab_len).map_err(|_| LimboError::IntegerOverflow)?;
+        let max_slabs_u64 = u64::try_from(max_slabs).map_err(|_| LimboError::IntegerOverflow)?;
+        if max_slabs_u64 >= SLAB_FREE_BIT {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let (slab_shift, slab_mask) = if slab_len_u64.is_power_of_two() {
+            (
+                Some(slab_len_u64.trailing_zeros()),
+                slab_len_u64.saturating_sub(1),
+            )
+        } else {
+            (None, 0)
+        };
+        let ring_mask = if max_slabs_u64.is_power_of_two() {
+            Some(max_slabs_u64.saturating_sub(1))
+        } else {
+            None
+        };
+        let mut slabs = Vec::new();
+        slabs
+            .try_reserve_exact(max_slabs)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for ring_idx in 0..max_slabs {
+            let initial_id = u64::try_from(ring_idx).map_err(|_| LimboError::IntegerOverflow)?;
+            slabs.push(StatusSlab::new(initial_id));
+        }
+
+        Ok(Self {
+            slab_len,
+            slab_len_u64,
+            slab_shift,
+            slab_mask,
+            max_slabs,
+            max_slabs_u64,
+            ring_mask,
+            slabs: slabs.into_boxed_slice(),
+        })
+    }
+
+    /// Number of transaction status words per slab.
+    #[inline]
+    #[must_use]
+    pub fn slab_len(&self) -> usize {
+        self.slab_len
+    }
+
+    /// Maximum number of concurrent slabs in the bounded ring.
+    #[inline]
+    #[must_use]
+    pub fn max_slabs(&self) -> usize {
+        self.max_slabs
+    }
+
+    /// Maximum total transaction IDs resident concurrently (`slab_len * max_slabs`).
+    #[inline]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.slab_len.saturating_mul(self.max_slabs)
+    }
+
+    #[inline]
+    fn locate(&self, txn_id: u64) -> Option<(u64, usize, usize)> {
+        let (slab_id, offset_u64) = match self.slab_shift {
+            Some(shift) => (txn_id.checked_shr(shift)?, txn_id & self.slab_mask),
+            None => (
+                txn_id.checked_div(self.slab_len_u64)?,
+                txn_id.checked_rem(self.slab_len_u64)?,
+            ),
+        };
+        if slab_id >= SLAB_FREE_BIT {
+            return None;
+        }
+        let ring_u64 = match self.ring_mask {
+            Some(mask) => slab_id & mask,
+            None => slab_id.checked_rem(self.max_slabs_u64)?,
+        };
+        let ring_idx = usize::try_from(ring_u64).ok()?;
+        let offset = usize::try_from(offset_u64).ok()?;
+        Some((slab_id, ring_idx, offset))
+    }
+
+    /// Registers `txn_id` as [`TxnStatus::Open`].
+    ///
+    /// Returns [`LimboError::Busy`] when the target ring slab is still occupied by an unreclaimed
+    /// older slab, [`LimboError::Conflict`] if `txn_id` was already begun, or
+    /// [`LimboError::IntegerOverflow`] if `txn_id` maps past the representable slab range.
+    pub fn begin(&self, txn_id: u64) -> Result<()> {
+        let (slab_id, ring_idx, offset) = self.locate(txn_id).ok_or(LimboError::IntegerOverflow)?;
+        let slab = self
+            .slabs
+            .get(ring_idx)
+            .ok_or_else(|| LimboError::InternalError("epoch_slots: missing status slab".into()))?;
+        let entries = slab.ensure_entries(self.slab_len)?;
+
+        let free_tag = SLAB_FREE_BIT | slab_id;
+        let cur = slab.slab_id.load(Ordering::Acquire);
+        if cur == free_tag {
+            match slab.slab_id.compare_exchange(
+                free_tag,
+                slab_id,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {}
+                Err(observed) if observed == slab_id => {}
+                Err(_) => return Err(LimboError::Busy),
+            }
+        } else if cur != slab_id {
+            return Err(LimboError::Busy);
+        }
+
+        // Dekker handshake with `retire_before`: increment `open_count` with `SeqCst` before
+        // checking `phase == PHASE_ACTIVE && slab_id == target` so a concurrent retirement cannot
+        // seal the slab out from under us.
+        slab.open_count.fetch_add(1, Ordering::SeqCst);
+        if slab.phase.load(Ordering::SeqCst) != PHASE_ACTIVE
+            || slab.slab_id.load(Ordering::SeqCst) != slab_id
+        {
+            slab.open_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(LimboError::Busy);
+        }
+
+        let cell = entries
+            .get(offset)
+            .ok_or_else(|| LimboError::InternalError("epoch_slots: missing slab entry".into()))?;
+        if cell
+            .compare_exchange(
+                STATUS_EMPTY,
+                STATUS_OPEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            slab.open_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(LimboError::Conflict(format!(
+                "transaction {txn_id} is already registered"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Atomically transitions `txn_id` from `Open` to `Committed(ts)`.
+    ///
+    /// Refuses `ts == 0` (`InvalidArgument`), `ts >= STATUS_EMPTY` (`IntegerOverflow`), unknown
+    /// `txn_id` (`NoSuchTransactionID`), or already finalized `txn_id` (`Conflict`).
+    pub fn commit(&self, txn_id: u64, ts: u64) -> Result<()> {
+        if ts == STATUS_OPEN {
+            return Err(LimboError::InvalidArgument(
+                "commit timestamp must be at least 1".into(),
+            ));
+        }
+        if ts >= STATUS_EMPTY {
+            return Err(LimboError::IntegerOverflow);
+        }
+        self.finalize(txn_id, ts)
+    }
+
+    /// Atomically transitions `txn_id` from `Open` to `Aborted`.
+    pub fn abort(&self, txn_id: u64) -> Result<()> {
+        self.finalize(txn_id, STATUS_ABORTED)
+    }
+
+    fn finalize(&self, txn_id: u64, target_word: u64) -> Result<()> {
+        let (slab_id, ring_idx, offset) = self.locate(txn_id).ok_or(LimboError::IntegerOverflow)?;
+        let slab = self
+            .slabs
+            .get(ring_idx)
+            .ok_or_else(|| LimboError::InternalError("epoch_slots: missing status slab".into()))?;
+        if slab.slab_id.load(Ordering::Acquire) != slab_id {
+            return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+        }
+        let Some(entries) = slab.entries.get() else {
+            return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+        };
+        let cell = entries
+            .get(offset)
+            .ok_or_else(|| LimboError::InternalError("epoch_slots: missing slab entry".into()))?;
+
+        match cell.compare_exchange(
+            STATUS_OPEN,
+            target_word,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // Increment `finalized_count` strictly BEFORE dropping `open_count`: while
+                // `open_count >= 1`, `slab` cannot retire or recycle; after `open_count` drops,
+                // never touch `slab` again so a preempted finalizer cannot ABA a recycled slab.
+                slab.finalized_count.fetch_add(1, Ordering::AcqRel);
+                slab.open_count.fetch_sub(1, Ordering::AcqRel);
+                Ok(())
+            }
+            Err(STATUS_EMPTY) => Err(LimboError::NoSuchTransactionID(txn_id.to_string())),
+            Err(_) => Err(LimboError::Conflict(format!(
+                "transaction {txn_id} is already finalized"
+            ))),
+        }
+    }
+
+    /// Lock-free status lookup safe even without an active [`EpochGuard`].
+    #[inline]
+    #[must_use]
+    pub fn resolve(&self, txn_id: u64) -> TxnStatus {
+        let Some((slab_id, ring_idx, offset)) = self.locate(txn_id) else {
+            return TxnStatus::Unknown;
+        };
+        let Some(slab) = self.slabs.get(ring_idx) else {
+            return TxnStatus::Unknown;
+        };
+        if slab.slab_id.load(Ordering::Acquire) != slab_id {
+            return TxnStatus::Unknown;
+        }
+        let Some(entries) = slab.entries.get() else {
+            return TxnStatus::Unknown;
+        };
+        let Some(cell) = entries.get(offset) else {
+            return TxnStatus::Unknown;
+        };
+        let raw = cell.load(Ordering::Acquire);
+        if slab.slab_id.load(Ordering::Acquire) != slab_id {
+            return TxnStatus::Unknown;
+        }
+        decode_txn_status(raw)
+    }
+
+    /// Epoch-pinned hot-path status lookup: verifies slab identity and performs one
+    /// `AtomicU64::load(Acquire)` with zero locks, zero `FxHashMap`, and zero `Arc`.
+    #[inline]
+    #[must_use]
+    pub fn resolve_pinned(&self, txn_id: u64, _guard: &EpochGuard<'_>) -> TxnStatus {
+        let Some((slab_id, ring_idx, offset)) = self.locate(txn_id) else {
+            return TxnStatus::Unknown;
+        };
+        let Some(slab) = self.slabs.get(ring_idx) else {
+            return TxnStatus::Unknown;
+        };
+        if slab.slab_id.load(Ordering::Acquire) != slab_id {
+            return TxnStatus::Unknown;
+        }
+        let Some(entries) = slab.entries.get() else {
+            return TxnStatus::Unknown;
+        };
+        let Some(cell) = entries.get(offset) else {
+            return TxnStatus::Unknown;
+        };
+        decode_txn_status(cell.load(Ordering::Acquire))
+    }
+
+    /// Stamps `current_epoch` on every completely filled and finalized slab (`finalized ==
+    /// slab_len && open == 0`), marking it ready for [`TxnStatusTable::reclaim`] once
+    /// `min_active_epoch > current_epoch`.
+    pub fn retire_completed(&self, current_epoch: u64) -> Result<usize> {
+        self.retire_inner(None, current_epoch)
+    }
+
+    /// Retires every completed slab and every sparsely-populated active slab whose entire ID
+    /// range lies strictly below `min_future_txn_id` and currently has `open_count == 0`.
+    pub fn retire_before(&self, min_future_txn_id: u64, current_epoch: u64) -> Result<usize> {
+        self.retire_inner(Some(min_future_txn_id), current_epoch)
+    }
+
+    fn retire_inner(&self, min_future_txn_id: Option<u64>, current_epoch: u64) -> Result<usize> {
+        if current_epoch == EPOCH_UNPINNED {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let mut newly_retired = 0usize;
+        for slab in self.slabs.iter() {
+            let sid = slab.slab_id.load(Ordering::Acquire);
+            if sid >= SLAB_FREE_BIT {
+                continue;
+            }
+            if slab.phase.load(Ordering::Acquire) != PHASE_ACTIVE {
+                continue;
+            }
+            let fully_done = slab.finalized_count.load(Ordering::Acquire) == self.slab_len
+                && slab.open_count.load(Ordering::Acquire) == 0;
+            let below_cutoff = match min_future_txn_id {
+                Some(cutoff) => {
+                    let slab_end = sid
+                        .checked_add(1)
+                        .and_then(|next| next.checked_mul(self.slab_len_u64));
+                    slab_end.is_some_and(|end| end <= cutoff)
+                        && slab.open_count.load(Ordering::Acquire) == 0
+                }
+                None => false,
+            };
+            if !fully_done && !below_cutoff {
+                continue;
+            }
+            if slab
+                .phase
+                .compare_exchange(
+                    PHASE_ACTIVE,
+                    PHASE_SEALING,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            // Dekker + ABA re-check against concurrent `begin` and slab recycling.
+            let still_same_slab = slab.slab_id.load(Ordering::SeqCst) == sid;
+            let still_no_open = slab.open_count.load(Ordering::SeqCst) == 0;
+            let still_eligible =
+                below_cutoff || slab.finalized_count.load(Ordering::Acquire) == self.slab_len;
+            if !still_same_slab || !still_no_open || !still_eligible {
+                slab.phase.store(PHASE_ACTIVE, Ordering::Release);
+                continue;
+            }
+            slab.retire_epoch.store(current_epoch, Ordering::Release);
+            slab.phase.store(PHASE_RETIRED, Ordering::Release);
+            newly_retired = newly_retired.saturating_add(1);
+        }
+        Ok(newly_retired)
+    }
+
+    /// Reclaims and recycles every retired slab strictly satisfying
+    /// `min_active_epoch > retire_epoch`, making its ring slot immediately reusable by `begin`.
+    #[must_use]
+    pub fn reclaim(&self, min_active_epoch: u64) -> usize {
+        let mut reclaimed = 0usize;
+        for slab in self.slabs.iter() {
+            let sid = slab.slab_id.load(Ordering::Acquire);
+            if sid >= SLAB_FREE_BIT {
+                continue;
+            }
+            if slab.phase.load(Ordering::Acquire) != PHASE_RETIRED {
+                continue;
+            }
+            let retire_ep = slab.retire_epoch.load(Ordering::Acquire);
+            if retire_ep == EPOCH_UNPINNED || min_active_epoch <= retire_ep {
+                continue;
+            }
+            if slab
+                .phase
+                .compare_exchange(
+                    PHASE_RETIRED,
+                    PHASE_RECYCLING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            // ABA re-check under exclusive `PHASE_RECYCLING` ownership: a concurrent reclaimer
+            // may have recycled and re-retired this ring slot at a newer epoch while we were
+            // preempted before the CAS.
+            let actual_sid = slab.slab_id.load(Ordering::Acquire);
+            let actual_ep = slab.retire_epoch.load(Ordering::Acquire);
+            if actual_sid != sid || actual_ep == EPOCH_UNPINNED || min_active_epoch <= actual_ep {
+                slab.phase.store(PHASE_RETIRED, Ordering::Release);
+                continue;
+            }
+            slab.slab_id.store(SLAB_RECYCLING, Ordering::Release);
+            atomic::fence(Ordering::SeqCst);
+            if let Some(entries) = slab.entries.get() {
+                for cell in entries.iter() {
+                    cell.store(STATUS_EMPTY, Ordering::Release);
+                }
+            }
+            slab.finalized_count.store(0, Ordering::Relaxed);
+            slab.retire_epoch.store(EPOCH_UNPINNED, Ordering::Relaxed);
+            let next_free_tag = actual_sid
+                .checked_add(self.max_slabs_u64)
+                .filter(|&v| v < SLAB_FREE_BIT)
+                .map_or(SLAB_RECYCLING, |next| SLAB_FREE_BIT | next);
+            slab.phase.store(PHASE_ACTIVE, Ordering::Release);
+            slab.slab_id.store(next_free_tag, Ordering::Release);
+            reclaimed = reclaimed.saturating_add(1);
+        }
+        reclaimed
+    }
+
+    /// Number of ring slabs currently mapped and not yet retired.
+    #[must_use]
+    pub fn active_slabs(&self) -> usize {
+        let mut count = 0usize;
+        for slab in self.slabs.iter() {
+            if slab.slab_id.load(Ordering::Acquire) < SLAB_FREE_BIT {
+                let phase = slab.phase.load(Ordering::Acquire);
+                if phase != PHASE_RETIRED && phase != PHASE_RECYCLING {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
+    }
+
+    /// Number of ring slabs currently retired and awaiting epoch reclamation.
+    #[must_use]
+    pub fn retired_slabs(&self) -> usize {
+        let mut count = 0usize;
+        for slab in self.slabs.iter() {
+            if slab.slab_id.load(Ordering::Acquire) < SLAB_FREE_BIT
+                && slab.phase.load(Ordering::Acquire) == PHASE_RETIRED
+            {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+}

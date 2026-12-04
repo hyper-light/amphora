@@ -31,6 +31,7 @@ pub mod durable;
 mod elle;
 #[cfg(test)]
 mod elle_sql;
+pub mod epoch_slots;
 #[cfg(test)]
 mod evict;
 #[cfg(test)]
