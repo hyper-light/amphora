@@ -4,12 +4,12 @@
 //!
 //! Both codecs take a column of integers, doubles or strings, with or without nulls, and choose
 //! each column's scheme from a sample of it, as BtrBlocks does: every scheme the codec has is
-//! tried on the sample, the one that leaves the fewest bits a value wins, and the column (or a
-//! part a scheme splits off, such as a dictionary's codes) is encoded with it. A part is chosen for
-//! again the same way, so the cascade's depth is whatever the samples choose; a scheme already used
-//! on the way to a part is not offered to it again, so it ends (CLAUDE.md §2: its depth is bounded
-//! by the codec's scheme count, a format value). The sample grows until its choice stops changing
-//! ([`cascade`]), so neither its size nor the depth is a constant.
+//! tried on the sample, the one with the lowest decode-speed-weighted bit cost wins, and the
+//! column (or a part a scheme splits off, such as a dictionary's codes) is encoded with it. A part
+//! is chosen for again the same way, so the cascade's depth is whatever the samples choose; a
+//! scheme already used on the way to a part is not offered to it again, so it ends (CLAUDE.md §2:
+//! its depth is bounded by the codec's scheme count, a format value). The sample grows until its
+//! choice stops changing ([`cascade`]), so neither its size nor the depth is a constant.
 //!
 //! The codecs differ in their schemes and their bit-packing ([`pack`]):
 //! - [`Codec::BtrBlocks`]: one value, run lengths, dictionary, decimal for doubles, [`fsst`] for

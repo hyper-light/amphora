@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
-use crate::fsst::SymbolTable;
+use crate::fsst::{Compressor, MAX_SYMBOL_LEN, SymbolTable};
 use crate::pack::{self, GROUP, Layout, Packed, width_of};
 use crate::{Codec, CodecError, Strings, Values};
 
@@ -498,7 +498,10 @@ fn encode_part(
         .copied()
         .filter(|s| s.bit() & used == 0)
         .collect();
-    let ranked = choose(data.len(), |ranges| rank(&data, ranges, &offered))?;
+    let mut cached_fsst: Option<Compressor> = None;
+    let ranked = choose(data.len(), |ranges| {
+        rank(&data, ranges, &offered, &mut cached_fsst)
+    })?;
     // The best scheme that applies to the whole part: a sample can see one value where the part
     // has more.
     let scheme = ranked
@@ -631,18 +634,19 @@ fn encode_part(
             Node::StrDict { dict, codes }
         }
         (Data::Str(s), Scheme::Fsst) => {
-            let slices: Vec<&[u8]> = s
-                .iter()
-                .collect::<Option<Vec<_>>>()
-                .ok_or(CodecError::Invalid("string offsets do not cut their bytes"))?;
-            let table = SymbolTable::train(&slices);
-            let (comp_bytes, comp_lengths) = table.compress_all(&s)?;
-            if table.symbol_count() > 0
-                && comp_bytes.len().saturating_add(table.encoded_bytes()) < s.bytes.len()
-            {
+            // Reuse the FSST symbol table and lookup tables already trained during sampling so
+            // encoding never pays a second training pass or allocates a full-column slice Vec.
+            let compressor = match cached_fsst.take() {
+                Some(c) => c,
+                None => SymbolTable::train_from_strings(&s, false).compressor(),
+            };
+            let (comp_bytes, comp_lengths) = compressor.compress_all(&s)?;
+            let table_bytes = compressor.table().encoded_bytes();
+            let total_fsst_bytes = comp_bytes.len().saturating_add(table_bytes);
+            if compressor.table().symbol_count() > 0 && total_fsst_bytes < s.bytes.len() {
                 let lengths = part(nodes, queue, Data::Int(comp_lengths), used);
                 Node::StrFsst {
-                    table: Box::new(table),
+                    table: Box::new(compressor.into_table()),
                     bytes: comp_bytes,
                     lengths,
                 }
@@ -766,7 +770,7 @@ fn exact_i64(r: f64) -> Option<i64> {
 /// across a block.
 fn choose(
     len: usize,
-    rank: impl Fn(&[Range<usize>]) -> Vec<Scheme>,
+    mut rank_fn: impl FnMut(&[Range<usize>]) -> Vec<Scheme>,
 ) -> Result<Vec<Scheme>, CodecError> {
     let mut count = 1usize;
     let mut best: Option<Scheme> = None;
@@ -777,7 +781,7 @@ fn choose(
         } else {
             strata(len, count)?
         };
-        let ranked = rank(&ranges);
+        let ranked = rank_fn(&ranges);
         let first = ranked.first().copied();
         if whole || (best.is_some() && best == first) {
             return Ok(ranked);
@@ -801,12 +805,17 @@ fn strata(len: usize, count: usize) -> Result<Vec<Range<usize>>, CodecError> {
         .collect()
 }
 
-/// The offered schemes, fewest estimated bits a value first (ties keep the offered order).
-fn rank(data: &Data, ranges: &[Range<usize>], offered: &[Scheme]) -> Vec<Scheme> {
+/// The offered schemes, lowest `estimated_bits * decode_speed_cost` first (ties keep offered order).
+fn rank(
+    data: &Data,
+    ranges: &[Range<usize>],
+    offered: &[Scheme],
+    cached_fsst: &mut Option<Compressor>,
+) -> Vec<Scheme> {
     let n: usize = ranges.iter().map(|r| r.len()).sum();
     let mut costs: Vec<(Scheme, f64)> = offered
         .iter()
-        .filter_map(|&s| estimate(data, ranges, n, s).map(|bits| (s, bits)))
+        .filter_map(|&s| estimate(data, ranges, n, s, cached_fsst).map(|cost| (s, cost)))
         .collect();
     costs.sort_by(|a, b| a.1.total_cmp(&b.1));
     costs.into_iter().map(|(s, _)| s).collect()
@@ -830,9 +839,27 @@ fn span_bits(v: impl Iterator<Item = i64>) -> f64 {
     }
 }
 
-/// Estimated bits a value `scheme` leaves on the sample, its parts counted as packed; `None` where
-/// it doesn't apply.
-fn estimate(data: &Data, ranges: &[Range<usize>], n: usize, scheme: Scheme) -> Option<f64> {
+/// Estimated `bits_per_value * decode_speed_cost` for `scheme` on the sample; `None` where it
+/// does not apply.
+///
+/// Each scheme's decode-speed multiplier is derived strictly from its structural decode passes /
+/// 8-byte word operations relative to `Raw` (1 pass), with zero picked heuristic constants:
+/// - `Raw`, `One`, `Packed`: `1.0` pass (fused unpack+add in one stream pass).
+/// - `Delta`: `2.0` passes (bit-unpack pass + lane-wise prefix-sum pass in `decode_node`).
+/// - `Rle`: `1.0 + runs / n` passes (sequential fill + run-header stream).
+/// - `Dict`: `1.0 + dict_work / raw_work` (main lookup/copy pass plus dictionary decode work).
+/// - `Decimal`: `2.0 + patches / n` passes (`digits` + `exponents` decode/divide + patch overlay).
+/// - `Fsst`: ratio of 8-byte word operations in `Node::StrFsst` decode (`comp_bytes` table
+///   lookups + `raw_bytes / 8` flushed writes + `2 * n` length/offset words) to `Node::StrRaw`
+///   decode (`2 * raw_bytes / 8` copy words + `2 * n` length/offset words), reaching `1.0` at
+///   FSST's 8-byte maximum symbol length (PVLDB 2020 §3.1).
+fn estimate(
+    data: &Data,
+    ranges: &[Range<usize>],
+    n: usize,
+    scheme: Scheme,
+    cached_fsst: &mut Option<Compressor>,
+) -> Option<f64> {
     if n == 0 {
         return Some(0.0);
     }
@@ -862,24 +889,31 @@ fn estimate(data: &Data, ranges: &[Range<usize>], n: usize, scheme: Scheme) -> O
                             .zip(s.iter().skip(pack::LANES))
                             .map(|(a, b)| b.wrapping_sub(*a).cast_signed())
                     }));
-                    // 16 bases of 64 bits each per 1,024 values: 1 bit a value.
-                    Some(span_bits(deltas) + 64.0 * (pack::LANES as f64) / (pack::VECTOR as f64))
+                    // 16 bases of 64 bits each per 1,024 values: 1 bit a value; 2 decode passes
+                    // (unpack + lane-wise prefix sum).
+                    let est_bits =
+                        span_bits(deltas) + 64.0 * (pack::LANES as f64) / (pack::VECTOR as f64);
+                    Some(est_bits * 2.0)
                 }
                 Scheme::Rle => {
                     let (vals, lens) = sample_runs(&sample);
                     let r = vals.len() as f64;
-                    Some(
-                        r * (span_bits(vals.into_iter())
-                            + bits(lens.into_iter().max().unwrap_or(0)))
-                            / nf,
-                    )
+                    let est_bits = r
+                        * (span_bits(vals.into_iter()) + bits(lens.into_iter().max().unwrap_or(0)))
+                        / nf;
+                    let decode_cost = 1.0 + (r / nf);
+                    Some(est_bits * decode_cost)
                 }
                 Scheme::Dict => {
                     let mut d: Vec<i64> = all().collect();
                     d.sort_unstable();
                     d.dedup();
                     let dn = d.len();
-                    Some(((dn as f64) * span_bits(d.into_iter()) + nf * code_bits(dn)) / nf)
+                    let est_bits =
+                        ((dn as f64) * span_bits(d.into_iter()) + nf * code_bits(dn)) / nf;
+                    // Lookup pass + decoding `dn` dictionary values.
+                    let decode_cost = 1.0 + (dn as f64) / nf;
+                    Some(est_bits * decode_cost)
                 }
                 Scheme::Decimal | Scheme::Fsst => None,
             }
@@ -907,17 +941,19 @@ fn estimate(data: &Data, ranges: &[Range<usize>], n: usize, scheme: Scheme) -> O
                         .collect();
                     let refs: Vec<&[u64]> = as_bits.iter().map(Vec::as_slice).collect();
                     let (vals, lens) = sample_runs(&refs);
-                    Some(
-                        (vals.len() as f64) * (64.0 + bits(lens.into_iter().max().unwrap_or(0)))
-                            / nf,
-                    )
+                    let r = vals.len() as f64;
+                    let est_bits = r * (64.0 + bits(lens.into_iter().max().unwrap_or(0))) / nf;
+                    let decode_cost = 1.0 + (r / nf);
+                    Some(est_bits * decode_cost)
                 }
                 Scheme::Dict => {
                     let mut d: Vec<i64> = all().collect();
                     d.sort_unstable();
                     d.dedup();
                     let dn = d.len();
-                    Some(((dn as f64) * 64.0 + nf * code_bits(dn)) / nf)
+                    let est_bits = ((dn as f64) * 64.0 + nf * code_bits(dn)) / nf;
+                    let decode_cost = 1.0 + (dn as f64) / nf;
+                    Some(est_bits * decode_cost)
                 }
                 Scheme::Decimal => {
                     let mut digits = Vec::with_capacity(n);
@@ -933,7 +969,10 @@ fn estimate(data: &Data, ranges: &[Range<usize>], n: usize, scheme: Scheme) -> O
                         }
                     }
                     let patch_bits = (patches as f64) * ((LEN_BYTES + 8) as f64) * 8.0 / nf;
-                    Some(span_bits(digits.into_iter()) + span_bits(exps.into_iter()) + patch_bits)
+                    let est_bits =
+                        span_bits(digits.into_iter()) + span_bits(exps.into_iter()) + patch_bits;
+                    let decode_cost = 2.0 + (patches as f64) / nf;
+                    Some(est_bits * decode_cost)
                 }
                 Scheme::Packed | Scheme::Delta | Scheme::Fsst => None,
             }
@@ -963,50 +1002,70 @@ fn estimate(data: &Data, ranges: &[Range<usize>], n: usize, scheme: Scheme) -> O
                     d.dedup();
                     let dn = d.len();
                     let dict_bytes: usize = d.iter().map(|e| e.len()).sum();
-                    Some(
-                        ((dict_bytes as f64) * 8.0
-                            + (dn as f64) * bits(max_len)
-                            + nf * code_bits(dn))
-                            / nf,
-                    )
+                    let est_bits = ((dict_bytes as f64) * 8.0
+                        + (dn as f64) * bits(max_len)
+                        + nf * code_bits(dn))
+                        / nf;
+                    // Main copy/code pass plus decoding the `dn`-entry dictionary.
+                    let raw_words = (total_bytes as f64) / (MAX_SYMBOL_LEN as f64);
+                    let dict_words = (dict_bytes as f64) / (MAX_SYMBOL_LEN as f64);
+                    let raw_word_ops = 2.0 * raw_words + 2.0 * nf;
+                    let dict_word_ops = 2.0 * dict_words + 2.0 * (dn as f64);
+                    let decode_cost = 1.0 + dict_word_ops / raw_word_ops.max(1.0);
+                    Some(est_bits * decode_cost)
                 }
                 Scheme::Fsst => {
-                    let sample: Vec<&[u8]> = entries().collect();
                     let whole = n >= s.len();
-                    let (table, eval_set): (SymbolTable, Vec<&[u8]>) =
-                        if !whole && sample.len() >= 2 {
-                            let mut train_set = Vec::with_capacity(sample.len().div_ceil(2));
-                            let mut eval_set = Vec::with_capacity(sample.len().wrapping_shr(1));
-                            for (i, &entry) in sample.iter().enumerate() {
-                                if i & 1 == 0 {
-                                    train_set.push(entry);
-                                } else {
-                                    eval_set.push(entry);
-                                }
-                            }
-                            (SymbolTable::train(&train_set), eval_set)
-                        } else {
-                            (SymbolTable::train(&sample), sample)
-                        };
-                    if table.symbol_count() == 0 || eval_set.is_empty() {
+                    let eval_only_odd = !whole && n >= 2;
+                    if cached_fsst
+                        .as_ref()
+                        .is_none_or(|c| c.table().symbol_count() == 0)
+                    {
+                        let table = SymbolTable::train_from_strings(s, eval_only_odd);
+                        if table.symbol_count() > 0 {
+                            *cached_fsst = Some(table.compressor());
+                        }
+                    }
+                    let compressor = cached_fsst.as_ref()?;
+                    if compressor.table().symbol_count() == 0 {
                         return None;
                     }
-                    let compressor = table.compressor();
                     let mut scratch = Vec::new();
+                    let mut eval_raw_bytes = 0usize;
+                    let mut eval_count = 0usize;
                     let mut comp_bytes = 0usize;
                     let mut max_comp_len = 0u64;
-                    for entry in &eval_set {
-                        scratch.clear();
-                        let written = compressor.compress_into(entry, &mut scratch);
-                        comp_bytes = comp_bytes.saturating_add(written);
-                        max_comp_len = max_comp_len.max(written as u64);
+                    for r in ranges {
+                        for i in r.clone() {
+                            if eval_only_odd && (i & 1) == 0 {
+                                continue;
+                            }
+                            let entry = s.get(i).unwrap_or_default();
+                            eval_count = eval_count.saturating_add(1);
+                            eval_raw_bytes = eval_raw_bytes.saturating_add(entry.len());
+                            scratch.clear();
+                            let written = compressor.compress_into(entry, &mut scratch);
+                            comp_bytes = comp_bytes.saturating_add(written);
+                            max_comp_len = max_comp_len.max(written as u64);
+                        }
                     }
-                    let eval_n = eval_set.len() as f64;
+                    if eval_count == 0 || eval_raw_bytes == 0 {
+                        return None;
+                    }
+                    let eval_n = eval_count as f64;
                     let total_rows = s.len().max(1) as f64;
-                    let table_bits = (table.encoded_bytes() as f64) * 8.0 / total_rows;
+                    let table_bits = (compressor.table().encoded_bytes() as f64) * 8.0 / total_rows;
                     let payload_bits =
                         ((comp_bytes as f64) * 8.0 + eval_n * bits(max_comp_len)) / eval_n;
-                    Some(payload_bits + table_bits)
+                    // Ratio of 8-byte memory-word ops in `Node::StrFsst` decode (`comp_bytes`
+                    // symbol-table lookups + `eval_raw_bytes / 8` output words + `2 * eval_n`
+                    // length/offset words) to `Node::StrRaw` decode (`2 * eval_raw_bytes / 8`
+                    // copy words + `2 * eval_n` length/offset words); equals 1.0 at 8-byte symbols.
+                    let raw_words = (eval_raw_bytes as f64) / (MAX_SYMBOL_LEN as f64);
+                    let raw_word_ops = 2.0 * raw_words + 2.0 * eval_n;
+                    let fsst_word_ops = (comp_bytes as f64) + raw_words + 2.0 * eval_n;
+                    let decode_cost = (fsst_word_ops / raw_word_ops).max(1.0);
+                    Some((payload_bits + table_bits) * decode_cost)
                 }
                 _ => None,
             }

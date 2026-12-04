@@ -43,13 +43,35 @@ const LITERAL_BASE: usize = 256;
 const LITERAL_BASE_U32: u32 = 256;
 const TRAIN_CODE_SPACE: usize = 512;
 
+/// Fixed 256-slot table dimension covering every possible `u8` code (`0..=255`).
+const CODE_SLOTS: usize = 256;
+/// Single-string stack staging buffer flush threshold (`128 B + 8 B` slack for branchless 8-byte writes).
+const SINGLE_STAGE_FLUSH: usize = 128;
+const SINGLE_STAGE_CAP: usize = SINGLE_STAGE_FLUSH + MAX_SYMBOL_LEN;
+/// Column-decode stack staging buffer flush threshold (`4 KiB + 8 B` slack, hoisted across rows).
+const BULK_STAGE_FLUSH: usize = 4096;
+const BULK_STAGE_CAP: usize = BULK_STAGE_FLUSH + MAX_SYMBOL_LEN;
+
 /// A trained or constructed FSST symbol table (at most 255 symbols of 1..=8 bytes).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymbolTable {
-    /// Symbol bytes, zero-padded to 8 bytes in little-endian word order.
-    symbols: Box<[[u8; MAX_SYMBOL_LEN]]>,
-    /// Active byte length (`1..=8`) of each symbol; parallel to `symbols`.
-    lengths: Box<[u8]>,
+    /// Symbol bytes, zero-padded to 8 bytes in little-endian word order; slots `0..symbol_count`
+    /// hold active symbols and unused slots stay zeroed.
+    symbols: [[u8; MAX_SYMBOL_LEN]; CODE_SLOTS],
+    /// Active byte length (`1..=8`) of each symbol; unused slots and `ESCAPE_CODE` hold `0`.
+    lengths: [u8; CODE_SLOTS],
+    /// Number of active symbols (`0..=255`).
+    symbol_count: u8,
+}
+
+impl Default for SymbolTable {
+    fn default() -> Self {
+        Self {
+            symbols: [[0u8; MAX_SYMBOL_LEN]; CODE_SLOTS],
+            lengths: [0u8; CODE_SLOTS],
+            symbol_count: 0,
+        }
+    }
 }
 
 /// Fast L1/L2-resident lookup tables derived from a [`SymbolTable`] for encoding.
@@ -80,24 +102,29 @@ impl SymbolTable {
     /// Builds a symbol table from explicit symbol slices, validating format bounds
     /// (`<= 255` symbols, each `1..=8` bytes).
     pub fn from_symbols(syms: &[&[u8]]) -> Result<Self, CodecError> {
-        if syms.len() > MAX_SYMBOLS {
-            return Err(CodecError::Invalid("fsst: more than 255 symbols"));
-        }
-        let mut symbols = Vec::with_capacity(syms.len());
-        let mut lengths = Vec::with_capacity(syms.len());
-        for &s in syms {
+        let count = u8::try_from(syms.len())
+            .ok()
+            .filter(|&n| usize::from(n) <= MAX_SYMBOLS)
+            .ok_or(CodecError::Invalid("fsst: more than 255 symbols"))?;
+        let mut table = Self {
+            symbols: [[0u8; MAX_SYMBOL_LEN]; CODE_SLOTS],
+            lengths: [0u8; CODE_SLOTS],
+            symbol_count: count,
+        };
+        for (idx, &s) in syms.iter().enumerate() {
             let Some((word, len)) = symbol_from_slice(s) else {
                 return Err(CodecError::Invalid(
                     "fsst: symbol length must be 1..=8 bytes",
                 ));
             };
-            symbols.push(word.to_le_bytes());
-            lengths.push(len);
+            if let (Some(sym_slot), Some(len_slot)) =
+                (table.symbols.get_mut(idx), table.lengths.get_mut(idx))
+            {
+                *sym_slot = word.to_le_bytes();
+                *len_slot = len;
+            }
         }
-        Ok(Self {
-            symbols: symbols.into_boxed_slice(),
-            lengths: lengths.into_boxed_slice(),
-        })
+        Ok(table)
     }
 
     /// Trains an FSST symbol table over `inputs` via 5-generation gain maximization
@@ -105,6 +132,19 @@ impl SymbolTable {
     /// the FSST sample budget.
     pub fn train(inputs: &[&[u8]]) -> Self {
         let sample = collect_sample(inputs);
+        Self::train_on_sample(&sample)
+    }
+
+    /// Trains an FSST symbol table directly from a [`Strings`] column without materializing a
+    /// full-column slice vector, sampling evenly up to [`SAMPLE_BYTES`] (PVLDB 2020 §4.2).
+    /// When `even_only` is true, only even-indexed rows are eligible so odd-indexed rows remain
+    /// an unbiased holdout evaluation set during cascade scheme selection.
+    pub(crate) fn train_from_strings(strings: &Strings, even_only: bool) -> Self {
+        let sample = collect_sample_from_strings(strings, even_only);
+        Self::train_on_sample(&sample)
+    }
+
+    fn train_on_sample(sample: &[&[u8]]) -> Self {
         if sample.is_empty() {
             return Self::default();
         }
@@ -132,7 +172,7 @@ impl SymbolTable {
             pairs.clear();
             compress_count(
                 &compressor,
-                &sample,
+                sample,
                 budget,
                 final_gen,
                 &mut count1,
@@ -155,28 +195,31 @@ impl SymbolTable {
 
     /// Number of symbols in this table (`0..=255`).
     pub fn symbol_count(&self) -> usize {
-        self.lengths.len()
+        usize::from(self.symbol_count)
     }
 
     /// Returns the byte slice for `code`, or `None` if `code` is not a table symbol.
     pub fn symbol(&self, code: u8) -> Option<&[u8]> {
         let idx = usize::from(code);
-        let bytes = self.symbols.get(idx)?;
         let len = usize::from(*self.lengths.get(idx)?);
-        bytes.get(..len)
+        if len == 0 {
+            return None;
+        }
+        self.symbols.get(idx)?.get(..len)
     }
 
     /// Serialized header footprint of this symbol table: 1 count byte, 1 length byte per symbol,
     /// and the concatenated symbol bytes.
     pub fn encoded_bytes(&self) -> usize {
+        let count = self.symbol_count();
         let payload: usize = self
             .lengths
+            .get(..count)
+            .unwrap_or(&[])
             .iter()
             .map(|&l| usize::from(l))
             .fold(0usize, usize::saturating_add);
-        1usize
-            .saturating_add(self.lengths.len())
-            .saturating_add(payload)
+        1usize.saturating_add(count).saturating_add(payload)
     }
 
     /// Builds a reusable [`Compressor`] with fast lookup tables for this symbol table.
@@ -187,18 +230,54 @@ impl SymbolTable {
     /// Compresses every string in `strings` into one flat byte buffer and per-string compressed
     /// lengths.
     pub fn compress_all(&self, strings: &Strings) -> Result<(Vec<u8>, Vec<u64>), CodecError> {
-        strings.check()?;
-        let compressor = self.compressor();
-        let mut bytes = Vec::with_capacity(strings.bytes.len());
-        let mut lengths = Vec::with_capacity(strings.len());
-        for entry in strings.iter() {
-            let entry =
-                entry.ok_or(CodecError::Invalid("string offsets do not cut their bytes"))?;
-            let written = compressor.compress_into(entry, &mut bytes);
-            let written_u64 = u64::try_from(written).map_err(|_| CodecError::Overflow)?;
-            lengths.push(written_u64);
+        self.compressor().compress_all(strings)
+    }
+
+    /// Branchless 8-byte staged decoder (PVLDB 2020 §3.1) over a caller-owned staging buffer.
+    #[inline(always)]
+    fn decompress_slice_staged<const FLUSH: usize, const CAP: usize>(
+        &self,
+        compressed: &[u8],
+        out: &mut Vec<u8>,
+        stage: &mut [u8; CAP],
+        w_io: &mut usize,
+    ) -> Result<(), CodecError> {
+        let mut w = *w_io;
+        let mut pos = 0usize;
+        while let Some(&code) = compressed.get(pos) {
+            pos = pos.wrapping_add(1);
+            if w >= FLUSH {
+                if let Some(filled) = stage.get(..w) {
+                    out.extend_from_slice(filled);
+                }
+                w = 0;
+            }
+            if code == ESCAPE_CODE {
+                let &lit = compressed
+                    .get(pos)
+                    .ok_or(CodecError::Corrupt("fsst: truncated escape sequence"))?;
+                pos = pos.wrapping_add(1);
+                if let Some(slot) = stage.get_mut(w) {
+                    *slot = lit;
+                }
+                w = w.wrapping_add(1);
+            } else {
+                let idx = usize::from(code);
+                let len = usize::from(self.lengths.get(idx).copied().unwrap_or(0));
+                if len == 0 {
+                    return Err(CodecError::Corrupt("fsst: symbol code out of bounds"));
+                }
+                if let (Some(sym), Some(dst)) = (
+                    self.symbols.get(idx),
+                    stage.get_mut(w..w.wrapping_add(MAX_SYMBOL_LEN)),
+                ) {
+                    dst.copy_from_slice(sym);
+                }
+                w = w.wrapping_add(len);
+            }
         }
-        Ok((bytes, lengths))
+        *w_io = w;
+        Ok(())
     }
 
     /// Appends the decompressed bytes of `compressed` to `out`, returning the number of bytes
@@ -209,32 +288,15 @@ impl SymbolTable {
         out: &mut Vec<u8>,
     ) -> Result<usize, CodecError> {
         let start_len = out.len();
-        let mut pos = 0usize;
-        while let Some(&code) = compressed.get(pos) {
-            pos = pos.wrapping_add(1);
-            if code == ESCAPE_CODE {
-                let &lit = compressed
-                    .get(pos)
-                    .ok_or(CodecError::Corrupt("fsst: truncated escape sequence"))?;
-                pos = pos.wrapping_add(1);
-                out.push(lit);
-            } else {
-                let idx = usize::from(code);
-                let sym = self
-                    .symbols
-                    .get(idx)
-                    .ok_or(CodecError::Corrupt("fsst: symbol code out of bounds"))?;
-                let len = usize::from(
-                    *self
-                        .lengths
-                        .get(idx)
-                        .ok_or(CodecError::Corrupt("fsst: symbol length missing"))?,
-                );
-                let slice = sym
-                    .get(..len)
-                    .ok_or(CodecError::Corrupt("fsst: symbol length exceeds 8 bytes"))?;
-                out.extend_from_slice(slice);
-            }
+        let mut stage = [0u8; SINGLE_STAGE_CAP];
+        let mut w = 0usize;
+        self.decompress_slice_staged::<SINGLE_STAGE_FLUSH, SINGLE_STAGE_CAP>(
+            compressed, out, &mut stage, &mut w,
+        )?;
+        if w > 0
+            && let Some(filled) = stage.get(..w)
+        {
+            out.extend_from_slice(filled);
         }
         Ok(out.len().saturating_sub(start_len))
     }
@@ -252,9 +314,11 @@ impl SymbolTable {
         compressed: &[u8],
         lengths: &[u64],
     ) -> Result<Strings, CodecError> {
-        let mut bytes = Vec::with_capacity(compressed.len().saturating_mul(2));
+        let mut bytes = Vec::with_capacity(compressed.len().saturating_mul(4));
         let mut offsets = Vec::with_capacity(lengths.len().saturating_add(1));
         offsets.push(0usize);
+        let mut stage = [0u8; BULK_STAGE_CAP];
+        let mut w = 0usize;
         let mut cursor = 0usize;
         for &len in lengths {
             let chunk_len = usize::try_from(len).map_err(|_| CodecError::Overflow)?;
@@ -262,9 +326,16 @@ impl SymbolTable {
             let slice = compressed.get(cursor..next).ok_or(CodecError::Corrupt(
                 "fsst: compressed string lengths exceed buffer",
             ))?;
-            self.decompress_into(slice, &mut bytes)?;
-            offsets.push(bytes.len());
+            self.decompress_slice_staged::<BULK_STAGE_FLUSH, BULK_STAGE_CAP>(
+                slice, &mut bytes, &mut stage, &mut w,
+            )?;
+            offsets.push(bytes.len().saturating_add(w));
             cursor = next;
+        }
+        if w > 0
+            && let Some(filled) = stage.get(..w)
+        {
+            bytes.extend_from_slice(filled);
         }
         if cursor != compressed.len() {
             return Err(CodecError::Corrupt(
@@ -275,6 +346,9 @@ impl SymbolTable {
     }
 
     fn word_and_len(&self, idx: usize) -> Option<(u64, u8)> {
+        if idx >= self.symbol_count() {
+            return None;
+        }
         let raw = self.symbols.get(idx)?;
         let len = *self.lengths.get(idx)?;
         Some((u64::from_le_bytes(*raw), len))
@@ -303,7 +377,14 @@ impl Compressor {
         // Collect long symbols (len 3..=8) and insert longest-first so the first probe match
         // during compression is guaranteed to be the longest matching symbol.
         let mut long_entries: Vec<(u64, u8, u8)> = Vec::new();
-        for (idx, (raw, &len)) in table.symbols.iter().zip(table.lengths.iter()).enumerate() {
+        let count = table.symbol_count();
+        for (idx, (raw, &len)) in table
+            .symbols
+            .iter()
+            .zip(table.lengths.iter())
+            .take(count)
+            .enumerate()
+        {
             let Ok(code) = u8::try_from(idx) else {
                 break;
             };
@@ -355,6 +436,22 @@ impl Compressor {
     /// Consumes the compressor and returns its symbol table.
     pub fn into_table(self) -> SymbolTable {
         self.table
+    }
+
+    /// Compresses every string in `strings` using this prebuilt lookup table, returning the
+    /// concatenated compressed bytes and per-string compressed lengths.
+    pub fn compress_all(&self, strings: &Strings) -> Result<(Vec<u8>, Vec<u64>), CodecError> {
+        strings.check()?;
+        let mut bytes = Vec::with_capacity(strings.bytes.len());
+        let mut lengths = Vec::with_capacity(strings.len());
+        for entry in strings.iter() {
+            let entry =
+                entry.ok_or(CodecError::Invalid("string offsets do not cut their bytes"))?;
+            let written = self.compress_into(entry, &mut bytes);
+            let written_u64 = u64::try_from(written).map_err(|_| CodecError::Overflow)?;
+            lengths.push(written_u64);
+        }
+        Ok((bytes, lengths))
     }
 
     /// Appends the FSST-compressed form of `input` into `out`, returning the number of compressed
@@ -529,6 +626,56 @@ fn symbol_from_slice(slice: &[u8]) -> Option<(u64, u8)> {
     Some((u64::from_le_bytes(buf), len))
 }
 
+/// Collects up to [`SAMPLE_BYTES`] bytes drawn evenly across `strings` without allocating a
+/// full-column slice vector.
+fn collect_sample_from_strings(strings: &Strings, even_only: bool) -> Vec<&[u8]> {
+    let total_rows = strings.len();
+    let total_bytes = strings.bytes.len();
+    if total_rows == 0 || total_bytes == 0 {
+        return Vec::new();
+    }
+    let step_unit = if even_only { 2usize } else { 1usize };
+    let eligible = if even_only {
+        total_rows.div_ceil(2)
+    } else {
+        total_rows
+    };
+    if eligible == 0 {
+        return Vec::new();
+    }
+    let avg = total_bytes.checked_div(total_rows).unwrap_or(1).max(1);
+    let target_rows = SAMPLE_BYTES.div_ceil(avg).max(1).min(eligible);
+    let stride_eligible = eligible.checked_div(target_rows).unwrap_or(1).max(1);
+
+    let mut out = Vec::with_capacity(target_rows);
+    let mut collected = 0usize;
+    for offset in 0..stride_eligible {
+        let mut slot = offset;
+        while slot < eligible {
+            let idx = slot.saturating_mul(step_unit);
+            if let Some(s) = strings.get(idx)
+                && !s.is_empty()
+            {
+                let room = SAMPLE_BYTES.saturating_sub(collected);
+                if room == 0 {
+                    return out;
+                }
+                let take = s.get(..s.len().min(room)).unwrap_or(s);
+                out.push(take);
+                collected = collected.saturating_add(take.len());
+                if collected >= SAMPLE_BYTES {
+                    return out;
+                }
+            }
+            match slot.checked_add(stride_eligible) {
+                Some(next) => slot = next,
+                None => break,
+            }
+        }
+    }
+    out
+}
+
 /// Collects up to [`SAMPLE_BYTES`] bytes drawn evenly across `inputs`.
 fn collect_sample<'a>(inputs: &[&'a [u8]]) -> Vec<&'a [u8]> {
     if inputs.is_empty() {
@@ -689,14 +836,18 @@ fn make_table(
     });
 
     let take = candidates.len().min(MAX_SYMBOLS);
-    let mut symbols = Vec::with_capacity(take);
-    let mut lengths = Vec::with_capacity(take);
-    for &((word, len), _) in candidates.iter().take(take) {
-        symbols.push(word.to_le_bytes());
-        lengths.push(len);
+    let mut table = SymbolTable {
+        symbols: [[0u8; MAX_SYMBOL_LEN]; CODE_SLOTS],
+        lengths: [0u8; CODE_SLOTS],
+        symbol_count: u8::try_from(take).unwrap_or(255),
+    };
+    for (idx, &((word, len), _)) in candidates.iter().take(take).enumerate() {
+        if let (Some(sym_slot), Some(len_slot)) =
+            (table.symbols.get_mut(idx), table.lengths.get_mut(idx))
+        {
+            *sym_slot = word.to_le_bytes();
+            *len_slot = len;
+        }
     }
-    SymbolTable {
-        symbols: symbols.into_boxed_slice(),
-        lengths: lengths.into_boxed_slice(),
-    }
+    table
 }

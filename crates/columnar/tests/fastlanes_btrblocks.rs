@@ -1,5 +1,7 @@
-//! S9.2.1: Exhaustive deterministic tests for zero-bounds-check auto-SIMD FastLanes unpack,
-//! fused compressed filters, and BtrBlocks/FastLanes FSST string compression.
+//! Requirements `AC-CS.3.1` / `T-CS.3.1` (Item 9.2 / `S9.2.1`): exhaustive deterministic and
+//! randomized tests for zero-bounds-check auto-SIMD FastLanes unpack (`u64` 16×64, `u32` 32×32),
+//! fused compressed filters, decode-speed-weighted BtrBlocks/FastLanes cascading, and FSST string
+//! compression across integer, double, and string/blob columns.
 #![cfg_attr(
     test,
     allow(
@@ -270,6 +272,19 @@ fn s9_2_1_fastlanes_u32_every_bit_width_and_extremes() {
         fastlanes_pack_u32(&overflow_vals, 3, 0, &mut packed_buf),
         Err(CodecError::Invalid(_))
     ));
+
+    // P5 Nit 3: an error on a late row must leave caller's `out` slice completely unmodified.
+    let mut late_overflow = [7u32; VECTOR];
+    late_overflow[VECTOR - 1] = 32; // exceeds bit_width=5 (max 31) on the final row
+    let mut sentinel = vec![0xDEAD_BEEFu32; fastlanes_u32_words(5)];
+    assert!(matches!(
+        fastlanes_pack_u32(&late_overflow, 5, 0, &mut sentinel),
+        Err(CodecError::Invalid(_))
+    ));
+    assert!(
+        sentinel.iter().all(|&w| w == 0xDEAD_BEEF),
+        "fastlanes_pack_u32 mutated caller output buffer before validating all rows"
+    );
 }
 
 #[test]
@@ -450,30 +465,68 @@ fn s9_2_1_fused_filter_parity_all_widths_ops_and_wraparound() {
         RangeMatch::Partial
     );
 
-    // Zero-width constant vector resolves every predicate in O(1).
-    let const_packed = Packed {
-        layout: Layout::Interleaved,
-        width: 0,
-        base: 500,
-        len: 1024,
-        words: Vec::new(),
-    };
-    assert_eq!(
-        packed_range_match(&const_packed, FilterOp::Eq(500)).unwrap(),
-        RangeMatch::All
-    );
-    assert_eq!(
-        packed_range_match(&const_packed, FilterOp::Eq(501)).unwrap(),
-        RangeMatch::None
-    );
-    assert_eq!(
-        filter_interleaved(&const_packed, FilterOp::Eq(500), &mut got_indices).unwrap(),
-        1024
-    );
-    assert_eq!(
-        filter_interleaved(&const_packed, FilterOp::Eq(501), &mut got_indices).unwrap(),
-        0
-    );
+    // Zero-width constant vectors resolve every predicate in O(1) across all edge lengths and ops.
+    for &len in &EDGE_LENGTHS {
+        let const_packed = Packed {
+            layout: Layout::Interleaved,
+            width: 0,
+            base: 500,
+            len,
+            words: Vec::new(),
+        };
+        let const_vals = vec![500u64; len];
+        for op in [
+            FilterOp::Eq(500),
+            FilterOp::Eq(501),
+            FilterOp::Ne(500),
+            FilterOp::Ne(501),
+            FilterOp::Lt(500),
+            FilterOp::Lt(501),
+            FilterOp::Le(499),
+            FilterOp::Le(500),
+            FilterOp::Gt(499),
+            FilterOp::Gt(500),
+            FilterOp::Ge(500),
+            FilterOp::Ge(501),
+            FilterOp::Between(400, 600),
+            FilterOp::Between(501, 600),
+            FilterOp::Between(600, 400),
+        ] {
+            let (want_idx, want_mask) = ref_filter(&const_vals, op);
+            let want_range = if want_idx.is_empty() {
+                RangeMatch::None
+            } else {
+                RangeMatch::All
+            };
+            if len > 0 {
+                assert_eq!(packed_range_match(&const_packed, op).unwrap(), want_range);
+            }
+            let n_idx = filter_interleaved(&const_packed, op, &mut got_indices).unwrap();
+            assert_eq!(n_idx, want_idx.len());
+            assert_eq!(got_indices, want_idx);
+            let n_mask = filter_interleaved_bitmask(&const_packed, op, &mut got_mask).unwrap();
+            assert_eq!(n_mask, want_idx.len());
+            assert_eq!(got_mask, want_mask);
+            for v_idx in 0..len.div_ceil(VECTOR) {
+                let v_count =
+                    filter_interleaved_vector_mask(&const_packed, v_idx, op, &mut vec_mask)
+                        .unwrap();
+                let v_start = v_idx * VECTOR;
+                let v_end = (v_start + VECTOR).min(len);
+                let (_, want_v_mask) = ref_filter(&const_vals[v_start..v_end], op);
+                let mut padded_want = [0u64; 16];
+                padded_want[..want_v_mask.len()].copy_from_slice(&want_v_mask);
+                assert_eq!(vec_mask, padded_want);
+                assert_eq!(
+                    v_count,
+                    padded_want
+                        .iter()
+                        .map(|w| w.count_ones() as usize)
+                        .sum::<usize>()
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -561,54 +614,310 @@ fn s9_2_1_null_bitmaps_extremes_and_cascade_fuzz() {
         }
     }
 
-    // Randomized multi-width BtrBlocks/FastLanes cascade + fused filter check on every packed node.
-    for trial in 0..256u32 {
-        let width = trial % 65;
-        let len = EDGE_LENGTHS[(trial as usize) % EDGE_LENGTHS.len()];
-        let mask = if width == 0 {
-            0
-        } else {
-            u64::MAX >> (64 - width)
-        };
-        let vals: Vec<i64> = (0..len)
-            .map(|_| (rng.next() & mask).cast_signed())
-            .collect();
-        let col = Column {
-            values: Values::Int(vals),
-            valid: if trial % 3 == 0 {
-                Some((0..len).map(|_| rng.below(5) != 0).collect())
-            } else {
-                None
-            },
-        };
-        assert_round_trip(&col, &format!("fuzz_int trial={trial} w={width} len={len}"));
+    // Randomized multi-type BtrBlocks/FastLanes cascade fuzz across integers, doubles, and
+    // strings/blobs (default 2,048 blocks; set `AMPHORA_S9_2_1_BLOCKS=100000` for full 100k sweep).
+    let fuzz_blocks: usize = std::env::var("AMPHORA_S9_2_1_BLOCKS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2_048);
+    let compact_lens: [usize; 12] = [0, 1, 7, 17, 63, 64, 65, 128, 257, 513, 1024, 1025];
+    let mut u32_packed_buf = vec![0u32; 32 * LANES_U32];
+    let mut u32_out_buf = [0u32; VECTOR];
+    let mut seen_int_one = false;
+    let mut seen_int_rle = false;
+    let mut seen_int_dict = false;
+    let mut seen_int_delta = false;
+    let mut seen_int_packed = false;
+    let mut seen_dbl_decimal = false;
+    let mut seen_str_one = false;
+    let mut seen_str_dict = false;
+    let mut seen_str_fsst = false;
+    let mut seen_str_raw = false;
 
-        // Verify any FastLanes IntPacked node matches uncompressed scan on all 7 FilterOps.
-        let enc = encode(Codec::FastLanes, &col).unwrap();
-        for node in &enc.tree.nodes {
-            if let Node::IntPacked(packed) = node {
-                let mut unpacked = Vec::new();
-                pack::unpack(packed, &mut unpacked).unwrap();
-                let target = unpacked.get(unpacked.len() / 2).copied().unwrap_or(0);
-                for op in [
-                    FilterOp::Eq(target),
-                    FilterOp::Ne(target),
-                    FilterOp::Lt(target),
-                    FilterOp::Le(target),
-                    FilterOp::Gt(target),
-                    FilterOp::Ge(target),
-                    FilterOp::Between(target.saturating_sub(10), target.saturating_add(10)),
-                ] {
-                    let (want_idx, _) = ref_filter(&unpacked, op);
-                    filter_interleaved(packed, op, &mut idx_buf).unwrap();
-                    assert_eq!(
-                        idx_buf, want_idx,
-                        "cascade IntPacked filter mismatch trial={trial}"
+    for trial in 0..fuzz_blocks {
+        // Mix compact sizes with full 1024/1025-row FastLanes vector blocks.
+        let len = if trial % 16 == 0 {
+            compact_lens[10 + (trial / 16) % 2]
+        } else {
+            compact_lens[trial % 10]
+        };
+        let valid = match trial % 6 {
+            0 => Some((0..len).map(|_| rng.below(5) != 0).collect()),
+            3 => Some((0..len).map(|i| i % 2 == 0).collect()),
+            _ => None,
+        };
+
+        let col = match trial % 13 {
+            // Integer: arbitrary bit-width 0..=64 (FOR / FastLanes u64).
+            0 | 1 => {
+                let width = (trial as u32) % 65;
+                let mask = if width == 0 {
+                    0
+                } else {
+                    u64::MAX >> (64 - width)
+                };
+                let base = rng.next();
+                let vals: Vec<i64> = (0..len)
+                    .map(|_| base.wrapping_add(rng.next() & mask).cast_signed())
+                    .collect();
+                // Also fuzz FastLanes u32 1024-value pack/unpack on every 1024-row width<=32 trial.
+                if len >= VECTOR && width <= 32 {
+                    let w8 = width as u8;
+                    let mask32 = if w8 == 0 {
+                        0u32
+                    } else if w8 == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << w8) - 1
+                    };
+                    let base32 = base as u32;
+                    let mut u32_in = [0u32; VECTOR];
+                    for slot in &mut u32_in {
+                        *slot = base32.wrapping_add((rng.next() as u32) & mask32);
+                    }
+                    let words = fastlanes_u32_words(w8);
+                    fastlanes_pack_u32(&u32_in, w8, base32, &mut u32_packed_buf[..words]).unwrap();
+                    fastlanes_unpack_add_u32(
+                        &u32_packed_buf[..words],
+                        w8,
+                        base32,
+                        &mut u32_out_buf,
+                    )
+                    .unwrap();
+                    assert_eq!(u32_out_buf, u32_in, "fuzz u32 trial={trial} w={w8}");
+                }
+                Column {
+                    values: Values::Int(vals),
+                    valid,
+                }
+            }
+            // Integer: constant (IntOne).
+            2 => {
+                let c = rng.next().cast_signed();
+                Column {
+                    values: Values::Int(vec![c; len]),
+                    valid,
+                }
+            }
+            // Integer: long runs (IntRle).
+            3 => {
+                let mut vals = Vec::with_capacity(len);
+                let mut cur = rng.next().cast_signed();
+                for i in 0..len {
+                    if i % 37 == 0 {
+                        cur = rng.next().cast_signed();
+                    }
+                    vals.push(cur);
+                }
+                Column {
+                    values: Values::Int(vals),
+                    valid,
+                }
+            }
+            // Integer: low-cardinality wide values (IntDict).
+            4 => {
+                let dict: [i64; 8] = std::array::from_fn(|_| rng.next().cast_signed());
+                let vals = (0..len).map(|_| dict[(rng.next() as usize) % 8]).collect();
+                Column {
+                    values: Values::Int(vals),
+                    valid,
+                }
+            }
+            // Integer: monotonic timestamps (IntDelta).
+            5 => {
+                let mut cur = 1_700_000_000_000i64 + (rng.below(10_000) as i64);
+                let mut vals = Vec::with_capacity(len);
+                for _ in 0..len {
+                    vals.push(cur);
+                    cur = cur.wrapping_add(1 + (rng.below(16) as i64));
+                }
+                Column {
+                    values: Values::Int(vals),
+                    valid,
+                }
+            }
+            // Double: 2-decimal prices with occasional non-decimal patches (DblDecimal).
+            6 => {
+                let vals = (0..len)
+                    .map(|i| {
+                        if i % 61 == 59 {
+                            f64::from_bits(0x7ff8_0000_0000_0001)
+                        } else {
+                            ((rng.below(100_000) as f64) - 50_000.0) / 100.0
+                        }
+                    })
+                    .collect();
+                Column {
+                    values: Values::Double(vals),
+                    valid,
+                }
+            }
+            // Double: specials + NaNs + runs.
+            7 => {
+                let pool = [
+                    0.0,
+                    -0.0,
+                    1.0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NAN,
+                    f64::from_bits(1),
+                    f64::MAX,
+                ];
+                let vals = (0..len)
+                    .map(|i| pool[(i / 5 + trial) % pool.len()])
+                    .collect();
+                Column {
+                    values: Values::Double(vals),
+                    valid,
+                }
+            }
+            // String: constant (StrOne).
+            8 => {
+                let s = format!("const-row-{}", trial % 17);
+                let mut strs = Strings::new();
+                for _ in 0..len {
+                    strs.push(s.as_bytes());
+                }
+                Column {
+                    values: Values::Str(strs),
+                    valid,
+                }
+            }
+            // String: repeated runs (StrRle).
+            9 => {
+                let mut strs = Strings::new();
+                let mut cur = format!("run-{:04}-payload", trial % 97);
+                for i in 0..len {
+                    if i % 29 == 0 {
+                        cur = format!("run-{:04}-payload-{}", trial % 97, i / 29);
+                    }
+                    strs.push(cur.as_bytes());
+                }
+                Column {
+                    values: Values::Str(strs),
+                    valid,
+                }
+            }
+            // String: low-cardinality long templates (StrDict -> StrFsst).
+            10 => {
+                let templates: [String; 8] = std::array::from_fn(|k| {
+                    format!(
+                        "https://api.amphora.dev/v2/clusters/us-east-1/shards/shard-{k:02}/trial-{}",
+                        trial % 7
+                    )
+                });
+                let mut strs = Strings::new();
+                for _ in 0..len {
+                    strs.push(templates[(rng.next() as usize) % templates.len()].as_bytes());
+                }
+                Column {
+                    values: Values::Str(strs),
+                    valid,
+                }
+            }
+            // String: distinct structured URLs/JSON (StrFsst).
+            11 => {
+                let mut strs = Strings::new();
+                for i in 0..len {
+                    let s = format!(
+                        "https://cdn.amphora.dev/v1/organizations/engineering/objects/item-{i:06}?format=json&seed={:08x}",
+                        rng.next() as u32
                     );
+                    strs.push(s.as_bytes());
+                }
+                Column {
+                    values: Values::Str(strs),
+                    valid,
+                }
+            }
+            // String/blob: hostile NUL/0xFF + incompressible random bytes (StrRaw).
+            _ => {
+                let mut strs = Strings::new();
+                for i in 0..len {
+                    if i % 9 == 0 {
+                        strs.push(&[0x00, 0xFF, 0x00, (rng.next() as u8), 0xFF]);
+                    } else {
+                        let slen = (rng.below(40) as usize) + 8;
+                        let mut buf = [0u8; 48];
+                        for b in &mut buf[..slen] {
+                            *b = rng.next() as u8;
+                        }
+                        strs.push(&buf[..slen]);
+                    }
+                }
+                Column {
+                    values: Values::Str(strs),
+                    valid,
+                }
+            }
+        };
+
+        for codec in CODECS {
+            let enc = encode(codec, &col)
+                .unwrap_or_else(|e| panic!("fuzz trial={trial} {codec:?} encode: {e}"));
+            for node in &enc.tree.nodes {
+                match node {
+                    Node::IntOne { .. } => seen_int_one = true,
+                    Node::IntRle { .. } => seen_int_rle = true,
+                    Node::IntDict { .. } => seen_int_dict = true,
+                    Node::IntDelta { .. } => seen_int_delta = true,
+                    Node::IntPacked(_) => seen_int_packed = true,
+                    Node::DblDecimal { .. } => seen_dbl_decimal = true,
+                    Node::StrOne { .. } => seen_str_one = true,
+                    Node::StrDict { .. } => seen_str_dict = true,
+                    Node::StrFsst { .. } => seen_str_fsst = true,
+                    Node::StrRaw { .. } => seen_str_raw = true,
+                    _ => {}
+                }
+            }
+            let dec = enc
+                .decode()
+                .unwrap_or_else(|e| panic!("fuzz trial={trial} {codec:?} decode: {e}"));
+            assert!(
+                col.equal_rows(&dec),
+                "fuzz trial={trial} len={len} {codec:?} decoded rows differ"
+            );
+
+            // Verify FastLanes IntPacked nodes match uncompressed scan on all 7 FilterOps.
+            if codec == Codec::FastLanes && trial % 4 == 0 {
+                for node in &enc.tree.nodes {
+                    if let Node::IntPacked(packed) = node {
+                        let mut unpacked = Vec::new();
+                        pack::unpack(packed, &mut unpacked).unwrap();
+                        let target = unpacked.get(unpacked.len() / 2).copied().unwrap_or(0);
+                        for op in [
+                            FilterOp::Eq(target),
+                            FilterOp::Ne(target),
+                            FilterOp::Lt(target),
+                            FilterOp::Le(target),
+                            FilterOp::Gt(target),
+                            FilterOp::Ge(target),
+                            FilterOp::Between(target.saturating_sub(10), target.saturating_add(10)),
+                        ] {
+                            let (want_idx, _) = ref_filter(&unpacked, op);
+                            filter_interleaved(packed, op, &mut idx_buf).unwrap();
+                            assert_eq!(
+                                idx_buf, want_idx,
+                                "cascade IntPacked filter mismatch trial={trial}"
+                            );
+                        }
+                    }
                 }
             }
         }
     }
+
+    assert!(seen_int_one, "fuzz sweep did not exercise IntOne");
+    assert!(seen_int_rle, "fuzz sweep did not exercise IntRle");
+    assert!(seen_int_dict, "fuzz sweep did not exercise IntDict");
+    assert!(seen_int_delta, "fuzz sweep did not exercise IntDelta");
+    assert!(seen_int_packed, "fuzz sweep did not exercise IntPacked");
+    assert!(seen_dbl_decimal, "fuzz sweep did not exercise DblDecimal");
+    assert!(seen_str_one, "fuzz sweep did not exercise StrOne");
+    assert!(seen_str_dict, "fuzz sweep did not exercise StrDict");
+    assert!(seen_str_fsst, "fuzz sweep did not exercise StrFsst");
+    assert!(seen_str_raw, "fuzz sweep did not exercise StrRaw");
 }
 
 #[test]
@@ -821,6 +1130,33 @@ fn s9_2_1_fsst_compression_ratio_and_incompressible_rejection() {
             let decoded = encoded.decode().unwrap();
             assert!(random_col.equal_rows(&decoded));
         }
+    }
+
+    // 6b. Marginally compressible strings (3-byte fixed prefix + 45 random bytes, ~1.03x raw):
+    // decode-speed-weighted scheme ranking MUST reject StrFsst and choose StrRaw.
+    let marginal_blobs: Vec<Vec<u8>> = (0..2048)
+        .map(|_| {
+            let mut b = Vec::with_capacity(48);
+            b.extend_from_slice(b"id:");
+            for _ in 0..45 {
+                b.push(rng.next() as u8);
+            }
+            b
+        })
+        .collect();
+    let marginal_col = Column {
+        values: Values::Str(make_strings(marginal_blobs.iter().map(Vec::as_slice))),
+        valid: None,
+    };
+    for codec in CODECS {
+        let encoded = encode(codec, &marginal_col).unwrap();
+        assert!(
+            matches!(encoded.tree.nodes.first(), Some(Node::StrRaw { .. })),
+            "marginal strings {codec:?}: decode-speed weighting must pick StrRaw, got {:?}",
+            encoded.tree.nodes.first()
+        );
+        let decoded = encoded.decode().unwrap();
+        assert!(marginal_col.equal_rows(&decoded));
     }
 
     // 7. Corrupt & hostile FSST inputs must return typed errors, never panic.
