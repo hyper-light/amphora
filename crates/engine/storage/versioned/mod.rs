@@ -21,6 +21,7 @@ pub mod columns;
 pub mod columns_ab;
 pub(crate) mod columns_path;
 pub mod columns_sql;
+pub mod commit_envelope;
 #[cfg(test)]
 mod conformance;
 pub mod credit_lease;
@@ -42,6 +43,7 @@ pub mod overflow;
 pub mod page;
 pub mod pool;
 pub mod redo;
+pub mod resolver;
 pub mod row_locks;
 pub mod seqlock_pool;
 #[cfg(test)]
