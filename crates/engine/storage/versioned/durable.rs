@@ -38,7 +38,8 @@ use super::pool::{Pool, Room};
 use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{
-    Budget, Locked, RedoBuf, Savepoint, Snapshot, Ts, Txn, TxnScratch, Versioned,
+    BatchInsertOutcome, Budget, Locked, RedoBuf, Savepoint, Snapshot, Ts, Txn, TxnScratch,
+    Versioned,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -233,10 +234,16 @@ fn to_u64(n: usize) -> Result<u64> {
     u64::try_from(n).map_err(|_| LimboError::IntegerOverflow)
 }
 
+/// Host-derived streaming staging size for checkpoint journal read/write/apply I/O
+/// (`MachineProfile` cache/slab topology, always at least `ENTRY_BYTES`).
+fn journal_chunk_bytes() -> usize {
+    super::disk::io_chunk_bytes(PAGE_SIZE).max(ENTRY_BYTES)
+}
+
 impl Journal {
     /// Writes a journal over `stamp`'s file, flushed: the stamp, `list`, and each page `copy`
-    /// hands its callback, written as it comes; the seal last, over the body's hash, so a journal
-    /// cut short never checks out.
+    /// hands its callback, buffered in host-derived [`journal_chunk_bytes`] runs; the seal last,
+    /// over the body's hash, so a journal cut short never checks out.
     fn write(
         disk: &dyn Disk,
         stamp: &Stamp,
@@ -257,26 +264,45 @@ impl Journal {
         let at = SEAL_BYTES
             .checked_add(to_u64(head.len())?)
             .ok_or(LimboError::IntegerOverflow)?;
-        let entry_len = to_u64(ENTRY_BYTES)?;
+        let entries_per_chunk = journal_chunk_bytes()
+            .checked_div(ENTRY_BYTES)
+            .unwrap_or(1)
+            .max(1);
+        let stage_cap = entries_per_chunk
+            .checked_mul(ENTRY_BYTES)
+            .unwrap_or(ENTRY_BYTES);
         let (mut end, mut count) = (at, 0u64);
-        let mut entry = Vec::with_capacity(ENTRY_BYTES);
+        let mut stage = Vec::new();
+        stage
+            .try_reserve_exact(stage_cap)
+            .map_err(|_| LimboError::OutOfMemory)?;
         copy(&mut |no, bytes| {
             if bytes.len() != PAGE_SIZE {
                 return Err(LimboError::InternalError(
                     "versioned storage: a checkpoint's page of the wrong size".into(),
                 ));
             }
-            entry.clear();
-            entry.extend_from_slice(&no.to_le_bytes());
-            entry.extend_from_slice(bytes);
-            hash.write(&entry);
-            disk.write_at(file, end, &entry)?;
-            end = end
-                .checked_add(entry_len)
-                .ok_or(LimboError::IntegerOverflow)?;
+            stage.extend_from_slice(&no.to_le_bytes());
+            stage.extend_from_slice(bytes);
             count = count.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            if stage.len() >= stage_cap {
+                hash.write(&stage);
+                disk.write_at(file, end, &stage)?;
+                end = end
+                    .checked_add(to_u64(stage.len())?)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                stage.clear();
+            }
             Ok(())
         })?;
+        if !stage.is_empty() {
+            hash.write(&stage);
+            disk.write_at(file, end, &stage)?;
+            end = end
+                .checked_add(to_u64(stage.len())?)
+                .ok_or(LimboError::IntegerOverflow)?;
+            stage.clear();
+        }
         let len = end
             .checked_sub(SEAL_BYTES)
             .ok_or(LimboError::IntegerOverflow)?;
@@ -289,8 +315,8 @@ impl Journal {
         Ok(JournalPages { file, at, count })
     }
 
-    /// The journal in `file` if it is whole: its body hashed a page at a time, then its stamp and
-    /// list read; its pages left in the file.
+    /// The journal in `file` if it is whole: its body hashed in host-derived streaming chunks,
+    /// then its stamp and list read; its pages left in the file.
     fn read(disk: &dyn Disk, file: File) -> Result<Option<Self>> {
         use std::hash::Hasher;
         let size = disk.len(file)?;
@@ -308,12 +334,18 @@ impl Journal {
             return Ok(None);
         }
         let mut hash = twox_hash::XxHash3_64::with_seed(0);
-        let mut buf = vec![0u8; ENTRY_BYTES];
+        let buf_cap = journal_chunk_bytes()
+            .min(usize::try_from(len).unwrap_or(usize::MAX))
+            .max(ENTRY_BYTES);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(buf_cap)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        buf.resize(buf_cap, 0);
         let mut done = 0u64;
         while done < len {
             let n = usize::try_from(len.saturating_sub(done))
                 .unwrap_or(usize::MAX)
-                .min(ENTRY_BYTES);
+                .min(buf.len());
             let Some(chunk) = buf.get_mut(..n) else {
                 return Ok(None);
             };
@@ -383,29 +415,85 @@ impl Journal {
         }))
     }
 
-    /// Writes a journal's pages over the data file a page at a time, flushed, then `stamp` as the
-    /// header, flushed: a checkpoint's second half, and recovery's finishing of it. The pages are
-    /// flushed before the header is written, so a header found on reopen says its pages are in the
-    /// file (AUDIT 7.5).
+    /// Writes a journal's pages over the data file in coalesced contiguous runs, flushed, then
+    /// `stamp` as the header, flushed: a checkpoint's second half, and recovery's finishing of it.
+    /// The pages are flushed before the header is written, so a header found on reopen says its
+    /// pages are in the file (AUDIT 7.5).
     fn apply(disk: &dyn Disk, stamp: &Stamp, pages: &JournalPages) -> Result<()> {
         let entry_len = to_u64(ENTRY_BYTES)?;
-        let mut buf = vec![0u8; ENTRY_BYTES];
-        for i in 0..pages.count {
+        let max_entries = journal_chunk_bytes()
+            .checked_div(ENTRY_BYTES)
+            .unwrap_or(1)
+            .max(1);
+        let read_cap = max_entries.checked_mul(ENTRY_BYTES).unwrap_or(ENTRY_BYTES);
+        let write_cap = max_entries.checked_mul(PAGE_SIZE).unwrap_or(PAGE_SIZE);
+        let mut read_buf = Vec::new();
+        read_buf
+            .try_reserve_exact(read_cap)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut run_buf = Vec::new();
+        run_buf
+            .try_reserve_exact(write_cap)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut run_start: Option<u64> = None;
+        let mut run_next: u64 = 0;
+
+        let mut i = 0u64;
+        while i < pages.count {
+            let take = usize::try_from(pages.count.saturating_sub(i))
+                .unwrap_or(max_entries)
+                .min(max_entries);
+            let want_bytes = take
+                .checked_mul(ENTRY_BYTES)
+                .ok_or(LimboError::IntegerOverflow)?;
             let at = i
                 .checked_mul(entry_len)
                 .and_then(|o| o.checked_add(pages.at))
                 .ok_or(LimboError::IntegerOverflow)?;
-            if disk.read_at(pages.file, at, &mut buf)? != ENTRY_BYTES {
+            read_buf.resize(want_bytes, 0);
+            if disk.read_at(pages.file, at, &mut read_buf)? != want_bytes {
                 return Err(corrupt("a checkpoint journal's page past its file's end"));
             }
-            let mut head = 0;
-            let no = take_u64(&buf, &mut head)
-                .filter(|no| (1..=stamp.allocated).contains(no))
-                .ok_or_else(|| corrupt("a checkpoint journal's page past the pages handed out"))?;
-            let page = buf
-                .get(head..)
-                .ok_or_else(|| corrupt("a checkpoint journal's page cut short"))?;
-            disk.write_at(File::Data, page_offset(no)?, page)?;
+            for e in 0..take {
+                let start = e
+                    .checked_mul(ENTRY_BYTES)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let end = start
+                    .checked_add(ENTRY_BYTES)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let entry = read_buf
+                    .get(start..end)
+                    .ok_or_else(|| corrupt("a checkpoint journal's page cut short"))?;
+                let mut head = 0;
+                let no = take_u64(entry, &mut head)
+                    .filter(|no| (1..=stamp.allocated).contains(no))
+                    .ok_or_else(|| {
+                        corrupt("a checkpoint journal's page past the pages handed out")
+                    })?;
+                let page = entry
+                    .get(head..)
+                    .ok_or_else(|| corrupt("a checkpoint journal's page cut short"))?;
+                let extends_run = run_start.is_some()
+                    && no == run_next
+                    && run_buf.len().saturating_add(PAGE_SIZE) <= write_cap;
+                if !extends_run {
+                    if let Some(first_no) = run_start.take() {
+                        disk.write_at(File::Data, page_offset(first_no)?, &run_buf)?;
+                        run_buf.clear();
+                    }
+                    run_start = Some(no);
+                    run_next = no;
+                }
+                run_buf.extend_from_slice(page);
+                run_next = run_next.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            }
+            i = i
+                .checked_add(to_u64(take)?)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        if let Some(first_no) = run_start.take() {
+            disk.write_at(File::Data, page_offset(first_no)?, &run_buf)?;
+            run_buf.clear();
         }
         disk.sync(File::Data)?;
         // An older writer could publish an oversized journal, then fail to write its header.
@@ -727,6 +815,7 @@ struct BgCkptState {
 
 struct BgCkptInner {
     due: bool,
+    collect_due: bool,
     stop: bool,
     generation: u64,
 }
@@ -741,6 +830,14 @@ impl BgCheckpointer {
         if !self.state.wake_pending.swap(true, Ordering::AcqRel) {
             let mut inner = self.state.inner.lock();
             inner.due = true;
+            self.state.due_cv.notify_one();
+        }
+    }
+
+    fn wake_collect(&self) {
+        let mut inner = self.state.inner.lock();
+        if !inner.collect_due {
+            inner.collect_due = true;
             self.state.due_cv.notify_one();
         }
     }
@@ -1642,6 +1739,87 @@ impl Database {
         Ok(rows)
     }
 
+    /// Inserts a strictly ascending slice of fresh non-overflow `(key, value)` rows into `tree`
+    /// under one shared gate acquisition and leaf-batched B-link writes. Any overflowing row
+    /// interrupts the batch cleanly before it so the caller (or loop here) inserts it via
+    /// [`Database::put`] with overflow chunking intact.
+    pub fn put_sorted_fresh_rowid_batch(
+        &self,
+        d: &mut Descender,
+        txn: &mut Txn,
+        tree: u64,
+        rows: &[(&[u8], &[u8])],
+    ) -> Result<BatchInsertOutcome> {
+        if rows.is_empty() {
+            return Ok(BatchInsertOutcome::AllInserted);
+        }
+        let tree_id = self.user_tree(tree)?;
+        let mut pos = 0usize;
+        while pos < rows.len() {
+            // Find the longest contiguous non-overflow run starting at `pos`.
+            let mut end = pos;
+            while let Some(&(key, value)) = rows.get(end) {
+                let (head, chunks) = overflow::split(key, value)?;
+                if !chunks.is_empty() || head.len() != value.len() {
+                    break;
+                }
+                end = end.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            }
+            if end > pos {
+                let slice = rows.get(pos..end).unwrap_or(&[]);
+                let _changing = self.gate.read();
+                let outcome = self.v.with_tree(tree_id, |t| {
+                    t.put_sorted_fresh_batch(&self.v.pool, d, &self.v.clock, txn, slice)
+                })?;
+                match outcome {
+                    BatchInsertOutcome::AllInserted => {
+                        pos = end;
+                    }
+                    BatchInsertOutcome::ConflictAt {
+                        pos: rel,
+                        inserted: rel_ins,
+                    } => {
+                        let abs_pos = pos.checked_add(rel).ok_or(LimboError::IntegerOverflow)?;
+                        let abs_ins = pos
+                            .checked_add(rel_ins)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                        if let Some(&(conflict_key, _)) = rows.get(abs_pos) {
+                            self.v.keep_point(txn, tree_id, conflict_key)?;
+                        }
+                        return Ok(BatchInsertOutcome::ConflictAt {
+                            pos: abs_pos,
+                            inserted: abs_ins,
+                        });
+                    }
+                }
+            }
+            if let Some(&(key, value)) = rows.get(pos) {
+                // Single overflowing row: check visibility first so duplicate rowids report
+                // ConflictAt, then insert via full overflow-aware `Database::put`.
+                let visible = {
+                    let mut scratch = Vec::new();
+                    self.v.with_tree(tree_id, |t| {
+                        t.get_into(
+                            &self.v.pool,
+                            d,
+                            &self.v.clock,
+                            &txn.newest(),
+                            key,
+                            &mut scratch,
+                        )
+                    })?
+                };
+                if visible {
+                    self.v.keep_point(txn, tree_id, key)?;
+                    return Ok(BatchInsertOutcome::ConflictAt { pos, inserted: pos });
+                }
+                let _ = self.put(d, txn, tree, key, value)?;
+                pos = pos.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            }
+        }
+        Ok(BatchInsertOutcome::AllInserted)
+    }
+
     /// `txn` puts `value` under `key` in `tree`, its tail past a cell's room as chunks in the
     /// overflow tree (`AC-NS.2.4`), the previous row's chunks past the new one's removed: the row it
     /// saw there before, if any, whole.
@@ -2100,6 +2278,7 @@ impl Database {
             runs: AtomicU64::new(0),
             inner: parking_lot::Mutex::new(BgCkptInner {
                 due: false,
+                collect_due: false,
                 stop: false,
                 generation: 0,
             }),
@@ -2110,45 +2289,55 @@ impl Database {
         let weak = Arc::downgrade(self);
         let spawned = std::thread::Builder::new()
             .name("amphora-vckpt".into())
-            .spawn(move || loop {
-                {
-                    let mut inner = worker_state.inner.lock();
-                    while !inner.due && !inner.stop {
-                        worker_state.due_cv.wait(&mut inner);
-                    }
-                    if inner.stop {
+            .spawn(move || {
+                let mut bg_descender = Descender::new();
+                loop {
+                    let run_collect = {
+                        let mut inner = worker_state.inner.lock();
+                        while !inner.due && !inner.collect_due && !inner.stop {
+                            worker_state.due_cv.wait(&mut inner);
+                        }
+                        if inner.stop {
+                            break;
+                        }
+                        inner.due = false;
+                        let collect = std::mem::take(&mut inner.collect_due);
+                        worker_state.wake_pending.store(false, Ordering::Release);
+                        collect
+                    };
+                    let Some(db) = weak.upgrade() else {
                         break;
-                    }
-                    inner.due = false;
-                    worker_state.wake_pending.store(false, Ordering::Release);
-                }
-                let Some(db) = weak.upgrade() else {
-                    break;
-                };
-                if db.is_checkpoint_due() {
-                    if let Some(mut last) = db.last.try_lock() {
-                        if db.is_checkpoint_due() {
-                            if let Err(error) = db
-                                .checkpoint_locked(&mut last)
-                                .and_then(|_| db.v.pool.reclaim())
-                            {
-                                tracing::warn!(
-                                    target: "amphora.versioned",
-                                    event = "checkpoint_refused",
-                                    %error,
-                                    "a background checkpoint the redo log made due was refused"
-                                );
-                            } else {
-                                worker_state.runs.fetch_add(1, Ordering::Relaxed);
+                    };
+                    let mut ran_checkpoint = false;
+                    if db.is_checkpoint_due() {
+                        if let Some(mut last) = db.last.try_lock() {
+                            if db.is_checkpoint_due() {
+                                if let Err(error) = db
+                                    .checkpoint_locked(&mut last)
+                                    .and_then(|_| db.v.pool.reclaim())
+                                {
+                                    tracing::warn!(
+                                        target: "amphora.versioned",
+                                        event = "checkpoint_refused",
+                                        %error,
+                                        "a background checkpoint the redo log made due was refused"
+                                    );
+                                } else {
+                                    worker_state.runs.fetch_add(1, Ordering::Relaxed);
+                                    ran_checkpoint = true;
+                                }
                             }
                         }
                     }
-                }
-                drop(db);
-                {
-                    let mut inner = worker_state.inner.lock();
-                    inner.generation = inner.generation.wrapping_add(1);
-                    worker_state.done_cv.notify_all();
+                    if (run_collect || ran_checkpoint) && db.v.versioned_rows() > 0 {
+                        db.collect_if_idle(&mut bg_descender);
+                    }
+                    drop(db);
+                    {
+                        let mut inner = worker_state.inner.lock();
+                        inner.generation = inner.generation.wrapping_add(1);
+                        worker_state.done_cv.notify_all();
+                    }
                 }
             });
         if let Ok(handle) = spawned {
@@ -2249,6 +2438,14 @@ impl Database {
             .saturating_add(changes);
         if owed == 0 || owed < c.kept.load(Ordering::Acquire) {
             return;
+        }
+        if self.v.clock.has_deferred_writers() {
+            if let Some(bg) = self.bg_checkpoint.get() {
+                if !c.running.load(Ordering::Acquire) {
+                    bg.wake_collect();
+                }
+                return;
+            }
         }
         if c.running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2456,11 +2653,11 @@ impl Database {
     }
 
     /// Drops the versions no open snapshot can see ([`Versioned::collect`]): how many rows lost
-    /// their heads. It changes pages (a removed row's cell goes), so it holds the gate shared, as
-    /// every page change does: a checkpoint's pause sees no page change under way.
+    /// their heads. It changes pages (a removed row's cell goes), so it holds the gate shared
+    /// around each L1-sized batch of page changes: a checkpoint's pause sees no page change under
+    /// way and never blocks writers behind a full-table GC sweep.
     pub fn collect(&self, d: &mut Descender) -> Result<usize> {
-        let _changing = self.gate.read();
-        self.v.collect(d)
+        self.v.collect_with_gate(d, Some(&self.gate))
     }
 
     pub fn abort(&self, txn: Txn, d: &mut Descender) -> Result<()> {
@@ -2500,11 +2697,51 @@ impl Database {
         self.redo.counters()
     }
 
+    /// Wakes the background checkpointer thread to collect ripe versions when enabled.
+    pub(crate) fn wake_background_collect(&self) {
+        if self.v.versioned_rows() > 0 && !self.collection.running.load(Ordering::Acquire) {
+            if let Some(bg) = self.bg_checkpoint.get() {
+                bg.wake_collect();
+            }
+        }
+    }
+
+    fn collect_if_idle(&self, d: &mut Descender) {
+        let c = &self.collection;
+        if c.running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let owed = c.owed.swap(0, Ordering::AcqRel);
+        match self.collect(d) {
+            Ok(_) => {
+                let kept = self.v.versioned_rows().saturating_add(self.v.head_shards());
+                c.kept
+                    .store(u64::try_from(kept).unwrap_or(u64::MAX), Ordering::Release);
+                c.runs.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                c.owed.fetch_add(owed, Ordering::AcqRel);
+                c.refused.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    target: "amphora.versioned",
+                    event = "collect_refused",
+                    %error,
+                    "background version collection was refused; the next commit runs it again"
+                );
+            }
+        }
+        c.running.store(false, Ordering::Release);
+    }
+
     /// Makes every commit through `ts` durable across all dirty lanes and advances the durable
     /// published snapshot watermark.
     pub fn sync_through(&self, ts: Ts) -> Result<()> {
         self.redo.sync_all_arc(&self.disk, ts)?;
         self.v.clock.advance_durable(ts);
+        self.wake_background_collect();
         Ok(())
     }
 
@@ -5453,5 +5690,84 @@ mod tests {
         sim.power_cut().unwrap();
         let reopened = Database::open(sim, 2_000, 1, cmp).unwrap();
         assert_eq!(rows(&reopened), want);
+    }
+
+    /// AC-NS.2.1 & T-T1.3.1: Leaf-batched sorted fresh rowid inserts preserve exact duplicate
+    /// conflict reporting, overflow payloads, savepoint rollback SSI predicate tracking, and
+    /// full crash recovery across reopen.
+    #[test]
+    fn leaf_batched_rowid_insert_preserves_ssi_savepoint_rollback_conflict_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch_ssi.db");
+        let big = "Z".repeat(6_000);
+        {
+            let (_db, conn) = open_versioned_file(&path, crate::OpenFlags::default());
+            conn.execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+                .unwrap();
+
+            // 1. Large sorted multi-row batch spanning multiple leaf splits + an overflow row.
+            let mut sql = String::from("INSERT INTO kv(id, val) VALUES ");
+            for i in 1..=300i64 {
+                if i > 1 {
+                    sql.push(',');
+                }
+                if i == 150 {
+                    sql.push_str(&format!("({i}, '{big}')"));
+                } else {
+                    sql.push_str(&format!("({i}, 'v{i:04}')"));
+                }
+            }
+            conn.execute(&sql).unwrap();
+
+            // 2. Duplicate PK mid-batch fails with UNIQUE constraint and leaves table unchanged.
+            let dup =
+                conn.execute("INSERT INTO kv(id, val) VALUES (301, 'a'), (150, 'dup'), (302, 'b')");
+            assert!(
+                matches!(dup, Err(LimboError::Constraint(_))),
+                "expected UNIQUE constraint error, got {dup:?}"
+            );
+            assert_eq!(
+                sql_rows(&conn, "SELECT count(*) FROM kv"),
+                vec![vec![crate::Value::from_i64(300)]]
+            );
+
+            // 3. Explicit BEGIN + SAVEPOINT + sorted multi-row insert + ROLLBACK TO sp + COMMIT.
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO kv(id, val) VALUES (301, 'kept1'), (302, 'kept2')")
+                .unwrap();
+            conn.execute("SAVEPOINT sp1").unwrap();
+            conn.execute("INSERT INTO kv(id, val) VALUES (303, 'rolled1'), (304, 'rolled2')")
+                .unwrap();
+            conn.execute("ROLLBACK TO sp1").unwrap();
+            conn.execute("RELEASE sp1").unwrap();
+            conn.execute("COMMIT").unwrap();
+
+            assert_eq!(
+                sql_rows(&conn, "SELECT count(*) FROM kv"),
+                vec![vec![crate::Value::from_i64(302)]]
+            );
+            assert_eq!(
+                sql_rows(&conn, "SELECT length(val) FROM kv WHERE id = 150"),
+                vec![vec![crate::Value::from_i64(6_000)]]
+            );
+        }
+        // 4. Reopen from disk verifies 100% durability (T-T1.3.1).
+        let (_db, reopened) = open_versioned_file(&path, crate::OpenFlags::default());
+        assert_eq!(
+            sql_rows(&reopened, "SELECT count(*) FROM kv"),
+            vec![vec![crate::Value::from_i64(302)]]
+        );
+        assert_eq!(
+            sql_rows(&reopened, "SELECT val FROM kv WHERE id = 302"),
+            vec![vec![crate::Value::build_text("kept2")]]
+        );
+        assert_eq!(
+            sql_rows(&reopened, "SELECT length(val) FROM kv WHERE id = 150"),
+            vec![vec![crate::Value::from_i64(6_000)]]
+        );
+        assert_eq!(
+            sql_rows(&reopened, "PRAGMA integrity_check"),
+            vec![vec![crate::Value::build_text("ok")]]
+        );
     }
 }

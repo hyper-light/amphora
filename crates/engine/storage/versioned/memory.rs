@@ -34,8 +34,8 @@ pub trait Source: Send + Sync {
     }
 }
 
-/// The source every storage opened without one shares: the machine's memory, read again at every
-/// take, less what the storages hold. A process with a budget of its own gives that instead.
+/// The source every storage opened without one shares: the machine's physical memory less what
+/// the storages hold. A process with a budget of its own gives that instead.
 pub struct Machine {
     held: AtomicU64,
 }
@@ -290,13 +290,39 @@ pub(crate) fn test_global_memory_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The machine's physical memory in bytes: its pages times their size.
+/// The machine's physical memory in bytes, queried once from the OS (`sysconf` on Unix,
+/// `GlobalMemoryStatusEx` on Windows) and cached in an `AtomicU64` (`0` = uncached) so hot-path
+/// memory-budget checks never invoke kernel `sysctl` syscalls while transient OS query failures
+/// are never cached.
+pub fn machine_bytes() -> Result<u64> {
+    static CACHED_MACHINE_BYTES: AtomicU64 = AtomicU64::new(0);
+    machine_bytes_with(&CACHED_MACHINE_BYTES, query_machine_bytes)
+}
+
+fn machine_bytes_with(cache: &AtomicU64, query: impl FnOnce() -> Result<u64>) -> Result<u64> {
+    let cached = cache.load(Ordering::Acquire);
+    if cached != 0 {
+        return Ok(cached);
+    }
+    let queried = query()?;
+    if queried == 0 {
+        return Err(LimboError::InternalError(
+            "versioned storage: the system reported zero physical memory".into(),
+        ));
+    }
+    match cache.compare_exchange(0, queried, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(queried),
+        Err(existing) => Ok(existing),
+    }
+}
+
+/// Queries the machine's physical memory in bytes: its pages times their size.
 #[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "sysconf is libc's; CLAUDE.md §12 names this file"
 )]
-pub fn machine_bytes() -> Result<u64> {
+fn query_machine_bytes() -> Result<u64> {
     // SAFETY: sysconf reads a system value by name; it takes no pointer and touches no memory of
     // ours. A name the system doesn't know returns -1, which the conversion below refuses.
     let (pages, size) = unsafe {
@@ -318,13 +344,13 @@ pub fn machine_bytes() -> Result<u64> {
         })
 }
 
-/// The machine's physical memory in bytes.
+/// Queries the machine's physical memory in bytes.
 #[cfg(windows)]
 #[expect(
     unsafe_code,
     reason = "GlobalMemoryStatusEx is Win32's; CLAUDE.md §12 names this file"
 )]
-pub fn machine_bytes() -> Result<u64> {
+fn query_machine_bytes() -> Result<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX {
         dwLength: u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>())
@@ -351,7 +377,7 @@ pub fn machine_bytes() -> Result<u64> {
 
 /// Neither Unix nor Windows: the shell gives the budget.
 #[cfg(not(any(unix, windows)))]
-pub fn machine_bytes() -> Result<u64> {
+fn query_machine_bytes() -> Result<u64> {
     Err(LimboError::InvalidArgument(format!(
         "versioned storage: the machine's memory isn't known on {}; give a budget (ConnectOpts::with_memory_budget)",
         std::env::consts::OS
@@ -447,6 +473,31 @@ mod tests {
         assert_eq!(source.held(), 0);
         source.take("a test's versions", total).unwrap();
         source.give(total);
+    }
+
+    /// AC-MB.1.1: `machine_bytes()` caches a validated positive physical memory size so repeated
+    /// budget checks avoid kernel syscalls, while never caching errors or zero results.
+    #[test]
+    fn machine_bytes_caches_positive_result_and_never_caches_error() {
+        let cache = AtomicU64::new(0);
+        assert!(
+            machine_bytes_with(&cache, || Err(LimboError::InternalError("fail".into()))).is_err()
+        );
+        assert_eq!(cache.load(Ordering::Acquire), 0);
+        assert!(machine_bytes_with(&cache, || Ok(0)).is_err());
+        assert_eq!(cache.load(Ordering::Acquire), 0);
+        assert_eq!(
+            machine_bytes_with(&cache, || Ok(64 * 1024 * 1024)).unwrap(),
+            64 * 1024 * 1024
+        );
+        let mut called_again = false;
+        let cached = machine_bytes_with(&cache, || {
+            called_again = true;
+            Ok(128 * 1024 * 1024)
+        })
+        .unwrap();
+        assert_eq!(cached, 64 * 1024 * 1024);
+        assert!(!called_again);
     }
 
     /// G1: `os_page_size()` returns the runtime host page size as a positive power of two.

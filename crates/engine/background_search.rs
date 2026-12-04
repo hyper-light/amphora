@@ -34,7 +34,7 @@
 //! connection gone), kept (the fast plan stands), replaced (the exact plan handed back) or failed.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::connection::PrepareOptions;
@@ -443,6 +443,7 @@ fn worker_loop(shared: &WorkerShared) {
 #[derive(Default)]
 pub(crate) struct IdleSearches {
     queue: parking_lot::Mutex<VecDeque<SearchRequest>>,
+    pending_count: AtomicUsize,
     running: AtomicBool,
 }
 
@@ -453,7 +454,9 @@ impl IdleSearches {
             let mut queue = self.queue.lock();
             // One live request a statement: the bound is the statements, never a count of ours.
             let capacity = queue.len().saturating_add(1);
-            push_bounded(&mut queue, request, capacity, SearchRequest::live)
+            let gone = push_bounded(&mut queue, request, capacity, SearchRequest::live);
+            self.pending_count.store(queue.len(), Ordering::Release);
+            gone
         };
         counters.end(gone);
     }
@@ -464,12 +467,21 @@ impl IdleSearches {
     /// abandoned, which costs no search. One is the least work that still moves the queue on: the
     /// bound is the search, never a count or a time of ours. A search that makes the connection
     /// idle again (none does) doesn't start another inside it.
+    #[inline]
     pub(crate) fn run(&self, counters: &SearchCounters) {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
         loop {
-            let next = self.queue.lock().pop_front();
+            let next = {
+                let mut queue = self.queue.lock();
+                let item = queue.pop_front();
+                self.pending_count.store(queue.len(), Ordering::Release);
+                item
+            };
             let Some(request) = next else {
                 break;
             };
@@ -484,7 +496,7 @@ impl IdleSearches {
 
     /// The searches waiting for the connection to go idle.
     pub(crate) fn pending(&self) -> usize {
-        self.queue.lock().len()
+        self.pending_count.load(Ordering::Acquire)
     }
 }
 

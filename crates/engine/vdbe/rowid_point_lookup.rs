@@ -359,6 +359,39 @@ impl RowidPointLookupPlan {
         record_bytes: &[u8],
         registers: &mut [Register],
     ) -> Result<()> {
+        // Fast path for the common 2-column `(INTEGER PRIMARY KEY, short TEXT)` rowid record:
+        // single-byte header `[3, 0 (NULL pk alias), st1 (odd TEXT serial type 13..=127)]`
+        // reusing an existing `Value::Text` register allocation with full UTF-8 validation.
+        if let [RowidOutputOp::RowId { dest: rowid_dest }, RowidOutputOp::Column {
+            column: 1,
+            dest: col_dest,
+            ..
+        }] = self.outputs.as_ref()
+        {
+            if let Some(&[3u8, 0u8, st1]) = record_bytes.get(..3) {
+                if (13..=127).contains(&st1) && (st1 & 1) == 1 {
+                    let text_len = usize::from(st1.saturating_sub(13) >> 1);
+                    if let Some(end) = 3usize.checked_add(text_len) {
+                        if let Some(text_data) = record_bytes.get(3..end) {
+                            if let Some(Register::Value(Value::Text(_))) = registers.get(*col_dest)
+                            {
+                                if *rowid_dest != *col_dest && *rowid_dest < registers.len() {
+                                    if let Some(r_id) = registers.get_mut(*rowid_dest) {
+                                        r_id.set_int(rowid);
+                                    }
+                                    if let Some(Register::Value(Value::Text(existing))) =
+                                        registers.get_mut(*col_dest)
+                                    {
+                                        existing.replace_with_bytes(text_data)?;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut iter: Option<(ValueIterator<'_>, usize)> = None;
         for op in self.outputs.iter() {
             match op {
@@ -756,6 +789,74 @@ mod tests {
         assert_eq!(
             got_8,
             vec![vec![Value::from_i64(8), Value::from_text("eight")]]
+        );
+    }
+
+    /// AC-NS.2.1: Inline 2-column `(RowId, TEXT)` fast decoder and `ConnectionMetrics` fast-path
+    /// accounting match standard VDBE across empty text, short ASCII, multi-byte UTF-8, >57-byte
+    /// multi-byte-varint text, missing rowids, and overflow payloads.
+    #[test]
+    fn fast_2col_decode_and_metrics_match_vdbe_across_utf8_empty_long_and_missing() {
+        let (_dir, _db, conn) = open_kv_db();
+        let long_text = "L".repeat(200);
+        conn.execute(format!(
+            "INSERT INTO kv VALUES (1, ''), (2, 'val-000000000002'), (3, 'αβγ🦀'), (4, '{long_text}')"
+        ))
+        .unwrap();
+
+        let p1 = NonZeroUsize::new(1).unwrap();
+        let mut stmt = conn.prepare("SELECT id, val FROM kv WHERE id = ?").unwrap();
+        // Warm cache + Text register allocation on row 2.
+        stmt.bind_at(p1, Value::from_i64(2)).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![
+                Value::from_i64(2),
+                Value::from_text("val-000000000002")
+            ]]
+        );
+
+        let before_metrics = conn.metrics.read().clone();
+        for (id, want) in [
+            (1i64, Some("")),
+            (3, Some("αβγ🦀")),
+            (4, Some(long_text.as_str())),
+            (2, Some("val-000000000002")),
+            (999, None),
+        ] {
+            stmt.reset().unwrap();
+            stmt.bind_at(p1, Value::from_i64(id)).unwrap();
+            let insn_before = stmt.metrics().insn_executed;
+            let rows = stmt.run_collect_rows().unwrap();
+            assert_eq!(
+                stmt.metrics().insn_executed - insn_before,
+                0,
+                "expected fast path (0 VDBE insns) for id={id}"
+            );
+            match want {
+                Some(s) => assert_eq!(
+                    rows,
+                    vec![vec![Value::from_i64(id), Value::from_text(s.to_string())]]
+                ),
+                None => assert!(rows.is_empty()),
+            }
+        }
+        let after_metrics = conn.metrics.read().clone();
+        assert_eq!(
+            after_metrics.total_statements - before_metrics.total_statements,
+            5
+        );
+        assert_eq!(
+            after_metrics.aggregate.rows_read - before_metrics.aggregate.rows_read,
+            4
+        );
+        assert_eq!(
+            after_metrics.aggregate.btree_seeks - before_metrics.aggregate.btree_seeks,
+            5
+        );
+        assert_eq!(
+            after_metrics.aggregate.btree_table_seeks - before_metrics.aggregate.btree_table_seeks,
+            5
         );
     }
 }

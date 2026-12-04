@@ -7857,8 +7857,11 @@ impl Connection {
     }
 
     /// Clear the connection interrupt once no root statements remain active.
+    #[inline]
     pub(crate) fn clear_interrupt_if_idle(&self) {
-        if self.n_active_root_statements.load(Ordering::SeqCst) == 0 {
+        if self.n_active_root_statements.load(Ordering::SeqCst) == 0
+            && self.interrupt_requested.load(Ordering::SeqCst)
+        {
             self.interrupt_requested.store(false, Ordering::SeqCst);
         }
     }

@@ -1868,6 +1868,51 @@ impl VersionedCursor {
         Ok(())
     }
 
+    /// Inserts a strictly ascending batch of fresh table `(rowid_key_be8, record_payload)` rows
+    /// into this rowid table cursor under one transaction lock, one shared gate, and leaf-batched
+    /// B-link writes (`OpBulkInsert` fast path). Preserves exact duplicate-key reporting via
+    /// [`super::version::BatchInsertOutcome::ConflictAt`] and observes `max_rowid` once on the
+    /// table's lock-free rowid allocator.
+    pub(crate) fn insert_sorted_fresh_rowid_batch(
+        &mut self,
+        rows: &[(&[u8], &[u8])],
+        max_rowid: i64,
+    ) -> Result<super::version::BatchInsertOutcome> {
+        if self.order.index.is_some() {
+            return Err(LimboError::InternalError(
+                "versioned cursor: rowid batch insert on index cursor".into(),
+            ));
+        }
+        if rows.is_empty() {
+            return Ok(super::version::BatchInsertOutcome::AllInserted);
+        }
+        self.leave();
+        self.db.v.with_tree(self.tree, |vt| {
+            vt.observe_rowid(max_rowid);
+            Ok(())
+        })?;
+        let shared = self.txn()?;
+        let outcome = {
+            let mut guard = shared.lock();
+            let txn = guard.as_mut().ok_or_else(ended)?;
+            self.db
+                .put_sorted_fresh_rowid_batch(&mut self.d, txn, self.tree, rows)?
+        };
+        self.order.check()?;
+        let last_inserted = match outcome {
+            super::version::BatchInsertOutcome::AllInserted => rows.len().checked_sub(1),
+            super::version::BatchInsertOutcome::ConflictAt { inserted, .. } => {
+                inserted.checked_sub(1)
+            }
+        };
+        if let Some(last_idx) = last_inserted {
+            if let Some(&(last_key, _)) = rows.get(last_idx) {
+                self.at = At::Put(last_key.to_vec());
+            }
+        }
+        Ok(outcome)
+    }
+
     fn insert_key(&mut self, key: &BTreeKey<'_>) -> Result<()> {
         self.leave();
         let (k, value): (Vec<u8>, &[u8]) = match (key, self.order.index.clone()) {

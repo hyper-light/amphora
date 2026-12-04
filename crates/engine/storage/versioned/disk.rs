@@ -14,6 +14,7 @@ use super::io_ring::{
 };
 use super::page::PAGE_SIZE;
 use crate::error::LimboError;
+use crate::storage::machine_profile::MachineProfile;
 use crate::sync::Mutex;
 use crate::Result;
 
@@ -146,20 +147,94 @@ fn io(what: &str, e: std::io::Error) -> LimboError {
 /// slot.
 const RING_QUEUE_DEPTH: u32 = 2;
 
+/// Host-derived streaming I/O transfer ceiling aligned to `alignment` (at least `PAGE_SIZE`),
+/// derived from [`MachineProfile`] cache/slab topology with zero picked constants.
+pub(super) fn io_chunk_bytes(alignment: usize) -> usize {
+    let align = alignment.max(PAGE_SIZE);
+    let raw = MachineProfile::current()
+        .map(|profile| {
+            let per_core_l2 = profile
+                .l2_bytes
+                .map(std::num::NonZeroUsize::get)
+                .and_then(|l2| l2.checked_div(profile.cores.max(1)))
+                .unwrap_or(0);
+            let l1d = profile.l1d_bytes.map_or(0, std::num::NonZeroUsize::get);
+            let slab = profile.slab_align_bytes();
+            let preferred = per_core_l2.max(l1d).max(slab).max(profile.os_page_bytes);
+            match profile.l2_bytes.map(std::num::NonZeroUsize::get) {
+                Some(l2) if l2 >= align => preferred.min(l2),
+                _ => preferred,
+            }
+        })
+        .unwrap_or(align)
+        .max(align);
+    let rem = raw.checked_rem(align).unwrap_or(0);
+    if rem == 0 {
+        raw
+    } else {
+        raw.saturating_add(align.saturating_sub(rem))
+    }
+}
+
+/// Number of CLRS §17.4 geometric doubling slab-bank slots needed to grow from `initial` to
+/// `max_len` (inclusive of both endpoints).
+fn geometric_bank_slots(initial: usize, max_len: usize) -> u16 {
+    let mut slots = 1u16;
+    let mut cur = initial.max(1);
+    while cur < max_len {
+        slots = slots.saturating_add(1);
+        let Some(next) = cur.checked_mul(2) else {
+            break;
+        };
+        cur = next;
+    }
+    slots
+}
+
 /// Registered slab bank state shared by [`Files`] channels and [`Simulated`] for zero-allocation
 /// steady-state reads, writes, and linked write+sync barriers through [`IoRingBackend`].
 struct RingSlot {
     bank_idx: u16,
     bank_len: usize,
+    max_bank_len: usize,
+    alignment: usize,
     next_token: u32,
 }
 
 impl RingSlot {
-    const fn new(bank_idx: u16, bank_len: usize) -> Self {
+    const fn new(bank_idx: u16, bank_len: usize, max_bank_len: usize, alignment: usize) -> Self {
         Self {
             bank_idx,
             bank_len,
+            max_bank_len,
+            alignment,
             next_token: 1,
+        }
+    }
+
+    fn maybe_grow_bank<B: IoRingBackend + ?Sized>(&mut self, backend: &mut B, need: usize) {
+        if need <= self.bank_len || self.bank_len >= self.max_bank_len {
+            return;
+        }
+        let align = self.alignment.max(PAGE_SIZE);
+        let raw = self
+            .bank_len
+            .saturating_mul(2)
+            .max(need)
+            .min(self.max_bank_len);
+        let rem = raw.checked_rem(align).unwrap_or(0);
+        let target = if rem == 0 {
+            raw
+        } else {
+            raw.saturating_add(align.saturating_sub(rem))
+                .min(self.max_bank_len)
+        };
+        if target <= self.bank_len {
+            return;
+        }
+        if let Ok(new_idx) = backend.register_slab_bank(target) {
+            self.bank_idx = new_idx;
+            self.bank_len = target;
         }
     }
 
@@ -207,6 +282,7 @@ impl RingSlot {
         if buf.is_empty() {
             return Ok(0);
         }
+        self.maybe_grow_bank(backend, buf.len());
         let chunk_cap = self.bank_len.max(1);
         let mut done = 0usize;
         while done < buf.len() {
@@ -277,6 +353,7 @@ impl RingSlot {
             return Ok(());
         }
 
+        self.maybe_grow_bank(backend, data.len());
         let chunk_cap = self.bank_len.max(1);
         let mut done = 0usize;
         while done < data.len() {
@@ -329,13 +406,16 @@ struct RingChannel {
 impl RingChannel {
     fn open(files: Vec<std::fs::File>, probe: ProbeOverride) -> Result<Self> {
         let max_files = u16::try_from(files.len()).map_err(|_| LimboError::IntegerOverflow)?;
-        let config = IoRingConfig::for_host(RING_QUEUE_DEPTH, 1, max_files)?;
-        let bank_len = config.alignment_bytes.max(PAGE_SIZE);
+        let base_cfg = IoRingConfig::for_host(RING_QUEUE_DEPTH, 1, max_files)?;
+        let initial_bank = base_cfg.alignment_bytes.max(PAGE_SIZE);
+        let max_bank = io_chunk_bytes(base_cfg.alignment_bytes);
+        let max_banks = geometric_bank_slots(initial_bank, max_bank);
+        let config = IoRingConfig::for_host(RING_QUEUE_DEPTH, max_banks, max_files)?;
         let mut backend = io_ring::open_backend_with_probe(files, config, None, probe)?;
-        let bank_idx = backend.register_slab_bank(bank_len)?;
+        let bank_idx = backend.register_slab_bank(initial_bank)?;
         Ok(Self {
             backend,
-            slot: RingSlot::new(bank_idx, bank_len),
+            slot: RingSlot::new(bank_idx, initial_bank, max_bank, config.alignment_bytes),
         })
     }
 
@@ -1166,7 +1246,7 @@ impl Simulated {
         Ok(Self {
             state: Mutex::new(SimState {
                 ring,
-                slot: RingSlot::new(bank_idx, bank_len),
+                slot: RingSlot::new(bank_idx, bank_len, bank_len, config.alignment_bytes),
                 budget: None,
                 crashed: false,
                 done: 0,

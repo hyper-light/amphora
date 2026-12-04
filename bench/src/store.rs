@@ -391,7 +391,11 @@ fn step_versioned_stmt(
                     }
                 }
             }
-            StepResult::Done => return Ok(()),
+            StepResult::Done => {
+                stmt.reset()?;
+                stmt.clear_bindings();
+                return Ok(());
+            }
             StepResult::IO | StepResult::Yield => {
                 io.step()?;
             }

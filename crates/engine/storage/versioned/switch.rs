@@ -661,11 +661,93 @@ impl SwitchState {
     }
 }
 
+const FAST_FLAG_IDLE_CLEAN: u8 = 1 << 0;
+const FAST_FLAG_IS_SSI: u8 = 1 << 1;
+
+/// Lock-guarded [`SwitchState`] that automatically mirrors `(idle_clean, is_ssi)` into an atomic
+/// byte on every lock release so [`Switch::read_rowid_point_fast`] checks preconditions lock-free
+/// (`no-implicit-states`).
+struct SwitchStateCell {
+    inner: Mutex<SwitchState>,
+    fast_flags: AtomicU8,
+    default_ssi: bool,
+}
+
+impl SwitchStateCell {
+    fn new(default_ssi: bool) -> Self {
+        let initial = FAST_FLAG_IDLE_CLEAN | if default_ssi { FAST_FLAG_IS_SSI } else { 0 };
+        Self {
+            inner: Mutex::new(SwitchState::default()),
+            fast_flags: AtomicU8::new(initial),
+            default_ssi,
+        }
+    }
+
+    #[inline]
+    fn fast_flags(&self) -> (bool, bool) {
+        let bits = self.fast_flags.load(Ordering::Acquire);
+        (
+            bits & FAST_FLAG_IDLE_CLEAN != 0,
+            bits & FAST_FLAG_IS_SSI != 0,
+        )
+    }
+
+    #[inline]
+    fn lock(&self) -> SwitchStateGuard<'_> {
+        SwitchStateGuard {
+            guard: self.inner.lock(),
+            fast_flags: &self.fast_flags,
+            default_ssi: self.default_ssi,
+        }
+    }
+}
+
+struct SwitchStateGuard<'a> {
+    guard: parking_lot::MutexGuard<'a, SwitchState>,
+    fast_flags: &'a AtomicU8,
+    default_ssi: bool,
+}
+
+impl std::ops::Deref for SwitchStateGuard<'_> {
+    type Target = SwitchState;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for SwitchStateGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SwitchStateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let state = &*self.guard;
+        let idle_clean = matches!(state.tx, ActiveTx::None)
+            && state.failed.is_none()
+            && state.statements.is_empty()
+            && state.named.is_empty()
+            && state.made.is_empty()
+            && state.dropped.is_empty()
+            && state.undone.is_empty();
+        let is_ssi = state
+            .level
+            .map_or(self.default_ssi, |lvl| lvl == Level::Serializable);
+        let bits = (if idle_clean { FAST_FLAG_IDLE_CLEAN } else { 0 })
+            | (if is_ssi { FAST_FLAG_IS_SSI } else { 0 });
+        self.fast_flags.store(bits, Ordering::Release);
+    }
+}
+
 /// One connection's side of the switch: the storage, and the transaction its cursors share.
 pub struct Switch {
     storage: Arc<Storage>,
     db: Arc<VDatabase>,
-    state: Mutex<SwitchState>,
+    state: SwitchStateCell,
     d: Mutex<Descender>,
     /// Warmed per-connection transaction scratch bundle (`TxnArena` + `CreditLease`) recycled
     /// across consecutive transactions to eliminate steady-state slab/lease reallocations.
@@ -694,6 +776,7 @@ impl Drop for Switch {
             == SyncMode::Deferred
         {
             self.db.v.clock.leave_deferred_writer();
+            self.db.wake_background_collect();
         }
         let tx = std::mem::replace(&mut self.state.lock().tx, ActiveTx::None);
         if let ActiveTx::ReadOnlySnap { slot, .. } = tx {
@@ -712,10 +795,11 @@ struct Mark {
 
 impl Switch {
     pub fn new(storage: Arc<Storage>) -> Self {
+        let default_ssi = storage.db.v.validation() == Validation::Ssi;
         Self {
             db: storage.db.clone(),
             storage,
-            state: Mutex::new(SwitchState::default()),
+            state: SwitchStateCell::new(default_ssi),
             d: Mutex::new(Descender::new()),
             scratch: Mutex::new(None),
             sync_mode: AtomicU8::new(SyncMode::Full as u8),
@@ -1346,21 +1430,7 @@ impl Switch {
         let Ok(tree) = tree_of(root_page) else {
             return Ok(FastRowidOutcome::Fallback);
         };
-        let (idle_clean, is_ssi) = {
-            let state = self.state.lock();
-            let idle_clean = matches!(state.tx, ActiveTx::None)
-                && state.failed.is_none()
-                && state.statements.is_empty()
-                && state.named.is_empty()
-                && state.made.is_empty()
-                && state.dropped.is_empty()
-                && state.undone.is_empty();
-            let is_ssi = state.level.map_or_else(
-                || self.db.v.validation() == Validation::Ssi,
-                |lvl| lvl == Level::Serializable,
-            );
-            (idle_clean, is_ssi)
-        };
+        let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(FastRowidOutcome::Fallback);
         }

@@ -3657,6 +3657,10 @@ pub(crate) struct OpBulkInsertState {
     stage1_resume_row: usize,
     /// Tracks whether `MvCursor::start_new_rowid()` currently holds the allocator lock.
     holding_mvcc_rowid_lock: bool,
+    /// Reusable flat payload buffer and `(rowid_key, start, end)` spans for leaf-batched versioned
+    /// table inserts.
+    batch_rec_bytes: Vec<u8>,
+    batch_rec_spans: Vec<([u8; 8], usize, usize)>,
     /// Boxed state allocated only for conflict-handling policies (`!= Abort`).
     conflict: Option<Box<ConflictBatchState>>,
 }
@@ -3684,6 +3688,8 @@ impl OpBulkInsertState {
             scratch_vals: Vec::new(),
             stage1_resume_row: 0,
             holding_mvcc_rowid_lock: false,
+            batch_rec_bytes: Vec::new(),
+            batch_rec_spans: Vec::new(),
             conflict: None,
         }
     }
@@ -3713,15 +3719,15 @@ impl OpBulkInsertState {
         self.index_seek_step = IndexSeekStep::Seek;
         self.num_rows = 0;
         self.num_cols = 0;
-        self.values.clear();
-        self.raw_rowids.clear();
-        self.rowids.clear();
+        clear_vec_bounded(&mut self.values, limit);
+        clear_vec_bounded(&mut self.raw_rowids, limit);
+        clear_vec_bounded(&mut self.rowids, limit);
         self.running_max = None;
         self.auto_rowid_source = AutoRowidSource::Unprobed;
         self.active_len = 0;
-        self.table_order.clear();
+        clear_vec_bounded(&mut self.table_order, limit);
         for v in &mut self.index_orders {
-            v.clear();
+            clear_vec_bounded(v, limit);
         }
         self.earliest = None;
         if let Register::Record(ref rec) = self.record_reg {
@@ -3737,6 +3743,8 @@ impl OpBulkInsertState {
         }
         clear_vec_bounded(&mut self.check_stack, limit);
         clear_vec_bounded(&mut self.scratch_vals, limit);
+        clear_vec_bounded(&mut self.batch_rec_bytes, limit);
+        clear_vec_bounded(&mut self.batch_rec_spans, limit);
         self.stage1_resume_row = 0;
         self.holding_mvcc_rowid_lock = false;
         if let Some(c) = self.conflict.as_deref_mut() {
@@ -5124,6 +5132,136 @@ impl OpBulkInsertState {
         }
 
         Self::check_interrupted(program)?;
+
+        // Leaf-batched sorted fast path for versioned table cursors: collapses `N` seek + `N`
+        // insert descents/latches/seqlock publishes into one descent and one leaf latch per leaf,
+        // while preserving exact `UNIQUE` conflict precedence via `ConflictAt`.
+        if pos == 0 && matches!(step, WriteStep::Seek) {
+            let is_versioned = state
+                .cursors
+                .get_mut(data.table_cursor_id)
+                .and_then(|c| c.as_mut())
+                .is_some_and(|c| {
+                    let btree = c.as_btree_mut() as &mut dyn Any;
+                    btree.is::<VersionedCursor>()
+                });
+            if is_versioned {
+                self.batch_rec_bytes.clear();
+                self.batch_rec_spans.clear();
+                self.batch_rec_spans.reserve(self.table_order.len());
+                let mut max_rowid = i64::MIN;
+                for order_pos in 0..self.table_order.len() {
+                    let order_row_idx = *self.table_order.get(order_pos).ok_or_else(|| {
+                        LimboError::InternalError("bulk insert table_order out of bounds".into())
+                    })?;
+                    let rid = *self.rowids.get(order_row_idx).ok_or_else(|| {
+                        LimboError::InternalError("bulk insert rowid out of bounds".into())
+                    })?;
+                    if rid > max_rowid {
+                        max_rowid = rid;
+                    }
+                    self.build_table_record(order_row_idx)?;
+                    let Register::Record(ref record) = self.record_reg else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert expected serialized table record".into(),
+                        ));
+                    };
+                    let start = self.batch_rec_bytes.len();
+                    self.batch_rec_bytes.extend_from_slice(record.get_payload());
+                    let end = self.batch_rec_bytes.len();
+                    self.batch_rec_spans.push((
+                        crate::storage::versioned::cursor::rowid_key(rid),
+                        start,
+                        end,
+                    ));
+                }
+                let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(self.batch_rec_spans.len());
+                for (key_arr, start, end) in &self.batch_rec_spans {
+                    let val = self.batch_rec_bytes.get(*start..*end).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "bulk insert batch record slice out of range".into(),
+                        )
+                    })?;
+                    pairs.push((key_arr.as_slice(), val));
+                }
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(data.table_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert table cursor missing".into(),
+                    ));
+                };
+                let btree = cursor.as_btree_mut() as &mut dyn Any;
+                if let Some(versioned) = btree.downcast_mut::<VersionedCursor>() {
+                    let outcome = versioned.insert_sorted_fresh_rowid_batch(&pairs, max_rowid)?;
+                    match outcome {
+                        crate::storage::versioned::version::BatchInsertOutcome::AllInserted => {
+                            let n = u64::try_from(self.table_order.len()).unwrap_or(u64::MAX);
+                            state.metrics.btree_seeks = state.metrics.btree_seeks.wrapping_add(n);
+                            state.metrics.btree_table_seeks =
+                                state.metrics.btree_table_seeks.wrapping_add(n);
+                            state.record_rows_written(n);
+                            if data.indices.is_empty() {
+                                self.phase = BulkExecPhase::CheckFks {
+                                    fk_pos: 0,
+                                    row_idx: 0,
+                                    deferred_delta: 0,
+                                };
+                            } else {
+                                self.phase = BulkExecPhase::ApplyIndex {
+                                    idx_pos: 0,
+                                    entry_pos: 0,
+                                    step: WriteStep::Seek,
+                                };
+                            }
+                            return Ok(IOResult::Done(()));
+                        }
+                        crate::storage::versioned::version::BatchInsertOutcome::ConflictAt {
+                            pos: conflict_pos,
+                            inserted,
+                        } => {
+                            let seeks =
+                                u64::try_from(inserted.saturating_add(1)).unwrap_or(u64::MAX);
+                            state.metrics.btree_seeks =
+                                state.metrics.btree_seeks.wrapping_add(seeks);
+                            state.metrics.btree_table_seeks =
+                                state.metrics.btree_table_seeks.wrapping_add(seeks);
+                            if inserted > 0 {
+                                state.record_rows_written(
+                                    u64::try_from(inserted).unwrap_or(u64::MAX),
+                                );
+                            }
+                            let conflict_row_idx =
+                                *self.table_order.get(conflict_pos).ok_or_else(|| {
+                                    LimboError::InternalError(
+                                        "bulk insert table_order conflict pos out of bounds".into(),
+                                    )
+                                })?;
+                            EarliestViolation::record(
+                                &mut self.earliest,
+                                conflict_row_idx,
+                                ViolationPhase::Unique(0),
+                                LimboError::Constraint(format!(
+                                    "UNIQUE constraint failed: {}.{}",
+                                    data.table_name,
+                                    data.rowid_input.pk_error_col()
+                                )),
+                            );
+                            let next_pos = conflict_pos.checked_add(1).ok_or_else(|| {
+                                LimboError::InternalError("bulk insert table pos overflow".into())
+                            })?;
+                            self.phase = BulkExecPhase::ProbeConflict(ConflictProbeStage::Table {
+                                pos: next_pos,
+                            });
+                            return Ok(IOResult::Done(()));
+                        }
+                    }
+                }
+            }
+        }
+
         let row_idx = *self.table_order.get(pos).ok_or_else(|| {
             LimboError::InternalError("bulk insert table_order out of bounds".into())
         })?;
@@ -6301,7 +6439,7 @@ impl OpBulkInsertState {
                 }
                 ConflictExecPhase::RowByRowFetchMaxRowid { seek_done } => {
                     if let IOResult::IO(io) =
-                        self.run_rbr_fetch_max_rowid(state, data, seek_done)?
+                        self.run_rbr_fetch_max_rowid(program, state, data, seek_done)?
                     {
                         return Ok(IOResult::IO(io));
                     }
@@ -9321,6 +9459,7 @@ impl OpBulkInsertState {
     #[inline(never)]
     fn run_rbr_fetch_max_rowid(
         &mut self,
+        program: &Program,
         state: &mut ProgramState,
         data: &BulkInsertData,
         seek_done: bool,
@@ -9335,6 +9474,32 @@ impl OpBulkInsertState {
             ));
         };
         if !seek_done {
+            let all_auto = self
+                .conflict
+                .as_ref()
+                .is_some_and(|c| !c.explicit_rowids.iter().any(Option::is_some));
+            if all_auto && !program.connection.dialect().allocates_own_rowids() {
+                let btree = cursor.as_btree_mut() as &mut dyn Any;
+                if let Some(versioned) = btree.downcast_mut::<VersionedCursor>() {
+                    match versioned.next_rowid_block(self.active_len)? {
+                        Some(base_max) => {
+                            self.running_max = Some(base_max);
+                        }
+                        None => {
+                            // `i64::MAX` boundary: seed `running_max = Some(i64::MAX)` so
+                            // `RowByRow` routes to random rowid probing instead of `1..`.
+                            self.running_max = Some(i64::MAX);
+                        }
+                    }
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.phase = ConflictExecPhase::RowByRow {
+                            order_pos: 0,
+                            step: RowByRowStep::Start,
+                        };
+                    }
+                    return Ok(IOResult::Done(()));
+                }
+            }
             if let IOResult::IO(io) = cursor.as_btree_mut().seek_to_last()? {
                 return Ok(IOResult::IO(io));
             }
@@ -11546,5 +11711,109 @@ mod tests {
             .run_collect_rows()
             .unwrap();
         assert_eq!(integrity, vec![vec![Value::build_text("ok")]]);
+    }
+
+    /// AC-NS.2.1: Single-row `ON CONFLICT` upserts (`run_rbr_fetch_max_rowid`) reserve disjoint
+    /// rowids via `next_rowid_block` across concurrent writers AND cleanly route to random rowid
+    /// assignment at the `i64::MAX` boundary without losing rows.
+    #[test]
+    fn k0_b1_on_conflict_uses_rowid_block_and_handles_i64_max_overflow() {
+        use crate::io::MemoryIO;
+        use crate::storage::versioned::memory::Capped;
+        use crate::sync::Arc;
+        use crate::types::Value;
+        use crate::{ConnectOpts, Database, SqliteDialect};
+        use std::sync::Barrier;
+
+        let budget = Arc::new(Capped::new(256 * 1024 * 1024));
+        let db = Database::open_file(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let setup = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(budget.clone()),
+            )
+            .unwrap();
+        setup
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v TEXT)")
+            .unwrap();
+
+        // Concurrent single-row ON CONFLICT upserts must assign disjoint rowids with zero lost rows.
+        const THREADS: usize = 4;
+        const ROWS_PER_THREAD: usize = 16;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let db = Arc::clone(&db);
+            let budget = Arc::clone(&budget);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let conn = db
+                    .connect(
+                        ConnectOpts::new()
+                            .with_versioned_storage()
+                            .with_memory(budget),
+                    )
+                    .unwrap();
+                barrier.wait();
+                for r in 0..ROWS_PER_THREAD {
+                    let sql = format!(
+                        "INSERT INTO t(k, v) VALUES ('t{tid}_r{r}', 'v{tid}_{r}') ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+                    );
+                    loop {
+                        match conn.execute(sql.as_str()) {
+                            Ok(()) => break,
+                            Err(LimboError::SerializationFailure | LimboError::Busy) => continue,
+                            Err(e) => panic!("b=1 upsert failed: {e:?}"),
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let expected = i64::try_from(THREADS * ROWS_PER_THREAD).unwrap();
+        assert_eq!(
+            setup
+                .prepare("SELECT count(*), count(DISTINCT id) FROM t")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![Value::from_i64(expected), Value::from_i64(expected)]]
+        );
+
+        // Seed `i64::MAX` explicitly and ensure a subsequent b=1 ON CONFLICT insert handles
+        // `next_rowid_block` overflow cleanly via random rowid fallback.
+        setup
+            .execute(format!(
+                "INSERT INTO t(id, k, v) VALUES ({}, 'at_max', 'max_val')",
+                i64::MAX
+            ))
+            .unwrap();
+        setup
+            .execute("INSERT INTO t(k, v) VALUES ('after_max', 'ok') ON CONFLICT(k) DO NOTHING")
+            .unwrap();
+        assert_eq!(
+            setup
+                .prepare("SELECT count(*) FROM t")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![Value::from_i64(expected + 2)]]
+        );
+        assert_eq!(
+            setup
+                .prepare("PRAGMA integrity_check")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![Value::build_text("ok")]]
+        );
     }
 }

@@ -42,7 +42,7 @@
 //! readers, writers, rollbacks, cleanups, collections and validations never wait on each other in
 //! a cycle.
 
-use super::blink::{Cell, Change, Descender, Tree};
+use super::blink::{Cell, Change, Descender, LeafBatchOutcome, Tree};
 use super::credit_lease::{CreditLease, HierarchicalBudget};
 use super::epoch_slots::{
     EpochGuard, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED, STATUS_OPEN,
@@ -130,20 +130,32 @@ fn contract_emptied<T>(v: &mut Vec<T>, ewma_len: u64) {
 /// Ids at or above this name a transaction; below it, a commit timestamp.
 const TX: u64 = 1 << 63;
 
-/// Shards of a tree's heads: a lock each.
+/// Minimum shard count of a tree's head map; scaled by host hardware concurrency via
+/// [`head_shard_count`] so multi-core writers avoid `RwLock` shard convoys (`no-shared-writes`).
 const SHARDS: usize = 64;
-const SHARDS_U64: u64 = 64;
+
+/// Power-of-two head-shard count derived from the host's runtime core count (`8× cores`, rounded
+/// up to a power of two, at least [`SHARDS`]).
+#[inline]
+fn head_shard_count() -> usize {
+    let cores = crate::storage::MachineProfile::current()
+        .ok()
+        .map_or_else(budget_shard_count, |p| p.cores);
+    cores.saturating_mul(8).next_power_of_two().max(SHARDS)
+}
 
 /// A commit timestamp.
 pub type Ts = u64;
 
-fn shard_of(bytes: &[u8]) -> usize {
+#[inline]
+fn shard_of_len(bytes: &[u8], shard_count: usize) -> usize {
     // FNV-1a: cheap, and spreads keys that differ in their last bytes.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
-    usize::try_from(h % SHARDS_U64).unwrap_or(0)
+    let mask = shard_count.saturating_sub(1);
+    usize::try_from(h & u64::try_from(mask).unwrap_or(0)).unwrap_or(0)
 }
 
 /// What a version's writer is, resolved.
@@ -3301,6 +3313,12 @@ impl Clock {
             });
     }
 
+    /// Returns `true` while at least one deferred-sync group-commit writer is registered.
+    #[inline]
+    pub(crate) fn has_deferred_writers(&self) -> bool {
+        self.deferred_writers.load(Ordering::Acquire) > 0
+    }
+
     /// Advances the GC reclamation floor strictly before pruning row versions or validation
     /// history (`SeqCst` Dekker-paired with durable snapshot pinning).
     #[inline]
@@ -4113,10 +4131,29 @@ impl Clock {
 /// [`VersionHandle`] pointing into [`UndoSlabBank`], logical older version count, and whether the
 /// leaf cell currently holds a logical delete tombstone.
 struct Head {
-    writer: u64,
+    writer: AtomicU64,
     undo_head: VersionHandle,
     older_len: usize,
     removed: bool,
+}
+
+impl Head {
+    #[inline]
+    fn writer_id(&self) -> u64 {
+        self.writer.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn set_writer(&self, id: u64) {
+        self.writer.store(id, Ordering::Release);
+    }
+
+    #[inline]
+    fn stamp_writer(&self, txn_id: u64, ts: Ts) -> bool {
+        self.writer
+            .compare_exchange(txn_id, ts, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 /// The bytes a head under a key of `key_len` bytes holds, with no older versions: its map entry
@@ -4138,12 +4175,16 @@ struct UndoLaneBank {
 #[repr(align(128))]
 struct HeadShard {
     map: RwLock<FxHashMap<Vec<u8>, Head>>,
+    /// Number of heads currently held by open (uncommitted) transactions in this shard; allows
+    /// [`VTree::corrections`] to skip fully committed shards in O(1) during checkpoint pauses.
+    open_writers: AtomicUsize,
 }
 
 impl HeadShard {
     fn new() -> Self {
         Self {
             map: RwLock::new(FxHashMap::default()),
+            open_writers: AtomicUsize::new(0),
         }
     }
 
@@ -4156,6 +4197,15 @@ impl HeadShard {
     fn write(&self) -> crate::sync::RwLockWriteGuard<'_, FxHashMap<Vec<u8>, Head>> {
         self.map.write()
     }
+}
+
+/// Outcome of [`VTree::put_sorted_fresh_batch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchInsertOutcome {
+    /// Every row in the sorted batch was absent and inserted cleanly.
+    AllInserted,
+    /// `rows[pos]` already existed visibly in the snapshot; rows `0..inserted` were inserted.
+    ConflictAt { pos: usize, inserted: usize },
 }
 
 /// Lock-free per-tree monotonic rowid allocator (lazily seeded once from `largest_rowid()` without
@@ -4331,10 +4381,11 @@ fn row_of(cell: Option<Cell<'_>>) -> Option<Vec<u8>> {
 
 impl VTree {
     pub fn new(id: u64, tree: Tree) -> Self {
+        let shards = head_shard_count();
         Self {
             id,
             tree,
-            heads: (0..SHARDS).map(|_| HeadShard::new()).collect(),
+            heads: (0..shards).map(|_| HeadShard::new()).collect(),
             rowid_alloc: RowidAllocator::new(),
             undo: OnceLock::new(),
             graveyard: OnceLock::new(),
@@ -4371,10 +4422,13 @@ impl VTree {
         self.rowid_alloc.observe_rowid(rowid);
     }
 
+    #[inline]
     fn heads(&self, key: &[u8]) -> Result<&HeadShard> {
-        self.heads.get(shard_of(key)).ok_or_else(|| {
-            LimboError::InternalError("versioned storage: a missing head shard".into())
-        })
+        self.heads
+            .get(shard_of_len(key, self.heads.len()))
+            .ok_or_else(|| {
+                LimboError::InternalError("versioned storage: a missing head shard".into())
+            })
     }
 
     fn check_budget(&self, budget: &Budget) -> Result<()> {
@@ -4645,7 +4699,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer)? {
+        let cell_seen = match clock.resolve(head.writer_id())? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -4688,7 +4742,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer)? {
+        let cell_seen = match clock.resolve(head.writer_id())? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -4733,7 +4787,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer)? {
+        let cell_seen = match clock.resolve(head.writer_id())? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -4783,7 +4837,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer)? {
+        let cell_seen = match clock.resolve(head.writer_id())? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -4929,7 +4983,6 @@ impl VTree {
                     }
                 }
                 Some(c) => {
-                    scratch.clear();
                     let heads = self.heads(key)?.read();
                     let Some(head) = heads.get(key) else {
                         if optimistic {
@@ -4939,10 +4992,26 @@ impl VTree {
                             "versioned storage: a versioned cell with no versions beside it".into(),
                         ));
                     };
-                    if self.visible_into(clock, snap, key, Some(c), Some(head), scratch)? {
-                        on_found(scratch).map(|r| Some(Some(r)))
+                    let cell_seen = match clock.resolve(head.writer_id())? {
+                        Writer::Open(id) => snap.own == Some(id),
+                        Writer::Committed(ts) => ts <= snap.start,
+                        Writer::Aborted => false,
+                    };
+                    if cell_seen {
+                        drop(heads);
+                        if c.flags.removed {
+                            Ok(Some(None))
+                        } else {
+                            on_found(c.value).map(|r| Some(Some(r)))
+                        }
                     } else {
-                        Ok(Some(None))
+                        scratch.clear();
+                        if self.visible_into(clock, snap, key, Some(c), Some(head), scratch)? {
+                            drop(heads);
+                            on_found(scratch).map(|r| Some(Some(r)))
+                        } else {
+                            Ok(Some(None))
+                        }
                     }
                 }
                 None => {
@@ -5189,6 +5258,7 @@ impl VTree {
         txn: &mut Txn,
         key: &[u8],
         cell: Option<Cell<'c>>,
+        shard: &HeadShard,
         heads: &mut FxHashMap<Vec<u8>, Head>,
     ) -> Result<Option<&'c [u8]>> {
         txn.check_budget(&clock.budget)?;
@@ -5197,7 +5267,7 @@ impl VTree {
         clock.writes_to(txn, self.id)?;
         let lane_hint = txn.snap_slot;
         match heads.get_mut(key) {
-            Some(head) => match clock.resolve(head.writer)? {
+            Some(head) => match clock.resolve(head.writer_id())? {
                 Writer::Open(id) if id == txn.id => {}
                 Writer::Open(id) => {
                     clock.observe_hot_key_conflict(self.id, key, txn.started_at);
@@ -5229,7 +5299,8 @@ impl VTree {
                     };
                     head.undo_head = handle;
                     head.older_len = head.older_len.saturating_add(1);
-                    head.writer = txn.id;
+                    head.set_writer(txn.id);
+                    shard.open_writers.fetch_add(1, Ordering::Release);
                     txn.changed.push((self.id, noted_key));
                 }
                 Writer::Aborted => {
@@ -5281,12 +5352,13 @@ impl VTree {
                 heads.insert(
                     key.to_vec(),
                     Head {
-                        writer: txn.id,
+                        writer: AtomicU64::new(txn.id),
                         undo_head,
                         older_len,
                         removed: cell.is_some_and(|c| c.flags.removed),
                     },
                 );
+                shard.open_writers.fetch_add(1, Ordering::Release);
                 txn.changed.push((self.id, noted_key));
             }
         }
@@ -5312,9 +5384,10 @@ impl VTree {
         self.check_budget(&clock.budget)?;
         let mut take = |txn: &mut Txn| {
             self.tree.modify(pool, d, key, |cell| {
-                let mut heads = self.heads(key)?.write();
+                let shard = self.heads(key)?;
+                let mut heads = shard.write();
                 let newest = match heads.get(key) {
-                    Some(head) => match clock.resolve(head.writer)? {
+                    Some(head) => match clock.resolve(head.writer_id())? {
                         Writer::Committed(ts) => ts,
                         Writer::Open(_) | Writer::Aborted => 0,
                     },
@@ -5338,7 +5411,7 @@ impl VTree {
                         "versioned storage: a row locked that is in no leaf".into(),
                     ));
                 };
-                self.take(clock, txn, key, cell, &mut heads)?;
+                self.take(clock, txn, key, cell, shard, &mut heads)?;
                 let change = Change::Mark(Flags {
                     versioned: true,
                     removed,
@@ -5380,46 +5453,213 @@ impl VTree {
         Tree::check_row(key, value)?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
+        self.bind_budget(&clock.budget)?;
         let op_len = redo::put_encoded_len(key.len(), value.len())?;
-        self.tree.modify(pool, d, key, |cell| {
-            let mut heads = self.heads(key)?.write();
-            self.bind_budget(&clock.budget)?;
-            let old_len = txn.redo.len();
-            let grew = {
-                let cb = clock.budget.credit_budget();
-                let mut payer = CreditPayer {
-                    lease: &mut txn.credit_lease,
-                    budget: cb,
-                };
-                txn.redo
-                    .prepare_grow(op_len, &mut payer, &mut txn.charged)?
+        let old_len = txn.redo.len();
+        let grew = {
+            let cb = clock.budget.credit_budget();
+            let mut payer = CreditPayer {
+                lease: &mut txn.credit_lease,
+                budget: cb,
             };
-            let before = match self.take(clock, txn, key, cell, &mut heads) {
-                Ok(before) => map_before(before),
-                Err(e) => {
-                    if grew {
-                        let cb = clock.budget.credit_budget();
-                        let mut payer = CreditPayer {
-                            lease: &mut txn.credit_lease,
-                            budget: cb,
-                        };
-                        txn.redo
-                            .shrink_to_budgeted(old_len, &mut payer, &mut txn.charged)?;
-                    }
-                    return Err(e);
-                }
-            };
-            txn.redo.push_put_unchecked_cap(self.id, key, value)?;
-            txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
+            txn.redo
+                .prepare_grow(op_len, &mut payer, &mut txn.charged)?
+        };
+        let res = self.tree.modify(pool, d, key, |cell| {
+            let shard = self.heads(key)?;
+            let mut heads = shard.write();
+            let before = map_before(self.take(clock, txn, key, cell, shard, &mut heads)?);
             if let Some(head) = heads.get_mut(key) {
                 head.removed = false;
             }
+            drop(heads);
+            txn.redo.push_put_unchecked_cap(self.id, key, value)?;
+            txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
             let flags = Flags {
                 versioned: true,
                 removed: false,
             };
             Ok((Change::Put(Cow::Borrowed(value), flags), before))
-        })
+        });
+        if res.is_err() && grew {
+            let cb = clock.budget.credit_budget();
+            let mut payer = CreditPayer {
+                lease: &mut txn.credit_lease,
+                budget: cb,
+            };
+            let _ = txn
+                .redo
+                .shrink_to_budgeted(old_len, &mut payer, &mut txn.charged);
+        }
+        res
+    }
+
+    /// Inserts a strictly ascending slice of fresh non-overflow `(key, value)` rows into a
+    /// byte-order tree using leaf-batched writes (1 descent, 1 leaf latch, and 1 seqlock publish
+    /// per leaf, 1 batched credit reservation for all version heads, and 1 `txn.redo` reserve).
+    ///
+    /// Stops cleanly at the first visibly existing key (`BatchInsertOutcome::ConflictAt`) so the
+    /// caller preserves exact SQLite constraint error precedence, and falls back transparently to
+    /// [`VTree::put_inner`] on boundary rows requiring a leaf split, compaction, or tombstone
+    /// overwrite.
+    pub fn put_sorted_fresh_batch(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        txn: &mut Txn,
+        rows: &[(&[u8], &[u8])],
+    ) -> Result<BatchInsertOutcome> {
+        if rows.is_empty() {
+            return Ok(BatchInsertOutcome::AllInserted);
+        }
+        txn.check_budget(&clock.budget)?;
+        self.check_budget(&clock.budget)?;
+        self.bind_budget(&clock.budget)?;
+        clock.writes_to(txn, self.id)?;
+
+        let mut total_redo_len = 0usize;
+        let mut total_head_bytes = 0u64;
+        for &(key, value) in rows {
+            Tree::check_row(key, value)?;
+            let op_len = redo::put_encoded_len(key.len(), value.len())?;
+            total_redo_len = total_redo_len
+                .checked_add(op_len)
+                .ok_or(LimboError::TooBig)?;
+            let hb = u64::try_from(head_entry_bytes(key.len()))
+                .map_err(|_| LimboError::IntegerOverflow)?;
+            total_head_bytes = total_head_bytes
+                .checked_add(hb)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+
+        // Pre-reserve redo buffer and head credit once for the whole batch (zero per-row global
+        // credit CAS or redo reallocations inside leaf/shard locks).
+        let old_redo_len = txn.redo.len();
+        let redo_grew = {
+            let cb = clock.budget.credit_budget();
+            let mut payer = CreditPayer {
+                lease: &mut txn.credit_lease,
+                budget: cb,
+            };
+            txn.redo
+                .prepare_grow(total_redo_len, &mut payer, &mut txn.charged)?
+        };
+        struct HeadCreditPool<'a> {
+            budget: &'a Budget,
+            remaining: u64,
+        }
+        impl Drop for HeadCreditPool<'_> {
+            fn drop(&mut self) {
+                if self.remaining > 0 {
+                    self.budget.credit_budget().give(self.remaining);
+                }
+            }
+        }
+        if let Err(e) = clock
+            .budget
+            .credit_budget()
+            .take("a row's version", total_head_bytes)
+        {
+            if redo_grew {
+                let cb = clock.budget.credit_budget();
+                let mut payer = CreditPayer {
+                    lease: &mut txn.credit_lease,
+                    budget: cb,
+                };
+                let _ = txn
+                    .redo
+                    .shrink_to_budgeted(old_redo_len, &mut payer, &mut txn.charged);
+            }
+            return Err(e);
+        }
+        let mut head_pool = HeadCreditPool {
+            budget: &clock.budget,
+            remaining: total_head_bytes,
+        };
+
+        let flags = Flags {
+            versioned: true,
+            removed: false,
+        };
+        let mut pos = 0usize;
+        let mut exists_scratch = Vec::new();
+        while pos < rows.len() {
+            let tail = rows.get(pos..).unwrap_or(&[]);
+            let outcome =
+                self.tree
+                    .insert_sorted_fresh_leaf_batch(pool, d, tail, flags, |rel_idx| {
+                        let Some(&(key, value)) = tail.get(rel_idx) else {
+                            return Ok(false);
+                        };
+                        if self.graveyard_has_newer_delete(key, txn.start) {
+                            clock.observe_hot_key_conflict(self.id, key, txn.started_at);
+                            return Err(txn.taken(None));
+                        }
+                        let hb = u64::try_from(head_entry_bytes(key.len()))
+                            .map_err(|_| LimboError::IntegerOverflow)?;
+                        if head_pool.remaining < hb {
+                            return Ok(false);
+                        }
+                        let noted_key = txn.prepare_changed_push(key)?;
+                        let shard = self.heads(key)?;
+                        let inserted_head = {
+                            let mut heads = shard.write();
+                            if heads.contains_key(key) {
+                                false
+                            } else {
+                                heads.insert(
+                                    key.to_vec(),
+                                    Head {
+                                        writer: AtomicU64::new(txn.id),
+                                        undo_head: VersionHandle::NONE,
+                                        older_len: 0,
+                                        removed: false,
+                                    },
+                                );
+                                shard.open_writers.fetch_add(1, Ordering::Release);
+                                true
+                            }
+                        };
+                        if !inserted_head {
+                            txn.undo_prepared_changed_push(noted_key);
+                            return Ok(false);
+                        }
+                        head_pool.remaining = head_pool.remaining.saturating_sub(hb);
+                        txn.changed.push((self.id, noted_key));
+                        txn.redo.push_put_unchecked_cap(self.id, key, value)?;
+                        txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
+                        Ok(true)
+                    })?;
+            match outcome {
+                LeafBatchOutcome::Inserted(n) if n > 0 => {
+                    pos = pos.checked_add(n).ok_or(LimboError::IntegerOverflow)?;
+                }
+                LeafBatchOutcome::Inserted(_) | LeafBatchOutcome::NeedsSplitFirst => {
+                    let Some(&(key, value)) = rows.get(pos) else {
+                        break;
+                    };
+                    self.put_inner(pool, d, clock, txn, (key, value), |_| ())?;
+                    pos = pos.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                }
+                LeafBatchOutcome::ExistingFirst => {
+                    let Some(&(key, value)) = rows.get(pos) else {
+                        break;
+                    };
+                    exists_scratch.clear();
+                    let visible =
+                        self.get_into(pool, d, clock, &txn.newest(), key, &mut exists_scratch)?;
+                    if visible {
+                        drop(head_pool);
+                        return Ok(BatchInsertOutcome::ConflictAt { pos, inserted: pos });
+                    }
+                    self.put_inner(pool, d, clock, txn, (key, value), |_| ())?;
+                    pos = pos.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                }
+            }
+        }
+        drop(head_pool);
+        Ok(BatchInsertOutcome::AllInserted)
     }
 
     /// `txn` puts `value` under `key`: the row it saw there before, if any.
@@ -5462,12 +5702,13 @@ impl VTree {
         self.check_budget(&clock.budget)?;
         let op_len = redo::remove_encoded_len(key.len())?;
         self.tree.modify(pool, d, key, |cell| {
-            let mut heads = self.heads(key)?.write();
+            let shard = self.heads(key)?;
+            let mut heads = shard.write();
             let seen = self.is_visible(clock, &txn.newest(), key, cell, heads.get(key))?;
             if !seen {
                 // Nothing to remove, unless the cell (or graveyard) holds another's newer change.
                 if let Some(head) = heads.get(key) {
-                    match clock.resolve(head.writer)? {
+                    match clock.resolve(head.writer_id())? {
                         Writer::Open(id) if id != txn.id => {
                             clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                             return Err(txn.taken(Some(id)));
@@ -5499,7 +5740,7 @@ impl VTree {
                 txn.redo
                     .prepare_grow(op_len, &mut payer, &mut txn.charged)?
             };
-            let before = match self.take(clock, txn, key, cell, &mut heads) {
+            let before = match self.take(clock, txn, key, cell, shard, &mut heads) {
                 Ok(before) => map_before(before),
                 Err(e) => {
                     if grew {
@@ -5580,13 +5821,17 @@ impl VTree {
     fn corrections(&self, clock: &Clock, ts: Ts, out: &mut Vec<Op>) -> Result<()> {
         let mut covered: FxHashSet<Vec<u8>> = FxHashSet::default();
         let has_gy = self.needs_graveyard(ts);
+        let at_head = ts >= clock.published();
         for shard in &self.heads {
+            if !has_gy && at_head && shard.open_writers.load(Ordering::Acquire) == 0 {
+                continue;
+            }
             let heads = shard.read();
             for (key, head) in heads.iter() {
                 if has_gy {
                     covered.insert(key.clone());
                 }
-                if matches!(clock.resolve(head.writer)?, Writer::Committed(w) if w <= ts) {
+                if matches!(clock.resolve(head.writer_id())?, Writer::Committed(w) if w <= ts) {
                     continue;
                 }
                 let then = if head.undo_head.is_some() {
@@ -5753,7 +5998,7 @@ impl VTree {
         // The head's `removed` follows the leaf only once the leaf has taken the change.
         let removed = self.tree.modify(pool, d, key, |cell| {
             let heads = self.heads(key)?.read();
-            let Some(head) = heads.get(key).filter(|h| h.writer == txn.id) else {
+            let Some(head) = heads.get(key).filter(|h| h.writer_id() == txn.id) else {
                 return Err(LimboError::InternalError(
                     "versioned storage: a savepoint's row its transaction doesn't hold".into(),
                 ));
@@ -5780,7 +6025,7 @@ impl VTree {
             Ok((change, removed))
         })?;
         let mut heads = self.heads(key)?.write();
-        if let Some(head) = heads.get_mut(key).filter(|h| h.writer == txn.id) {
+        if let Some(head) = heads.get_mut(key).filter(|h| h.writer_id() == txn.id) {
             head.removed = removed;
         }
         Ok(())
@@ -5802,7 +6047,7 @@ impl VTree {
         // in place, so readers still find the prior version and nothing is released.
         let undone = self.tree.modify(pool, d, key, |cell| {
             let heads = self.heads(key)?.read();
-            let Some(head) = heads.get(key).filter(|h| h.writer == txn.id) else {
+            let Some(head) = heads.get(key).filter(|h| h.writer_id() == txn.id) else {
                 return Ok((Change::Keep, false));
             };
             if head.undo_head.is_none() {
@@ -5843,8 +6088,9 @@ impl VTree {
         }
         let mut detached = DetachedCharges::new(&clock.budget);
         let res = (|| -> Result<()> {
-            let mut heads = self.heads(key)?.write();
-            let Some(head) = heads.get_mut(key).filter(|h| h.writer == txn.id) else {
+            let shard = self.heads(key)?;
+            let mut heads = shard.write();
+            let Some(head) = heads.get_mut(key).filter(|h| h.writer_id() == txn.id) else {
                 return Ok(());
             };
             let forget = if head.undo_head.is_none() {
@@ -5852,7 +6098,7 @@ impl VTree {
             } else {
                 let popped_undo = head.undo_head;
                 let (prior_ts, prior_prev, prior_value) = self.undo_top(popped_undo)?;
-                head.writer = prior_ts;
+                head.set_writer(prior_ts);
                 head.undo_head = prior_prev;
                 head.older_len = head.older_len.saturating_sub(1);
                 head.removed = prior_value.is_none();
@@ -5868,6 +6114,9 @@ impl VTree {
                     detached.detached = Some((removed_key, removed_head));
                 }
             }
+            let _ = shard
+                .open_writers
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
             Ok(())
         })();
         drop(detached);
@@ -6514,7 +6763,7 @@ impl Versioned {
             for shard in &t.heads {
                 for head in shard.read().values() {
                     if matches!(
-                        self.clock.resolve_pinned(head.writer, &guard)?,
+                        self.clock.resolve_pinned(head.writer_id(), &guard)?,
                         Writer::Open(_)
                     ) {
                         return Ok(true);
@@ -6838,24 +7087,45 @@ impl Versioned {
             }
         };
         let track_hot_keys = self.clock.hot_keys().is_some();
-        let stamping = txn.changed.iter().try_for_each(|(tree, key)| {
-            // A tree dropped and reclaimed since the publish has no heads left to stamp.
-            if let Some(stamped) = self.with_tree_slot_unpinned(*tree, |t| {
-                let mut heads = t.heads(key)?.write();
-                if let Some(head) = heads.get_mut(key) {
-                    if head.writer == txn.id {
-                        head.writer = ts;
+        // Stamp each contiguous tree run under one tree-slot load and shared shard read locks
+        // (`Head.writer: AtomicU64`), avoiding per-row `arc_swap` reloads and exclusive shard
+        // write-lock convoys across concurrent multi-row writers.
+        let stamping = (|| -> Result<()> {
+            let mut idx = 0usize;
+            while let Some((tree, _)) = txn.changed.get(idx) {
+                let tree = *tree;
+                let mut end = idx.saturating_add(1);
+                while txn.changed.get(end).is_some_and(|(t, _)| *t == tree) {
+                    end = end.saturating_add(1);
+                }
+                let run = txn.changed.get(idx..end).unwrap_or(&[]);
+                if let Some(stamped) = self.with_tree_slot_unpinned(tree, |t| {
+                    for (_, key) in run {
+                        let shard = t.heads(key)?;
+                        let heads = shard.read();
+                        if let Some(head) = heads.get(key) {
+                            if head.stamp_writer(txn.id, ts) {
+                                let _ = shard.open_writers.try_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |n| n.checked_sub(1),
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                }) {
+                    stamped?;
+                }
+                if track_hot_keys {
+                    for (_, key) in run {
+                        self.clock.observe_hot_key_commit(tree, key);
                     }
                 }
-                Ok(())
-            }) {
-                stamped?;
+                idx = end;
             }
-            if track_hot_keys {
-                self.clock.observe_hot_key_commit(*tree, key);
-            }
-            Ok::<(), LimboError>(())
-        });
+            Ok(())
+        })();
         // A row left unstamped still names the id, which its status slab or overflow map must go
         // on resolving.
         let stamped_all = stamping.is_ok();
@@ -7213,7 +7483,7 @@ impl Versioned {
         guard: &EpochGuard<'_>,
     ) -> Result<()> {
         let moved = |t: &VTree, head: &Head| -> Result<bool> {
-            let newest = match self.clock.resolve_pinned(head.writer, guard)? {
+            let newest = match self.clock.resolve_pinned(head.writer_id(), guard)? {
                 Writer::Committed(ts) => ts,
                 Writer::Open(_) | Writer::Aborted => t.resolve_undo_top_ts(head.undo_head)?,
             };
@@ -7537,6 +7807,15 @@ impl Versioned {
             }
         }
 
+        let preserve_rolled_back_reads = self.keeps_reads(txn);
+        let rolled_back_keys: Vec<(u64, Vec<u8>)> = if preserve_rolled_back_reads {
+            txn.changed
+                .get(sp.changed..)
+                .map(<[(u64, Vec<u8>)]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let removed_keys = txn
             .changed
             .get(sp.changed..)
@@ -7563,6 +7842,12 @@ impl Versioned {
         if removed_keys > 0 {
             txn.release_credit(removed_keys);
         }
+        // Preserve SSI predicate point reads for keys whose fresh insert was rolled back to a
+        // savepoint (so FWW-subsumed inserts still retain rw-antidependency tracking after
+        // subtransaction rollback, `AC-NS.2.1`).
+        for (tree, key) in rolled_back_keys {
+            self.keep_point(txn, tree, &key)?;
+        }
 
         let cb = self.clock.budget.credit_budget();
         let mut payer = CreditPayer {
@@ -7586,6 +7871,23 @@ impl Versioned {
     /// of hot leaves into [`GraveyardIndex`]; surviving undo chains are Steam-compacted inside
     /// [`UndoSlabBank`]; retired status slabs and dropped tree slots are epoch-reclaimed.
     pub fn collect(&self, d: &mut Descender) -> Result<usize> {
+        self.collect_with_gate(d, None)
+    }
+
+    /// [`Versioned::collect`], acquiring `gate` shared around small L1-sized batches of leaf
+    /// mutations so a concurrent checkpoint's exclusive pause never starves writers behind a
+    /// full-table GC sweep.
+    pub(super) fn collect_with_gate(
+        &self,
+        d: &mut Descender,
+        gate: Option<&RwLock<()>>,
+    ) -> Result<usize> {
+        let chunk_len = crate::storage::MachineProfile::current()
+            .ok()
+            .and_then(|p| p.l1d_bytes)
+            .and_then(|b| b.get().checked_div(page::PAGE_SIZE))
+            .unwrap_or(1)
+            .max(1);
         let (open, visible) = self.clock.open_starts();
         let lwm = open.first().map_or(visible, |&oldest| oldest.min(visible));
         self.clock.advance_gc_floor(lwm);
@@ -7603,7 +7905,7 @@ impl Versioned {
             for shard in &t.heads {
                 let heads = shard.read();
                 for (key, head) in heads.iter() {
-                    if let Writer::Committed(ts) = self.clock.resolve(head.writer)? {
+                    if let Writer::Committed(ts) = self.clock.resolve(head.writer_id())? {
                         if ts <= lwm {
                             ripe.push(key.clone());
                         } else if head.removed {
@@ -7612,79 +7914,90 @@ impl Versioned {
                     }
                 }
             }
+            // Sort byte-order ripe keys so consecutive leaf unversioning hits warm L1 leaves.
+            if t.tree.is_byte_order() && ripe.len() > 1 {
+                ripe.sort_unstable();
+            }
 
-            // 3. Collect ripe rows (`ts <= lwm`).
-            for key in ripe {
-                let mut detached = DetachedCharges::new(&self.clock.budget);
-                let res = t.tree.modify(&self.pool, d, &key, |cell| {
-                    let mut heads = t.heads(&key)?.write();
-                    let ripe = match heads.get(&key) {
-                        Some(head) => {
-                            matches!(self.clock.resolve(head.writer)?, Writer::Committed(ts) if ts <= lwm)
+            // 3. Collect ripe rows (`ts <= lwm`) in short gate-shared chunks.
+            for chunk in ripe.chunks(chunk_len) {
+                let _changing = gate.map(RwLock::read);
+                for key in chunk {
+                    let mut detached = DetachedCharges::new(&self.clock.budget);
+                    let res = t.tree.modify(&self.pool, d, key, |cell| {
+                        let mut heads = t.heads(key)?.write();
+                        let ripe = match heads.get(key) {
+                            Some(head) => {
+                                matches!(self.clock.resolve(head.writer_id())?, Writer::Committed(ts) if ts <= lwm)
+                            }
+                            None => false,
+                        };
+                        if !ripe {
+                            return Ok((Change::Keep, false));
                         }
-                        None => false,
-                    };
-                    if !ripe {
-                        return Ok((Change::Keep, false));
+                        if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
+                            detached.bytes = detached.bytes.saturating_add(
+                                u64::try_from(head_entry_bytes(removed_key.len()))
+                                    .unwrap_or(u64::MAX),
+                            );
+                            detached.detached = Some((removed_key, removed_head));
+                        }
+                        let change = match cell {
+                            Some(c) if c.flags.removed => Change::Remove,
+                            Some(_) => Change::Mark(Flags::default()),
+                            None => Change::Keep,
+                        };
+                        Ok((change, true))
+                    });
+                    drop(detached);
+                    if res? {
+                        collected = collected.saturating_add(1);
                     }
-                    if let Some((removed_key, removed_head)) = heads.remove_entry(&key) {
-                        detached.bytes = detached.bytes.saturating_add(
-                            u64::try_from(head_entry_bytes(removed_key.len())).unwrap_or(u64::MAX),
-                        );
-                        detached.detached = Some((removed_key, removed_head));
-                    }
-                    let change = match cell {
-                        Some(c) if c.flags.removed => Change::Remove,
-                        Some(_) => Change::Mark(Flags::default()),
-                        None => Change::Keep,
-                    };
-                    Ok((change, true))
-                });
-                drop(detached);
-                if res? {
-                    collected = collected.saturating_add(1);
                 }
             }
 
             // 4. Evacuate committed delete tombstones (`ts > lwm`) from hot leaves to GraveyardIndex.
-            for key in gy_candidates {
-                let mut detached = DetachedCharges::new(&self.clock.budget);
-                let res = t.tree.modify(&self.pool, d, &key, |cell| {
-                    let Some(c) = cell else {
-                        return Ok((Change::Keep, false));
-                    };
-                    if !c.flags.removed {
-                        return Ok((Change::Keep, false));
-                    }
-                    let mut heads = t.heads(&key)?.write();
-                    let Some(head) = heads.get(&key) else {
-                        return Ok((Change::Keep, false));
-                    };
-                    let Writer::Committed(ts) = self.clock.resolve(head.writer)? else {
-                        return Ok((Change::Keep, false));
-                    };
-                    if ts <= lwm {
-                        return Ok((Change::Keep, false));
-                    }
-                    let gy = t.ensure_graveyard(&self.clock.budget);
-                    match gy.move_tombstone_to_graveyard(&key, ts, head.undo_head) {
-                        Ok(()) => {
-                            if let Some((removed_key, removed_head)) = heads.remove_entry(&key) {
-                                detached.bytes = detached.bytes.saturating_add(
-                                    u64::try_from(head_entry_bytes(removed_key.len()))
-                                        .unwrap_or(u64::MAX),
-                                );
-                                detached.detached = Some((removed_key, removed_head));
-                            }
-                            Ok((Change::Remove, true))
+            for chunk in gy_candidates.chunks(chunk_len) {
+                let _changing = gate.map(RwLock::read);
+                for key in chunk {
+                    let mut detached = DetachedCharges::new(&self.clock.budget);
+                    let res = t.tree.modify(&self.pool, d, key, |cell| {
+                        let Some(c) = cell else {
+                            return Ok((Change::Keep, false));
+                        };
+                        if !c.flags.removed {
+                            return Ok((Change::Keep, false));
                         }
-                        Err(LimboError::MemoryBudget(_)) => Ok((Change::Keep, false)),
-                        Err(e) => Err(e),
+                        let mut heads = t.heads(key)?.write();
+                        let Some(head) = heads.get(key) else {
+                            return Ok((Change::Keep, false));
+                        };
+                        let Writer::Committed(ts) = self.clock.resolve(head.writer_id())? else {
+                            return Ok((Change::Keep, false));
+                        };
+                        if ts <= lwm {
+                            return Ok((Change::Keep, false));
+                        }
+                        let gy = t.ensure_graveyard(&self.clock.budget);
+                        match gy.move_tombstone_to_graveyard(key, ts, head.undo_head) {
+                            Ok(()) => {
+                                if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
+                                    detached.bytes = detached.bytes.saturating_add(
+                                        u64::try_from(head_entry_bytes(removed_key.len()))
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                    detached.detached = Some((removed_key, removed_head));
+                                }
+                                Ok((Change::Remove, true))
+                            }
+                            Err(LimboError::MemoryBudget(_)) => Ok((Change::Keep, false)),
+                            Err(e) => Err(e),
+                        }
+                    });
+                    drop(detached);
+                    if res? {
+                        collected = collected.saturating_add(1);
                     }
-                });
-                drop(detached);
-                if res? {
-                    collected = collected.saturating_add(1);
                 }
             }
 
@@ -7699,7 +8012,7 @@ impl Versioned {
                         if head.undo_head.is_none() {
                             continue;
                         }
-                        let cell_ts = match self.clock.resolve(head.writer)? {
+                        let cell_ts = match self.clock.resolve(head.writer_id())? {
                             Writer::Committed(ts) => Some(ts),
                             Writer::Open(_) | Writer::Aborted => None,
                         };
@@ -7960,7 +8273,7 @@ impl Versioned {
 
     /// The heads' shards of every tree not dropped: what a collection visits besides its rows.
     pub fn head_shards(&self) -> usize {
-        self.live().len().saturating_mul(SHARDS)
+        self.live().len().saturating_mul(head_shard_count())
     }
 
     /// Rows with versions kept beside the pages (in version heads or graveyard), in every tree.
@@ -7973,7 +8286,7 @@ impl Versioned {
                 let gy_only = t.graveyard.get().map_or(0, |gy| {
                     gy.count_keys_not_in(|key| {
                         guards
-                            .get(shard_of(key))
+                            .get(shard_of_len(key, t.heads.len()))
                             .is_some_and(|g| g.contains_key(key))
                     })
                 });
@@ -8105,7 +8418,7 @@ mod tests {
             .unwrap()
             .read()
             .get(b"k".as_slice())
-            .map(|head| head.writer);
+            .map(|head| head.writer_id());
         assert_eq!(stamped, Some(ts));
         let later = v.clock.snapshot().unwrap();
         assert_eq!(
@@ -8169,7 +8482,7 @@ mod tests {
                 .unwrap()
                 .read()
                 .get(b"k2".as_slice())
-                .map(|head| head.writer);
+                .map(|head| head.writer_id());
             assert_eq!(stamped, Some(ts));
             let snap = v.clock.snapshot().unwrap();
             assert_eq!(

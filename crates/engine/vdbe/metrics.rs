@@ -292,6 +292,18 @@ impl ConnectionMetrics {
         self.aggregate.merge(metrics);
     }
 
+    /// Records one completed fast-path rowid point lookup without merging untouched fields.
+    #[inline]
+    pub fn record_fast_rowid_point(&mut self, found: bool) {
+        self.total_statements = self.total_statements.wrapping_add(1);
+        self.aggregate.btree_seeks = self.aggregate.btree_seeks.wrapping_add(1);
+        self.aggregate.btree_table_seeks = self.aggregate.btree_table_seeks.wrapping_add(1);
+        if found {
+            self.aggregate.rows_read = self.aggregate.rows_read.wrapping_add(1);
+            self.max_rows_read_per_statement = self.max_rows_read_per_statement.max(1);
+        }
+    }
+
     /// Reset connection metrics
     pub fn reset(&mut self) {
         *self = Self::default();

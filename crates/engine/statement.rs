@@ -1032,8 +1032,7 @@ impl Statement {
                 self.state.metrics.btree_table_seeks =
                     self.state.metrics.btree_table_seeks.wrapping_add(1);
                 let conn = &self.program.connection;
-                self.state
-                    .with_metrics(|metrics| conn.metrics.write().record_statement(metrics));
+                conn.metrics.write().record_fast_rowid_point(false);
                 self.release_active_root_if_counted();
                 Ok(Some(StepResult::Done))
             }
@@ -1054,8 +1053,7 @@ impl Statement {
                 self.state.execution_state = ProgramExecutionState::Done;
                 self.busy = false;
                 let conn = &self.program.connection;
-                self.state
-                    .with_metrics(|metrics| conn.metrics.write().record_statement(metrics));
+                conn.metrics.write().record_fast_rowid_point(true);
                 self.release_active_root_if_counted();
                 return Ok(StepResult::Done);
             }
