@@ -12,9 +12,10 @@ use amphora_engine::storage::versioned::commit_envelope::{
 use amphora_engine::storage::versioned::resolver::{
     BatchVisibility, BoundedMpscRing, ClusterConfig, CommitBatchHeader, EventBell, FixedRing,
     HlcClock, HlcTimestamp, HotKeySketch, ReadPoint, ReadSpan, ResolveRequest, ResolveVerdict,
-    ResolverCluster, ResolverShard, ShardBudgetConfig, ShardRouter, SubmitError, ValidationMode,
-    WriteKey, BATCH_STATE_ABORTED, BATCH_STATE_IN_FLIGHT,
+    ResolverCluster, ResolverShard, ShardBudgetConfig, ShardRouter, SubmitError, WriteKey,
+    BATCH_STATE_ABORTED, BATCH_STATE_IN_FLIGHT,
 };
+use amphora_engine::storage::versioned::txn_policy::ValidationMode;
 use amphora_engine::LimboError;
 use std::collections::BTreeMap;
 use std::mem::{align_of, size_of};

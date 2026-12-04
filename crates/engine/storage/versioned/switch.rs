@@ -425,16 +425,17 @@ pub enum Level {
 
 impl Level {
     /// Its transactions' rules: each statement's snapshot and the wait for a row's holder are the
-    /// session's ([`Switch::renew`], `RowTaken`). SERIALIZABLE keeps the database's validation until
-    /// PostgreSQL's SSI is ported (section 8).
+    /// session's ([`Switch::renew`], `RowTaken`). SERIALIZABLE validates by SSI as PostgreSQL's
+    /// does ([`Validation::Ssi`], section 8): refused only where a commit would complete a
+    /// dangerous structure, never for one read-write antidependency alone (S2.4.2).
     fn rules(self) -> Rules {
         Rules {
-            validation: match self {
+            validation: Some(match self {
                 Self::ReadUncommitted | Self::ReadCommitted | Self::RepeatableRead => {
-                    Some(Validation::Snapshot)
+                    Validation::Snapshot
                 }
-                Self::Serializable => None,
-            },
+                Self::Serializable => Validation::Ssi,
+            }),
             waits: true,
             follows: self.statement_snapshots(),
         }

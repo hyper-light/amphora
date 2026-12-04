@@ -1559,6 +1559,10 @@ pub struct Txn {
     charged: u64,
     read_bytes: u64,
     rules: Rules,
+    /// Whether its reads stand as PostgreSQL's SIREAD locks: kept past its commit for the SSI
+    /// transactions concurrent with it, whatever validation its commit then takes (a SERIALIZABLE
+    /// one's that changes the catalog is the database's, [`Txn::validate_fully`]).
+    siread: bool,
     /// Where its running statement reads, kept open while the statement's changes are made against
     /// later commits ([`Clock::follow`]): `start` is then the newest it follows.
     reading: Option<Ts>,
@@ -1616,8 +1620,9 @@ pub enum Validation {
     /// Serializable snapshot isolation as PostgreSQL makes it (Cahill, Röhm, Fekete, SIGMOD 2008;
     /// Ports, Grittner, PVLDB 5(12), 2012): read-write antidependencies among concurrent
     /// transactions, refusing one only where it would complete a dangerous structure
-    /// `in -> pivot -> out` whose `out` committed first. Every commit's reads are kept while a
-    /// concurrent transaction is open.
+    /// `in -> pivot -> out` whose `out` committed first (before its snapshot, for a read-only
+    /// `in`). The reads of each commit it validates are kept while a concurrent transaction is
+    /// open. PostgreSQL's SERIALIZABLE ([`super::switch::Level`]).
     Ssi,
     /// Optimistic validation as Silo makes it (Tu, Zheng, Kohler, Liskov, Madden, SOSP 2013): each
     /// row read is checked in its tree, by the version its head names, for a commit since the
@@ -1759,6 +1764,10 @@ impl Span {
 /// that came before its own (its `out` edge to a transaction that committed first).
 struct Committed {
     ts: Ts,
+    /// Where it stands as the `in` of a dangerous structure `in -> pivot -> out`: its commit, or,
+    /// for one that only read, its snapshot, since a read-only `in` completes one only where `out`
+    /// committed before that snapshot (Ports & Grittner, PVLDB 5(12) 2012, section 4.1).
+    in_at: Ts,
     writes: Vec<(u64, Vec<u8>)>,
     reads: Reads,
     out_first: Option<Ts>,
@@ -1807,6 +1816,7 @@ impl Txn {
     /// Its isolation, chosen before it changes or reads a row.
     pub fn isolate(&mut self, rules: Rules) {
         self.rules = rules;
+        self.siread = rules.validation == Some(Validation::Ssi);
     }
 
     /// Its commit is validated by the database's validation from here on, what it reads kept for it:
@@ -2377,6 +2387,7 @@ impl Clock {
             charged: 0,
             read_bytes: 0,
             rules: Rules::default(),
+            siread: false,
             reading: None,
             locked: Vec::new(),
         })
@@ -4160,6 +4171,18 @@ impl Versioned {
         self.validation
     }
 
+    /// The validation `txn`'s commit is checked by: its own ([`Rules::validation`]), else the
+    /// database's.
+    fn validation_of(&self, txn: &Txn) -> Validation {
+        txn.rules.validation.unwrap_or(self.validation)
+    }
+
+    /// Whether `txn`'s reads are kept past its commit for the SSI transactions concurrent with it:
+    /// it validates by SSI, or its reads are SIREAD locks ([`Txn::siread`]).
+    fn keeps_reads(&self, txn: &Txn) -> bool {
+        txn.siread || self.validation_of(txn) == Validation::Ssi
+    }
+
     /// Names tree `tree` the catalog, once (lane g7s2-17, `AC-NS.2.1`): writers no longer take
     /// one lock, so a transaction that changed rows commits only if no commit changed the catalog
     /// after its snapshot. Its statements were compiled against the catalog its snapshot saw (an
@@ -4676,8 +4699,7 @@ impl Versioned {
         keep_scratch: bool,
     ) -> Result<(Option<Txn>, Option<TxnScratch>)> {
         txn.check_budget(&self.clock.budget)?;
-        let validate_reads =
-            self.validation == Validation::Ssi && (txn.reads.lost || !txn.reads.is_empty());
+        let validate_reads = self.keeps_reads(&txn) && (txn.reads.lost || !txn.reads.is_empty());
         if txn.wrote() || validate_reads {
             return Ok((Some(txn), None));
         }
@@ -4758,7 +4780,7 @@ impl Versioned {
     ) -> Result<Option<Ts>> {
         // Since the snapshot, newest first.
         let since = || recent.iter().rev().take_while(|c| c.ts > txn.start);
-        match txn.rules.validation.unwrap_or(self.validation) {
+        match self.validation_of(txn) {
             Validation::Snapshot => Ok(None),
             // One that only read is serialized at its snapshot, a prefix of the commit order.
             Validation::Precision | Validation::Occ if txn.changed.is_empty() => Ok(None),
@@ -4786,6 +4808,7 @@ impl Versioned {
                 // one `txn` wrote. Each pair is seen at the later commit of the two, so only
                 // committed transactions need checking (Fekete et al.'s theorem: every cycle
                 // has a dangerous structure whose `out` commits first).
+                let read_only = txn.changed.is_empty();
                 let mut out_first: Option<Ts> = None;
                 let mut in_last: Option<Ts> = None;
                 for c in since() {
@@ -4797,15 +4820,16 @@ impl Versioned {
                         }
                     }
                     if out {
-                        // `txn -> c -> o` with `o` committed before `c`, and so before `txn`.
-                        if c.out_first.is_some() {
+                        // `txn -> c -> o` with `o` committed before `c`, so before a writer
+                        // `txn`; a read-only `txn` completes it only where `o` is in its snapshot.
+                        if c.out_first.is_some_and(|o| !read_only || o <= txn.start) {
                             return Err(LimboError::SerializationFailure);
                         }
                         out_first = Some(out_first.map_or(c.ts, |o| o.min(c.ts)));
                     }
                     for (tree, key) in &txn.changed {
                         if c.reads.covers(self, *tree, key)? {
-                            in_last = Some(in_last.map_or(c.ts, |i| i.max(c.ts)));
+                            in_last = Some(in_last.map_or(c.in_at, |i| i.max(c.in_at)));
                             break;
                         }
                     }
@@ -4920,17 +4944,20 @@ impl Versioned {
         ts: Ts,
         out_first: Option<Ts>,
     ) -> Result<Option<Committed>> {
-        let (keep, reads) = match self.validation {
-            Validation::Precision => {
-                drop(reads);
-                (!txn.changed.is_empty(), Reads::default())
-            }
-            Validation::Ssi => (!txn.changed.is_empty() || !reads.is_empty(), reads),
-            Validation::Snapshot | Validation::Occ => {
-                drop(reads);
-                (false, Reads::default())
-            }
+        // Its writes are read by the database's validation where that checks commits since a
+        // snapshot, and by any SSI transaction's; its reads only by SSI's, so kept where it takes
+        // part in SSI (PostgreSQL keeps a SERIALIZABLE transaction's SIREAD locks past its
+        // commit while a concurrent one is open: Ports & Grittner, PVLDB 5(12) 2012, section 5).
+        let ssi = self.keeps_reads(txn);
+        let keeps_writes =
+            ssi || matches!(self.validation, Validation::Precision | Validation::Ssi);
+        let reads = if ssi {
+            reads
+        } else {
+            drop(reads);
+            Reads::default()
         };
+        let keep = (keeps_writes && !txn.changed.is_empty()) || !reads.is_empty();
         let read_bytes = if keep && !reads.is_empty() {
             read_bytes
         } else {
@@ -4960,6 +4987,11 @@ impl Versioned {
         }
         Ok(Some(Committed {
             ts,
+            in_at: if txn.changed.is_empty() {
+                txn.start
+            } else {
+                ts
+            },
             writes: txn.changed.clone(),
             reads,
             out_first,
@@ -6031,6 +6063,119 @@ mod tests {
             let r = v.commit(a, &mut d);
             assert_eq!(refused(r), validation != Validation::Ssi, "{validation:?}");
         }
+    }
+
+    /// Rules choosing `validation` for one transaction, as a session's level does.
+    fn own(validation: Option<Validation>) -> Rules {
+        Rules {
+            validation,
+            waits: true,
+            follows: false,
+        }
+    }
+
+    /// S2.4.2 (T-G8.1.2): on the default database (precision locking), do a transaction read `x`,
+    /// another write `x` and commit, then the first write `y` and commit, each by its own SSI
+    /// (PostgreSQL's SERIALIZABLE). Expect: committed, one antidependency; the same transactions
+    /// under the database's validation are refused.
+    #[test]
+    fn s2_4_2_own_ssi_commits_a_lone_antidependency_on_a_precision_database() {
+        for validation in [Some(Validation::Ssi), None] {
+            let v = xy(Validation::Precision);
+            let t = v.tree(0).unwrap();
+            let mut d = Descender::new();
+            let mut a = v.clock.begin().unwrap();
+            a.isolate(own(validation));
+            t.read(&v.pool, &mut d, &v.clock, &mut a, b"x").unwrap();
+            let mut b = v.clock.begin().unwrap();
+            b.isolate(own(validation));
+            t.put(&v.pool, &mut d, &v.clock, &mut b, b"x", b"2")
+                .unwrap();
+            v.commit(b, &mut d).unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut a, b"y", b"2")
+                .unwrap();
+            let r = v.commit(a, &mut d);
+            assert_eq!(refused(r), validation.is_none(), "{validation:?}");
+        }
+    }
+
+    /// S2.4.3 (T-G8.1.2): pivot `p` reads `x` and writes `y`; read-only `r` reads `y`; `o` writes
+    /// `x` and commits; `r` commits, then `p`. Do it with `r` beginning before `o` commits, and
+    /// after. Expect: `r` and `o` commit both times; `p` commits where `r`'s snapshot predates
+    /// `o`'s commit (`r` serializes first: Ports & Grittner, PVLDB 5(12) 2012, section 4.1) and
+    /// is refused where `o` is in it (the read-only anomaly), under the database's SSI and under
+    /// each transaction's own on a precision-locking database.
+    #[test]
+    fn s2_4_3_a_read_only_in_completes_a_dangerous_structure_only_past_its_snapshot() {
+        let setups = [
+            (Validation::Ssi, None),
+            (Validation::Precision, Some(Validation::Ssi)),
+        ];
+        for (database, validation) in setups {
+            for reader_first in [true, false] {
+                let v = xy(database);
+                let t = v.tree(0).unwrap();
+                let mut d = Descender::new();
+                let begin = || -> Txn {
+                    let mut txn = v.clock.begin().unwrap();
+                    txn.isolate(own(validation));
+                    txn
+                };
+                let mut p = begin();
+                t.read(&v.pool, &mut d, &v.clock, &mut p, b"x").unwrap();
+                t.put(&v.pool, &mut d, &v.clock, &mut p, b"y", b"2")
+                    .unwrap();
+                let early = if reader_first { Some(begin()) } else { None };
+                let mut o = begin();
+                t.put(&v.pool, &mut d, &v.clock, &mut o, b"x", b"2")
+                    .unwrap();
+                v.commit(o, &mut d).unwrap();
+                let mut r = early.unwrap_or_else(begin);
+                assert_eq!(
+                    t.read(&v.pool, &mut d, &v.clock, &mut r, b"y").unwrap(),
+                    Some(b"1".to_vec())
+                );
+                v.commit(r, &mut d).unwrap();
+                let pivot = v.commit(p, &mut d);
+                assert_eq!(
+                    refused(pivot),
+                    !reader_first,
+                    "{database:?} {validation:?} reader_first={reader_first}"
+                );
+            }
+        }
+    }
+
+    /// T-G8.1.2: on the default database, each transaction by its own SSI: `p` reads `y`; `o`
+    /// writes `y` and commits; `i` begins, reads `x`, changes the catalog (validated by the
+    /// database's precision locking from then on, [`Txn::validate_fully`]), writes `z` and
+    /// commits; `p` writes `x` and commits. Expect: `i` commits and `p` is refused, the pivot of
+    /// `i -> p -> o` with `o` committed first, so `i`'s reads stay kept past its commit.
+    #[test]
+    fn a_serializable_catalog_change_keeps_its_reads_for_a_later_pivot() {
+        let v = xy(Validation::Precision);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let begin = || -> Txn {
+            let mut txn = v.clock.begin().unwrap();
+            txn.isolate(own(Some(Validation::Ssi)));
+            txn
+        };
+        let mut p = begin();
+        t.read(&v.pool, &mut d, &v.clock, &mut p, b"y").unwrap();
+        let mut o = begin();
+        t.put(&v.pool, &mut d, &v.clock, &mut o, b"y", b"2")
+            .unwrap();
+        v.commit(o, &mut d).unwrap();
+        let mut i = begin();
+        t.read(&v.pool, &mut d, &v.clock, &mut i, b"x").unwrap();
+        i.validate_fully();
+        t.put(&v.pool, &mut d, &v.clock, &mut i, b"z", b"1")
+            .unwrap();
+        v.commit(i, &mut d).unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut p, b"x", b"2")
+            .unwrap();
+        assert!(refused(v.commit(p, &mut d)));
     }
 
     /// T-G8.1.2: Fekete, O'Neil and O'Neil's read-only anomaly ("A Read-Only Transaction Anomaly

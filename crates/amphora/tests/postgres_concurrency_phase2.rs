@@ -429,6 +429,125 @@ fn s2_4_1_serializable_write_skew_refuses_one_doctor_40001() {
     assert_eq!(cell(&s[0].run(count)), "1");
 }
 
+/// Commits the open transaction of `session`, expecting PostgreSQL's `COMMIT` and no refusal.
+fn commits(session: &mut Session) {
+    let done = session.run("commit");
+    assert!(done.sqlstates.is_empty(), "{done:?}");
+    assert_eq!(done.tags, ["COMMIT"]);
+}
+
+/// The deposit report's tables (Fekete, O'Neil, O'Neil, SIGMOD Record 33(3), 2004): the batch
+/// receipts are filed under, and the receipts.
+fn deposit_tables(s: &mut [Session]) {
+    s[0].ok("create table control(id int not null, batch int not null)");
+    s[0].ok("alter table control add primary key (id)");
+    s[0].ok("insert into control(id, batch) values (1, 1)");
+    s[0].ok("create table receipts(id int not null, batch int not null, amount int not null)");
+    s[0].ok("alter table receipts add primary key (id)");
+}
+
+/// S2.4.2: T1 reads table `a`, T2 changes that row and commits, then T1 changes table `b` alone:
+/// one read-write antidependency (T1 -> T2) and no dangerous structure, which PostgreSQL 19 commits
+/// both sides of (Ports & Grittner, PVLDB 5(12) 2012, section 3).
+#[test]
+fn s2_4_2_serializable_benign_single_antidependency_commits_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    s[0].ok("create table a(id int not null, v int not null)");
+    s[0].ok("alter table a add primary key (id)");
+    s[0].ok("insert into a(id, v) values (1, 10)");
+    s[0].ok("create table b(id int not null, v int not null)");
+    s[0].ok("alter table b add primary key (id)");
+    s[0].ok("insert into b(id, v) values (1, 20)");
+    s[1].ok("begin isolation level serializable");
+    s[2].ok("begin isolation level serializable");
+    assert_eq!(cell(&s[1].ok("select v from a where id = 1")), "10");
+    assert_eq!(
+        s[2].ok("update a set v = 11 where id = 1").tags,
+        ["UPDATE 1"]
+    );
+    commits(&mut s[2]);
+    assert_eq!(
+        s[1].ok("update b set v = 21 where id = 1").tags,
+        ["UPDATE 1"]
+    );
+    commits(&mut s[1]);
+    assert_eq!(cell(&s[0].ok("select v from a where id = 1")), "11");
+    assert_eq!(cell(&s[0].ok("select v from b where id = 1")), "21");
+}
+
+/// S2.4.3: the read-only anomaly (Fekete, O'Neil, O'Neil 2004): T1 files a receipt under the batch
+/// it read; T2 closes that batch and commits; read-only T3 then sees the batch closed but not T1's
+/// receipt in it. T3 -> T1 -> T2 with T2 committed before T3's snapshot is a dangerous structure,
+/// and PostgreSQL 19 refuses the pivot T1 alone, `40001` at its commit (`predicate.c`,
+/// `OnConflict_CheckForSerializationFailure` dooms the writer the read-only reader conflicts out to).
+#[test]
+fn s2_4_3_serializable_read_only_anomaly_refuses_the_pivot_40001() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 4);
+    deposit_tables(&mut s);
+    s[1].ok("begin isolation level serializable");
+    assert_eq!(
+        cell(&s[1].ok("select batch from control where id = 1")),
+        "1"
+    );
+    s[1].ok("insert into receipts(id, batch, amount) values (1, 1, 100)");
+    s[2].ok("begin isolation level serializable");
+    assert_eq!(
+        s[2].ok("update control set batch = 2 where id = 1").tags,
+        ["UPDATE 1"]
+    );
+    commits(&mut s[2]);
+    s[3].ok("begin isolation level serializable read only");
+    assert_eq!(
+        cell(&s[3].ok("select batch from control where id = 1")),
+        "2"
+    );
+    let filed = "select count(*) from receipts where batch = 1";
+    assert_eq!(cell(&s[3].ok(filed)), "0");
+    commits(&mut s[3]);
+    assert_eq!(s[1].run("commit").sqlstates, ["40001"]);
+    assert_eq!(cell(&s[0].ok(filed)), "0");
+}
+
+/// S2.4.3, its safe twin: read-only T3 takes its snapshot before T2 closes the batch, so it is
+/// serialized first (T3, T1, T2) and no anomaly is possible: PostgreSQL 19 commits all three (a
+/// read-only `in` completes a dangerous structure only where its `out` committed before the `in`'s
+/// snapshot: Ports & Grittner, PVLDB 5(12) 2012, section 4.1; `predicate.c`,
+/// `OnConflict_CheckForSerializationFailure`).
+#[test]
+fn s2_4_3_serializable_read_only_reader_before_the_out_commits_all_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 4);
+    deposit_tables(&mut s);
+    s[1].ok("begin isolation level serializable");
+    assert_eq!(
+        cell(&s[1].ok("select batch from control where id = 1")),
+        "1"
+    );
+    s[1].ok("insert into receipts(id, batch, amount) values (1, 1, 100)");
+    s[3].ok("begin isolation level serializable read only");
+    assert_eq!(
+        cell(&s[3].ok("select batch from control where id = 1")),
+        "1"
+    );
+    s[2].ok("begin isolation level serializable");
+    assert_eq!(
+        s[2].ok("update control set batch = 2 where id = 1").tags,
+        ["UPDATE 1"]
+    );
+    commits(&mut s[2]);
+    let filed = "select count(*) from receipts where batch = 1";
+    assert_eq!(cell(&s[3].ok(filed)), "0");
+    commits(&mut s[3]);
+    commits(&mut s[1]);
+    assert_eq!(cell(&s[0].ok(filed)), "1");
+    assert_eq!(
+        cell(&s[0].ok("select batch from control where id = 1")),
+        "2"
+    );
+}
+
 /// Item 2.1: `default_transaction_isolation` is the level a transaction that names none begins at:
 /// set to REPEATABLE READ, a plain `BEGIN` waits for a row's holder and is refused `40001` by its
 /// commit; a value 19 doesn't name is refused `22023`; a `SET` in a block that rolls back is undone,

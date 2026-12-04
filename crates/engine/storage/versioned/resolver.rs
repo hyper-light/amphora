@@ -22,6 +22,7 @@
 use super::commit_envelope::{
     key_prefix_u64, CommitEnvelope, EnvelopeSlabPool, EnvelopeSlice, SlabSliceRef,
 };
+use super::txn_policy::ValidationMode;
 use crate::error::LimboError;
 use crate::storage::MachineProfile;
 use crate::sync::atomic::{
@@ -554,26 +555,15 @@ impl Default for HlcClock {
     }
 }
 
-/// Validation policy governing which conflict checks a [`ResolverShard`] runs
-/// (`docs/CONCURRENCY_DESIGN.md` Item 2.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ValidationMode {
-    None = 0,
-    SnapshotOnly = 1,
-    ResolverRange = 2,
-    PostgresSsi = 3,
-}
-
-impl ValidationMode {
-    fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::None),
-            1 => Some(Self::SnapshotOnly),
-            2 => Some(Self::ResolverRange),
-            3 => Some(Self::PostgresSsi),
-            _ => None,
-        }
+/// The [`ValidationMode`] a mailbox message names by its `repr(u8)` byte; none for a byte no mode
+/// has.
+fn validation_from_u8(raw: u8) -> Option<ValidationMode> {
+    match raw {
+        0 => Some(ValidationMode::None),
+        1 => Some(ValidationMode::SnapshotOnly),
+        2 => Some(ValidationMode::ResolverRange),
+        3 => Some(ValidationMode::PostgresSsi),
+        _ => None,
     }
 }
 
@@ -3545,7 +3535,7 @@ fn process_resolve_or_prepare(
         mailbox.complete_response(resp_slot, RESP_ERR, 0, 0);
         return;
     };
-    let Some(validation) = ValidationMode::from_u8(val_raw) else {
+    let Some(validation) = validation_from_u8(val_raw) else {
         mailbox.complete_response(resp_slot, RESP_ERR, 0, 0);
         return;
     };
