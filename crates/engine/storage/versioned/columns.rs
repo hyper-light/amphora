@@ -36,7 +36,18 @@ use crate::storage::sqlite3_ondisk::{read_varint, varint_len, write_varint};
 use crate::sync::{Arc, Mutex, RwLock};
 use crate::types::SerialType;
 use crate::Result;
+use amphora_columnar::cascade::{Node as ColNode, Tree as ColTree};
+use amphora_columnar::fsst::{SymbolTable as FsstSymbolTable, MAX_SYMBOLS, MAX_SYMBOL_LEN};
+use amphora_columnar::pack::{
+    self as col_pack, FilterOp as ColFilterOp, Layout as ColLayout, Packed as ColPacked,
+    RangeMatch as ColRangeMatch,
+};
+use amphora_columnar::{
+    Codec as ColCodec, Column as ColColumn, Encoded as ColEncoded, Strings as ColStrings,
+    Values as ColValues,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 pub mod scan;
 
@@ -247,6 +258,17 @@ pub enum ColumnValue<'a> {
     Blob(&'a [u8]),
 }
 
+/// Integer comparison operator evaluated directly over compressed [`Chunk::Columnar`] streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntFilterOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
 /// What a projected column read hands each row's value to, in row order (`0..block.len()`).
 pub type ColumnVisit<'a> = dyn FnMut(usize, ColumnValue<'_>) -> Result<()> + 'a;
 
@@ -354,6 +376,19 @@ pub trait Block: Send + Sync + Sized {
     fn visit_arities(&self, f: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<bool> {
         let _ = f;
         Ok(false)
+    }
+    /// Evaluates an integer comparison directly over compressed columnar chunks without full
+    /// SQLite record or column-vector materialization when `col` is stored as homogeneous
+    /// canonical integers. Returns `Ok(Some(mask))` with `mask.len() == self.len()`, or
+    /// `Ok(None)` when callers should fall back to generic vector filtering.
+    fn filter_int_column(
+        &self,
+        col: usize,
+        op: IntFilterOp,
+        target: i64,
+    ) -> Result<Option<Vec<bool>>> {
+        let _ = (col, op, target);
+        Ok(None)
     }
     /// The bytes it keeps resident.
     fn resident(&self) -> usize;
@@ -506,8 +541,10 @@ pub struct Packed {
     last: Vec<u8>,
     /// Each restart's entry: where it starts in the key column and its key's position.
     restarts: Vec<(usize, usize)>,
+    /// Fused compressed integer filter evaluations served directly on [`Chunk::Columnar`] chunks.
+    fused_filter_hits: AtomicU64,
     #[cfg(test)]
-    column_decompressions: Vec<std::sync::atomic::AtomicU64>,
+    column_decompressions: Vec<AtomicU64>,
 }
 
 /// Column and arity chunk flush target: one engine page ([`PAGE_SIZE`], a canonical format value;
@@ -535,16 +572,1097 @@ const MIN_COLUMN_WIRE_BYTES: usize = 1 + MIN_CHUNK_WIRE_BYTES;
 /// any v1 block's leading row count.
 const PACKED_V2_TAG: [u8; 4] = [0x80, 0x00, b'P', 2];
 
-/// One stored chunk of a column or arity stream: stored LZ4-compressed (with 4-byte LE
-/// uncompressed length prepended) if and only if strictly smaller than its raw bytes.
+/// One stored chunk of a column or arity stream: stored with `amphora-columnar`
+/// (`FastLanes` / `BtrBlocks` FSST) or LZ4 (with 4-byte LE uncompressed length prepended)
+/// choosing whichever representation is strictly smaller than raw bytes.
 #[derive(Clone, Debug)]
 enum Chunk {
     Raw(Vec<u8>),
     Lz4(Vec<u8>),
+    Columnar(Vec<u8>),
 }
 
 /// Overhead of one [`Chunk`] slot inside a `Vec<Chunk>`.
 const CHUNK_HEAD: usize = std::mem::size_of::<Chunk>();
+
+/// Columnar chunk wire type tags (`Chunk::Columnar` header byte low 2 bits).
+const COL_KIND_INT: u8 = 0;
+const COL_KIND_REAL: u8 = 1;
+const COL_KIND_TEXT: u8 = 2;
+const COL_FLAG_FASTLANES: u8 = 0x04;
+const COL_FLAG_HAS_VALID: u8 = 0x08;
+const COL_RESERVED_MASK: u8 = 0xf0;
+
+/// Columnar AST node tags (1:1 with `amphora_columnar::cascade::Node`).
+const NODE_INT_RAW: u8 = 0;
+const NODE_INT_ONE: u8 = 1;
+const NODE_INT_PACKED: u8 = 2;
+const NODE_INT_DELTA: u8 = 3;
+const NODE_INT_RLE: u8 = 4;
+const NODE_INT_DICT: u8 = 5;
+const NODE_DBL_RAW: u8 = 6;
+const NODE_DBL_ONE: u8 = 7;
+const NODE_DBL_RLE: u8 = 8;
+const NODE_DBL_DICT: u8 = 9;
+const NODE_DBL_DECIMAL: u8 = 10;
+const NODE_STR_RAW: u8 = 11;
+const NODE_STR_ONE: u8 = 12;
+const NODE_STR_DICT: u8 = 13;
+const NODE_STR_FSST: u8 = 14;
+
+/// Canonical minimal SQLite serial type for a signed 64-bit integer (SQLite File Format §2.1).
+fn minimal_int_serial_type(v: i64) -> u64 {
+    if v == 0 {
+        8
+    } else if v == 1 {
+        9
+    } else if i8::try_from(v).is_ok() {
+        1
+    } else if i16::try_from(v).is_ok() {
+        2
+    } else if (-8_388_608..=8_388_607).contains(&v) {
+        3
+    } else if i32::try_from(v).is_ok() {
+        4
+    } else if (-140_737_488_355_328..=140_737_488_355_327).contains(&v) {
+        5
+    } else {
+        6
+    }
+}
+
+/// Appends the canonical SQLite serial type and big-endian payload bytes of integer `v`.
+fn push_minimal_int_field(v: i64, st_out: &mut Vec<u8>, val_out: &mut Vec<u8>) {
+    let st = minimal_int_serial_type(v);
+    push_sqlite_varint(st_out, st);
+    let be = v.to_be_bytes();
+    let slice = match st {
+        8 | 9 => &[][..],
+        1 => be.get(7..8).unwrap_or(&[]),
+        2 => be.get(6..8).unwrap_or(&[]),
+        3 => be.get(5..8).unwrap_or(&[]),
+        4 => be.get(4..8).unwrap_or(&[]),
+        5 => be.get(2..8).unwrap_or(&[]),
+        _ => &be[..],
+    };
+    val_out.extend_from_slice(slice);
+}
+
+/// Parses a raw column chunk `[leb(st_len), st_buf, val_buf]` into an `amphora_columnar::Column`
+/// iff it holds at least one non-null value and every non-null value has one canonical lossless
+/// SQLite type (minimal-width `Int`, non-NaN `Real`, or valid UTF-8 `Text`).
+fn try_parse_columnar_chunk(raw: &[u8]) -> Option<(u8, ColColumn)> {
+    let mut at = 0usize;
+    let st_len = read_leb(raw, &mut at).ok()?;
+    if st_len == 0 {
+        return None;
+    }
+    let st_end = at.checked_add(st_len)?;
+    let mut hdr = raw.get(at..st_end)?;
+    let mut body = raw.get(st_end..)?;
+
+    // First pass: verify homogeneous canonical type and count rows.
+    let mut kind: Option<u8> = None;
+    let mut rows = 0usize;
+    let mut has_null = false;
+    let mut scan_hdr = hdr;
+    let mut scan_body = body;
+    while !scan_hdr.is_empty() {
+        let (st, slen) = read_varint(scan_hdr).ok()?;
+        let vlen = serial_type_size(st)?;
+        let val = scan_body.get(..vlen)?;
+        match st {
+            0 => has_null = true,
+            1..=6 | 8 | 9 => {
+                let ColumnValue::Int(i) = decode_column_value(st, val).ok()? else {
+                    return None;
+                };
+                if st != minimal_int_serial_type(i) {
+                    return None;
+                }
+                if kind.is_some_and(|k| k != COL_KIND_INT) {
+                    return None;
+                }
+                kind = Some(COL_KIND_INT);
+            }
+            7 => {
+                let arr: [u8; 8] = val.try_into().ok()?;
+                if f64::from_be_bytes(arr).is_nan() {
+                    return None;
+                }
+                if kind.is_some_and(|k| k != COL_KIND_REAL) {
+                    return None;
+                }
+                kind = Some(COL_KIND_REAL);
+            }
+            n if n >= 13 && n & 1 == 1 => {
+                crate::types::validate_utf8(val)?;
+                if kind.is_some_and(|k| k != COL_KIND_TEXT) {
+                    return None;
+                }
+                kind = Some(COL_KIND_TEXT);
+            }
+            _ => return None,
+        }
+        scan_hdr = scan_hdr.get(slen..)?;
+        scan_body = scan_body.get(vlen..)?;
+        rows = rows.checked_add(1)?;
+    }
+    if !scan_body.is_empty() || rows == 0 {
+        return None;
+    }
+    let kind = kind?;
+
+    let mut valid = if has_null {
+        Some(Vec::with_capacity(rows))
+    } else {
+        None
+    };
+
+    let values = match kind {
+        COL_KIND_INT => {
+            let mut ints = Vec::with_capacity(rows);
+            while !hdr.is_empty() {
+                let (st, slen) = read_varint(hdr).ok()?;
+                let vlen = serial_type_size(st)?;
+                let val = body.get(..vlen)?;
+                if st == 0 {
+                    ints.push(0);
+                    if let Some(v) = &mut valid {
+                        v.push(false);
+                    }
+                } else {
+                    let ColumnValue::Int(i) = decode_column_value(st, val).ok()? else {
+                        return None;
+                    };
+                    ints.push(i);
+                    if let Some(v) = &mut valid {
+                        v.push(true);
+                    }
+                }
+                hdr = hdr.get(slen..)?;
+                body = body.get(vlen..)?;
+            }
+            ColValues::Int(ints)
+        }
+        COL_KIND_REAL => {
+            let mut dbls = Vec::with_capacity(rows);
+            while !hdr.is_empty() {
+                let (st, slen) = read_varint(hdr).ok()?;
+                let vlen = serial_type_size(st)?;
+                let val = body.get(..vlen)?;
+                if st == 0 {
+                    dbls.push(0.0);
+                    if let Some(v) = &mut valid {
+                        v.push(false);
+                    }
+                } else {
+                    let arr: [u8; 8] = val.try_into().ok()?;
+                    dbls.push(f64::from_be_bytes(arr));
+                    if let Some(v) = &mut valid {
+                        v.push(true);
+                    }
+                }
+                hdr = hdr.get(slen..)?;
+                body = body.get(vlen..)?;
+            }
+            ColValues::Double(dbls)
+        }
+        COL_KIND_TEXT => {
+            let mut strs = ColStrings::new();
+            while !hdr.is_empty() {
+                let (st, slen) = read_varint(hdr).ok()?;
+                let vlen = serial_type_size(st)?;
+                let val = body.get(..vlen)?;
+                if st == 0 {
+                    strs.push(&[]);
+                    if let Some(v) = &mut valid {
+                        v.push(false);
+                    }
+                } else {
+                    strs.push(val);
+                    if let Some(v) = &mut valid {
+                        v.push(true);
+                    }
+                }
+                hdr = hdr.get(slen..)?;
+                body = body.get(vlen..)?;
+            }
+            ColValues::Str(strs)
+        }
+        _ => return None,
+    };
+
+    Some((kind, ColColumn { values, valid }))
+}
+
+fn push_u64_le(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn read_u64_le(bytes: &[u8], at: &mut usize) -> Result<u64> {
+    let slice = take(bytes, at, std::mem::size_of::<u64>())?;
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| corrupt("truncated u64 in columnar chunk"))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn encode_packed_wire(p: &ColPacked, out: &mut Vec<u8>) -> Option<()> {
+    let layout_byte = match p.layout {
+        ColLayout::Horizontal => 0u8,
+        ColLayout::Interleaved => 1u8,
+    };
+    let width_byte = u8::try_from(p.width).ok()?;
+    out.push(layout_byte);
+    out.push(width_byte);
+    push_u64_le(out, p.base);
+    push_leb(out, p.len);
+    for &w in &p.words {
+        push_u64_le(out, w);
+    }
+    Some(())
+}
+
+fn encode_columnar_wire(kind: u8, enc: &ColEncoded) -> Option<Vec<u8>> {
+    if enc.len == 0 || enc.tree.nodes.is_empty() {
+        return None;
+    }
+    let mut header = kind & 0x03;
+    if enc.codec == ColCodec::FastLanes {
+        header |= COL_FLAG_FASTLANES;
+    }
+    if enc.valid.is_some() {
+        header |= COL_FLAG_HAS_VALID;
+    }
+    let mut out = Vec::with_capacity(enc.bytes().saturating_add(32));
+    out.push(header);
+    push_leb(&mut out, enc.len);
+    if let Some(words) = &enc.valid {
+        let need_words = enc.len.div_ceil(usize::try_from(u64::BITS).ok()?);
+        if words.len() != need_words {
+            return None;
+        }
+        for &w in words {
+            push_u64_le(&mut out, w);
+        }
+    }
+    push_leb(&mut out, enc.tree.nodes.len());
+    for node in &enc.tree.nodes {
+        match node {
+            ColNode::IntRaw(v) => {
+                out.push(NODE_INT_RAW);
+                push_leb(&mut out, v.len());
+                for &x in v {
+                    push_u64_le(&mut out, x);
+                }
+            }
+            ColNode::IntOne { value, len } => {
+                out.push(NODE_INT_ONE);
+                push_u64_le(&mut out, *value);
+                push_leb(&mut out, *len);
+            }
+            ColNode::IntPacked(p) => {
+                out.push(NODE_INT_PACKED);
+                encode_packed_wire(p, &mut out)?;
+            }
+            ColNode::IntDelta { bases, deltas } => {
+                out.push(NODE_INT_DELTA);
+                encode_packed_wire(deltas, &mut out)?;
+                if bases.len() != col_pack::delta_bases(deltas.len) {
+                    return None;
+                }
+                for &b in bases {
+                    push_u64_le(&mut out, b);
+                }
+            }
+            ColNode::IntRle {
+                len,
+                values,
+                lengths,
+            } => {
+                out.push(NODE_INT_RLE);
+                push_leb(&mut out, *len);
+                push_leb(&mut out, *values);
+                push_leb(&mut out, *lengths);
+            }
+            ColNode::IntDict { dict, codes } => {
+                out.push(NODE_INT_DICT);
+                push_leb(&mut out, *dict);
+                push_leb(&mut out, *codes);
+            }
+            ColNode::DblRaw(v) => {
+                out.push(NODE_DBL_RAW);
+                push_leb(&mut out, v.len());
+                for &x in v {
+                    push_u64_le(&mut out, x.to_bits());
+                }
+            }
+            ColNode::DblOne { value, len } => {
+                out.push(NODE_DBL_ONE);
+                push_u64_le(&mut out, value.to_bits());
+                push_leb(&mut out, *len);
+            }
+            ColNode::DblRle {
+                len,
+                values,
+                lengths,
+            } => {
+                out.push(NODE_DBL_RLE);
+                push_leb(&mut out, *len);
+                push_leb(&mut out, *values);
+                push_leb(&mut out, *lengths);
+            }
+            ColNode::DblDict { dict, codes } => {
+                out.push(NODE_DBL_DICT);
+                push_leb(&mut out, *dict);
+                push_leb(&mut out, *codes);
+            }
+            ColNode::DblDecimal {
+                digits,
+                exponents,
+                patches,
+            } => {
+                out.push(NODE_DBL_DECIMAL);
+                push_leb(&mut out, *digits);
+                push_leb(&mut out, *exponents);
+                push_leb(&mut out, patches.len());
+                for &(row_idx, val) in patches {
+                    push_leb(&mut out, row_idx);
+                    push_u64_le(&mut out, val.to_bits());
+                }
+            }
+            ColNode::StrRaw { bytes, lengths } => {
+                out.push(NODE_STR_RAW);
+                push_leb(&mut out, bytes.len());
+                out.extend_from_slice(bytes);
+                push_leb(&mut out, *lengths);
+            }
+            ColNode::StrOne { value, len } => {
+                out.push(NODE_STR_ONE);
+                push_leb(&mut out, value.len());
+                out.extend_from_slice(value);
+                push_leb(&mut out, *len);
+            }
+            ColNode::StrDict { dict, codes } => {
+                out.push(NODE_STR_DICT);
+                push_leb(&mut out, *dict);
+                push_leb(&mut out, *codes);
+            }
+            ColNode::StrFsst {
+                table,
+                bytes,
+                lengths,
+            } => {
+                out.push(NODE_STR_FSST);
+                let sym_count = u8::try_from(table.symbol_count()).ok()?;
+                out.push(sym_count);
+                for code in 0..sym_count {
+                    let sym = table.symbol(code)?;
+                    let sym_len = u8::try_from(sym.len()).ok()?;
+                    out.push(sym_len);
+                    out.extend_from_slice(sym);
+                }
+                push_leb(&mut out, bytes.len());
+                out.extend_from_slice(bytes);
+                push_leb(&mut out, *lengths);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn columnar_chunk_kind(data: &[u8]) -> Option<u8> {
+    let header = *data.first()?;
+    if header & COL_RESERVED_MASK != 0 {
+        return None;
+    }
+    let kind = header & 0x03;
+    if kind <= COL_KIND_TEXT {
+        Some(kind)
+    } else {
+        None
+    }
+}
+
+fn check_child_node(at: usize, child: usize, node_count: usize) -> Result<()> {
+    if child <= at || child >= node_count {
+        return Err(corrupt("invalid child node index in columnar chunk"));
+    }
+    Ok(())
+}
+
+fn validate_packed_wire(bytes: &[u8], at: &mut usize) -> Result<usize> {
+    let layout_byte = *take(bytes, at, 1)?
+        .first()
+        .ok_or_else(|| corrupt("missing packed layout"))?;
+    let layout = match layout_byte {
+        0 => ColLayout::Horizontal,
+        1 => ColLayout::Interleaved,
+        _ => return Err(corrupt("invalid packed layout")),
+    };
+    let width = u32::from(
+        *take(bytes, at, 1)?
+            .first()
+            .ok_or_else(|| corrupt("missing packed width"))?,
+    );
+    if width > u64::BITS {
+        return Err(corrupt("packed bit width above 64"));
+    }
+    let _base = read_u64_le(bytes, at)?;
+    let len = read_leb(bytes, at)?;
+    let max_alloc = usize::try_from(isize::MAX).unwrap_or(usize::MAX);
+    let unit = match layout {
+        ColLayout::Horizontal => col_pack::GROUP,
+        ColLayout::Interleaved => col_pack::VECTOR,
+    };
+    let padded_len = len
+        .div_ceil(unit)
+        .checked_mul(unit)
+        .ok_or_else(|| corrupt("packed length overflow"))?;
+    if padded_len
+        .checked_mul(std::mem::size_of::<u64>())
+        .is_none_or(|b| b > max_alloc)
+    {
+        return Err(corrupt("packed allocation bound exceeded"));
+    }
+    let word_count = col_pack::padded_words(layout, width, len)
+        .map_err(|_| corrupt("packed word count overflow"))?;
+    let word_bytes = word_count
+        .checked_mul(std::mem::size_of::<u64>())
+        .ok_or_else(|| corrupt("packed word bytes overflow"))?;
+    let _ = take(bytes, at, word_bytes)?;
+    Ok(len)
+}
+
+/// Validates a [`Chunk::Columnar`] wire payload in `O(data.len())` with zero heap allocations
+/// before `known_size` or `decode` reserves any memory.
+fn validate_columnar_wire(data: &[u8]) -> Result<()> {
+    let mut at = 0usize;
+    let header = *take(data, &mut at, 1)?
+        .first()
+        .ok_or_else(|| corrupt("empty columnar chunk"))?;
+    if header & COL_RESERVED_MASK != 0 {
+        return Err(corrupt("reserved flags set in columnar chunk"));
+    }
+    let kind = header & 0x03;
+    if kind > COL_KIND_TEXT {
+        return Err(corrupt("unknown columnar chunk kind"));
+    }
+    let len = read_leb(data, &mut at)?;
+    if len == 0 {
+        return Err(corrupt("empty columnar chunk row count"));
+    }
+    if header & COL_FLAG_HAS_VALID != 0 {
+        let word_bits = usize::try_from(u64::BITS).unwrap_or(64);
+        let words = len.div_ceil(word_bits);
+        let word_bytes = words
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| corrupt("columnar valid bitmap overflow"))?;
+        let _ = take(data, &mut at, word_bytes)?;
+    }
+    let node_count = read_leb(data, &mut at)?;
+    if node_count == 0 || node_count > data.len().saturating_sub(at) {
+        return Err(corrupt("invalid node count in columnar chunk"));
+    }
+    let word_size = std::mem::size_of::<u64>();
+    for idx in 0..node_count {
+        let tag = *take(data, &mut at, 1)?
+            .first()
+            .ok_or_else(|| corrupt("missing columnar node tag"))?;
+        match tag {
+            NODE_INT_RAW | NODE_DBL_RAW => {
+                let n = read_leb(data, &mut at)?;
+                let byte_len = n
+                    .checked_mul(word_size)
+                    .ok_or_else(|| corrupt("raw node length overflow"))?;
+                let _ = take(data, &mut at, byte_len)?;
+            }
+            NODE_INT_ONE | NODE_DBL_ONE => {
+                let _ = read_u64_le(data, &mut at)?;
+                let _ = read_leb(data, &mut at)?;
+            }
+            NODE_INT_PACKED => {
+                let _ = validate_packed_wire(data, &mut at)?;
+            }
+            NODE_INT_DELTA => {
+                let dlen = validate_packed_wire(data, &mut at)?;
+                let base_count = col_pack::delta_bases(dlen);
+                let base_bytes = base_count
+                    .checked_mul(word_size)
+                    .ok_or_else(|| corrupt("delta bases length overflow"))?;
+                let _ = take(data, &mut at, base_bytes)?;
+            }
+            NODE_INT_RLE | NODE_DBL_RLE => {
+                let _ = read_leb(data, &mut at)?;
+                let values = read_leb(data, &mut at)?;
+                let lengths = read_leb(data, &mut at)?;
+                check_child_node(idx, values, node_count)?;
+                check_child_node(idx, lengths, node_count)?;
+            }
+            NODE_INT_DICT | NODE_DBL_DICT | NODE_STR_DICT => {
+                let dict = read_leb(data, &mut at)?;
+                let codes = read_leb(data, &mut at)?;
+                check_child_node(idx, dict, node_count)?;
+                check_child_node(idx, codes, node_count)?;
+            }
+            NODE_DBL_DECIMAL => {
+                let digits = read_leb(data, &mut at)?;
+                let exponents = read_leb(data, &mut at)?;
+                check_child_node(idx, digits, node_count)?;
+                check_child_node(idx, exponents, node_count)?;
+                let patch_count = read_leb(data, &mut at)?;
+                let max_patches = data
+                    .len()
+                    .saturating_sub(at)
+                    .checked_div(word_size.saturating_add(1))
+                    .unwrap_or(0);
+                if patch_count > max_patches {
+                    return Err(corrupt("decimal patch count exceeds remaining bytes"));
+                }
+                for _ in 0..patch_count {
+                    let _ = read_leb(data, &mut at)?;
+                    let _ = read_u64_le(data, &mut at)?;
+                }
+            }
+            NODE_STR_RAW => {
+                let blen = read_leb(data, &mut at)?;
+                let _ = take(data, &mut at, blen)?;
+                let lengths = read_leb(data, &mut at)?;
+                check_child_node(idx, lengths, node_count)?;
+            }
+            NODE_STR_ONE => {
+                let blen = read_leb(data, &mut at)?;
+                let _ = take(data, &mut at, blen)?;
+                let _ = read_leb(data, &mut at)?;
+            }
+            NODE_STR_FSST => {
+                let sym_count = usize::from(
+                    *take(data, &mut at, 1)?
+                        .first()
+                        .ok_or_else(|| corrupt("missing fsst symbol count"))?,
+                );
+                if sym_count > MAX_SYMBOLS {
+                    return Err(corrupt("fsst symbol count exceeds 255"));
+                }
+                for _ in 0..sym_count {
+                    let slen = usize::from(
+                        *take(data, &mut at, 1)?
+                            .first()
+                            .ok_or_else(|| corrupt("missing fsst symbol length"))?,
+                    );
+                    if slen == 0 || slen > MAX_SYMBOL_LEN {
+                        return Err(corrupt("invalid fsst symbol length"));
+                    }
+                    let _ = take(data, &mut at, slen)?;
+                }
+                let blen = read_leb(data, &mut at)?;
+                let _ = take(data, &mut at, blen)?;
+                let lengths = read_leb(data, &mut at)?;
+                check_child_node(idx, lengths, node_count)?;
+            }
+            _ => return Err(corrupt("unknown columnar node tag")),
+        }
+    }
+    if at != data.len() {
+        return Err(corrupt("trailing bytes in columnar chunk"));
+    }
+    Ok(())
+}
+
+fn decode_packed_wire(bytes: &[u8], at: &mut usize) -> Result<ColPacked> {
+    let layout_byte = *take(bytes, at, 1)?
+        .first()
+        .ok_or_else(|| corrupt("missing packed layout"))?;
+    let layout = match layout_byte {
+        0 => ColLayout::Horizontal,
+        1 => ColLayout::Interleaved,
+        _ => return Err(corrupt("invalid packed layout")),
+    };
+    let width = u32::from(
+        *take(bytes, at, 1)?
+            .first()
+            .ok_or_else(|| corrupt("missing packed width"))?,
+    );
+    if width > u64::BITS {
+        return Err(corrupt("packed bit width above 64"));
+    }
+    let base = read_u64_le(bytes, at)?;
+    let len = read_leb(bytes, at)?;
+    let word_count = col_pack::padded_words(layout, width, len)
+        .map_err(|_| corrupt("packed word count overflow"))?;
+    let mut words = Vec::new();
+    words
+        .try_reserve_exact(word_count)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    for _ in 0..word_count {
+        words.push(read_u64_le(bytes, at)?);
+    }
+    Ok(ColPacked {
+        layout,
+        width,
+        base,
+        len,
+        words,
+    })
+}
+
+fn decode_columnar_wire(data: &[u8]) -> Result<(u8, ColEncoded)> {
+    validate_columnar_wire(data)?;
+    let mut at = 0usize;
+    let header = *take(data, &mut at, 1)?
+        .first()
+        .ok_or_else(|| corrupt("empty columnar chunk"))?;
+    let kind = header & 0x03;
+    let codec = if header & COL_FLAG_FASTLANES != 0 {
+        ColCodec::FastLanes
+    } else {
+        ColCodec::BtrBlocks
+    };
+    let len = read_leb(data, &mut at)?;
+    let valid = if header & COL_FLAG_HAS_VALID != 0 {
+        let word_bits = usize::try_from(u64::BITS).unwrap_or(64);
+        let words = len.div_ceil(word_bits);
+        let mut out = Vec::new();
+        out.try_reserve_exact(words)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for _ in 0..words {
+            out.push(read_u64_le(data, &mut at)?);
+        }
+        Some(out)
+    } else {
+        None
+    };
+    let node_count = read_leb(data, &mut at)?;
+    let mut nodes = Vec::new();
+    nodes
+        .try_reserve_exact(node_count)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    for _ in 0..node_count {
+        let tag = *take(data, &mut at, 1)?
+            .first()
+            .ok_or_else(|| corrupt("missing columnar node tag"))?;
+        let node = match tag {
+            NODE_INT_RAW => {
+                let n = read_leb(data, &mut at)?;
+                let mut v = Vec::new();
+                v.try_reserve_exact(n)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                for _ in 0..n {
+                    v.push(read_u64_le(data, &mut at)?);
+                }
+                ColNode::IntRaw(v)
+            }
+            NODE_INT_ONE => ColNode::IntOne {
+                value: read_u64_le(data, &mut at)?,
+                len: read_leb(data, &mut at)?,
+            },
+            NODE_INT_PACKED => ColNode::IntPacked(decode_packed_wire(data, &mut at)?),
+            NODE_INT_DELTA => {
+                let deltas = decode_packed_wire(data, &mut at)?;
+                let base_count = col_pack::delta_bases(deltas.len);
+                let mut bases = Vec::new();
+                bases
+                    .try_reserve_exact(base_count)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                for _ in 0..base_count {
+                    bases.push(read_u64_le(data, &mut at)?);
+                }
+                ColNode::IntDelta { bases, deltas }
+            }
+            NODE_INT_RLE => ColNode::IntRle {
+                len: read_leb(data, &mut at)?,
+                values: read_leb(data, &mut at)?,
+                lengths: read_leb(data, &mut at)?,
+            },
+            NODE_INT_DICT => ColNode::IntDict {
+                dict: read_leb(data, &mut at)?,
+                codes: read_leb(data, &mut at)?,
+            },
+            NODE_DBL_RAW => {
+                let n = read_leb(data, &mut at)?;
+                let mut v = Vec::new();
+                v.try_reserve_exact(n)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                for _ in 0..n {
+                    v.push(f64::from_bits(read_u64_le(data, &mut at)?));
+                }
+                ColNode::DblRaw(v)
+            }
+            NODE_DBL_ONE => ColNode::DblOne {
+                value: f64::from_bits(read_u64_le(data, &mut at)?),
+                len: read_leb(data, &mut at)?,
+            },
+            NODE_DBL_RLE => ColNode::DblRle {
+                len: read_leb(data, &mut at)?,
+                values: read_leb(data, &mut at)?,
+                lengths: read_leb(data, &mut at)?,
+            },
+            NODE_DBL_DICT => ColNode::DblDict {
+                dict: read_leb(data, &mut at)?,
+                codes: read_leb(data, &mut at)?,
+            },
+            NODE_DBL_DECIMAL => {
+                let digits = read_leb(data, &mut at)?;
+                let exponents = read_leb(data, &mut at)?;
+                let patch_count = read_leb(data, &mut at)?;
+                let mut patches = Vec::new();
+                patches
+                    .try_reserve_exact(patch_count)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                for _ in 0..patch_count {
+                    let row_idx = read_leb(data, &mut at)?;
+                    let val = f64::from_bits(read_u64_le(data, &mut at)?);
+                    patches.push((row_idx, val));
+                }
+                ColNode::DblDecimal {
+                    digits,
+                    exponents,
+                    patches,
+                }
+            }
+            NODE_STR_RAW => {
+                let blen = read_leb(data, &mut at)?;
+                let bytes = take(data, &mut at, blen)?.to_vec();
+                let lengths = read_leb(data, &mut at)?;
+                ColNode::StrRaw { bytes, lengths }
+            }
+            NODE_STR_ONE => {
+                let blen = read_leb(data, &mut at)?;
+                let value = take(data, &mut at, blen)?.to_vec();
+                let len = read_leb(data, &mut at)?;
+                ColNode::StrOne { value, len }
+            }
+            NODE_STR_DICT => ColNode::StrDict {
+                dict: read_leb(data, &mut at)?,
+                codes: read_leb(data, &mut at)?,
+            },
+            NODE_STR_FSST => {
+                let sym_count = usize::from(
+                    *take(data, &mut at, 1)?
+                        .first()
+                        .ok_or_else(|| corrupt("missing fsst symbol count"))?,
+                );
+                let mut syms: Vec<&[u8]> = Vec::new();
+                syms.try_reserve_exact(sym_count)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                for _ in 0..sym_count {
+                    let slen = usize::from(
+                        *take(data, &mut at, 1)?
+                            .first()
+                            .ok_or_else(|| corrupt("missing fsst symbol length"))?,
+                    );
+                    syms.push(take(data, &mut at, slen)?);
+                }
+                let table = FsstSymbolTable::from_symbols(&syms)
+                    .map_err(|_| corrupt("invalid fsst symbol table in columnar chunk"))?;
+                let blen = read_leb(data, &mut at)?;
+                let bytes = take(data, &mut at, blen)?.to_vec();
+                let lengths = read_leb(data, &mut at)?;
+                ColNode::StrFsst {
+                    table: Box::new(table),
+                    bytes,
+                    lengths,
+                }
+            }
+            _ => return Err(corrupt("unknown columnar node tag")),
+        };
+        nodes.push(node);
+    }
+    Ok((
+        kind,
+        ColEncoded {
+            codec,
+            len,
+            valid,
+            tree: ColTree { nodes },
+        },
+    ))
+}
+
+fn try_compress_columnar_to_fit(raw: &[u8], max_total: usize) -> Option<Vec<u8>> {
+    if max_total <= LZ4_SIZE_PREFIX || raw.len() <= max_total {
+        return None;
+    }
+    let (kind, col) = try_parse_columnar_chunk(raw)?;
+    let mut best: Option<Vec<u8>> = None;
+    for codec in [ColCodec::FastLanes, ColCodec::BtrBlocks] {
+        let Ok(enc) = amphora_columnar::encode(codec, &col) else {
+            continue;
+        };
+        let Some(wire) = encode_columnar_wire(kind, &enc) else {
+            continue;
+        };
+        if wire.len() <= max_total && best.as_ref().is_none_or(|b| wire.len() < b.len()) {
+            best = Some(wire);
+        }
+    }
+    if let Some(mut b) = best {
+        b.shrink_to_fit();
+        Some(b)
+    } else {
+        None
+    }
+}
+
+fn decompress_columnar_chunk_to_raw(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let (kind, enc) = decode_columnar_wire(data)?;
+    let col = enc
+        .decode()
+        .map_err(|_| corrupt("columnar chunk decode failed"))?;
+    let mut st_buf = Vec::new();
+    let mut val_buf = Vec::new();
+    let is_valid = |i: usize| {
+        col.valid
+            .as_ref()
+            .is_none_or(|v| v.get(i).copied().unwrap_or(false))
+    };
+    match (kind, &col.values) {
+        (COL_KIND_INT, ColValues::Int(vs)) => {
+            for (i, &v) in vs.iter().enumerate() {
+                if !is_valid(i) {
+                    st_buf.push(0);
+                } else {
+                    push_minimal_int_field(v, &mut st_buf, &mut val_buf);
+                }
+            }
+        }
+        (COL_KIND_REAL, ColValues::Double(vs)) => {
+            for (i, &f) in vs.iter().enumerate() {
+                if !is_valid(i) {
+                    st_buf.push(0);
+                } else {
+                    st_buf.push(7);
+                    val_buf.extend_from_slice(&f.to_be_bytes());
+                }
+            }
+        }
+        (COL_KIND_TEXT, ColValues::Str(strs)) => {
+            for i in 0..strs.len() {
+                if !is_valid(i) {
+                    st_buf.push(0);
+                } else {
+                    let s = strs
+                        .get(i)
+                        .ok_or_else(|| corrupt("missing text value in columnar chunk"))?;
+                    if crate::types::validate_utf8(s).is_none() {
+                        return Err(corrupt("TEXT value contains invalid UTF-8"));
+                    }
+                    let st = as_u64(s.len())
+                        .checked_mul(2)
+                        .and_then(|x| x.checked_add(13))
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    push_sqlite_varint(&mut st_buf, st);
+                    val_buf.extend_from_slice(s);
+                }
+            }
+        }
+        _ => return Err(corrupt("columnar chunk kind mismatches decoded values")),
+    }
+    out.clear();
+    let total = leb_len(st_buf.len())
+        .saturating_add(st_buf.len())
+        .saturating_add(val_buf.len());
+    out.try_reserve(total)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    push_leb(out, st_buf.len());
+    out.extend_from_slice(&st_buf);
+    out.extend_from_slice(&val_buf);
+    Ok(())
+}
+
+fn eval_i64_op(op: IntFilterOp, value: i64, target: i64) -> bool {
+    match op {
+        IntFilterOp::Eq => value == target,
+        IntFilterOp::Ne => value != target,
+        IntFilterOp::Lt => value < target,
+        IntFilterOp::Le => value <= target,
+        IntFilterOp::Gt => value > target,
+        IntFilterOp::Ge => value >= target,
+    }
+}
+
+fn valid_bitmap_bit(valid: Option<&[u64]>, i: usize) -> bool {
+    let Some(words) = valid else {
+        return true;
+    };
+    let word_bits = usize::try_from(u64::BITS).unwrap_or(64);
+    let wi = i.checked_div(word_bits).unwrap_or(usize::MAX);
+    let bi = u32::try_from(i.checked_rem(word_bits).unwrap_or(0)).unwrap_or(0);
+    words
+        .get(wi)
+        .is_some_and(|w| w.checked_shr(bi).unwrap_or(0) & 1 != 0)
+}
+
+fn push_valid_mask_all(len: usize, valid: Option<&[u64]>, out: &mut Vec<bool>) {
+    match valid {
+        None => out.resize(out.len().saturating_add(len), true),
+        Some(words) => {
+            for i in 0..len {
+                out.push(valid_bitmap_bit(Some(words), i));
+            }
+        }
+    }
+}
+
+fn signed_distance_filter_op(op: IntFilterOp, d_target: u64) -> ColFilterOp {
+    match op {
+        IntFilterOp::Eq => ColFilterOp::Eq(d_target),
+        IntFilterOp::Ne => ColFilterOp::Ne(d_target),
+        IntFilterOp::Lt => ColFilterOp::Lt(d_target),
+        IntFilterOp::Le => ColFilterOp::Le(d_target),
+        IntFilterOp::Gt => ColFilterOp::Gt(d_target),
+        IntFilterOp::Ge => ColFilterOp::Ge(d_target),
+    }
+}
+
+/// Evaluates `op(value, target)` directly on a decoded [`ColEncoded`] integer chunk, using
+/// FastLanes O(1) range pruning and SIMD compressed bitmask filtering whenever `IntPacked` is
+/// interleaved, without ever round-tripping through SQLite serial-type byte records.
+fn eval_encoded_int_filter(
+    enc: &mut ColEncoded,
+    op: IntFilterOp,
+    target: i64,
+    out_mask: &mut Vec<bool>,
+    bitmask_buf: &mut Vec<u64>,
+    unpack_buf: &mut Vec<u64>,
+) -> Result<()> {
+    let valid = enc.valid.as_deref();
+    let expected_len = enc.len;
+    let Some(root) = enc.tree.nodes.first_mut() else {
+        return Err(corrupt("columnar chunk has no root node"));
+    };
+    match root {
+        ColNode::IntOne { value, len } => {
+            if *len != expected_len {
+                return Err(corrupt("IntOne length mismatch"));
+            }
+            if eval_i64_op(op, value.cast_signed(), target) {
+                push_valid_mask_all(*len, valid, out_mask);
+            } else {
+                out_mask.resize(out_mask.len().saturating_add(*len), false);
+            }
+            Ok(())
+        }
+        ColNode::IntPacked(packed) => {
+            if packed.len != expected_len {
+                return Err(corrupt("IntPacked length mismatch"));
+            }
+            let min_i64 = packed.base.cast_signed();
+            if target < min_i64 {
+                let all_match = matches!(op, IntFilterOp::Ne | IntFilterOp::Gt | IntFilterOp::Ge);
+                if all_match {
+                    push_valid_mask_all(packed.len, valid, out_mask);
+                } else {
+                    out_mask.resize(out_mask.len().saturating_add(packed.len), false);
+                }
+                return Ok(());
+            }
+            // Since every stored value satisfies `v >= min_i64` and `target >= min_i64`, unsigned
+            // distances `d = v.wrapping_sub(base)` preserve signed ordering across all of `i64`.
+            let d_target = target.cast_unsigned().wrapping_sub(packed.base);
+            let filter_op = signed_distance_filter_op(op, d_target);
+            packed.base = 0;
+            if packed.layout == ColLayout::Interleaved {
+                match col_pack::packed_range_match(packed, filter_op)
+                    .map_err(|_| corrupt("fastlanes packed range check failed"))?
+                {
+                    ColRangeMatch::None => {
+                        out_mask.resize(out_mask.len().saturating_add(packed.len), false);
+                    }
+                    ColRangeMatch::All => {
+                        push_valid_mask_all(packed.len, valid, out_mask);
+                    }
+                    ColRangeMatch::Partial => {
+                        let _ =
+                            col_pack::filter_interleaved_bitmask(packed, filter_op, bitmask_buf)
+                                .map_err(|_| corrupt("fastlanes fused bitmask filter failed"))?;
+                        let word_bits = usize::try_from(u64::BITS).unwrap_or(64);
+                        for i in 0..packed.len {
+                            let wi = i.checked_div(word_bits).unwrap_or(usize::MAX);
+                            let bi =
+                                u32::try_from(i.checked_rem(word_bits).unwrap_or(0)).unwrap_or(0);
+                            let hit = bitmask_buf
+                                .get(wi)
+                                .is_some_and(|w| w.checked_shr(bi).unwrap_or(0) & 1 != 0);
+                            out_mask.push(hit && valid_bitmap_bit(valid, i));
+                        }
+                    }
+                }
+            } else {
+                let max_span = if packed.width == 0 {
+                    0u64
+                } else if packed.width >= u64::BITS {
+                    u64::MAX
+                } else {
+                    u64::MAX.wrapping_shr(u64::BITS.saturating_sub(packed.width))
+                };
+                let (all_none, all_hit) = match filter_op {
+                    ColFilterOp::Eq(t) => (t > max_span, packed.width == 0 && t == 0),
+                    ColFilterOp::Ne(t) => (packed.width == 0 && t == 0, t > max_span),
+                    ColFilterOp::Lt(t) => (t == 0, t > max_span),
+                    ColFilterOp::Le(t) => (false, t >= max_span),
+                    ColFilterOp::Gt(t) => (t >= max_span, false),
+                    ColFilterOp::Ge(t) => (t > max_span, t == 0),
+                    ColFilterOp::Between(lo, hi) => {
+                        (lo > hi || lo > max_span, lo == 0 && hi >= max_span)
+                    }
+                };
+                if all_none {
+                    out_mask.resize(out_mask.len().saturating_add(packed.len), false);
+                } else if all_hit {
+                    push_valid_mask_all(packed.len, valid, out_mask);
+                } else {
+                    col_pack::unpack(packed, unpack_buf)
+                        .map_err(|_| corrupt("horizontal packed unpack failed"))?;
+                    for (i, &d) in unpack_buf.iter().enumerate() {
+                        out_mask.push(filter_op.matches(d) && valid_bitmap_bit(valid, i));
+                    }
+                }
+            }
+            Ok(())
+        }
+        ColNode::IntRaw(v) => {
+            if v.len() != expected_len {
+                return Err(corrupt("IntRaw length mismatch"));
+            }
+            for (i, &x) in v.iter().enumerate() {
+                out_mask
+                    .push(eval_i64_op(op, x.cast_signed(), target) && valid_bitmap_bit(valid, i));
+            }
+            Ok(())
+        }
+        ColNode::IntDelta { bases, deltas } => {
+            if deltas.len != expected_len {
+                return Err(corrupt("IntDelta length mismatch"));
+            }
+            col_pack::unpack(deltas, unpack_buf).map_err(|_| corrupt("delta unpack failed"))?;
+            col_pack::delta_decode(unpack_buf, bases)
+                .map_err(|_| corrupt("delta decode failed"))?;
+            for (i, &x) in unpack_buf.iter().enumerate() {
+                out_mask
+                    .push(eval_i64_op(op, x.cast_signed(), target) && valid_bitmap_bit(valid, i));
+            }
+            Ok(())
+        }
+        _ => {
+            let decoded = enc
+                .decode()
+                .map_err(|_| corrupt("columnar int filter decode failed"))?;
+            let ColValues::Int(vs) = decoded.values else {
+                return Err(corrupt("expected Int values in columnar filter"));
+            };
+            for (i, &x) in vs.iter().enumerate() {
+                let ok = decoded
+                    .valid
+                    .as_ref()
+                    .is_none_or(|v| v.get(i).copied().unwrap_or(false));
+                out_mask.push(ok && eval_i64_op(op, x, target));
+            }
+            Ok(())
+        }
+    }
+}
 
 impl Chunk {
     fn compress_to_fit(raw: &[u8], max_total: usize) -> Option<Vec<u8>> {
@@ -573,9 +1691,33 @@ impl Chunk {
         Self::Raw(raw)
     }
 
+    /// Compresses a column chunk with both `amphora-columnar` (`FastLanes` / `BtrBlocks` FSST)
+    /// and LZ4, returning whichever representation fits `<= max_total` in the fewest bytes
+    /// (preferring `Chunk::Columnar` on equal byte length to enable fused compressed filters).
+    fn compress_column_to_fit(raw: &[u8], max_total: usize) -> Option<Self> {
+        let columnar = try_compress_columnar_to_fit(raw, max_total);
+        let lz4_cap = columnar
+            .as_ref()
+            .map_or(max_total, |c| c.len().saturating_sub(1));
+        if let Some(lz4) = Self::compress_to_fit(raw, lz4_cap) {
+            return Some(Self::Lz4(lz4));
+        }
+        columnar.map(Self::Columnar)
+    }
+
+    fn compress_column(mut raw: Vec<u8>) -> Self {
+        if let Some(max_total) = raw.len().checked_sub(1) {
+            if let Some(chunk) = Self::compress_column_to_fit(&raw, max_total) {
+                return chunk;
+            }
+        }
+        raw.shrink_to_fit();
+        Self::Raw(raw)
+    }
+
     fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::Raw(b) | Self::Lz4(b) => b,
+            Self::Raw(b) | Self::Lz4(b) | Self::Columnar(b) => b,
         }
     }
 
@@ -608,6 +1750,7 @@ impl Chunk {
                 }
                 Ok(())
             }
+            Self::Columnar(b) => decompress_columnar_chunk_to_raw(b, out),
         }
     }
 
@@ -620,6 +1763,11 @@ impl Chunk {
             }
             Self::Lz4(b) => {
                 out.push(1);
+                push_leb(out, b.len());
+                out.extend_from_slice(b);
+            }
+            Self::Columnar(b) => {
+                out.push(2);
                 push_leb(out, b.len());
                 out.extend_from_slice(b);
             }
@@ -637,6 +1785,9 @@ impl Chunk {
             1 => {
                 validate_lz4_chunk(data)?;
             }
+            2 if is_column_chunk => {
+                validate_columnar_wire(data)?;
+            }
             _ => return Err(corrupt("unknown chunk encoding tag")),
         }
         Ok((tag, data))
@@ -646,6 +1797,7 @@ impl Chunk {
         match tag {
             0 => Ok(Self::Raw(data.to_vec())),
             1 => Ok(Self::Lz4(data.to_vec())),
+            2 => Ok(Self::Columnar(data.to_vec())),
             _ => Err(corrupt("unknown chunk encoding tag")),
         }
     }
@@ -1465,7 +2617,7 @@ impl ColumnStaging {
     }
 
     fn finish_chunk(&mut self) -> Chunk {
-        Chunk::compress(self.take_raw())
+        Chunk::compress_column(self.take_raw())
     }
 
     fn restore_from_raw(&mut self, mut raw: Vec<u8>, saved_rows: usize) {
@@ -1572,9 +2724,8 @@ impl ColumnBuilder {
         let saved_rows = self.staging.staged_rows;
         let raw = self.staging.take_raw();
         let max_total = max_chunk_bytes.min(raw.len().saturating_sub(1));
-        if let Some(compressed) = Chunk::compress_to_fit(&raw, max_total) {
+        if let Some(chunk) = Chunk::compress_column_to_fit(&raw, max_total) {
             drop(raw);
-            let chunk = Chunk::Lz4(compressed);
             let after = chunk.resident();
             self.chunks.push(chunk);
             return staged_granted.saturating_sub(after);
@@ -2531,16 +3682,47 @@ impl Packed {
             first,
             last,
             restarts,
+            fused_filter_hits: AtomicU64::new(0),
             #[cfg(test)]
             column_decompressions,
         }
+    }
+
+    /// Whether column `col` holds at least one `amphora-columnar` (`FastLanes`/`BtrBlocks`) chunk.
+    pub fn column_has_columnar(&self, col: usize) -> bool {
+        match &self.payload {
+            Payload::Columnar { columns, .. } => columns
+                .get(col)
+                .is_some_and(|s| s.chunks.iter().any(|c| matches!(c, Chunk::Columnar(_)))),
+            Payload::Opaque(_) => false,
+        }
+    }
+
+    /// Total `Chunk::Columnar` chunks stored across all columns in this block.
+    pub fn columnar_chunk_count(&self) -> usize {
+        match &self.payload {
+            Payload::Columnar { columns, .. } => columns.iter().fold(0usize, |acc, s| {
+                acc.saturating_add(
+                    s.chunks
+                        .iter()
+                        .filter(|c| matches!(c, Chunk::Columnar(_)))
+                        .count(),
+                )
+            }),
+            Payload::Opaque(_) => 0,
+        }
+    }
+
+    /// Number of fused compressed integer filter evaluations served directly on this block.
+    pub fn fused_filter_hits(&self) -> u64 {
+        self.fused_filter_hits.load(AtomicOrdering::Relaxed)
     }
 
     #[cfg(test)]
     pub(crate) fn column_decompressions(&self, col: usize) -> u64 {
         self.column_decompressions
             .get(col)
-            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
+            .map_or(0, |a| a.load(AtomicOrdering::Relaxed))
     }
 
     #[cfg(test)]
@@ -3482,7 +4664,8 @@ impl ColumnStage {
                 .saturating_add(CHUNK_HEAD)
                 .saturating_add(leb_len(next_st));
             let after =
-                Chunk::compress(take_column_raw(&mut stage.st_buf, &mut stage.val_buf)).resident();
+                Chunk::compress_column(take_column_raw(&mut stage.st_buf, &mut stage.val_buf))
+                    .resident();
             stage.chunks_resident = after;
             (full_granted.saturating_sub(after), Some(after))
         } else {
@@ -3601,7 +4784,8 @@ impl ColumnStage {
                 .saturating_add(CHUNK_HEAD)
                 .saturating_add(leb_len(next_st));
             let after =
-                Chunk::compress(take_column_raw(&mut self.st_buf, &mut self.val_buf)).resident();
+                Chunk::compress_column(take_column_raw(&mut self.st_buf, &mut self.val_buf))
+                    .resident();
             self.chunks_resident = self.chunks_resident.saturating_add(after);
             self.virt_st_cap = 0;
             self.virt_val_cap = 0;
@@ -3661,7 +4845,8 @@ impl ColumnStage {
         let end_grant = self.granted_now().saturating_add(self.ends());
         if !self.st_buf.is_empty() {
             let after =
-                Chunk::compress(take_column_raw(&mut self.st_buf, &mut self.val_buf)).resident();
+                Chunk::compress_column(take_column_raw(&mut self.st_buf, &mut self.val_buf))
+                    .resident();
             self.chunks_resident = self.chunks_resident.saturating_add(after);
         }
         ColumnSummary {
@@ -3970,17 +5155,15 @@ fn column_raw_compressed_resident(st: &[u8], val: &[u8], max_chunk_bytes: usize)
     }
     with_column_raw(st, val, |raw| {
         let max_total = max_chunk_bytes.min(raw.len().saturating_sub(1));
-        Chunk::compress_to_fit(raw, max_total).map(|c| CHUNK_HEAD.saturating_add(c.len()))
+        Chunk::compress_column_to_fit(raw, max_total).map(|c| c.resident())
     })
 }
 
 fn column_raw_chunk_resident(st: &[u8], val: &[u8]) -> usize {
     with_column_raw(st, val, |raw| {
         let max_total = raw.len().saturating_sub(1);
-        Chunk::compress_to_fit(raw, max_total).map_or_else(
-            || CHUNK_HEAD.saturating_add(raw.len()),
-            |c| CHUNK_HEAD.saturating_add(c.len()),
-        )
+        Chunk::compress_column_to_fit(raw, max_total)
+            .map_or_else(|| CHUNK_HEAD.saturating_add(raw.len()), |c| c.resident())
     })
 }
 
@@ -6730,20 +7913,188 @@ impl Block for Packed {
         let Some(stream) = columns.get(col) else {
             return Ok(true);
         };
-        let mut cursor = ColumnCursor::new(
-            stream,
-            #[cfg(test)]
-            self.column_decompressions.get(col),
-        );
-        for i in 0..self.n {
-            let (st, raw) = cursor
-                .next_field()?
-                .ok_or_else(|| corrupt("column stream ended before row count"))?;
-            let val = decode_column_value(st, raw)?;
-            f(i, val)?;
+        let mut row_idx = 0usize;
+        let mut raw_buf = Vec::new();
+        for chunk in &stream.chunks {
+            match chunk {
+                Chunk::Columnar(bytes) => {
+                    #[cfg(test)]
+                    if let Some(c) = self.column_decompressions.get(col) {
+                        c.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    let (kind, enc) = decode_columnar_wire(bytes)?;
+                    let decoded = enc
+                        .decode()
+                        .map_err(|_| corrupt("columnar chunk decode failed"))?;
+                    let is_valid = |i: usize| {
+                        decoded
+                            .valid
+                            .as_ref()
+                            .is_none_or(|v| v.get(i).copied().unwrap_or(false))
+                    };
+                    match (kind, &decoded.values) {
+                        (COL_KIND_INT, ColValues::Int(vs)) => {
+                            for (i, &v) in vs.iter().enumerate() {
+                                if row_idx >= self.n {
+                                    return Err(corrupt(
+                                        "column stream length does not match row count",
+                                    ));
+                                }
+                                let val = if is_valid(i) {
+                                    ColumnValue::Int(v)
+                                } else {
+                                    ColumnValue::Null
+                                };
+                                f(row_idx, val)?;
+                                row_idx = row_idx.saturating_add(1);
+                            }
+                        }
+                        (COL_KIND_REAL, ColValues::Double(vs)) => {
+                            for (i, &v) in vs.iter().enumerate() {
+                                if row_idx >= self.n {
+                                    return Err(corrupt(
+                                        "column stream length does not match row count",
+                                    ));
+                                }
+                                let val = if !is_valid(i) || v.is_nan() {
+                                    ColumnValue::Null
+                                } else {
+                                    ColumnValue::Real(v)
+                                };
+                                f(row_idx, val)?;
+                                row_idx = row_idx.saturating_add(1);
+                            }
+                        }
+                        (COL_KIND_TEXT, ColValues::Str(strs)) => {
+                            for i in 0..strs.len() {
+                                if row_idx >= self.n {
+                                    return Err(corrupt(
+                                        "column stream length does not match row count",
+                                    ));
+                                }
+                                let val = if is_valid(i) {
+                                    let s = strs.get(i).ok_or_else(|| {
+                                        corrupt("missing text value in columnar chunk")
+                                    })?;
+                                    if crate::types::validate_utf8(s).is_none() {
+                                        return Err(corrupt("TEXT value contains invalid UTF-8"));
+                                    }
+                                    ColumnValue::Text(s)
+                                } else {
+                                    ColumnValue::Null
+                                };
+                                f(row_idx, val)?;
+                                row_idx = row_idx.saturating_add(1);
+                            }
+                        }
+                        _ => {
+                            return Err(corrupt("columnar chunk kind mismatches decoded values"));
+                        }
+                    }
+                }
+                Chunk::Raw(_) | Chunk::Lz4(_) => {
+                    chunk.decompress_into(&mut raw_buf)?;
+                    #[cfg(test)]
+                    if let Some(c) = self.column_decompressions.get(col) {
+                        c.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    let mut at = 0usize;
+                    let st_len = read_leb(&raw_buf, &mut at)?;
+                    if st_len == 0 {
+                        return Err(corrupt("empty column chunk serial types"));
+                    }
+                    let st_end = at
+                        .checked_add(st_len)
+                        .ok_or_else(|| corrupt("column chunk serial types overflow"))?;
+                    let mut hdr = raw_buf
+                        .get(at..st_end)
+                        .ok_or_else(|| corrupt("column chunk serial types past end"))?;
+                    let mut body = raw_buf
+                        .get(st_end..)
+                        .ok_or_else(|| corrupt("column chunk values past end"))?;
+                    while !hdr.is_empty() {
+                        if row_idx >= self.n {
+                            return Err(corrupt("column stream length does not match row count"));
+                        }
+                        let (st, slen) = read_varint(hdr)?;
+                        if !SerialType::u64_is_valid_serial_type(st) {
+                            return Err(corrupt("reserved serial type in column chunk"));
+                        }
+                        let val_len = serial_type_size(st)
+                            .ok_or_else(|| corrupt("invalid serial type in column chunk"))?;
+                        let raw = body
+                            .get(..val_len)
+                            .ok_or_else(|| corrupt("column chunk value past end"))?;
+                        let val = decode_column_value(st, raw)?;
+                        f(row_idx, val)?;
+                        row_idx = row_idx.saturating_add(1);
+                        hdr = hdr
+                            .get(slen..)
+                            .ok_or_else(|| corrupt("column chunk header past end"))?;
+                        body = body
+                            .get(val_len..)
+                            .ok_or_else(|| corrupt("column chunk value past end"))?;
+                    }
+                    if !body.is_empty() {
+                        return Err(corrupt("column chunk has trailing unconsumed value bytes"));
+                    }
+                }
+            }
         }
-        cursor.finish_eof()?;
+        if row_idx != self.n {
+            return Err(corrupt("column stream length does not match row count"));
+        }
         Ok(true)
+    }
+
+    fn filter_int_column(
+        &self,
+        col: usize,
+        op: IntFilterOp,
+        target: i64,
+    ) -> Result<Option<Vec<bool>>> {
+        let Payload::Columnar { columns, .. } = &self.payload else {
+            return Ok(None);
+        };
+        let Some(stream) = columns.get(col) else {
+            return Ok(None);
+        };
+        if self.n == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if stream.chunks.is_empty() {
+            return Ok(None);
+        }
+        for chunk in &stream.chunks {
+            let Chunk::Columnar(bytes) = chunk else {
+                return Ok(None);
+            };
+            if columnar_chunk_kind(bytes) != Some(COL_KIND_INT) {
+                return Ok(None);
+            }
+        }
+        let mut mask = Vec::with_capacity(self.n);
+        let mut bitmask_buf = Vec::new();
+        let mut unpack_buf = Vec::new();
+        for chunk in &stream.chunks {
+            let Chunk::Columnar(bytes) = chunk else {
+                return Ok(None);
+            };
+            let (_, mut enc) = decode_columnar_wire(bytes)?;
+            eval_encoded_int_filter(
+                &mut enc,
+                op,
+                target,
+                &mut mask,
+                &mut bitmask_buf,
+                &mut unpack_buf,
+            )?;
+        }
+        if mask.len() != self.n {
+            return Err(corrupt("columnar int filter length mismatch"));
+        }
+        self.fused_filter_hits.fetch_add(1, AtomicOrdering::Relaxed);
+        Ok(Some(mask))
     }
 
     fn visit_arities(&self, f: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<bool> {
@@ -7655,6 +9006,35 @@ const SHELF_MAGIC_V1: &[u8; 4] = b"ACC1";
 const SHELF_MAGIC_V2: &[u8; 4] = b"ACC2";
 
 impl Columns<Packed> {
+    /// Whether any block in the current generation stores column `col` using `amphora-columnar`
+    /// (`FastLanes` / `BtrBlocks` FSST).
+    pub fn current_column_has_columnar(&self, col: usize) -> bool {
+        self.state
+            .read()
+            .current
+            .as_ref()
+            .is_some_and(|g| g.blocks.iter().any(|b| b.column_has_columnar(col)))
+    }
+
+    /// Total `amphora-columnar` compressed chunks across all blocks in the current generation.
+    pub fn current_columnar_chunk_count(&self) -> usize {
+        self.state.read().current.as_ref().map_or(0, |g| {
+            g.blocks.iter().fold(0usize, |acc, b| {
+                acc.saturating_add(b.columnar_chunk_count())
+            })
+        })
+    }
+
+    /// Total fused compressed integer filter evaluations served across all blocks of the current
+    /// generation.
+    pub fn current_fused_filter_hits(&self) -> u64 {
+        self.state.read().current.as_ref().map_or(0, |g| {
+            g.blocks
+                .iter()
+                .fold(0u64, |acc, b| acc.saturating_add(b.fused_filter_hits()))
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn total_column_decompressions(&self, col: usize) -> u64 {
         let st = self.state.read();

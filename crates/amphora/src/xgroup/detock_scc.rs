@@ -25,6 +25,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::replication::bounded_clock::{BoundedClock, TimeInterval};
+
 /// A key's number. Its home region's log orders every write of it.
 pub type Key = u64;
 
@@ -273,6 +275,55 @@ impl Rfc6298OwdEstimator {
         now.checked_add(lookahead)
             .ok_or(DetockError::ClockOverflow { now, lookahead })
     }
+
+    /// Observes one cross-region delivery whose send and receive timestamps came from
+    /// [`BoundedClock`] intervals: `received.latest_ns - sent.earliest_ns` is a safe upper bound
+    /// on the one-way delay (`d + ε_send + ε_recv`) that widens automatically under clock
+    /// uncertainty or disruption.
+    pub fn observe_bounded(
+        &mut self,
+        from: RegionIx,
+        to: RegionIx,
+        sent: TimeInterval,
+        received: TimeInterval,
+    ) -> Result<u64, DetockError> {
+        let upper_owd = received.latest_ns.saturating_sub(sent.earliest_ns);
+        self.observe(from, to, upper_owd)?;
+        Ok(upper_owd)
+    }
+
+    /// Detock's opportunistic timestamp derived from a lock-free [`BoundedClock`]: stamps at
+    /// `bounds.latest_ns + lookahead_ns` so every home region waiting until its own
+    /// `earliest_ns >= opportunistic_ts` satisfies causal wait (`true_time >= origin_true_time +
+    /// lookahead`).
+    pub fn opportunistic_ts_bounded(
+        &self,
+        clock: &dyn BoundedClock,
+        origin: RegionIx,
+        homes: RegionSet,
+    ) -> Result<BoundedOpportunisticTs, DetockError> {
+        let origin_bounds = clock.now_bounds();
+        let lookahead_ns = self.lookahead(origin, homes);
+        let opportunistic_ts = origin_bounds.latest_ns.checked_add(lookahead_ns).ok_or(
+            DetockError::ClockOverflow {
+                now: origin_bounds.latest_ns,
+                lookahead: lookahead_ns,
+            },
+        )?;
+        Ok(BoundedOpportunisticTs {
+            origin_bounds,
+            lookahead_ns,
+            opportunistic_ts,
+        })
+    }
+}
+
+/// Opportunistic timestamp stamped from a [`BoundedClock`] uncertainty interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedOpportunisticTs {
+    pub origin_bounds: TimeInterval,
+    pub lookahead_ns: u64,
+    pub opportunistic_ts: u64,
 }
 
 /// `value / by`, RFC 6298's gains as integer division.
@@ -564,6 +615,24 @@ pub struct TxnMeta {
 }
 
 impl TxnMeta {
+    /// Stamps a new multi-home transaction directly from a live [`BoundedClock`] and the learned
+    /// cross-region one-way delay estimator.
+    pub fn stamp_bounded(
+        id: u64,
+        origin: RegionIx,
+        homes: RegionSet,
+        owd: &Rfc6298OwdEstimator,
+        clock: &dyn BoundedClock,
+    ) -> Result<Self, DetockError> {
+        let stamped = owd.opportunistic_ts_bounded(clock, origin, homes)?;
+        Ok(Self {
+            id,
+            origin,
+            opportunistic_ts: stamped.opportunistic_ts,
+            homes,
+        })
+    }
+
     #[must_use]
     pub fn tie_key(&self) -> TieKey {
         TieKey {
@@ -683,6 +752,42 @@ impl RegionalLog {
             log: self.region,
             seq,
             pieces: due.into_values().collect(),
+        }
+    }
+
+    /// Remaining causal wait in nanoseconds before the earliest held piece's opportunistic
+    /// timestamp is guaranteed elapsed (`clock.now_bounds().earliest_ns >= opportunistic_ts`).
+    /// Returns `0` when no pieces are held or the earliest piece is ready to close.
+    #[must_use]
+    pub fn causal_wait_ns(&self, clock: &dyn BoundedClock) -> u64 {
+        let Some(first) = self.held.keys().next() else {
+            return 0;
+        };
+        let bounds = clock.now_bounds();
+        first.opportunistic_ts.saturating_sub(bounds.earliest_ns)
+    }
+
+    /// Closes the next batch using a [`BoundedClock`]'s conservative lower bound (`earliest_ns`),
+    /// guaranteeing every closed piece's opportunistic timestamp has causally elapsed in real time.
+    pub fn close_bounded(&mut self, clock: &dyn BoundedClock) -> LogBatch {
+        let bounds = clock.now_bounds();
+        self.close(bounds.earliest_ns)
+    }
+
+    /// Closes the next batch using a [`BoundedClock`] with explicit disruption fallback: when
+    /// `disrupted` is `false`, closes at `earliest_ns` (strict causal wait); when `disrupted` is
+    /// `true`, flushes all currently held pieces immediately in [`TieKey`] order (`u64::MAX`
+    /// cutoff) so a frozen or disrupted wall clock never stalls batching while Tarjan SCC
+    /// preserves deterministic abort-free ordering across all replicas.
+    pub fn close_bounded_with_fallback(
+        &mut self,
+        clock: &dyn BoundedClock,
+        disrupted: bool,
+    ) -> LogBatch {
+        if disrupted {
+            self.close(u64::MAX)
+        } else {
+            self.close_bounded(clock)
         }
     }
 
@@ -919,6 +1024,20 @@ impl DetockReplica {
             }
         }
         straggling
+    }
+
+    /// Bounded-clock straggler detection: evaluates deadlines against `clock.now_bounds().earliest_ns`
+    /// (the conservative real-time lower bound), so a `+500 ms` clock jump, expired lease, or
+    /// `DISRUPTED` clock widening `uncertainty_ns` never produces false straggler timeouts.
+    pub fn stragglers_bounded(
+        &self,
+        clock: &dyn BoundedClock,
+        here: RegionIx,
+        owd: &Rfc6298OwdEstimator,
+        out: &mut Vec<DetockError>,
+    ) -> RegionSet {
+        let bounds = clock.now_bounds();
+        self.stragglers(bounds.earliest_ns, here, owd, out)
     }
 
     /// Takes one batch of one log. Batches of a log apply in their order; one ahead of a gap is

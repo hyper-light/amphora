@@ -248,10 +248,18 @@ macro_rules! dispatch_width_u32 {
     };
 }
 
-/// Validates a packed block's width and word count once at the boundary.
+/// Validates a packed block's width, allocation bounds, and word count once at the boundary.
 fn validate_packed(packed: &Packed) -> Result<(), CodecError> {
     if packed.width > WORD_BITS {
         return Err(CodecError::Corrupt("bit width above 64"));
+    }
+    let padded_len = need_values(packed)?;
+    let max_alloc = usize::try_from(isize::MAX).unwrap_or(usize::MAX);
+    if padded_len
+        .checked_mul(std::mem::size_of::<u64>())
+        .is_none_or(|bytes| bytes > max_alloc)
+    {
+        return Err(CodecError::Overflow);
     }
     let need = padded_words(packed.layout, packed.width, packed.len)?;
     if packed.words.len() != need {
@@ -277,12 +285,16 @@ pub fn unpack(packed: &Packed, out: &mut Vec<u64>) -> Result<(), CodecError> {
     validate_packed(packed)?;
     if packed.width == 0 {
         out.clear();
+        out.try_reserve(packed.len)
+            .map_err(|_| CodecError::Overflow)?;
         out.resize(packed.len, packed.base);
         return Ok(());
     }
     let need = need_values(packed)?;
     // Reuse existing length without a redundant full-buffer memset when the caller reuses `out`;
     // the unpack kernels below overwrite every element of `out[..need]`.
+    out.try_reserve(need.saturating_sub(out.len()))
+        .map_err(|_| CodecError::Overflow)?;
     out.resize(need, 0);
     match packed.layout {
         Layout::Horizontal => {
@@ -486,6 +498,9 @@ pub fn filter_interleaved(
     }
     if packed.width == 0 {
         if op.matches(packed.base) {
+            out_indices
+                .try_reserve(packed.len)
+                .map_err(|_| CodecError::Overflow)?;
             out_indices.extend(0u32..len_u32);
             return Ok(packed.len);
         }
@@ -494,6 +509,9 @@ pub fn filter_interleaved(
     match compile_filter(packed.base, packed.width, op) {
         CompiledFilter::None => Ok(0),
         CompiledFilter::All => {
+            out_indices
+                .try_reserve(packed.len)
+                .map_err(|_| CodecError::Overflow)?;
             out_indices.extend(0u32..len_u32);
             Ok(packed.len)
         }
@@ -531,6 +549,9 @@ pub fn filter_interleaved_bitmask(
     validate_interleaved(packed)?;
     let total_words = packed.len.div_ceil(GROUP);
     out_mask.clear();
+    out_mask
+        .try_reserve(total_words)
+        .map_err(|_| CodecError::Overflow)?;
     out_mask.resize(total_words, 0);
     if packed.len == 0 {
         return Ok(0);
@@ -788,8 +809,9 @@ macro_rules! unpack_rows_u32 {
     }};
 }
 
-/// 16-row `u64` unpack chunk kept bounded below LLVM's SLP basic-block cutoff so every odd and
-/// half-period width auto-vectorizes cleanly even under `lto = "thin"`.
+/// 16-row `u64` unpack chunk isolated with `#[inline(never)]` so each monomorphized basic block
+/// stays bounded for LLVM's SLP vectorizer; exact vectorization still depends on target ISA and
+/// optimizer configuration (the workspace release profile enables `lto = "thin"`).
 #[inline(never)]
 fn unpack_chunk16_u64<const S: usize, const W32: u32, const BASE_R: u32>(
     rows: &[[u64; LANES]; S],

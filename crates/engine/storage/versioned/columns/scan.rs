@@ -29,7 +29,7 @@
 //! Values compare as SQLite orders them under the BINARY collation: NULL first, then integers and
 //! reals by value, then text bytewise, then blobs bytewise.
 
-use super::{as_u64, Block, ColumnValue, Columns, Rows, Rowset};
+use super::{as_u64, Block, ColumnValue, Columns, IntFilterOp, Rows, Rowset};
 use crate::error::LimboError;
 use crate::numeric::Numeric;
 use crate::storage::versioned::cursor::key_rowid;
@@ -1468,6 +1468,17 @@ pub enum Op {
 }
 
 impl Op {
+    fn to_int_filter(self) -> IntFilterOp {
+        match self {
+            Op::Eq => IntFilterOp::Eq,
+            Op::Ne => IntFilterOp::Ne,
+            Op::Lt => IntFilterOp::Lt,
+            Op::Le => IntFilterOp::Le,
+            Op::Gt => IntFilterOp::Gt,
+            Op::Ge => IntFilterOp::Ge,
+        }
+    }
+
     fn holds(self, o: Ordering) -> bool {
         match self {
             Op::Eq => o == Ordering::Equal,
@@ -2517,6 +2528,16 @@ impl Query {
         )
     }
 
+    fn columns_with_filters(&self, residual: &[&Filter]) -> Wanted {
+        Wanted::of(
+            residual
+                .iter()
+                .map(|f| f.column())
+                .chain(self.group.iter().copied())
+                .chain(self.aggs.iter().flat_map(|a| a.columns())),
+        )
+    }
+
     /// Whether it is folded row by row in key order on one thread: a sum in row order's answer
     /// depends on that order ([`Agg::SumInOrder`]), and a CASE's value is a row's
     /// ([`Agg::SumCase`]).
@@ -3298,6 +3319,60 @@ impl<'a> Selection<'a> {
     }
 }
 
+struct FoldGranule<'a> {
+    granule: &'a Granule,
+    selection: &'a Selection<'a>,
+    selected: usize,
+    at: u64,
+    shared_budget: Option<&'a MemoryBudget>,
+}
+
+fn fold_selected_granule(
+    q: &Query,
+    fg: FoldGranule<'_>,
+    p: &mut Partial,
+    row_slots: &mut Vec<u32>,
+    charge: &mut Charge<'_>,
+) -> Result<()> {
+    let FoldGranule {
+        granule: g,
+        selection,
+        selected,
+        at,
+        shared_budget,
+    } = fg;
+    if q.group.is_empty() {
+        fold_ungrouped(q, g, selection, selected, at, p, charge)
+    } else if let [group_col] = q.group.as_slice() {
+        let is_int_or_missing = g
+            .column(*group_col)
+            .is_none_or(|v| matches!(v.data, Data::Int(_)));
+        if is_int_or_missing && !matches!(p.groups, Groups::Generic(_)) {
+            let live_used = shared_budget.map_or(p.bytes, MemoryBudget::used);
+            let remaining_budget = q.budget.saturating_sub(live_used.max(p.bytes));
+            let ctx = IntFoldCtx {
+                group_col: *group_col,
+                selected,
+                at,
+                remaining_budget,
+                shared_budget,
+            };
+            fold_int_groups(q, g, selection, ctx, p, row_slots, charge)
+        } else {
+            promote_to_generic(p);
+            if q.in_row_order() {
+                fold_in_order_generic(q, g, selection, at, p, charge)
+            } else {
+                fold_groups_generic(q, g, selection, at, p, charge)
+            }
+        }
+    } else if q.in_row_order() {
+        fold_in_order_generic(q, g, selection, at, p, charge)
+    } else {
+        fold_groups_generic(q, g, selection, at, p, charge)
+    }
+}
+
 /// A statement over a scan's granules, run granule range by granule range into partial states
 /// that merge: the morsel executor's pipeline shape, with granules as its unit.
 pub struct Plan<'a> {
@@ -3391,36 +3466,19 @@ impl Plan<'_> {
                 continue;
             }
             let at = u64::try_from(placed.at).unwrap_or(u64::MAX);
-            if q.group.is_empty() {
-                fold_ungrouped(q, g, &selection, selected, at, p, charge)?;
-            } else if let [group_col] = q.group.as_slice() {
-                let is_int_or_missing = g
-                    .column(*group_col)
-                    .is_none_or(|v| matches!(v.data, Data::Int(_)));
-                if is_int_or_missing && !matches!(p.groups, Groups::Generic(_)) {
-                    let live_used = shared_budget.map_or(p.bytes, MemoryBudget::used);
-                    let remaining_budget = q.budget.saturating_sub(live_used.max(p.bytes));
-                    let ctx = IntFoldCtx {
-                        group_col: *group_col,
-                        selected,
-                        at,
-                        remaining_budget,
-                        shared_budget,
-                    };
-                    fold_int_groups(q, g, &selection, ctx, p, &mut row_slots, charge)?;
-                } else {
-                    promote_to_generic(p);
-                    if q.in_row_order() {
-                        fold_in_order_generic(q, g, &selection, at, p, charge)?;
-                    } else {
-                        fold_groups_generic(q, g, &selection, at, p, charge)?;
-                    }
-                }
-            } else if q.in_row_order() {
-                fold_in_order_generic(q, g, &selection, at, p, charge)?;
-            } else {
-                fold_groups_generic(q, g, &selection, at, p, charge)?;
-            }
+            fold_selected_granule(
+                q,
+                FoldGranule {
+                    granule: g,
+                    selection: &selection,
+                    selected,
+                    at,
+                    shared_budget,
+                },
+                p,
+                &mut row_slots,
+                charge,
+            )?;
         }
         Ok(())
     }
@@ -5851,6 +5909,8 @@ pub struct Sources {
     pub fallbacks: u64,
     /// Blocks outside the statement's key range, skipped undecoded.
     pub skipped: u64,
+    /// Untouched blocks whose integer filters ran directly on compressed columnar chunks.
+    pub fused_filtered: u64,
 }
 
 /// The ids of the generations `st` keeps: what a cache of their decoded blocks may hold.
@@ -6021,6 +6081,292 @@ impl<B: Block> Columns<B> {
             at = at.saturating_add(rows);
         }
         Ok((out, src))
+    }
+
+    /// Executes `query` at snapshot `s` using fused compressed integer filtering directly over
+    /// untouched [`Block`]s (skipping non-matching blocks and already-filtered integer columns
+    /// without decompressing aggregate/group columns), while seamlessly falling back to
+    /// snapshot-exact [`Granule::project_touched`] for blocks with concurrent deltas or queued
+    /// changes (`docs/CONCURRENCY_DESIGN_PT2.md` §9.2).
+    pub fn run_fused(
+        &self,
+        s: Ts,
+        rows: &dyn Rows,
+        dec: &dyn Decode,
+        cache: &Cache,
+        query: &Query,
+    ) -> Result<(Vec<Vec<Cell>>, Counts, Sources)> {
+        let st = self.state.read();
+        let Some((g, skip)) = self.pick(&st, s) else {
+            drop(st);
+            let (granules, src) =
+                self.granules(s, rows, dec, cache, &query.keys, &query.columns())?;
+            let (out, counts) = Plan { granules, query }.run_all()?;
+            return Ok((out, counts, src));
+        };
+        let mut src = Sources::default();
+        let mut p = Partial::default();
+        let mut charge = within(query);
+        let mut row_slots = Vec::new();
+        let mut at = 0usize;
+
+        let mut queued: BTreeMap<usize, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        for key in &skip {
+            let (j, _) = g.locate(key)?;
+            queued.entry(j).or_default().insert(key.clone());
+        }
+        let live = live(&st);
+        let (b_start, b_end) = if query.keys.is_full() || g.blocks.is_empty() {
+            (0, g.blocks.len())
+        } else {
+            let last_block = g.blocks.len().saturating_sub(1);
+            let b_lo = g
+                .blocks
+                .get(..last_block)
+                .unwrap_or(&[])
+                .partition_point(|b| query.keys.below_lo(b.last()));
+            let b_hi = match &query.keys.hi {
+                Bound::Unbounded => g.blocks.len(),
+                Bound::Included(h) | Bound::Excluded(h) => {
+                    let first_ge = g.blocks.partition_point(|b| b.last() < h.as_slice());
+                    first_ge.saturating_add(1).min(g.blocks.len())
+                }
+            };
+            if b_lo >= b_hi {
+                let skipped = u64::try_from(g.blocks.len()).unwrap_or(u64::MAX);
+                src.skipped = src.skipped.saturating_add(skipped);
+                p.counts.skipped = p.counts.skipped.saturating_add(skipped);
+                let counts = p.counts;
+                return Ok((finish(query, p)?, counts, src));
+            }
+            let skipped = u64::try_from(b_lo.saturating_add(g.blocks.len().saturating_sub(b_hi)))
+                .unwrap_or(u64::MAX);
+            src.skipped = src.skipped.saturating_add(skipped);
+            p.counts.skipped = p.counts.skipped.saturating_add(skipped);
+            (b_lo, b_hi)
+        };
+
+        let all_wanted = query.columns();
+        let tx = dec.record_transform();
+
+        for j in b_start..b_end {
+            let touched = g
+                .block_deltas(j)
+                .any(|(_, versions)| versions.iter().any(|(ts, _)| *ts <= s));
+            let held = queued.get(&j);
+            let block = g.blocks.get(j);
+
+            if !touched && held.is_none() {
+                if let (Some(b), Some(tx)) = (block, tx) {
+                    if let Some(width) = b.column_width() {
+                        if query.keys.excludes(b.first(), b.last()) {
+                            src.skipped = src.skipped.saturating_add(1);
+                            p.counts.skipped = p.counts.skipped.saturating_add(1);
+                            at = at.saturating_add(b.len());
+                            continue;
+                        }
+                        if !query.filters.is_empty() {
+                            let mut fused_mask: Option<Vec<bool>> = None;
+                            let mut residual: Vec<&Filter> = Vec::new();
+                            for f in &query.filters {
+                                match f {
+                                    Filter::Cmp {
+                                        col,
+                                        op,
+                                        lit: Cell::Int(target),
+                                    } if tx.rowid_alias != Some(*col)
+                                        && !tx.reals.contains(col) =>
+                                    {
+                                        if let Some(m) =
+                                            b.filter_int_column(*col, op.to_int_filter(), *target)?
+                                        {
+                                            match &mut fused_mask {
+                                                None => fused_mask = Some(m),
+                                                Some(acc) => {
+                                                    for (a, b_bit) in acc.iter_mut().zip(m) {
+                                                        *a &= b_bit;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            residual.push(f);
+                                        }
+                                    }
+                                    _ => residual.push(f),
+                                }
+                            }
+                            if let Some(mut mask) = fused_mask {
+                                src.fused_filtered = src.fused_filtered.saturating_add(1);
+                                if !mask.iter().any(|&keep| keep) {
+                                    src.skipped = src.skipped.saturating_add(1);
+                                    p.counts.skipped = p.counts.skipped.saturating_add(1);
+                                    at = at.saturating_add(b.len());
+                                    continue;
+                                }
+                                let need = query.columns_with_filters(&residual);
+                                let granule = match cache.get(g.id, j) {
+                                    Some(c) if c.covers(&need) => {
+                                        src.cached = src.cached.saturating_add(1);
+                                        c
+                                    }
+                                    kept => {
+                                        let made = Arc::new(Granule::project_untouched(
+                                            b,
+                                            width,
+                                            tx,
+                                            kept.as_deref(),
+                                            &need,
+                                        )?);
+                                        if !cache.put(g.id, &live, g.blocks.len(), j, made.clone())
+                                        {
+                                            src.uncached = src.uncached.saturating_add(1);
+                                        }
+                                        src.decoded = src.decoded.saturating_add(1);
+                                        made
+                                    }
+                                };
+                                if residual.iter().any(|f| f.excludes(&granule)) {
+                                    p.counts.skipped = p.counts.skipped.saturating_add(1);
+                                    at = at.saturating_add(granule.rows);
+                                    continue;
+                                }
+                                p.counts.granules = p.counts.granules.saturating_add(1);
+                                p.counts.rows = p.counts.rows.saturating_add(
+                                    u64::try_from(granule.rows).unwrap_or(u64::MAX),
+                                );
+                                let row_range = query.keys.row_range(&granule);
+                                if !row_range.is_empty() {
+                                    if let Some(sub_mask) = mask.get_mut(row_range.clone()) {
+                                        for f in &residual {
+                                            f.apply_range(&granule, row_range.clone(), sub_mask);
+                                        }
+                                        let selected =
+                                            sub_mask.iter().fold(0usize, |acc, &keep| {
+                                                acc.saturating_add(usize::from(keep))
+                                            });
+                                        p.counts.selected = p.counts.selected.saturating_add(
+                                            u64::try_from(selected).unwrap_or(u64::MAX),
+                                        );
+                                        if selected > 0 {
+                                            let at_u64 = u64::try_from(at).unwrap_or(u64::MAX);
+                                            let sel = Selection::Mask {
+                                                range: row_range,
+                                                mask: sub_mask,
+                                            };
+                                            fold_selected_granule(
+                                                query,
+                                                FoldGranule {
+                                                    granule: &granule,
+                                                    selection: &sel,
+                                                    selected,
+                                                    at: at_u64,
+                                                    shared_budget: None,
+                                                },
+                                                &mut p,
+                                                &mut row_slots,
+                                                &mut charge,
+                                            )?;
+                                        }
+                                    }
+                                }
+                                at = at.saturating_add(granule.rows);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let granule = if !touched && held.is_none() {
+                match cache.get(g.id, j) {
+                    Some(c) if c.covers(&all_wanted) => {
+                        src.cached = src.cached.saturating_add(1);
+                        c
+                    }
+                    kept => {
+                        let made = match (block, tx) {
+                            (Some(b), Some(tx)) if b.column_width().is_some() => {
+                                let width = b.column_width().unwrap_or(0);
+                                Arc::new(Granule::project_untouched(
+                                    b,
+                                    width,
+                                    tx,
+                                    kept.as_deref(),
+                                    &all_wanted,
+                                )?)
+                            }
+                            _ => {
+                                let wants = kept.map_or_else(
+                                    || all_wanted.clone(),
+                                    |c| c.decoded().with(&all_wanted),
+                                );
+                                let mut block_rows = Vec::new();
+                                g.scan_block(j, s, &skip, &mut block_rows)?;
+                                Arc::new(Granule::build(&block_rows, dec, &wants)?)
+                            }
+                        };
+                        if !cache.put(g.id, &live, g.blocks.len(), j, made.clone()) {
+                            src.uncached = src.uncached.saturating_add(1);
+                        }
+                        src.decoded = src.decoded.saturating_add(1);
+                        made
+                    }
+                }
+            } else {
+                src.changed = src.changed.saturating_add(1);
+                match (block, tx) {
+                    (Some(b), Some(_)) if b.column_width().is_some() => {
+                        let mut fresh = BTreeMap::new();
+                        if let Some(keys) = held {
+                            for key in keys {
+                                if let Some(v) = rows.get(key)? {
+                                    fresh.insert(key.clone(), v);
+                                }
+                            }
+                        }
+                        Arc::new(Granule::project_touched(
+                            g,
+                            j,
+                            s,
+                            &skip,
+                            fresh,
+                            dec,
+                            &all_wanted,
+                        )?)
+                    }
+                    _ => {
+                        let mut block_rows = Vec::new();
+                        g.scan_block(j, s, &skip, &mut block_rows)?;
+                        if let Some(keys) = held {
+                            let mut fresh = Vec::new();
+                            for key in keys {
+                                if let Some(v) = rows.get(key)? {
+                                    fresh.push((key.clone(), v));
+                                }
+                            }
+                            block_rows.extend(fresh);
+                            block_rows.sort_by(|a, b| a.0.cmp(&b.0));
+                        }
+                        Arc::new(Granule::build(&block_rows, dec, &all_wanted)?)
+                    }
+                }
+            };
+            let rows_len = granule.rows;
+            if rows_len > 0 {
+                let single = Plan {
+                    granules: vec![Placed {
+                        at,
+                        block: Some(j),
+                        granule,
+                    }],
+                    query,
+                };
+                single.fold(0..1, &mut p, None, &mut charge)?;
+            }
+            at = at.saturating_add(rows_len);
+        }
+        let counts = p.counts;
+        Ok((finish(query, p)?, counts, src))
     }
 }
 

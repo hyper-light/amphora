@@ -149,6 +149,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "allocator-api2 0.4.0",
+ "amphora-columnar",
  "amphora-engine-ext",
  "amphora-engine-macros",
  "amphora-engine-parser",

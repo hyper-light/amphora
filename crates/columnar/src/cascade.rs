@@ -845,7 +845,8 @@ fn span_bits(v: impl Iterator<Item = i64>) -> f64 {
 /// Each scheme's decode-speed multiplier is derived strictly from its structural decode passes /
 /// 8-byte word operations relative to `Raw` (1 pass), with zero picked heuristic constants:
 /// - `Raw`, `One`, `Packed`: `1.0` pass (fused unpack+add in one stream pass).
-/// - `Delta`: `2.0` passes (bit-unpack pass + lane-wise prefix-sum pass in `decode_node`).
+/// - `Delta`: `1.0 + 1 / LANES` (16-lane bit-unpack plus one 16-lane SIMD prefix-sum vector
+///   add per `LANES` = 16 values in `pack::delta_decode`).
 /// - `Rle`: `1.0 + runs / n` passes (sequential fill + run-header stream).
 /// - `Dict`: `1.0 + dict_work / raw_work` (main lookup/copy pass plus dictionary decode work).
 /// - `Decimal`: `2.0 + patches / n` passes (`digits` + `exponents` decode/divide + patch overlay).
@@ -889,11 +890,15 @@ fn estimate(
                             .zip(s.iter().skip(pack::LANES))
                             .map(|(a, b)| b.wrapping_sub(*a).cast_signed())
                     }));
-                    // 16 bases of 64 bits each per 1,024 values: 1 bit a value; 2 decode passes
-                    // (unpack + lane-wise prefix sum).
-                    let est_bits =
-                        span_bits(deltas) + 64.0 * (pack::LANES as f64) / (pack::VECTOR as f64);
-                    Some(est_bits * 2.0)
+                    // Exact per-value base overhead across the column (`delta_bases(len)` 64-bit
+                    // bases: 1 bit/value for full 1,024-value vectors, rising automatically for
+                    // short parts <= 16 rows).
+                    let base_bits =
+                        64.0 * (pack::delta_bases(v.len()) as f64) / (v.len().max(1) as f64);
+                    let est_bits = span_bits(deltas) + base_bits;
+                    // Unpack pass plus one 16-lane SIMD prefix-sum vector add per `LANES` values.
+                    let decode_cost = 1.0 + 1.0 / (pack::LANES as f64);
+                    Some(est_bits * decode_cost)
                 }
                 Scheme::Rle => {
                     let (vals, lens) = sample_runs(&sample);

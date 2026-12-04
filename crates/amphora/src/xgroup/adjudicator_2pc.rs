@@ -25,6 +25,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::replication::bounded_clock::{
+    BoundedClock, ShmBoundedClock, SimulatedBoundedClock, TimeInterval,
+};
+
 /// A group's number, below [`Limits::groups`].
 pub type GroupId = u64;
 
@@ -131,6 +135,98 @@ pub enum AdjudicatorError {
     EpochExhausted,
     #[error("transaction {txn:#x}'s write sequence passes its range")]
     WritesExhausted { txn: u128 },
+    #[error("commit timestamp passes u64 range")]
+    ClockOverflow,
+}
+
+/// A lock-free [`BoundedClock`] reading paired with its explicit disruption status for
+/// bounded-clock 2PC commit ordering and read-uncertainty checks (`docs/CONCURRENCY_DESIGN_PT2.md`
+/// Phase 8 Item 8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockReading {
+    pub bounds: TimeInterval,
+    pub disrupted: bool,
+}
+
+impl ClockReading {
+    #[must_use]
+    pub const fn new(bounds: TimeInterval, disrupted: bool) -> Self {
+        Self { bounds, disrupted }
+    }
+
+    /// Reads any [`BoundedClock`], marking `disrupted = false`.
+    #[must_use]
+    pub fn from_bounded(clock: &dyn BoundedClock) -> Self {
+        Self {
+            bounds: clock.now_bounds(),
+            disrupted: false,
+        }
+    }
+
+    /// Reads a [`ShmBoundedClock`] and captures its lock-free disruption state from that reading.
+    #[must_use]
+    pub fn from_shm(clock: &ShmBoundedClock) -> Self {
+        let bounds = clock.now_bounds();
+        Self {
+            bounds,
+            disrupted: clock.is_disrupted(),
+        }
+    }
+
+    /// Reads a [`SimulatedBoundedClock`] and captures its lock-free disruption state from that
+    /// reading.
+    #[must_use]
+    pub fn from_simulated(clock: &SimulatedBoundedClock) -> Self {
+        let bounds = clock.now_bounds();
+        Self {
+            bounds,
+            disrupted: clock.is_disrupted(),
+        }
+    }
+}
+
+/// Which timestamping regime ordered a bounded-clock commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOrdering {
+    /// Clock bounds were synchronized and non-regressing; external consistency holds via
+    /// `[earliest_ns, latest_ns]` commit-wait / uncertainty intervals.
+    BoundedClock,
+    /// Clock was disrupted, inverted (`earliest_ns > latest_ns`), or stepped backward; fell back
+    /// to a strictly monotonic HLC timestamp without claiming bounded wall-clock wait.
+    DisruptedHlcFallback,
+}
+
+/// Result of committing or finishing a transaction under a [`ClockReading`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedCommit {
+    pub outcome: Outcome,
+    pub ordering: CommitOrdering,
+    /// Remaining commit-wait in nanoseconds (`commit_ts - earliest_ns`, or `0` on
+    /// [`CommitOrdering::DisruptedHlcFallback`] / `Outcome::Aborted`).
+    pub commit_wait_ns: u64,
+}
+
+/// Result of reading a key against a [`ClockReading`]'s uncertainty interval `[earliest_ns, latest_ns]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedRead {
+    /// No committed version fell inside the reader's uncertainty window (`committed_ts <= earliest_ns`
+    /// or key absent): safe to return directly.
+    Certain {
+        value: Option<u64>,
+        committed_ts: Option<u64>,
+    },
+    /// A committed version landed past `earliest_ns` (inside or ahead of the uncertainty window):
+    /// caller must advance its read timestamp to at least `restart_ts` and retry.
+    Uncertain {
+        value: u64,
+        committed_ts: u64,
+        restart_ts: u64,
+    },
+    /// The clock reading was disrupted or regressed: value returned under HLC fallback.
+    DisruptedFallback {
+        value: Option<u64>,
+        committed_ts: Option<u64>,
+    },
 }
 
 /// A transaction as its coordinator runs it.
@@ -172,6 +268,9 @@ pub struct Probes {
 pub struct Counts {
     pub wounds: u64,
     pub waits: u64,
+    pub bounded_commits: u64,
+    pub disrupted_fallbacks: u64,
+    pub uncertainty_restarts: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +286,8 @@ struct Intent {
 struct Adjudicator {
     /// The group's committed values: the simulator's stand-in for its database, bounded there.
     values: BTreeMap<Key, u64>,
+    /// Commit timestamp of each key's latest settled value for bounded-clock read uncertainty.
+    committed_ts: BTreeMap<Key, u64>,
     intents: BTreeMap<Key, Intent>,
     records: BTreeMap<u128, AnchorRecord>,
     /// Committed records' in-flight writes not yet landed and settled: a record with an entry
@@ -260,6 +361,8 @@ enum Decision {
 pub struct Cluster {
     limits: Limits,
     live_epoch: u64,
+    last_commit_ts: u64,
+    last_clock_earliest: u64,
     groups: BTreeMap<GroupId, Adjudicator>,
     /// The coordinator's registry: each in-flight transaction and its anchor.
     in_flight: BTreeMap<u128, GroupId>,
@@ -273,6 +376,8 @@ impl Cluster {
         Self {
             limits,
             live_epoch: 0,
+            last_commit_ts: 0,
+            last_clock_earliest: 0,
             groups: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             probes: Probes::default(),
@@ -283,6 +388,13 @@ impl Cluster {
     #[must_use]
     pub fn live_epoch(&self) -> u64 {
         self.live_epoch
+    }
+
+    /// Highest commit timestamp assigned by this cluster (strictly monotonic under bounded-clock
+    /// and `DISRUPTED` HLC fallback commits).
+    #[must_use]
+    pub fn last_commit_ts(&self) -> u64 {
+        self.last_commit_ts
     }
 
     #[must_use]
@@ -374,6 +486,31 @@ impl Cluster {
             participants: BTreeSet::new(),
             writes: 0,
         })
+    }
+
+    /// Begins a transaction using a live [`ClockReading`], setting `priority_hlc` to
+    /// `reading.bounds.latest_ns` and `commit_hlc_min` to at least `last_commit_ts`.
+    pub fn begin_bounded(
+        &mut self,
+        txn_id: u128,
+        anchor: GroupId,
+        reading: ClockReading,
+    ) -> Result<Txn, AdjudicatorError> {
+        let floor = reading.bounds.latest_ns.max(self.last_commit_ts);
+        self.begin(txn_id, anchor, reading.bounds.latest_ns, floor)
+    }
+
+    /// Restarts a wounded or uncertainty-restarted transaction, keeping its original Wound-Wait
+    /// `original_priority_hlc` while advancing `commit_hlc_min` to the fresh [`ClockReading`].
+    pub fn begin_bounded_restart(
+        &mut self,
+        txn_id: u128,
+        anchor: GroupId,
+        original_priority_hlc: u64,
+        reading: ClockReading,
+    ) -> Result<Txn, AdjudicatorError> {
+        let floor = reading.bounds.latest_ns.max(self.last_commit_ts);
+        self.begin(txn_id, anchor, original_priority_hlc, floor)
     }
 
     /// Writes `value` to `key` in `group` as an intent of `txn`, under Wound-Wait.
@@ -528,7 +665,134 @@ impl Cluster {
             Outcome::Committed(hlc) => AnchorRecord::Committed(hlc),
             Outcome::Aborted => AnchorRecord::Aborted,
         };
+        if let Outcome::Committed(hlc) = outcome {
+            self.last_commit_ts = self.last_commit_ts.max(hlc);
+        }
         Ok(outcome)
+    }
+
+    fn reading_is_disrupted(&self, reading: ClockReading) -> bool {
+        reading.disrupted
+            || reading.bounds.earliest_ns > reading.bounds.latest_ns
+            || reading.bounds.earliest_ns < self.last_clock_earliest
+    }
+
+    /// Commits a staged transaction under a live [`ClockReading`], assigning a strictly monotonic
+    /// commit timestamp (`>= max(last_commit_ts + 1, commit_hlc_min, reading.bounds.latest_ns)`).
+    ///
+    /// When the clock is synchronized and non-regressing, returns [`CommitOrdering::BoundedClock`]
+    /// and the commit-wait needed for external consistency (`commit_ts - earliest_ns`). When the
+    /// clock is disrupted, inverted, or stepped backward, falls back to
+    /// [`CommitOrdering::DisruptedHlcFallback`] with strictly monotonic HLC ordering and zero
+    /// wall-clock commit-wait stall.
+    pub fn commit_bounded(
+        &mut self,
+        txn: &Txn,
+        reading: ClockReading,
+    ) -> Result<BoundedCommit, AdjudicatorError> {
+        let disrupted = self.reading_is_disrupted(reading);
+        if !disrupted {
+            self.last_clock_earliest = self.last_clock_earliest.max(reading.bounds.earliest_ns);
+        }
+        let ordering = if disrupted {
+            CommitOrdering::DisruptedHlcFallback
+        } else {
+            CommitOrdering::BoundedClock
+        };
+        let min_next = self
+            .last_commit_ts
+            .checked_add(1)
+            .ok_or(AdjudicatorError::ClockOverflow)?;
+        let commit_ts = txn
+            .header
+            .commit_hlc_min
+            .max(reading.bounds.latest_ns)
+            .max(min_next);
+
+        let anchor = txn.header.anchor_group;
+        let me = txn.header.txn_id;
+        let Adjudicator {
+            records, unsettled, ..
+        } = self.touch(anchor)?;
+        let record = records
+            .get_mut(&me)
+            .ok_or(AdjudicatorError::NoRecord { txn: me, anchor })?;
+        let mut newly_committed = false;
+        let outcome = match record {
+            AnchorRecord::Staging { in_flight, .. } => {
+                if !in_flight.is_empty() {
+                    unsettled.insert(me, in_flight.to_vec());
+                }
+                newly_committed = true;
+                Outcome::Committed(commit_ts)
+            }
+            AnchorRecord::Committed(hlc) => Outcome::Committed(*hlc),
+            AnchorRecord::Pending | AnchorRecord::Aborted => Outcome::Aborted,
+        };
+        *record = match outcome {
+            Outcome::Committed(hlc) => AnchorRecord::Committed(hlc),
+            Outcome::Aborted => AnchorRecord::Aborted,
+        };
+        if let Outcome::Committed(hlc) = outcome {
+            self.last_commit_ts = self.last_commit_ts.max(hlc);
+            if newly_committed {
+                match ordering {
+                    CommitOrdering::BoundedClock => {
+                        self.counts.bounded_commits = self.counts.bounded_commits.saturating_add(1);
+                    }
+                    CommitOrdering::DisruptedHlcFallback => {
+                        self.counts.disrupted_fallbacks =
+                            self.counts.disrupted_fallbacks.saturating_add(1);
+                    }
+                }
+            }
+            let commit_wait_ns = match ordering {
+                CommitOrdering::BoundedClock => hlc.saturating_sub(reading.bounds.earliest_ns),
+                CommitOrdering::DisruptedHlcFallback => 0,
+            };
+            Ok(BoundedCommit {
+                outcome,
+                ordering,
+                commit_wait_ns,
+            })
+        } else {
+            Ok(BoundedCommit {
+                outcome: Outcome::Aborted,
+                ordering,
+                commit_wait_ns: 0,
+            })
+        }
+    }
+
+    /// Ends a staged transaction under a live [`ClockReading`], settling all participant intents
+    /// with the bounded/fallback commit timestamp and reclaiming the anchor record once settled.
+    pub fn finish_bounded(
+        &mut self,
+        txn: &Txn,
+        reading: ClockReading,
+    ) -> Result<BoundedCommit, AdjudicatorError> {
+        let me = txn.header.txn_id;
+        let anchor = txn.header.anchor_group;
+        let named: Box<[GroupId]> = match self
+            .groups
+            .get(&anchor)
+            .and_then(|group| group.records.get(&me))
+        {
+            Some(AnchorRecord::Staging { participants, .. }) => participants.clone(),
+            _ => txn.participants().collect(),
+        };
+        let committed = self.commit_bounded(txn, reading)?;
+        for &group in named.iter() {
+            self.settle(group, me, committed.outcome)?;
+        }
+        let unsettled = self
+            .groups
+            .get(&anchor)
+            .is_some_and(|group| group.unsettled.contains_key(&me));
+        if self.in_flight.remove(&me).is_some() && !unsettled {
+            self.reclaimable(anchor, me);
+        }
+        Ok(committed)
     }
 
     /// Resolves the transaction's intents in one participant by its anchor's decision.
@@ -616,6 +880,46 @@ impl Cluster {
             .get(&group)
             .and_then(|g| g.values.get(&key))
             .copied())
+    }
+
+    /// Reads `key` in `group` against a [`ClockReading`]'s uncertainty interval: returns
+    /// [`BoundedRead::Certain`] when any committed value has `committed_ts <= earliest_ns`,
+    /// [`BoundedRead::Uncertain`] when a committed version falls past `earliest_ns` (signaling a
+    /// CockroachDB-style read restart at `restart_ts`), and [`BoundedRead::DisruptedFallback`] when
+    /// the clock is disrupted or regressed.
+    pub fn read_bounded(
+        &mut self,
+        group: GroupId,
+        key: Key,
+        reading: ClockReading,
+    ) -> Result<BoundedRead, AdjudicatorError> {
+        let value = self.read(group, key)?;
+        let committed_ts = self
+            .groups
+            .get(&group)
+            .and_then(|g| g.committed_ts.get(&key))
+            .copied();
+        if self.reading_is_disrupted(reading) {
+            return Ok(BoundedRead::DisruptedFallback {
+                value,
+                committed_ts,
+            });
+        }
+        self.last_clock_earliest = self.last_clock_earliest.max(reading.bounds.earliest_ns);
+        if let (Some(val), Some(ts)) = (value, committed_ts)
+            && ts > reading.bounds.earliest_ns
+        {
+            self.counts.uncertainty_restarts = self.counts.uncertainty_restarts.saturating_add(1);
+            return Ok(BoundedRead::Uncertain {
+                value: val,
+                committed_ts: ts,
+                restart_ts: ts,
+            });
+        }
+        Ok(BoundedRead::Certain {
+            value,
+            committed_ts,
+        })
     }
 
     /// The decision on `header`'s transaction, from its anchor alone. A transaction of a gone
@@ -765,15 +1069,19 @@ impl Cluster {
             Outcome::Aborted => None,
         };
         if let Some(Adjudicator {
-            values, intents, ..
+            values,
+            committed_ts,
+            intents,
+            ..
         }) = self.groups.get_mut(&group)
         {
             intents.retain(|&key, intent| {
                 if intent.header.txn_id != txn {
                     return true;
                 }
-                if let Outcome::Committed(_) = outcome {
+                if let Outcome::Committed(commit_hlc) = outcome {
                     values.insert(key, intent.value);
+                    committed_ts.insert(key, commit_hlc);
                 }
                 if let Some(writes) = unsettled.as_mut() {
                     writes.retain(|write| !write.landed_by(group, key, intent.seq));

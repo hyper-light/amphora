@@ -22,8 +22,8 @@
 //! [`CommitEnvelope`]: amphora_engine::storage::versioned::commit_envelope::CommitEnvelope
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Wake, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -42,6 +42,9 @@ use amphora_engine::{BudgetFull, LimboError, Result};
 use hyper_block::block::BlockFile;
 use hyper_durable::{Bytes, EntryRef, Fatal, GroupStore, Output, Point, Replica, StateMachine};
 use hyper_raft::proto::{ConfChangeV2, ConfState, Message};
+
+use super::fast_path_log::FastPathLoglet;
+use super::lazy_log::LazyOrderLoglet;
 
 const KIND_ENTRY: u8 = 1;
 const KIND_SEAL: u8 = 2;
@@ -971,14 +974,16 @@ impl HyperRaftLoglet {
     }
 
     /// Waits until the member applied past `after`, waking on its apply; [`LimboError::Busy`]
-    /// at `deadline`, [`LimboError::ReadOnly`] once the member stopped.
+    /// at `deadline`, [`LimboError::ReadOnly`] once the member stopped or sealed at or before `after`.
     pub fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
         let mut st = self.tail.lock()?;
         loop {
             if st.durable > after.0 {
                 return Ok(LogPos(st.durable));
             }
-            if st.phase == Phase::Stopped {
+            if st.phase == Phase::Stopped
+                || matches!(st.phase, Phase::Sealed { at } if at <= after.0)
+            {
                 return Err(LimboError::ReadOnly);
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1157,6 +1162,735 @@ impl VirtualLog for HyperRaftLoglet {
     }
 }
 
+/// Replication protocol backing a live loglet segment (`docs/CONCURRENCY_DESIGN_PT2.md` Phase 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LogletKind {
+    HyperRaft,
+    LazyOrder,
+    FastPath,
+}
+
+/// Live selectable [`VirtualLog`] implementation: routes appends, durability waits, reads,
+/// seals, and compaction across [`HyperRaftLoglet`], [`LazyOrderLoglet`], and [`FastPathLoglet`].
+#[derive(Clone)]
+pub enum ReplicatedLoglet {
+    HyperRaft(HyperRaftLoglet),
+    LazyOrder(Arc<LazyOrderLoglet>),
+    FastPath(Arc<FastPathLoglet>),
+}
+
+impl ReplicatedLoglet {
+    #[must_use]
+    pub const fn kind(&self) -> LogletKind {
+        match self {
+            Self::HyperRaft(_) => LogletKind::HyperRaft,
+            Self::LazyOrder(_) => LogletKind::LazyOrder,
+            Self::FastPath(_) => LogletKind::FastPath,
+        }
+    }
+
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::HyperRaft(loglet) => loglet.id(),
+            Self::LazyOrder(_) | Self::FastPath(_) => 0,
+        }
+    }
+
+    pub fn refused(&self, pos: LogPos) -> Result<bool> {
+        match self {
+            Self::HyperRaft(loglet) => loglet.refused(pos),
+            Self::LazyOrder(_) | Self::FastPath(_) => Ok(false),
+        }
+    }
+
+    pub fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
+        match self {
+            Self::HyperRaft(loglet) => loglet.wait_durable_past(after, deadline),
+            Self::LazyOrder(loglet) => {
+                wait_synchronous_loglet_past(loglet.as_ref(), after, deadline)
+            }
+            Self::FastPath(loglet) => {
+                wait_synchronous_loglet_past(loglet.as_ref(), after, deadline)
+            }
+        }
+    }
+
+    fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
+        match self {
+            Self::HyperRaft(loglet) => loglet.hlc_at(pos),
+            Self::LazyOrder(loglet) => hlc_at_via_read(loglet.as_ref(), pos),
+            Self::FastPath(loglet) => hlc_at_via_read(loglet.as_ref(), pos),
+        }
+    }
+}
+
+fn wait_synchronous_loglet_past<L: VirtualLog>(
+    loglet: &L,
+    after: LogPos,
+    deadline: Instant,
+) -> Result<LogPos> {
+    let cur = loglet.durable_pos();
+    if cur > after {
+        return Ok(cur);
+    }
+    let want = after.0.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+    let _ = loglet.await_durable(LogTicket::new(LogPos(want)), deadline)?;
+    Ok(loglet.durable_pos())
+}
+
+fn hlc_at_via_read<L: VirtualLog>(loglet: &L, pos: LogPos) -> Result<Option<u64>> {
+    let Some(prev) = pos.0.checked_sub(1) else {
+        return Ok(None);
+    };
+    Ok(loglet
+        .read_durable(LogPos(prev))?
+        .into_iter()
+        .find(|r| r.pos == pos)
+        .map(|r| r.hlc_ts))
+}
+
+impl From<HyperRaftLoglet> for ReplicatedLoglet {
+    fn from(loglet: HyperRaftLoglet) -> Self {
+        Self::HyperRaft(loglet)
+    }
+}
+
+impl From<Arc<LazyOrderLoglet>> for ReplicatedLoglet {
+    fn from(loglet: Arc<LazyOrderLoglet>) -> Self {
+        Self::LazyOrder(loglet)
+    }
+}
+
+impl From<Arc<FastPathLoglet>> for ReplicatedLoglet {
+    fn from(loglet: Arc<FastPathLoglet>) -> Self {
+        Self::FastPath(loglet)
+    }
+}
+
+impl VirtualLog for ReplicatedLoglet {
+    fn append(&self, payload: &[u8], hlc_ts: u64) -> Result<LogTicket> {
+        match self {
+            Self::HyperRaft(l) => l.append(payload, hlc_ts),
+            Self::LazyOrder(l) => l.append(payload, hlc_ts),
+            Self::FastPath(l) => l.append(payload, hlc_ts),
+        }
+    }
+
+    fn await_durable(&self, ticket: LogTicket, deadline: Instant) -> Result<LogPos> {
+        match self {
+            Self::HyperRaft(l) => l.await_durable(ticket, deadline),
+            Self::LazyOrder(l) => l.await_durable(ticket, deadline),
+            Self::FastPath(l) => l.await_durable(ticket, deadline),
+        }
+    }
+
+    fn compact_through(&self, materialized_durable_pos: LogPos) -> Result<()> {
+        match self {
+            Self::HyperRaft(l) => l.compact_through(materialized_durable_pos),
+            Self::LazyOrder(l) => l.compact_through(materialized_durable_pos),
+            Self::FastPath(l) => l.compact_through(materialized_durable_pos),
+        }
+    }
+
+    fn durable_pos(&self) -> LogPos {
+        match self {
+            Self::HyperRaft(l) => l.durable_pos(),
+            Self::LazyOrder(l) => l.durable_pos(),
+            Self::FastPath(l) => l.durable_pos(),
+        }
+    }
+
+    fn seal_for_reconfig(&self) -> Result<LogPos> {
+        match self {
+            Self::HyperRaft(l) => l.seal_for_reconfig(),
+            Self::LazyOrder(l) => l.seal_for_reconfig(),
+            Self::FastPath(l) => l.seal_for_reconfig(),
+        }
+    }
+
+    fn note_materialized(&self, pos: LogPos) {
+        match self {
+            Self::HyperRaft(l) => l.note_materialized(pos),
+            Self::LazyOrder(l) => l.note_materialized(pos),
+            Self::FastPath(l) => l.note_materialized(pos),
+        }
+    }
+
+    fn read_durable(&self, after: LogPos) -> Result<Vec<LogRecord>> {
+        match self {
+            Self::HyperRaft(l) => l.read_durable(after),
+            Self::LazyOrder(l) => l.read_durable(after),
+            Self::FastPath(l) => l.read_durable(after),
+        }
+    }
+
+    fn last_hlc(&self) -> Result<u64> {
+        match self {
+            Self::HyperRaft(l) => l.last_hlc(),
+            Self::LazyOrder(l) => l.last_hlc(),
+            Self::FastPath(l) => l.last_hlc(),
+        }
+    }
+}
+
+/// Metadata returned when [`SwappableVirtualLog::hot_swap`] transitions the live log from one
+/// [`ReplicatedLoglet`] protocol to another at exact global log boundary `sealed_at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapRecord {
+    pub from_kind: LogletKind,
+    pub to_kind: LogletKind,
+    /// Global log position at which the predecessor segment sealed (inclusive).
+    pub sealed_at: LogPos,
+    /// First global log position served by the replacement segment (`sealed_at + 1`).
+    pub next_base: LogPos,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapLifecycle {
+    Open,
+    Swapping,
+    Sealed { at: u64 },
+}
+
+struct OwnedSegment {
+    /// Global log position immediately before this segment's local position `1`.
+    base: u64,
+    sealed: AtomicBool,
+    sealed_end: AtomicU64,
+    log: ReplicatedLoglet,
+}
+
+struct ReconfigState {
+    lifecycle: SwapLifecycle,
+    active: usize,
+    swaps: Vec<SwapRecord>,
+}
+
+struct SwappableVirtualLogInner {
+    segments: Box<[OnceLock<OwnedSegment>]>,
+    active: AtomicUsize,
+    hlc_floor: AtomicU64,
+    materialized: AtomicU64,
+    reconfig: Mutex<ReconfigState>,
+    changed: Condvar,
+}
+
+/// Live Delos-style virtual log supporting lossless online hot-swaps across [`HyperRaftLoglet`],
+/// [`LazyOrderLoglet`], and [`FastPathLoglet`] (`docs/CONCURRENCY_DESIGN_PT2.md` Phase 8).
+///
+/// Cloning produces another cheap handle to the same live virtual log (mirroring
+/// [`HyperRaftLoglet`]), so a [`CommitPipeline`] and an online reconfiguration controller share
+/// the same active segment chain without an extra `Arc` wrapper.
+///
+/// The hot append and read paths resolve the active segment via an atomic index into a
+/// caller-bounded `Box<[OnceLock<OwnedSegment>]>` without touching the reconfiguration lock.
+/// During [`Self::hot_swap`], any concurrent writer that collides with the outgoing segment's seal
+/// parks on a condition variable and retries seamlessly on the successor segment with zero dropped
+/// commits and zero duplicate global positions.
+#[derive(Clone)]
+pub struct SwappableVirtualLog {
+    inner: Arc<SwappableVirtualLogInner>,
+}
+
+impl SwappableVirtualLog {
+    /// Opens a swappable virtual log with `initial` as segment `0` and room for `max_segments`
+    /// total segments (`max_segments - 1` live hot-swaps).
+    pub fn new(initial: ReplicatedLoglet, max_segments: usize) -> Result<Self> {
+        if max_segments == 0 {
+            return Err(LimboError::InvalidArgument(
+                "swappable log: max_segments must be at least 1".into(),
+            ));
+        }
+        let mut slots = Vec::with_capacity(max_segments);
+        slots.resize_with(max_segments, OnceLock::new);
+        let first = OwnedSegment {
+            base: 0,
+            sealed: AtomicBool::new(false),
+            sealed_end: AtomicU64::new(0),
+            log: initial,
+        };
+        let slot0 = slots.first().ok_or_else(|| {
+            LimboError::InternalError("swappable log: missing initial slot".into())
+        })?;
+        slot0.set(first).map_err(|_| {
+            LimboError::InternalError("swappable log: initial slot occupied".into())
+        })?;
+        Ok(Self {
+            inner: Arc::new(SwappableVirtualLogInner {
+                segments: slots.into_boxed_slice(),
+                active: AtomicUsize::new(0),
+                hlc_floor: AtomicU64::new(0),
+                materialized: AtomicU64::new(0),
+                reconfig: Mutex::new(ReconfigState {
+                    lifecycle: SwapLifecycle::Open,
+                    active: 0,
+                    swaps: Vec::new(),
+                }),
+                changed: Condvar::new(),
+            }),
+        })
+    }
+
+    fn lock_reconfig(&self) -> Result<MutexGuard<'_, ReconfigState>> {
+        self.inner.reconfig.lock().map_err(|_| poisoned())
+    }
+
+    fn segment(&self, index: usize) -> Result<&OwnedSegment> {
+        self.inner
+            .segments
+            .get(index)
+            .and_then(OnceLock::get)
+            .ok_or_else(|| {
+                LimboError::InternalError(format!("swappable log: missing segment {index}"))
+            })
+    }
+
+    /// Protocol currently serving new appends.
+    pub fn active_kind(&self) -> Result<LogletKind> {
+        let idx = self.inner.active.load(Ordering::Acquire);
+        Ok(self.segment(idx)?.log.kind())
+    }
+
+    /// Number of segments installed (`1` plus completed hot-swaps).
+    #[must_use]
+    pub fn segment_count(&self) -> usize {
+        self.inner.active.load(Ordering::Acquire).saturating_add(1)
+    }
+
+    /// Ordered history of completed hot-swaps.
+    pub fn swap_history(&self) -> Result<Vec<SwapRecord>> {
+        Ok(self.lock_reconfig()?.swaps.clone())
+    }
+
+    /// Highest global position noted as materialized across all segments.
+    #[must_use]
+    pub fn materialized_pos(&self) -> LogPos {
+        LogPos(self.inner.materialized.load(Ordering::Acquire))
+    }
+
+    /// Seals the current active segment at its exact durable position `L` and installs `next` to
+    /// serve global positions `L + 1..` without dropping or duplicating any concurrent append.
+    pub fn hot_swap(&self, next: ReplicatedLoglet) -> Result<SwapRecord> {
+        if next.durable_pos() != LogPos(0) {
+            return Err(LimboError::InvalidArgument(
+                "swappable log: replacement loglet must be empty".into(),
+            ));
+        }
+        let to_kind = next.kind();
+        let cur_idx = {
+            let mut st = self.lock_reconfig()?;
+            while st.lifecycle == SwapLifecycle::Swapping {
+                st = self.inner.changed.wait(st).map_err(|_| poisoned())?;
+            }
+            if matches!(st.lifecycle, SwapLifecycle::Sealed { .. }) {
+                return Err(LimboError::ReadOnly);
+            }
+            let next_idx = st
+                .active
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
+            if next_idx >= self.inner.segments.len() {
+                return Err(LimboError::InvalidArgument(format!(
+                    "swappable log: segment capacity {} exhausted",
+                    self.inner.segments.len()
+                )));
+            }
+            st.lifecycle = SwapLifecycle::Swapping;
+            st.active
+        };
+
+        let cur_seg = self.segment(cur_idx)?;
+        let from_kind = cur_seg.log.kind();
+        let seal_res = cur_seg.log.seal_for_reconfig();
+        let local_end = match seal_res {
+            Ok(end) => end,
+            Err(err) => {
+                if let Ok(mut st) = self.lock_reconfig() {
+                    st.lifecycle = SwapLifecycle::Open;
+                    self.inner.changed.notify_all();
+                }
+                return Err(err);
+            }
+        };
+
+        let global_end = cur_seg
+            .base
+            .checked_add(local_end.0)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let next_base = global_end
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let prev_hlc = cur_seg.log.last_hlc()?;
+        let next_idx = cur_idx.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+
+        // Seal bounds on the outgoing segment BEFORE publishing `active = next_idx` so every
+        // reader observing `active == next_idx` sees `cur_seg`'s exact closed boundary and the
+        // initialized successor slot.
+        cur_seg.sealed_end.store(global_end, Ordering::Release);
+        cur_seg.sealed.store(true, Ordering::Release);
+
+        let slot = self.inner.segments.get(next_idx).ok_or_else(|| {
+            LimboError::InternalError(format!("swappable log: missing slot {next_idx}"))
+        })?;
+        slot.set(OwnedSegment {
+            base: global_end,
+            sealed: AtomicBool::new(false),
+            sealed_end: AtomicU64::new(0),
+            log: next,
+        })
+        .map_err(|_| {
+            LimboError::InternalError(format!("swappable log: slot {next_idx} already occupied"))
+        })?;
+
+        self.inner.hlc_floor.fetch_max(prev_hlc, Ordering::AcqRel);
+        self.inner.active.store(next_idx, Ordering::Release);
+
+        let record = SwapRecord {
+            from_kind,
+            to_kind,
+            sealed_at: LogPos(global_end),
+            next_base: LogPos(next_base),
+        };
+        let mut st = self.lock_reconfig()?;
+        st.active = next_idx;
+        st.lifecycle = SwapLifecycle::Open;
+        st.swaps.push(record);
+        drop(st);
+        self.inner.changed.notify_all();
+
+        tracing::info!(
+            target: "amphora.replication.loglet",
+            event = "virtual_log.hot_swap",
+            from = ?from_kind,
+            to = ?to_kind,
+            sealed_at = global_end,
+            next_base,
+            "virtual log hot-swap completed"
+        );
+        Ok(record)
+    }
+
+    fn owner_of(&self, global_pos: LogPos) -> Result<Option<(&OwnedSegment, LogPos)>> {
+        if global_pos.0 == 0 {
+            return Ok(None);
+        }
+        let max_idx = self.inner.active.load(Ordering::Acquire);
+        for idx in 0..=max_idx {
+            let seg = self.segment(idx)?;
+            if global_pos.0 <= seg.base {
+                continue;
+            }
+            let is_sealed = seg.sealed.load(Ordering::Acquire);
+            if !is_sealed || global_pos.0 <= seg.sealed_end.load(Ordering::Acquire) {
+                let local = global_pos
+                    .0
+                    .checked_sub(seg.base)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                return Ok(Some((seg, LogPos(local))));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn refused(&self, pos: LogPos) -> Result<bool> {
+        let Some((seg, local)) = self.owner_of(pos)? else {
+            return Ok(false);
+        };
+        seg.log.refused(local)
+    }
+
+    pub fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
+        loop {
+            let cur = self.durable_pos();
+            if cur > after {
+                return Ok(cur);
+            }
+            let idx = self.inner.active.load(Ordering::Acquire);
+            let seg = self.segment(idx)?;
+            let local_after = after.0.saturating_sub(seg.base);
+            match seg.log.wait_durable_past(LogPos(local_after), deadline) {
+                Ok(_) => return Ok(self.durable_pos()),
+                Err(LimboError::ReadOnly) => {
+                    let mut st = self.lock_reconfig()?;
+                    while st.lifecycle == SwapLifecycle::Swapping {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(LimboError::Busy);
+                        }
+                        st = self
+                            .inner
+                            .changed
+                            .wait_timeout(st, left)
+                            .map_err(|_| poisoned())?
+                            .0;
+                    }
+                    if st.lifecycle == SwapLifecycle::Open && st.active > idx {
+                        continue;
+                    }
+                    return Err(LimboError::ReadOnly);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
+        let Some((seg, local)) = self.owner_of(pos)? else {
+            return Ok(None);
+        };
+        seg.log.hlc_at(local)
+    }
+}
+
+impl VirtualLog for SwappableVirtualLog {
+    fn append(&self, payload: &[u8], hlc_ts: u64) -> Result<LogTicket> {
+        let floor = self.inner.hlc_floor.load(Ordering::Acquire);
+        if hlc_ts <= floor {
+            return Err(LimboError::InvalidArgument(format!(
+                "swappable log: hlc {hlc_ts} does not follow sealed floor {floor}"
+            )));
+        }
+        loop {
+            let idx = self.inner.active.load(Ordering::Acquire);
+            let seg = self.segment(idx)?;
+            match seg.log.append(payload, hlc_ts) {
+                Ok(local_ticket) => {
+                    let global = seg
+                        .base
+                        .checked_add(local_ticket.pos().0)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    return Ok(LogTicket::new(LogPos(global)));
+                }
+                Err(LimboError::ReadOnly) => {
+                    let mut st = self.lock_reconfig()?;
+                    while st.lifecycle == SwapLifecycle::Swapping {
+                        st = self.inner.changed.wait(st).map_err(|_| poisoned())?;
+                    }
+                    if st.lifecycle == SwapLifecycle::Open && st.active > idx {
+                        continue;
+                    }
+                    return Err(LimboError::ReadOnly);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn await_durable(&self, ticket: LogTicket, deadline: Instant) -> Result<LogPos> {
+        let global = ticket.pos();
+        let Some((seg, local)) = self.owner_of(global)? else {
+            return Err(LimboError::InvalidArgument(format!(
+                "swappable log: ticket position {} has no owning segment",
+                global.0
+            )));
+        };
+        let _ = seg.log.await_durable(LogTicket::new(local), deadline)?;
+        Ok(global)
+    }
+
+    fn compact_through(&self, materialized_durable_pos: LogPos) -> Result<()> {
+        let p = materialized_durable_pos.0;
+        let durable = self.durable_pos().0;
+        if p > durable {
+            return Err(LimboError::InvalidArgument(format!(
+                "swappable log: compaction through {p} passes durable {durable}"
+            )));
+        }
+        let fence = self.inner.materialized.load(Ordering::Acquire);
+        if p > fence {
+            return Err(LimboError::InvalidArgument(format!(
+                "swappable log: compaction through {p} passes materialized {fence}"
+            )));
+        }
+        let max_idx = self.inner.active.load(Ordering::Acquire);
+        for idx in 0..=max_idx {
+            let seg = self.segment(idx)?;
+            if p <= seg.base {
+                break;
+            }
+            let capped = if seg.sealed.load(Ordering::Acquire) {
+                p.min(seg.sealed_end.load(Ordering::Acquire))
+            } else {
+                p
+            };
+            let local = capped.saturating_sub(seg.base);
+            if local > 0 {
+                seg.log.compact_through(LogPos(local))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn durable_pos(&self) -> LogPos {
+        let idx = self.inner.active.load(Ordering::Acquire);
+        match self.segment(idx) {
+            Ok(seg) => LogPos(seg.base.saturating_add(seg.log.durable_pos().0)),
+            Err(_) => LogPos(0),
+        }
+    }
+
+    fn seal_for_reconfig(&self) -> Result<LogPos> {
+        let cur_idx = {
+            let mut st = self.lock_reconfig()?;
+            while st.lifecycle == SwapLifecycle::Swapping {
+                st = self.inner.changed.wait(st).map_err(|_| poisoned())?;
+            }
+            if let SwapLifecycle::Sealed { at } = st.lifecycle {
+                return Ok(LogPos(at));
+            }
+            st.lifecycle = SwapLifecycle::Swapping;
+            st.active
+        };
+
+        let seg = self.segment(cur_idx)?;
+        let local_end = match seg.log.seal_for_reconfig() {
+            Ok(end) => end,
+            Err(err) => {
+                if let Ok(mut st) = self.lock_reconfig() {
+                    st.lifecycle = SwapLifecycle::Open;
+                    self.inner.changed.notify_all();
+                }
+                return Err(err);
+            }
+        };
+        let global_end = seg
+            .base
+            .checked_add(local_end.0)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let prev_hlc = seg.log.last_hlc()?;
+        seg.sealed_end.store(global_end, Ordering::Release);
+        seg.sealed.store(true, Ordering::Release);
+        self.inner.hlc_floor.fetch_max(prev_hlc, Ordering::AcqRel);
+
+        let mut st = self.lock_reconfig()?;
+        st.lifecycle = SwapLifecycle::Sealed { at: global_end };
+        drop(st);
+        self.inner.changed.notify_all();
+        Ok(LogPos(global_end))
+    }
+
+    fn note_materialized(&self, pos: LogPos) {
+        let durable = self.durable_pos().0;
+        let clamped = pos.0.min(durable);
+        self.inner.materialized.fetch_max(clamped, Ordering::AcqRel);
+        let max_idx = self.inner.active.load(Ordering::Acquire);
+        for idx in 0..=max_idx {
+            let Ok(seg) = self.segment(idx) else {
+                break;
+            };
+            if clamped <= seg.base {
+                break;
+            }
+            let capped = if seg.sealed.load(Ordering::Acquire) {
+                clamped.min(seg.sealed_end.load(Ordering::Acquire))
+            } else {
+                clamped
+            };
+            let local = capped.saturating_sub(seg.base);
+            if local > 0 {
+                seg.log.note_materialized(LogPos(local));
+            }
+        }
+    }
+
+    fn read_durable(&self, after: LogPos) -> Result<Vec<LogRecord>> {
+        let max_idx = self.inner.active.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        for idx in 0..=max_idx {
+            let seg = self.segment(idx)?;
+            let is_sealed = seg.sealed.load(Ordering::Acquire);
+            let sealed_end = seg.sealed_end.load(Ordering::Acquire);
+            if is_sealed && sealed_end <= after.0 {
+                continue;
+            }
+            let local_after = after.0.saturating_sub(seg.base);
+            let records = seg.log.read_durable(LogPos(local_after))?;
+            for mut record in records {
+                let global = seg
+                    .base
+                    .checked_add(record.pos.0)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                if is_sealed && global > sealed_end {
+                    continue;
+                }
+                record.pos = LogPos(global);
+                out.push(record);
+            }
+        }
+        Ok(out)
+    }
+
+    fn last_hlc(&self) -> Result<u64> {
+        let idx = self.inner.active.load(Ordering::Acquire);
+        let active_hlc = self.segment(idx)?.log.last_hlc()?;
+        Ok(self.inner.hlc_floor.load(Ordering::Acquire).max(active_hlc))
+    }
+}
+
+/// Extension trait for [`VirtualLog`] implementations wired into [`CommitPipeline`].
+pub trait PipelineLog: VirtualLog {
+    fn member_id(&self) -> u64;
+    fn refused(&self, pos: LogPos) -> Result<bool>;
+    fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>>;
+    fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos>;
+}
+
+impl PipelineLog for HyperRaftLoglet {
+    fn member_id(&self) -> u64 {
+        self.id()
+    }
+
+    fn refused(&self, pos: LogPos) -> Result<bool> {
+        HyperRaftLoglet::refused(self, pos)
+    }
+
+    fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
+        HyperRaftLoglet::hlc_at(self, pos)
+    }
+
+    fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
+        HyperRaftLoglet::wait_durable_past(self, after, deadline)
+    }
+}
+
+impl PipelineLog for ReplicatedLoglet {
+    fn member_id(&self) -> u64 {
+        self.id()
+    }
+
+    fn refused(&self, pos: LogPos) -> Result<bool> {
+        ReplicatedLoglet::refused(self, pos)
+    }
+
+    fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
+        ReplicatedLoglet::hlc_at(self, pos)
+    }
+
+    fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
+        ReplicatedLoglet::wait_durable_past(self, after, deadline)
+    }
+}
+
+impl PipelineLog for SwappableVirtualLog {
+    fn member_id(&self) -> u64 {
+        let idx = self.inner.active.load(Ordering::Acquire);
+        self.segment(idx).map_or(0, |seg| seg.log.id())
+    }
+
+    fn refused(&self, pos: LogPos) -> Result<bool> {
+        SwappableVirtualLog::refused(self, pos)
+    }
+
+    fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
+        SwappableVirtualLog::hlc_at(self, pos)
+    }
+
+    fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
+        SwappableVirtualLog::wait_durable_past(self, after, deadline)
+    }
+}
+
 /// A commit the group made durable: its position and timestamp, and whether this member's
 /// overlay indexed it before the writer's deadline. Unindexed, [`CommitPipeline::get_as_of`] at
 /// or past `hlc` refuses [`LimboError::Busy`] until [`CommitPipeline::index_through`] reaches
@@ -1172,8 +1906,8 @@ pub struct Committed {
 /// A member's commit path: checked, stamped, replicated, indexed at commit, materialized later.
 /// One ACE1 envelope's bytes travel it unchanged: appended, replicated, indexed by the overlay
 /// and applied by the materializer, every operation of every kind.
-pub struct CommitPipeline {
-    loglet: HyperRaftLoglet,
+pub struct CommitPipeline<L = HyperRaftLoglet> {
+    loglet: L,
     overlay: LogTailOverlay,
     clock: HlcClock,
     /// Held from a commit's timestamp to its append, so timestamps rise with positions.
@@ -1192,11 +1926,11 @@ pub struct CommitPipeline {
 }
 
 /// The one caller indexing: lets the next in when dropped.
-struct IndexerClaim<'p> {
-    pipeline: &'p CommitPipeline,
+struct IndexerClaim<'p, L> {
+    pipeline: &'p CommitPipeline<L>,
 }
 
-impl Drop for IndexerClaim<'_> {
+impl<L> Drop for IndexerClaim<'_, L> {
     fn drop(&mut self) {
         let mut indexing = self
             .pipeline
@@ -1208,9 +1942,9 @@ impl Drop for IndexerClaim<'_> {
     }
 }
 
-impl CommitPipeline {
+impl<L: PipelineLog> CommitPipeline<L> {
     /// The pipeline of `loglet`'s member, its overlay bounded by `overlay_budget` bytes.
-    pub fn new(loglet: HyperRaftLoglet, overlay_budget: u64) -> Self {
+    pub fn new(loglet: L, overlay_budget: u64) -> Self {
         Self {
             loglet,
             overlay: LogTailOverlay::new(overlay_budget),
@@ -1223,7 +1957,7 @@ impl CommitPipeline {
         }
     }
 
-    pub fn loglet(&self) -> &HyperRaftLoglet {
+    pub fn loglet(&self) -> &L {
         &self.loglet
     }
 
@@ -1292,7 +2026,7 @@ impl CommitPipeline {
                 tracing::warn!(
                     target: "amphora.replication.pipeline",
                     event = "commit.unindexed",
-                    member = self.loglet.id(),
+                    member = self.loglet.member_id(),
                     pos = pos.0,
                     error = %e,
                     "a durable commit was not indexed by its deadline"
@@ -1356,7 +2090,7 @@ impl CommitPipeline {
 
     /// Becomes the one caller indexing, waiting for another until `deadline`; none once `pos`
     /// is indexed.
-    fn claim_indexer(&self, pos: LogPos, deadline: Instant) -> Result<Option<IndexerClaim<'_>>> {
+    fn claim_indexer(&self, pos: LogPos, deadline: Instant) -> Result<Option<IndexerClaim<'_, L>>> {
         let mut indexing = self.indexing.lock().map_err(|_| poisoned())?;
         loop {
             if self.indexed.load(Ordering::Acquire) >= pos.0 {

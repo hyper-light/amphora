@@ -880,6 +880,16 @@ impl LazyOrderLoglet {
         Ok(LogPos(frontier))
     }
 
+    /// Returns `true` when any durable record has not yet been bound into `ordered_frontier`,
+    /// including the brief window after `durable_total` advances and before `unordered_entries`
+    /// increments in `ingest_into_shard`.
+    #[inline]
+    fn needs_seal(&self) -> bool {
+        let ordered = self.ordered_frontier.load(Ordering::Acquire);
+        let durable = self.durable_total.load(Ordering::Acquire);
+        durable > ordered || self.unordered_entries.load(Ordering::Acquire) > 0
+    }
+
     /// Reads strictly linearizable durable records after `after` from cluster replica `replica_id`.
     /// Runs the lazy-seal barrier if any durable unordered entries exist past `ordered_frontier`.
     pub fn read_from_replica(&self, replica_id: usize, after: LogPos) -> Result<Vec<LogRecord>> {
@@ -889,7 +899,7 @@ impl LazyOrderLoglet {
                 self.replicas_per_shard
             )));
         }
-        if self.unordered_entries.load(Ordering::Acquire) > 0 {
+        if self.needs_seal() {
             let _ = self.seal_barrier()?;
         }
         let ord = self.lock_ordered()?;
@@ -1018,7 +1028,7 @@ impl VirtualLog for LazyOrderLoglet {
     }
 
     fn read_durable(&self, after: LogPos) -> Result<Vec<LogRecord>> {
-        if self.unordered_entries.load(Ordering::Acquire) > 0 {
+        if self.needs_seal() {
             let _ = self.seal_barrier()?;
         }
         let ord = self.lock_ordered()?;
