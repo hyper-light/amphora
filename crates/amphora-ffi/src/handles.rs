@@ -429,3 +429,38 @@ fn bucket_len(bucket: usize, max_handles: NonZeroU32) -> Option<usize> {
     let room = u64::from(max_handles.get()).checked_sub(first)?;
     usize::try_from(full.min(room)).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slot issued at the last 28-bit generation retires when closed: its id keeps its kind
+    /// tag and generation `2^28 - 1`, is refused `Closed` after, and the next insert takes a
+    /// fresh slot instead of wrapping the generation into one an old id names.
+    #[test]
+    fn the_last_generation_retires_its_slot() {
+        let table = HandleTable::<Stmt, u8>::new(HandleBudget {
+            max_handles: NonZeroU32::new(4).unwrap(),
+            idle_lease_ns: None,
+        });
+        let first = table.insert(1, 0).unwrap();
+        assert_eq!(table.close(first).unwrap(), 1);
+        *table.slot(first.id().slot()).unwrap().lock() = Slot::Vacant {
+            generation: LAST_GENERATION,
+        };
+        let last = table.insert(2, 0).unwrap();
+        assert_eq!(last.id().slot(), first.id().slot());
+        assert_eq!(last.id().generation(), (1 << 28) - 1);
+        assert_eq!(last.id().kind_tag(), Stmt::TAG);
+        assert_eq!(table.close(last).unwrap(), 2);
+        assert!(matches!(
+            *table.slot(last.id().slot()).unwrap().lock(),
+            Slot::Retired
+        ));
+        let error = table.with(last, 0, |_| ()).unwrap_err();
+        assert_eq!(error.kind, crate::FfiErrorKind::Closed);
+        let next = table.insert(3, 0).unwrap();
+        assert_ne!(next.id().slot(), last.id().slot());
+        assert_eq!(next.id().generation(), FIRST_GENERATION);
+    }
+}
