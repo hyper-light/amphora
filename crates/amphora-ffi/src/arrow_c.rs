@@ -143,7 +143,11 @@ impl Column {
         })?;
         Ok(Self {
             data: self.data,
-            validity: Some(Validity { bitmap, null_count }),
+            validity: if null_count > 0 {
+                Some(Validity { bitmap, null_count })
+            } else {
+                None
+            },
         })
     }
 
@@ -485,7 +489,11 @@ fn schema_of(
     (n_children, mut children): (i64, Vec<*mut FFI_ArrowSchema>),
     release: unsafe extern "C" fn(*mut FFI_ArrowSchema),
 ) -> FFI_ArrowSchema {
-    let children_at = children.as_mut_ptr();
+    let children_at = if children.is_empty() {
+        ptr::null_mut()
+    } else {
+        children.as_mut_ptr()
+    };
     let private = Box::into_raw(Box::new(SchemaPrivate { name, children }));
     // SAFETY: `private` is the live allocation `Box::into_raw` just returned; the name's bytes live
     // in it until `release` frees it.
@@ -507,10 +515,10 @@ fn schema_of(
 /// when a value is null.
 pub fn export_array(column: &Column) -> Result<FFI_ArrowArray, FfiError> {
     let length = count_of(column.len())?;
-    let validity = match &column.validity {
-        Some(validity) if validity.null_count > 0 => validity.bitmap.as_ptr().cast(),
-        Some(_) | None => ptr::null(),
-    };
+    let validity = column
+        .validity
+        .as_ref()
+        .map_or(ptr::null(), |validity| validity.bitmap.as_ptr().cast());
     let (n_buffers, buffers) = match &column.data {
         ColumnData::Int64(values) => (2, [validity, values.as_ptr().cast(), ptr::null()]),
         ColumnData::Float64(values) => (2, [validity, values.as_ptr().cast(), ptr::null()]),
@@ -562,7 +570,11 @@ fn struct_array(batch: &RecordBatch) -> Result<FFI_ArrowArray, FfiError> {
             }
         }
     }
-    let children_at = children.as_mut_ptr();
+    let children_at = if children.is_empty() {
+        ptr::null_mut()
+    } else {
+        children.as_mut_ptr()
+    };
     let private = Box::into_raw(Box::new(ArrayPrivate {
         buffers: [ptr::null(); 3],
         content: ArrayContent::Struct(children),
@@ -1197,6 +1209,127 @@ mod tests {
         assert!(array.is_released());
         // SAFETY: the callback accepts null and does nothing.
         unsafe { release(ptr::null_mut()) };
+    }
+
+    /// Calling `release_struct_schema`, `release_struct_array`, and `release_schema` twice on one
+    /// struct frees its children and buffers once and leaves it marked released; called with null,
+    /// each does nothing.
+    #[test]
+    fn struct_release_callbacks_are_idempotent_and_ignore_null() {
+        let ids: Arc<[i64]> = Arc::from(vec![1i64, 2]);
+        let bitmap: Arc<[u8]> = Arc::from(vec![0b01u8]);
+        let (ids_watch, bitmap_watch) = (Arc::downgrade(&ids), Arc::downgrade(&bitmap));
+        let fields: Arc<[FieldSpec]> =
+            Arc::from(vec![FieldSpec::new("id", DataType::Int64, true).unwrap()]);
+        let batch = RecordBatch::new(
+            fields,
+            vec![Column::int64(ids).with_validity(bitmap).unwrap()],
+        )
+        .unwrap();
+        let (mut schema, mut array) = export_record_batch(&batch).unwrap();
+        drop(batch);
+
+        let release_a = array.release.unwrap();
+        // SAFETY: `release_a` is `release_struct_array`, called with the array it was set on.
+        unsafe { release_a(&mut array) };
+        assert!(array.is_released());
+        assert_eq!(ids_watch.strong_count(), 0);
+        assert_eq!(bitmap_watch.strong_count(), 0);
+        // SAFETY: as above; a released struct array's callback finds no private data.
+        unsafe { release_a(&mut array) };
+        assert!(array.is_released());
+        // SAFETY: the callback accepts null and does nothing.
+        unsafe { release_a(ptr::null_mut()) };
+
+        let release_s = schema.release.unwrap();
+        // SAFETY: `release_s` is `release_struct_schema`, called with the schema it was set on.
+        unsafe { release_s(&mut schema) };
+        assert!(schema.is_released());
+        // SAFETY: as above; a released struct schema's callback finds no private data.
+        unsafe { release_s(&mut schema) };
+        assert!(schema.is_released());
+        // SAFETY: the callback accepts null and does nothing.
+        unsafe { release_s(ptr::null_mut()) };
+
+        let mut leaf = export_schema(&FieldSpec::new("x", DataType::Int64, false).unwrap());
+        let release_leaf = leaf.release.unwrap();
+        // SAFETY: `release_leaf` is `release_schema`, called with the schema it was set on.
+        unsafe { release_leaf(&mut leaf) };
+        assert!(leaf.is_released());
+        // SAFETY: as above; a released leaf schema's callback finds no private data.
+        unsafe { release_leaf(&mut leaf) };
+        assert!(leaf.is_released());
+        // SAFETY: the callback accepts null and does nothing.
+        unsafe { release_leaf(ptr::null_mut()) };
+    }
+
+    /// Leaf schemas, leaf arrays, and 0-column record batches carry null `children` pointers
+    /// (never a dangling `Vec::new().as_mut_ptr()`), and release cleanly.
+    #[test]
+    fn leaf_and_zero_column_exports_have_null_children_pointers() {
+        let mut leaf_schema = export_schema(&FieldSpec::new("id", DataType::Int64, false).unwrap());
+        assert_eq!(leaf_schema.n_children(), 0);
+        assert!(
+            leaf_schema.children.is_null(),
+            "leaf schema children pointer must be null when n_children == 0"
+        );
+        assert!(leaf_schema.child(0).is_none());
+        leaf_schema.release();
+        assert!(leaf_schema.is_released());
+
+        let mut leaf_array = export_array(&Column::int64(Arc::from(vec![1i64]))).unwrap();
+        assert_eq!(leaf_array.n_children(), 0);
+        assert!(leaf_array.children.is_null());
+        assert!(leaf_array.child(0).is_none());
+        leaf_array.release();
+        assert!(leaf_array.is_released());
+
+        let empty_fields: Arc<[FieldSpec]> = Arc::from(Vec::new());
+        let batch = RecordBatch::new(Arc::clone(&empty_fields), Vec::new()).unwrap();
+        assert_eq!(batch.rows(), 0);
+        assert!(batch.schema().is_empty());
+        assert!(batch.columns().is_empty());
+
+        let (mut schema, mut array) = export_record_batch(&batch).unwrap();
+        assert_eq!(schema.format(), Some(c"+s"));
+        assert_eq!(schema.n_children(), 0);
+        assert!(
+            schema.children.is_null(),
+            "0-column RecordBatch schema children pointer must be null"
+        );
+        assert!(schema.child(0).is_none());
+        assert_eq!(
+            (array.len(), array.null_count(), array.n_buffers()),
+            (0, 0, 1)
+        );
+        assert_eq!(array.n_children(), 0);
+        assert!(
+            array.children.is_null(),
+            "0-column RecordBatch array children pointer must be null"
+        );
+        assert!(array.child(0).is_none());
+
+        let release_s = schema.release.unwrap();
+        let release_a = array.release.unwrap();
+        // SAFETY: each callback is invoked on its own 0-column struct, then again, then on null.
+        unsafe {
+            release_a(&mut array);
+            release_a(&mut array);
+            release_a(ptr::null_mut());
+            release_s(&mut schema);
+            release_s(&mut schema);
+            release_s(ptr::null_mut());
+        }
+        assert!(array.is_released() && schema.is_released());
+
+        let mut stream = export_record_batch_stream(empty_fields, vec![batch]).unwrap();
+        let stream_schema = stream.schema().unwrap();
+        assert_eq!(stream_schema.n_children(), 0);
+        assert!(stream_schema.children.is_null());
+        let stream_array = stream.next_array().unwrap().unwrap();
+        assert_eq!(stream_array.n_children(), 0);
+        assert!(stream_array.children.is_null());
+        assert!(stream.next_array().unwrap().is_none());
     }
 
     /// A consumer moves child 0 of an exported record batch out (copies it and marks the original

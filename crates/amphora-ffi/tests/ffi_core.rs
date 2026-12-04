@@ -198,6 +198,78 @@ fn s12_1_1_concurrent_use_after_close_and_double_close_are_refused_closed_for_ev
     hammer::<Snapshot>();
 }
 
+/// 16 threads simultaneously cold-insert into a fresh `HandleTable` from behind a barrier,
+/// hammering `bucket_init` across buckets `0..=11`. Every insert succeeds with a unique slot,
+/// preserves its exact payload, fills the table to `max_handles`, and releases cleanly on close.
+#[test]
+fn s12_1_1_sixteen_threads_cold_inserting_exercise_bucket_init_without_races() {
+    const THREADS: usize = 16;
+    const PER_THREAD: usize = 128;
+    const TOTAL: u32 = (THREADS * PER_THREAD) as u32;
+    const ROUNDS: usize = 8;
+
+    for round in 0..ROUNDS {
+        let live = Arc::new(AtomicUsize::new(0));
+        let table = HandleTable::<Stmt, (u64, Tracked)>::new(budget(TOTAL, None));
+        let start = std::sync::Barrier::new(THREADS);
+
+        let per_thread: Vec<Vec<(Handle<Stmt>, u64)>> = std::thread::scope(|scope| {
+            let mut joins = Vec::with_capacity(THREADS);
+            for thread in 0..THREADS {
+                let (table, live, start) = (&table, &live, &start);
+                joins.push(scope.spawn(move || {
+                    let mut owned = Vec::with_capacity(PER_THREAD);
+                    start.wait();
+                    for seq in 0..PER_THREAD {
+                        let tag = ((round as u64) << 32) | ((thread as u64) << 16) | (seq as u64);
+                        let handle = table.insert((tag, Tracked::new(live)), seq as u64).unwrap();
+                        owned.push((handle, tag));
+                    }
+                    owned
+                }));
+            }
+            joins.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+
+        let full = table
+            .insert((u64::MAX, Tracked::new(&live)), 0)
+            .unwrap_err();
+        assert_eq!(full.kind, FfiErrorKind::MemoryBudget);
+        assert_eq!(live.load(Ordering::SeqCst), TOTAL as usize);
+
+        let mut seen_slots = std::collections::BTreeSet::new();
+        for group in &per_thread {
+            for &(handle, tag) in group {
+                assert_eq!(handle.id().generation(), 1);
+                assert!(
+                    seen_slots.insert(handle.id().slot()),
+                    "duplicate slot {} in round {round}",
+                    handle.id().slot()
+                );
+                let got = table.with(handle, 0, |(stored, _)| *stored).unwrap();
+                assert_eq!(got, tag);
+            }
+        }
+        assert_eq!(seen_slots.len(), TOTAL as usize);
+        assert_eq!(*seen_slots.first().unwrap(), 0);
+        assert_eq!(*seen_slots.last().unwrap(), TOTAL - 1);
+
+        std::thread::scope(|scope| {
+            for group in per_thread {
+                let table = &table;
+                scope.spawn(move || {
+                    for (handle, tag) in group {
+                        let (stored, tracked) = table.close(handle).unwrap();
+                        assert_eq!(stored, tag);
+                        drop(tracked);
+                    }
+                });
+            }
+        });
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+}
+
 /// S12.1.1: ids of the table's kind that were never issued (the next slot, the last slot an id
 /// can name, generation 0) are refused `Closed`.
 #[test]
@@ -1099,12 +1171,21 @@ fn s12_1_3_constraint_completion_and_postgres_sqlstates_are_exact() {
             CompletionError::IOError(std::io::ErrorKind::Other, "read"),
             (K::Io, *b"58030"),
         ),
+        (CompletionError::UringIOError("uring"), (K::Io, *b"58030")),
         (CompletionError::ShortWrite, (K::Io, *b"58030")),
         (
             CompletionError::ShortRead {
                 page_idx: 1,
                 expected: 2,
                 actual: 1,
+            },
+            (K::Io, *b"58030"),
+        ),
+        (
+            CompletionError::ShortReadWalFrame {
+                offset: 0,
+                expected: 4096,
+                actual: 128,
             },
             (K::Io, *b"58030"),
         ),

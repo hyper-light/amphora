@@ -299,7 +299,6 @@ pub enum CompletionError {
     #[cfg(target_family = "unix")]
     #[error("I/O error: {0}")]
     RustixIOError(#[from] rustix::io::Errno),
-    #[cfg(all(target_os = "linux", feature = "io_uring"))]
     #[error("I/O error: {0}")]
     // TODO: if needed create an enum for IO Uring errors so that we don't have to pass strings around
     UringIOError(&'static str),

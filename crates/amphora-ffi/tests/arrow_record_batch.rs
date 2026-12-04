@@ -105,6 +105,43 @@ fn a_bitmap_without_nulls_exports_no_validity_and_a_short_one_is_refused() {
     );
 }
 
+/// An all-valid bitmap attached with `with_validity` is dropped immediately rather than held alive
+/// on the `Column` or in an exported array's private data.
+#[test]
+fn an_all_valid_bitmap_is_dropped_immediately_on_attach() {
+    let bitmap: Arc<[u8]> = Arc::from(vec![0b0000_0111u8]);
+    let watch = Arc::downgrade(&bitmap);
+    let column = Column::float64(Arc::from(vec![1.0, 2.0, 3.0]))
+        .with_validity(bitmap)
+        .unwrap();
+    assert_eq!(
+        watch.strong_count(),
+        0,
+        "all-valid bitmap was kept alive on the Column"
+    );
+    let array = export_array(&column).unwrap();
+    assert_eq!(array.buffer(0), Some(std::ptr::null()));
+    assert_eq!(array.null_count(), 0);
+    assert_eq!(
+        watch.strong_count(),
+        0,
+        "all-valid bitmap was kept alive in ArrayPrivate"
+    );
+
+    let empty_bitmap: Arc<[u8]> = Arc::from(Vec::new());
+    let empty_watch = Arc::downgrade(&empty_bitmap);
+    let empty_col = Column::int64(Arc::from(Vec::new()))
+        .with_validity(empty_bitmap)
+        .unwrap();
+    assert_eq!(empty_col.null_count(), 0);
+    assert_eq!(
+        empty_watch.strong_count(),
+        0,
+        "empty all-valid bitmap was kept alive on an empty Column"
+    );
+    drop(array);
+}
+
 /// A record batch of three columns, two of them holding nulls, as a schema and array pair. Expect
 /// a struct root (`+s`, three children, one null validity buffer), each child schema with its
 /// name, format and nullable flag, each child array over its column's own buffers, and every

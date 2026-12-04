@@ -323,7 +323,7 @@ impl From<LimboError> for FfiError {
 }
 
 /// A completion's failure. Every variant is named, so a new one fails to compile until it has a
-/// kind; the I/O variants differ by target and engine feature, and their arms carry the same `cfg`.
+/// kind; the Unix-only errno variant carries the same target `cfg`.
 fn completion_kind(error: &CompletionError) -> (FfiErrorKind, [u8; 5]) {
     match error {
         CompletionError::Aborted => (FfiErrorKind::Interrupted, sqlstate::QUERY_CANCELED),
@@ -341,13 +341,12 @@ fn completion_kind(error: &CompletionError) -> (FfiErrorKind, [u8; 5]) {
             (FfiErrorKind::Corrupt, sqlstate::DATA_CORRUPTED)
         }
         CompletionError::IOError(..)
+        | CompletionError::UringIOError(_)
         | CompletionError::ShortWrite
         | CompletionError::ShortRead { .. }
         | CompletionError::ShortReadWalFrame { .. } => (FfiErrorKind::Io, sqlstate::IO_ERROR),
         #[cfg(target_family = "unix")]
         CompletionError::RustixIOError(_) => (FfiErrorKind::Io, sqlstate::IO_ERROR),
-        #[cfg(all(target_os = "linux", feature = "io_uring"))]
-        CompletionError::UringIOError(_) => (FfiErrorKind::Io, sqlstate::IO_ERROR),
     }
 }
 
