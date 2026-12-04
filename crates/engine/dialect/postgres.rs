@@ -341,6 +341,10 @@ impl super::Dialect for PostgresDialect {
         Ok(Some(next))
     }
 
+    fn allocates_own_rowids(&self) -> bool {
+        true
+    }
+
     fn load_next_oid(&self, stored: u32) {
         self.next_oid.store(stored, Ordering::Relaxed);
     }

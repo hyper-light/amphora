@@ -7567,7 +7567,7 @@ impl OpBulkInsertState {
             // rowid block atomically from the table tree's `RowidAllocator` instead of calling
             // `seek_to_last()`, eliminating tail-of-table SSI range conflicts and concurrent rowid
             // collisions across multi-writer `ON CONFLICT` batches (`AC-NS.2.1`).
-            if program.connection.dialect().name() != "postgres" {
+            if !program.connection.dialect().allocates_own_rowids() {
                 let btree = cursor.as_btree_mut() as &mut dyn Any;
                 if let Some(versioned) = btree.downcast_mut::<VersionedCursor>() {
                     match versioned.next_rowid_block(self.active_len)? {
@@ -7585,7 +7585,9 @@ impl OpBulkInsertState {
                             }
                         }
                         None => {
-                            // `i64::MAX` boundary: fall back to arrival-order random rowid allocation.
+                            // `i64::MAX` boundary: seed `running_max = Some(i64::MAX)` so
+                            // `RowByRow` routes to `AssignRandomRowid` rather than assigning `1..`.
+                            self.running_max = Some(i64::MAX);
                             if let Some(c) = self.conflict.as_mut() {
                                 c.phase = ConflictExecPhase::RowByRow {
                                     order_pos: 0,
@@ -10815,29 +10817,28 @@ impl OpBulkInsertState {
                                 ));
                             };
                             let btree = cursor.as_btree_mut() as &mut dyn Any;
-                            let inserted =
-                                if let Some(vcursor) = btree.downcast_mut::<VersionedCursor>() {
-                                    vcursor.insert_index_direct(rec.as_record_ref())?;
-                                    true
-                                } else {
-                                    false
-                                };
+                            let Some(vcursor) = btree.downcast_mut::<VersionedCursor>() else {
+                                self.record_reg.put_record_into_null_register(rec);
+                                return Err(LimboError::InternalError(
+                                    "bulk insert expected VersionedCursor for versioned index"
+                                        .into(),
+                                ));
+                            };
+                            let insert_res = vcursor.insert_index_direct(rec.as_record_ref());
                             self.record_reg.put_record_into_null_register(rec);
-                            if inserted {
-                                state.record_rows_written(1);
-                                let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
-                                    LimboError::InternalError(
-                                        "conflict index insert pos overflow".into(),
-                                    )
-                                })?;
-                                if let Some(c) = self.conflict.as_mut() {
-                                    c.phase = ConflictExecPhase::ApplySecondaryInsert {
-                                        idx_pos,
-                                        entry_pos: next_entry,
-                                        step: WriteStep::Seek,
-                                    };
-                                }
-                                return Ok(IOResult::Done(()));
+                            insert_res?;
+                            state.record_rows_written(1);
+                            let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "conflict index insert pos overflow".into(),
+                                )
+                            })?;
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.phase = ConflictExecPhase::ApplySecondaryInsert {
+                                    idx_pos,
+                                    entry_pos: next_entry,
+                                    step: WriteStep::Seek,
+                                };
                             }
                             return Ok(IOResult::Done(()));
                         }
@@ -10880,29 +10881,28 @@ impl OpBulkInsertState {
                                 ));
                             };
                             let btree = cursor.as_btree_mut() as &mut dyn Any;
-                            let inserted =
-                                if let Some(vcursor) = btree.downcast_mut::<VersionedCursor>() {
-                                    vcursor.insert_index_direct(rec.as_record_ref())?;
-                                    true
-                                } else {
-                                    false
-                                };
+                            let Some(vcursor) = btree.downcast_mut::<VersionedCursor>() else {
+                                self.record_reg.put_record_into_null_register(rec);
+                                return Err(LimboError::InternalError(
+                                    "bulk insert expected VersionedCursor for versioned index"
+                                        .into(),
+                                ));
+                            };
+                            let insert_res = vcursor.insert_index_direct(rec.as_record_ref());
                             self.record_reg.put_record_into_null_register(rec);
-                            if inserted {
-                                state.record_rows_written(1);
-                                let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
-                                    LimboError::InternalError(
-                                        "conflict index insert pos overflow".into(),
-                                    )
-                                })?;
-                                if let Some(c) = self.conflict.as_mut() {
-                                    c.phase = ConflictExecPhase::ApplySecondaryInsert {
-                                        idx_pos,
-                                        entry_pos: next_entry,
-                                        step: WriteStep::Seek,
-                                    };
-                                }
-                                return Ok(IOResult::Done(()));
+                            insert_res?;
+                            state.record_rows_written(1);
+                            let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "conflict index insert pos overflow".into(),
+                                )
+                            })?;
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.phase = ConflictExecPhase::ApplySecondaryInsert {
+                                    idx_pos,
+                                    entry_pos: next_entry,
+                                    step: WriteStep::Seek,
+                                };
                             }
                             return Ok(IOResult::Done(()));
                         }
@@ -11336,5 +11336,215 @@ mod tests {
         }
         assert_eq!(tracked_replace.bytes.live_text_bytes, PAYLOAD);
         assert_eq!(tracked_replace.bytes.live_blob_bytes, PAYLOAD);
+    }
+
+    /// AC-NS.2.1: K0 `ON CONFLICT` bulk insert on versioned storage when the table already holds
+    /// `rowid = i64::MAX` must route to random unused rowids instead of overwriting rows `1..N`
+    /// and diverging from the UNIQUE index.
+    #[test]
+    fn k0_on_conflict_batch_after_max_rowid_preserves_existing_rows_and_unique_index() {
+        use crate::io::MemoryIO;
+        use crate::storage::versioned::memory::Capped;
+        use crate::sync::Arc;
+        use crate::types::Value;
+        use crate::{ConnectOpts, Database, SqliteDialect};
+
+        let budget = Arc::new(Capped::new(256 * 1024 * 1024));
+        let db = Database::open_file(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(budget),
+            )
+            .unwrap();
+
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1,'a','keep-1'),(2,'b','keep-2')")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (9223372036854775807,'z','max')")
+            .unwrap();
+
+        let mut sql = String::from("INSERT INTO t(k, v) VALUES ");
+        for i in 0..64 {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("('n{i:02}','new-{i:02}')"));
+        }
+        sql.push_str(" ON CONFLICT(k) DO NOTHING");
+        conn.execute(sql).unwrap();
+
+        // Follow-up DO UPDATE batch with both fresh and conflicting keys must also stay sound.
+        let mut upsert_sql = String::from("INSERT INTO t(k, v) VALUES ('a','updated-a')");
+        for i in 0..16 {
+            upsert_sql.push_str(&format!(",('u{i:02}','up-{i:02}')"));
+        }
+        upsert_sql.push_str(" ON CONFLICT(k) DO UPDATE SET v = excluded.v");
+        conn.execute(upsert_sql).unwrap();
+
+        let kept = conn
+            .prepare("SELECT id, k, v FROM t WHERE id IN (1, 2) ORDER BY id")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            kept,
+            vec![
+                vec![
+                    Value::from_i64(1),
+                    Value::build_text("a"),
+                    Value::build_text("updated-a"),
+                ],
+                vec![
+                    Value::from_i64(2),
+                    Value::build_text("b"),
+                    Value::build_text("keep-2"),
+                ],
+            ],
+            "existing rows 1 and 2 must not be overwritten after rowid = i64::MAX"
+        );
+
+        let via_index_a = conn
+            .prepare("SELECT id, v FROM t WHERE k = 'a'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            via_index_a,
+            vec![vec![Value::from_i64(1), Value::build_text("updated-a")]]
+        );
+        let via_index_b = conn
+            .prepare("SELECT id, v FROM t WHERE k = 'b'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            via_index_b,
+            vec![vec![Value::from_i64(2), Value::build_text("keep-2")]]
+        );
+
+        let counts = conn
+            .prepare("SELECT count(*), count(DISTINCT id) FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(counts, vec![vec![Value::from_i64(83), Value::from_i64(83)]]);
+
+        let integrity = conn
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(integrity, vec![vec![Value::build_text("ok")]]);
+    }
+
+    /// AC-NS.2.1: Concurrent K0 `ON CONFLICT` block-reservation batches across multiple writer
+    /// threads assign strictly disjoint rowids with zero lost rows and an intact UNIQUE index.
+    #[test]
+    fn concurrent_k0_block_reservation_batches_assign_disjoint_rowids_with_zero_lost_rows() {
+        use crate::io::MemoryIO;
+        use crate::storage::versioned::memory::Capped;
+        use crate::sync::Arc;
+        use crate::types::Value;
+        use crate::{ConnectOpts, Database, SqliteDialect};
+        use std::sync::Barrier;
+
+        const THREADS: usize = 8;
+        const BATCHES_PER_THREAD: usize = 4;
+        const ROWS_PER_BATCH: usize = 32;
+        let expected_rows = i64::try_from(THREADS * BATCHES_PER_THREAD * ROWS_PER_BATCH).unwrap();
+
+        let budget = Arc::new(Capped::new(256 * 1024 * 1024));
+        let db = Database::open_file(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let setup = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(budget.clone()),
+            )
+            .unwrap();
+        setup
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v TEXT)")
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let db = Arc::clone(&db);
+            let budget = Arc::clone(&budget);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let conn = db
+                    .connect(
+                        ConnectOpts::new()
+                            .with_versioned_storage()
+                            .with_memory(budget),
+                    )
+                    .unwrap();
+                barrier.wait();
+                for batch in 0..BATCHES_PER_THREAD {
+                    let mut sql = String::from("INSERT INTO t(k, v) VALUES ");
+                    for row in 0..ROWS_PER_BATCH {
+                        if row > 0 {
+                            sql.push(',');
+                        }
+                        sql.push_str(&format!(
+                            "('t{tid}_b{batch}_r{row:02}','v{tid}_{batch}_{row}')"
+                        ));
+                    }
+                    sql.push_str(" ON CONFLICT(k) DO NOTHING");
+                    loop {
+                        match conn.execute(sql.as_str()) {
+                            Ok(()) => break,
+                            Err(LimboError::SerializationFailure | LimboError::Busy) => continue,
+                            Err(err) => panic!("thread {tid} batch {batch} failed: {err:?}"),
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let counts = setup
+            .prepare("SELECT count(*), count(DISTINCT id), count(DISTINCT k) FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            counts,
+            vec![vec![
+                Value::from_i64(expected_rows),
+                Value::from_i64(expected_rows),
+                Value::from_i64(expected_rows),
+            ]]
+        );
+
+        let sample = setup
+            .prepare("SELECT v FROM t WHERE k = 't7_b3_r31'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(sample, vec![vec![Value::build_text("v7_3_31")]]);
+
+        let integrity = setup
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(integrity, vec![vec![Value::build_text("ok")]]);
     }
 }

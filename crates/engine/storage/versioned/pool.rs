@@ -4231,7 +4231,7 @@ mod tests {
     fn hot_clean_beside_many_dirty_frames_amortizes_reusable_sweeps_to_linear() {
         let _global = super::super::memory::test_global_memory_lock();
         let src = Arc::new(Capped::new(64 * 1024 * 1024));
-        let pool = Pool::backed_in(Room::Shared(src.clone()), data_disk(2048), 2048).unwrap();
+        let pool = Pool::backed_in(Room::Shared(src), data_disk(2048), 2048).unwrap();
         pool.set_read_ahead(false);
 
         // Load 1 clean page and keep it hot.

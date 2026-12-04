@@ -4315,6 +4315,15 @@ pub struct VTree {
     budget: OnceLock<Arc<BudgetInner>>,
 }
 
+/// Borrowing context for [`VTree::read_value_fast`].
+pub struct FastReadCtx<'a> {
+    pub pool: &'a Pool,
+    pub descender: &'a mut Descender,
+    pub clock: &'a Clock,
+    pub snap: &'a Snapshot,
+    pub scratch: &'a mut Vec<u8>,
+}
+
 /// The row a cell holds (None: removed, or no cell).
 fn row_of(cell: Option<Cell<'_>>) -> Option<Vec<u8>> {
     cell.filter(|c| !c.flags.removed).map(|c| c.value.to_vec())
@@ -4895,20 +4904,23 @@ impl VTree {
 
     /// Lock-free seqlock-coupled point read passing the visible payload slice directly to `on_found`
     /// without intermediate `Vec<u8>` allocations on the unversioned common path (falls back to
-    /// `scratch` only when resolving an older version from undo/graveyard).
+    /// `ctx.scratch` only when resolving an older version from undo/graveyard).
     #[inline]
     pub fn read_value_fast<R>(
         &self,
-        pool: &Pool,
-        d: &mut Descender,
-        clock: &Clock,
-        snap: &Snapshot,
+        ctx: FastReadCtx<'_>,
         key: &[u8],
-        scratch: &mut Vec<u8>,
         mut on_found: impl FnMut(&[u8]) -> Result<R>,
     ) -> Result<Option<R>> {
+        let FastReadCtx {
+            pool,
+            descender,
+            clock,
+            snap,
+            scratch,
+        } = ctx;
         self.tree
-            .read_cell(pool, d, key, |cell, optimistic| match cell {
+            .read_cell(pool, descender, key, |cell, optimistic| match cell {
                 Some(c) if !c.flags.versioned => {
                     if c.flags.removed {
                         Ok(Some(None))
@@ -11257,5 +11269,138 @@ mod tests {
             matches!(v.commit(t5, &mut d), Err(LimboError::SerializationFailure)),
             "expected SerializationFailure on span overlap inside 512-write sorted batch"
         );
+    }
+
+    /// AC-NS.2.1: Sorted per-tree SSI validation must compare both point reads and range spans
+    /// using the tree's custom comparator (e.g. NOCASE) rather than raw byte order.
+    #[test]
+    fn nocase_sorted_ssi_validation_catches_point_and_span_conflicts() {
+        fn nocase_key(i: u64) -> Vec<u8> {
+            // Even keys upper-case, odd lower-case: raw byte order sorts all 'K' before all 'k',
+            // while NOCASE order interleaves them numerically.
+            if i.is_multiple_of(2) {
+                format!("K{i:04}").into_bytes()
+            } else {
+                format!("k{i:04}").into_bytes()
+            }
+        }
+
+        fn make_nocase_db() -> Versioned {
+            Versioned::new(4096, 1, |_| {
+                Box::new(|a: &[u8], b: &[u8]| {
+                    a.to_ascii_lowercase()
+                        .cmp(&b.to_ascii_lowercase())
+                        .then_with(|| a.cmp(b))
+                })
+            })
+            .unwrap()
+            .with_validation(Validation::Precision)
+        }
+
+        let precision = Rules {
+            validation: Some(Validation::Precision),
+            waits: false,
+            follows: false,
+        };
+
+        // 1. Point reads on 300 even ('K') keys vs 600 odd ('k') writes (+ optional K0298 hit).
+        for overlap in [true, false] {
+            let v = make_nocase_db();
+            let mut d = Descender::new();
+            let t = v.tree(0).unwrap();
+            {
+                let mut tx = v.clock.begin().unwrap();
+                for i in 0u64..2000 {
+                    t.put(&v.pool, &mut d, &v.clock, &mut tx, &nocase_key(i), b"v0")
+                        .unwrap();
+                }
+                v.commit(tx, &mut d).unwrap();
+            }
+
+            let mut r = v.clock.begin().unwrap();
+            r.isolate(precision);
+            let mut w = v.clock.begin().unwrap();
+            for i in 0u64..300 {
+                assert!(t
+                    .read(&v.pool, &mut d, &v.clock, &mut r, &nocase_key(i * 2))
+                    .unwrap()
+                    .is_some());
+            }
+            for i in 0u64..600 {
+                t.put(
+                    &v.pool,
+                    &mut d,
+                    &v.clock,
+                    &mut w,
+                    &nocase_key(i * 2 + 1),
+                    b"w",
+                )
+                .unwrap();
+            }
+            if overlap {
+                t.put(&v.pool, &mut d, &v.clock, &mut w, &nocase_key(298), b"hit")
+                    .unwrap();
+            }
+            v.commit(w, &mut d).unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut r, &nocase_key(1999), b"r")
+                .unwrap();
+            let got = v.commit(r, &mut d);
+            if overlap {
+                assert!(
+                    matches!(got, Err(LimboError::SerializationFailure)),
+                    "missed point conflict on NOCASE tree: {got:?}"
+                );
+            } else {
+                assert!(
+                    got.is_ok(),
+                    "false conflict on disjoint NOCASE point sets: {got:?}"
+                );
+            }
+        }
+
+        // 2. Span read [K0100, K0200] holds k0151 under NOCASE (though raw bytes sort 'k0151'
+        //    after 'K0200'). 512 writes outside [1000..1512) + optional k0151 must conflict iff hit.
+        for overlap in [true, false] {
+            let v = make_nocase_db();
+            let mut d = Descender::new();
+            let t = v.tree(0).unwrap();
+            {
+                let mut tx = v.clock.begin().unwrap();
+                for i in 0u64..2000 {
+                    t.put(&v.pool, &mut d, &v.clock, &mut tx, &nocase_key(i), b"v0")
+                        .unwrap();
+                }
+                v.commit(tx, &mut d).unwrap();
+            }
+
+            let mut r = v.clock.begin().unwrap();
+            r.isolate(precision);
+            let mut w = v.clock.begin().unwrap();
+            v.keep_read(&mut r, 0, Some(&nocase_key(100)), Some(&nocase_key(200)))
+                .unwrap();
+            for i in 1000u64..1512 {
+                t.put(&v.pool, &mut d, &v.clock, &mut w, &nocase_key(i), b"w")
+                    .unwrap();
+            }
+            if overlap {
+                t.put(&v.pool, &mut d, &v.clock, &mut w, &nocase_key(151), b"hit")
+                    .unwrap();
+            }
+            v.commit(w, &mut d).unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut r, &nocase_key(1999), b"r")
+                .unwrap();
+            let got = v.commit(r, &mut d);
+            if overlap {
+                assert!(
+                    matches!(got, Err(LimboError::SerializationFailure)),
+                    "missed span conflict on NOCASE tree: {got:?}"
+                );
+            } else {
+                assert!(
+                    got.is_ok(),
+                    "false conflict on disjoint NOCASE span: {got:?}"
+                );
+            }
+        }
     }
 }

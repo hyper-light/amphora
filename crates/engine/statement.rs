@@ -996,13 +996,21 @@ impl Statement {
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
+                self.fast_rowid_state = FastRowidState::Inactive;
                 self.clear_fast_rowid_registers();
+                self.state.execution_state = ProgramExecutionState::Failed;
+                self.busy = false;
                 self.release_active_root_if_counted();
                 return Err(err);
             }
         };
         match outcome {
             FastRowidOutcome::Found => {
+                if !self.state.set_result_row(start_reg, count) {
+                    self.fast_rowid_state = FastRowidState::Inactive;
+                    self.clear_fast_rowid_registers();
+                    return Ok(None);
+                }
                 self.runs_since_planned = self.runs_since_planned.saturating_add(1);
                 self.fast_rowid_registers_dirty = true;
                 self.fast_rowid_state = FastRowidState::YieldedRow;
@@ -1013,11 +1021,6 @@ impl Statement {
                 self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
                 self.state.metrics.btree_table_seeks =
                     self.state.metrics.btree_table_seeks.wrapping_add(1);
-                if !self.state.set_result_row(start_reg, count) {
-                    self.fast_rowid_state = FastRowidState::Inactive;
-                    self.clear_fast_rowid_registers();
-                    return Ok(None);
-                }
                 Ok(Some(StepResult::Row))
             }
             FastRowidOutcome::NotFound => {
@@ -1035,6 +1038,7 @@ impl Statement {
                 Ok(Some(StepResult::Done))
             }
             FastRowidOutcome::Fallback => {
+                self.fast_rowid_state = FastRowidState::Inactive;
                 self.clear_fast_rowid_registers();
                 Ok(None)
             }
@@ -1043,16 +1047,22 @@ impl Statement {
 
     fn step_inner(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         self.release_wait = None;
-        if self.fast_rowid_state == FastRowidState::YieldedRow {
-            self.fast_rowid_state = FastRowidState::Done;
-            self.state.result_row = None;
-            self.state.execution_state = ProgramExecutionState::Done;
-            self.busy = false;
-            let conn = &self.program.connection;
-            self.state
-                .with_metrics(|metrics| conn.metrics.write().record_statement(metrics));
-            self.release_active_root_if_counted();
-            return Ok(StepResult::Done);
+        match self.fast_rowid_state {
+            FastRowidState::YieldedRow => {
+                self.fast_rowid_state = FastRowidState::Done;
+                self.state.result_row = None;
+                self.state.execution_state = ProgramExecutionState::Done;
+                self.busy = false;
+                let conn = &self.program.connection;
+                self.state
+                    .with_metrics(|metrics| conn.metrics.write().record_statement(metrics));
+                self.release_active_root_if_counted();
+                return Ok(StepResult::Done);
+            }
+            FastRowidState::Done => {
+                return Ok(StepResult::Done);
+            }
+            FastRowidState::Inactive => {}
         }
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
@@ -1060,9 +1070,7 @@ impl Statement {
         if self.analyze_refresh.is_some() {
             return self.drive_analyze_refresh(waker);
         }
-        if self.fast_rowid_state == FastRowidState::Inactive
-            && matches!(self.state.execution_state, ProgramExecutionState::Init)
-        {
+        if matches!(self.state.execution_state, ProgramExecutionState::Init) {
             if let Some(res) = self.try_step_rowid_point_fast()? {
                 return Ok(res);
             }
@@ -1070,6 +1078,7 @@ impl Statement {
                 self.clear_fast_rowid_registers();
             }
         }
+        self.fast_rowid_state = FastRowidState::Inactive;
         // Amphora (lane constants-22): the releases so far, read before the step tries its locks,
         // so a release after a failed try is seen when it waits ([`LockRelease::wait`]); this
         // step's own releases counted apart (lane perf-A5).
@@ -1431,6 +1440,7 @@ impl Statement {
     /// The parent statement handles all of those concerns.
     #[inline]
     pub fn step_subprogram(&mut self) -> Result<StepResult> {
+        self.fast_rowid_state = FastRowidState::Inactive;
         self.program
             .step(&mut self.state, &self.pager, self.query_mode, None)
             .map_err(|err| *err)
@@ -2249,7 +2259,10 @@ impl Statement {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        if self.fast_rowid_state != FastRowidState::Inactive
+        if matches!(
+            self.fast_rowid_state,
+            FastRowidState::YieldedRow | FastRowidState::Done
+        ) && self.state.pc == 0
             && matches!(self.query_mode, QueryMode::Normal)
             && self.custom_run.is_none()
             && !self.handed_off
@@ -2260,6 +2273,7 @@ impl Statement {
             self.state.result_row = None;
             self.state.execution_state = ProgramExecutionState::Init;
             self.busy = false;
+            self.query_timeout_override = None;
             self.has_returned_row = false;
             self.release_active_root_if_counted();
             return Ok(());

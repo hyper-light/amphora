@@ -416,12 +416,11 @@ mod tests {
     use std::sync::Arc;
 
     use crate::{
-        ConnectOpts, Database, DatabaseOpts, OpenOptions, PlatformIO, SqliteDialect, StepResult,
-        Value,
+        ConnectOpts, Connection, Database, DatabaseOpts, OpenOptions, PlatformIO, SqliteDialect,
+        Statement, StepResult, Value,
     };
 
-    #[test]
-    fn rowid_point_lookup_fast_path_matches_vdbe_across_all_edge_cases() {
+    fn open_kv_db() -> (tempfile::TempDir, Arc<Database>, Arc<Connection>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("point.db");
         let io = Arc::new(PlatformIO::new().unwrap());
@@ -437,8 +436,38 @@ mod tests {
             .unwrap();
         conn.execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
             .unwrap();
+        (dir, db, conn)
+    }
+
+    fn step_tag(stmt: &mut Statement) -> String {
+        loop {
+            match stmt.step() {
+                Ok(StepResult::Row) => {
+                    let vals: Vec<String> = stmt
+                        .row()
+                        .unwrap()
+                        .get_values()
+                        .map(|v| format!("{v:?}"))
+                        .collect();
+                    return format!("Row({})", vals.join(","));
+                }
+                Ok(StepResult::Done) => return "Done".into(),
+                Ok(StepResult::IO) | Ok(StepResult::Yield) | Ok(StepResult::Sleep { .. }) => {
+                    stmt._io().step().unwrap();
+                }
+                Ok(other) => return format!("{other:?}"),
+                Err(e) => return format!("Err({e:?})"),
+            }
+        }
+    }
+
+    /// AC-NS.2.1: Fast-path rowid point lookup matches standard VDBE across edge cases and proves
+    /// non-vacuity (`insn_executed` delta == 0) on warmed fast-path runs.
+    #[test]
+    fn rowid_point_lookup_fast_path_matches_vdbe_across_all_edge_cases() {
+        let (_dir, _db, conn) = open_kv_db();
         let big = "x".repeat(6000);
-        conn.execute(&format!(
+        conn.execute(format!(
             "INSERT INTO kv VALUES (1, 'short'), (2, 'a-much-longer-payload-value'), (3, ''), (4, '{big}')"
         ))
         .unwrap();
@@ -451,19 +480,36 @@ mod tests {
         );
 
         let p1 = NonZeroUsize::new(1).unwrap();
-        // Warm fast path across varying text lengths + empty string + missing rowid.
-        for (id, want) in [
-            (1i64, Some("short")),
-            (2, Some("a-much-longer-payload-value")),
-            (3, Some("")),
-            (1, Some("short")),
-            (999, None),
-            (4, Some(big.as_str())), // overflow row fallback
-            (2, Some("a-much-longer-payload-value")),
+        // Run 0 warms the switch schema-cookie cache via VDBE.
+        stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(1), Value::from_text("short")]]
+        );
+
+        // Warmed fast path across varying text lengths + empty string + missing rowid + overflow.
+        for (id, want, expect_fast) in [
+            (1i64, Some("short"), true),
+            (2, Some("a-much-longer-payload-value"), true),
+            (3, Some(""), true),
+            (1, Some("short"), true),
+            (999, None, true),
+            (4, Some(big.as_str()), false), // overflow row fallback
+            (2, Some("a-much-longer-payload-value"), true),
         ] {
             stmt.reset().unwrap();
             stmt.bind_at(p1, Value::from_i64(id)).unwrap();
+            let before = stmt.metrics().insn_executed;
             let rows = stmt.run_collect_rows().unwrap();
+            let delta = stmt.metrics().insn_executed - before;
+            if expect_fast {
+                assert_eq!(
+                    delta, 0,
+                    "expected fast path (insn delta 0) for id={id}, got {delta}"
+                );
+            } else {
+                assert!(delta > 0, "expected VDBE fallback for overflow row id={id}");
+            }
             match want {
                 Some(text) => assert_eq!(
                     rows,
@@ -479,7 +525,9 @@ mod tests {
         // NULL and non-integer binds must fall back cleanly to SQLite semantics.
         stmt.reset().unwrap();
         stmt.bind_at(p1, Value::Null).unwrap();
+        let before = stmt.metrics().insn_executed;
         assert!(stmt.run_collect_rows().unwrap().is_empty());
+        assert!(stmt.metrics().insn_executed > before);
 
         stmt.reset().unwrap();
         stmt.bind_at(p1, Value::from_text("2")).unwrap();
@@ -504,9 +552,15 @@ mod tests {
         conn.execute("ROLLBACK").unwrap();
         stmt.reset().unwrap();
         stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+        let before = stmt.metrics().insn_executed;
         assert_eq!(
             stmt.run_collect_rows().unwrap(),
             vec![vec![Value::from_i64(1), Value::from_text("short")]]
+        );
+        assert_eq!(
+            stmt.metrics().insn_executed - before,
+            0,
+            "expected fast path after ROLLBACK"
         );
 
         // PRAGMA synchronous = OFF must fall back cleanly and observe latest writes.
@@ -521,7 +575,7 @@ mod tests {
         );
         conn.execute("PRAGMA synchronous = FULL").unwrap();
 
-        // Constant key plan.
+        // Constant key plan (warm on run 0, then prove fast path on run 1 via insn delta == 0).
         let mut const_stmt = conn.prepare("SELECT id, val FROM kv WHERE id = 2").unwrap();
         assert!(const_stmt.get_program().rowid_point_lookup.is_some());
         assert_eq!(
@@ -530,6 +584,20 @@ mod tests {
                 Value::from_i64(2),
                 Value::from_text("a-much-longer-payload-value")
             ]]
+        );
+        const_stmt.reset().unwrap();
+        let before = const_stmt.metrics().insn_executed;
+        assert_eq!(
+            const_stmt.run_collect_rows().unwrap(),
+            vec![vec![
+                Value::from_i64(2),
+                Value::from_text("a-much-longer-payload-value")
+            ]]
+        );
+        assert_eq!(
+            const_stmt.metrics().insn_executed - before,
+            0,
+            "expected constant-key fast path (insn delta 0)"
         );
 
         // Schema change invalidates cookie, falls back, reprepares, and serves default column.
@@ -546,6 +614,10 @@ mod tests {
             .unwrap();
         assert!(with_extra.get_program().rowid_point_lookup.is_some());
         with_extra.bind_at(p1, Value::from_i64(1)).unwrap();
+        let _ = with_extra.run_collect_rows().unwrap();
+        with_extra.reset().unwrap();
+        with_extra.bind_at(p1, Value::from_i64(1)).unwrap();
+        let before = with_extra.metrics().insn_executed;
         assert_eq!(
             with_extra.run_collect_rows().unwrap(),
             vec![vec![
@@ -553,6 +625,137 @@ mod tests {
                 Value::from_text("off-sync"),
                 Value::from_text("def"),
             ]]
+        );
+        assert_eq!(
+            with_extra.metrics().insn_executed - before,
+            0,
+            "expected fast path with ALTER ADD COLUMN default (insn delta 0)"
+        );
+    }
+
+    /// AC-NS.2.1 (d1): Calling `step()` after the fast path returns `Done` must stay terminal
+    /// (`[Row, Done, Done]`) without falling through to VDBE `normal_step`.
+    #[test]
+    fn fast_rowid_step_after_done_is_terminal_d1() {
+        let (_dir, _db, conn) = open_kv_db();
+        conn.execute("INSERT INTO kv VALUES (1, 'one'), (2, 'two')")
+            .unwrap();
+        let p1 = NonZeroUsize::new(1).unwrap();
+        let sql = "SELECT id, val FROM kv WHERE id = ?";
+
+        // Standard VDBE oracle inside BEGIN.
+        conn.execute("BEGIN").unwrap();
+        let mut oracle = conn.prepare(sql).unwrap();
+        oracle.bind_at(p1, Value::from_i64(1)).unwrap();
+        let want: Vec<String> = (0..3).map(|_| step_tag(&mut oracle)).collect();
+        drop(oracle);
+        conn.execute("COMMIT").unwrap();
+
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+        let _ = stmt.run_collect_rows().unwrap();
+        stmt.reset().unwrap();
+
+        stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+        let before = stmt.metrics().insn_executed;
+        let got: Vec<String> = (0..3).map(|_| step_tag(&mut stmt)).collect();
+        assert_eq!(
+            stmt.metrics().insn_executed - before,
+            0,
+            "expected fast path (insn delta 0) for [Row, Done, Done]"
+        );
+        assert_eq!(got, want);
+    }
+
+    /// AC-NS.2.1 (d2): After `[Row, Done, Done]` on the fast path, `reset()` + rerun must return
+    /// the row via the fast path (never silently empty).
+    #[test]
+    fn fast_rowid_reset_after_post_done_step_preserves_rows_d2() {
+        let (_dir, _db, conn) = open_kv_db();
+        conn.execute("INSERT INTO kv VALUES (1, 'one'), (2, 'two')")
+            .unwrap();
+        let p1 = NonZeroUsize::new(1).unwrap();
+        let sql = "SELECT id, val FROM kv WHERE id = ?";
+
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+        let _ = stmt.run_collect_rows().unwrap();
+        stmt.reset().unwrap();
+
+        stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+        let trace: Vec<String> = (0..3).map(|_| step_tag(&mut stmt)).collect();
+        assert_eq!(trace[1], "Done");
+        assert_eq!(trace[2], "Done");
+
+        stmt.reset().unwrap();
+        stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+        let before = stmt.metrics().insn_executed;
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(
+            stmt.metrics().insn_executed - before,
+            0,
+            "expected fast path after reset (insn delta 0)"
+        );
+        assert_eq!(
+            rows,
+            vec![vec![Value::from_i64(1), Value::from_text("one")]]
+        );
+    }
+
+    /// AC-NS.2.1 (d2b): After fast `NotFound` + extra `step()` + `reset()`, both a VDBE fallback
+    /// rerun (inside `BEGIN`) and a subsequent fast rerun with a different bound key must return
+    /// their exact rows.
+    #[test]
+    fn fast_rowid_notfound_extra_step_reset_and_rebind_d2b() {
+        let (_dir, _db, conn) = open_kv_db();
+        conn.execute("INSERT INTO kv VALUES (1, 'one'), (2, 'two')")
+            .unwrap();
+        let p1 = NonZeroUsize::new(1).unwrap();
+        let sql = "SELECT id, val FROM kv WHERE id = ?";
+
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+        let _ = stmt.run_collect_rows().unwrap();
+        stmt.reset().unwrap();
+
+        stmt.bind_at(p1, Value::from_i64(7)).unwrap();
+        let before = stmt.metrics().insn_executed;
+        let t0 = step_tag(&mut stmt);
+        let t1 = step_tag(&mut stmt);
+        assert_eq!(
+            stmt.metrics().insn_executed - before,
+            0,
+            "expected fast path NotFound (insn delta 0)"
+        );
+        assert_eq!((t0.as_str(), t1.as_str()), ("Done", "Done"));
+
+        stmt.reset().unwrap();
+        conn.execute("INSERT INTO kv VALUES (7, 'seven'), (8, 'eight')")
+            .unwrap();
+
+        // Fallback rerun inside BEGIN must return key 7.
+        conn.execute("BEGIN").unwrap();
+        stmt.bind_at(p1, Value::from_i64(7)).unwrap();
+        let got_7 = stmt.run_collect_rows().unwrap();
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(
+            got_7,
+            vec![vec![Value::from_i64(7), Value::from_text("seven")]]
+        );
+
+        // Reset + rebind to a different key (8) outside BEGIN must serve key 8 on the fast path.
+        stmt.reset().unwrap();
+        stmt.bind_at(p1, Value::from_i64(8)).unwrap();
+        let before = stmt.metrics().insn_executed;
+        let got_8 = stmt.run_collect_rows().unwrap();
+        assert_eq!(
+            stmt.metrics().insn_executed - before,
+            0,
+            "expected fast path for rebound key 8 (insn delta 0)"
+        );
+        assert_eq!(
+            got_8,
+            vec![vec![Value::from_i64(8), Value::from_text("eight")]]
         );
     }
 }

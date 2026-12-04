@@ -121,6 +121,12 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Whether this dialect allocates table rowids itself via [`Dialect::next_rowid`] rather than
+    /// using the versioned storage `RowidAllocator`.
+    fn allocates_own_rowids(&self) -> bool {
+        false
+    }
+
     /// Produce stored SQL after the engine rewrites a `CREATE TABLE` AST.
     ///
     /// Schema rewrites cannot reuse the original frontend text because it no

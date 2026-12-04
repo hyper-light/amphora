@@ -546,8 +546,9 @@ fn read_atomic_byte_range(
         let words = words_all.get(start_word..start_word.checked_add(full_words)?)?;
         let mid_end = written.checked_add(full_words << 3)?;
         let mid_dst = dst.get_mut(written..mid_end)?;
-        for (word_atomic, dst_chunk) in words.iter().zip(mid_dst.chunks_exact_mut(8)) {
-            dst_chunk.copy_from_slice(&word_atomic.load(Ordering::Relaxed).to_le_bytes());
+        let (dst_chunks, _) = mid_dst.as_chunks_mut::<8>();
+        for (word_atomic, dst_chunk) in words.iter().zip(dst_chunks) {
+            *dst_chunk = word_atomic.load(Ordering::Relaxed).to_le_bytes();
         }
         pos = pos.checked_add(full_words << 3)?;
         written = mid_end;

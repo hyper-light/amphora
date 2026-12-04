@@ -14,7 +14,7 @@
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,11 +23,42 @@ use amphora_engine::{
     Statement, StepResult, Value,
 };
 
-use crate::{Hist, Rng, summary};
+use crate::{Hist, Rng, Stop, summary};
 
 const SQLITE_MAX_VARS: usize = 32_766;
 const KV_PARAMS_PER_ROW: usize = 2;
 const MAX_KV_BATCH_ROWS: usize = SQLITE_MAX_VARS / KV_PARAMS_PER_ROW;
+/// FNV-1a 64-bit offset basis and prime (IETF draft-eastlake-fnv-17).
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fold_val_bytes(bytes: &[u8]) -> u64 {
+    let mut h = FNV1A_OFFSET_BASIS;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        h ^= u64::from_le_bytes(*chunk);
+        h = h.wrapping_mul(FNV1A_PRIME);
+    }
+    for &b in rem {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV1A_PRIME);
+    }
+    h
+}
+
+fn default_ceiling_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+    {
+        PathBuf::from(home).join(".cache").join("amphora-ceiling")
+    } else if let Some(tmp) = std::env::var_os("TMPDIR").filter(|t| !t.is_empty()) {
+        PathBuf::from(tmp).join("amphora-ceiling")
+    } else {
+        PathBuf::from(".cache").join("amphora-ceiling")
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -53,7 +84,7 @@ fn parse_opts() -> anyhow::Result<Opts> {
         rows: 100_000,
         batch: 256,
         seconds: 5,
-        dir: std::env::temp_dir().join("amphora-ceiling"),
+        dir: default_ceiling_dir(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -177,7 +208,7 @@ fn run_point_reads(opts: &Opts) -> anyhow::Result<()> {
     drop(setup);
 
     let flushes_before = storage.log_counters().flushes;
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Stop::default());
     let barrier = Arc::new(Barrier::new(opts.threads.saturating_add(1)));
     let total_reads = Arc::new(AtomicU64::new(0));
     let total_checksum = Arc::new(AtomicU64::new(0));
@@ -229,7 +260,7 @@ fn run_point_reads(opts: &Opts) -> anyhow::Result<()> {
             let sample_mask = 63u64;
 
             barrier.wait();
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.stopped() {
                 let id_u64 = (rng.next() % rows).saturating_add(1);
                 let id = i64::try_from(id_u64).unwrap_or(1);
                 let measure = (local_reads & sample_mask) == 0;
@@ -248,9 +279,13 @@ fn run_point_reads(opts: &Opts) -> anyhow::Result<()> {
                                         "corrupt point read: expected {id}, got {got_id}"
                                     );
                                 }
-                                let val_len =
-                                    r.get_value(1).to_text().map_or(0u64, |s| s.len() as u64);
-                                checksum = checksum.wrapping_add(id_u64 ^ val_len);
+                                let Some(val) = r.get_value(1).to_text() else {
+                                    anyhow::bail!(
+                                        "corrupt point read: missing text val for id {id}"
+                                    );
+                                };
+                                checksum =
+                                    checksum.wrapping_add(id_u64 ^ fold_val_bytes(val.as_bytes()));
                                 saw_row = true;
                             }
                         }
@@ -282,8 +317,8 @@ fn run_point_reads(opts: &Opts) -> anyhow::Result<()> {
 
     barrier.wait();
     let began = Instant::now();
-    std::thread::sleep(Duration::from_secs(opts.seconds));
-    stop.store(true, Ordering::Release);
+    stop.wait_until(began + Duration::from_secs(opts.seconds));
+    stop.stop();
     for h in handles {
         h.join()
             .map_err(|_| anyhow::anyhow!("reader thread panicked"))??;
@@ -316,9 +351,15 @@ fn run_point_reads(opts: &Opts) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct SyncSignal {
+    outcome: Mutex<Option<Result<(), String>>>,
+    cv: Condvar,
+}
+
 struct PendingDurable {
     ts: u64,
-    done: Arc<(Mutex<Option<Result<(), String>>>, Condvar)>,
+    done: Arc<SyncSignal>,
 }
 
 #[derive(Default)]
@@ -395,15 +436,15 @@ fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
                 flusher_flushes.fetch_add(1, Ordering::Relaxed);
                 flusher_flush_us.fetch_add(elapsed_us, Ordering::Relaxed);
                 for item in batch {
-                    if let Ok(mut slot) = item.done.0.lock() {
+                    if let Ok(mut slot) = item.done.outcome.lock() {
                         *slot = Some(res.clone());
-                        item.done.1.notify_one();
+                        item.done.cv.notify_one();
                     }
                 }
             }
         })?;
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Stop::default());
     let barrier = Arc::new(Barrier::new(opts.threads.saturating_add(1)));
     let total_rows = Arc::new(AtomicU64::new(0));
     let total_commits = Arc::new(AtomicU64::new(0));
@@ -432,7 +473,7 @@ fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
             let mut stmt = conn
                 .prepare(kv_insert_sql(batch))
                 .map_err(|e| anyhow::anyhow!("prepare kv batch: {e}"))?;
-            let done_signal = Arc::new((Mutex::new(None::<Result<(), String>>), Condvar::new()));
+            let done_signal = Arc::new(SyncSignal::default());
             let payload_val = Value::from_text("durable-payload-0123456789abcdef");
             let mut seq = 0i64;
             let base = i64::try_from(tid).unwrap_or(0).saturating_mul(stride);
@@ -441,7 +482,7 @@ fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
             let mut local_commits = 0u64;
 
             barrier.wait();
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.stopped() {
                 let started = Instant::now();
                 loop {
                     stmt.reset().map_err(|e| anyhow::anyhow!("reset: {e}"))?;
@@ -475,7 +516,7 @@ fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
                     }
                 }
                 let ts = storage.newest();
-                if let Ok(mut slot) = done_signal.0.lock() {
+                if let Ok(mut slot) = done_signal.outcome.lock() {
                     *slot = None;
                 }
                 {
@@ -491,12 +532,12 @@ fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
                 // Wait for real F_FULLFSYNC durability before counting rows or starting next wave.
                 let res = {
                     let mut slot = done_signal
-                        .0
+                        .outcome
                         .lock()
                         .map_err(|_| anyhow::anyhow!("done signal poisoned"))?;
                     while slot.is_none() {
                         slot = done_signal
-                            .1
+                            .cv
                             .wait(slot)
                             .map_err(|_| anyhow::anyhow!("done wait poisoned"))?;
                     }
@@ -522,8 +563,8 @@ fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
 
     barrier.wait();
     let began = Instant::now();
-    std::thread::sleep(Duration::from_secs(opts.seconds));
-    stop.store(true, Ordering::Release);
+    stop.wait_until(began + Duration::from_secs(opts.seconds));
+    stop.stop();
     for h in handles {
         h.join()
             .map_err(|_| anyhow::anyhow!("writer thread panicked"))??;

@@ -1413,12 +1413,14 @@ impl Switch {
 
         let key8 = rowid_key(rowid);
         let read_res = vt.read_value_fast(
-            &self.db.v.pool,
-            &mut cache.descender,
-            &self.db.v.clock,
-            &snap,
+            super::version::FastReadCtx {
+                pool: &self.db.v.pool,
+                descender: &mut cache.descender,
+                clock: &self.db.v.clock,
+                snap: &snap,
+                scratch: &mut cache.scratch,
+            },
             &key8,
-            &mut cache.scratch,
             |val_bytes| {
                 if overflow::continues(&key8, val_bytes) {
                     return Ok(false);
@@ -3052,7 +3054,7 @@ mod tests {
         c.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)")
             .unwrap();
         for i in 1..=60 {
-            c.execute(&format!("INSERT INTO a VALUES ({i}, {i})"))
+            c.execute(format!("INSERT INTO a VALUES ({i}, {i})"))
                 .unwrap();
         }
         assert_eq!(
@@ -3090,7 +3092,7 @@ mod tests {
             .unwrap();
         c.execute("CREATE UNIQUE INDEX ud ON d(u DESC)").unwrap();
         for i in 1..=20 {
-            c.execute(&format!("INSERT INTO d VALUES ({i}, {i})"))
+            c.execute(format!("INSERT INTO d VALUES ({i}, {i})"))
                 .unwrap();
         }
         assert_eq!(
@@ -3130,7 +3132,7 @@ mod tests {
         c.execute("CREATE TABLE nl (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)")
             .unwrap();
         for i in 1..=5 {
-            c.execute(&format!("INSERT INTO nl VALUES ({i}, NULL)"))
+            c.execute(format!("INSERT INTO nl VALUES ({i}, NULL)"))
                 .unwrap();
         }
         let null_ids = c

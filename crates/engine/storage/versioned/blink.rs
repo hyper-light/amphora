@@ -367,13 +367,9 @@ fn inner_step(
     let optimistic = {
         let (key_buf, _) = d.scratch_mut();
         if byte_order {
-            pool.try_read_optimistic(page, |snap| {
-                optimistic_inner_step_bytes(snap, key, key_buf)
-            })?
+            pool.try_read_optimistic(page, |snap| optimistic_inner_step_bytes(snap, key, key_buf))?
         } else {
-            pool.try_read_optimistic(page, |snap| {
-                optimistic_inner_step(snap, key, cmp, key_buf)
-            })?
+            pool.try_read_optimistic(page, |snap| optimistic_inner_step(snap, key, cmp, key_buf))?
         }
     };
     if let Some((step, _)) = optimistic {
@@ -828,19 +824,31 @@ fn direct_search_leaf(
     Ok(Err(lo))
 }
 
+/// Input descriptor for [`direct_insert_leaf`].
+struct DirectLeafInsert<'a> {
+    hdr: &'a PageHeader,
+    ins_idx: usize,
+    key: &'a [u8],
+    value: &'a [u8],
+    flags: page::Flags,
+}
+
 /// Inserts a new leaf cell directly into `w` without a 4 KiB shadow copy-in/copy-out whenever
 /// contiguous free space `[floor..content)` holds the cell and new slot. Returns `Ok(false)` when
 /// compaction or splitting is required so the caller falls back cleanly to `w.materialize()`.
 fn direct_insert_leaf(
     w: &mut DirectPageWrite<'_>,
-    hdr: &PageHeader,
-    ins_idx: usize,
-    key: &[u8],
-    value: &[u8],
-    flags: page::Flags,
+    ins: DirectLeafInsert<'_>,
     key_buf: &mut [u8; page::MAX_CELL],
     val_buf: &mut [u8; page::MAX_CELL],
 ) -> Result<bool> {
+    let DirectLeafInsert {
+        hdr,
+        ins_idx,
+        key,
+        value,
+        flags,
+    } = ins;
     if ins_idx > hdr.count || key.len() > usize::from(KEY_LEN_MASK) {
         return Ok(false);
     }
@@ -1360,7 +1368,16 @@ impl Tree {
                 }
                 (Change::Put(value, flags), Err(ins_idx)) => {
                     if direct_insert_leaf(
-                        &mut w, &hdr, ins_idx, key, &value, flags, key_buf, val_buf,
+                        &mut w,
+                        DirectLeafInsert {
+                            hdr: &hdr,
+                            ins_idx,
+                            key,
+                            value: &value,
+                            flags,
+                        },
+                        key_buf,
+                        val_buf,
                     )? {
                         (None, false)
                     } else {
