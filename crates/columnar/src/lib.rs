@@ -12,13 +12,15 @@
 //! ([`cascade`]), so neither its size nor the depth is a constant.
 //!
 //! The codecs differ in their schemes and their bit-packing ([`pack`]):
-//! - [`Codec::BtrBlocks`]: one value, run lengths, dictionary, decimal for doubles, and frame of
-//!   reference with horizontal bit-packing.
-//! - [`Codec::FastLanes`]: one value, dictionary, decimal for doubles, DELTA, and frame of
-//!   reference packed in FastLanes' interleaved 1,024-value layout.
+//! - [`Codec::BtrBlocks`]: one value, run lengths, dictionary, decimal for doubles, [`fsst`] for
+//!   strings, and frame of reference with horizontal bit-packing.
+//! - [`Codec::FastLanes`]: one value, dictionary, decimal for doubles, [`fsst`] for strings,
+//!   DELTA, and frame of reference packed in FastLanes' interleaved 1,024-value layout with
+//!   zero-allocation unpackers and fused compressed predicate filters.
 //!
 //! Nulls are a bitmap beside the values; a null's slot carries the value before it, so it costs
 //! nothing in runs, dictionaries or packing.
+#![deny(unsafe_code)]
 #![cfg_attr(
     test,
     allow(
@@ -32,6 +34,7 @@
 )]
 
 pub mod cascade;
+pub mod fsst;
 pub mod pack;
 
 use std::fmt;

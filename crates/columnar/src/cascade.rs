@@ -7,6 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
+use crate::fsst::SymbolTable;
 use crate::pack::{self, GROUP, Layout, Packed, width_of};
 use crate::{Codec, CodecError, Strings, Values};
 
@@ -28,6 +29,8 @@ pub enum Scheme {
     /// Doubles as decimal digits and a power of ten, two parts, with the values that aren't
     /// patched in whole (BtrBlocks' pseudodecimal; FastLanes' group pairs it with ALP).
     Decimal,
+    /// FSST fast symbol-table string compression (Boncz et al., PVLDB 2020).
+    Fsst,
 }
 
 impl Scheme {
@@ -40,6 +43,7 @@ impl Scheme {
             Scheme::Rle => 16,
             Scheme::Dict => 32,
             Scheme::Decimal => 64,
+            Scheme::Fsst => 128,
         }
     }
 }
@@ -52,7 +56,7 @@ fn candidates(codec: Codec, kind: Kind) -> &'static [Scheme] {
         (Codec::BtrBlocks, Kind::Double) => &[Raw, One, Rle, Dict, Decimal],
         (Codec::FastLanes, Kind::Int) => &[Raw, One, Packed, Delta, Dict],
         (Codec::FastLanes, Kind::Double) => &[Raw, One, Dict, Decimal],
-        (_, Kind::Str) => &[Raw, One, Dict],
+        (_, Kind::Str) => &[Raw, One, Dict, Fsst],
     }
 }
 
@@ -123,6 +127,11 @@ pub enum Node {
         dict: usize,
         codes: usize,
     },
+    StrFsst {
+        table: Box<SymbolTable>,
+        bytes: Vec<u8>,
+        lengths: usize,
+    },
 }
 
 /// An encoded column's nodes; the first is the column.
@@ -179,6 +188,9 @@ impl Tree {
                     .saturating_add(LEN_BYTES),
                 Node::StrRaw { bytes, .. } => bytes.len(),
                 Node::StrOne { value, .. } => value.len().saturating_add(LEN_BYTES),
+                Node::StrFsst { table, bytes, .. } => {
+                    bytes.len().saturating_add(table.encoded_bytes())
+                }
             };
             sum.saturating_add(own).saturating_add(TAG_BYTES)
         })
@@ -418,6 +430,14 @@ fn decode_node(at: usize, node: &Node, done: &mut [Option<Data>]) -> Result<Data
             }
             Data::Str(s)
         }
+        Node::StrFsst {
+            table,
+            bytes,
+            lengths,
+        } => {
+            let lengths = take_int(done, at, *lengths)?;
+            Data::Str(table.decompress_strings(bytes, &lengths)?)
+        }
     })
 }
 
@@ -609,6 +629,34 @@ fn encode_part(
             let dict = part(nodes, queue, Data::Str(dict), used);
             let codes = part(nodes, queue, Data::Int(codes), used);
             Node::StrDict { dict, codes }
+        }
+        (Data::Str(s), Scheme::Fsst) => {
+            let slices: Vec<&[u8]> = s
+                .iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or(CodecError::Invalid("string offsets do not cut their bytes"))?;
+            let table = SymbolTable::train(&slices);
+            let (comp_bytes, comp_lengths) = table.compress_all(&s)?;
+            if table.symbol_count() > 0
+                && comp_bytes.len().saturating_add(table.encoded_bytes()) < s.bytes.len()
+            {
+                let lengths = part(nodes, queue, Data::Int(comp_lengths), used);
+                Node::StrFsst {
+                    table: Box::new(table),
+                    bytes: comp_bytes,
+                    lengths,
+                }
+            } else {
+                let lengths = s.offsets.windows(2).map(|w| match w {
+                    [a, b] => b.saturating_sub(*a) as u64,
+                    _ => 0,
+                });
+                let lengths = part(nodes, queue, Data::Int(lengths.collect()), used);
+                Node::StrRaw {
+                    bytes: s.bytes,
+                    lengths,
+                }
+            }
         }
         (Data::Str(s), _) => {
             let lengths = s.offsets.windows(2).map(|w| match w {
@@ -833,7 +881,7 @@ fn estimate(data: &Data, ranges: &[Range<usize>], n: usize, scheme: Scheme) -> O
                     let dn = d.len();
                     Some(((dn as f64) * span_bits(d.into_iter()) + nf * code_bits(dn)) / nf)
                 }
-                Scheme::Decimal => None,
+                Scheme::Decimal | Scheme::Fsst => None,
             }
         }
         Data::Dbl(v) => {
@@ -887,7 +935,7 @@ fn estimate(data: &Data, ranges: &[Range<usize>], n: usize, scheme: Scheme) -> O
                     let patch_bits = (patches as f64) * ((LEN_BYTES + 8) as f64) * 8.0 / nf;
                     Some(span_bits(digits.into_iter()) + span_bits(exps.into_iter()) + patch_bits)
                 }
-                Scheme::Packed | Scheme::Delta => None,
+                Scheme::Packed | Scheme::Delta | Scheme::Fsst => None,
             }
         }
         Data::Str(s) => {
@@ -921,6 +969,44 @@ fn estimate(data: &Data, ranges: &[Range<usize>], n: usize, scheme: Scheme) -> O
                             + nf * code_bits(dn))
                             / nf,
                     )
+                }
+                Scheme::Fsst => {
+                    let sample: Vec<&[u8]> = entries().collect();
+                    let whole = n >= s.len();
+                    let (table, eval_set): (SymbolTable, Vec<&[u8]>) =
+                        if !whole && sample.len() >= 2 {
+                            let mut train_set = Vec::with_capacity(sample.len().div_ceil(2));
+                            let mut eval_set = Vec::with_capacity(sample.len().wrapping_shr(1));
+                            for (i, &entry) in sample.iter().enumerate() {
+                                if i & 1 == 0 {
+                                    train_set.push(entry);
+                                } else {
+                                    eval_set.push(entry);
+                                }
+                            }
+                            (SymbolTable::train(&train_set), eval_set)
+                        } else {
+                            (SymbolTable::train(&sample), sample)
+                        };
+                    if table.symbol_count() == 0 || eval_set.is_empty() {
+                        return None;
+                    }
+                    let compressor = table.compressor();
+                    let mut scratch = Vec::new();
+                    let mut comp_bytes = 0usize;
+                    let mut max_comp_len = 0u64;
+                    for entry in &eval_set {
+                        scratch.clear();
+                        let written = compressor.compress_into(entry, &mut scratch);
+                        comp_bytes = comp_bytes.saturating_add(written);
+                        max_comp_len = max_comp_len.max(written as u64);
+                    }
+                    let eval_n = eval_set.len() as f64;
+                    let total_rows = s.len().max(1) as f64;
+                    let table_bits = (table.encoded_bytes() as f64) * 8.0 / total_rows;
+                    let payload_bits =
+                        ((comp_bytes as f64) * 8.0 + eval_n * bits(max_comp_len)) / eval_n;
+                    Some(payload_bits + table_bits)
                 }
                 _ => None,
             }
