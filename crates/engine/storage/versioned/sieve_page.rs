@@ -15,10 +15,13 @@
 //! place ([`EvictionRing::switch_policy`]).
 //!
 //! A scan examines at most twice as many frames as are resident: the first pass follows the
-//! policy, the second takes the first frame no one pins whatever its history. A dirty victim is
-//! not evicted: the scan names it ([`EvictDecision::KickDirtyWriteback`]) for the caller to write
-//! back, pinned until clean. A pool whose every frame stays pinned through both passes is refused
-//! with [`LimboError::Busy`]; the scan never spins.
+//! policy, the second takes a frame no one pins whatever its history (`SIEVE` the first its hand
+//! reaches, `S3-FIFO` the one hit least). `S3-FIFO` looks at each frame of its small FIFO at most
+//! once a scan. A dirty victim is not evicted: the scan names it
+//! ([`EvictDecision::KickDirtyWriteback`]) for the caller to write back, pinned until clean;
+//! `S3-FIFO` names the first one its first pass passed over only when that pass found no clean
+//! victim. A pool whose every frame stays pinned through both passes is refused with
+//! [`LimboError::Busy`]; the scan never spins.
 //!
 //! Page. A LeanStore B-link page (Alhomssi, Haubenschild and Leis, "The Evolution of LeanStore",
 //! BTW 2023), kinds `3` (leaf) and `4` (inner) beside [`super::page`]'s `1` and `2`: the page's
@@ -77,12 +80,13 @@ pub struct FrameMeta {
 }
 
 impl FrameMeta {
+    /// A frame holding no page: claimed, so it refuses pins until a page is admitted into it.
     fn empty() -> Self {
         Self {
             visited: AtomicBool::new(false),
             freq: AtomicU8::new(0),
             dirty: AtomicBool::new(false),
-            pins: AtomicU32::new(0),
+            pins: AtomicU32::new(CLAIMED),
         }
     }
 
@@ -118,6 +122,13 @@ pub struct FramePin<'f> {
     meta: &'f FrameMeta,
 }
 
+impl FramePin<'_> {
+    /// Marks the pinned frame's page changed since it was last written.
+    pub fn mark_dirty(&self) {
+        self.meta.dirty.store(true, Ordering::Release);
+    }
+}
+
 impl Drop for FramePin<'_> {
     fn drop(&mut self) {
         self.meta.pins.fetch_sub(1, Ordering::Release);
@@ -130,7 +141,8 @@ pub struct FrameTable {
 }
 
 impl FrameTable {
-    /// `frame_count` frames, none visited, dirty or pinned; refused for zero frames.
+    /// `frame_count` frames, none visited or dirty, each refusing pins until a page is admitted
+    /// into it; refused for zero frames.
     pub fn new(frame_count: u32) -> Result<Self> {
         if frame_count == 0 {
             return Err(LimboError::InvalidArgument(
@@ -165,21 +177,25 @@ impl FrameTable {
         Ok(())
     }
 
-    /// Pins `frame`; refused with [`LimboError::Busy`] while a scan holds it for eviction.
+    /// Pins `frame`; refused with [`LimboError::Busy`], the pin word unwritten, while the frame
+    /// holds no page or a scan holds it for eviction, or when it already holds [`MAX_PINS`]. The
+    /// exchange is retried only after another pin, unpin or claim changed the word in between.
     pub fn pin(&self, frame: u32) -> Result<FramePin<'_>> {
         let meta = self.meta(frame)?;
-        let before = meta.pins.fetch_add(1, Ordering::AcqRel);
-        if before & CLAIMED != 0 || before & MAX_PINS == MAX_PINS {
-            meta.pins.fetch_sub(1, Ordering::AcqRel);
-            return Err(LimboError::Busy);
+        let mut cur = meta.pins.load(Ordering::Acquire);
+        loop {
+            if cur & CLAIMED != 0 || cur == MAX_PINS {
+                return Err(LimboError::Busy);
+            }
+            let next = cur.checked_add(1).ok_or(LimboError::Busy)?;
+            match meta
+                .pins
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Ok(FramePin { meta }),
+                Err(seen) => cur = seen,
+            }
         }
-        Ok(FramePin { meta })
-    }
-
-    /// Marks `frame`'s page changed since it was last written, by a writer holding a pin.
-    pub fn mark_dirty(&self, frame: u32) -> Result<()> {
-        self.meta(frame)?.dirty.store(true, Ordering::Release);
-        Ok(())
     }
 
     /// Marks `frame`'s page written back.
@@ -489,7 +505,11 @@ impl EvictionRing {
 
     /// Switches the policy in place, keeping every resident frame: `SIEVE`'s queue becomes the
     /// main FIFO in the same order, and `S3-FIFO`'s main then small FIFOs become `SIEVE`'s queue.
-    pub fn switch_policy(&mut self, policy: EvictionPolicy) -> Result<()> {
+    /// Each frame's history is carried into the new policy's terms and the old policy's state
+    /// cleared: `SIEVE` never lowers a frequency and `S3-FIFO` never clears a visited bit, so
+    /// either left as it was would count hits the hand already passed.
+    pub fn switch_policy(&mut self, frames: &FrameTable, policy: EvictionPolicy) -> Result<()> {
+        self.check(frames)?;
         let moves: &[(Queue, Queue)] = match (self.policy, policy) {
             (EvictionPolicy::Sieve, EvictionPolicy::Sieve)
             | (EvictionPolicy::S3Fifo, EvictionPolicy::S3Fifo) => return Ok(()),
@@ -507,6 +527,21 @@ impl EvictionRing {
                     .ok_or_else(|| ring_broken("a queue counted more frames than it links"))?;
                 self.requeue(from, to, tail)?;
                 left = left.saturating_sub(1);
+            }
+        }
+        for (link, meta) in self.links.iter().zip(frames.frames.iter()) {
+            if link.queue == Queue::Free {
+                continue;
+            }
+            match policy {
+                EvictionPolicy::Sieve => {
+                    let hit = meta.freq.swap(0, Ordering::Relaxed) > 0;
+                    meta.visited.store(hit, Ordering::Relaxed);
+                }
+                EvictionPolicy::S3Fifo => {
+                    let hit = meta.visited.swap(false, Ordering::Relaxed);
+                    meta.freq.store(u8::from(hit), Ordering::Relaxed);
+                }
             }
         }
         self.hand = None;
@@ -581,10 +616,18 @@ impl EvictionRing {
         Err(LimboError::Busy)
     }
 
+    /// The first pass follows `S3-FIFO` for at most as many steps as there are resident frames,
+    /// looking at each frame of the small FIFO at most once; a frame it cannot take (pinned,
+    /// dirty, or pinned in a race with the claim) goes to its queue's head. It names the first
+    /// dirty victim only when it found no clean one; failing both, the second pass takes the
+    /// coldest frame no one pins.
     fn evict_s3fifo(&mut self, frames: &FrameTable, steps: &mut u64) -> Result<EvictDecision> {
         let resident = u64::from(self.small.len.saturating_add(self.main.len));
+        let mut small_looks = self.small.len;
+        let mut first_dirty = None;
         while *steps < resident {
-            let from_small = self.small.len >= self.small_target || self.main.len == 0;
+            let from_small =
+                small_looks > 0 && (self.small.len >= self.small_target || self.main.len == 0);
             let queue = if from_small {
                 Queue::Small
             } else {
@@ -594,6 +637,9 @@ impl EvictionRing {
                 break;
             };
             *steps = steps.saturating_add(1);
+            if from_small {
+                small_looks = small_looks.saturating_sub(1);
+            }
             let meta = frames.meta(frame)?;
             if meta.pinned() {
                 self.requeue(queue, queue, frame)?;
@@ -609,59 +655,91 @@ impl EvictionRing {
                 self.requeue(queue, Queue::Main, frame)?;
                 continue;
             }
-            if let Some(decision) = self.take(frames, queue, frame, true)? {
-                return Ok(decision);
+            match self.take(frames, queue, frame)? {
+                Taken::Evicted => return Ok(EvictDecision::Evict { frame_idx: frame }),
+                Taken::Dirty => {
+                    first_dirty.get_or_insert(frame);
+                    self.requeue(queue, queue, frame)?;
+                }
+                Taken::Pinned => self.requeue(queue, queue, frame)?,
             }
         }
-        for queue in [Queue::Small, Queue::Main] {
-            let mut cursor = self.fifo(queue)?.tail;
-            while let Some(frame) = cursor {
-                if *steps >= resident.saturating_mul(2) {
-                    return Err(LimboError::Busy);
-                }
-                *steps = steps.saturating_add(1);
-                cursor = self.link(frame)?.newer;
-                if frames.meta(frame)?.pinned() {
-                    continue;
-                }
-                if let Some(decision) = self.take(frames, queue, frame, false)? {
-                    return Ok(decision);
-                }
-            }
+        if let Some(frame_idx) = first_dirty {
+            return Ok(EvictDecision::KickDirtyWriteback { frame_idx });
         }
-        Err(LimboError::Busy)
+        self.evict_coldest(frames, steps, resident)
     }
 
-    /// Evicts `frame` from `queue` when it can be claimed, or names it dirty; `None` when a pin
-    /// raced the claim. `rotate` moves a frame not taken to its queue's head.
-    fn take(
+    /// The second pass: of the frames no one pins, the first with the fewest hits from the small
+    /// FIFO's tail through the main FIFO's head, in at most `resident` steps.
+    fn evict_coldest(
         &mut self,
         frames: &FrameTable,
-        queue: Queue,
-        frame: u32,
-        rotate: bool,
-    ) -> Result<Option<EvictDecision>> {
+        steps: &mut u64,
+        resident: u64,
+    ) -> Result<EvictDecision> {
+        let mut coldest: Option<(u8, Queue, u32)> = None;
+        let mut looked = 0u64;
+        'scan: for queue in [Queue::Small, Queue::Main] {
+            let mut cursor = self.fifo(queue)?.tail;
+            while let Some(frame) = cursor {
+                if looked >= resident {
+                    break 'scan;
+                }
+                looked = looked.saturating_add(1);
+                *steps = steps.saturating_add(1);
+                cursor = self.link(frame)?.newer;
+                let meta = frames.meta(frame)?;
+                if meta.pinned() {
+                    continue;
+                }
+                let freq = meta.freq.load(Ordering::Relaxed);
+                if coldest.is_none_or(|(least, _, _)| freq < least) {
+                    coldest = Some((freq, queue, frame));
+                    if freq == 0 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        let Some((_, queue, frame)) = coldest else {
+            return Err(LimboError::Busy);
+        };
+        match self.take(frames, queue, frame)? {
+            Taken::Evicted => Ok(EvictDecision::Evict { frame_idx: frame }),
+            Taken::Dirty => Ok(EvictDecision::KickDirtyWriteback { frame_idx: frame }),
+            Taken::Pinned => Err(LimboError::Busy),
+        }
+    }
+
+    /// Claims `frame` and takes it out of `queue`, remembering a small-FIFO page in the ghost;
+    /// a frame not taken stays where it is.
+    fn take(&mut self, frames: &FrameTable, queue: Queue, frame: u32) -> Result<Taken> {
         let meta = frames.meta(frame)?;
         if !meta.try_claim() {
-            if rotate {
-                self.requeue(queue, queue, frame)?;
-            }
-            return Ok(None);
+            return Ok(Taken::Pinned);
         }
         if meta.dirty.load(Ordering::Acquire) {
             meta.release_claim();
-            if rotate {
-                self.requeue(queue, queue, frame)?;
-            }
-            return Ok(Some(EvictDecision::KickDirtyWriteback { frame_idx: frame }));
+            return Ok(Taken::Dirty);
         }
         let page = self.link(frame)?.page;
         self.unlink(frame)?;
         if queue == Queue::Small {
             self.ghost.remember(page);
         }
-        Ok(Some(EvictDecision::Evict { frame_idx: frame }))
+        Ok(Taken::Evicted)
     }
+}
+
+/// What became of a frame a scan tried to take.
+enum Taken {
+    /// Claimed and out of its queue.
+    Evicted,
+    /// Dirty: claimed and let go, still queued.
+    Dirty,
+    /// A pin raced the claim.
+    Pinned,
 }
 
 /// The page kind byte of a LeanStore leaf.
@@ -766,12 +844,16 @@ const OFF_HINTS: usize = offset_of!(LeanPageHeader, hints);
 /// a cell at most `x - prefix_len` bytes plus its slot and lengths (`c`), each half fits when
 /// `(USABLE + c) / 2 + c + 2x <= USABLE`, that is `3c + 4x <= USABLE`, so
 /// `x <= (USABLE + 3 prefix_len - 3 (slot + lengths)) / 7`.
-pub fn lean_max_inline_cell(prefix_len: usize) -> usize {
+pub const fn lean_max_inline_cell(prefix_len: usize) -> usize {
     USABLE
         .saturating_add(prefix_len.saturating_mul(3))
         .saturating_sub(SPLIT_OVERHEAD)
         / 7
 }
+
+/// The longest key any page takes, whatever its prefix: a key a split posts as a separator must
+/// fit, with its 8-byte child, a fenceless inner page, whose prefix is empty.
+pub const LEAN_MAX_KEY: usize = lean_max_inline_cell(0).saturating_sub(size_of::<u64>());
 
 /// A cell's flags, opaque to the page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -838,7 +920,8 @@ pub enum Collation {
     /// UTF-8 text in code point order, which is UTF-8's byte order (RFC 3629 §1; PostgreSQL's
     /// `C` collation); keys that are not UTF-8 are refused.
     Utf8,
-    /// ASCII letters folded to lower case, then bytes (SQLite `NOCASE`).
+    /// ASCII letters folded to lower case, then bytes, a NUL both keys hold at one place ending
+    /// the comparison there, then lengths (SQLite `NOCASE`, `sqlite3StrNICmp`).
     NoCase,
     /// Trailing spaces ignored, then bytes (SQLite `RTRIM`).
     Rtrim,
@@ -880,10 +963,7 @@ impl KeyOrder {
     pub fn compare(&self, a: &[u8], b: &[u8]) -> KeyOrdering {
         let ascending = match self.collation {
             Collation::Binary | Collation::Utf8 => a.cmp(b),
-            Collation::NoCase => a
-                .iter()
-                .map(u8::to_ascii_lowercase)
-                .cmp(b.iter().map(u8::to_ascii_lowercase)),
+            Collation::NoCase => nocase(a, b),
             Collation::Rtrim => trim_spaces(a).cmp(trim_spaces(b)),
         };
         self.direct(ascending)
@@ -921,6 +1001,20 @@ impl KeyOrder {
     }
 }
 
+/// `translate/collate.rs`'s `nocase_cmp` over bytes, so a page orders keys as SQL compares them.
+fn nocase(a: &[u8], b: &[u8]) -> KeyOrdering {
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+        if x != y {
+            return x.cmp(&y);
+        }
+        if x == 0 {
+            break;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 fn trim_spaces(key: &[u8]) -> &[u8] {
     let end = key
         .iter()
@@ -951,6 +1045,15 @@ impl LeanKind {
             LEAN_LEAF => Ok(LeanKind::Leaf),
             LEAN_INNER => Ok(LeanKind::Inner),
             _ => Err(corrupt("a kind that is not a LeanStore page")),
+        }
+    }
+
+    /// Whether a page of this kind may sit at `level` with `first_child`: a leaf at level 0
+    /// without a child, an inner page above it.
+    const fn holds(self, level: u8, first_child: u64) -> bool {
+        match self {
+            LeanKind::Leaf => level == 0 && first_child == 0,
+            LeanKind::Inner => level > 0,
         }
     }
 }
@@ -1035,6 +1138,48 @@ fn head_of(suffix: &[u8]) -> u32 {
     u32::from_be_bytes(head)
 }
 
+/// A fence's bytes after the page's prefix, which every key on the page shares with it: a key
+/// compares with the fence as its own bytes after the prefix compare with these.
+fn after_prefix(fence: Option<&[u8]>, prefix_len: usize) -> Result<Option<&[u8]>> {
+    fence
+        .map(|f| {
+            f.get(prefix_len..)
+                .ok_or_else(|| corrupt("a fence shorter than the prefix"))
+        })
+        .transpose()
+}
+
+/// The bits in one word of an [`Occupancy`].
+const WORD_BITS: usize = 64;
+
+/// The bytes of a page claimed by fences and cells so far, one bit each, on the stack.
+struct Occupancy([u64; PAGE_SIZE / WORD_BITS]);
+
+impl Default for Occupancy {
+    fn default() -> Self {
+        Self([0; PAGE_SIZE / WORD_BITS])
+    }
+}
+
+impl Occupancy {
+    /// Claims bytes `start..end`, refused as corrupt when another fence or cell holds one.
+    fn claim(&mut self, start: usize, end: usize) -> Result<()> {
+        for byte in start..end {
+            let word = self
+                .0
+                .get_mut(byte / WORD_BITS)
+                .ok_or_else(|| corrupt("a cell past the page"))?;
+            let shift = u32::try_from(byte % WORD_BITS).map_err(|_| LimboError::IntegerOverflow)?;
+            let bit = 1u64.checked_shl(shift).ok_or(LimboError::IntegerOverflow)?;
+            if *word & bit != 0 {
+                return Err(corrupt("cells or fences that overlap"));
+            }
+            *word |= bit;
+        }
+        Ok(())
+    }
+}
+
 /// A LeanStore B-link page: its bytes and the order its keys are kept in.
 #[derive(Clone)]
 pub struct LeanPage {
@@ -1054,7 +1199,9 @@ enum Probe<'k> {
 
 impl LeanPage {
     /// An empty page of `kind` at `level` covering keys from `lower` (inclusive, the least key
-    /// when `None`) up to `upper` (exclusive, past the greatest when `None`).
+    /// when `None`) up to `upper` (exclusive, past the greatest when `None`); refused for a leaf
+    /// above level 0 or with a first child, an inner page at level 0, or a fence longer than
+    /// [`LEAN_MAX_KEY`].
     pub fn new(
         kind: LeanKind,
         level: u8,
@@ -1063,6 +1210,11 @@ impl LeanPage {
         first_child: u64,
         order: KeyOrder,
     ) -> Result<Self> {
+        if !kind.holds(level, first_child) {
+            return Err(LimboError::InvalidArgument(format!(
+                "lean page: a {kind:?} page at level {level} with first child {first_child}"
+            )));
+        }
         if let (Some(lower), Some(upper)) = (lower, upper) {
             if order.compare(lower, upper) != KeyOrdering::Less {
                 return Err(LimboError::InvalidArgument(
@@ -1076,7 +1228,7 @@ impl LeanPage {
         };
         for fence in [lower, upper].into_iter().flatten() {
             order.accepts(fence)?;
-            if fence.len() > lean_max_inline_cell(prefix) {
+            if fence.len() > LEAN_MAX_KEY {
                 return Err(LimboError::TooBig);
             }
         }
@@ -1123,8 +1275,9 @@ impl LeanPage {
         Ok(page)
     }
 
-    /// Reads a page from `bytes`, refused as corrupt unless it is a LeanStore page written under
-    /// `order` whose header, slots and fences lie inside it.
+    /// Reads a page from `bytes`, refused as corrupt unless it is exactly a page this code writes
+    /// under `order`: its header, fences, slots and cells checked once here, so every read after
+    /// trusts them.
     pub fn from_bytes(bytes: &[u8], order: KeyOrder) -> Result<Self> {
         let bytes: [u8; PAGE_SIZE] = bytes
             .try_into()
@@ -1133,29 +1286,173 @@ impl LeanPage {
             bytes: Box::new(bytes),
             order,
         };
-        let header = page.header()?;
-        LeanKind::parse(header.kind)?;
+        page.validate()?;
+        Ok(page)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let header = self.header()?;
+        let kind = LeanKind::parse(header.kind)?;
         if header.flags & !PageFlags::ALL != 0 {
             return Err(corrupt("a header flag no version knows"));
         }
-        if header.flags & PageFlags::ORDER_MASK != order.code() {
+        if header.flags & PageFlags::ORDER_MASK != self.order.code() {
             return Err(corrupt("a page written under another key order"));
         }
+        if header.reserved != 0 {
+            return Err(corrupt("reserved header bytes set"));
+        }
+        if !kind.holds(header.level, header.first_child) {
+            return Err(corrupt("a kind, level and first child no page has"));
+        }
         let data_start = usize::from(header.data_start);
-        if page.slots_end()? > data_start || data_start > PAGE_SIZE {
+        let slots_end = self.slots_end()?;
+        if slots_end > data_start || data_start > PAGE_SIZE {
             return Err(corrupt("slots past the cells"));
         }
-        let lower = page.lower_fence()?;
-        let upper = page.upper_fence()?;
-        let prefix = usize::from(header.prefix_len);
+        let mut used = Occupancy::default();
+        let lower = self.checked_fence(
+            &header,
+            PageFlags::HAS_LOWER,
+            (header.lower_fence_off, header.lower_fence_len),
+            &mut used,
+        )?;
+        let upper = self.checked_fence(
+            &header,
+            PageFlags::HAS_UPPER,
+            (header.upper_fence_off, header.upper_fence_len),
+            &mut used,
+        )?;
+        if let (Some(lower), Some(upper)) = (lower, upper) {
+            if self.order.compare(lower, upper) != KeyOrdering::Less {
+                return Err(corrupt("a lower fence not below its upper fence"));
+            }
+        }
+        let prefix_len = usize::from(header.prefix_len);
         let expected = match (lower, upper) {
-            (Some(lower), Some(upper)) if order.bytewise() => lcp(lower, upper),
+            (Some(lower), Some(upper)) if self.order.bytewise() => lcp(lower, upper),
             _ => 0,
         };
-        if prefix != expected {
+        if prefix_len != expected {
             return Err(corrupt("a prefix that is not its fences' common prefix"));
         }
-        Ok(page)
+        let prefix = self.prefix()?;
+        let lower_rest = after_prefix(lower, prefix_len)?;
+        let upper_rest = after_prefix(upper, prefix_len)?;
+        let mut key = [0u8; PAGE_SIZE];
+        key.get_mut(..prefix_len)
+            .ok_or_else(|| corrupt("a prefix past the page"))?
+            .copy_from_slice(prefix);
+        let mut cells = 0usize;
+        let mut previous: Option<&[u8]> = None;
+        for i in 0..self.count()? {
+            let slot = self.slot_raw(i)?;
+            CellFlags::parse(slot.cell_flags)?;
+            let off = usize::from(slot.cell_off);
+            if off < data_start {
+                return Err(corrupt("a cell before the cells begin"));
+            }
+            let (suffix, value, len) = self.cell_at(slot.cell_off)?;
+            used.claim(
+                off,
+                off.checked_add(len).ok_or(LimboError::IntegerOverflow)?,
+            )?;
+            cells = cells.checked_add(len).ok_or(LimboError::IntegerOverflow)?;
+            if kind == LeanKind::Inner && value.len() != size_of::<u64>() {
+                return Err(corrupt("a child that is not eight bytes"));
+            }
+            let key_len = prefix_len
+                .checked_add(suffix.len())
+                .ok_or(LimboError::IntegerOverflow)?;
+            let logical = key_len
+                .checked_add(value.len())
+                .ok_or(LimboError::IntegerOverflow)?;
+            if key_len > LEAN_MAX_KEY || logical > lean_max_inline_cell(prefix_len) {
+                return Err(corrupt("a cell larger than a page takes"));
+            }
+            let head = if self.order.bytewise() {
+                head_of(suffix)
+            } else {
+                0
+            };
+            if slot.key_head != head {
+                return Err(corrupt("a key head that is not its key's"));
+            }
+            if self.order.collation == Collation::Utf8 {
+                key.get_mut(prefix_len..key_len)
+                    .ok_or_else(|| corrupt("a key past the page"))?
+                    .copy_from_slice(suffix);
+                let whole = key.get(..key_len).unwrap_or_default();
+                if std::str::from_utf8(whole).is_err() {
+                    return Err(corrupt("a key under a UTF-8 collation that is not UTF-8"));
+                }
+            }
+            let in_order = match (previous, lower_rest) {
+                (Some(previous), _) => self.order.compare(previous, suffix) == KeyOrdering::Less,
+                (None, Some(lower)) => self.order.compare(suffix, lower) != KeyOrdering::Less,
+                (None, None) => true,
+            };
+            if !in_order {
+                return Err(corrupt("keys out of order or below the lower fence"));
+            }
+            previous = Some(suffix);
+        }
+        if let (Some(last), Some(upper)) = (previous, upper_rest) {
+            if self.order.compare(last, upper) != KeyOrdering::Less {
+                return Err(corrupt("a key at or past the upper fence"));
+            }
+        }
+        let fences = [lower, upper]
+            .into_iter()
+            .flatten()
+            .try_fold(0usize, |sum, f| sum.checked_add(f.len()))
+            .ok_or(LimboError::IntegerOverflow)?;
+        let free = PAGE_SIZE
+            .checked_sub(slots_end)
+            .and_then(|n| n.checked_sub(fences))
+            .and_then(|n| n.checked_sub(cells))
+            .ok_or_else(|| corrupt("cells and fences larger than the page"))?;
+        if usize::from(header.free_bytes) != free {
+            return Err(corrupt("a free count that is not the page's"));
+        }
+        if header.hints != self.sampled_hints()? {
+            return Err(corrupt("hints that are not the slots' heads"));
+        }
+        Ok(())
+    }
+
+    /// A fence's bytes once its header fields are checked: an absent fence has offset and length
+    /// 0, a present one lies among the cells, its bytes claimed in `used`; under a UTF-8
+    /// collation it is UTF-8, and it is no longer than a key.
+    fn checked_fence(
+        &self,
+        header: &LeanPageHeader,
+        flag: u16,
+        (off, len): (u16, u16),
+        used: &mut Occupancy,
+    ) -> Result<Option<&[u8]>> {
+        if header.flags & flag == 0 {
+            if off != 0 || len != 0 {
+                return Err(corrupt("an absent fence with an offset or a length"));
+            }
+            return Ok(None);
+        }
+        let start = usize::from(off);
+        let end = start
+            .checked_add(usize::from(len))
+            .ok_or(LimboError::IntegerOverflow)?;
+        if start < usize::from(header.data_start) || end > PAGE_SIZE {
+            return Err(corrupt("a fence outside the cells"));
+        }
+        used.claim(start, end)?;
+        let fence = self
+            .bytes
+            .get(start..end)
+            .ok_or_else(|| corrupt("a fence past the page"))?;
+        if fence.len() > LEAN_MAX_KEY || self.order.accepts(fence).is_err() {
+            return Err(corrupt("a fence no page takes"));
+        }
+        Ok(Some(fence))
     }
 
     /// The page's bytes.
@@ -1515,8 +1812,13 @@ impl LeanPage {
         Ok(at.filter(|i| *i < count))
     }
 
-    /// An inner page's child for `key`.
+    /// An inner page's child for `key`; refused on a leaf, which has no children.
     pub fn route(&self, key: &[u8]) -> Result<u64> {
+        if self.kind()? == LeanKind::Leaf {
+            return Err(LimboError::InvalidArgument(
+                "lean page: a leaf routes to no child".to_string(),
+            ));
+        }
         match self.lookup(key, SeekOp::Le)? {
             Some(i) => self.child(i),
             None => self.first_child(),
@@ -1536,12 +1838,18 @@ impl LeanPage {
                 "lean page: a key outside the page's fences".to_string(),
             ));
         }
+        if self.kind()? == LeanKind::Inner && value.len() != size_of::<u64>() {
+            return Err(LimboError::InvalidArgument(format!(
+                "lean page: an inner page's child of {} bytes, not 8",
+                value.len()
+            )));
+        }
         let prefix = usize::from(self.get16(OFF_PREFIX)?);
         let logical = key
             .len()
             .checked_add(value.len())
             .ok_or(LimboError::IntegerOverflow)?;
-        if logical > lean_max_inline_cell(prefix) {
+        if key.len() > LEAN_MAX_KEY || logical > lean_max_inline_cell(prefix) {
             return Err(LimboError::TooBig);
         }
         Ok(())
@@ -1656,7 +1964,6 @@ impl LeanPage {
             OFF_FREE,
             to_u16(free.checked_sub(need).ok_or(LimboError::IntegerOverflow)?)?,
         )?;
-        self.rehint()?;
         Ok(Put::Done)
     }
 
@@ -1677,7 +1984,9 @@ impl LeanPage {
         })
     }
 
-    fn rehint(&mut self) -> Result<()> {
+    /// The hints the slots give: their heads at [`hint_position`]s, 0 under an order that does
+    /// not compare bytes.
+    fn sampled_hints(&self) -> Result<[u32; HINT_COUNT]> {
         let count = self.count()?;
         let mut hints = [0u32; HINT_COUNT];
         if count > 0 && self.order.bytewise() {
@@ -1685,6 +1994,13 @@ impl LeanPage {
                 *hint = self.slot(hint_position(i, count)?)?.key_head;
             }
         }
+        Ok(hints)
+    }
+
+    /// Rewrites the hints from the slots: once per operation that moves slots, after its last
+    /// cell.
+    fn rehint(&mut self) -> Result<()> {
+        let hints = self.sampled_hints()?;
         for (i, hint) in hints.iter().enumerate() {
             let at = i
                 .checked_mul(4)
@@ -1711,11 +2027,16 @@ impl LeanPage {
         let suffix = key
             .get(prefix..)
             .ok_or_else(|| corrupt("a key shorter than the page's prefix"))?;
-        self.place(at, [suffix, &[]], value, flags)
+        let put = self.place(at, [suffix, &[]], value, flags)?;
+        if put == Put::Done {
+            self.rehint()?;
+        }
+        Ok(put)
     }
 
-    /// Replaces `key`'s value and flags; refused when the key is not on the page, `Full` (the
-    /// page unchanged) without room.
+    /// Replaces the value and flags of the row `key` names, keeping the key as stored (under
+    /// `RTRIM` `key` may carry trailing spaces the stored key does not); refused when the key is
+    /// not on the page, `Full` (the page unchanged) without room.
     pub fn update(&mut self, key: &[u8], value: &[u8], flags: CellFlags) -> Result<Put> {
         self.check_key(key, value)?;
         let Ok(at) = self.search(key)? else {
@@ -1741,10 +2062,7 @@ impl LeanPage {
                 )
                 .map(|()| Put::Done);
         }
-        let new_len = CELL_HEADER
-            .checked_add(suffix.len())
-            .and_then(|n| n.checked_add(value.len()))
-            .ok_or(LimboError::IntegerOverflow)?;
+        let new_len = cell_bytes([suffix, &[]], value)?;
         let free = usize::from(self.get16(OFF_FREE)?);
         if new_len
             > free
@@ -1753,10 +2071,16 @@ impl LeanPage {
         {
             return Ok(Put::Full);
         }
+        let stored = suffix.to_vec();
         self.remove_at(at)?;
-        self.insert(key, value, flags)
+        if self.place(at, [&stored, &[]], value, flags)? == Put::Full {
+            return Err(corrupt("a cell that no longer fits the room it left"));
+        }
+        self.rehint()?;
+        Ok(Put::Done)
     }
 
+    /// Drops slot `at` and counts its cell's bytes free; the caller rewrites the hints.
     fn remove_at(&mut self, at: usize) -> Result<()> {
         let count = self.count()?;
         let slot = self.slot(at)?;
@@ -1773,14 +2097,17 @@ impl LeanPage {
             .and_then(|n| n.checked_add(SLOT_BYTES))
             .ok_or(LimboError::IntegerOverflow)?;
         self.set16(OFF_COUNT, to_u16(last)?)?;
-        self.set16(OFF_FREE, to_u16(free)?)?;
-        self.rehint()
+        self.set16(OFF_FREE, to_u16(free)?)
     }
 
     /// Removes `key`'s cell; whether it was on the page.
     pub fn remove(&mut self, key: &[u8]) -> Result<bool> {
         match self.search(key)? {
-            Ok(at) => self.remove_at(at).map(|()| true),
+            Ok(at) => {
+                self.remove_at(at)?;
+                self.rehint()?;
+                Ok(true)
+            }
             Err(_) => Ok(false),
         }
     }
@@ -1809,6 +2136,7 @@ impl LeanPage {
                 return Err(corrupt("cells that no longer fit their page"));
             }
         }
+        fresh.rehint()?;
         *self = fresh;
         Ok(())
     }
@@ -1919,7 +2247,7 @@ impl LeanPage {
         let prefix_len = usize::from(self.get16(OFF_PREFIX)?);
         let mut sizes = Vec::with_capacity(total);
         for j in 0..total {
-            sizes.push(match self.combined(j, new)? {
+            let cell = match self.combined(j, new)? {
                 Combined::Old(i) => self.cell_at(self.slot(i)?.cell_off)?.2,
                 Combined::New(cell) => {
                     let suffix = cell.key.len().saturating_sub(prefix_len);
@@ -1927,7 +2255,11 @@ impl LeanPage {
                         .checked_add(suffix)
                         .ok_or(LimboError::IntegerOverflow)?
                 }
-            });
+            };
+            sizes.push(
+                cell.checked_add(SLOT_BYTES)
+                    .ok_or(LimboError::IntegerOverflow)?,
+            );
         }
         let mid = split_point(&sizes)?;
         let header = self.header()?;
@@ -1984,6 +2316,8 @@ impl LeanPage {
                 return Err(corrupt("a split half that does not fit its page"));
             }
         }
+        left.rehint()?;
+        right.rehint()?;
         right.set_right_sibling(self.right_sibling()?)?;
         left.set_right_sibling(Some(right_no))?;
         *self = left;
@@ -2045,6 +2379,7 @@ impl LeanPage {
         if right.append_range(&mut merged, 0..right.count()?)? == Put::Full {
             return Ok(false);
         }
+        merged.rehint()?;
         merged.set_right_sibling(right.right_sibling()?)?;
         *self = merged;
         Ok(true)

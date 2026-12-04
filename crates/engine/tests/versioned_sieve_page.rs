@@ -20,7 +20,7 @@ use amphora_engine::storage::versioned::page::{self, PAGE_SIZE};
 use amphora_engine::storage::versioned::sieve_page::{
     lean_max_inline_cell, sieve_touch, CellFlags, Collation, EvictDecision, EvictionPolicy,
     EvictionRing, FrameTable, KeyOrder, KeySlot, LeanKind, LeanPage, LeanPageHeader, NewCell, Put,
-    SeekOp, HINT_COUNT, LEAN_INNER, LEAN_LEAF,
+    SeekOp, HINT_COUNT, LEAN_INNER, LEAN_LEAF, LEAN_MAX_KEY,
 };
 use amphora_engine::LimboError;
 use std::cmp::Ordering;
@@ -59,6 +59,8 @@ fn layout_is_exact_and_kinds_stay_apart_from_legacy_pages() {
     assert_eq!(size_of::<KeySlot>(), 8);
     assert_eq!(size_of::<LeanPageHeader>(), 104);
     assert_eq!((LEAN_LEAF, LEAN_INNER), (3, 4));
+    // (4096 - 104 - 3 * (8 + 4)) / 7 = 565 bytes inline, less an 8-byte child.
+    assert_eq!((lean_max_inline_cell(0), LEAN_MAX_KEY), (565, 557));
 
     let order = KeyOrder::ascending(Collation::Binary);
     let leaf = LeanPage::new(LeanKind::Leaf, 0, Some(b"a"), Some(b"b"), 0, order).unwrap();
@@ -196,8 +198,8 @@ fn pinned_pool_scan_is_bounded_and_kicks_the_first_dirty_victim() {
         assert_eq!(after.busy, 1);
         assert_eq!(ring.resident(), n);
 
+        pins[5].as_ref().unwrap().mark_dirty();
         pins[5] = None;
-        frames.mark_dirty(5).unwrap();
         let before = ring.stats();
         assert_eq!(
             ring.evict(&frames).unwrap(),
@@ -257,9 +259,9 @@ fn policy_switch_is_reversible_and_keeps_residents() {
     for f in 0..n {
         ring.admit(&frames, f, u64::from(f)).unwrap();
     }
-    ring.switch_policy(EvictionPolicy::Sieve).unwrap();
+    ring.switch_policy(&frames, EvictionPolicy::Sieve).unwrap();
     assert_eq!((ring.policy(), ring.resident()), (EvictionPolicy::Sieve, n));
-    ring.switch_policy(EvictionPolicy::S3Fifo).unwrap();
+    ring.switch_policy(&frames, EvictionPolicy::S3Fifo).unwrap();
     assert_eq!(
         (ring.policy(), ring.resident()),
         (EvictionPolicy::S3Fifo, n)
@@ -392,6 +394,162 @@ impl Pool {
     }
 }
 
+/// Ten frames whose first nine sit in the main FIFO, unvisited and clean, and whose last holds a
+/// fresh page in the small FIFO (of one): S3-FIFO promotes frames 0-8 (each hit once) and evicts
+/// frame 9 on the first scan, and a page the ghost does not know enters the small FIFO.
+fn small_one_main_nine() -> (FrameTable, EvictionRing) {
+    let frames = FrameTable::new(10).unwrap();
+    let mut ring = EvictionRing::new(EvictionPolicy::S3Fifo, 10).unwrap();
+    for f in 0..10 {
+        ring.admit(&frames, f, u64::from(f)).unwrap();
+    }
+    for f in 0..9 {
+        frames.touch(f).unwrap();
+    }
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 9 }
+    );
+    ring.admit(&frames, 9, 100).unwrap();
+    (frames, ring)
+}
+
+fn touch_times(frames: &FrameTable, frame: u32, times: u32) {
+    for _ in 0..times {
+        frames.touch(frame).unwrap();
+    }
+}
+
+/// §13.1 Risk #5, S3-FIFO: a dirty frame in the small FIFO is passed over for the clean frames of
+/// the main FIFO, in their FIFO order, and named for write-back only once no clean frame is left.
+#[test]
+fn s3fifo_passes_a_dirty_small_frame_for_clean_main_frames() {
+    let (frames, mut ring) = small_one_main_nine();
+    frames.pin(9).unwrap().mark_dirty();
+    for f in 0..9 {
+        assert_eq!(
+            ring.evict(&frames).unwrap(),
+            EvictDecision::Evict { frame_idx: f }
+        );
+    }
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::KickDirtyWriteback { frame_idx: 9 }
+    );
+    assert_eq!(ring.resident(), 1);
+}
+
+/// §13.1 Risk #5, S3-FIFO: a pinned frame in the small FIFO is looked at once per scan, not spun
+/// on until the scan's budget runs out, and the main FIFO then gives up its first frame not hit
+/// since the hand last passed, never a hot one before it.
+#[test]
+fn s3fifo_steps_past_a_pinned_small_frame_to_the_cold_main_frame() {
+    let (frames, mut ring) = small_one_main_nine();
+    let pin = frames.pin(9).unwrap();
+    for f in 1..9 {
+        touch_times(&frames, f, 3);
+    }
+    let before = ring.stats().steps;
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 0 }
+    );
+    assert_eq!(
+        ring.stats().steps - before,
+        2,
+        "one look at the pinned small frame, one at the main FIFO's cold tail"
+    );
+    drop(pin);
+
+    let (frames, mut ring) = small_one_main_nine();
+    let pin = frames.pin(9).unwrap();
+    for f in 0..8 {
+        touch_times(&frames, f, 3);
+    }
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 8 },
+        "frames 0-7 were hit three times; frame 8 never"
+    );
+    drop(pin);
+}
+
+/// §13.1 Risk #5, S3-FIFO: when a scan's first pass ends without a victim, the second takes the
+/// coldest frame no one pins, never a frame hit three times over one not hit since it was last
+/// passed. Twenty frames give a small FIFO of two: frame 19 sits alone in it (below target, so the
+/// first pass works the main FIFO only), hit three times; the main FIFO holds frames 0-17, hit
+/// three times, then frame 18, hit once. The first pass's twenty steps take frames 0-17 to two
+/// hits, frame 18 to none and frame 0 to one: the second pass must take frame 18, not frame 19.
+#[test]
+fn s3fifo_second_pass_takes_the_coldest_frame_not_a_hot_small_one() {
+    let frames = FrameTable::new(20).unwrap();
+    let mut ring = EvictionRing::new(EvictionPolicy::S3Fifo, 20).unwrap();
+    for f in 0..20 {
+        ring.admit(&frames, f, u64::from(f)).unwrap();
+    }
+    for f in 0..18 {
+        frames.touch(f).unwrap();
+    }
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 18 }
+    );
+    ring.admit(&frames, 18, 18).unwrap();
+    for f in 0..18 {
+        touch_times(&frames, f, 3);
+    }
+    frames.touch(18).unwrap();
+    touch_times(&frames, 19, 3);
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 18 }
+    );
+    assert!(ring.stats().max_scan_steps <= 2 * 20);
+}
+
+/// A switch carries each frame's history into the new policy's terms. Under `SIEVE` a frame hit
+/// three times, then passed by the hand, is no longer hot: `S3-FIFO` takes it first, not frame 2
+/// behind it. Under `S3-FIFO` frames 0-8, hit once in the small FIFO, keep their visited bits after
+/// promotion resets their counts: `SIEVE` takes frame 1, the first not hit since, not frame 9,
+/// the one frame whose stale bit is clear.
+#[test]
+fn policy_switch_carries_history_not_stale_bits() {
+    let frames = FrameTable::new(4).unwrap();
+    let mut ring = EvictionRing::new(EvictionPolicy::Sieve, 4).unwrap();
+    for f in 0..4 {
+        ring.admit(&frames, f, u64::from(f)).unwrap();
+    }
+    touch_times(&frames, 0, 3);
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 1 }
+    );
+    ring.switch_policy(&frames, EvictionPolicy::S3Fifo).unwrap();
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 0 }
+    );
+
+    let (frames, mut ring) = small_one_main_nine();
+    frames.touch(0).unwrap();
+    ring.switch_policy(&frames, EvictionPolicy::Sieve).unwrap();
+    assert_eq!(
+        ring.evict(&frames).unwrap(),
+        EvictDecision::Evict { frame_idx: 1 }
+    );
+}
+
+/// A frame no page was ever admitted into refuses pins, as an evicted one does.
+#[test]
+fn a_frame_never_admitted_refuses_pins() {
+    let frames = FrameTable::new(4).unwrap();
+    let mut ring = EvictionRing::new(EvictionPolicy::Sieve, 4).unwrap();
+    assert!(matches!(frames.pin(0), Err(LimboError::Busy)));
+    ring.admit(&frames, 0, 1).unwrap();
+    drop(frames.pin(0).unwrap());
+    assert!(matches!(frames.pin(1), Err(LimboError::Busy)));
+}
+
 /// Least-recently-used, the non-vacuity control.
 struct Lru {
     cap: usize,
@@ -498,11 +656,7 @@ impl Ord8 {
     fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
         fn norm(c: Collation, k: &[u8]) -> Vec<u8> {
             match c {
-                Collation::Binary | Collation::Utf8 => k.to_vec(),
-                Collation::NoCase => k
-                    .iter()
-                    .map(|b| if b.is_ascii_uppercase() { b + 32 } else { *b })
-                    .collect(),
+                Collation::Binary | Collation::Utf8 | Collation::NoCase => k.to_vec(),
                 Collation::Rtrim => {
                     let mut v = k.to_vec();
                     while v.last() == Some(&b' ') {
@@ -512,7 +666,27 @@ impl Ord8 {
                 }
             }
         }
-        let o = norm(self.collation, a).cmp(&norm(self.collation, b));
+        /// SQLite's `sqlite3StrNICmp` over the shorter key's bytes, ASCII letters folded, a NUL
+        /// both keys share ending it; then the lengths.
+        fn nocase(a: &[u8], b: &[u8]) -> Ordering {
+            let fold = |c: u8| if c.is_ascii_uppercase() { c + 32 } else { c };
+            let mut i = 0;
+            while i < a.len() && i < b.len() {
+                let (x, y) = (fold(a[i]), fold(b[i]));
+                if x != y {
+                    return x.cmp(&y);
+                }
+                if x == 0 {
+                    break;
+                }
+                i += 1;
+            }
+            a.len().cmp(&b.len())
+        }
+        let o = match self.collation {
+            Collation::NoCase => nocase(a, b),
+            c => norm(c, a).cmp(&norm(c, b)),
+        };
         if self.descending {
             o.reverse()
         } else {
@@ -660,9 +834,11 @@ impl Level {
     }
 
     /// Every page's keys lie inside its fences, start with its prefix, and its hints are its
-    /// slots' heads in key order; neighbours share their fences.
+    /// slots' heads in key order; neighbours share their fences; every page reads back from its
+    /// bytes.
     fn check_structure(&self) {
         for (n, p) in self.pages.iter().enumerate() {
+            LeanPage::from_bytes(p.as_bytes(), p.order()).unwrap();
             let lower = p.lower_fence().unwrap();
             let upper = p.upper_fence().unwrap();
             if n > 0 {
@@ -760,7 +936,13 @@ fn random_suffix(rng: &mut Rng, collation: Collation) -> Vec<u8> {
                 .into_bytes()
         }
         Collation::Binary => (0..len).map(|_| rng.next() as u8).collect(),
-        Collation::NoCase | Collation::Rtrim => {
+        Collation::NoCase => {
+            const BYTES: &[u8] = b"aAbBcCzZ  09_~\0";
+            (0..len)
+                .map(|_| BYTES[rng.below(BYTES.len() as u64) as usize])
+                .collect()
+        }
+        Collation::Rtrim => {
             const BYTES: &[u8] = b"aAbBcCzZ  09_~";
             (0..len)
                 .map(|_| BYTES[rng.below(BYTES.len() as u64) as usize])
@@ -1163,4 +1345,375 @@ fn composite_keys_take_at_least_35_percent_fewer_pages_than_legacy() {
         lean_pages * 100 <= legacy_pages * 65,
         "lean {lean_pages} pages vs legacy {legacy_pages}"
     );
+}
+
+/// S6.3.1 split balance: a root leaf of 227 one-byte keys and one 565-byte cell (a 557-byte key,
+/// the longest a key may be, and an 8-byte value) takes a second such cell by splitting. Each
+/// cell costs its slot too: weighed without slots, 228 cells go left and need 3,528 bytes under a
+/// 557-byte separator fence that leaves 3,435.
+#[test]
+fn split_weighs_each_cell_with_its_slot() {
+    let order = KeyOrder::ascending(Collation::Binary);
+    let mut leaf = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, order).unwrap();
+    for b in 0..227u8 {
+        assert_eq!(
+            leaf.insert(&[b], b"", CellFlags::empty()).unwrap(),
+            Put::Done
+        );
+    }
+    let big = |fill: u8| vec![fill; lean_max_inline_cell(0) - size_of::<u64>()];
+    let value = [7u8; 8];
+    assert_eq!(
+        leaf.insert(&big(0xF0), &value, CellFlags::empty()).unwrap(),
+        Put::Done
+    );
+    let second = big(0xF1);
+    assert_eq!(
+        leaf.insert(&second, &value, CellFlags::empty()).unwrap(),
+        Put::Full
+    );
+    let split = leaf
+        .split(
+            9,
+            Some(NewCell {
+                key: &second,
+                value: &value,
+                flags: CellFlags::empty(),
+            }),
+        )
+        .unwrap();
+    let mut keys = Vec::new();
+    for page in [&leaf, &split.right] {
+        for i in 0..page.count().unwrap() {
+            keys.push(page.key(i).unwrap());
+        }
+    }
+    let mut expected: Vec<Vec<u8>> = (0..227u8).map(|b| vec![b]).collect();
+    expected.push(big(0xF0));
+    expected.push(second);
+    assert_eq!(keys, expected);
+    assert_eq!(
+        split.right.lower_fence().unwrap(),
+        Some(split.separator.as_slice())
+    );
+}
+
+/// S6.3.1 under RTRIM: `"a   "` names the row stored as `"a"`. An update through it whose new
+/// value fits beside the stored key replaces the value and keeps the stored key; one that does
+/// not fit leaves the page byte for byte as it was. The row is never lost.
+#[test]
+fn rtrim_update_through_a_padded_key_keeps_the_row() {
+    let order = KeyOrder::ascending(Collation::Rtrim);
+    let mut p = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, order).unwrap();
+    assert_eq!(p.insert(b"a", &[1], CellFlags::empty()).unwrap(), Put::Done);
+    let mut fillers = 0u32;
+    while p
+        .insert(
+            format!("b{fillers:04}").as_bytes(),
+            &[2u8; 20],
+            CellFlags::empty(),
+        )
+        .unwrap()
+        == Put::Done
+    {
+        fillers += 1;
+    }
+    let free = usize::from(p.header().unwrap().free_bytes);
+    assert!(
+        free >= 2,
+        "the old value is one byte; the new one must differ"
+    );
+
+    let before = *p.as_bytes();
+    assert_eq!(
+        p.update(b"a   ", &vec![8u8; free + 2], CellFlags::VERSIONED)
+            .unwrap(),
+        Put::Full
+    );
+    assert_eq!(*p.as_bytes(), before, "a full update changes nothing");
+
+    let value = vec![9u8; free];
+    assert_eq!(
+        p.update(b"a   ", &value, CellFlags::VERSIONED).unwrap(),
+        Put::Done
+    );
+    let at = p
+        .search(b"a")
+        .unwrap()
+        .expect("the row is still on the page");
+    assert_eq!(p.key(at).unwrap(), b"a");
+    assert_eq!(p.value(at).unwrap(), value.as_slice());
+    assert_eq!(p.flags(at).unwrap(), CellFlags::VERSIONED);
+    assert_eq!(p.count().unwrap(), fillers as usize + 1);
+    for n in 0..fillers {
+        let i = p
+            .search(format!("b{n:04}").as_bytes())
+            .unwrap()
+            .expect("a filler is still on the page");
+        assert_eq!(p.value(i).unwrap(), &[2u8; 20]);
+    }
+}
+
+fn put16(b: &mut [u8], at: usize, v: u16) {
+    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn get16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+/// Where slot `i` lies: the slots follow the header.
+fn slot_at(i: usize) -> usize {
+    size_of::<LeanPageHeader>() + i * size_of::<KeySlot>()
+}
+
+fn cell_of(b: &[u8], i: usize) -> usize {
+    usize::from(get16(b, slot_at(i) + 4))
+}
+
+/// Hostile input to the page parser: every field of a valid image changed to a value the page
+/// could not have written is refused as `Corrupt` when read back, and the valid images load.
+#[test]
+fn from_bytes_refuses_every_corrupt_image() {
+    use std::mem::offset_of;
+    let binary = KeyOrder::ascending(Collation::Binary);
+    let mut leaf =
+        LeanPage::new(LeanKind::Leaf, 0, Some(b"k100"), Some(b"k200"), 0, binary).unwrap();
+    for n in (110..200).step_by(10) {
+        leaf.insert(format!("k{n}").as_bytes(), b"v", CellFlags::empty())
+            .unwrap();
+    }
+    let mut inner = LeanPage::new(LeanKind::Inner, 1, None, None, 9, binary).unwrap();
+    for n in 0..5u64 {
+        inner
+            .insert(
+                format!("s{n}").as_bytes(),
+                &(n + 10).to_le_bytes(),
+                CellFlags::empty(),
+            )
+            .unwrap();
+    }
+    let utf8 = KeyOrder::ascending(Collation::Utf8);
+    let mut text = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, utf8).unwrap();
+    for n in 1..10 {
+        text.insert(format!("key-0{n}").as_bytes(), b"v", CellFlags::empty())
+            .unwrap();
+    }
+    for (page, order) in [(&leaf, binary), (&inner, binary), (&text, utf8)] {
+        LeanPage::from_bytes(page.as_bytes(), order).unwrap();
+    }
+
+    type Mutation = (&'static str, fn(&mut [u8]));
+    let on_leaf: &[Mutation] = &[
+        ("a hint", |b| b[offset_of!(LeanPageHeader, hints)] ^= 1),
+        ("a key head", |b| b[slot_at(0)] ^= 1),
+        ("two slots swapped", |b| {
+            let (s0, s1) = (slot_at(0), slot_at(1));
+            let first: [u8; 8] = b[s0..s0 + 8].try_into().unwrap();
+            b.copy_within(s1..s1 + 8, s0);
+            b[s1..s1 + 8].copy_from_slice(&first);
+        }),
+        ("two slots on one cell", |b| {
+            let off = cell_of(b, 0) as u16;
+            put16(b, slot_at(1) + 4, off);
+        }),
+        ("a cell over a fence", |b| {
+            let off = get16(b, offset_of!(LeanPageHeader, lower_fence_off));
+            put16(b, slot_at(8) + 4, off);
+        }),
+        ("a fence in the header", |b| {
+            put16(b, offset_of!(LeanPageHeader, upper_fence_off), 0)
+        }),
+        ("fences over each other", |b| {
+            let off = get16(b, offset_of!(LeanPageHeader, lower_fence_off));
+            put16(b, offset_of!(LeanPageHeader, upper_fence_off), off - 2);
+        }),
+        ("a cell flag no version knows", |b| {
+            put16(b, slot_at(0) + 6, 1 << 3)
+        }),
+        ("a free count one too many", |b| {
+            let at = offset_of!(LeanPageHeader, free_bytes);
+            put16(b, at, get16(b, at) + 1);
+        }),
+        ("a free count one too few", |b| {
+            let at = offset_of!(LeanPageHeader, free_bytes);
+            put16(b, at, get16(b, at) - 1);
+        }),
+        ("reserved bytes set", |b| {
+            b[offset_of!(LeanPageHeader, reserved)] = 1
+        }),
+        ("a leaf above level 0", |b| {
+            b[offset_of!(LeanPageHeader, level)] = 1
+        }),
+        ("a leaf with a first child", |b| {
+            b[offset_of!(LeanPageHeader, first_child)] = 1
+        }),
+        ("a key below the lower fence", |b| {
+            let at = cell_of(b, 0) + 4;
+            b[at] = b'0';
+        }),
+        ("a key at the upper fence", |b| {
+            let at = cell_of(b, 8) + 4;
+            b[at] = b'2';
+        }),
+        ("data before the slots end", |b| {
+            put16(b, offset_of!(LeanPageHeader, data_start), 110)
+        }),
+    ];
+    let on_inner: &[Mutation] = &[
+        ("an inner page at level 0", |b| {
+            b[offset_of!(LeanPageHeader, level)] = 0
+        }),
+        ("an absent fence with an offset", |b| {
+            put16(b, offset_of!(LeanPageHeader, upper_fence_off), 4000)
+        }),
+        ("an absent fence with a length", |b| {
+            put16(b, offset_of!(LeanPageHeader, lower_fence_len), 1)
+        }),
+        ("a child of seven bytes", |b| {
+            let at = cell_of(b, 0) + 2;
+            put16(b, at, 7);
+            let free = offset_of!(LeanPageHeader, free_bytes);
+            put16(b, free, get16(b, free) + 1);
+        }),
+    ];
+    let on_text: &[Mutation] = &[("a key that is not UTF-8", |b| {
+        let at = cell_of(b, 8) + 4 + 5;
+        b[at] = 0xFF;
+    })];
+    for (page, order, mutations) in [
+        (&leaf, binary, on_leaf),
+        (&inner, binary, on_inner),
+        (&text, utf8, on_text),
+    ] {
+        for (what, mutate) in mutations {
+            let mut b = page.as_bytes().to_vec();
+            mutate(&mut b);
+            assert!(
+                matches!(LeanPage::from_bytes(&b, order), Err(LimboError::Corrupt(_))),
+                "{what} was read back"
+            );
+        }
+    }
+}
+
+/// S6.3.1 across levels: a key is capped at the size a fenceless inner page can post with its
+/// child, whatever prefix the page taking it strips. A leaf whose fences share 500 bytes refuses
+/// a 700-byte key that its prefix alone would let fit, takes keys at the cap until full, and its
+/// split's separator posts into a root inner page.
+#[test]
+fn every_split_separator_posts_into_a_root_inner_page() {
+    let order = KeyOrder::ascending(Collation::Binary);
+    let max_key = lean_max_inline_cell(0) - size_of::<u64>();
+    let shared = vec![b'p'; 500];
+    let with = |tail: &[u8]| [shared.as_slice(), tail].concat();
+    let mut leaf = LeanPage::new(
+        LeanKind::Leaf,
+        0,
+        Some(&with(b"a")),
+        Some(&with(b"z")),
+        0,
+        order,
+    )
+    .unwrap();
+    let mut long = with(b"m");
+    long.resize(700, b'x');
+    assert!(matches!(
+        leaf.insert(&long, b"v", CellFlags::empty()),
+        Err(LimboError::TooBig)
+    ));
+    let key_at = |n: u32| {
+        let mut k = with(format!("m{n:05}").as_bytes());
+        k.resize(max_key, b'x');
+        k
+    };
+    let mut over = key_at(0);
+    over.push(b'x');
+    assert!(matches!(
+        leaf.insert(&over, b"", CellFlags::empty()),
+        Err(LimboError::TooBig)
+    ));
+    let mut n = 0u32;
+    while leaf.insert(&key_at(n), b"v", CellFlags::empty()).unwrap() == Put::Done {
+        n += 1;
+    }
+    assert!(n > 2);
+    let split = leaf.split(7, None).unwrap();
+    assert_eq!(split.separator.len(), max_key);
+    let mut root = LeanPage::new(LeanKind::Inner, 1, None, None, 2, order).unwrap();
+    assert_eq!(
+        root.insert(&split.separator, &7u64.to_le_bytes(), CellFlags::empty())
+            .unwrap(),
+        Put::Done
+    );
+    assert!(matches!(
+        LeanPage::new(LeanKind::Leaf, 0, Some(&over), None, 0, order),
+        Err(LimboError::TooBig)
+    ));
+}
+
+/// SQLite's `NOCASE` (`sqlite3StrNICmp`, `translate/collate.rs`) stops at a NUL both keys share
+/// there and orders them by length: `"a\0b"` and `"A\0c"` are one key, below `"a\0bb"`.
+#[test]
+fn nocase_stops_at_a_shared_nul_and_orders_by_length() {
+    let order = KeyOrder::ascending(Collation::NoCase);
+    assert_eq!(order.compare(b"a\0b", b"A\0c"), Ordering::Equal);
+    assert_eq!(order.compare(b"a\0z", b"a\0bb"), Ordering::Less);
+    assert_eq!(order.compare(b"a\0", b"a"), Ordering::Greater);
+    assert_eq!(order.compare(b"a\0z", b"a\x01"), Ordering::Less);
+    let mut p = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, order).unwrap();
+    assert_eq!(
+        p.insert(b"a\0b", b"1", CellFlags::empty()).unwrap(),
+        Put::Done
+    );
+    assert!(matches!(
+        p.insert(b"A\0c", b"2", CellFlags::empty()),
+        Err(LimboError::Constraint(_))
+    ));
+}
+
+/// An inner page's values are children, eight bytes each; a leaf has no children to route to;
+/// a leaf sits at level 0 without a first child, an inner page above it.
+#[test]
+fn inner_values_kinds_and_levels_are_checked() {
+    let order = KeyOrder::ascending(Collation::Binary);
+    let mut inner = LeanPage::new(LeanKind::Inner, 1, None, None, 1, order).unwrap();
+    for bad in [&[1u8; 7][..], &[1u8; 9][..], &[][..]] {
+        assert!(matches!(
+            inner.insert(b"k", bad, CellFlags::empty()),
+            Err(LimboError::InvalidArgument(_))
+        ));
+    }
+    assert_eq!(
+        inner
+            .insert(b"k", &5u64.to_le_bytes(), CellFlags::empty())
+            .unwrap(),
+        Put::Done
+    );
+    assert!(matches!(
+        inner.update(b"k", &[5u8; 4], CellFlags::empty()),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(inner.route(b"z").unwrap(), 5);
+
+    let mut leaf = LeanPage::new(LeanKind::Leaf, 0, None, None, 0, order).unwrap();
+    leaf.insert(b"k", &5u64.to_le_bytes(), CellFlags::empty())
+        .unwrap();
+    assert!(matches!(
+        leaf.route(b"k"),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    for (kind, level, first_child) in [
+        (LeanKind::Leaf, 1, 0),
+        (LeanKind::Leaf, 0, 3),
+        (LeanKind::Inner, 0, 3),
+    ] {
+        assert!(
+            matches!(
+                LeanPage::new(kind, level, None, None, first_child, order),
+                Err(LimboError::InvalidArgument(_))
+            ),
+            "{kind:?} at level {level} with first child {first_child}"
+        );
+    }
 }
