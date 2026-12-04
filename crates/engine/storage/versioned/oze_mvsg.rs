@@ -15,10 +15,11 @@
 //! serial positions it may still take, the way TicToc derives a commit timestamp from the data it
 //! touched (Yu et al., "TicToc: Time Traveling Optimistic Concurrency Control", SIGMOD 2016);
 //! dependencies between two open transactions are edges in bounded per-node lists. A commit walks
-//! the edges from its node with a pre-sized stack and visited bitset and refuses if the walk comes
-//! back to it; otherwise it takes a position strictly inside its interval, and each open
-//! neighbour's interval narrows by that position, so a cycle through a committed node is refused
-//! when its last open member commits.
+//! the edges from its node each way with a pre-sized stack and visited bitset and refuses if the
+//! walk comes back to it; otherwise it takes a position strictly inside its interval, inside the
+//! bounds of the open nodes the walks reached where those leave room, and never a short commit's
+//! own position. Each open neighbour's interval narrows by that position, so a cycle through a
+//! committed node is refused when its last open member commits.
 //!
 //! The caller owns completeness: every committed predecessor and successor it knows of must reach
 //! [`MvsgGraph::follows`] and [`MvsgGraph::precedes`] before [`MvsgGraph::commit`].
@@ -49,14 +50,39 @@ impl SerialOrder {
         u64::try_from(self.0.wrapping_shr(u64::BITS)).unwrap_or(u64::MAX)
     }
 
-    /// The midpoint strictly between `lo` and `hi`, leaving room on both sides for later
-    /// placements; `None` when no position lies strictly between them.
+    /// A short transaction's own position: a whole commit, no fraction.
+    fn is_commit(self) -> bool {
+        self.0 & u128::from(u64::MAX) == 0
+    }
+
+    /// A position strictly between `lo` and `hi` that is no commit's own, leaving room on both
+    /// sides for later placements: the midpoint, or, when the midpoint is a commit's position,
+    /// the middle of what the interval holds of the span just below that commit, else of the span
+    /// just above it. A tie with a short commit would order the long updater neither before nor
+    /// after it, refusing every later neighbour bound to either side; off it, only neighbours
+    /// bound to the far side are. `None` when no such position lies strictly between them.
     fn between(lo: Self, hi: Self) -> Option<Self> {
         let half = hi.0.checked_sub(lo.0)?.checked_div(2)?;
         if half == 0 {
             return None;
         }
-        lo.0.checked_add(half).map(Self)
+        let mid = lo.0.checked_add(half)?;
+        if !Self(mid).is_commit() {
+            return Some(Self(mid));
+        }
+        let span = Self::at_commit(1).0;
+        let below = lo.0.max(mid.saturating_sub(span));
+        let down = below.checked_add(mid.checked_sub(below)?.checked_div(2)?)?;
+        if down > lo.0 {
+            return Some(Self(down));
+        }
+        let above = hi.0.min(mid.saturating_add(span));
+        let up = mid.checked_add(above.checked_sub(mid)?.checked_div(2)?)?;
+        if up > mid {
+            Some(Self(up))
+        } else {
+            None
+        }
     }
 }
 
@@ -198,6 +224,16 @@ enum Direction {
     In,
     /// Neighbours the node precedes.
     Out,
+}
+
+/// What a walk from a node over its open dependencies in one direction found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// The walk came back to the node.
+    Cycle,
+    /// The tightest bound the open nodes it reached put on the node: the greatest lower bound of
+    /// its predecessors (`In`), or the least upper bound of its successors (`Out`).
+    Bound(SerialOrder),
 }
 
 /// The cache line one direction's edge list fills: crossbeam's per-target `CachePadded`
@@ -389,22 +425,32 @@ impl<'g> MvsgGraph<'g> {
 
     /// Certifies `node` and gives its serial position: refused if its open dependencies lead back
     /// to it, or if no position lies strictly between its predecessors and the lesser of its
-    /// successors and `ceiling` (the next commit, which every later commit follows). On success
-    /// each open neighbour's interval narrows by the position and the node is freed.
+    /// successors and `ceiling` (the next commit, which every later commit follows). The position
+    /// also keeps above the lower bound of every open node that transitively precedes it and below
+    /// the upper bound of every open node it transitively precedes, so a chain bound at its far
+    /// end by a committed transaction commits in any order; where those bounds leave no room, its
+    /// own interval decides. On success each open neighbour's interval narrows by the position
+    /// and the node is freed.
     pub fn commit(
         &mut self,
         node: MvsgHandle,
         ceiling: SerialOrder,
     ) -> Result<SerialOrder, MvsgRefusal> {
         let (min_order, max_order) = self.interval(node)?;
-        if self.reaches_itself(node)? {
+        let Reach::Bound(successors_max) = self.reach(node, Direction::Out)? else {
             return Err(MvsgRefusal::Cycle);
-        }
+        };
+        let Reach::Bound(predecessors_min) = self.reach(node, Direction::In)? else {
+            return Err(MvsgRefusal::Cycle);
+        };
         let upper = max_order.min(ceiling);
-        let position = SerialOrder::between(min_order, upper).ok_or(MvsgRefusal::NoPlacement {
-            min_order,
-            max_order: upper,
-        })?;
+        let position =
+            SerialOrder::between(min_order.max(predecessors_min), upper.min(successors_max))
+                .or_else(|| SerialOrder::between(min_order, upper))
+                .ok_or(MvsgRefusal::NoPlacement {
+                    min_order,
+                    max_order: upper,
+                })?;
         self.retire(node, Some(position))?;
         Ok(position)
     }
@@ -530,23 +576,40 @@ impl<'g> MvsgGraph<'g> {
         self.set_len(slot, direction, last)
     }
 
-    /// Walks the out-edges from `node` with the pre-sized stack, marking each node once, so the
-    /// walk takes at most one stack slot per node and never recurses.
-    fn reaches_itself(&mut self, node: MvsgHandle) -> Result<bool, MvsgRefusal> {
+    /// Walks the edges from `node` in `direction` with the pre-sized stack, marking each node
+    /// once, so the walk takes at most one stack slot per node and never recurses, and folds the
+    /// bound each node reached puts on `node`.
+    fn reach(&mut self, node: MvsgHandle, direction: Direction) -> Result<Reach, MvsgRefusal> {
         self.visited.fill(0);
         let mut top = 0usize;
         let start = node.slot;
+        let mut bound = match direction {
+            Direction::In => SerialOrder::ORIGIN,
+            Direction::Out => SerialOrder::END,
+        };
         let mut next = Some(start);
         while let Some(slot) = next {
-            for index in 0..self.len(slot, Direction::Out)? {
+            for index in 0..self.len(slot, direction)? {
                 let edge = *self
-                    .list(slot, Direction::Out)?
+                    .list(slot, direction)?
                     .get(index)
                     .ok_or(MvsgRefusal::Stale)?;
                 if edge.slot == start {
-                    return Ok(true);
+                    return Ok(Reach::Cycle);
                 }
                 if self.mark(edge.slot)? {
+                    let Node::Open {
+                        min_order,
+                        max_order,
+                        ..
+                    } = *self.slot(edge.slot).ok_or(MvsgRefusal::Stale)?
+                    else {
+                        return Err(MvsgRefusal::Stale);
+                    };
+                    bound = match direction {
+                        Direction::In => bound.max(min_order),
+                        Direction::Out => bound.min(max_order),
+                    };
                     *self.stack.get_mut(top).ok_or(MvsgRefusal::Stale)? = edge.slot;
                     top = top.checked_add(1).ok_or(MvsgRefusal::Stale)?;
                 }
@@ -559,7 +622,7 @@ impl<'g> MvsgGraph<'g> {
                 None => None,
             };
         }
-        Ok(false)
+        Ok(Reach::Bound(bound))
     }
 
     /// Marks `slot` visited; `false` if it already was.
@@ -612,5 +675,18 @@ impl<'g> MvsgGraph<'g> {
         self.free.push(node.slot);
         self.gate.active.fetch_sub(1, Ordering::AcqRel);
         Ok(())
+    }
+}
+
+impl Drop for MvsgGraph<'_> {
+    /// Takes the nodes still open out of the gate's count, which each added one to when promoted,
+    /// so short transactions stop paying for long updaters no graph holds.
+    fn drop(&mut self) {
+        let open = self
+            .nodes
+            .iter()
+            .filter(|node| matches!(node, Node::Open { .. }))
+            .count();
+        self.gate.active.fetch_sub(open, Ordering::AcqRel);
     }
 }

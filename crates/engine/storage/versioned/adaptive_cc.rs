@@ -4,7 +4,8 @@
 //!   transaction costs under each of five contention actions from Polyjuice's policy space (Wang et
 //!   al., "Polyjuice: High-Performance Transactions via Learned Concurrency Control", OSDI 2021),
 //!   as EWMAs updated online from measured samples, and picks the cheapest action the
-//!   transaction's mode allows: no offline training, no contention threshold.
+//!   transaction's mode allows, measuring an unchosen one again once its estimate ages out: no
+//!   offline training, no contention threshold.
 //! - [`ActionMask::legal_for`] is that allowance, read from the live [`TxnPolicy`] and
 //!   [`TxShape`]: an action is legal only if every outcome it can produce is one the dialect mode
 //!   itself produces under some timing, so PostgreSQL's `40001` rules and `READ COMMITTED`'s
@@ -94,41 +95,44 @@ pub struct ActionMask {
 impl ActionMask {
     /// The actions legal for a transaction of `policy` and `shape`:
     /// - read-only: its own mode alone, nothing of it contends;
-    /// - PostgreSQL `READ COMMITTED` (no validation): its row wait with EvalPlanQual. Refusing at
-    ///   once would raise a `40001` the mode never raises, and an early-retired write would show
-    ///   it uncommitted data;
-    /// - snapshot-validated modes (`REPEATABLE READ`, `SERIALIZABLE`): the row wait that fails on
-    ///   the holder's commit, or refusing at once, which only refuses earlier what the wait may
-    ///   refuse. An early-retired write would break the snapshot's reads;
-    /// - resolver-validated modes (SQLite, Records): both, and Bamboo for a one-shot transaction,
-    ///   which externalizes nothing before its commit dependencies settle;
+    /// - interactive: its own mode alone, since its client sees every refusal and every wait.
+    ///   Refusing at once would raise a `40001` where the `REPEATABLE READ`, `SERIALIZABLE` or
+    ///   SQLite `IMMEDIATE`/`EXCLUSIVE` wait commits once the holder rolls back (S2.2.1, SQLite's
+    ///   `busy_timeout`), and a row wait would hold a SQLite `DEFERRED`/`CONCURRENT` client that
+    ///   its mode answers at once;
+    /// - one-shot under PostgreSQL `READ COMMITTED` (no validation): its row wait with
+    ///   EvalPlanQual. Refusing at once would raise a `40001` the mode never raises, and an
+    ///   early-retired write would show it uncommitted data;
+    /// - one-shot under snapshot-validated modes (`REPEATABLE READ`, `SERIALIZABLE`): the row wait
+    ///   that fails on the holder's commit, or refusing at once, which only refuses earlier what
+    ///   the wait may refuse. An early-retired write would break the snapshot's reads;
+    /// - one-shot under resolver-validated modes (SQLite, Records): both, and Bamboo, as the
+    ///   transaction externalizes nothing before its commit dependencies settle;
     /// - in any mode, a single-region one-shot transaction may run in a deterministic wave (its
     ///   snapshot taken at its turn, which some timing of the mode also gives it), and a
     ///   commutative one may run under escrow (its result is that of some serial order).
     pub const fn legal_for(policy: TxnPolicy, shape: TxShape) -> Self {
         let native = CcAction::native(policy);
+        let own = Self {
+            bits: native.bit(),
+            native,
+        };
+        let single_region = match shape {
+            TxShape::Interactive => return own,
+            TxShape::OneShotKnownKeys { multi_region } => !multi_region,
+            TxShape::CommutativeEscrow => true,
+        };
         if policy.read_only {
-            return Self {
-                bits: native.bit(),
-                native,
-            };
+            return own;
         }
-        let one_shot = matches!(
-            shape,
-            TxShape::OneShotKnownKeys { .. } | TxShape::CommutativeEscrow
-        );
-        let single_region = !matches!(shape, TxShape::OneShotKnownKeys { multi_region: true });
         let waits = CcAction::RowWait.bit() | CcAction::OptimisticAbort.bit();
         let mut bits = native.bit()
             | match policy.validation {
                 ValidationMode::None => 0,
                 ValidationMode::SnapshotOnly | ValidationMode::PostgresSsi => waits,
-                ValidationMode::ResolverRange if one_shot => {
-                    waits | CcAction::BambooEarlyRetire.bit()
-                }
-                ValidationMode::ResolverRange => waits,
+                ValidationMode::ResolverRange => waits | CcAction::BambooEarlyRetire.bit(),
             };
-        if one_shot && single_region {
+        if single_region {
             bits |= CcAction::DeterministicLane.bit();
         }
         if matches!(shape, TxShape::CommutativeEscrow) {
@@ -173,15 +177,40 @@ impl CostSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Estimate {
     Unmeasured,
-    Ewma(u64),
+    /// `cost` ns per transaction, last sampled when the bucket's observed total reached `at`.
+    Ewma {
+        cost: u64,
+        at: u128,
+    },
+}
+
+/// Where an action stands in [`PolicyCostTelemetry::choose_lowest_cost`]'s ranking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    /// Its estimate aged out: measured again before estimates are compared.
+    AgedOut(CcAction),
+    /// The least current estimate.
+    Cheapest(u64, CcAction),
 }
 
 /// One key bucket's live effective cost per committed transaction under each action. Each EWMA
 /// weighs a sample `1/submitters`: one sample from each concurrent submitter replaces the
 /// estimate's history, the rule `hdcc_caracal::HotKeyController` derives its weight by.
+///
+/// Only the action that ran is observed, so an estimate ages on the cost the bucket observed since
+/// its last sample: once that exceeds `submitters` times the estimate, the action is measured
+/// again and that sample replaces the estimate. A cost that fell while its action went unchosen (a
+/// hotspot cooling, a cold-start spike) is so found again, as the sliding-window UCB of Garivier
+/// and Moulines keeps only the samples inside its window ("On Upper-Confidence Bound Policies for
+/// Switching Bandit Problems", ALT 2011). At its estimate, the one sample is under `1/submitters`
+/// of its window, the share the EWMA gives one sample, so while costs hold, measuring the other
+/// legal actions again takes under `(legal - 1)/submitters` of the cost observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyCostTelemetry {
     weight: NonZeroU64,
+    /// Every effective cost observed, summed: the clock estimates age on. At `u128` it cannot
+    /// wrap: `u64::MAX` ns per sample for `u64::MAX` samples fits.
+    observed_ns: u128,
     optimistic: Estimate,
     row_wait: Estimate,
     bamboo: Estimate,
@@ -197,6 +226,7 @@ impl PolicyCostTelemetry {
             .ok_or(LimboError::IntegerOverflow)?;
         Ok(Self {
             weight,
+            observed_ns: 0,
             optimistic: Estimate::Unmeasured,
             row_wait: Estimate::Unmeasured,
             bamboo: Estimate::Unmeasured,
@@ -207,44 +237,72 @@ impl PolicyCostTelemetry {
 
     /// A transaction committed after running under `action` at `sample`'s cost. The sample may be
     /// measured, or derived for an action that did not run, as `HotKeyController::observe_batched`
-    /// derives the optimistic cost a wave stood in for.
+    /// derives the optimistic cost a wave stood in for. It moves a current estimate one EWMA step
+    /// and replaces an aged-out one.
     pub fn observe(&mut self, action: CcAction, sample: CostSample) {
-        let weight = self.weight;
-        let estimate = self.estimate_mut(action);
         let cost = sample.effective_ns();
-        *estimate = Estimate::Ewma(match *estimate {
-            Estimate::Unmeasured => cost,
-            Estimate::Ewma(current) => ewma_step(current, cost, weight),
-        });
+        let now = self.observed_ns.saturating_add(u128::from(cost));
+        let weight = self.weight;
+        let aged_out = self.aged_out(self.estimate(action));
+        let estimate = self.estimate_mut(action);
+        *estimate = match *estimate {
+            Estimate::Ewma { cost: current, .. } if !aged_out => Estimate::Ewma {
+                cost: ewma_step(current, cost, weight),
+                at: now,
+            },
+            Estimate::Unmeasured | Estimate::Ewma { .. } => Estimate::Ewma { cost, at: now },
+        };
+        self.observed_ns = now;
     }
 
     /// The current estimate for `action`; `None` before its first sample.
     pub fn estimate_ns(&self, action: CcAction) -> Option<u64> {
         match self.estimate(action) {
             Estimate::Unmeasured => None,
-            Estimate::Ewma(cost) => Some(cost),
+            Estimate::Ewma { cost, .. } => Some(cost),
         }
     }
 
-    /// The legal action of least estimated cost. A legal action not yet measured is chosen first,
-    /// so each is tried before the estimates are compared; ties go to the earlier action in
-    /// [`CcAction::ALL`]. Never returns an action outside `allowed`.
+    /// The legal action to run next: one not yet measured, else one whose estimate aged out, else
+    /// the one of least estimated cost. The mode's own action comes first among equals, so it is
+    /// the cold start's first try and wins an exact tie; the rest follow [`CcAction::ALL`]'s
+    /// order. Never returns an action outside `allowed`.
     pub fn choose_lowest_cost(&self, allowed: ActionMask) -> CcAction {
-        let mut best: Option<(u64, CcAction)> = None;
-        for action in CcAction::ALL {
-            if !allowed.contains(action) {
-                continue;
-            }
-            match self.estimate(action) {
+        let native = allowed.native();
+        let others = CcAction::ALL
+            .into_iter()
+            .filter(|action| *action != native && allowed.contains(*action));
+        let mut pick: Option<Pick> = None;
+        for action in std::iter::once(native).chain(others) {
+            let estimate = self.estimate(action);
+            let candidate = match estimate {
                 Estimate::Unmeasured => return action,
-                Estimate::Ewma(cost) => {
-                    if best.is_none_or(|(least, _)| cost < least) {
-                        best = Some((cost, action));
-                    }
+                Estimate::Ewma { .. } if self.aged_out(estimate) => Pick::AgedOut(action),
+                Estimate::Ewma { cost, .. } => Pick::Cheapest(cost, action),
+            };
+            pick = Some(match (pick, candidate) {
+                (Some(Pick::AgedOut(first)), _) => Pick::AgedOut(first),
+                (Some(Pick::Cheapest(least, first)), Pick::Cheapest(cost, _)) if least <= cost => {
+                    Pick::Cheapest(least, first)
                 }
+                (None | Some(Pick::Cheapest(..)), candidate) => candidate,
+            });
+        }
+        match pick {
+            Some(Pick::AgedOut(action) | Pick::Cheapest(_, action)) => action,
+            None => native,
+        }
+    }
+
+    /// The bucket has observed more than `submitters` times the estimate since its last sample.
+    fn aged_out(&self, estimate: Estimate) -> bool {
+        match estimate {
+            Estimate::Unmeasured => false,
+            Estimate::Ewma { cost, at } => {
+                self.observed_ns.saturating_sub(at)
+                    > u128::from(self.weight.get()).saturating_mul(u128::from(cost))
             }
         }
-        best.map_or_else(|| allowed.native(), |(_, action)| action)
     }
 
     fn estimate(&self, action: CcAction) -> Estimate {
@@ -299,6 +357,8 @@ pub struct BatchTxn<'k> {
 #[derive(Debug, Default)]
 pub struct WavePlan {
     dispatch: Vec<usize>,
+    /// How many of `dispatch`'s leading entries are pinned.
+    pinned_len: usize,
     deferred: Vec<usize>,
 }
 
@@ -307,10 +367,22 @@ impl WavePlan {
         Self::default()
     }
 
-    /// The wave in its serial order: the pinned transactions first, then the fresh ones, which
-    /// conflict with nothing before them and so run in parallel.
+    /// The wave in its serial order: [`Self::pinned`], then [`Self::parallel`].
     pub fn dispatch(&self) -> &[usize] {
         &self.dispatch
+    }
+
+    /// The wave's head: every pinned transaction, in batch order.
+    pub fn pinned(&self) -> &[usize] {
+        self.dispatch
+            .get(..self.pinned_len)
+            .unwrap_or(&self.dispatch)
+    }
+
+    /// The fresh transactions after the head, which conflict with nothing before them and so run
+    /// in parallel.
+    pub fn parallel(&self) -> &[usize] {
+        self.dispatch.get(self.pinned_len..).unwrap_or_default()
     }
 
     /// The fresh transactions that wait for the next wave, where they arrive [`Arrival::Pinned`].
@@ -341,22 +413,29 @@ impl DelayPart {
         plan: &mut WavePlan,
     ) -> Result<(), LimboError> {
         plan.dispatch.clear();
+        plan.pinned_len = 0;
         plan.deferred.clear();
         self.reads.clear();
         self.writes.clear();
-        let keys = batch.iter().fold(0usize, |sum, txn| {
-            sum.saturating_add(txn.reads.len())
-                .saturating_add(txn.writes.len())
-        });
+        let (read_keys, write_keys) =
+            batch.iter().fold((0usize, 0usize), |(reads, writes), txn| {
+                (
+                    reads.saturating_add(txn.reads.len()),
+                    writes.saturating_add(txn.writes.len()),
+                )
+            });
         plan.dispatch
             .try_reserve(batch.len())
             .and_then(|()| plan.deferred.try_reserve(batch.len()))
             .map_err(|_| LimboError::OutOfMemory)?;
         self.reads
-            .try_reserve(keys)
-            .and_then(|()| self.writes.try_reserve(keys))
+            .try_reserve(read_keys)
+            .and_then(|()| self.writes.try_reserve(write_keys))
             .map_err(|_| LimboError::OutOfMemory)?;
         for pass in [Arrival::Pinned, Arrival::Fresh] {
+            if pass == Arrival::Fresh {
+                plan.pinned_len = plan.dispatch.len();
+            }
             for (index, txn) in batch.iter().enumerate() {
                 if txn.arrival != pass {
                     continue;

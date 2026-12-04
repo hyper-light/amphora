@@ -1,8 +1,9 @@
 //! `docs/CONCURRENCY_DESIGN_PT2.md` Phase 7 Items 7.2 and 7.3: Oze's MVSG commits long updaters
 //! beside a storm of short writers with a serial replay as oracle (S7.2.1), refuses true cycles
-//! (S7.2.2) and refuses past its degree bound in fixed memory (S7.2.3); the online cost selector
-//! follows a 4-phase regime shift inside each mode's legal actions (S7.3.1); DelayPart dispatches
-//! the conflict-free subset at once and defers no transaction twice (S7.3.2).
+//! (S7.2.2) and refuses past its degree bound in fixed memory (S7.2.3); the online cost selector,
+//! observing only the action it chose, follows a 4-phase regime shift and a hotspot cooling back
+//! inside each mode's legal actions (S7.3.1); DelayPart dispatches the conflict-free subset at
+//! once and defers no transaction twice (S7.3.2).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -172,7 +173,14 @@ fn long_updater(
             store.clock
         };
         if node.is_none() && horizon.crossed(start, now) {
-            node = Some(graph.lock().unwrap().promote().unwrap());
+            let mut graph = graph.lock().unwrap();
+            let promoted = graph.promote().unwrap();
+            // Strict serializability: every commit up to the updater's start precedes it in real
+            // time, so it precedes it in the serial order too.
+            graph
+                .follows(promoted, SerialOrder::at_commit(start))
+                .unwrap();
+            node = Some(promoted);
             tally.promoted.fetch_add(1, Ordering::Relaxed);
         }
         if chunk[0] == SHORT_KEYS / 2 {
@@ -222,6 +230,10 @@ fn long_updater(
     match graph.commit(node, ceiling) {
         Ok(order) => {
             assert!(placeable, "a node whose interval emptied must not commit");
+            assert!(
+                order > SerialOrder::at_commit(start),
+                "a long updater follows every commit before its start"
+            );
             for &(k, value) in &writes {
                 store.keys[k].versions.push(Version { order, value });
             }
@@ -456,6 +468,135 @@ fn s7_2_2_true_cycles_are_refused() {
     assert_eq!(graph.abort(long), Err(MvsgRefusal::Stale));
 }
 
+/// S7.2.2's acyclic controls along open chains whose far end a committed transaction bounds: the
+/// committing node takes a position its open neighbours can still be ordered around, so every
+/// member commits whichever commits first. `C(999) -> A -> B` with B first, `A -> B -> C(10)`
+/// with A first, and the 3-hop `X(999) -> A -> B -> C` with C first and `A -> B -> C -> X(10)`
+/// with A first; each order checked against the chain's own constraints. A chain no serial order
+/// fits still commits the node whose neighbours leave it no room, within its own interval.
+#[test]
+fn s7_2_2_open_chains_commit_in_any_order_within_committed_bounds() {
+    let gate = LongUpdaters::new();
+    let mut graph = graph_of(&gate, 64 * 1024);
+    let ceiling = SerialOrder::at_commit(1_000);
+    let late = SerialOrder::at_commit(999);
+    let early = SerialOrder::at_commit(10);
+
+    let (a, b) = (graph.promote().unwrap(), graph.promote().unwrap());
+    graph.follows(a, late).unwrap();
+    graph.add_edge(a, b).unwrap();
+    let pb = graph.commit(b, ceiling).unwrap();
+    let pa = graph.commit(a, ceiling).unwrap();
+    assert!(late < pa && pa < pb && pb < ceiling, "C(999) -> A -> B");
+
+    let (a, b) = (graph.promote().unwrap(), graph.promote().unwrap());
+    graph.precedes(b, early).unwrap();
+    graph.add_edge(a, b).unwrap();
+    let pa = graph.commit(a, ceiling).unwrap();
+    let pb = graph.commit(b, ceiling).unwrap();
+    assert!(pa < pb && pb < early, "A -> B -> C(10)");
+
+    let chain: Vec<_> = (0..3).map(|_| graph.promote().unwrap()).collect();
+    graph.follows(chain[0], late).unwrap();
+    graph.add_edge(chain[0], chain[1]).unwrap();
+    graph.add_edge(chain[1], chain[2]).unwrap();
+    let pc = graph.commit(chain[2], ceiling).unwrap();
+    let pb = graph.commit(chain[1], ceiling).unwrap();
+    let pa = graph.commit(chain[0], ceiling).unwrap();
+    assert!(
+        late < pa && pa < pb && pb < pc && pc < ceiling,
+        "X(999) -> A -> B -> C"
+    );
+
+    let chain: Vec<_> = (0..3).map(|_| graph.promote().unwrap()).collect();
+    graph.precedes(chain[2], early).unwrap();
+    graph.add_edge(chain[0], chain[1]).unwrap();
+    graph.add_edge(chain[1], chain[2]).unwrap();
+    let pa = graph.commit(chain[0], ceiling).unwrap();
+    let pb = graph.commit(chain[1], ceiling).unwrap();
+    let pc = graph.commit(chain[2], ceiling).unwrap();
+    assert!(pa < pb && pb < pc && pc < early, "A -> B -> C -> X(10)");
+
+    // X(999) -> A -> N -> B -> Y(10) has no serial order. N's neighbours leave it no room, so it
+    // commits inside its own interval, as it would with no neighbours; A and B cannot both commit.
+    let chain: Vec<_> = (0..3).map(|_| graph.promote().unwrap()).collect();
+    graph.follows(chain[0], late).unwrap();
+    graph.precedes(chain[2], early).unwrap();
+    graph.add_edge(chain[0], chain[1]).unwrap();
+    graph.add_edge(chain[1], chain[2]).unwrap();
+    let pn = graph.commit(chain[1], ceiling).unwrap();
+    assert!(SerialOrder::ORIGIN < pn && pn < ceiling);
+    let outcomes = [chain[0], chain[2]].map(|node| (node, graph.commit(node, ceiling)));
+    assert!(
+        outcomes
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, Err(MvsgRefusal::NoPlacement { .. }))),
+        "an unorderable chain is refused"
+    );
+    for (node, outcome) in outcomes {
+        if outcome.is_err() {
+            graph.abort(node).unwrap();
+        }
+    }
+    assert_eq!(gate.active(), 0);
+}
+
+/// S7.2.1: a long updater never takes a short commit's own position. L1 commits between commits
+/// 1 and 3 beside short T_2 (commit 2), which it never touched; L2 had a read overwritten by T_2
+/// (L2 -> T_2) and then overwrites what L1 read (L1 -> L2). L1 -> L2 -> T_2 is a serial order, and
+/// L2 commits in it: no spurious `NoPlacement`. Across spans of 2 to 64 commits, no placement
+/// lands on a commit's position.
+#[test]
+fn s7_2_1_long_updaters_never_share_a_short_commits_position() {
+    let gate = LongUpdaters::new();
+    let mut graph = graph_of(&gate, 64 * 1024);
+    let t2 = SerialOrder::at_commit(2);
+    let ceiling = SerialOrder::at_commit(3);
+    let (l1, l2) = (graph.promote().unwrap(), graph.promote().unwrap());
+    graph.follows(l1, SerialOrder::at_commit(1)).unwrap();
+    graph.precedes(l2, t2).unwrap();
+    let p1 = graph.commit(l1, ceiling).unwrap();
+    assert_ne!(p1, t2, "L1 is ordered against T_2, not tied with it");
+    graph.follows(l2, p1).unwrap();
+    let p2 = graph.commit(l2, ceiling).unwrap();
+    assert!(SerialOrder::at_commit(1) < p1 && p1 < p2 && p2 < t2);
+
+    for span in 2..=64u64 {
+        let node = graph.promote().unwrap();
+        graph.follows(node, SerialOrder::at_commit(span)).unwrap();
+        let placed = graph
+            .commit(node, SerialOrder::at_commit(2 * span))
+            .unwrap();
+        assert_ne!(
+            placed,
+            SerialOrder::at_commit(placed.commit_ts()),
+            "span {span}: placed on commit {}",
+            placed.commit_ts()
+        );
+        assert!(placed > SerialOrder::at_commit(span) && placed < SerialOrder::at_commit(2 * span));
+    }
+    assert_eq!(gate.active(), 0);
+}
+
+/// A graph dropped with nodes still open hands their count back to the gate it shares, so short
+/// transactions stop paying for long updaters no graph holds; another graph's count stays.
+#[test]
+fn s7_2_1_dropping_a_graph_releases_its_open_long_updaters() {
+    let gate = LongUpdaters::new();
+    let mut graph = graph_of(&gate, 64 * 1024);
+    let mut other = graph_of(&gate, 64 * 1024);
+    let aborted = graph.promote().unwrap();
+    graph.promote().unwrap();
+    graph.abort(aborted).unwrap();
+    graph.promote().unwrap();
+    other.promote().unwrap();
+    assert_eq!(gate.active(), 3);
+    drop(graph);
+    assert_eq!(gate.active(), 1);
+    drop(other);
+    assert_eq!(gate.active(), 0);
+}
+
 // ---------------------------------------------------------------- S7.2.3
 
 /// S7.2.3: one long updater takes edges up to its derived capacity, which fits one cache line per
@@ -517,15 +658,29 @@ const PHASES: [[u64; 5]; 4] = [
     [7_500, 5_200, 4_500, 3_600, 1_400],
 ];
 
-fn mean(phase: usize, action: CcAction) -> u64 {
-    let i = CcAction::ALL.iter().position(|a| *a == action).unwrap();
-    PHASES[phase][i]
+fn index(action: CcAction) -> usize {
+    CcAction::ALL.iter().position(|a| *a == action).unwrap()
 }
 
-/// The legal actions, written out by hand from the dialects' rules rather than computed.
+/// Each dialect mode's own action, written out by hand from `txn_policy`'s mode table.
+fn own_action(policy: &str) -> CcAction {
+    use CcAction::*;
+    match policy {
+        "pg_read_committed" | "pg_repeatable_read" | "pg_serializable" | "sqlite_immediate"
+        | "sqlite_exclusive" => RowWait,
+        "sqlite_deferred" | "sqlite_concurrent" | "records" | "read_only" => OptimisticAbort,
+        other => panic!("no policy {other}"),
+    }
+}
+
+/// The legal actions, written out by hand from the dialects' rules rather than computed. An
+/// interactive transaction keeps its mode's own action: its client sees every refusal and every
+/// wait.
 fn expected_legal(policy: &str, shape: TxShape) -> Vec<CcAction> {
     use CcAction::*;
-    let one_shot = !matches!(shape, TxShape::Interactive);
+    if policy == "read_only" || matches!(shape, TxShape::Interactive) {
+        return vec![own_action(policy)];
+    }
     let lane = matches!(
         shape,
         TxShape::OneShotKnownKeys {
@@ -534,13 +689,10 @@ fn expected_legal(policy: &str, shape: TxShape) -> Vec<CcAction> {
     );
     let escrow = matches!(shape, TxShape::CommutativeEscrow);
     let mut legal = match policy {
-        "read_only" => return vec![OptimisticAbort],
         "pg_read_committed" => vec![RowWait],
         "pg_repeatable_read" | "pg_serializable" => vec![OptimisticAbort, RowWait],
-        "sqlite_deferred" | "sqlite_immediate" | "records" if one_shot => {
-            vec![OptimisticAbort, RowWait, BambooEarlyRetire]
-        }
-        "sqlite_deferred" | "sqlite_immediate" | "records" => vec![OptimisticAbort, RowWait],
+        "sqlite_deferred" | "sqlite_immediate" | "sqlite_exclusive" | "sqlite_concurrent"
+        | "records" => vec![OptimisticAbort, RowWait, BambooEarlyRetire],
         other => panic!("no policy {other}"),
     };
     if lane {
@@ -552,16 +704,80 @@ fn expected_legal(policy: &str, shape: TxShape) -> Vec<CcAction> {
     legal
 }
 
-fn policies() -> [(&'static str, TxnPolicy); 7] {
+fn policies() -> [(&'static str, TxnPolicy); 9] {
     [
         ("pg_read_committed", TxnPolicy::pg_read_committed()),
         ("pg_repeatable_read", TxnPolicy::pg_repeatable_read()),
         ("pg_serializable", TxnPolicy::pg_serializable()),
         ("sqlite_deferred", TxnPolicy::sqlite_deferred()),
         ("sqlite_immediate", TxnPolicy::sqlite_immediate()),
+        ("sqlite_exclusive", TxnPolicy::sqlite_exclusive()),
+        ("sqlite_concurrent", TxnPolicy::sqlite_concurrent()),
         ("records", TxnPolicy::records_serializable()),
         ("read_only", TxnPolicy::read_only_snapshot()),
     ]
+}
+
+/// What the selector did over one phase of [`drive`].
+struct PhaseRun {
+    best: CcAction,
+    spent: u64,
+    oracle: u64,
+    /// How often each action was chosen in the phase's last quarter, by `CcAction::ALL` index.
+    settled: [usize; 5],
+}
+
+impl PhaseRun {
+    fn most_chosen(&self) -> CcAction {
+        CcAction::ALL[(0..5).max_by_key(|&i| self.settled[i]).unwrap()]
+    }
+}
+
+/// Drives `telemetry` through `phases` with online bandit feedback: at each step it chooses, the
+/// chosen action runs, and only its cost is observed, a seeded sample within 25% of the phase's
+/// mean for that action.
+fn drive(
+    telemetry: &mut PolicyCostTelemetry,
+    mask: ActionMask,
+    phases: &[[u64; 5]],
+    rng: &mut ChaCha8Rng,
+) -> Vec<PhaseRun> {
+    let legal: Vec<CcAction> = CcAction::ALL
+        .into_iter()
+        .filter(|a| mask.contains(*a))
+        .collect();
+    phases
+        .iter()
+        .map(|costs| {
+            let mean = |action: CcAction| costs[index(action)];
+            let best = *legal.iter().min_by_key(|a| mean(**a)).unwrap();
+            let mut run = PhaseRun {
+                best,
+                spent: 0,
+                oracle: 0,
+                settled: [0; 5],
+            };
+            for step in 0..PHASE_STEPS {
+                let chosen = telemetry.choose_lowest_cost(mask);
+                assert!(mask.contains(chosen), "chose illegal {chosen:?}");
+                if step >= PHASE_STEPS * 3 / 4 {
+                    run.settled[index(chosen)] += 1;
+                }
+                let m = mean(chosen);
+                run.spent += m;
+                run.oracle += mean(best);
+                let noise = rng.random_range(0..=m / 2);
+                telemetry.observe(
+                    chosen,
+                    CostSample {
+                        exec_ns: m - m / 4 + noise,
+                        ..CostSample::default()
+                    },
+                );
+            }
+            run
+        })
+        .collect()
 }
 
 const SHAPES: [TxShape; 4] = [
@@ -576,9 +792,10 @@ const SHAPES: [TxShape; 4] = [
 /// S7.3.1: for every PostgreSQL, SQLite, Records and read-only mode and every transaction shape,
 /// the legal actions are exactly the hand-derived ones, a `REPEATABLE READ`/`SERIALIZABLE` row
 /// wait never becomes an EvalPlanQual recheck, and `READ COMMITTED` never refuses at once or reads
-/// an early-retired write. Driven through four cost regimes from seeded noisy samples, the
-/// selector picks only legal actions, settles on the cheapest legal one in each phase, and
-/// spends at most 1/0.92 of what an oracle knowing each phase's best static action spends.
+/// an early-retired write. Driven through four cost regimes with only the chosen action's seeded
+/// noisy cost observed, the selector picks only legal actions, settles on the cheapest legal one
+/// in each phase (its most chosen action in the phase's last quarter), and spends at most 1/0.92
+/// of what an oracle knowing each phase's best static action spends.
 #[test]
 fn s7_3_1_selector_follows_regime_shifts_within_legal_actions() {
     for (name, policy) in policies() {
@@ -605,33 +822,141 @@ fn s7_3_1_selector_follows_regime_shifts_within_legal_actions() {
             let mut telemetry =
                 PolicyCostTelemetry::new(NonZeroUsize::new(SUBMITTERS).unwrap()).unwrap();
             let mut rng = ChaCha8Rng::seed_from_u64(0x7_3_1);
-            let (mut spent, mut oracle) = (0u64, 0u64);
-            for (phase, _) in PHASES.iter().enumerate() {
-                let best = *legal.iter().min_by_key(|a| mean(phase, **a)).unwrap();
-                for step in 0..PHASE_STEPS {
-                    let chosen = telemetry.choose_lowest_cost(mask);
-                    assert!(
-                        mask.contains(chosen),
-                        "{name} {shape:?} chose illegal {chosen:?}"
-                    );
-                    if step >= PHASE_STEPS * 3 / 4 {
-                        assert_eq!(chosen, best, "{name} {shape:?} phase {phase} step {step}");
-                    }
-                    spent += mean(phase, chosen);
-                    oracle += mean(phase, best);
-                    for action in CcAction::ALL {
-                        let m = mean(phase, action);
-                        let noise = rng.random_range(0..=m / 2);
-                        let sample = CostSample {
-                            exec_ns: m - m / 4 + noise,
-                            ..CostSample::default()
-                        };
-                        telemetry.observe(action, sample);
-                    }
-                }
+            let runs = drive(&mut telemetry, mask, &PHASES, &mut rng);
+            for (phase, run) in runs.iter().enumerate() {
+                assert_eq!(
+                    run.most_chosen(),
+                    run.best,
+                    "{name} {shape:?} phase {phase}: {:?}",
+                    run.settled
+                );
             }
+            let spent: u64 = runs.iter().map(|r| r.spent).sum();
+            let oracle: u64 = runs.iter().map(|r| r.oracle).sum();
             let efficiency = oracle as f64 / spent as f64;
             assert!(efficiency >= 0.92, "{name} {shape:?}: {efficiency:.4}");
+        }
+    }
+}
+
+/// S7.3.1 with the regime cooling back: uniform, then a Zipf hotspot, then uniform again, with
+/// only the chosen action observed. An action the hotspot made expensive is measured again once
+/// its estimate ages out, so in every mode with a choice the selector returns to the uniform
+/// phase's cheapest legal action rather than staying on the hotspot's.
+#[test]
+fn s7_3_1_cooldown_returns_to_the_low_contention_winner() {
+    for (name, policy) in policies() {
+        for shape in SHAPES {
+            let mask = ActionMask::legal_for(policy, shape);
+            if CcAction::ALL.iter().filter(|a| mask.contains(**a)).count() < 2 {
+                continue;
+            }
+            let mut telemetry =
+                PolicyCostTelemetry::new(NonZeroUsize::new(SUBMITTERS).unwrap()).unwrap();
+            let mut rng = ChaCha8Rng::seed_from_u64(0xC001);
+            let runs = drive(
+                &mut telemetry,
+                mask,
+                &[PHASES[0], PHASES[2], PHASES[0]],
+                &mut rng,
+            );
+            for (phase, run) in runs.iter().enumerate() {
+                assert_eq!(
+                    run.most_chosen(),
+                    run.best,
+                    "{name} {shape:?} phase {phase}: {:?}",
+                    run.settled
+                );
+            }
+        }
+    }
+}
+
+/// S7.3.1: the best action's first sample is a cold-start spike 50 times its cost. The selector
+/// moves to the runner-up, measures the best again once the spiked estimate ages out (after
+/// `submitters` times the spike in observed cost), and from then on runs the best, measuring the
+/// runner-up again at most once per `submitters` times its own cost.
+#[test]
+fn s7_3_1_a_cold_start_spike_on_the_best_action_is_outlived() {
+    use CcAction::*;
+    const SPIKE: u64 = 50_000;
+    let cost = |action: CcAction| match action {
+        OptimisticAbort => 1_000u64,
+        RowWait => 1_150,
+        other => panic!("{other:?} is not legal here"),
+    };
+    let mask = ActionMask::legal_for(
+        TxnPolicy::pg_repeatable_read(),
+        TxShape::OneShotKnownKeys { multi_region: true },
+    );
+    let mut telemetry = PolicyCostTelemetry::new(NonZeroUsize::new(SUBMITTERS).unwrap()).unwrap();
+    let recovery = SUBMITTERS * SPIKE as usize / cost(OptimisticAbort) as usize;
+    let mut spiked = false;
+    let mut settled = [0usize; 5];
+    for step in 0..2 * recovery {
+        let chosen = telemetry.choose_lowest_cost(mask);
+        let exec_ns = if chosen == OptimisticAbort && !spiked {
+            spiked = true;
+            SPIKE
+        } else {
+            cost(chosen)
+        };
+        telemetry.observe(
+            chosen,
+            CostSample {
+                exec_ns,
+                ..CostSample::default()
+            },
+        );
+        if step >= recovery {
+            settled[index(chosen)] += 1;
+        }
+    }
+    assert!(spiked);
+    assert_eq!(telemetry.estimate_ns(OptimisticAbort), Some(1_000));
+    let probes = settled[index(RowWait)];
+    assert_eq!(settled[index(OptimisticAbort)] + probes, recovery);
+    assert!(
+        probes <= recovery.div_ceil(SUBMITTERS) + 1,
+        "runner-up measured {probes} times in {recovery} steps"
+    );
+}
+
+/// The legal actions of an interactive transaction are its own mode's alone: refusing at once
+/// would raise a `40001` where a `REPEATABLE READ`, `SERIALIZABLE` or SQLite `IMMEDIATE`/`EXCLUSIVE`
+/// wait commits once the holder rolls back (S2.2.1, `busy_timeout`), and a row wait would hold a
+/// SQLite `DEFERRED`/`CONCURRENT` client its mode answers at once. In every shape the mode's own
+/// action is tried first and wins an exact tie.
+#[test]
+fn s7_3_1_each_mode_starts_on_and_breaks_ties_toward_its_own_action() {
+    for (name, policy) in policies() {
+        let own = own_action(name);
+        let mask = ActionMask::legal_for(policy, TxShape::Interactive);
+        let legal: Vec<CcAction> = CcAction::ALL
+            .into_iter()
+            .filter(|a| mask.contains(*a))
+            .collect();
+        assert_eq!(legal, vec![own], "{name}");
+        assert_eq!(mask.native(), own, "{name}");
+        for shape in SHAPES {
+            let mask = ActionMask::legal_for(policy, shape);
+            let mut telemetry =
+                PolicyCostTelemetry::new(NonZeroUsize::new(SUBMITTERS).unwrap()).unwrap();
+            assert_eq!(telemetry.choose_lowest_cost(mask), own, "{name} {shape:?}");
+            for action in CcAction::ALL.into_iter().filter(|a| mask.contains(*a)) {
+                telemetry.observe(
+                    action,
+                    CostSample {
+                        exec_ns: 100,
+                        ..CostSample::default()
+                    },
+                );
+            }
+            assert_eq!(
+                telemetry.choose_lowest_cost(mask),
+                own,
+                "{name} {shape:?} tie"
+            );
         }
     }
 }
@@ -836,9 +1161,14 @@ fn s7_3_2_delaypart_dispatches_conflict_free_and_defers_at_most_once() {
             partitioner.partition(&batch, &mut plan).unwrap();
             let dispatched: Vec<&Txn> = plan.dispatch().iter().map(|&i| &wave[i].0).collect();
             let heads = wave.iter().filter(|(_, a)| *a == Arrival::Pinned).count();
-            assert!(plan.dispatch()[..heads]
-                .iter()
-                .all(|&i| wave[i].1 == Arrival::Pinned));
+            assert_eq!(
+                plan.pinned().len(),
+                heads,
+                "every pinned txn leads the wave"
+            );
+            assert!(plan.pinned().iter().all(|&i| wave[i].1 == Arrival::Pinned));
+            assert!(plan.parallel().iter().all(|&i| wave[i].1 == Arrival::Fresh));
+            assert_eq!([plan.pinned(), plan.parallel()].concat(), plan.dispatch());
             for (n, txn) in dispatched.iter().enumerate().skip(heads) {
                 assert!(
                     dispatched[..n].iter().all(|before| !conflict(txn, before)),
