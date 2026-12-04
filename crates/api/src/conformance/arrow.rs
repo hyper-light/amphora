@@ -1,5 +1,4 @@
-//! Columnar Apache Arrow conformance suite (`CLAUDE.md §9`,
-//! `docs/CONCURRENCY_DESIGN_PT2.md` §12.1).
+//! Columnar Apache Arrow conformance suite (`CLAUDE.md §9`, `docs/design/columnar.md`).
 //!
 //! Includes both pure [`ArrowBatch`] boundary-validation cases ([`batch_cases`]) and live
 //! [`ColumnarFixture`] / [`crate::arrow::ColumnarQueries`] round-trip cases ([`query_cases`]).
@@ -448,7 +447,29 @@ fn ab5_result_max_bound() -> Result<(), Failure> {
     ensure(
         matches!(err, Refusal::TooLarge { limit, .. } if limit == RESULT_MAX),
         || format!("oversized batch refused as {err:?}, not TooLarge {{ limit: {RESULT_MAX} }}"),
-    )
+    )?;
+
+    let zero_col_ok = ArrowBatch {
+        fields: Vec::new(),
+        row_count: 10,
+        columns: Vec::new(),
+        null_bitmaps: Vec::new(),
+    };
+    fine("zero-column valid row_count", zero_col_ok.validate())?;
+
+    if i64::try_from(usize::MAX).is_err() {
+        let zero_col_huge = ArrowBatch {
+            fields: Vec::new(),
+            row_count: usize::MAX,
+            columns: Vec::new(),
+            null_bitmaps: Vec::new(),
+        };
+        let row_err = refused("zero-column row_count > i64::MAX", zero_col_huge.validate())?;
+        ensure(matches!(row_err, Refusal::TooLarge { .. }), || {
+            format!("zero-column row_count > i64::MAX refused as {row_err:?}, not TooLarge")
+        })?;
+    }
+    Ok(())
 }
 
 fn aq1_round_trip_and_max_rows(c: &dyn ColumnarFixture, until: Instant) -> Result<(), Failure> {

@@ -1,11 +1,12 @@
-//! Speculative copy-on-write database branching seam (`CLAUDE.md §9`,
-//! `docs/CONCURRENCY_DESIGN_PT2.md` §10.1).
+//! Speculative copy-on-write database branching seam (`CLAUDE.md §9`).
 //!
 //! Aligned with `crates/engine/storage/versioned/branching.rs`: a fork allocates a branch
 //! descriptor with an empty overlay (`0` bytes of base data copied), reads fall through an
 //! iterative ancestor chain bounded by [`MAX_BRANCH_DEPTH`] (zero runtime recursion,
-//! `CLAUDE.md §11`), and merges check write-write conflicts against the parent's post-fork writes
-//! returning either an atomic commit revision or exact three-way conflict witnesses.
+//! `CLAUDE.md §11`), optional `ttl_ms` leases expire deterministically once
+//! `now_ms >= created_at_ms.saturating_add(ttl_ms)`, and merges check write-write conflicts
+//! against the parent's post-fork writes returning either an atomic commit revision or exact
+//! three-way conflict witnesses.
 
 use std::fmt;
 use std::time::Instant;
@@ -50,7 +51,7 @@ impl BranchName {
         {
             return Err(invalid(
                 "branch name",
-                "use 1 to 64 ASCII bytes of a-z, A-Z, 0-9, _, -, ., /",
+                &format!("use 1 to {BRANCH_NAME_MAX} ASCII bytes of a-z, A-Z, 0-9, _, -, ., /"),
             ));
         }
         Ok(Self(raw.to_owned()))
@@ -194,7 +195,69 @@ pub struct BranchDiffEntry {
     pub kind: BranchDiffKind,
 }
 
+/// Resume cursor for [`Branches::diff_branch`], naming the last `(family, key)` returned.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BranchDiffCursor {
+    pub family: String,
+    pub key: Vec<u8>,
+}
+
+impl BranchDiffCursor {
+    /// Constructs a boundary-validated diff cursor for `(family, key)`.
+    pub fn new(family: impl Into<String>, key: impl Into<Vec<u8>>) -> Result<Self, Refusal> {
+        let cursor = Self {
+            family: family.into(),
+            key: key.into(),
+        };
+        cursor.validate()?;
+        Ok(cursor)
+    }
+
+    /// Validates `family` and `key` against boundary rules.
+    pub fn validate(&self) -> Result<(), Refusal> {
+        crate::family(&self.family)?;
+        crate::key(&self.key)?;
+        Ok(())
+    }
+
+    /// Creates a resume cursor positioned at `entry`'s `(family, key)`.
+    #[must_use]
+    pub fn from_entry(entry: &BranchDiffEntry) -> Self {
+        Self {
+            family: entry.family.clone(),
+            key: entry.key.clone(),
+        }
+    }
+}
+
+/// One paginated slice of differences returned by [`Branches::diff_branch`], mirroring
+/// [`crate::Page`] so callers iterate past [`crate::SCAN_MAX`] differences without silent
+/// truncation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchDiffPage {
+    pub entries: Vec<BranchDiffEntry>,
+    /// `true` when additional differing keys exist strictly after the last returned entry.
+    pub more: bool,
+}
+
+impl BranchDiffPage {
+    /// Returns the resume cursor for the next page when `more` is `true` and `entries` is
+    /// non-empty.
+    #[must_use]
+    pub fn next_cursor(&self) -> Option<BranchDiffCursor> {
+        if self.more {
+            self.entries.last().map(BranchDiffCursor::from_entry)
+        } else {
+            None
+        }
+    }
+}
+
 /// Conflict-handling policy for [`Branches::merge_branch`].
+///
+/// Write-write conflict detection checks whether the parent branch committed any write or delete
+/// to a branch-modified key strictly after `fork_rev`, independent of whether the parent has
+/// compacted intermediate versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MergeStrategy {
     /// Abort the merge without mutating either branch and return exact conflict witnesses.
@@ -245,27 +308,32 @@ pub trait Branches: Send + Sync {
         deadline: Instant,
     ) -> Result<BranchInfo, Refusal>;
 
-    /// Lists all live branches in deterministic order (`"main"` first, then child branches by
-    /// name).
+    /// Lists all live (unexpired) branches in deterministic order (`"main"` first, then child
+    /// branches by name), reaping any branches whose `ttl_ms` lease has elapsed.
     fn list_branches(&self, deadline: Instant) -> Result<Vec<BranchInfo>, Refusal>;
 
-    /// Computes up to `limit` (clamped at [`crate::SCAN_MAX`], `0` refused) net key differences in
-    /// `(family, key)` order.
+    /// Computes a paginated slice of up to `limit` (clamped at [`crate::SCAN_MAX`], `0` refused)
+    /// net key differences in `(family, key)` order strictly after `after`.
     ///
     /// When `against` is `None`, compares `branch` against its fork baseline (`parent @ fork_rev`,
     /// or empty for `"main"`). When `against` is `Some(other)`, compares `branch`'s current
     /// logical state against `other`'s current logical state.
+    ///
+    /// Sets [`BranchDiffPage::more`] when additional differences remain past the returned page.
     fn diff_branch(
         &self,
         branch: &str,
         against: Option<&str>,
+        after: Option<&BranchDiffCursor>,
         limit: usize,
         deadline: Instant,
-    ) -> Result<Vec<BranchDiffEntry>, Refusal>;
+    ) -> Result<BranchDiffPage, Refusal>;
 
     /// Atomically merges leaf branch `branch` into its parent under `strategy`.
     ///
-    /// Refuses `"main"`, unknown branches, and branches with live children.
+    /// Refuses `"main"`, unknown or expired branches, branches with live children, and merges into
+    /// `"main"` whose net writes exceed [`crate::TX_MAX`] or [`crate::REQUEST_MAX`]
+    /// (`Refusal::TooLarge`) without mutating either branch.
     fn merge_branch(
         &self,
         branch: &str,
@@ -275,12 +343,14 @@ pub trait Branches: Send + Sync {
 
     /// Drops leaf branch `branch` and reclaims 100% of its overlay bytes.
     ///
-    /// Refuses `"main"`, unknown or already-dropped branches, and branches with live children.
+    /// Refuses `"main"`, unknown, expired, or already-dropped branches, and branches with live
+    /// children.
     fn drop_branch(&self, branch: &str, deadline: Instant) -> Result<(), Refusal>;
 }
 
-/// Branch-scoped record reads and atomic commits, enabling branch isolation, diff, and three-way
-/// merge conformance testing across both simulators and live database backends (`CLAUDE.md §9`).
+/// Branch-scoped record reads and atomic commits, enabling branch isolation, diff, TTL expiry,
+/// and three-way merge conformance testing across both simulators and live database backends
+/// (`CLAUDE.md §9`).
 pub trait BranchStore: Branches {
     /// Reads `(family, key)` as visible on `branch` (consulting the branch's overlay and falling
     /// through ancestors at each `fork_rev`).
@@ -294,6 +364,10 @@ pub trait BranchStore: Branches {
 
     /// Commits a conditional record transaction scoped strictly to `branch`.
     fn branch_commit(&self, branch: &str, tx: Tx, deadline: Instant) -> Result<Rev, Refusal>;
+
+    /// Advances the store's deterministic branch-lease clock by `delta_ms` milliseconds, reaping
+    /// expired branches and returning the new clock value (`event-driven`).
+    fn advance_branch_clock_ms(&self, delta_ms: u64, deadline: Instant) -> Result<u64, Refusal>;
 
     /// Convenience helper putting one `(family, key, value)` on `branch`.
     fn branch_put(

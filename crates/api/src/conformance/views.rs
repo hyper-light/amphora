@@ -1,5 +1,4 @@
-//! Streaming DBSP reactive view conformance suite (`CLAUDE.md §9`,
-//! `docs/CONCURRENCY_DESIGN_PT2.md` §10.2).
+//! Streaming DBSP reactive view conformance suite (`CLAUDE.md §9`).
 //!
 //! Every [`ReactiveViewDriver`] implementation — both [`crate::sim::SimRecords`] and live database
 //! adapters — passes every case in [`cases`].
@@ -93,10 +92,19 @@ fn v2_ordering_and_cursor_monotonicity(
 
     let (empty_batches, cur0) = fine(
         "poll empty view",
-        v.poll_view_deltas("ready_tasks", ViewCursor::START, 10, until),
+        v.poll_view_deltas("ready_tasks", ViewCursor::start(), 10, until),
     )?;
     same("empty batches", empty_batches.len(), 0)?;
-    same("cursor unchanged on empty", cur0, ViewCursor::START)?;
+    ensure(cur0.generation > 0, || {
+        format!("empty poll cursor must carry active generation >= 1, got {cur0:?}")
+    })?;
+    same("empty cursor epoch/seq", (cur0.epoch, cur0.seq), (0, 0))?;
+    let (empty_again, cur0_again) = fine(
+        "second poll empty view",
+        v.poll_view_deltas("ready_tasks", cur0, 10, until),
+    )?;
+    same("second empty batches", empty_again.len(), 0)?;
+    same("cursor unchanged on repeated empty poll", cur0_again, cur0)?;
 
     let e0 = fine(
         "publish empty delta",
@@ -146,8 +154,8 @@ fn v2_ordering_and_cursor_monotonicity(
         b2.rows.clone(),
         vec![delta("t1", 10, -1), delta("t3", 30, 1)],
     )?;
-    ensure(cur1 > ViewCursor::START, || {
-        format!("cursor did not advance: {cur1:?}")
+    ensure(cur1 > cur0 && cur1.generation == cur0.generation, || {
+        format!("cursor did not advance within same generation: {cur0:?} -> {cur1:?}")
     })?;
 
     let (none_left, cur2) = fine(
@@ -341,6 +349,92 @@ fn v5_unknown_drop_ahead_and_timeout(
     })
 }
 
+fn v6_stale_generation_cursor_rejected(
+    v: &dyn ReactiveViewDriver,
+    until: Instant,
+) -> Result<(), Failure> {
+    fine("register gen1", v.register_view("v", until))?;
+    fine(
+        "publish gen1 e1",
+        v.publish_view_deltas("v", vec![delta("a", 1, 1), delta("b", 2, 1)], until),
+    )?;
+    fine(
+        "publish gen1 e2",
+        v.publish_view_deltas("v", vec![delta("c", 3, 1), delta("d", 4, 1)], until),
+    )?;
+
+    let name = fine("parse ViewName", ViewName::parse("v"))?;
+    let mut sub = ViewSubscription::new(v, name, ViewCursor::start());
+    let first_batches = fine("poll gen1 via subscription", sub.poll(100, until))?;
+    same("gen1 batch count", first_batches.len(), 2)?;
+    let stale_cursor = sub.cursor();
+    ensure(stale_cursor.generation > 0, || {
+        format!("gen1 cursor missing generation: {stale_cursor:?}")
+    })?;
+
+    fine("drop gen1", v.drop_view("v", until))?;
+    fine("register gen2", v.register_view("v", until))?;
+    fine(
+        "publish gen2 e1",
+        v.publish_view_deltas("v", vec![delta("x1", 10, 1), delta("x2", 11, 1)], until),
+    )?;
+    fine(
+        "publish gen2 e2",
+        v.publish_view_deltas("v", vec![delta("y1", 12, 1), delta("y2", 13, 1)], until),
+    )?;
+    fine(
+        "publish gen2 e3",
+        v.publish_view_deltas("v", vec![delta("z1", 14, 1)], until),
+    )?;
+
+    let poll_err = refused(
+        "poll gen2 with gen1 cursor",
+        v.poll_view_deltas("v", stale_cursor, 100, until),
+    )?;
+    ensure(matches!(poll_err, Refusal::Invalid { .. }), || {
+        format!("stale cursor poll refused as {poll_err:?}, not Invalid")
+    })?;
+
+    let wait_err = refused(
+        "wait gen2 with gen1 cursor",
+        v.wait_view_deltas("v", stale_cursor, 100, until),
+    )?;
+    ensure(matches!(wait_err, Refusal::Invalid { .. }), || {
+        format!("stale cursor wait refused as {wait_err:?}, not Invalid")
+    })?;
+
+    let sub_err = refused("subscription poll after re-register", sub.poll(100, until))?;
+    ensure(matches!(sub_err, Refusal::Invalid { .. }), || {
+        format!("stale subscription poll refused as {sub_err:?}, not Invalid")
+    })?;
+
+    let (fresh_batches, fresh_cursor) = fine(
+        "poll gen2 from ViewCursor::start()",
+        v.poll_view_deltas("v", ViewCursor::start(), 100, until),
+    )?;
+    let keys: Vec<Vec<u8>> = fresh_batches
+        .into_iter()
+        .flat_map(|b| b.rows.into_iter().map(|r| r.key))
+        .collect();
+    same(
+        "all gen2 rows delivered from start",
+        keys,
+        vec![
+            b"x1".to_vec(),
+            b"x2".to_vec(),
+            b"y1".to_vec(),
+            b"y2".to_vec(),
+            b"z1".to_vec(),
+        ],
+    )?;
+    ensure(fresh_cursor.generation > stale_cursor.generation, || {
+        format!(
+            "re-registered view generation did not increase: {} -> {}",
+            stale_cursor.generation, fresh_cursor.generation
+        )
+    })
+}
+
 /// Complete reusable conformance suite for [`crate::views::ReactiveViews`] /
 /// [`ReactiveViewDriver`].
 pub fn cases() -> Vec<ViewCase> {
@@ -369,6 +463,11 @@ pub fn cases() -> Vec<ViewCase> {
             id: "VIEW-5",
             says: "unknown views, zero weights, ahead cursors, dropped views, and elapsed deadlines return exact typed refusals",
             check: v5_unknown_drop_ahead_and_timeout,
+        },
+        ViewCase {
+            id: "VIEW-6",
+            says: "re-registering a view assigns a higher generation and refuses stale-generation cursors from prior incarnations",
+            check: v6_stale_generation_cursor_rejected,
         },
     ]
 }

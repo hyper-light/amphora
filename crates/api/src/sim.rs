@@ -18,8 +18,9 @@ use std::time::Instant;
 
 use crate::arrow::{ArrowBatch, ColumnarFixture, ColumnarQueries, validate_query_request};
 use crate::branch::{
-    BranchDiffEntry, BranchDiffKind, BranchId, BranchInfo, BranchName, BranchStore, Branches,
-    MAX_BRANCH_DEPTH, MergeConflict, MergeOutcome, MergeStrategy, check_ttl_ms,
+    BranchDiffCursor, BranchDiffEntry, BranchDiffKind, BranchDiffPage, BranchId, BranchInfo,
+    BranchName, BranchStore, Branches, MAX_BRANCH_DEPTH, MergeConflict, MergeOutcome,
+    MergeStrategy, check_ttl_ms,
 };
 use crate::views::{
     ReactiveViewDriver, ReactiveViews, ViewCursor, ViewDeltaBatch, ViewDeltaRow, ViewName,
@@ -56,8 +57,9 @@ pub struct SimBudgets {
 }
 
 impl SimBudgets {
-    /// Derives resource budgets directly from `limits` and `amphora-api`'s existing request/result
-    /// contract bounds (zero arbitrary constants).
+    /// Derives default simulator budgets from `limits` and `amphora-api` contract bounds; callers
+    /// requiring tighter ceilings construct [`SimBudgets`] explicitly via
+    /// [`SimRecords::with_budgets`].
     #[must_use]
     pub fn derived_from(limits: SimLimits) -> Self {
         let versions_u64 = u64::try_from(limits.versions).unwrap_or(u64::MAX);
@@ -203,6 +205,7 @@ struct SimViewEpoch {
 
 struct SimView {
     name: ViewName,
+    generation: u64,
     latest_epoch: u64,
     epochs: Vec<SimViewEpoch>,
     bytes: usize,
@@ -212,6 +215,7 @@ struct SimView {
 struct ViewTable {
     views: BTreeMap<ViewName, SimView>,
     total_delta_bytes: usize,
+    next_generation: u64,
 }
 
 #[derive(Default)]
@@ -485,6 +489,7 @@ impl State {
     /// dropping each one a newer version at or before the target hides, and each delete before it
     /// with nothing older left.
     fn compact_step(&mut self, before: Rev, until: Instant) -> Result<CompactionProgress, Refusal> {
+        self.expire_stale_branches()?;
         let head = self.head;
         let horizon = before.min(head).max(self.horizon);
         let feed = self.feed.max(horizon.saturating_sub(1));
@@ -501,27 +506,44 @@ impl State {
         let mut deleted = 0usize;
         if let Some(cutoff) = target {
             while visited < TX_MAX {
+                in_time(until)?;
                 let Some((at, tombstone)) = self.next(cutoff, cursor.as_ref(), until)? else {
                     break;
                 };
                 let (family, key, revision) = &at;
                 let latest = self.version(family, key, cutoff).map_or(0, |(r, _)| r);
                 let mut obsolete = *revision < latest;
+                let mut is_latest_tombstone = false;
                 if !obsolete && tombstone && *revision < cutoff {
                     // Revisions start at 1, so a version before this one is at or before r - 1.
                     obsolete = self
                         .version(family, key, revision.saturating_sub(1))
                         .is_none();
+                    is_latest_tombstone = obsolete;
                 }
                 if obsolete && !self.branches.main_children.is_empty() {
-                    let pinned = self.branches.main_children.iter().any(|child_id| {
-                        self.branches.get(*child_id).ok().is_some_and(|child| {
-                            *revision <= child.fork_rev
+                    let is_head_tombstone = is_latest_tombstone
+                        && self
+                            .version(family, key, self.head)
+                            .is_some_and(|(r, _)| r == *revision);
+                    let mut pinned = false;
+                    for &child_id in &self.branches.main_children {
+                        in_time(until)?;
+                        if let Ok(child) = self.branches.get(child_id) {
+                            let pins_snapshot = *revision <= child.fork_rev
                                 && self
                                     .version(family, key, child.fork_rev)
-                                    .is_some_and(|(r, _)| r == *revision)
-                        })
-                    });
+                                    .is_some_and(|(r, _)| r == *revision);
+                            // Retain a post-fork head tombstone while a main child is live so
+                            // FailOnConflict produces the same write-write conflict before and
+                            // after compaction.
+                            let pins_conflict = is_head_tombstone && *revision > child.fork_rev;
+                            if pins_snapshot || pins_conflict {
+                                pinned = true;
+                                break;
+                            }
+                        }
+                    }
                     if pinned {
                         obsolete = false;
                     }
@@ -614,12 +636,50 @@ impl State {
         Ok(self.row(family, key, limit_rev.min(self.head)))
     }
 
+    /// Reaps every branch whose `ttl_ms` lease has elapsed (`clock_ms >= created_at_ms + ttl_ms`)
+    /// together with its descendants in deepest-first order, reclaiming overlay bytes, slots, and
+    /// re-arming compaction if any direct child of `main` expired.
+    fn expire_stale_branches(&mut self) -> Result<(), Refusal> {
+        if self.branches.live_children == 0 {
+            return Ok(());
+        }
+        let now_ms = self.clock_ms;
+        let mut order: Vec<(u8, BranchId)> = Vec::with_capacity(self.branches.live_children);
+        for slot in &self.branches.slots {
+            if let Some(branch) = &slot.branch {
+                order.push((branch.depth, branch.id));
+            }
+        }
+        order.sort_unstable();
+        let mut doomed = BTreeSet::new();
+        for &(_, id) in &order {
+            let branch = self.branches.get(id)?;
+            let parent_doomed = branch.parent != BranchId::MAIN && doomed.contains(&branch.parent);
+            let expired = branch
+                .ttl_ms
+                .is_some_and(|ttl| now_ms >= branch.created_at_ms.saturating_add(ttl));
+            if parent_doomed || expired {
+                doomed.insert(id);
+            }
+        }
+        if doomed.is_empty() {
+            return Ok(());
+        }
+        for &(_, id) in order.iter().rev() {
+            if doomed.contains(&id) {
+                self.release_leaf_branch(id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn create_branch(
         &mut self,
         name: BranchName,
         parent_name: Option<BranchName>,
         ttl_ms: Option<u64>,
     ) -> Result<BranchInfo, Refusal> {
+        self.expire_stale_branches()?;
         if name.is_main() || self.branches.by_name.contains_key(&name) {
             return Err(invalid("branch", "already exists"));
         }
@@ -710,7 +770,8 @@ impl State {
         })
     }
 
-    fn list_branches(&self) -> Result<Vec<BranchInfo>, Refusal> {
+    fn list_branches(&mut self) -> Result<Vec<BranchInfo>, Refusal> {
+        self.expire_stale_branches()?;
         let mut out = Vec::with_capacity(self.branches.live_children.saturating_add(1));
         out.push(BranchInfo {
             id: BranchId::MAIN,
@@ -740,6 +801,7 @@ impl State {
     fn collect_chain_keys(
         &self,
         branch_id: BranchId,
+        after: Option<&BranchDiffCursor>,
         keys: &mut BTreeSet<BranchKey>,
         until: Instant,
     ) -> Result<(), Refusal> {
@@ -755,7 +817,11 @@ impl State {
                 .checked_add(1)
                 .ok_or_else(|| overflow("branch chain"))?;
             let b = self.branches.get(cur)?;
-            for k in b.writes.keys() {
+            let start = match after {
+                Some(c) => Bound::Excluded((c.family.clone(), c.key.clone())),
+                None => Bound::Unbounded,
+            };
+            for (k, _) in b.writes.range((start, Bound::Unbounded)) {
                 in_time(until)?;
                 keys.insert(k.clone());
             }
@@ -765,23 +831,32 @@ impl State {
     }
 
     fn diff_branch(
-        &self,
+        &mut self,
         branch_name: &BranchName,
         against: Option<&BranchName>,
+        after: Option<&BranchDiffCursor>,
         max_entries: usize,
         until: Instant,
-    ) -> Result<Vec<BranchDiffEntry>, Refusal> {
+    ) -> Result<BranchDiffPage, Refusal> {
+        self.expire_stale_branches()?;
         let branch_id = self.branches.resolve_id(branch_name)?;
         let mut out = Vec::new();
         match against {
             None => {
                 if branch_id == BranchId::MAIN {
-                    return Ok(out);
+                    return Ok(BranchDiffPage {
+                        entries: out,
+                        more: false,
+                    });
                 }
                 let b = self.branches.get(branch_id)?;
                 let parent_id = b.parent;
                 let fork_rev = b.fork_rev;
-                for ((fam, k), history) in &b.writes {
+                let start = match after {
+                    Some(c) => Bound::Excluded((c.family.clone(), c.key.clone())),
+                    None => Bound::Unbounded,
+                };
+                for ((fam, k), history) in b.writes.range((start, Bound::Unbounded)) {
                     in_time(until)?;
                     let branch_val = history.last().and_then(|(_, v)| v.as_deref());
                     let base_val = self
@@ -799,7 +874,7 @@ impl State {
                             key: k.clone(),
                             kind,
                         });
-                        if out.len() >= max_entries {
+                        if out.len() > max_entries {
                             break;
                         }
                     }
@@ -808,15 +883,22 @@ impl State {
             Some(other_name) => {
                 let other_id = self.branches.resolve_id(other_name)?;
                 if branch_id == other_id {
-                    return Ok(out);
+                    return Ok(BranchDiffPage {
+                        entries: out,
+                        more: false,
+                    });
                 }
                 let mut candidates = BTreeSet::new();
-                for (fam, k, _) in self.versions.keys() {
+                let ver_start = match after {
+                    Some(c) => Bound::Excluded((c.family.clone(), c.key.clone(), u64::MAX)),
+                    None => Bound::Unbounded,
+                };
+                for ((fam, k, _), _) in self.versions.range((ver_start, Bound::Unbounded)) {
                     in_time(until)?;
                     candidates.insert((fam.clone(), k.clone()));
                 }
-                self.collect_chain_keys(branch_id, &mut candidates, until)?;
-                self.collect_chain_keys(other_id, &mut candidates, until)?;
+                self.collect_chain_keys(branch_id, after, &mut candidates, until)?;
+                self.collect_chain_keys(other_id, after, &mut candidates, until)?;
                 for (fam, k) in candidates {
                     in_time(until)?;
                     let left = self
@@ -837,14 +919,16 @@ impl State {
                             key: k,
                             kind,
                         });
-                        if out.len() >= max_entries {
+                        if out.len() > max_entries {
                             break;
                         }
                     }
                 }
             }
         }
-        Ok(out)
+        let more = out.len() > max_entries;
+        out.truncate(max_entries);
+        Ok(BranchDiffPage { entries: out, more })
     }
 
     fn max_child_fork_rev(&self, branch_id: BranchId, exclude: Option<BranchId>) -> Option<Rev> {
@@ -916,6 +1000,7 @@ impl State {
     }
 
     fn branch_commit(&mut self, branch_name: &BranchName, tx: &Tx) -> Result<(Rev, bool), Refusal> {
+        self.expire_stale_branches()?;
         let branch_id = self.branches.resolve_id(branch_name)?;
         if branch_id == BranchId::MAIN {
             let rev = self.commit(tx)?;
@@ -1054,6 +1139,16 @@ impl State {
         self.branches.by_name.remove(&branch.name);
         if branch.parent == BranchId::MAIN {
             self.branches.main_children.remove(&branch_id);
+            if self.horizon > 0 {
+                // Re-arm compaction up to `horizon` so versions previously pinned by this child
+                // are reclaimed on subsequent `compact_step` / `compact` calls.
+                self.compaction.target = Some(self.horizon);
+                self.compaction.cursor = None;
+                self.compaction.completed = self
+                    .compaction
+                    .completed
+                    .min(self.horizon.saturating_sub(1));
+            }
         } else {
             self.branches
                 .get_mut(branch.parent)?
@@ -1080,6 +1175,7 @@ impl State {
         if branch_name.is_main() {
             return Err(invalid("branch", "main cannot be dropped"));
         }
+        self.expire_stale_branches()?;
         let branch_id = self.branches.resolve_id(branch_name)?;
         if !self.branches.get(branch_id)?.children.is_empty() {
             return Err(invalid("branch", "has live child branches"));
@@ -1095,6 +1191,7 @@ impl State {
         if branch_name.is_main() {
             return Err(invalid("branch", "main has no parent to merge into"));
         }
+        self.expire_stale_branches()?;
         let branch_id = self.branches.resolve_id(branch_name)?;
         let (parent_id, fork_rev, branch_overlay_bytes, head_writes) = {
             let b = self.branches.get(branch_id)?;
@@ -1174,6 +1271,7 @@ impl State {
                     conds: Vec::new(),
                     writes,
                 };
+                transaction(&merge_tx)?;
                 self.commit(&merge_tx)?
             };
             self.release_leaf_branch(branch_id)?;
@@ -1272,10 +1370,17 @@ impl State {
                 limit: self.budgets.max_views,
             });
         }
+        let generation = self
+            .views
+            .next_generation
+            .checked_add(1)
+            .ok_or_else(|| overflow("view generation"))?;
+        self.views.next_generation = generation;
         self.views.views.insert(
             name.clone(),
             SimView {
                 name,
+                generation,
                 latest_epoch: 0,
                 epochs: Vec::new(),
                 bytes: 0,
@@ -1366,6 +1471,12 @@ impl State {
             .views
             .get(name)
             .ok_or_else(|| invalid("view", "does not exist"))?;
+        if since.generation != 0 && since.generation != view.generation {
+            return Err(invalid(
+                "view cursor",
+                "cursor belongs to a different view generation",
+            ));
+        }
         if since.epoch > view.latest_epoch {
             return Err(Refusal::Ahead {
                 asked: since.epoch,
@@ -1393,7 +1504,11 @@ impl State {
 
         let mut remaining = max_rows;
         let mut out_bytes = 0usize;
-        let mut cursor = since;
+        let mut cursor = ViewCursor {
+            generation: view.generation,
+            epoch: since.epoch,
+            seq: since.seq,
+        };
         let mut out = Vec::new();
         let tail = view.epochs.get(start_epoch_pos..).unwrap_or_default();
         'epochs: for ep in tail {
@@ -1438,6 +1553,7 @@ impl State {
                             rows: batch_rows,
                         });
                         cursor = ViewCursor {
+                            generation: view.generation,
                             epoch: ep.epoch,
                             seq: u64::try_from(end_idx).map_err(|_| overflow("view cursor seq"))?,
                         };
@@ -1460,6 +1576,7 @@ impl State {
                     rows: batch_rows,
                 });
                 cursor = ViewCursor {
+                    generation: view.generation,
                     epoch: ep.epoch,
                     seq: u64::try_from(end_idx).map_err(|_| overflow("view cursor seq"))?,
                 };
@@ -1528,7 +1645,8 @@ impl SimRecords {
         }
     }
 
-    /// Advances the simulator's deterministic millisecond clock used for [`BranchInfo::created_at_ms`].
+    /// Advances the simulator's deterministic millisecond clock used for [`BranchInfo::created_at_ms`]
+    /// and branch `ttl_ms` expiration, immediately reaping any newly expired branches.
     pub fn advance_clock_ms(&self, delta_ms: u64) -> Result<u64, Refusal> {
         let mut st = self.state()?;
         let next = st
@@ -1536,6 +1654,7 @@ impl SimRecords {
             .checked_add(delta_ms)
             .ok_or_else(|| overflow("simulator clock"))?;
         st.clock_ms = next;
+        st.expire_stale_branches()?;
         Ok(next)
     }
 
@@ -1583,18 +1702,27 @@ impl Branches for SimRecords {
         &self,
         branch: &str,
         against: Option<&str>,
+        after: Option<&BranchDiffCursor>,
         max_entries: usize,
         deadline: Instant,
-    ) -> Result<Vec<BranchDiffEntry>, Refusal> {
+    ) -> Result<BranchDiffPage, Refusal> {
         in_time(deadline)?;
         let branch_name = BranchName::parse(branch)?;
         let against_name = match against {
             None => None,
             Some(raw) => Some(BranchName::parse(raw)?),
         };
+        if let Some(cursor) = after {
+            cursor.validate()?;
+        }
         let max_entries = limit(max_entries)?;
-        self.state()?
-            .diff_branch(&branch_name, against_name.as_ref(), max_entries, deadline)
+        self.state()?.diff_branch(
+            &branch_name,
+            against_name.as_ref(),
+            after,
+            max_entries,
+            deadline,
+        )
     }
 
     fn merge_branch(
@@ -1631,7 +1759,8 @@ impl BranchStore for SimRecords {
         let branch_name = BranchName::parse(branch)?;
         family(f)?;
         key(k)?;
-        let st = self.state()?;
+        let mut st = self.state()?;
+        st.expire_stale_branches()?;
         let branch_id = st.branches.resolve_id(&branch_name)?;
         st.branch_row(branch_id, f, k, u64::MAX)
     }
@@ -1645,6 +1774,11 @@ impl BranchStore for SimRecords {
             self.inner.changed.notify_all();
         }
         Ok(rev)
+    }
+
+    fn advance_branch_clock_ms(&self, delta_ms: u64, deadline: Instant) -> Result<u64, Refusal> {
+        in_time(deadline)?;
+        self.advance_clock_ms(delta_ms)
     }
 }
 
@@ -1676,7 +1810,7 @@ impl ReactiveViews for SimRecords {
     fn wait_view_deltas(
         &self,
         view: &str,
-        since: ViewCursor,
+        mut since: ViewCursor,
         max_rows: usize,
         deadline: Instant,
     ) -> Result<(Vec<ViewDeltaBatch>, ViewCursor), Refusal> {
@@ -1688,6 +1822,7 @@ impl ReactiveViews for SimRecords {
             if !batches.is_empty() {
                 return Ok((batches, next));
             }
+            since = next;
             let left = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
@@ -2255,5 +2390,278 @@ mod tests {
         let vn = ViewName::try_from("ready_tasks.v1".to_owned()).unwrap();
         assert_eq!(vn.as_str(), "ready_tasks.v1");
         assert!(ViewName::try_from("bad/view".to_owned()).is_err());
+    }
+
+    /// Merging a branch with > TX_MAX net writes into main is refused `TooLarge` without mutating
+    /// main or the branch, keeping `Records::changes` readable.
+    #[test]
+    fn oversized_branch_merge_refused_and_changes_stay_readable() {
+        let sim = SimRecords::new(SimLimits {
+            rows: 5_000,
+            versions: 5_000,
+        });
+        let seed = sim.commit(tx(vec![put("seed", "x")]), until()).unwrap();
+        sim.create_branch("big", None, None, until()).unwrap();
+        for chunk in 0..2 {
+            let writes = (0..600)
+                .map(|i| put(&format!("k{chunk}-{i:04}"), "v"))
+                .collect();
+            sim.branch_commit("big", tx(writes), until()).unwrap();
+        }
+        let err = sim
+            .merge_branch("big", MergeStrategy::FailOnConflict, until())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Refusal::TooLarge {
+                what: "writes".into(),
+                size: 1200,
+                limit: TX_MAX,
+            }
+        );
+        assert_eq!(sim.head(until()).unwrap(), seed);
+        let feed = sim.changes("f", 0, TX_MAX, until()).unwrap();
+        assert_eq!(feed.changes.len(), 1);
+        assert_eq!(feed.head, seed);
+
+        // Aggregate REQUEST_MAX bytes (33 x 1 MiB across 2 branch commits) is also refused TooLarge.
+        sim.create_branch("heavy", None, None, until()).unwrap();
+        let mib = vec![b'z'; crate::VALUE_MAX];
+        for batch in [0..17usize, 17..33usize] {
+            let writes = batch
+                .map(|i| Write::Put {
+                    family: "f".into(),
+                    key: format!("big-{i:02}").into_bytes(),
+                    value: mib.clone(),
+                })
+                .collect();
+            sim.branch_commit("heavy", tx(writes), until()).unwrap();
+        }
+        let byte_err = sim
+            .merge_branch("heavy", MergeStrategy::FailOnConflict, until())
+            .unwrap_err();
+        assert!(matches!(
+            byte_err,
+            Refusal::TooLarge { limit, .. } if limit == crate::REQUEST_MAX
+        ));
+        assert_eq!(sim.head(until()).unwrap(), seed);
+    }
+
+    /// Dropping or merging a direct child of `main` re-arms compaction so previously pinned
+    /// obsolete versions are reclaimed on subsequent `compact` calls (both tight-limit and
+    /// multi-step > TX_MAX sweeps).
+    #[test]
+    fn releasing_main_child_rearms_compaction_and_reclaims_versions() {
+        let sim = SimRecords::new(SimLimits {
+            rows: 10,
+            versions: 2,
+        });
+        sim.commit(tx(vec![put("k", "v1")]), until()).unwrap();
+        sim.create_branch("b", None, None, until()).unwrap();
+        let head = sim.commit(tx(vec![put("k", "v2")]), until()).unwrap();
+        sim.compact(head, until()).unwrap();
+        sim.drop_branch("b", until()).unwrap();
+        sim.compact(head, until()).unwrap();
+        let r3 = sim.commit(tx(vec![put("k", "v3")]), until()).unwrap();
+        assert_eq!(r3, 3);
+
+        // Multi-step (> TX_MAX) pinned versions must all reclaim through `compact` after drop.
+        let wide = SimRecords::new(SimLimits {
+            rows: TX_MAX + 50,
+            versions: 2 * (TX_MAX + 50),
+        });
+        let batch1: Vec<Write> = (0..TX_MAX).map(|i| put(&format!("a{i:04}"), "1")).collect();
+        let batch2: Vec<Write> = (0..50).map(|i| put(&format!("z{i:04}"), "1")).collect();
+        wide.commit(tx(batch1), until()).unwrap();
+        wide.commit(tx(batch2), until()).unwrap();
+        wide.create_branch("pin", None, None, until()).unwrap();
+        let up1: Vec<Write> = (0..TX_MAX).map(|i| put(&format!("a{i:04}"), "2")).collect();
+        let up2: Vec<Write> = (0..50).map(|i| put(&format!("z{i:04}"), "2")).collect();
+        wide.commit(tx(up1), until()).unwrap();
+        let whead = wide.commit(tx(up2), until()).unwrap();
+        wide.compact(whead, until()).unwrap();
+        // Store is full at 2 * (TX_MAX + 50) versions while `pin` holds the old copies.
+        assert!(matches!(
+            wide.commit(tx(vec![put("a0000", "3")]), until()),
+            Err(Refusal::Full { .. })
+        ));
+        wide.drop_branch("pin", until()).unwrap();
+        wide.compact(whead, until()).unwrap();
+        // Now all TX_MAX + 50 old versions are freed, so another full TX_MAX + 50 update fits.
+        let up3: Vec<Write> = (0..TX_MAX).map(|i| put(&format!("a{i:04}"), "3")).collect();
+        let up4: Vec<Write> = (0..50).map(|i| put(&format!("z{i:04}"), "3")).collect();
+        wide.commit(tx(up3), until()).unwrap();
+        wide.commit(tx(up4), until()).unwrap();
+    }
+
+    /// TTL expiry reaps expired branches and their descendants, reclaims overlay bytes and slots,
+    /// refuses operations on expired branches, and re-arms compaction when a main child expires.
+    #[test]
+    fn ttl_expiry_reclaims_overlay_bytes_slots_and_rearms_compaction() {
+        let budgets = SimBudgets {
+            max_branches: 2,
+            branch_overlay_bytes: 32,
+            max_views: 2,
+            view_delta_bytes: 1024,
+            columnar_bytes: 1024,
+        };
+        let sim = SimRecords::with_budgets(
+            SimLimits {
+                rows: 10,
+                versions: 2,
+            },
+            budgets,
+        );
+        sim.commit(tx(vec![put("k", "v1")]), until()).unwrap();
+        sim.create_branch("ephemeral", None, Some(10), until())
+            .unwrap();
+        sim.create_branch("keeper", None, None, until()).unwrap();
+        let head = sim.commit(tx(vec![put("k", "v2")]), until()).unwrap();
+        sim.compact(head, until()).unwrap();
+
+        // Fill overlay budget via ephemeral (1+1+20 = 22B <= 32B).
+        sim.branch_put("ephemeral", "f", b"x", &[b'a'; 20], until())
+            .unwrap();
+        assert_eq!(
+            sim.branch_put("keeper", "f", b"y", &[b'b'; 20], until()),
+            Err(Refusal::Full { limit: 32 })
+        );
+        // At t=9 (< 10), ephemeral is still alive.
+        sim.advance_clock_ms(9).unwrap();
+        assert!(
+            sim.list_branches(until())
+                .unwrap()
+                .iter()
+                .any(|b| b.name == "ephemeral")
+        );
+        // At t=10 (>= 10), ephemeral expires: omitted from list, refused Invalid, bytes reclaimed!
+        sim.advance_clock_ms(1).unwrap();
+        assert!(
+            !sim.list_branches(until())
+                .unwrap()
+                .iter()
+                .any(|b| b.name == "ephemeral")
+        );
+        assert!(matches!(
+            sim.branch_get("ephemeral", "f", b"x", until()),
+            Err(Refusal::Invalid { .. })
+        ));
+        assert!(matches!(
+            sim.branch_put("ephemeral", "f", b"x", b"z", until()),
+            Err(Refusal::Invalid { .. })
+        ));
+        assert!(matches!(
+            sim.merge_branch("ephemeral", MergeStrategy::PreferBranch, until()),
+            Err(Refusal::Invalid { .. })
+        ));
+        // Overlay bytes and branch slot were reclaimed.
+        sim.branch_put("keeper", "f", b"y", &[b'b'; 20], until())
+            .unwrap();
+        // Drop keeper too; compaction was re-armed and reclaims version 1 so v3 commits.
+        sim.drop_branch("keeper", until()).unwrap();
+        sim.compact(head, until()).unwrap();
+        assert_eq!(sim.commit(tx(vec![put("k", "v3")]), until()).unwrap(), 3);
+    }
+
+    /// `FailOnConflict` produces the exact same conflict outcome whether or not `main` compacted
+    /// between a post-fork write+delete and `merge_branch`.
+    #[test]
+    fn fail_on_conflict_is_independent_of_main_compaction() {
+        let run_case = |do_compact: bool| -> MergeOutcome {
+            let sim = SimRecords::new(roomy());
+            sim.commit(tx(vec![put("j", "1")]), until()).unwrap();
+            sim.create_branch("b", None, None, until()).unwrap();
+            sim.commit(tx(vec![put("k", "a")]), until()).unwrap();
+            sim.commit(
+                tx(vec![Write::Delete {
+                    family: "f".into(),
+                    key: b"k".to_vec(),
+                }]),
+                until(),
+            )
+            .unwrap();
+            let head = sim.commit(tx(vec![put("j", "2")]), until()).unwrap();
+            if do_compact {
+                sim.compact(head, until()).unwrap();
+            }
+            sim.branch_put("b", "f", b"k", b"bv", until()).unwrap();
+            sim.merge_branch("b", MergeStrategy::FailOnConflict, until())
+                .unwrap()
+        };
+        let without_compact = run_case(false);
+        let with_compact = run_case(true);
+        assert_eq!(without_compact, with_compact);
+        assert!(matches!(
+            with_compact,
+            MergeOutcome::Conflicted { ref conflicts } if conflicts.len() == 1 && conflicts[0].key == b"k"
+        ));
+
+        // Once the branch is dropped, the conflict-pinned head tombstone is reclaimed on compact.
+        let tight = SimRecords::new(SimLimits {
+            rows: 10,
+            versions: 3,
+        });
+        tight.commit(tx(vec![put("j", "1")]), until()).unwrap();
+        tight.create_branch("b", None, None, until()).unwrap();
+        tight.commit(tx(vec![put("k", "a")]), until()).unwrap();
+        tight
+            .commit(
+                tx(vec![Write::Delete {
+                    family: "f".into(),
+                    key: b"k".to_vec(),
+                }]),
+                until(),
+            )
+            .unwrap();
+        // Compact deletes (k, rev 2) while pinning (j, rev 1) and tombstone (k, rev 3) -> 2 left.
+        let h3 = tight.head(until()).unwrap();
+        tight.compact(h3, until()).unwrap();
+        // Now update j at rev 4 (versions = 3: j@1, k@3 tombstone, j@4).
+        let h4 = tight.commit(tx(vec![put("j", "2")]), until()).unwrap();
+        tight.compact(h4, until()).unwrap();
+        assert!(matches!(
+            tight.commit(tx(vec![put("m", "1")]), until()),
+            Err(Refusal::Full { limit: 3 })
+        ));
+        // Dropping `b` unpins both j@1 and k@3 tombstone; compact leaves only j@4 (1 version).
+        tight.drop_branch("b", until()).unwrap();
+        tight.compact(h4, until()).unwrap();
+        tight
+            .commit(tx(vec![put("m", "1"), put("n", "2")]), until())
+            .unwrap();
+    }
+
+    /// A cursor from one view is rejected by another view (distinct monotonic generations), and
+    /// `BranchDiffCursor::new` validates family/key bounds.
+    #[test]
+    fn view_cursor_generation_isolates_views_and_diff_cursor_validates() {
+        let sim = SimRecords::new(roomy());
+        sim.register_view("v1", until()).unwrap();
+        sim.register_view("v2", until()).unwrap();
+        let (_, c1) = sim
+            .poll_view_deltas("v1", ViewCursor::start(), 8, until())
+            .unwrap();
+        let (_, c2) = sim
+            .poll_view_deltas("v2", ViewCursor::start(), 8, until())
+            .unwrap();
+        assert_ne!(c1.generation, c2.generation);
+        assert!(matches!(
+            sim.poll_view_deltas("v2", c1, 8, until()),
+            Err(Refusal::Invalid { .. })
+        ));
+        assert!(matches!(
+            sim.poll_view_deltas("v1", ViewCursor::with_generation(999, 0, 0), 8, until()),
+            Err(Refusal::Invalid { .. })
+        ));
+
+        assert!(BranchDiffCursor::new("good_fam", b"k".to_vec()).is_ok());
+        assert!(matches!(
+            BranchDiffCursor::new("BAD!", b"k".to_vec()),
+            Err(Refusal::Invalid { .. })
+        ));
+        assert!(matches!(
+            BranchDiffCursor::new("good_fam", Vec::new()),
+            Err(Refusal::Invalid { .. })
+        ));
     }
 }

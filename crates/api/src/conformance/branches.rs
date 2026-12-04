@@ -1,5 +1,4 @@
-//! Speculative branching conformance suite (`CLAUDE.md §9`,
-//! `docs/CONCURRENCY_DESIGN_PT2.md` §10.1).
+//! Speculative branching conformance suite (`CLAUDE.md §9`).
 //!
 //! Every [`BranchStore`] implementation — both [`crate::sim::SimRecords`] and live database
 //! adapters — passes every case in [`cases`].
@@ -8,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use super::{Failure, Report, ensure, fine, refused, same};
 use crate::branch::{
-    BRANCH_NAME_MAX, BranchDiffEntry, BranchDiffKind, BranchId, BranchStore, MAIN_BRANCH,
-    MergeConflict, MergeOutcome, MergeStrategy,
+    BRANCH_NAME_MAX, BranchDiffCursor, BranchDiffEntry, BranchDiffKind, BranchDiffPage, BranchId,
+    BranchStore, MAIN_BRANCH, MergeConflict, MergeOutcome, MergeStrategy,
 };
-use crate::{Cond, Refusal, Tx, Write};
+use crate::{Cond, Refusal, SCAN_MAX, TX_MAX, Tx, Write};
 
 /// One clause of the [`crate::branch::Branches`] / [`BranchStore`] contract.
 pub struct BranchCase {
@@ -267,61 +266,106 @@ fn b4_diff_accuracy(s: &dyn BranchStore, until: Instant) -> Result<(), Failure> 
 
     let base_diff = fine(
         "diff against fork base",
-        s.diff_branch("feat", None, 100, until),
+        s.diff_branch("feat", None, None, 100, until),
     )?;
     same(
         "diff against fork base",
         base_diff,
-        vec![
-            entry(b"a", BranchDiffKind::Modified),
-            entry(b"b", BranchDiffKind::Removed),
-            entry(b"d", BranchDiffKind::Added),
-        ],
+        BranchDiffPage {
+            entries: vec![
+                entry(b"a", BranchDiffKind::Modified),
+                entry(b"b", BranchDiffKind::Removed),
+                entry(b"d", BranchDiffKind::Added),
+            ],
+            more: false,
+        },
     )?;
 
-    let limited = fine("diff with limit 2", s.diff_branch("feat", None, 2, until))?;
+    let page1 = fine(
+        "diff with limit 2",
+        s.diff_branch("feat", None, None, 2, until),
+    )?;
     same(
-        "limited diff",
-        limited,
-        vec![
-            entry(b"a", BranchDiffKind::Modified),
-            entry(b"b", BranchDiffKind::Removed),
-        ],
+        "limited diff page 1",
+        page1.clone(),
+        BranchDiffPage {
+            entries: vec![
+                entry(b"a", BranchDiffKind::Modified),
+                entry(b"b", BranchDiffKind::Removed),
+            ],
+            more: true,
+        },
+    )?;
+    let next_cur = page1
+        .next_cursor()
+        .ok_or_else(|| "expected next_cursor on page 1".to_owned())?;
+    let page2 = fine(
+        "diff page 2 after cursor",
+        s.diff_branch("feat", None, Some(&next_cur), 2, until),
+    )?;
+    same(
+        "limited diff page 2",
+        page2,
+        BranchDiffPage {
+            entries: vec![entry(b"d", BranchDiffKind::Added)],
+            more: false,
+        },
     )?;
 
-    let zero_err = refused("diff with limit 0", s.diff_branch("feat", None, 0, until))?;
+    let bad_after = BranchDiffCursor {
+        family: "Not A Family!".to_owned(),
+        key: b"a".to_vec(),
+    };
+    let bad_cur_err = refused(
+        "diff with invalid after cursor",
+        s.diff_branch("feat", None, Some(&bad_after), 10, until),
+    )?;
+    ensure(matches!(bad_cur_err, Refusal::Invalid { .. }), || {
+        format!("bad cursor refused as {bad_cur_err:?}, not Invalid")
+    })?;
+
+    let zero_err = refused(
+        "diff with limit 0",
+        s.diff_branch("feat", None, None, 0, until),
+    )?;
     ensure(matches!(zero_err, Refusal::Invalid { .. }), || {
         format!("limit 0 refused as {zero_err:?}, not Invalid")
     })?;
 
     let vs_other = fine(
         "diff against sibling",
-        s.diff_branch("feat", Some("other"), 100, until),
+        s.diff_branch("feat", Some("other"), None, 100, until),
     )?;
     same(
         "diff against sibling",
         vs_other,
-        vec![
-            entry(b"a", BranchDiffKind::Modified),
-            entry(b"b", BranchDiffKind::Removed),
-            entry(b"d", BranchDiffKind::Added),
-            entry(b"e", BranchDiffKind::Removed),
-        ],
+        BranchDiffPage {
+            entries: vec![
+                entry(b"a", BranchDiffKind::Modified),
+                entry(b"b", BranchDiffKind::Removed),
+                entry(b"d", BranchDiffKind::Added),
+                entry(b"e", BranchDiffKind::Removed),
+            ],
+            more: false,
+        },
     )?;
 
     let vs_main = fine(
         "diff against current main",
-        s.diff_branch("feat", Some(MAIN_BRANCH), 100, until),
+        s.diff_branch("feat", Some(MAIN_BRANCH), None, 100, until),
     )?;
     same(
         "diff against current main",
         vs_main,
-        vec![
-            entry(b"a", BranchDiffKind::Modified),
-            entry(b"b", BranchDiffKind::Removed),
-            entry(b"d", BranchDiffKind::Added),
-            entry(b"m", BranchDiffKind::Removed),
-        ],
+        BranchDiffPage {
+            entries: vec![
+                entry(b"a", BranchDiffKind::Modified),
+                entry(b"b", BranchDiffKind::Removed),
+                entry(b"d", BranchDiffKind::Added),
+                entry(b"m", BranchDiffKind::Removed),
+            ],
+            more: false,
+        },
     )
 }
 
@@ -660,6 +704,254 @@ fn b9_cas_and_deadline(s: &dyn BranchStore, until: Instant) -> Result<(), Failur
     })
 }
 
+fn b10_oversized_merge_refused(s: &dyn BranchStore, until: Instant) -> Result<(), Failure> {
+    fine("fork big", s.create_branch("big", None, None, until))?;
+    let half = TX_MAX.checked_div(2).unwrap_or(0).saturating_add(100);
+    for chunk in 0..2usize {
+        let mut writes = Vec::with_capacity(half);
+        for i in 0..half {
+            writes.push(Write::Put {
+                family: F.to_owned(),
+                key: format!("k{chunk}-{i:04}").into_bytes(),
+                value: b"v".to_vec(),
+            });
+        }
+        fine(
+            "branch_commit chunk",
+            s.branch_commit(
+                "big",
+                Tx {
+                    conds: Vec::new(),
+                    writes,
+                },
+                until,
+            ),
+        )?;
+    }
+
+    let err = refused(
+        "merge > TX_MAX net writes into main",
+        s.merge_branch("big", MergeStrategy::FailOnConflict, until),
+    )?;
+    ensure(
+        matches!(err, Refusal::TooLarge { limit, .. } if limit == TX_MAX),
+        || format!("oversized merge refused as {err:?}, not TooLarge {{ limit: {TX_MAX} }}"),
+    )?;
+
+    same(
+        "main untouched after refused merge",
+        val(s, MAIN_BRANCH, b"k0-0000", until)?,
+        None,
+    )?;
+    same(
+        "branch preserved after refused merge",
+        val(s, "big", b"k0-0000", until)?,
+        Some(b"v".to_vec()),
+    )?;
+    let listed = fine("list_branches", s.list_branches(until))?;
+    ensure(listed.iter().any(|b| b.name == "big"), || {
+        "branch dropped despite refused merge".to_owned()
+    })
+}
+
+fn b11_diff_pagination_past_scan_max(s: &dyn BranchStore, until: Instant) -> Result<(), Failure> {
+    fine("fork wide", s.create_branch("wide", None, None, until))?;
+    let f2 = "branch_conf_b";
+    let per_family = SCAN_MAX.checked_div(2).unwrap_or(0).saturating_add(100);
+    let total_expected = per_family.saturating_mul(2);
+    for fam in [F, f2] {
+        let mut writes = Vec::with_capacity(per_family);
+        for i in 0..per_family {
+            writes.push(Write::Put {
+                family: fam.to_owned(),
+                key: format!("k-{i:04}").into_bytes(),
+                value: b"v".to_vec(),
+            });
+        }
+        fine(
+            "branch_commit wide chunk",
+            s.branch_commit(
+                "wide",
+                Tx {
+                    conds: Vec::new(),
+                    writes,
+                },
+                until,
+            ),
+        )?;
+    }
+
+    for against in [None, Some(MAIN_BRANCH)] {
+        let mut collected: Vec<BranchDiffEntry> = Vec::with_capacity(total_expected);
+        let mut cursor: Option<BranchDiffCursor> = None;
+        let mut pages = 0usize;
+        loop {
+            let page = fine(
+                "paginated diff_branch",
+                s.diff_branch("wide", against, cursor.as_ref(), usize::MAX, until),
+            )?;
+            pages = pages.saturating_add(1);
+            if pages == 1 {
+                same("page 1 capped at SCAN_MAX", page.entries.len(), SCAN_MAX)?;
+                same("page 1 signals more", page.more, true)?;
+            }
+            let next = page.next_cursor();
+            collected.extend(page.entries);
+            if !page.more {
+                same("final page next_cursor is None", next, None)?;
+                break;
+            }
+            cursor = next;
+            ensure(pages <= 4, || {
+                format!("diff pagination exceeded expected page count ({pages})")
+            })?;
+        }
+        same(
+            "total paginated diff entries",
+            collected.len(),
+            total_expected,
+        )?;
+        for pair in collected.windows(2) {
+            if let [a, b] = pair {
+                ensure((&a.family, &a.key) < (&b.family, &b.key), || {
+                    format!(
+                        "diff entries not strictly ordered: ({}, {:?}) >= ({}, {:?})",
+                        a.family, a.key, b.family, b.key
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn b12_ttl_expiry_and_reclamation(s: &dyn BranchStore, until: Instant) -> Result<(), Failure> {
+    fine(
+        "create short",
+        s.create_branch("short", None, Some(50), until),
+    )?;
+    fine(
+        "create long",
+        s.create_branch("long", None, Some(500), until),
+    )?;
+    fine(
+        "create eternal",
+        s.create_branch("eternal", None, None, until),
+    )?;
+    fine(
+        "create parent_exp",
+        s.create_branch("parent_exp", None, Some(20), until),
+    )?;
+    fine(
+        "create child_dep",
+        s.create_branch("child_dep", Some("parent_exp"), None, until),
+    )?;
+    fine(
+        "write short",
+        s.branch_put("short", F, b"k", b"payload", until),
+    )?;
+    fine(
+        "write child_dep",
+        s.branch_put("child_dep", F, b"c", b"nested", until),
+    )?;
+
+    // Just before parent_exp expires (19 < 20): all branches remain live.
+    fine("advance 19ms", s.advance_branch_clock_ms(19, until))?;
+    let listed19 = fine("list at 19ms", s.list_branches(until))?;
+    ensure(
+        listed19.iter().any(|b| b.name == "parent_exp")
+            && listed19.iter().any(|b| b.name == "child_dep")
+            && listed19.iter().any(|b| b.name == "short"),
+        || "branches expired early before ttl_ms".to_owned(),
+    )?;
+
+    // At 20ms: parent_exp and its descendant child_dep both expire; short (50ms) stays live.
+    fine("advance 1ms to 20ms", s.advance_branch_clock_ms(1, until))?;
+    let listed20 = fine("list at 20ms", s.list_branches(until))?;
+    ensure(
+        !listed20.iter().any(|b| b.name == "parent_exp")
+            && !listed20.iter().any(|b| b.name == "child_dep"),
+        || "expired parent or orphaned child still listed".to_owned(),
+    )?;
+    ensure(listed20.iter().any(|b| b.name == "short"), || {
+        "short expired prematurely at 20ms".to_owned()
+    })?;
+    let child_get = refused(
+        "get orphaned child",
+        s.branch_get("child_dep", F, b"c", until),
+    )?;
+    ensure(matches!(child_get, Refusal::Invalid { .. }), || {
+        format!("orphaned child get refused as {child_get:?}, not Invalid")
+    })?;
+
+    // At 49ms: short is still live.
+    fine("advance 29ms to 49ms", s.advance_branch_clock_ms(29, until))?;
+    same(
+        "short readable at 49ms",
+        val(s, "short", b"k", until)?,
+        Some(b"payload".to_vec()),
+    )?;
+
+    // At 50ms: short expires; omitted from list and refused on every operation.
+    fine("advance 1ms to 50ms", s.advance_branch_clock_ms(1, until))?;
+    let listed50 = fine("list at 50ms", s.list_branches(until))?;
+    let names50: Vec<&str> = listed50.iter().map(|b| b.name.as_str()).collect();
+    same(
+        "only unexpired branches remain",
+        names50,
+        vec![MAIN_BRANCH, "eternal", "long"],
+    )?;
+
+    let e_get = refused("get expired branch", s.branch_get("short", F, b"k", until))?;
+    let e_put = refused(
+        "put expired branch",
+        s.branch_put("short", F, b"k2", b"v", until),
+    )?;
+    let e_commit = refused(
+        "commit expired branch",
+        s.branch_commit(
+            "short",
+            Tx {
+                conds: Vec::new(),
+                writes: vec![Write::Put {
+                    family: F.to_owned(),
+                    key: b"k3".to_vec(),
+                    value: b"v".to_vec(),
+                }],
+            },
+            until,
+        ),
+    )?;
+    let e_diff = refused(
+        "diff expired branch",
+        s.diff_branch("short", None, None, 10, until),
+    )?;
+    let e_merge = refused(
+        "merge expired branch",
+        s.merge_branch("short", MergeStrategy::PreferBranch, until),
+    )?;
+    let e_drop = refused("drop expired branch", s.drop_branch("short", until))?;
+    for (op, err) in [
+        ("branch_get", e_get),
+        ("branch_put", e_put),
+        ("branch_commit", e_commit),
+        ("diff_branch", e_diff),
+        ("merge_branch", e_merge),
+        ("drop_branch", e_drop),
+    ] {
+        ensure(matches!(err, Refusal::Invalid { .. }), || {
+            format!("{op} on expired branch refused as {err:?}, not Invalid")
+        })?;
+    }
+
+    // Reaped name and overlay slot can be reused cleanly.
+    let recreated = fine(
+        "recreate short after expiry",
+        s.create_branch("short", None, None, until),
+    )?;
+    same("recreated overlay_bytes", recreated.overlay_bytes, 0)
+}
+
 /// Complete reusable conformance suite for [`crate::branch::Branches`] / [`BranchStore`].
 pub fn cases() -> Vec<BranchCase> {
     vec![
@@ -680,7 +972,7 @@ pub fn cases() -> Vec<BranchCase> {
         },
         BranchCase {
             id: "BRANCH-4",
-            says: "diff_branch reports exact Added/Modified/Removed entries in key order, elides net no-ops, respects limit and against",
+            says: "diff_branch reports paginated Added/Modified/Removed entries in key order, elides net no-ops, respects after/limit/against, and validates cursors",
             check: b4_diff_accuracy,
         },
         BranchCase {
@@ -707,6 +999,21 @@ pub fn cases() -> Vec<BranchCase> {
             id: "BRANCH-9",
             says: "branch commits enforce CAS conditions atomically against inherited state and refuse elapsed deadlines",
             check: b9_cas_and_deadline,
+        },
+        BranchCase {
+            id: "BRANCH-10",
+            says: "merging > TX_MAX net writes into main is refused TooLarge leaving both main and branch untouched",
+            check: b10_oversized_merge_refused,
+        },
+        BranchCase {
+            id: "BRANCH-11",
+            says: "diff_branch paginates cleanly past SCAN_MAX differences across families with accurate more flag and zero drops",
+            check: b11_diff_pagination_past_scan_max,
+        },
+        BranchCase {
+            id: "BRANCH-12",
+            says: "ttl_ms expires branches and descendants once now_ms >= created_at_ms + ttl_ms, omitting them from list_branches and refusing operations Invalid",
+            check: b12_ttl_expiry_and_reclamation,
         },
     ]
 }

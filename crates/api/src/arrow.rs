@@ -1,13 +1,13 @@
-//! Sans-IO columnar Apache Arrow batch seam (`CLAUDE.md §9`,
-//! `docs/CONCURRENCY_DESIGN_PT2.md` §12.1).
+//! Sans-IO columnar Apache Arrow batch seam (`CLAUDE.md §9`, `docs/design/columnar.md`).
 //!
 //! Aligned with `crates/amphora-ffi/src/arrow_c.rs` and the Apache Arrow Columnar Format:
 //! - Validity bitmaps and boolean buffers are LSB-first bit-packed (`8` bits per byte; bit
 //!   `i % 8` of byte `i / 8` is set when row `i` is valid / `true`).
 //! - Variable-width `Utf8` and `Binary` buffers use `row_count + 1` non-negative, monotonically
 //!   non-decreasing 32-bit byte offsets indexing into contiguous `data`.
-//! - Every batch validates structural invariants, offset monotonicity, UTF-8 validity, bitmap
-//!   lengths, non-nullability, and [`RESULT_MAX`] byte bounds at the boundary.
+//! - Every batch validates structural invariants, Arrow C Data `i64` row-count bounds, offset
+//!   monotonicity, UTF-8 validity, bitmap lengths, non-nullability, and [`RESULT_MAX`] byte
+//!   bounds at the boundary.
 
 use std::mem::size_of;
 use std::time::Instant;
@@ -231,9 +231,11 @@ impl ArrowBatch {
         Ok(total)
     }
 
-    /// Strictly validates all structural, type, offset, UTF-8, bitmap, nullability, and
-    /// [`RESULT_MAX`] byte-bound invariants.
+    /// Strictly validates all structural, Arrow C Data `i64` row-count, type, offset, UTF-8,
+    /// bitmap, nullability, and [`RESULT_MAX`] byte-bound invariants.
     pub fn validate(&self) -> Result<(), Refusal> {
+        let max_rows = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
+        bound("arrow row_count", self.row_count, max_rows)?;
         if self.fields.len() != self.columns.len() {
             return Err(invalid(
                 "arrow batch",

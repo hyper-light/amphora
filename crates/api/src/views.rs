@@ -1,10 +1,9 @@
-//! Streaming DBSP continuous reactive view seam (`CLAUDE.md §9`,
-//! `docs/CONCURRENCY_DESIGN_PT2.md` §10.2).
+//! Streaming DBSP continuous reactive view seam (`CLAUDE.md §9`).
 //!
 //! Aligned with `crates/engine/incremental/streaming.rs`: each committed epoch emits consolidated
 //! Z-set delta rows (`weight > 0` insert, `weight < 0` retract; zero-weight entries elided),
-//! addressed by a strictly monotonic [`ViewCursor`] `(epoch, seq)` and woken event-driven without
-//! polling loops (`event-driven`).
+//! addressed by a strictly monotonic [`ViewCursor`] `(generation, epoch, seq)` and woken
+//! event-driven without polling loops (`event-driven`).
 
 use std::fmt;
 use std::time::Instant;
@@ -36,7 +35,7 @@ impl ViewName {
         {
             return Err(invalid(
                 "view name",
-                "use 1 to 64 ASCII bytes of a-z, A-Z, 0-9, _, -, .",
+                &format!("use 1 to {VIEW_NAME_MAX} ASCII bytes of a-z, A-Z, 0-9, _, -, ."),
             ));
         }
         Ok(Self(raw.to_owned()))
@@ -205,24 +204,57 @@ impl ViewDeltaBatch {
 
 /// Monotonic consumer position in a reactive view's delta stream.
 ///
-/// [`ViewCursor::START`] (`epoch: 0, seq: 0`) begins before the first emitted delta. Within an
-/// epoch `e`, rows are numbered `1..=rows_in_epoch`, so cursor `(e, k)` records that the consumer
-/// has processed all epochs `< e` and the first `k` rows of epoch `e`.
+/// Every view registration receives a monotonically increasing `generation >= 1`.
+/// [`ViewCursor::START`] / [`ViewCursor::start()`] (`generation: 0, epoch: 0, seq: 0`) begins
+/// before the first emitted delta of the view's current incarnation. Every cursor returned by
+/// [`ReactiveViews::poll_view_deltas`] or [`ReactiveViews::wait_view_deltas`] carries the active
+/// view's `generation`; presenting a cursor with a nonzero `generation` that does not match the
+/// currently registered view is refused with [`Refusal::Invalid`].
+///
+/// Within an epoch `e`, rows are numbered `1..=rows_in_epoch`, so cursor `(g, e, k)` records that
+/// the consumer has processed all epochs `< e` and the first `k` rows of epoch `e` for view
+/// generation `g`.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 pub struct ViewCursor {
+    pub generation: u64,
     pub epoch: u64,
     pub seq: u64,
 }
 
 impl ViewCursor {
-    /// Initial cursor before any emitted delta epoch.
-    pub const START: Self = Self { epoch: 0, seq: 0 };
+    /// Initial cursor before any emitted delta epoch of the active view incarnation.
+    pub const START: Self = Self {
+        generation: 0,
+        epoch: 0,
+        seq: 0,
+    };
 
+    /// Returns [`ViewCursor::START`], positioning at the beginning of the current view's stream.
+    #[must_use]
+    pub const fn start() -> Self {
+        Self::START
+    }
+
+    /// Constructs a cursor for `(epoch, seq)` unbound to a specific generation (`generation = 0`).
     #[must_use]
     pub const fn new(epoch: u64, seq: u64) -> Self {
-        Self { epoch, seq }
+        Self {
+            generation: 0,
+            epoch,
+            seq,
+        }
+    }
+
+    /// Constructs a cursor bound to a specific view `generation`, `epoch`, and `seq`.
+    #[must_use]
+    pub const fn with_generation(generation: u64, epoch: u64, seq: u64) -> Self {
+        Self {
+            generation,
+            epoch,
+            seq,
+        }
     }
 }
 
@@ -233,9 +265,11 @@ pub trait ReactiveViews: Send + Sync {
 
     /// Non-blocking read of committed deltas for `view` strictly after `since`, returning at most
     /// `max_rows` (clamped at [`crate::SCAN_MAX`], `0` refused) across one or more ordered
-    /// [`ViewDeltaBatch`]es and the updated monotonic [`ViewCursor`].
+    /// [`ViewDeltaBatch`]es and the updated monotonic [`ViewCursor`] stamped with the active
+    /// view's `generation`.
     ///
-    /// Returns `(Vec::new(), since)` when no unseen deltas are available yet.
+    /// Refuses cursors whose nonzero `generation` does not match the currently registered view
+    /// (`Refusal::Invalid`).
     fn poll_view_deltas(
         &self,
         view: &str,
@@ -248,7 +282,8 @@ pub trait ReactiveViews: Send + Sync {
     ///
     /// Returns immediately when unseen deltas already exist; otherwise parks on the view's event
     /// notification (zero polling loops) until a producer publishes new deltas, the view is
-    /// dropped, or `deadline` elapses (`Err(Refusal::Timeout)`).
+    /// dropped or replaced by a newer generation (`Refusal::Invalid`), or `deadline` elapses
+    /// (`Err(Refusal::Timeout)`).
     fn wait_view_deltas(
         &self,
         view: &str,
