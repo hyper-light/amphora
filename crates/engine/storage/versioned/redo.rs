@@ -2430,14 +2430,15 @@ impl Redo {
                 self.flushes.fetch_add(1, Ordering::Relaxed);
                 self.flushed.fetch_add(records, Ordering::Relaxed);
             }
-            let d = lane
-                .durable
-                .fetch_max(through_t, Ordering::AcqRel)
-                .max(through_t);
             {
+                // Update `dirty_since_ts` BEFORE publishing `lane.durable` under `pending` lock so
+                // any caller whose lock-free `is_clean_for` observes the new `durable` is
+                // happens-before guaranteed to observe the cleared `dirty_since_ts` in `durable()`.
                 let mut p = lane.pending.lock();
+                let d = lane.durable.load(Ordering::Acquire).max(through_t);
                 let next_dirty = earliest_undurable(&mut p, d);
                 lane.dirty_since_ts.store(next_dirty, Ordering::Release);
+                lane.durable.fetch_max(through_t, Ordering::AcqRel);
             }
             drop(ends);
             if let Some(ticket) = ticket {
@@ -2530,14 +2531,12 @@ impl Redo {
                 *e = 0;
             }
             ends.scratch = Vec::new();
-            let d = lane
-                .durable
-                .fetch_max(covered, Ordering::AcqRel)
-                .max(covered);
             {
                 let mut p = lane.pending.lock();
+                let d = lane.durable.load(Ordering::Acquire).max(covered);
                 let next_dirty = earliest_undurable(&mut p, d);
                 lane.dirty_since_ts.store(next_dirty, Ordering::Release);
+                lane.durable.fetch_max(covered, Ordering::AcqRel);
             }
         }
         if let Some(n) = self.logged.get(turn) {

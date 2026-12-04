@@ -1398,4 +1398,84 @@ mod tests {
         conn.set_yield_injector(None);
         assert_eq!((rows, paused), (300, 1));
     }
+
+    /// Phase 1 (`Switch::scratch` + `Op::Header`): verifies `Switch` recycles its per-connection
+    /// `TxnScratch` across consecutive SQL commit, rollback, and read-only transactions without
+    /// losing or reallocating its scratch bundle, and persists `Op::Header` / monotonic
+    /// `pg_next_oid` across file reopen.
+    #[test]
+    fn phase1_switch_recycles_txn_scratch_and_persists_op_header_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("switch_phase1.db");
+        let path_str = path.to_str().unwrap();
+
+        let expected_meta = super::HeaderMetadata::new(11, 77, 0x4150_4852, 42_000);
+        {
+            let io: Arc<dyn crate::IO> = Arc::new(crate::PlatformIO::new().unwrap());
+            let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+                .db_opts(crate::DatabaseOpts::new());
+            let db = crate::Database::open(io, path_str, opts).unwrap();
+            let conn = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let switch = conn.versioned_for(crate::MAIN_DB_ID).unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+
+            // Consecutive commit, rollback, and read-only transactions must retain the warmed
+            // `TxnScratch` on `Switch` after every completed transaction.
+            for i in 0..10i64 {
+                conn.execute(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+                    .unwrap();
+                assert!(
+                    switch.scratch.lock().is_some(),
+                    "Switch must retain recycled TxnScratch after commit {i}"
+                );
+            }
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO t VALUES (999, 'rolled_back')")
+                .unwrap();
+            conn.execute("ROLLBACK").unwrap();
+            assert!(
+                switch.scratch.lock().is_some(),
+                "Switch must retain recycled TxnScratch after ROLLBACK"
+            );
+            let mut stmt = conn.prepare("SELECT COUNT(*) FROM t").unwrap();
+            let rows = stmt.run_collect_rows().unwrap();
+            assert_eq!(rows, vec![vec![crate::Value::from_i64(10)]]);
+            assert!(
+                switch.scratch.lock().is_some(),
+                "Switch must retain recycled TxnScratch after read-only SELECT"
+            );
+
+            // Atomic `Op::Header` update combined with SQL DML inside one transaction + monotonic
+            // `pg_next_oid` advance via Switch.
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO t VALUES (10, 'with_header')")
+                .unwrap();
+            switch.set_header_metadata(expected_meta).unwrap();
+            conn.execute("COMMIT").unwrap();
+            assert_eq!(switch.header_metadata(), expected_meta);
+            // Attempting a regressive OID advance returns current high-water mark unchanged.
+            assert_eq!(switch.advance_pg_next_oid(12_000).unwrap(), 42_000);
+            assert_eq!(switch.advance_pg_next_oid(50_000).unwrap(), 50_000);
+        }
+
+        // Reopen file database: both table rows and Op::Header metadata must persist.
+        let io: Arc<dyn crate::IO> = Arc::new(crate::PlatformIO::new().unwrap());
+        let opts = crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+            .db_opts(crate::DatabaseOpts::new());
+        let db = crate::Database::open(io, path_str, opts).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let switch = conn.versioned_for(crate::MAIN_DB_ID).unwrap();
+        assert_eq!(
+            switch.header_metadata(),
+            super::HeaderMetadata::new(11, 77, 0x4150_4852, 50_000)
+        );
+        let mut stmt = conn.prepare("SELECT COUNT(*) FROM t").unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows, vec![vec![crate::Value::from_i64(11)]]);
+    }
 }

@@ -1704,6 +1704,91 @@ impl UndoSlabBank {
             .get_segment(segment_id)
             .map(Segment::meta)
     }
+
+    /// O(1) active-segment tail pop for an uncommitted detached undo record (used by rollback /
+    /// `VTree::restore` on both success and refused-split failure paths).
+    ///
+    /// - If `handle` is the sole record in its segment (active or single-record overflow), drops
+    ///   the segment immediately and returns its full capacity bytes to the memory budget.
+    /// - If `handle` sits at the exact tail of an active segment with earlier records preceding
+    ///   it, rewinds `committed_len` in place so subsequent appends immediately reuse those bytes.
+    /// - Otherwise returns [`PopTailOutcome::NotAtTail`] without mutating state.
+    pub fn pop_tail(&mut self, handle: VersionHandle) -> Result<PopTailOutcome> {
+        let Some((worker, segment, offset)) = handle.unpack() else {
+            return Ok(PopTailOutcome::NotAtTail);
+        };
+        let Some(lane) = self.workers.get_mut(worker) else {
+            return Ok(PopTailOutcome::NotAtTail);
+        };
+        let Ok(seg_id) = u32::try_from(segment) else {
+            return Ok(PopTailOutcome::NotAtTail);
+        };
+        let Some(seg) = lane.get_segment(seg_id) else {
+            return Ok(PopTailOutcome::NotAtTail);
+        };
+        let committed = seg.committed_len.load(Ordering::Acquire);
+        let delta = seg.decode_at(offset)?;
+        let record_len = RECORD_HEADER_BYTES
+            .checked_add(delta.payload.len())
+            .ok_or(LimboError::IntegerOverflow)?;
+        let record_end = offset
+            .checked_add(record_len)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if record_end != committed {
+            return Ok(PopTailOutcome::NotAtTail);
+        }
+
+        let count = seg.record_count.load(Ordering::Acquire);
+        let active_id = lane.active_segment_id.load(Ordering::Acquire);
+        if count == 1 && offset == SEGMENT_HEADER_BYTES {
+            if let Some(removed) = lane.take_segment(seg_id) {
+                let cap = removed.capacity_bytes();
+                drop(removed);
+                self.budget.give(cap);
+                self.live_segments.fetch_sub(1, Ordering::AcqRel);
+                self.total_records.fetch_sub(1, Ordering::AcqRel);
+                if seg_id == active_id {
+                    lane.active_segment_id
+                        .store(NO_ACTIVE_SEGMENT, Ordering::Release);
+                }
+                let first = lane.first_live_segment.load(Ordering::Acquire);
+                let next = lane.next_segment_id.load(Ordering::Acquire);
+                if seg_id == first {
+                    let mut new_first = first.saturating_add(1);
+                    while new_first < next && lane.get_segment(new_first).is_none() {
+                        new_first = new_first.saturating_add(1);
+                    }
+                    lane.first_live_segment.store(new_first, Ordering::Release);
+                }
+                return Ok(PopTailOutcome::SegmentFreed {
+                    bytes_reclaimed: cap,
+                });
+            }
+            return Ok(PopTailOutcome::NotAtTail);
+        }
+        if seg_id != active_id {
+            return Ok(PopTailOutcome::NotAtTail);
+        }
+        seg.committed_len.store(offset, Ordering::Release);
+        seg.record_count.fetch_sub(1, Ordering::AcqRel);
+        self.total_records.fetch_sub(1, Ordering::AcqRel);
+        Ok(PopTailOutcome::Rewound {
+            bytes_reusable: record_len,
+        })
+    }
+}
+
+/// Outcome of an O(1) tail pop via [`UndoSlabBank::pop_tail`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopTailOutcome {
+    /// Record sat at the tail of an active segment with earlier records; `committed_len` rewound
+    /// in place so subsequent appends immediately reuse `bytes_reusable`.
+    Rewound { bytes_reusable: usize },
+    /// Record was the sole record in its segment (active or overflow); the segment was dropped
+    /// and `bytes_reclaimed` immediately refunded to the memory budget.
+    SegmentFreed { bytes_reclaimed: u64 },
+    /// Record did not sit at the tail of an active segment (or was already reclaimed).
+    NotAtTail,
 }
 
 /// Per-head specification passed into [`UndoSlabBank::compact_for_per_head_snapshots`].
@@ -2435,6 +2520,27 @@ impl GraveyardIndex {
         inner.entries.get(key)?.lookup_as_of(snap_ts)
     }
 
+    /// Runs `f` with the earliest visible tombstone for `key` at `snap_ts` while holding the
+    /// graveyard read lock, keeping any nested [`UndoSlabBank`] handle dereference atomic against
+    /// concurrent handle rewrites during compaction.
+    ///
+    /// Fast path: invokes `f(None)` with 1 `Acquire` load and 0 locks when
+    /// `!self.needs_graveyard(snap_ts)`.
+    #[inline]
+    pub fn lookup_with<R>(
+        &self,
+        key: &[u8],
+        snap_ts: u64,
+        f: impl FnOnce(Option<GraveyardEntry>) -> Result<R>,
+    ) -> Result<R> {
+        if !self.needs_graveyard(snap_ts) {
+            return f(None);
+        }
+        let inner = self.inner.read();
+        let entry = inner.entries.get(key).and_then(|t| t.lookup_as_of(snap_ts));
+        f(entry)
+    }
+
     /// Scans all tombstones in `range` visible to `snap_ts` (`delete_ts > snap_ts`) in sorted key
     /// order.
     ///
@@ -2633,6 +2739,74 @@ impl GraveyardIndex {
             }
         }
         Ok(rewritten)
+    }
+
+    /// Atomically collects every graveyard tombstone into `specs`, runs `compact` (which compacts
+    /// `UndoSlabBank` and updates `specs` in place), and rewrites every graveyard `prev_handle`
+    /// while continuously holding the graveyard write lock so no concurrent reader or pruner can
+    /// observe stale pre-compaction handles or shift entry order.
+    pub fn compact_with_lock<F>(&self, specs: &mut Vec<PerHeadCompaction>, compact: F) -> Result<()>
+    where
+        F: FnOnce(&mut [PerHeadCompaction]) -> Result<()>,
+    {
+        let mut inner = self.inner.write();
+        let start = specs.len();
+        for tombstones in inner.entries.values() {
+            match tombstones {
+                KeyTombstones::One(entry) => {
+                    specs.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+                    specs.push(PerHeadCompaction {
+                        head: entry.prev_handle,
+                        cell_ts: Some(entry.delete_ts),
+                        kept_count: 0,
+                    });
+                }
+                KeyTombstones::Many(vec) => {
+                    specs
+                        .try_reserve(vec.len())
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                    for entry in vec {
+                        specs.push(PerHeadCompaction {
+                            head: entry.prev_handle,
+                            cell_ts: Some(entry.delete_ts),
+                            kept_count: 0,
+                        });
+                    }
+                }
+            }
+        }
+        compact(specs.as_mut_slice())?;
+        if let Some(gy_specs) = specs.get(start..) {
+            let mut idx = 0usize;
+            for tombstones in inner.entries.values_mut() {
+                match tombstones {
+                    KeyTombstones::One(entry) => {
+                        if let Some(spec) = gy_specs.get(idx) {
+                            entry.prev_handle = spec.head;
+                        }
+                        idx = idx.saturating_add(1);
+                    }
+                    KeyTombstones::Many(vec) => {
+                        for entry in vec.iter_mut() {
+                            if let Some(spec) = gy_specs.get(idx) {
+                                entry.prev_handle = spec.head;
+                            }
+                            idx = idx.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts distinct keys currently in the graveyard that do not satisfy `already_counted`.
+    pub fn count_keys_not_in(&self, already_counted: impl Fn(&[u8]) -> bool) -> usize {
+        if self.graveyard_max_ts.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let inner = self.inner.read();
+        inner.entries.keys().filter(|k| !already_counted(k)).count()
     }
 
     /// Exact bytes currently held by tombstones in the graveyard.

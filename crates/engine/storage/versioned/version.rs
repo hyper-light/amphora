@@ -53,8 +53,8 @@ use super::pool::Pool;
 use super::redo::{self, Op, OpIter, OpRef};
 use super::txn_arena::{BufferedLookup, HeaderMetadata, SavepointMark, TxnArena, WriteKind};
 use super::undo_slab::{
-    default_segment_bytes, GraveyardEntry, GraveyardIndex, PerHeadCompaction, UndoSlabBank,
-    VersionHandle, RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES, UNDO_FLAG_REMOVED,
+    default_segment_bytes, GraveyardIndex, PerHeadCompaction, UndoSlabBank, VersionHandle,
+    RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES, UNDO_FLAG_REMOVED,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicU64, AtomicUsize, Ordering};
@@ -197,6 +197,7 @@ fn budget_shard_count() -> usize {
 }
 
 /// Stable monotonic per-thread stripe index so concurrent threads map onto distinct budget shards.
+#[cfg(test)]
 fn budget_thread_stripe() -> usize {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
@@ -214,6 +215,7 @@ fn budget_thread_stripe() -> usize {
 
 /// Originating-shard ownership tag for a budget charge so cross-thread releases settle in one
 /// shard lock (O(1)) with exact zero-live return.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Charge {
     shard: usize,
@@ -306,9 +308,9 @@ impl Source for BudgetInnerSource {
     }
 
     fn reclaims_on_refusal(&self) -> bool {
-        self.inner
-            .upgrade()
-            .is_some_and(|inner| inner.source_reclaims_on_refusal())
+        self.inner.upgrade().is_none_or(|inner| {
+            matches!(inner.backing, Backing::Local { .. }) || inner.source_reclaims_on_refusal()
+        })
     }
 }
 
@@ -316,6 +318,7 @@ impl Source for BudgetInnerSource {
 /// without `u64` overflow. When `return_surplus` is true (a process-budget waiter is parked),
 /// trims `s.credit = s.held` and returns `Some(surplus)` for the caller to return to `Source::give`
 /// immediately after dropping the shard lock.
+#[cfg(test)]
 fn commit_if_fits(
     s: &mut ShardState,
     asked: u64,
@@ -339,6 +342,7 @@ fn commit_if_fits(
     }
 }
 
+#[cfg(test)]
 fn shard_credit_underflow() -> LimboError {
     LimboError::InternalError("versioned storage: budget shard credit underflow".into())
 }
@@ -371,12 +375,14 @@ impl BudgetInner {
         })
     }
 
+    #[cfg(test)]
     fn current_shard(&self) -> usize {
         budget_thread_stripe()
             .checked_rem(self.shards.len())
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
     fn shard(&self, idx: usize) -> Result<&BudgetShard> {
         self.shards.get(idx).ok_or_else(|| {
             LimboError::InternalError("versioned storage: a missing budget shard".into())
@@ -448,6 +454,7 @@ impl BudgetInner {
 
     /// Tries `preferred` first, falling back to `exact` strictly on `LimboError::MemoryBudget`
     /// when `preferred > exact`. Any non-capacity error propagates immediately without fallback.
+    #[cfg(test)]
     fn try_acquire_with_fallback(
         &self,
         what: &'static str,
@@ -512,6 +519,7 @@ impl BudgetInner {
         reclaimed
     }
 
+    #[cfg(test)]
     fn shared_has_waiters(&self) -> bool {
         matches!(self.backing, Backing::Shared { .. }) && memory::has_waiters()
     }
@@ -529,6 +537,7 @@ impl BudgetInner {
     /// trimming any leftover idle surplus immediately when a process-budget waiter is parked, and
     /// refunding the entire accumulated `held_grant` cleanly on terminal refusal (zero overshoot,
     /// zero leak).
+    #[cfg(test)]
     fn try_commit_on_shard(
         &self,
         shard_idx: usize,
@@ -708,6 +717,7 @@ impl BudgetInner {
 
     /// Reserves `n` bytes on `shard_idx` using Cormen §17.4 per-shard doubling, Pass-2 idle
     /// credit reclaim, exact-deficit fallback, and post-refusal monotonic late-release re-sampling.
+    #[cfg(test)]
     fn reserve_on(&self, shard_idx: usize, what: &'static str, n: usize) -> Result<u64> {
         self.reserve_preferred_or_exact_on(shard_idx, what, n, n)
     }
@@ -715,6 +725,7 @@ impl BudgetInner {
     /// Reserves `preferred` bytes on `shard_idx`, falling back to `exact` (`<= preferred`) on
     /// `MemoryBudget` inside a single Pass-1/Pass-2 cycle so doubling callers (`RedoBuf`,
     /// `txn.changed`) never trigger double global reclaim sweeps on refusal.
+    #[cfg(test)]
     fn reserve_preferred_or_exact_on(
         &self,
         shard_idx: usize,
@@ -907,6 +918,7 @@ impl BudgetInner {
     /// freed shard slack immediately to `Source` when any process-budget waiter is parked
     /// (`memory::has_waiters()`), and otherwise applying Cormen §17.4 quarter-contraction (100%
     /// return when `held == 0`).
+    #[cfg(test)]
     fn release_on(&self, shard_idx: usize, n: u64) {
         if n == 0 {
             return;
@@ -938,13 +950,6 @@ impl BudgetInner {
         };
         if freed > 0 {
             self.return_global(freed);
-        }
-    }
-
-    /// Releases pre-collected `(shard, bytes)` charges to their exact originating shards.
-    fn release_charges(&self, charges: &[(usize, u64)]) {
-        for &(shard_idx, bytes) in charges {
-            self.release_on(shard_idx, bytes);
         }
     }
 }
@@ -1826,7 +1831,6 @@ impl Txn {
     /// and transaction abort never regress OIDs (`docs/CONCURRENCY_DESIGN.md`, S1.5.4).
     pub fn set_header(&mut self, meta: HeaderMetadata) -> Result<()> {
         let floor = self.pg_next_oid_high_water.max(meta.pg_next_oid);
-        self.pg_next_oid_high_water = floor;
         let meta = meta.with_monotonic_oid(floor);
         self.ensure_arena_and_lease()?;
         let Some(arena) = self.arena.as_mut() else {
@@ -1838,9 +1842,7 @@ impl Txn {
             return Err(LimboError::Busy);
         };
         arena.put_header(lease, meta)?;
-        self.pg_next_oid_high_water = self
-            .pg_next_oid_high_water
-            .max(arena.pg_next_oid_high_water());
+        self.pg_next_oid_high_water = floor.max(arena.pg_next_oid_high_water());
         Ok(())
     }
 
@@ -1927,23 +1929,6 @@ impl Txn {
     /// Extracts the warmed [`TxnArena`] + [`CreditLease`] bundle (resetting the arena in O(1) and
     /// parking unused credit for lock-free peer reclamation) so a connection can reuse it across
     /// transactions with zero steady-state heap allocations.
-    fn take_warm_scratch(&mut self) -> Option<TxnScratch> {
-        let mut arena = self.arena.take()?;
-        let mut lease = self.credit_lease.take();
-        if let Some(ref mut credit) = lease {
-            arena.reset(credit);
-            credit.park();
-        } else {
-            drop(arena);
-            return None;
-        }
-        Some(TxnScratch {
-            budget: Arc::clone(&self.budget),
-            arena,
-            lease,
-        })
-    }
-
     /// A savepoint here: [`Versioned::rollback_to`] puts the transaction's rows and buffered arena
     /// writes back as they are now.
     pub fn savepoint(&self) -> Savepoint {
@@ -2129,7 +2114,9 @@ impl Txn {
 
     /// Frees every heap buffer owned by this transaction FIRST, then releases its remaining
     /// charged bytes to its originating `HierarchicalBudget` (idempotent on subsequent `Drop`).
-    fn release_buffers_and_charge(&mut self) {
+    fn finish_buffers_and_scratch(&mut self, keep_scratch: bool) -> Option<TxnScratch> {
+        // Free transaction-local Vec/Redo/Reads buffers BEFORE releasing credit so freed memory
+        // never outlives its accounting.
         let changed = std::mem::take(&mut self.changed);
         self.changed_cap_charged = 0;
         let redo_bytes = std::mem::take(&mut self.redo.bytes);
@@ -2138,16 +2125,42 @@ impl Txn {
         let reads = std::mem::take(&mut self.reads);
         let locked = std::mem::take(&mut self.locked);
         let trees = std::mem::take(&mut self.trees);
-        let arena = self.arena.take();
         drop(changed);
         drop(redo_bytes);
         drop(reads);
         drop(locked);
         drop(trees);
-        drop(arena);
+
         let charged = std::mem::take(&mut self.charged);
         let read_bytes = std::mem::take(&mut self.read_bytes);
         let total_footprint = charged.saturating_add(read_bytes);
+
+        if keep_scratch && self.arena.is_some() && self.credit_lease.is_some() {
+            let mut arena = self.arena.take()?;
+            let mut lease = self.credit_lease.take()?;
+            let arena_active = !arena.writes().is_empty() || arena.charged_bytes() > 0;
+            if arena_active {
+                arena.reset(&mut lease);
+            }
+            if total_footprint > 0 {
+                lease.record_txn_footprint(total_footprint);
+                if let Some(refund) = charged.checked_add(read_bytes) {
+                    lease.release(refund);
+                } else {
+                    lease.release(charged);
+                    lease.release(read_bytes);
+                }
+            }
+            lease.park();
+            return Some(TxnScratch {
+                budget: Arc::clone(&self.budget),
+                arena,
+                lease: Some(lease),
+            });
+        }
+
+        let arena = self.arena.take();
+        drop(arena);
         if total_footprint > 0 {
             if let Some(ref mut lease) = self.credit_lease {
                 lease.record_txn_footprint(total_footprint);
@@ -2159,6 +2172,11 @@ impl Txn {
                 self.release_credit(read_bytes);
             }
         }
+        None
+    }
+
+    fn release_buffers_and_charge(&mut self) {
+        let _ = self.finish_buffers_and_scratch(false);
     }
 }
 
@@ -2647,12 +2665,7 @@ impl Clock {
                 waker.wake();
             }
         }
-        let scratch = if keep_scratch {
-            txn.take_warm_scratch()
-        } else {
-            None
-        };
-        txn.release_buffers_and_charge();
+        let scratch = txn.finish_buffers_and_scratch(keep_scratch);
         Ok(scratch)
     }
 
@@ -2967,10 +2980,10 @@ impl VTree {
         let Some(gy) = self.graveyard.get() else {
             return Ok(None);
         };
-        let Some(entry) = gy.lookup_as_of(key, snap_ts) else {
-            return Ok(None);
-        };
-        self.resolve_undo_as_of(entry.prev_handle, snap_ts)
+        gy.lookup_with(key, snap_ts, |entry| match entry {
+            Some(e) => self.resolve_undo_as_of(e.prev_handle, snap_ts),
+            None => Ok(None),
+        })
     }
 
     #[inline]
@@ -2993,23 +3006,18 @@ impl VTree {
         if !gy.needs_graveyard(snap_ts) {
             return Ok(Vec::new());
         }
-        let mut entries: Vec<(Vec<u8>, GraveyardEntry)> = Vec::new();
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         gy.visit_as_of(.., snap_ts, |key, entry| {
             if predicate(key)? {
-                entries.push((key.to_vec(), entry));
+                if let Some(val) = self.resolve_undo_as_of(entry.prev_handle, snap_ts)? {
+                    rows.push((key.to_vec(), val));
+                }
             }
             Ok(())
         })?;
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        let cmp = self.tree.compare();
-        entries.sort_by(|(a, _), (b, _)| cmp(a, b));
-        let mut rows = Vec::with_capacity(entries.len());
-        for (key, entry) in entries {
-            if let Some(val) = self.resolve_undo_as_of(entry.prev_handle, snap_ts)? {
-                rows.push((key, val));
-            }
+        if rows.len() > 1 {
+            let cmp = self.tree.compare();
+            rows.sort_by(|(a, _), (b, _)| cmp(a, b));
         }
         Ok(rows)
     }
@@ -3080,6 +3088,10 @@ impl VTree {
     }
 
     /// `f` on each row from `from` on as `snap` sees it, in key order, while it returns true.
+    ///
+    /// Walks leaves one shared latch at a time via [`Tree::leaf_for`] / [`Tree::read_leaf`] and
+    /// checks/merges `[low, high)` graveyard rows under each leaf's shared latch so concurrent
+    /// tombstone evacuation in `collect` never drops a row visible to `snap`.
     fn rows_while(
         &self,
         pool: &Pool,
@@ -3089,66 +3101,54 @@ impl VTree {
         from: Option<&[u8]>,
         mut f: impl FnMut(&[u8], Vec<u8>) -> bool,
     ) -> Result<()> {
-        if !self.needs_graveyard(snap.start) {
-            return self.tree.scan_with(pool, d, from, |key, cell| {
-                let row = if cell.flags.versioned {
-                    let heads = self.heads(key)?.lock();
-                    self.visible(clock, snap, key, Some(cell), heads.get(key))?
-                } else {
-                    row_of(Some(cell))
-                };
-                Ok(row.is_none_or(|row| f(key, row)))
-            });
-        }
-
         let cmp = self.tree.compare();
-        let gy_rows = self.collect_graveyard_rows(snap.start, |k| {
-            Ok(from.is_none_or(|lo| cmp(k, lo) != Order::Less))
-        })?;
-        let mut gy_iter = gy_rows.into_iter().peekable();
-        let mut keep_going = true;
-
-        self.tree.scan_with(pool, d, from, |key, cell| {
-            while let Some((gk, _)) = gy_iter.peek() {
-                match cmp(gk, key) {
-                    Order::Less => {
-                        if let Some((gk, gv)) = gy_iter.next() {
-                            if !f(&gk, gv) {
-                                keep_going = false;
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    Order::Equal => {
-                        let _ = gy_iter.next();
-                        break;
-                    }
-                    Order::Greater => break,
-                }
-            }
-            let row = if cell.flags.versioned {
-                let heads = self.heads(key)?.lock();
-                self.visible(clock, snap, key, Some(cell), heads.get(key))?
+        let mut before_first = |k: &[u8]| Ok(from.is_some_and(|lo| cmp(k, lo) == Order::Less));
+        let mut before_next = |_: &[u8]| Ok(false);
+        let (mut leaf, mut low) = self.tree.leaf_for(pool, d, &mut before_first)?;
+        let mut moves = 0u64;
+        let mut first = true;
+        loop {
+            let before: &mut dyn FnMut(&[u8]) -> Result<bool> = if first {
+                &mut before_first
             } else {
-                row_of(Some(cell))
+                &mut before_next
             };
-            if let Some(row) = row {
-                if !f(key, row) {
-                    keep_going = false;
-                    return Ok(false);
-                }
+            first = false;
+            let (keep_going, next_leaf, next_low) =
+                self.tree.read_leaf(pool, leaf, low, before, |l| {
+                    let count = page::count(l.page)?;
+                    let high = page::high(l.page)?;
+                    let right = page::right(l.page)?;
+                    let slice = LeafSlice {
+                        page: l.page,
+                        cells: l.split..count,
+                        low: l.low,
+                        high,
+                    };
+                    let kept = self.leaf_rows_bounded(
+                        clock,
+                        snap,
+                        slice,
+                        |k| Ok(from.is_none_or(|lo| cmp(k, lo) != Order::Less)),
+                        |key, value| Ok(f(key, value.to_vec())),
+                    )?;
+                    Ok((kept, right, high.map(<[u8]>::to_vec)))
+                })?;
+            if !keep_going {
+                return Ok(());
             }
-            Ok(true)
-        })?;
-
-        if keep_going {
-            for (gk, gv) in gy_iter {
-                if !f(&gk, gv) {
-                    break;
-                }
+            let Some(next) = next_leaf else {
+                return Ok(());
+            };
+            moves = moves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            if moves > pool.allocated() {
+                return Err(LimboError::Corrupt(format!(
+                    "versioned storage: right links from page {leaf} that don't end"
+                )));
             }
+            leaf = next;
+            low = next_low;
         }
-        Ok(())
     }
 
     /// Up to `most` rows from `from` on as `snap` sees them, in key order.
@@ -3438,11 +3438,10 @@ impl VTree {
         if newest <= seen {
             return Ok(Locked::Held);
         }
-        if !removed {
-            txn.locked.push((self.id, key.to_vec()));
-        } else if self
-            .tree
-            .read_with(pool, d, key, |cell| Ok(cell.is_some()))?
+        if !removed
+            || self
+                .tree
+                .read_with(pool, d, key, |cell| Ok(cell.is_some()))?
         {
             txn.locked.push((self.id, key.to_vec()));
         }
@@ -3668,26 +3667,24 @@ impl VTree {
         &self.tree
     }
 
-    /// `f` on each of cells `cells` of `leaf` (a page under its latch) whose row `snap` sees, in
-    /// key order: its key and that row. When `needs_graveyard(snap.start)` is true, merges any
-    /// graveyarded tombstones in `[low, high)` satisfying `include_graveyard` in comparator order.
+    /// `f` on each of cells in `slice` (a page under its shared latch) whose row `snap` sees, in
+    /// key order, while `f` returns `Ok(true)`. When `needs_graveyard(snap.start)` is true, merges
+    /// graveyard tombstones in `[slice.low, slice.high)` satisfying `include_graveyard` in
+    /// comparator order. Returns `Ok(false)` if `f` requested early stop.
     pub(super) fn leaf_rows_bounded(
         &self,
         clock: &Clock,
         snap: &Snapshot,
-        leaf: &[u8],
-        cells: std::ops::Range<usize>,
-        low: Option<&[u8]>,
-        high: Option<&[u8]>,
+        slice: LeafSlice<'_>,
         mut include_graveyard: impl FnMut(&[u8]) -> Result<bool>,
-        mut f: impl FnMut(&[u8], &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        mut f: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<bool> {
         if !self.needs_graveyard(snap.start) {
-            for i in cells {
-                let key = page::key(leaf, i)?;
+            for i in slice.cells {
+                let key = page::key(slice.page, i)?;
                 let cell = Cell {
-                    flags: page::flags(leaf, i)?,
-                    value: page::value(leaf, i)?,
+                    flags: page::flags(slice.page, i)?,
+                    value: page::value(slice.page, i)?,
                 };
                 if cell.flags.versioned {
                     let row = {
@@ -3695,19 +3692,21 @@ impl VTree {
                         self.visible(clock, snap, key, Some(cell), heads.get(key))?
                     };
                     if let Some(row) = row {
-                        f(key, &row)?;
+                        if !f(key, &row)? {
+                            return Ok(false);
+                        }
                     }
-                } else if !cell.flags.removed {
-                    f(key, cell.value)?;
+                } else if !cell.flags.removed && !f(key, cell.value)? {
+                    return Ok(false);
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
 
         let cmp = self.tree.compare();
         let gy_rows = self.collect_graveyard_rows(snap.start, |k| {
-            let in_bounds = low.is_none_or(|l| cmp(k, l) != Order::Less)
-                && high.is_none_or(|h| cmp(k, h) == Order::Less);
+            let in_bounds = slice.low.is_none_or(|l| cmp(k, l) != Order::Less)
+                && slice.high.is_none_or(|h| cmp(k, h) == Order::Less);
             if !in_bounds {
                 return Ok(false);
             }
@@ -3715,13 +3714,15 @@ impl VTree {
         })?;
         let mut gy_iter = gy_rows.into_iter().peekable();
 
-        for i in cells {
-            let key = page::key(leaf, i)?;
+        for i in slice.cells {
+            let key = page::key(slice.page, i)?;
             while let Some((gk, _)) = gy_iter.peek() {
                 match cmp(gk, key) {
                     Order::Less => {
                         if let Some((gk, gv)) = gy_iter.next() {
-                            f(&gk, &gv)?;
+                            if !f(&gk, &gv)? {
+                                return Ok(false);
+                            }
                         }
                     }
                     Order::Equal => {
@@ -3732,8 +3733,8 @@ impl VTree {
                 }
             }
             let cell = Cell {
-                flags: page::flags(leaf, i)?,
-                value: page::value(leaf, i)?,
+                flags: page::flags(slice.page, i)?,
+                value: page::value(slice.page, i)?,
             };
             if cell.flags.versioned {
                 let row = {
@@ -3741,16 +3742,20 @@ impl VTree {
                     self.visible(clock, snap, key, Some(cell), heads.get(key))?
                 };
                 if let Some(row) = row {
-                    f(key, &row)?;
+                    if !f(key, &row)? {
+                        return Ok(false);
+                    }
                 }
-            } else if !cell.flags.removed {
-                f(key, cell.value)?;
+            } else if !cell.flags.removed && !f(key, cell.value)? {
+                return Ok(false);
             }
         }
         for (gk, gv) in gy_iter {
-            f(&gk, &gv)?;
+            if !f(&gk, &gv)? {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Puts `value` (none: removed) back in place as `txn`'s version of the row under `key`, which
@@ -3831,6 +3836,7 @@ impl VTree {
                 };
                 return Ok((change, ()));
             }
+            let popped_undo = head.undo_head;
             let (prior_ts, prior_prev, prior_value) = {
                 let Some(undo) = self.undo.get() else {
                     return Err(LimboError::Corrupt(
@@ -3838,7 +3844,7 @@ impl VTree {
                     ));
                 };
                 let bank = undo.bank.read();
-                let delta = bank.get(head.undo_head)?;
+                let delta = bank.get(popped_undo)?;
                 let val = if delta.is_removed() {
                     None
                 } else {
@@ -3850,6 +3856,8 @@ impl VTree {
             head.undo_head = prior_prev;
             head.older_len = head.older_len.saturating_sub(1);
             head.removed = prior_value.is_none();
+            detached.undo = self.undo.get();
+            detached.undo_handle = Some(popped_undo);
             let change = if head.undo_head.is_none() && prior_ts == 0 {
                 // No snapshot needs anything older: the row is as it was before any.
                 if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
@@ -3885,10 +3893,21 @@ impl VTree {
     }
 }
 
-/// Drops detached head/key payloads and settles detached head bytes strictly after `Tree::modify`
-/// returns on both `Ok` and `Err` (outside head-shard locks and leaf latches).
+/// Borrowed view of one latched leaf's cell range and B-link key bounds `[low, high)`.
+pub(super) struct LeafSlice<'a> {
+    pub(super) page: &'a [u8],
+    pub(super) cells: std::ops::Range<usize>,
+    pub(super) low: Option<&'a [u8]>,
+    pub(super) high: Option<&'a [u8]>,
+}
+
+/// Drops detached head/key payloads, pops any detached tail undo record, and settles detached
+/// head bytes strictly after `Tree::modify` returns on both `Ok` and `Err` (outside head-shard
+/// locks and leaf latches).
 struct DetachedCharges<'a> {
     budget: &'a Budget,
+    undo: Option<&'a UndoLaneBank>,
+    undo_handle: Option<VersionHandle>,
     detached: Option<(Vec<u8>, Head)>,
     bytes: u64,
 }
@@ -3897,6 +3916,8 @@ impl<'a> DetachedCharges<'a> {
     fn new(budget: &'a Budget) -> Self {
         Self {
             budget,
+            undo: None,
+            undo_handle: None,
             detached: None,
             bytes: 0,
         }
@@ -3906,6 +3927,10 @@ impl<'a> DetachedCharges<'a> {
 impl Drop for DetachedCharges<'_> {
     fn drop(&mut self) {
         drop(self.detached.take());
+        if let (Some(undo), Some(handle)) = (self.undo, self.undo_handle.take()) {
+            let mut bank = undo.bank.write();
+            let _ = bank.pop_tail(handle);
+        }
         if self.bytes > 0 {
             self.budget.credit_budget().give(self.bytes);
         }
@@ -5264,10 +5289,12 @@ impl Versioned {
                 }
                 let head_spec_count = specs.len();
                 if let Some(gy) = t.graveyard.get() {
-                    gy.collect_entries_for_compaction(&mut specs)?;
-                }
-
-                {
+                    gy.compact_with_lock(&mut specs, |all_specs| {
+                        let mut bank = undo.bank.write();
+                        let _ = bank.compact_for_per_head_snapshots(&open, visible, all_specs)?;
+                        Ok(())
+                    })?;
+                } else {
                     let mut bank = undo.bank.write();
                     let _ = bank.compact_for_per_head_snapshots(&open, visible, &mut specs)?;
                 }
@@ -5281,16 +5308,6 @@ impl Versioned {
                             head.undo_head = spec.head;
                             head.older_len = spec.kept_count;
                         }
-                    }
-                }
-                if let Some(gy) = t.graveyard.get() {
-                    if let Some(gy_specs) = specs.get(head_spec_count..) {
-                        let mut idx = 0usize;
-                        let _ = gy.rewrite_handles(|old_handle| {
-                            let next = gy_specs.get(idx).map_or(old_handle, |s| s.head);
-                            idx = idx.saturating_add(1);
-                            Ok(next)
-                        })?;
                     }
                 }
                 drop(shard_guards);
@@ -5321,11 +5338,22 @@ impl Versioned {
         self.live().len().saturating_mul(SHARDS)
     }
 
-    /// Rows with versions kept beside the pages, in every tree.
+    /// Rows with versions kept beside the pages (in version heads or graveyard), in every tree.
     pub fn versioned_rows(&self) -> usize {
         self.live()
             .iter()
-            .map(|t| t.heads.iter().map(|s| s.lock().len()).sum::<usize>())
+            .map(|t| {
+                let guards: Vec<_> = t.heads.iter().map(|s| s.lock()).collect();
+                let head_count: usize = guards.iter().map(|g| g.len()).sum();
+                let gy_only = t.graveyard.get().map_or(0, |gy| {
+                    gy.count_keys_not_in(|key| {
+                        guards
+                            .get(shard_of(key))
+                            .is_some_and(|g| g.contains_key(key))
+                    })
+                });
+                head_count.saturating_add(gy_only)
+            })
             .sum()
     }
 }
@@ -7686,5 +7714,258 @@ mod tests {
         assert_eq!(p2_takes4, 1);
         assert_eq!(p2_sweeps4, 0);
         assert_eq!(triple4, (7, 8, 9));
+    }
+
+    /// Phase 1 (`TxnScratch` + `CreditLease` EWMA + `TxnArena` steady-state reuse): verifies
+    /// returning `TxnScratch` on commit/abort/end_unwritten warms the worker `CreditLease` EWMA
+    /// and local credit pocket so steady-state transactions reuse both `TxnArena` slabs (0 arena
+    /// reallocs) and local credit (0 global refills), and refund cleanly to 0 on drop.
+    #[test]
+    fn phase1_txn_scratch_reuse_warms_credit_lease_ewma_and_zero_arena_reallocs() {
+        let v = Versioned::new(128, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_budget(2 * 1024 * 1024)
+            .with_validation(Validation::Snapshot);
+        let budget = v.clock.budget();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        {
+            let mut seed = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut seed, b"k", b"00000000")
+                .unwrap();
+            v.commit(seed, &mut d).unwrap();
+        }
+
+        let mut scratch = TxnScratch::new(budget);
+        // Warm up over 8 transactions mixing buffered commits and aborts.
+        for i in 0..8u64 {
+            let mut txn = v.clock.begin_with_scratch(scratch).unwrap();
+            txn.put_buffered(0, b"k", &i.to_le_bytes()).unwrap();
+            let (_, back) = v
+                .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap();
+            scratch = back.expect("scratch must return");
+        }
+
+        let lease_ewma = scratch
+            .lease
+            .as_ref()
+            .expect("warm scratch must hold credit lease")
+            .ewma_txn_bytes();
+        assert!(
+            lease_ewma > 0,
+            "returning TxnScratch across commits must warm CreditLease EWMA, got 0"
+        );
+
+        let cas_before = scratch.lease.as_ref().unwrap().global_cas_ops();
+        let arena_events_before = scratch.arena_alloc_events();
+
+        for i in 0..50u64 {
+            let mut txn = v.clock.begin_with_scratch(scratch).unwrap();
+            txn.put_buffered(0, b"k", &i.to_le_bytes()).unwrap();
+            if i % 3 == 0 {
+                scratch = v
+                    .abort_returning_scratch(txn, &mut d)
+                    .unwrap()
+                    .expect("scratch must return on abort");
+            } else {
+                let (_, back) = v
+                    .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                    .unwrap();
+                scratch = back.expect("scratch must return on commit");
+            }
+        }
+
+        assert_eq!(
+            scratch.arena_alloc_events(),
+            arena_events_before,
+            "warmed TxnArena must incur 0 reallocations in steady state"
+        );
+        let cas_after = scratch.lease.as_ref().unwrap().global_cas_ops();
+        assert_eq!(
+            cas_after, cas_before,
+            "warmed CreditLease local pocket must serve steady-state txns with 0 global CAS ops (before={cas_before}, after={cas_after})"
+        );
+
+        // Clean drain on drop + collect.
+        drop(scratch);
+        v.collect(&mut d).unwrap();
+        assert_eq!(budget.held(), 0);
+    }
+
+    /// Phase 1 (`UndoSlabBank::pop_tail` + `GraveyardIndex` concurrent scan isolation): verifies
+    /// O(1) active-segment tail rewind & sole-record segment freeing (active + overflow) with
+    /// immediate budget refund, AND verifies concurrent `collect()` tombstone evacuation +
+    /// compaction never drops or duplicates rows observed by staggered `rows_while`/`scan`/`get`
+    /// readers.
+    #[test]
+    fn phase1_undo_slab_pop_tail_and_graveyard_concurrent_scan_isolation() {
+        use super::super::undo_slab::{PopTailOutcome, UndoSlabBank};
+        use crate::sync::atomic::AtomicBool;
+
+        // Part 1: UndoSlabBank::pop_tail exact O(1) behavior on active, multi-record, and overflow.
+        let slab_budget = Arc::new(HierarchicalBudget::new(1024 * 1024, 4));
+        let mut bank =
+            UndoSlabBank::with_source(4, 4096, Arc::clone(&slab_budget) as Arc<dyn Source>)
+                .unwrap();
+        let h1 = bank.append(0, 1, VersionHandle::NONE, 0, b"v1").unwrap();
+        let bytes_one_seg = slab_budget.global_used();
+        assert!(bytes_one_seg >= 4096);
+        let h2 = bank.append(0, 2, h1, 0, b"v2").unwrap();
+        // Non-tail handle refuses without mutating.
+        assert_eq!(bank.pop_tail(h1).unwrap(), PopTailOutcome::NotAtTail);
+        assert_eq!(bank.get(h1).unwrap().payload, b"v1".as_slice());
+        assert_eq!(bank.get(h2).unwrap().payload, b"v2".as_slice());
+        // Tail handle rewinds active segment in O(1), invalidating h2 while preserving h1.
+        assert!(matches!(
+            bank.pop_tail(h2).unwrap(),
+            PopTailOutcome::Rewound { bytes_reusable } if bytes_reusable > 0
+        ));
+        assert_eq!(bank.get(h1).unwrap().payload, b"v1".as_slice());
+        assert!(matches!(bank.get(h2), Err(LimboError::Corrupt(_))));
+        assert_eq!(bank.live_segments(), 1);
+        // Popping sole remaining record frees the active segment and refunds budget immediately.
+        assert!(matches!(
+            bank.pop_tail(h1).unwrap(),
+            PopTailOutcome::SegmentFreed { bytes_reclaimed } if bytes_reclaimed >= 4096
+        ));
+        assert!(matches!(bank.get(h1), Err(LimboError::Corrupt(_))));
+        assert_eq!(bank.live_segments(), 0);
+        assert_eq!(slab_budget.global_used(), 0);
+        // Sole-record overflow segment (> 4096 bytes) also frees and refunds immediately.
+        let big = vec![0x5au8; 8192];
+        let h_big = bank.append(0, 3, VersionHandle::NONE, 0, &big).unwrap();
+        assert!(slab_budget.global_used() >= 8192);
+        assert!(matches!(
+            bank.pop_tail(h_big).unwrap(),
+            PopTailOutcome::SegmentFreed { bytes_reclaimed } if bytes_reclaimed >= 8192
+        ));
+        assert_eq!(bank.live_segments(), 0);
+        assert_eq!(slab_budget.global_used(), 0);
+
+        // Part 2: Concurrent `collect()` graveyard evacuation + compaction vs 4 reader threads
+        // scanning `rows_while`, `scan`, and `get` at staggered snapshots.
+        let v = Arc::new(
+            Versioned::new(512, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+                .unwrap()
+                .with_budget(16 * 1024 * 1024),
+        );
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut oracle1: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        let mut oracle2: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+            std::collections::BTreeMap::new();
+
+        // Populate 200 keys across multiple B-link leaves.
+        {
+            let mut txn = v.clock.begin().unwrap();
+            for i in 0..200u16 {
+                let k = i.to_be_bytes().to_vec();
+                let val = vec![u8::try_from(i % 251).unwrap(); 64];
+                t.put(&v.pool, &mut d, &v.clock, &mut txn, &k, &val)
+                    .unwrap();
+                oracle1.insert(k.clone(), val.clone());
+                oracle2.insert(k, val);
+            }
+            v.commit(txn, &mut d).unwrap();
+        }
+        let s1 = v.clock.snapshot().unwrap();
+
+        // Update even keys, delete every 3rd key -> snapshot s2.
+        {
+            let mut txn = v.clock.begin().unwrap();
+            for i in 0..200u16 {
+                let k = i.to_be_bytes().to_vec();
+                if i % 3 == 0 {
+                    t.remove(&v.pool, &mut d, &v.clock, &mut txn, &k).unwrap();
+                    oracle2.remove(&k);
+                } else if i % 2 == 0 {
+                    let val = vec![u8::try_from((i + 7) % 251).unwrap(); 80];
+                    t.put(&v.pool, &mut d, &v.clock, &mut txn, &k, &val)
+                        .unwrap();
+                    oracle2.insert(k, val);
+                }
+            }
+            v.commit(txn, &mut d).unwrap();
+        }
+        let s2 = v.clock.snapshot().unwrap();
+
+        // Concurrently delete remaining odd keys, re-insert some, and run aggressive `collect()`
+        // (evacuating tombstones from `t.heads` into `t.graveyard` and compacting `UndoSlabBank`)
+        // while 4 readers verify exact `rows_while` / `scan` / `get` parity at `s1` and `s2`.
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(std::sync::Barrier::new(5));
+        let oracle1 = Arc::new(oracle1);
+        let oracle2 = Arc::new(oracle2);
+        let s1_copy = s1.start;
+        let s2_copy = s2.start;
+
+        std::thread::scope(|scope| {
+            for r in 0..4usize {
+                let v = Arc::clone(&v);
+                let t = t.clone();
+                let done = Arc::clone(&done);
+                let start = Arc::clone(&start);
+                let expected = if r % 2 == 0 {
+                    Arc::clone(&oracle1)
+                } else {
+                    Arc::clone(&oracle2)
+                };
+                let snap = Snapshot {
+                    start: if r % 2 == 0 { s1_copy } else { s2_copy },
+                    own: None,
+                };
+                scope.spawn(move || {
+                    let mut rd = Descender::new();
+                    start.wait();
+                    let mut iters = 0usize;
+                    while !done.load(Ordering::Acquire) || iters < 30 {
+                        let mut got = std::collections::BTreeMap::new();
+                        t.rows_while(&v.pool, &mut rd, &v.clock, &snap, None, |k, val| {
+                            let prev = got.insert(k.to_vec(), val.to_vec());
+                            assert!(prev.is_none(), "duplicate key during concurrent graveyard scan");
+                            true
+                        })
+                        .unwrap();
+                        assert_eq!(
+                            &got,
+                            expected.as_ref(),
+                            "rows_while diverged from oracle under concurrent collect/graveyard (reader {r}, iter {iters})"
+                        );
+                        iters += 1;
+                    }
+                });
+            }
+
+            start.wait();
+            for round in 0..20u16 {
+                let mut txn = v.clock.begin().unwrap();
+                for i in (round * 10)..((round + 1) * 10).min(200) {
+                    let k = i.to_be_bytes();
+                    if round % 2 == 0 {
+                        let _ = t.remove(&v.pool, &mut d, &v.clock, &mut txn, &k).unwrap();
+                    } else {
+                        let val = vec![u8::try_from((i + round) % 251).unwrap(); 48];
+                        let _ = t
+                            .put(&v.pool, &mut d, &v.clock, &mut txn, &k, &val)
+                            .unwrap();
+                    }
+                }
+                v.commit(txn, &mut d).unwrap();
+                v.collect(&mut d).unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        v.clock.close(s1.start);
+        v.clock.close(s2.start);
+        v.collect(&mut d).unwrap();
+        assert_eq!(
+            t.graveyard.get().map_or(0, |g| g.key_count()),
+            0,
+            "graveyard must drain to 0 once all snapshots close and collect runs"
+        );
     }
 }

@@ -13,15 +13,56 @@ use amphora_engine::storage::versioned::{
     page::PAGE_SIZE,
     pool::Pool,
     redo::{self, Op, OpIter, OpRef, Record, FLAG_LZ4, FLAG_RAW, HEAD_V2, MAGIC_V2},
-    version::{Budget, Clock, Rules, Txn, Validation, Versioned},
+    txn_arena::{HeaderMetadata, HEADER_META_TREE},
+    version::{Budget, Clock, Rules, Txn, TxnScratch, Validation, Versioned},
 };
 use amphora_engine::{
     ConnectOpts, Database as SqlDatabase, LimboError, MemoryIO, SqliteDialect, Value, IO,
 };
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
+
+/// Counts heap allocations performed on the current thread while enabled.
+struct Counting;
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+// SAFETY: delegates directly to `System` unchanged; thread-local counters are const-initialized
+// without destructors so touching them never allocates.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = COUNT.try_with(|n| n.set(n.get() + 1));
+            }
+        });
+        // SAFETY: forwards caller's layout contract unchanged to `System.alloc`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` was allocated by `System.alloc` with `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn allocations_in(work: impl FnOnce()) -> u64 {
+    COUNT.with(|n| n.set(0));
+    COUNTING.with(|on| on.set(true));
+    work();
+    COUNTING.with(|on| on.set(false));
+    COUNT.with(Cell::get)
+}
 
 fn cmp() -> Comparator {
     Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
@@ -1390,4 +1431,348 @@ fn w4_c1_columnar_ryw_concurrent_keep_columns_ssi_and_crash_reopen() {
         let pool = Pool::new(16);
         let _ = (clock.published(), pool.capacity());
     }
+}
+
+/// Phase 1 (`Op::Header`, S1.5.4): verifies `Op::Header(HeaderMetadata)` wire round-trip and
+/// corruption rejection, durable crash recovery across `Simulated::power_cut()`, checkpoint
+/// persistence after cutting redo logs, and monotonic `pg_next_oid` persistence across full
+/// transaction abort, savepoint rollback + commit/end_unwritten, and budget refusal.
+#[test]
+fn phase1_op_header_redo_roundtrip_crash_recovery_checkpoint_and_monotonic_oid() {
+    // 1. Wire round-trip & independent oracle parity + single-bit-flip and wrong-tree rejection.
+    let meta = HeaderMetadata::new(7, 42, 0x1234_5678, 16_384);
+    let ops = vec![
+        Op::Put {
+            tree: 0,
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        },
+        Op::Header(meta),
+    ];
+    let mut expected_stream = Vec::new();
+    for op in &ops {
+        oracle_encode_op(&mut expected_stream, op);
+    }
+    let body_hash = twox_hash::XxHash3_64::oneshot(&expected_stream);
+    let raw_len = u32::try_from(expected_stream.len()).unwrap();
+    let expected_hdr = oracle_header_v2(*b"ARD2", FLAG_RAW, 2, raw_len, raw_len, 10, body_hash);
+    let mut expected = Vec::with_capacity(HEAD_V2 + expected_stream.len());
+    expected.extend_from_slice(&expected_hdr);
+    expected.extend_from_slice(&expected_stream);
+
+    let encoded = redo::encode(10, &ops).unwrap();
+    assert_eq!(
+        encoded, expected,
+        "Op::Header redo wire layout must match oracle"
+    );
+    let streamed: Vec<Op> = OpIter::new(&encoded[HEAD_V2..])
+        .map(|r| r.unwrap().to_owned())
+        .collect();
+    assert_eq!(streamed, ops);
+    assert_eq!(
+        redo::decode_sealed(&encoded).unwrap(),
+        Record {
+            ts: 10,
+            ops: ops.clone(),
+        }
+    );
+
+    // Every single bit flip in the 28-byte HeaderMetadata payload (with re-signed frame hashes so
+    // the op decoder itself catches CRC32C / magic / version corruption) must fail closed Corrupt.
+    let mut only_header_stream = Vec::new();
+    oracle_encode_op(&mut only_header_stream, &Op::Header(meta));
+    assert_eq!(only_header_stream.len(), redo::header_encoded_len());
+    for byte_idx in 13..only_header_stream.len() {
+        for bit in 0..8u8 {
+            let mut damaged = only_header_stream.clone();
+            damaged[byte_idx] ^= 1u8 << bit;
+            let iter_res: Vec<_> = OpIter::new(&damaged).collect();
+            assert!(
+                matches!(iter_res.first(), Some(Err(LimboError::Corrupt(_)))),
+                "HeaderMetadata bit flip at byte {byte_idx} bit {bit} must fail Corrupt, got {iter_res:?}"
+            );
+        }
+    }
+
+    // Wrong tree ID (`!= HEADER_META_TREE`) with kind=6 must fail closed Corrupt.
+    let mut wrong_tree = only_header_stream.clone();
+    wrong_tree[0..8].copy_from_slice(&1u64.to_le_bytes());
+    assert!(matches!(
+        OpIter::new(&wrong_tree).next(),
+        Some(Err(LimboError::Corrupt(_)))
+    ));
+    assert_eq!(HEADER_META_TREE, 0);
+
+    // 2. Crash recovery (`Simulated::power_cut()`), monotonic OID clamping, and checkpoint
+    //    persistence after redo log truncation.
+    let disk = Arc::new(Simulated::new(97, 2).unwrap());
+    let expected_after_commit = HeaderMetadata::new(4, 100, 0x4150_4852, 20_000);
+    {
+        let db = Database::open(disk.clone(), 512, 1, cmp).unwrap();
+        assert_eq!(db.header_metadata(), HeaderMetadata::default());
+        let mut d = Descender::new();
+        let lane = db.lane();
+
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"row1", b"val1").unwrap();
+        db.set_header(&mut txn, HeaderMetadata::new(3, 99, 0x4150_4852, 20_000))
+            .unwrap();
+        db.commit(txn, &mut d, lane, true).unwrap();
+        assert_eq!(
+            db.header_metadata(),
+            HeaderMetadata::new(3, 99, 0x4150_4852, 20_000)
+        );
+
+        // Attempting to commit a lower `pg_next_oid` (5_000 < 20_000) advances cookie/user_version
+        // while clamping `pg_next_oid` monotonically at 20_000.
+        let committed = db
+            .commit_header(&mut d, HeaderMetadata::new(4, 100, 0x4150_4852, 5_000))
+            .unwrap();
+        assert_eq!(committed, expected_after_commit);
+        assert_eq!(db.header_metadata(), expected_after_commit);
+    }
+
+    // Power-cut crash recovery replays Op::Header cleanly from redo log.
+    disk.power_cut().unwrap();
+    {
+        let reopened = Database::open(disk.clone(), 512, 1, cmp).unwrap();
+        assert_eq!(reopened.header_metadata(), expected_after_commit);
+        assert_eq!(
+            read_all_rows(&reopened, 0),
+            BTreeMap::from([(b"row1".to_vec(), b"val1".to_vec())])
+        );
+
+        // Checkpoint writes Op::Header into the checkpoint list and cuts redo logs.
+        reopened.checkpoint().unwrap();
+        assert_eq!(
+            disk.len(File::Redo { lane: 0, turn: 0 }).unwrap(),
+            0,
+            "checkpoint must cut active redo log turn 0"
+        );
+    }
+
+    // Reopen AFTER checkpoint (empty redo log): header metadata must persist via checkpoint list!
+    {
+        let reopened = Database::open(disk.clone(), 512, 1, cmp).unwrap();
+        assert_eq!(
+            reopened.header_metadata(),
+            expected_after_commit,
+            "checkpoint must persist Op::Header across empty-redo reopen"
+        );
+        let mut d = Descender::new();
+        let lane = reopened.lane();
+
+        // 3a. Full transaction abort: row and non-OID header fields roll back, while monotonic
+        //     `pg_next_oid` high-water mark (25_000) persists durably across crash reopen!
+        let mut abort_txn = reopened.begin().unwrap();
+        reopened
+            .put(&mut d, &mut abort_txn, 0, b"aborted_row", b"nope")
+            .unwrap();
+        reopened
+            .set_header(&mut abort_txn, HeaderMetadata::new(999, 888, 777, 25_000))
+            .unwrap();
+        reopened.abort(abort_txn, &mut d).unwrap();
+        let expected_after_abort = HeaderMetadata::new(4, 100, 0x4150_4852, 25_000);
+        assert_eq!(reopened.header_metadata(), expected_after_abort);
+        assert_eq!(
+            read_all_rows(&reopened, 0),
+            BTreeMap::from([(b"row1".to_vec(), b"val1".to_vec())])
+        );
+
+        // 3b. Savepoint rollback + commit (and end_unwritten check): rolling back a savepoint
+        //     that advanced `pg_next_oid` to 30_000 reverts cookie/user_version/app_id while
+        //     durably persisting `pg_next_oid == 30_000` on commit!
+        let mut sp_txn = reopened.begin().unwrap();
+        let sp = sp_txn.savepoint();
+        reopened
+            .put(&mut d, &mut sp_txn, 0, b"sp_rolled_back", b"gone")
+            .unwrap();
+        reopened
+            .set_header(&mut sp_txn, HeaderMetadata::new(555, 444, 333, 30_000))
+            .unwrap();
+        reopened.rollback_to(&mut d, &mut sp_txn, sp).unwrap();
+        assert_eq!(sp_txn.latest_header(), None);
+        assert_eq!(sp_txn.pg_next_oid_high_water(), 30_000);
+        // `end_unwritten` must NOT drop the rolled-back monotonic OID advance.
+        let remaining = reopened
+            .end_unwritten(sp_txn)
+            .unwrap()
+            .expect("txn with advanced pg_next_oid high-water must not end unwritten");
+        reopened.commit(remaining, &mut d, lane, true).unwrap();
+        let expected_after_sp = HeaderMetadata::new(4, 100, 0x4150_4852, 30_000);
+        assert_eq!(reopened.header_metadata(), expected_after_sp);
+        assert_eq!(
+            read_all_rows(&reopened, 0),
+            BTreeMap::from([(b"row1".to_vec(), b"val1".to_vec())])
+        );
+    }
+
+    // Power-cut reopen confirms both abort and savepoint-rollback OID high-water marks survived!
+    disk.power_cut().unwrap();
+    let final_db = Database::open(disk, 512, 1, cmp).unwrap();
+    assert_eq!(
+        final_db.header_metadata(),
+        HeaderMetadata::new(4, 100, 0x4150_4852, 30_000)
+    );
+
+    // 3c. Budget refusal on `Txn::set_header` must leave `pg_next_oid_high_water` untouched.
+    let tight = Versioned::new(64, 1, |_| cmp()).unwrap().with_budget(1);
+    let mut tight_txn = tight.clock.begin().unwrap();
+    let res = tight_txn.set_header(HeaderMetadata::new(1, 1, 1, 99_999));
+    assert!(
+        matches!(res, Err(LimboError::MemoryBudget(_))),
+        "expected MemoryBudget refusal on 1-byte budget, got {res:?}"
+    );
+    assert_eq!(
+        tight_txn.pg_next_oid_high_water(),
+        0,
+        "refused set_header must not advance pg_next_oid_high_water"
+    );
+}
+
+/// Phase 1 steady-state allocation & `TxnScratch` reuse measurement on `Versioned`: verifies zero
+/// `TxnArena` reallocations and zero heap allocations for read-only (`end_unwritten`) and buffered
+/// abort paths with `TxnScratch`, and measures & prints exact steady-state heap allocs/txn for
+/// committed single-row updates (`--nocapture`).
+#[test]
+fn phase1_versioned_steady_state_allocs_per_txn_and_scratch_reuse() {
+    let v = Versioned::new(256, 1, |_| cmp())
+        .unwrap()
+        .with_budget(4 * 1024 * 1024)
+        .with_validation(Validation::Snapshot);
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+
+    // Seed an existing row so steady-state updates exercise the real MVCC update path.
+    {
+        let mut seed = v.clock.begin().unwrap();
+        t.put(
+            &v.pool,
+            &mut d,
+            &v.clock,
+            &mut seed,
+            b"hot_key",
+            b"seed_val",
+        )
+        .unwrap();
+        v.commit(seed, &mut d).unwrap();
+    }
+
+    const N: u64 = 200;
+
+    // 1. Read-only / unwritten transactions reusing a fresh `TxnScratch`: 0 heap allocs/txn.
+    let mut ro_scratch = Some(TxnScratch::new(v.clock.budget()));
+    // Single warmup txn ensures the initial `TxnStatusTable` slab is allocated before counting.
+    {
+        let txn = v
+            .clock
+            .begin_with_scratch(ro_scratch.take().unwrap())
+            .unwrap();
+        let (leftover, back) = v.end_unwritten_returning_scratch(txn).unwrap();
+        assert!(leftover.is_none());
+        ro_scratch = Some(back.expect("scratch must return on end_unwritten"));
+    }
+    let ro_allocs = allocations_in(|| {
+        for _ in 0..N {
+            let txn = v
+                .clock
+                .begin_with_scratch(ro_scratch.take().unwrap())
+                .unwrap();
+            let (leftover, back) = v.end_unwritten_returning_scratch(txn).unwrap();
+            assert!(leftover.is_none());
+            ro_scratch = Some(back.expect("scratch must return on end_unwritten"));
+        }
+    });
+    drop(ro_scratch);
+    assert_eq!(
+        ro_allocs, 0,
+        "warmed read-only/end_unwritten txns with TxnScratch must allocate 0 heap objects"
+    );
+
+    // Warm up a write `TxnScratch` (arena + credit lease + undo slab segment) over 16 commits.
+    let mut scratch = Some(TxnScratch::new(v.clock.budget()));
+    for i in 0..16u64 {
+        let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+        txn.put_buffered(0, b"hot_key", &i.to_le_bytes()).unwrap();
+        let (_, back) = v
+            .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+            .unwrap();
+        scratch = Some(back.expect("warm scratch must return on commit"));
+    }
+
+    // 2. Buffered writes + abort reusing warmed `TxnScratch`: 0 heap allocs/txn & 0 arena reallocs!
+    let arena_events_before_abort = scratch.as_ref().unwrap().arena_alloc_events();
+    let abort_allocs = allocations_in(|| {
+        for i in 0..N {
+            let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            txn.put_buffered(0, b"hot_key", &i.to_le_bytes()).unwrap();
+            let back = v.abort_returning_scratch(txn, &mut d).unwrap();
+            scratch = Some(back.expect("scratch must return on abort"));
+        }
+    });
+    assert_eq!(
+        scratch.as_ref().unwrap().arena_alloc_events(),
+        arena_events_before_abort,
+        "warmed TxnArena must perform 0 reallocations across {N} buffered aborts"
+    );
+    assert_eq!(
+        abort_allocs, 0,
+        "warmed put_buffered + abort_returning_scratch must allocate 0 heap objects"
+    );
+
+    // 3. Steady-state single-row UPDATE via `put_buffered` + `commit_logged_returning_scratch`.
+    let arena_events_before_commit = scratch.as_ref().unwrap().arena_alloc_events();
+    let buffered_commit_allocs = allocations_in(|| {
+        for i in 0..N {
+            let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            txn.put_buffered(0, b"hot_key", &i.to_le_bytes()).unwrap();
+            let (_, back) = v
+                .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap();
+            scratch = Some(back.expect("scratch must return on commit"));
+        }
+    });
+    assert_eq!(
+        scratch.as_ref().unwrap().arena_alloc_events(),
+        arena_events_before_commit,
+        "warmed TxnArena must perform 0 reallocations across {N} buffered commits"
+    );
+
+    // 4. Steady-state single-row UPDATE via direct `VTree::put` + `commit_logged_returning_scratch`.
+    let direct_commit_allocs = allocations_in(|| {
+        for i in 0..N {
+            let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            t.put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut txn,
+                b"hot_key",
+                &i.to_le_bytes(),
+            )
+            .unwrap();
+            let (_, back) = v
+                .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap();
+            scratch = Some(back.expect("scratch must return on commit"));
+        }
+    });
+
+    // Verify final committed row value matches last iteration.
+    let snap = v.clock.snapshot().unwrap();
+    assert_eq!(
+        t.get(&v.pool, &mut d, &v.clock, &snap, b"hot_key").unwrap(),
+        Some((N - 1).to_le_bytes().to_vec())
+    );
+    v.clock.close(snap.start);
+    drop(scratch);
+    v.collect(&mut d).unwrap();
+
+    eprintln!(
+        "PHASE1_STEADY_STATE_ALLOCS: N={N} ro_end_unwritten={:.2}/txn ({ro_allocs}) buffered_abort={:.2}/txn ({abort_allocs}) buffered_commit={:.2}/txn ({buffered_commit_allocs}) direct_commit={:.2}/txn ({direct_commit_allocs})",
+        ro_allocs as f64 / N as f64,
+        abort_allocs as f64 / N as f64,
+        buffered_commit_allocs as f64 / N as f64,
+        direct_commit_allocs as f64 / N as f64,
+    );
 }

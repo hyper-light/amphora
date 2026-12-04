@@ -40,7 +40,7 @@ use super::version::{
     Budget, Locked, RedoBuf, Savepoint, Snapshot, Ts, Txn, TxnScratch, Versioned,
 };
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, RwLock, Weak};
 use crate::Result;
 use std::collections::HashMap;
@@ -707,6 +707,9 @@ pub struct Database {
     /// Atomic database header metadata (`schema_cookie`, `user_version`, `application_id`,
     /// monotonic `pg_next_oid`) committed via [`Op::Header`] and persisted in checkpoint lists.
     header: Mutex<HeaderMetadata>,
+    /// Lock-free mirror of `header.pg_next_oid` updated under `header` lock for zero-lock
+    /// steady-state commit/abort/end_unwritten checks.
+    committed_pg_next_oid: AtomicU32,
     /// Monotonic mutation counter for `header`, compared with `settled_header_epoch` at checkpoint.
     header_epoch: AtomicU64,
     /// `header_epoch` as of the last settled checkpoint.
@@ -921,6 +924,7 @@ impl Database {
             overflow,
             orders: Mutex::new(orders),
             header: Mutex::new(recovered_header),
+            committed_pg_next_oid: AtomicU32::new(recovered_header.pg_next_oid),
             header_epoch: AtomicU64::new(header_epoch),
             settled_header_epoch: AtomicU64::new(0),
             collection: Collection::default(),
@@ -1055,6 +1059,7 @@ impl Database {
             overflow: u64::try_from(trees).map_err(|_| LimboError::IntegerOverflow)?,
             orders: Mutex::new(HashMap::new()),
             header: Mutex::new(HeaderMetadata::default()),
+            committed_pg_next_oid: AtomicU32::new(0),
             header_epoch: AtomicU64::new(0),
             settled_header_epoch: AtomicU64::new(0),
             collection: Collection::default(),
@@ -1194,7 +1199,7 @@ impl Database {
     pub fn commit_header(&self, d: &mut Descender, meta: HeaderMetadata) -> Result<HeaderMetadata> {
         let mut txn = self.begin()?;
         self.set_header(&mut txn, meta)?;
-        let _ = self.commit_routed(txn, d, true)?;
+        let _ = self.commit_once(txn, d, None, true, false, || Ok(()))?;
         Ok(self.header_metadata())
     }
 
@@ -1226,6 +1231,8 @@ impl Database {
             let mut hdr = self.header.lock();
             let floor = hdr.pg_next_oid.max(meta.pg_next_oid);
             *hdr = meta.with_monotonic_oid(floor);
+            self.committed_pg_next_oid
+                .store(hdr.pg_next_oid, Ordering::Release);
             self.header_epoch.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
@@ -1604,6 +1611,35 @@ impl Database {
         keep_scratch: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
+        let oid_hw = txn.pg_next_oid_high_water();
+        let res = self.commit_once(txn, d, fixed_lane, durable, keep_scratch, with);
+        // S1.5.4: if a savepoint rollback (or failed commit) left an advanced monotonic
+        // `pg_next_oid` high-water mark beyond the committed header, durably persist it now via a
+        // standalone `Op::Header` commit (flat non-recursive call into `commit_once`).
+        if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
+            match res {
+                Ok(ok) => {
+                    self.advance_pg_next_oid(d, oid_hw)?;
+                    return Ok(ok);
+                }
+                Err(e) => {
+                    let _ = self.advance_pg_next_oid(d, oid_hw);
+                    return Err(e);
+                }
+            }
+        }
+        res
+    }
+
+    fn commit_once(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        fixed_lane: Option<LaneId>,
+        durable: bool,
+        keep_scratch: bool,
+        with: impl FnOnce() -> Result<()>,
+    ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
         // Shared for the publish, which a checkpoint's timestamp must not split, and for a
         // rollback a failed append makes, which changes pages.
         let mut changes = 0usize;
@@ -1768,6 +1804,9 @@ impl Database {
     /// committed after its snapshot began. Each writer appends its redo before publishing its
     /// timestamp. The reader needs no record or timestamp of its own.
     pub fn end_unwritten(&self, txn: Txn) -> Result<Option<Txn>> {
+        if txn.pg_next_oid_high_water() > self.committed_pg_next_oid.load(Ordering::Acquire) {
+            return Ok(Some(txn));
+        }
         if let Some(txn) = self.v.end_unwritten(txn)? {
             return Ok(Some(txn));
         }
@@ -1780,6 +1819,9 @@ impl Database {
         &self,
         txn: Txn,
     ) -> Result<(Option<Txn>, Option<TxnScratch>)> {
+        if txn.pg_next_oid_high_water() > self.committed_pg_next_oid.load(Ordering::Acquire) {
+            return Ok((Some(txn), None));
+        }
         let (leftover, scratch) = self.v.end_unwritten_returning_scratch(txn)?;
         if let Some(txn) = leftover {
             return Ok((Some(txn), None));
@@ -1900,7 +1942,7 @@ impl Database {
         }
         // S1.5.4: rolled-back DDL never regresses `pg_next_oid`; persist the high-water mark if
         // this aborted transaction advanced it past the committed header.
-        if oid_hw > self.header_metadata().pg_next_oid {
+        if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
             let _ = self.advance_pg_next_oid(d, oid_hw);
         }
         Ok(())
@@ -1917,7 +1959,7 @@ impl Database {
             let _changing = self.gate.read();
             self.v.abort_returning_scratch(txn, d)?
         };
-        if oid_hw > self.header_metadata().pg_next_oid {
+        if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
             let _ = self.advance_pg_next_oid(d, oid_hw);
         }
         Ok(scratch)

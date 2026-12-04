@@ -137,6 +137,7 @@ struct AcquireCounters {
 /// reclamation on pressure.
 pub struct HierarchicalBudget {
     global_used: PaddedAtomicU64,
+    pooled_idle: PaddedAtomicU64,
     global_reclaim_epoch: PaddedAtomicU64,
     global_limit: u64,
     upstream: Option<Arc<dyn Source>>,
@@ -147,6 +148,7 @@ impl fmt::Debug for HierarchicalBudget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HierarchicalBudget")
             .field("global_used", &self.global_used())
+            .field("pooled_idle", &self.pooled_idle.0.load(Ordering::Acquire))
             .field("global_limit", &self.global_limit)
             .field("max_workers", &self.slots.len())
             .field("reclaim_epoch", &self.reclaim_epoch())
@@ -163,6 +165,7 @@ impl HierarchicalBudget {
             .into_boxed_slice();
         Self {
             global_used: PaddedAtomicU64::new(0),
+            pooled_idle: PaddedAtomicU64::new(0),
             global_reclaim_epoch: PaddedAtomicU64::new(0),
             global_limit,
             upstream: None,
@@ -179,6 +182,7 @@ impl HierarchicalBudget {
             .into_boxed_slice();
         Self {
             global_used: PaddedAtomicU64::new(0),
+            pooled_idle: PaddedAtomicU64::new(0),
             global_reclaim_epoch: PaddedAtomicU64::new(0),
             global_limit: u64::MAX,
             upstream: Some(source),
@@ -287,22 +291,33 @@ impl HierarchicalBudget {
         self.global_reclaim_epoch.0.load(Ordering::Acquire)
     }
 
-    /// Point-in-time sum of unused bytes currently parked across all idle worker slots.
+    /// Point-in-time sum of unused bytes currently parked across all idle worker slots and the
+    /// upstream idle credit pool.
     pub fn total_idle_available(&self) -> u64 {
-        self.slots
+        let parked = self
+            .slots
             .iter()
-            .fold(0u64, |sum, slot| sum.saturating_add(slot.idle_available()))
+            .fold(0u64, |sum, slot| sum.saturating_add(slot.idle_available()));
+        parked.saturating_add(self.pooled_idle.0.load(Ordering::Acquire))
     }
 
-    /// Lock-free sweeps all idle worker slots and returns their parked credit to `global_used`.
+    /// Lock-free sweeps all idle worker slots and pooled upstream idle credit, returning freed
+    /// bytes directly to `global_used` and any upstream [`Source`].
     pub fn reclaim_idle_credits(&self) -> u64 {
         let mut reclaimed = 0u64;
         for slot in &self.slots {
             let (stolen, _) = try_steal_slot(slot, u64::MAX);
             if stolen > 0 {
-                self.return_global(stolen);
+                self.return_global_direct(stolen);
                 reclaimed = reclaimed.saturating_add(stolen);
             }
+        }
+        let pooled = self.pooled_idle.0.swap(0, Ordering::AcqRel);
+        if pooled > 0 {
+            if let Some(ref upstream) = self.upstream {
+                upstream.give(pooled);
+            }
+            reclaimed = reclaimed.saturating_add(pooled);
         }
         if reclaimed > 0 {
             self.global_reclaim_epoch.0.fetch_add(1, Ordering::Release);
@@ -323,10 +338,7 @@ impl HierarchicalBudget {
         }))
     }
 
-    fn return_global(&self, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
+    fn sub_global_used(&self, bytes: u64) -> u64 {
         let mut cur = self.global_used.0.load(Ordering::Acquire);
         loop {
             let next = cur.saturating_sub(bytes);
@@ -336,12 +348,78 @@ impl HierarchicalBudget {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => return next,
                 Err(observed) => cur = observed,
             }
         }
+    }
+
+    fn return_global_direct(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.sub_global_used(bytes);
         if let Some(ref upstream) = self.upstream {
             upstream.give(bytes);
+        }
+    }
+
+    fn steal_from_pool(&self, max_bytes: u64) -> u64 {
+        if max_bytes == 0 {
+            return 0;
+        }
+        let mut cur = self.pooled_idle.0.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return 0;
+            }
+            let take = cur.min(max_bytes);
+            let next = cur.saturating_sub(take);
+            match self.pooled_idle.0.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return take,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn return_global(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let new_used = self.sub_global_used(bytes);
+        let Some(ref upstream) = self.upstream else {
+            return;
+        };
+        if new_used == 0 || memory::has_waiters() {
+            let extra = self.pooled_idle.0.swap(0, Ordering::AcqRel);
+            upstream.give(bytes.saturating_add(extra));
+            return;
+        }
+        // Retain released upstream credit in `pooled_idle` across transactions so consecutive
+        // transactions avoid `Source` traffic, contracting back to `2× live` (`pool == live`)
+        // whenever total retained credit exceeds `4× live` (`pool > 3× live`, CLRS §17.4).
+        let prev_pool = self.pooled_idle.0.fetch_add(bytes, Ordering::SeqCst);
+        let pool_after = prev_pool.saturating_add(bytes);
+        let used_now = self.global_used.0.load(Ordering::SeqCst);
+        if used_now == 0 || memory::has_waiters() {
+            let drained = self.pooled_idle.0.swap(0, Ordering::AcqRel);
+            if drained > 0 {
+                upstream.give(drained);
+            }
+            return;
+        }
+        let high_water_pool = used_now.saturating_mul(3);
+        if pool_after > high_water_pool {
+            let excess = pool_after.saturating_sub(used_now);
+            let give_back = self.steal_from_pool(excess);
+            if give_back > 0 {
+                upstream.give(give_back);
+            }
         }
     }
 
@@ -483,6 +561,31 @@ impl HierarchicalBudget {
         }
     }
 
+    fn refund_upstream_partial(
+        &self,
+        upstream: &dyn Source,
+        from_pool_acc: u64,
+        stolen_slots_acc: u64,
+        give_to_upstream: bool,
+    ) {
+        if give_to_upstream {
+            if stolen_slots_acc > 0 {
+                self.return_global_direct(stolen_slots_acc);
+            }
+            if from_pool_acc > 0 {
+                upstream.give(from_pool_acc);
+            }
+        } else {
+            if stolen_slots_acc > 0 {
+                self.sub_global_used(stolen_slots_acc);
+            }
+            let restore = from_pool_acc.saturating_add(stolen_slots_acc);
+            if restore > 0 {
+                self.pooled_idle.0.fetch_add(restore, Ordering::AcqRel);
+            }
+        }
+    }
+
     fn acquire_credit_upstream(
         &self,
         upstream: &dyn Source,
@@ -493,15 +596,51 @@ impl HierarchicalBudget {
         counters: &mut AcquireCounters,
     ) -> Result<u64> {
         let target = target.max(deficit);
-        let mut stolen_acc = 0u64;
+        let mut from_pool_acc = 0u64;
+        let mut stolen_slots_acc = 0u64;
+        let mut did_global_reclaim = false;
 
         loop {
-            let rem_deficit = deficit.saturating_sub(stolen_acc);
+            let have = from_pool_acc.saturating_add(stolen_slots_acc);
+            let rem_deficit = deficit.saturating_sub(have);
             if rem_deficit == 0 {
-                counters.reclaimed_bytes = counters.reclaimed_bytes.saturating_add(stolen_acc);
-                return Ok(stolen_acc);
+                if from_pool_acc > 0 {
+                    self.global_used
+                        .0
+                        .fetch_add(from_pool_acc, Ordering::AcqRel);
+                }
+                counters.reclaimed_bytes =
+                    counters.reclaimed_bytes.saturating_add(stolen_slots_acc);
+                return Ok(have);
             }
-            let rem_target = if stolen_acc > 0 || memory::has_waiters() {
+
+            // Fast path (0 upstream calls): claim retained idle credit from `pooled_idle`.
+            let want_pool = if have > 0 || did_global_reclaim || memory::has_waiters() {
+                rem_deficit
+            } else {
+                target.max(rem_deficit)
+            };
+            let pool_hit = self.steal_from_pool(want_pool);
+            if pool_hit > 0 {
+                let Some(next_pool) = from_pool_acc.checked_add(pool_hit) else {
+                    self.refund_upstream_partial(upstream, from_pool_acc, stolen_slots_acc, true);
+                    upstream.give(pool_hit);
+                    return Err(LimboError::IntegerOverflow);
+                };
+                from_pool_acc = next_pool;
+                let total_have = from_pool_acc.saturating_add(stolen_slots_acc);
+                if total_have >= deficit {
+                    self.global_used
+                        .0
+                        .fetch_add(from_pool_acc, Ordering::AcqRel);
+                    counters.reclaimed_bytes =
+                        counters.reclaimed_bytes.saturating_add(stolen_slots_acc);
+                    return Ok(total_have);
+                }
+                continue;
+            }
+
+            let rem_target = if have > 0 || did_global_reclaim || memory::has_waiters() {
                 rem_deficit
             } else {
                 target.max(rem_deficit)
@@ -510,64 +649,135 @@ impl HierarchicalBudget {
             counters.global_cas_ops = counters.global_cas_ops.saturating_add(1);
             match upstream.take(what, rem_target) {
                 Ok(()) => {
-                    self.global_used.0.fetch_add(rem_target, Ordering::AcqRel);
-                    let Some(total_granted) = stolen_acc.checked_add(rem_target) else {
-                        self.return_global(stolen_acc);
-                        self.return_global(rem_target);
+                    let Some(add_global) = from_pool_acc.checked_add(rem_target) else {
+                        upstream.give(rem_target);
+                        self.refund_upstream_partial(
+                            upstream,
+                            from_pool_acc,
+                            stolen_slots_acc,
+                            true,
+                        );
                         return Err(LimboError::IntegerOverflow);
                     };
-                    counters.reclaimed_bytes = counters.reclaimed_bytes.saturating_add(stolen_acc);
+                    let Some(total_granted) = have.checked_add(rem_target) else {
+                        upstream.give(rem_target);
+                        self.refund_upstream_partial(
+                            upstream,
+                            from_pool_acc,
+                            stolen_slots_acc,
+                            true,
+                        );
+                        return Err(LimboError::IntegerOverflow);
+                    };
+                    self.global_used.0.fetch_add(add_global, Ordering::AcqRel);
+                    counters.reclaimed_bytes =
+                        counters.reclaimed_bytes.saturating_add(stolen_slots_acc);
                     return Ok(total_granted);
                 }
-                Err(LimboError::MemoryBudget(err)) => {
+                Err(LimboError::MemoryBudget(mut last_err)) => {
+                    let late_pool = self.steal_from_pool(rem_deficit);
+                    if late_pool > 0 {
+                        let Some(next_pool) = from_pool_acc.checked_add(late_pool) else {
+                            self.refund_upstream_partial(
+                                upstream,
+                                from_pool_acc,
+                                stolen_slots_acc,
+                                true,
+                            );
+                            upstream.give(late_pool);
+                            return Err(LimboError::IntegerOverflow);
+                        };
+                        from_pool_acc = next_pool;
+                        continue;
+                    }
                     let (stolen_now, slot_cas_ops) =
                         self.steal_from_idle_slots(rem_deficit, exclude_slot);
                     counters.reclaim_cas_ops =
                         counters.reclaim_cas_ops.saturating_add(slot_cas_ops);
                     if stolen_now > 0 {
                         self.global_reclaim_epoch.0.fetch_add(1, Ordering::Release);
-                        let Some(next_stolen) = stolen_acc.checked_add(stolen_now) else {
-                            self.return_global(stolen_acc);
-                            self.return_global(stolen_now);
+                        let Some(next_stolen) = stolen_slots_acc.checked_add(stolen_now) else {
+                            self.return_global_direct(stolen_now);
+                            self.refund_upstream_partial(
+                                upstream,
+                                from_pool_acc,
+                                stolen_slots_acc,
+                                true,
+                            );
                             return Err(LimboError::IntegerOverflow);
                         };
-                        stolen_acc = next_stolen;
+                        stolen_slots_acc = next_stolen;
                         continue;
                     }
                     if rem_target > rem_deficit {
                         counters.global_cas_ops = counters.global_cas_ops.saturating_add(1);
                         match upstream.take(what, rem_deficit) {
                             Ok(()) => {
-                                self.global_used.0.fetch_add(rem_deficit, Ordering::AcqRel);
-                                let Some(total_granted) = stolen_acc.checked_add(rem_deficit)
+                                let Some(add_global) = from_pool_acc.checked_add(rem_deficit)
                                 else {
-                                    self.return_global(stolen_acc);
-                                    self.return_global(rem_deficit);
+                                    upstream.give(rem_deficit);
+                                    self.refund_upstream_partial(
+                                        upstream,
+                                        from_pool_acc,
+                                        stolen_slots_acc,
+                                        true,
+                                    );
                                     return Err(LimboError::IntegerOverflow);
                                 };
+                                let Some(total_granted) = have.checked_add(rem_deficit) else {
+                                    upstream.give(rem_deficit);
+                                    self.refund_upstream_partial(
+                                        upstream,
+                                        from_pool_acc,
+                                        stolen_slots_acc,
+                                        true,
+                                    );
+                                    return Err(LimboError::IntegerOverflow);
+                                };
+                                self.global_used.0.fetch_add(add_global, Ordering::AcqRel);
                                 counters.reclaimed_bytes =
-                                    counters.reclaimed_bytes.saturating_add(stolen_acc);
+                                    counters.reclaimed_bytes.saturating_add(stolen_slots_acc);
                                 return Ok(total_granted);
                             }
-                            Err(e2) => {
-                                if stolen_acc > 0 {
-                                    self.return_global(stolen_acc);
-                                }
-                                return Err(e2);
+                            Err(LimboError::MemoryBudget(exact_err)) => {
+                                last_err = exact_err;
+                            }
+                            Err(other) => {
+                                self.refund_upstream_partial(
+                                    upstream,
+                                    from_pool_acc,
+                                    stolen_slots_acc,
+                                    false,
+                                );
+                                return Err(other);
                             }
                         }
                     }
-                    if stolen_acc > 0 {
-                        self.return_global(stolen_acc);
+                    if !did_global_reclaim && !upstream.reclaims_on_refusal() {
+                        did_global_reclaim = true;
+                        let reclaimed = memory::reclaim_idle_credits();
+                        if reclaimed > 0 {
+                            continue;
+                        }
                     }
-                    return Err(LimboError::MemoryBudget(err));
+                    self.refund_upstream_partial(upstream, from_pool_acc, stolen_slots_acc, true);
+                    return Err(LimboError::MemoryBudget(last_err));
                 }
                 Err(other) => {
-                    if stolen_acc > 0 {
-                        self.return_global(stolen_acc);
-                    }
+                    self.refund_upstream_partial(upstream, from_pool_acc, stolen_slots_acc, false);
                     return Err(other);
                 }
+            }
+        }
+    }
+}
+
+impl Drop for HierarchicalBudget {
+    fn drop(&mut self) {
+        let remaining_pool = self.pooled_idle.0.swap(0, Ordering::AcqRel);
+        if remaining_pool > 0 {
+            if let Some(ref upstream) = self.upstream {
+                upstream.give(remaining_pool);
             }
         }
     }

@@ -33,7 +33,7 @@ use super::blink::{Comparator, Descender, Leaf};
 use super::durable::Database;
 use super::durable::RowLock;
 use super::overflow;
-use super::version::{Snapshot, Txn, VTree};
+use super::version::{LeafSlice, Snapshot, Txn, VTree};
 use crate::error::LimboError;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::cursor::CursorYieldPoint;
@@ -327,21 +327,20 @@ impl Rows {
             0..leaf.split
         };
         let (bytes, at) = (&mut self.bytes, &mut self.at);
-        vt.leaf_rows_bounded(
-            &db.v.clock,
-            snap,
-            leaf.page,
+        let slice = LeafSlice {
+            page: leaf.page,
             cells,
-            leaf.low,
+            low: leaf.low,
             high,
-            include_graveyard,
-            |key, value| {
+        };
+        let _ =
+            vt.leaf_rows_bounded(&db.v.clock, snap, slice, include_graveyard, |key, value| {
                 at.push((bytes.len(), key.len(), value.len()));
                 bytes.extend_from_slice(key);
                 bytes.extend_from_slice(value);
-                Ok(())
-            },
-        )
+                Ok(true)
+            })?;
+        Ok(())
     }
 }
 
