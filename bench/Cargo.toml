@@ -10,6 +10,12 @@ description = "Amphora against vanilla Turso, SQLite and clustered MySQL (Vitess
 # never enter Amphora's build, its lock file or its macOS and Windows checks.
 [workspace]
 
+# docs/CONCURRENCY_DESIGN.md Item 0.1: the fixed-work allocation, tail-dispersion and post-state
+# gate, a binary of its own so its counting allocator is the only one it runs under.
+[[bin]]
+name = "amphora-cc-gate"
+path = "src/bin/amphora_cc_gate.rs"
+
 [dependencies]
 amphora = { path = "../crates/amphora" }
 # The public SQL API's values (`--sql-api`).
