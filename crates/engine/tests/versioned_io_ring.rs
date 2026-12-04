@@ -60,8 +60,8 @@ fn count_allocations(work: impl FnOnce()) -> u64 {
 const TEST_PAGE_MAGIC: u32 = 0x414D_5036;
 const PAGE_HEADER_BYTES: usize = 20;
 
-fn encode_oracle_page(page_id: u32, version: u64, seed: u64) -> [u8; PAGE_SIZE] {
-    let mut page = [0u8; PAGE_SIZE];
+fn encode_oracle_record<const N: usize>(page_id: u32, version: u64, seed: u64) -> [u8; N] {
+    let mut page = [0u8; N];
     page[0..4].copy_from_slice(&TEST_PAGE_MAGIC.to_le_bytes());
     page[4..8].copy_from_slice(&page_id.to_le_bytes());
     page[8..16].copy_from_slice(&version.to_le_bytes());
@@ -69,27 +69,27 @@ fn encode_oracle_page(page_id: u32, version: u64, seed: u64) -> [u8; PAGE_SIZE] 
         ^ (u64::from(page_id).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         ^ version.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     let mut off = PAGE_HEADER_BYTES;
-    while off < PAGE_SIZE {
+    while off < N {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         let bytes = state.to_le_bytes();
-        let take = (PAGE_SIZE - off).min(bytes.len());
+        let take = (N - off).min(bytes.len());
         page[off..off + take].copy_from_slice(&bytes[..take]);
         off += take;
     }
-    let mut crc_input = [0u8; PAGE_SIZE - 4];
-    crc_input[0..12].copy_from_slice(&page[0..12]);
-    crc_input[12..16].copy_from_slice(&page[12..16]);
-    crc_input[16..].copy_from_slice(&page[PAGE_HEADER_BYTES..]);
-    let checksum = crc32c::crc32c(&crc_input);
-    page[16..20].copy_from_slice(&checksum.to_le_bytes());
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&page[0..16]), &page[PAGE_HEADER_BYTES..]);
+    page[16..20].copy_from_slice(&crc.to_le_bytes());
     page
 }
 
-/// Validates an encoded oracle page; returns `Some((page_id, version))` iff magic and CRC32C match.
-fn decode_oracle_page(page: &[u8]) -> Option<(u32, u64)> {
-    if page.len() != PAGE_SIZE {
+fn encode_oracle_page(page_id: u32, version: u64, seed: u64) -> [u8; PAGE_SIZE] {
+    encode_oracle_record::<PAGE_SIZE>(page_id, version, seed)
+}
+
+/// Validates an encoded oracle record; returns `Some((page_id, version))` iff magic and CRC32C match.
+fn decode_oracle_record(page: &[u8], expected_len: usize) -> Option<(u32, u64)> {
+    if page.len() != expected_len || expected_len < PAGE_HEADER_BYTES {
         return None;
     }
     let magic = u32::from_le_bytes(page[0..4].try_into().ok()?);
@@ -99,10 +99,8 @@ fn decode_oracle_page(page: &[u8]) -> Option<(u32, u64)> {
     let page_id = u32::from_le_bytes(page[4..8].try_into().ok()?);
     let version = u64::from_le_bytes(page[8..16].try_into().ok()?);
     let stored_crc = u32::from_le_bytes(page[16..20].try_into().ok()?);
-    let mut crc_input = [0u8; PAGE_SIZE - 4];
-    crc_input[0..16].copy_from_slice(&page[0..16]);
-    crc_input[16..].copy_from_slice(&page[PAGE_HEADER_BYTES..]);
-    if crc32c::crc32c(&crc_input) != stored_crc {
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&page[0..16]), &page[PAGE_HEADER_BYTES..]);
+    if crc != stored_crc {
         return None;
     }
     Some((page_id, version))
@@ -278,13 +276,18 @@ fn s6_2_1_seccomp_and_pre_win11_probe_failures_fall_back_cleanly_with_acid_durab
     }
 }
 
-/// S6.2.2 (Simulator): 1,200 deterministic crash-injection seeds sweeping every submission,
+/// S6.2.2 (Simulator): 10,000 deterministic crash-injection seeds sweeping every submission,
 /// pre-sync write, sync barrier, and completion-delivery boundary on a double-buffered CRC32C
-/// append-log + page-image protocol. Verifies 0 lost acknowledged commits and 0 corrupt pages,
-/// with non-vacuity checks proving torn writes, all 4 fault stages, and all 3 FDP stream hints
-/// actually executed.
+/// append-log + page-image protocol (`docs/CONCURRENCY_DESIGN_PT2.md` §6.2; real OS hard power-off
+/// durability is verified separately on target OS hardware/VM harnesses). Verifies 0 lost
+/// acknowledged commits and 0 corrupt pages, with non-vacuity checks proving torn writes, all 4
+/// fault stages, and all 3 FDP stream hints actually executed.
 #[test]
-fn s6_2_2_simulator_crash_injection_1200_seeds_zero_lost_commits_zero_corrupt_pages() {
+fn s6_2_2_simulator_crash_injection_10000_seeds_zero_lost_commits_zero_corrupt_pages() {
+    // 4 logical sectors (2 KiB) per slot so every write spans multiple 512 B torn-write boundaries
+    // while keeping all 10,000 deterministic debug-mode crash seeds well under 5 seconds.
+    const CRASH_SLOT_BYTES: usize = LOGICAL_SECTOR_BYTES * 4;
+
     let stages = [
         FaultStage::Submission,
         FaultStage::WriteBeforeSync,
@@ -302,19 +305,28 @@ fn s6_2_2_simulator_crash_injection_1200_seeds_zero_lost_commits_zero_corrupt_pa
     let mut total_torn_writes = 0u64;
     let mut total_stream_writes = [0u64; 3];
     let mut total_syncs = 0u64;
+    let cfg = IoRingConfig {
+        queue_depth: 16,
+        max_slab_banks: 4,
+        max_files: 3,
+        alignment_bytes: LOGICAL_SECTOR_BYTES,
+        sync_mode: SyncMode::FullDurability,
+        nocache: false,
+        enable_fdp_hints: true,
+    };
+    cfg.validate().unwrap();
 
-    // 1,200 deterministic seeds >= 1,000 required by S6.2.2.
-    for seed in 1u64..=1_200 {
+    // 10,000 deterministic simulator seeds matching `CONCURRENCY_DESIGN_PT2.md` §6.2.
+    for seed in 1u64..=10_000 {
         let stage_idx = usize::try_from(seed % 4).unwrap();
         let stage = stages[stage_idx];
-        let cfg = IoRingConfig::for_host(16, 4, 3).unwrap();
         let mut sim = SimulatedIoRing::open(3, cfg, seed, None).unwrap();
-        let bank = sim.register_slab_bank(cfg.alignment_bytes * 4).unwrap();
+        let bank = sim.register_slab_bank(CRASH_SLOT_BYTES).unwrap();
 
         // Append-only versioned slots in file 0 (VirtualLog) and file 2 (CheckpointImage),
         // plus ephemeral spills in file 1 (BufferSpill). Each commit appends to its own slot
         // offset so a torn unacknowledged write to slot `k` can never overwrite acknowledged slot `< k`.
-        let mut acked: BTreeMap<u32, (u64, [u8; PAGE_SIZE])> = BTreeMap::new();
+        let mut acked: BTreeMap<u32, (u64, [u8; CRASH_SLOT_BYTES])> = BTreeMap::new();
         let crash_op = (seed % 5) + 2; // Crash somewhere between op 2 and op 6
         sim.inject_fault_after(crash_op, stage);
 
@@ -325,13 +337,10 @@ fn s6_2_2_simulator_crash_injection_1200_seeds_zero_lost_commits_zero_corrupt_pa
             let hint = hints[usize::try_from(step % 3).unwrap()];
             let file_idx = u16::try_from(hint.index()).unwrap();
             let version = u64::from(step) + 1;
-            let page = encode_oracle_page(step, version, seed);
-            let buf_off = (step % 4) * (PAGE_SIZE as u32);
-            sim.slab_registry()
-                .write_bytes(bank, buf_off, &page)
-                .unwrap();
+            let page = encode_oracle_record::<CRASH_SLOT_BYTES>(step, version, seed);
+            sim.slab_registry().write_bytes(bank, 0, &page).unwrap();
 
-            let file_off = u64::from(step) * (PAGE_SIZE as u64);
+            let file_off = u64::from(step) * (CRASH_SLOT_BYTES as u64);
             let sync = !matches!(hint, WriteStreamHint::BufferSpill);
 
             match sim.submit_write_and_sync(
@@ -340,8 +349,8 @@ fn s6_2_2_simulator_crash_injection_1200_seeds_zero_lost_commits_zero_corrupt_pa
                 RegisteredSlice {
                     file_idx,
                     buf_idx: bank,
-                    buf_offset: buf_off,
-                    len: PAGE_SIZE as u32,
+                    buf_offset: 0,
+                    len: CRASH_SLOT_BYTES as u32,
                 },
                 hint,
                 sync,
@@ -360,7 +369,7 @@ fn s6_2_2_simulator_crash_injection_1200_seeds_zero_lost_commits_zero_corrupt_pa
                 fault_observed = true;
                 break;
             }
-            assert_eq!(cq[0].bytes, PAGE_SIZE as u32);
+            assert_eq!(cq[0].bytes, CRASH_SLOT_BYTES as u32);
             if sync {
                 acked.insert(step, (version, page));
                 total_acked_commits += 1;
@@ -385,10 +394,10 @@ fn s6_2_2_simulator_crash_injection_1200_seeds_zero_lost_commits_zero_corrupt_pa
         for (&step, (expected_ver, expected_page)) in &acked {
             let hint = hints[usize::try_from(step % 3).unwrap()];
             let file_idx = u16::try_from(hint.index()).unwrap();
-            let file_off = u64::from(step) * (PAGE_SIZE as u64);
+            let file_off = u64::from(step) * (CRASH_SLOT_BYTES as u64);
             let img = sim.durable_image(file_idx).unwrap();
             let start = usize::try_from(file_off).unwrap();
-            let end = start + PAGE_SIZE;
+            let end = start + CRASH_SLOT_BYTES;
             assert!(
                 img.len() >= end,
                 "seed {seed}: acknowledged commit step {step} truncated (len {} < {end})",
@@ -401,7 +410,7 @@ fn s6_2_2_simulator_crash_injection_1200_seeds_zero_lost_commits_zero_corrupt_pa
                 "seed {seed}: acknowledged commit step {step} bytes differ after power cut"
             );
             assert_eq!(
-                decode_oracle_page(slice),
+                decode_oracle_record(slice, CRASH_SLOT_BYTES),
                 Some((step, *expected_ver)),
                 "seed {seed}: acknowledged commit step {step} failed CRC32C"
             );
@@ -415,16 +424,16 @@ fn s6_2_2_simulator_crash_injection_1200_seeds_zero_lost_commits_zero_corrupt_pa
                 if acked.contains_key(&step) {
                     continue;
                 }
-                let start = usize::try_from(u64::from(step) * (PAGE_SIZE as u64)).unwrap();
-                let end = start + PAGE_SIZE;
+                let start = usize::try_from(u64::from(step) * (CRASH_SLOT_BYTES as u64)).unwrap();
+                let end = start + CRASH_SLOT_BYTES;
                 if img.len() < end {
                     continue;
                 }
                 let slot = &img[start..end];
-                if let Some((pid, ver)) = decode_oracle_page(slot) {
+                if let Some((pid, ver)) = decode_oracle_record(slot, CRASH_SLOT_BYTES) {
                     assert_eq!(pid, step);
                     assert_eq!(ver, u64::from(step) + 1);
-                    let expected = encode_oracle_page(step, ver, seed);
+                    let expected = encode_oracle_record::<CRASH_SLOT_BYTES>(step, ver, seed);
                     assert_eq!(
                         slot,
                         expected.as_slice(),
@@ -436,18 +445,18 @@ fn s6_2_2_simulator_crash_injection_1200_seeds_zero_lost_commits_zero_corrupt_pa
     }
 
     assert!(
-        total_acked_commits > 1_000,
+        total_acked_commits > 10_000,
         "must acknowledge real commits across seeds"
     );
     assert!(
         total_torn_writes > 0,
         "non-vacuity: power cuts must produce torn writes"
     );
-    assert!(total_syncs > 1_000, "non-vacuity: sync barriers must run");
+    assert!(total_syncs > 10_000, "non-vacuity: sync barriers must run");
     for (idx, hits) in stage_hits.iter().enumerate() {
         assert_eq!(
-            *hits, 300,
-            "each fault stage must fire 300 times (stage {idx})"
+            *hits, 2_500,
+            "each fault stage must fire 2,500 times (stage {idx})"
         );
     }
     for (idx, count) in total_stream_writes.iter().enumerate() {
@@ -986,6 +995,7 @@ fn boundary_validation_budget_backpressure_and_event_driven_wakes() {
         alignment_bytes: PAGE_SIZE,
         sync_mode: SyncMode::FullDurability,
         nocache: false,
+        enable_fdp_hints: false,
     };
     assert!(bad_queue.validate().is_err());
 
@@ -996,13 +1006,16 @@ fn boundary_validation_budget_backpressure_and_event_driven_wakes() {
         alignment_bytes: 3000,
         sync_mode: SyncMode::FullDurability,
         nocache: false,
+        enable_fdp_hints: false,
     };
     assert!(bad_align.validate().is_err());
 
-    // MachineProfile constructor derives host alignment cleanly.
+    // MachineProfile constructor derives host alignment cleanly and defaults FDP hints off.
     let profile = MachineProfile::current().unwrap();
     let prof_cfg = IoRingConfig::for_machine(&profile, 4, 2, 2).unwrap();
     assert_eq!(prof_cfg.alignment_bytes, profile.os_page_bytes);
+    assert!(!prof_cfg.enable_fdp_hints);
+    assert!(prof_cfg.with_fdp_hints(true).enable_fdp_hints);
     assert!(prof_cfg.validate().is_ok());
 
     // Memory budget integration: exceeding capped memory source returns typed LimboError::MemoryBudget,
@@ -1105,7 +1118,7 @@ fn boundary_validation_budget_backpressure_and_event_driven_wakes() {
     let seen = bell.epoch();
     let t = std::thread::spawn(move || {
         ready_w.wait();
-        let next = bell_w.wait_since(seen);
+        let next = bell_w.wait_since(seen).unwrap();
         assert!(next > seen);
         woken_w.store(true, Ordering::Release);
     });
@@ -1130,7 +1143,7 @@ fn boundary_validation_budget_backpressure_and_event_driven_wakes() {
             let mut ep = kq_w.epoch();
             b_w.wait();
             for _ in 0..rounds {
-                ep = kq_w.wait_since(ep);
+                ep = kq_w.wait_since(ep).unwrap();
                 done_w.fetch_add(1, Ordering::AcqRel);
             }
         });
@@ -1157,4 +1170,125 @@ fn boundary_validation_budget_backpressure_and_event_driven_wakes() {
             "kqueue wake epoch must advance across all rounds"
         );
     }
+}
+
+/// Bounded `ready` queue invariant (`CLAUDE.md §2`): calling `flush_and_wait(0, &mut [])` moves
+/// completions into `ready` without delivering them to the caller; admitting further operations
+/// must still be refused until the caller drains `ready`, preventing unbounded growth or hot-path
+/// `VecDeque` reallocation.
+#[test]
+fn ready_queue_backpressure_refuses_unbounded_growth_when_completions_uncollected() {
+    fn assert_ready_bounded(label: &str, backend: &mut dyn IoRingBackend) {
+        let align = backend.slab_registry().alignment_bytes();
+        let bank = backend.register_slab_bank(align).unwrap();
+        let page = encode_oracle_page(9, 1, 0x55AA_1234);
+        backend.slab_registry().write_bytes(bank, 0, &page).unwrap();
+
+        let slice = RegisteredSlice {
+            file_idx: 0,
+            buf_idx: bank,
+            buf_offset: 0,
+            len: LOGICAL_SECTOR_BYTES as u32,
+        };
+
+        // Fill the queue to `queue_depth == 2`.
+        backend
+            .submit_write_and_sync(1, 0, slice, WriteStreamHint::VirtualLogAppend, true)
+            .unwrap();
+        backend
+            .submit_write_and_sync(2, 512, slice, WriteStreamHint::VirtualLogAppend, true)
+            .unwrap();
+
+        // Flush with an empty output slice so completions are queued in `ready` (not popped).
+        let flushed = backend.flush_and_wait(0, &mut []).unwrap();
+        assert_eq!(flushed, 0, "{label}: empty out slice must return 0");
+
+        // Both write and read admission must still refuse while `in_flight + ready.len() == queue_depth`.
+        assert!(
+            backend
+                .submit_write_and_sync(3, 1024, slice, WriteStreamHint::VirtualLogAppend, true)
+                .is_err(),
+            "{label}: write must be refused while ready/in_flight occupy all queue_depth slots"
+        );
+        assert!(
+            backend.submit_read(4, 0, slice).is_err(),
+            "{label}: read must be refused while ready/in_flight occupy all queue_depth slots"
+        );
+
+        // Drain one completion; exactly one slot opens and the next op is admitted cleanly.
+        let mut one = [IoCompletion::ok(0, 0); 1];
+        assert_eq!(backend.flush_and_wait(1, &mut one).unwrap(), 1);
+        assert!(one[0].is_ok());
+
+        backend.submit_read(5, 0, slice).unwrap();
+        assert!(
+            backend.submit_read(6, 0, slice).is_err(),
+            "{label}: queue must be full again after filling the freed slot"
+        );
+
+        // Drain remaining 2 completions cleanly.
+        let mut rest = [IoCompletion::ok(0, 0); 4];
+        let mut got = 0usize;
+        while got < 2 {
+            let n = backend.flush_and_wait(2 - got, &mut rest[got..]).unwrap();
+            assert!(n > 0);
+            for c in &rest[got..got + n] {
+                assert!(c.is_ok(), "{label}: unexpected error: {c:?}");
+            }
+            got += n;
+        }
+        assert_eq!(got, 2);
+    }
+
+    let cfg = IoRingConfig::for_host(2, 2, 1).unwrap();
+
+    let mut sim = SimulatedIoRing::open(1, cfg, 77, None).unwrap();
+    assert_ready_bounded("SimulatedIoRing", &mut sim);
+
+    let dir_posix = tempfile::tempdir().unwrap();
+    let f_posix = open_ring_file(&dir_posix.path().join("posix-ready.dat"), true).unwrap();
+    let mut posix = PosixRingBackend::open(vec![f_posix], cfg, None, None).unwrap();
+    assert_ready_bounded("PosixRingBackend", &mut posix);
+
+    let dir_native = tempfile::tempdir().unwrap();
+    let f_native = open_ring_file(&dir_native.path().join("native-ready.dat"), true).unwrap();
+    let mut native = open_backend(vec![f_native], cfg, None).unwrap();
+    assert_ready_bounded("NativeHostBackend", native.as_mut());
+}
+
+/// FDP placement hints are opt-in (`enable_fdp_hints = false` by default) so non-FDP block devices
+/// receive `write_stream(0)` instead of `-EINVAL`, and fallback backends always report
+/// `fdp_hints = false` even when requested.
+#[test]
+fn fdp_hints_opt_in_controls_capabilities_and_stays_false_on_fallback() {
+    let default_cfg = IoRingConfig::for_host(4, 2, 1).unwrap();
+    assert!(!default_cfg.enable_fdp_hints);
+
+    let sim_default = SimulatedIoRing::open(1, default_cfg, 1, None).unwrap();
+    assert!(
+        !sim_default.capabilities().fdp_hints,
+        "default config must report fdp_hints = false until explicitly enabled"
+    );
+
+    let fdp_cfg = default_cfg.with_fdp_hints(true);
+    assert!(fdp_cfg.enable_fdp_hints);
+
+    let sim_fdp = SimulatedIoRing::open(1, fdp_cfg, 2, None).unwrap();
+    assert!(
+        sim_fdp.capabilities().fdp_hints,
+        "explicit enable_fdp_hints = true must activate fdp_hints on capable ring"
+    );
+
+    let sim_fallback = SimulatedIoRing::open_with_probe(
+        1,
+        fdp_cfg,
+        3,
+        None,
+        ProbeOverride::ForceFailure(NativeProbeFailure::LinuxEnosys),
+    )
+    .unwrap();
+    assert!(
+        !sim_fallback.capabilities().fdp_hints,
+        "fallback backend must always report fdp_hints = false even when requested"
+    );
 }

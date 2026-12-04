@@ -74,9 +74,10 @@ impl WriteStreamHint {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SyncMode {
     /// Power-loss durability barrier: `F_FULLFSYNC` on macOS, `fdatasync` / `IORING_FSYNC_DATASYNC`
-    /// on Linux, `FlushFileBuffers` / `FILE_FLUSH_DATA` on Windows.
+    /// on Linux, `FlushFileBuffers` / `FILE_FLUSH_DEFAULT` on Windows.
     FullDurability,
-    /// Ordered flush barrier (`F_BARRIERFSYNC` on macOS, data sync elsewhere).
+    /// Ordered flush barrier (`F_BARRIERFSYNC` on macOS, `fdatasync` / `IORING_FSYNC_DATASYNC` on
+    /// Linux, `FlushFileBuffers` / `FILE_FLUSH_DEFAULT` on Windows).
     Barrier,
 }
 
@@ -255,7 +256,7 @@ pub trait CompletionWake: Send + Sync {
     fn kind(&self) -> WakeKind;
     fn epoch(&self) -> u64;
     fn wake(&self) -> u64;
-    fn wait_since(&self, seen_epoch: u64) -> u64;
+    fn wait_since(&self, seen_epoch: u64) -> std::result::Result<u64, IoRingError>;
 }
 
 /// Portable [`CompletionWake`] backed by [`EventBell`] (zero locks when no waiter is parked).
@@ -291,8 +292,8 @@ impl CompletionWake for EventBellWake {
         self.bell.ring_one()
     }
 
-    fn wait_since(&self, seen_epoch: u64) -> u64 {
-        self.bell.wait_since(seen_epoch)
+    fn wait_since(&self, seen_epoch: u64) -> std::result::Result<u64, IoRingError> {
+        Ok(self.bell.wait_since(seen_epoch))
     }
 }
 
@@ -344,13 +345,13 @@ impl CompletionWake for SimulatedWake {
         self.epoch.fetch_add(1, Ordering::Release).wrapping_add(1)
     }
 
-    fn wait_since(&self, seen_epoch: u64) -> u64 {
+    fn wait_since(&self, seen_epoch: u64) -> std::result::Result<u64, IoRingError> {
         self.waits.fetch_add(1, Ordering::Relaxed);
         let cur = self.epoch.load(Ordering::Acquire);
         if cur != seen_epoch {
-            cur
+            Ok(cur)
         } else {
-            seen_epoch.wrapping_add(1)
+            Ok(seen_epoch.wrapping_add(1))
         }
     }
 }
@@ -421,6 +422,7 @@ pub struct IoRingConfig {
     pub alignment_bytes: usize,
     pub sync_mode: SyncMode,
     pub nocache: bool,
+    pub enable_fdp_hints: bool,
 }
 
 impl IoRingConfig {
@@ -435,6 +437,7 @@ impl IoRingConfig {
             alignment_bytes,
             sync_mode: SyncMode::FullDurability,
             nocache: false,
+            enable_fdp_hints: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -454,6 +457,7 @@ impl IoRingConfig {
             alignment_bytes: profile.os_page_bytes,
             sync_mode: SyncMode::FullDurability,
             nocache: false,
+            enable_fdp_hints: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -470,6 +474,15 @@ impl IoRingConfig {
     #[must_use]
     pub const fn with_nocache(mut self, nocache: bool) -> Self {
         self.nocache = nocache;
+        self
+    }
+
+    /// Enables or disables NVMe FDP write-stream hints (`write_stream(1..=3)` on Linux 6.16+
+    /// `io_uring`). Defaults to `false` (`write_stream(0)`) so non-FDP block devices never fail
+    /// with `-EINVAL`.
+    #[must_use]
+    pub const fn with_fdp_hints(mut self, enable_fdp_hints: bool) -> Self {
+        self.enable_fdp_hints = enable_fdp_hints;
         self
     }
 
@@ -1420,7 +1433,7 @@ pub struct SimulatedIoRing {
 
 impl SimulatedIoRing {
     /// Opens a deterministic simulator with native capabilities (`registered_buffers = true`,
-    /// `fdp_hints = true`, `native_ring = true`).
+    /// `fdp_hints = config.enable_fdp_hints`, `native_ring = true`).
     pub fn open(
         file_count: u16,
         config: IoRingConfig,
@@ -1485,7 +1498,7 @@ impl SimulatedIoRing {
         let caps = match probe {
             ProbeOverride::Auto => BackendCapabilities {
                 registered_buffers: true,
-                fdp_hints: true,
+                fdp_hints: config.enable_fdp_hints,
                 native_ring: true,
                 fallback_reason: None,
             },
@@ -2101,7 +2114,7 @@ mod macos_kqueue {
             self.waits.load(Ordering::Acquire)
         }
 
-        fn trigger_user_event(&self) {
+        fn trigger_user_event(&self) -> std::result::Result<(), IoRingError> {
             let trigger = libc::kevent {
                 ident: EVFILT_USER_IDENT,
                 filter: libc::EVFILT_USER,
@@ -2110,19 +2123,32 @@ mod macos_kqueue {
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
-            // SAFETY: `self.kq` remains open for `&self`'s lifetime and `trigger` is a valid
-            // `kevent` descriptor; `kevent` writes nothing through `trigger`.
-            let _ = unsafe {
-                libc::kevent(
-                    self.kq,
-                    &raw const trigger,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            self.triggers.fetch_add(1, Ordering::Relaxed);
+            loop {
+                // SAFETY: `self.kq` remains open for `&self`'s lifetime and `trigger` is a valid
+                // `kevent` descriptor; `kevent` writes nothing through `trigger`.
+                let rc = unsafe {
+                    libc::kevent(
+                        self.kq,
+                        &raw const trigger,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if rc >= 0 {
+                    self.triggers.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(IoRingError::Os {
+                    op: "kevent",
+                    code: err.raw_os_error().unwrap_or(-1),
+                });
+            }
         }
     }
 
@@ -2146,15 +2172,15 @@ mod macos_kqueue {
             let next = self.epoch.fetch_add(1, Ordering::Release).wrapping_add(1);
             atomic::fence(Ordering::SeqCst);
             if self.waiters.load(Ordering::Relaxed) != 0 {
-                self.trigger_user_event();
+                let _ = self.trigger_user_event();
             }
             next
         }
 
-        fn wait_since(&self, seen_epoch: u64) -> u64 {
+        fn wait_since(&self, seen_epoch: u64) -> std::result::Result<u64, IoRingError> {
             let cur = self.epoch.load(Ordering::Acquire);
             if cur != seen_epoch {
-                return cur;
+                return Ok(cur);
             }
             self.waiters.fetch_add(1, Ordering::Relaxed);
             atomic::fence(Ordering::SeqCst);
@@ -2169,7 +2195,7 @@ mod macos_kqueue {
             let observed = loop {
                 let now = self.epoch.load(Ordering::Acquire);
                 if now != seen_epoch {
-                    break now;
+                    break Ok(now);
                 }
                 self.waits.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: `self.kq` is open, `out` points to live writable storage for 1 event,
@@ -2189,12 +2215,15 @@ mod macos_kqueue {
                     if err.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
-                    break self.epoch.load(Ordering::Acquire);
+                    break Err(IoRingError::Os {
+                        op: "kevent",
+                        code: err.raw_os_error().unwrap_or(-1),
+                    });
                 }
             };
             let prev = self.waiters.fetch_sub(1, Ordering::Release);
             if prev > 1 {
-                self.trigger_user_event();
+                let _ = self.trigger_user_event();
             }
             observed
         }
@@ -2819,7 +2848,7 @@ mod macos_kqueue {
                 if written >= target {
                     break;
                 }
-                let _ = self.shared.cq_wake.wait_since(seen);
+                let _ = self.shared.cq_wake.wait_since(seen)?;
                 self.drain_ready(out, &mut written);
             }
             Ok(written)
@@ -2840,6 +2869,31 @@ mod macos_kqueue {
 
         fn slab_registry(&self) -> &SlabBankRegistry {
             &self.shared.slabs
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn kqueue_user_wake_wait_since_returns_typed_error_on_bad_fd() {
+            let wake = KqueueUserWake {
+                kq: -1,
+                epoch: AtomicU64::new(0),
+                waiters: AtomicUsize::new(0),
+                triggers: AtomicU64::new(0),
+                waits: AtomicU64::new(0),
+            };
+            let res = wake.wait_since(0);
+            assert_eq!(
+                res,
+                Err(IoRingError::Os {
+                    op: "kevent",
+                    code: libc::EBADF,
+                })
+            );
+            assert_eq!(wake.waiters.load(Ordering::Acquire), 0);
         }
     }
 }
@@ -3138,6 +3192,12 @@ mod linux_uring {
             };
             ready.push_back(completion);
         }
+
+        fn pending_total(&self) -> usize {
+            usize::try_from(self.in_flight)
+                .unwrap_or(usize::MAX)
+                .saturating_add(self.ready.len())
+        }
     }
 
     impl IoRingBackend for LinuxUringBackend {
@@ -3149,6 +3209,14 @@ mod linux_uring {
                 .into());
             }
             validate_submission(self.files.len(), &self.slabs, file_off, dst)?;
+            if self.pending_total()
+                >= usize::try_from(self.config.queue_depth).unwrap_or(usize::MAX)
+            {
+                return Err(IoRingError::QueueFull {
+                    capacity: self.config.queue_depth,
+                }
+                .into());
+            }
             let Some(slot_idx) = self.free_slots.pop() else {
                 return Err(IoRingError::QueueFull {
                     capacity: self.config.queue_depth,
@@ -3245,6 +3313,14 @@ mod linux_uring {
                 .into());
             }
             validate_submission(self.files.len(), &self.slabs, file_off, src)?;
+            if self.pending_total()
+                >= usize::try_from(self.config.queue_depth).unwrap_or(usize::MAX)
+            {
+                return Err(IoRingError::QueueFull {
+                    capacity: self.config.queue_depth,
+                }
+                .into());
+            }
             let Some(slot_idx) = self.free_slots.pop() else {
                 return Err(IoRingError::QueueFull {
                     capacity: self.config.queue_depth,
@@ -3273,7 +3349,11 @@ mod linux_uring {
                 .into());
             };
             let raw_fd = file.as_raw_fd();
-            let stream_id = hint.as_fdp_stream_id();
+            let stream_id = if self.config.enable_fdp_hints {
+                hint.as_fdp_stream_id()
+            } else {
+                0
+            };
             let fixed_buf = self.slabs.is_kernel_registered(src.buf_idx);
             let write_phase = if sync {
                 PHASE_WRITE_LINKED
@@ -3445,7 +3525,7 @@ mod linux_uring {
         fn capabilities(&self) -> BackendCapabilities {
             BackendCapabilities {
                 registered_buffers: self.sparse_buffers_enabled,
-                fdp_hints: true,
+                fdp_hints: self.config.enable_fdp_hints,
                 native_ring: true,
                 fallback_reason: None,
             }
@@ -3484,7 +3564,7 @@ mod windows_ioring {
     use super::{
         validate_submission, BackendCapabilities, IoCompletion, IoRingBackend, IoRingConfig,
         IoRingError, NativeProbeFailure, PosixRingBackend, RegisteredSlice, SlabBankRegistry,
-        WriteStreamHint,
+        SyncMode, WriteStreamHint,
     };
     use crate::error::LimboError;
     use crate::storage::versioned::memory;
@@ -3499,13 +3579,13 @@ mod windows_ioring {
         IORING_E_REQUIRED_FLAG_NOT_SUPPORTED, IORING_E_VERSION_NOT_SUPPORTED, S_OK,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FlushFileBuffers, ReadFile, WriteFile, FILE_FLUSH_DATA, FILE_FLUSH_MODE, FILE_WRITE_FLAGS,
-        FILE_WRITE_FLAGS_NONE, HIORING, IORING_BUFFER_INFO, IORING_BUFFER_REF, IORING_BUFFER_REF_0,
-        IORING_CAPABILITIES, IORING_CQE, IORING_CREATE_ADVISORY_FLAGS_NONE, IORING_CREATE_FLAGS,
-        IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_HANDLE_REF, IORING_HANDLE_REF_0, IORING_OP_CODE,
-        IORING_OP_FLUSH, IORING_OP_READ, IORING_OP_WRITE, IORING_REF_RAW, IORING_REF_REGISTERED,
-        IORING_REGISTERED_BUFFER, IORING_SQE_FLAGS, IORING_VERSION, IORING_VERSION_3,
-        IOSQE_FLAGS_DRAIN_PRECEDING_OPS, IOSQE_FLAGS_NONE,
+        FlushFileBuffers, ReadFile, WriteFile, FILE_FLUSH_DEFAULT, FILE_FLUSH_MODE,
+        FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, HIORING, IORING_BUFFER_INFO, IORING_BUFFER_REF,
+        IORING_BUFFER_REF_0, IORING_CAPABILITIES, IORING_CQE, IORING_CREATE_ADVISORY_FLAGS_NONE,
+        IORING_CREATE_FLAGS, IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_HANDLE_REF,
+        IORING_HANDLE_REF_0, IORING_OP_CODE, IORING_OP_FLUSH, IORING_OP_READ, IORING_OP_WRITE,
+        IORING_REF_RAW, IORING_REF_REGISTERED, IORING_REGISTERED_BUFFER, IORING_SQE_FLAGS,
+        IORING_VERSION, IORING_VERSION_3, IOSQE_FLAGS_DRAIN_PRECEDING_OPS, IOSQE_FLAGS_NONE,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Threading::INFINITE;
@@ -3525,6 +3605,24 @@ mod windows_ioring {
         b'a' as u16,
         b's' as u16,
         b'e' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+
+    /// UTF-16 NUL-terminated `"kernel32.dll\0"` (fallback export table for
+    /// `BuildIoRingWriteFile` / `BuildIoRingFlushFile`, matching `windows-sys`).
+    const KERNEL32_DLL_WIDE: [u16; 13] = [
+        b'k' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'n' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'3' as u16,
+        b'2' as u16,
         b'.' as u16,
         b'd' as u16,
         b'l' as u16,
@@ -3584,8 +3682,41 @@ mod windows_ioring {
     type FnSubmitIoRing = unsafe extern "system" fn(HIORING, u32, u32, *mut u32) -> HRESULT;
     type FnPopCompletion = unsafe extern "system" fn(HIORING, *mut IORING_CQE) -> HRESULT;
 
+    struct LoadedDll(HMODULE);
+
+    // SAFETY: A Win32 `HMODULE` returned by `LoadLibraryW` is process-wide and safe to send
+    // across threads; `Drop` balances its reference count via `FreeLibrary`.
+    unsafe impl Send for LoadedDll {}
+
+    impl LoadedDll {
+        fn load(wide_nul: &[u16]) -> Option<Self> {
+            // SAFETY: `wide_nul` is a static NUL-terminated UTF-16 DLL name.
+            let module = unsafe { LoadLibraryW(wide_nul.as_ptr()) };
+            if module.is_null() {
+                None
+            } else {
+                Some(Self(module))
+            }
+        }
+
+        fn raw(&self) -> HMODULE {
+            self.0
+        }
+    }
+
+    impl Drop for LoadedDll {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `LoadLibraryW` and is freed once after
+                // `CloseIoRing` completes (or on partial probe failure).
+                let _ = unsafe { FreeLibrary(self.0) };
+            }
+        }
+    }
+
     struct WinIoRingApi {
-        module: HMODULE,
+        _kernelbase: LoadedDll,
+        _kernel32: Option<LoadedDll>,
         query_capabilities: FnQueryCapabilities,
         create_io_ring: FnCreateIoRing,
         close_io_ring: FnCloseIoRing,
@@ -3599,80 +3730,109 @@ mod windows_ioring {
         pop_completion: FnPopCompletion,
     }
 
-    // SAFETY: `WinIoRingApi` holds an immutable Win32 DLL module handle and static function
-    // pointers loaded from `kernelbase.dll`; safe to transfer across threads.
+    // SAFETY: `WinIoRingApi` holds owned `LoadedDll` handles and static Win32 function pointers;
+    // safe to transfer across threads.
     unsafe impl Send for WinIoRingApi {}
-
-    impl Drop for WinIoRingApi {
-        fn drop(&mut self) {
-            if !self.module.is_null() {
-                // SAFETY: `self.module` was returned by `LoadLibraryW` and is freed once after
-                // `CloseIoRing` completes.
-                let _ = unsafe { FreeLibrary(self.module) };
-            }
-        }
-    }
 
     macro_rules! resolve_proc {
         ($module:expr, $name:literal, $ty:ty) => {{
-            // SAFETY: `$module` is a live handle returned by `LoadLibraryW`, and `$name` is a
+            // SAFETY: `$module` holds a live handle returned by `LoadLibraryW`, and `$name` is a
             // NUL-terminated ASCII symbol name.
-            let raw = unsafe { GetProcAddress($module, $name.as_ptr()) };
+            let raw = unsafe { GetProcAddress($module.raw(), $name.as_ptr()) };
             match raw {
                 Some(fp) => {
                     // SAFETY: `$name`'s Win32 ABI signature matches `$ty` exactly as documented in
                     // `ioringapi.h` (`windows-sys::Win32::Storage::FileSystem`).
                     unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(fp) }
                 }
+                None => return Err(NativeProbeFailure::WindowsProcMissing),
+            }
+        }};
+        ($primary:expr, fallback: $fallback:expr, $name:literal, $ty:ty) => {{
+            // SAFETY: `$primary` holds a live handle returned by `LoadLibraryW`, and `$name` is a
+            // NUL-terminated ASCII symbol name.
+            let raw = match unsafe { GetProcAddress($primary.raw(), $name.as_ptr()) } {
+                Some(fp) => Some(fp),
                 None => {
-                    // SAFETY: Free `$module` before returning missing-proc fallback.
-                    let _ = unsafe { FreeLibrary($module) };
-                    return Err(NativeProbeFailure::WindowsProcMissing);
+                    if $fallback.is_none() {
+                        $fallback = LoadedDll::load(&KERNEL32_DLL_WIDE);
+                    }
+                    match $fallback.as_ref() {
+                        Some(dll) => {
+                            // SAFETY: `dll` holds a live handle returned by `LoadLibraryW`, and
+                            // `$name` is a NUL-terminated ASCII symbol name.
+                            unsafe { GetProcAddress(dll.raw(), $name.as_ptr()) }
+                        }
+                        None => None,
+                    }
                 }
+            };
+            match raw {
+                Some(fp) => {
+                    // SAFETY: `$name`'s Win32 ABI signature matches `$ty` exactly as documented in
+                    // `ioringapi.h` (`windows-sys::Win32::Storage::FileSystem`).
+                    unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(fp) }
+                }
+                None => return Err(NativeProbeFailure::WindowsProcMissing),
             }
         }};
     }
 
     impl WinIoRingApi {
         fn load() -> std::result::Result<Self, NativeProbeFailure> {
-            // SAFETY: `KERNELBASE_DLL_WIDE` is a static NUL-terminated UTF-16 string.
-            let module = unsafe { LoadLibraryW(KERNELBASE_DLL_WIDE.as_ptr()) };
-            if module.is_null() {
-                return Err(NativeProbeFailure::WindowsProcMissing);
-            }
+            let kernelbase = LoadedDll::load(&KERNELBASE_DLL_WIDE)
+                .ok_or(NativeProbeFailure::WindowsProcMissing)?;
+            let mut kernel32: Option<LoadedDll> = None;
+            let query_capabilities = resolve_proc!(
+                kernelbase,
+                b"QueryIoRingCapabilities\0",
+                FnQueryCapabilities
+            );
+            let create_io_ring = resolve_proc!(kernelbase, b"CreateIoRing\0", FnCreateIoRing);
+            let close_io_ring = resolve_proc!(kernelbase, b"CloseIoRing\0", FnCloseIoRing);
+            let is_op_supported =
+                resolve_proc!(kernelbase, b"IsIoRingOpSupported\0", FnIsOpSupported);
+            let build_register_files = resolve_proc!(
+                kernelbase,
+                b"BuildIoRingRegisterFileHandles\0",
+                FnBuildRegisterFiles
+            );
+            let build_register_buffers = resolve_proc!(
+                kernelbase,
+                b"BuildIoRingRegisterBuffers\0",
+                FnBuildRegisterBuffers
+            );
+            let build_read_file =
+                resolve_proc!(kernelbase, b"BuildIoRingReadFile\0", FnBuildReadFile);
+            let build_write_file = resolve_proc!(
+                kernelbase,
+                fallback: kernel32,
+                b"BuildIoRingWriteFile\0",
+                FnBuildWriteFile
+            );
+            let build_flush_file = resolve_proc!(
+                kernelbase,
+                fallback: kernel32,
+                b"BuildIoRingFlushFile\0",
+                FnBuildFlushFile
+            );
+            let submit_io_ring = resolve_proc!(kernelbase, b"SubmitIoRing\0", FnSubmitIoRing);
+            let pop_completion =
+                resolve_proc!(kernelbase, b"PopIoRingCompletion\0", FnPopCompletion);
             Ok(Self {
-                query_capabilities: resolve_proc!(
-                    module,
-                    b"QueryIoRingCapabilities\0",
-                    FnQueryCapabilities
-                ),
-                create_io_ring: resolve_proc!(module, b"CreateIoRing\0", FnCreateIoRing),
-                close_io_ring: resolve_proc!(module, b"CloseIoRing\0", FnCloseIoRing),
-                is_op_supported: resolve_proc!(module, b"IsIoRingOpSupported\0", FnIsOpSupported),
-                build_register_files: resolve_proc!(
-                    module,
-                    b"BuildIoRingRegisterFileHandles\0",
-                    FnBuildRegisterFiles
-                ),
-                build_register_buffers: resolve_proc!(
-                    module,
-                    b"BuildIoRingRegisterBuffers\0",
-                    FnBuildRegisterBuffers
-                ),
-                build_read_file: resolve_proc!(module, b"BuildIoRingReadFile\0", FnBuildReadFile),
-                build_write_file: resolve_proc!(
-                    module,
-                    b"BuildIoRingWriteFile\0",
-                    FnBuildWriteFile
-                ),
-                build_flush_file: resolve_proc!(
-                    module,
-                    b"BuildIoRingFlushFile\0",
-                    FnBuildFlushFile
-                ),
-                submit_io_ring: resolve_proc!(module, b"SubmitIoRing\0", FnSubmitIoRing),
-                pop_completion: resolve_proc!(module, b"PopIoRingCompletion\0", FnPopCompletion),
-                module,
+                _kernelbase: kernelbase,
+                _kernel32: kernel32,
+                query_capabilities,
+                create_io_ring,
+                close_io_ring,
+                is_op_supported,
+                build_register_files,
+                build_register_buffers,
+                build_read_file,
+                build_write_file,
+                build_flush_file,
+                submit_io_ring,
+                pop_completion,
             })
         }
     }
@@ -3700,7 +3860,7 @@ mod windows_ioring {
         ring: HIORING,
         api: WinIoRingApi,
         files: Box<[std::fs::File]>,
-        slabs: SlabBankRegistry,
+        slabs: Arc<SlabBankRegistry>,
         config: IoRingConfig,
         files_registered: bool,
         buffers_dirty: bool,
@@ -3708,6 +3868,7 @@ mod windows_ioring {
         free_slots: Vec<usize>,
         ready: VecDeque<IoCompletion>,
         in_flight: u32,
+        lost: bool,
     }
 
     // SAFETY: `WindowsIoRingBackend` is single-owner (`&mut self`); `HIORING` and `WinIoRingApi`
@@ -3717,18 +3878,22 @@ mod windows_ioring {
     impl Drop for WindowsIoRingBackend {
         fn drop(&mut self) {
             if !self.ring.is_null() {
-                // Drain in-flight operations before closing the ring so kernel DMA never touches
-                // freed slab memory.
-                while self.in_flight > 0 {
-                    let mut submitted = 0u32;
-                    // SAFETY: `self.ring` is still open; wait for remaining in-flight CQEs.
-                    let hr = unsafe {
-                        (self.api.submit_io_ring)(self.ring, 1, INFINITE, &raw mut submitted)
-                    };
-                    if hr < 0 {
-                        break;
+                if !self.lost {
+                    // Drain in-flight operations before closing the ring so kernel DMA never touches
+                    // freed slab memory; if draining fails, leak `slabs` so DMA stays valid.
+                    while self.in_flight > 0 {
+                        let mut submitted = 0u32;
+                        // SAFETY: `self.ring` is still open; wait for remaining in-flight CQEs.
+                        let hr = unsafe {
+                            (self.api.submit_io_ring)(self.ring, 1, INFINITE, &raw mut submitted)
+                        };
+                        if hr < 0 {
+                            self.lost = true;
+                            let _ = Arc::into_raw(Arc::clone(&self.slabs));
+                            break;
+                        }
+                        self.drain_completions();
                     }
-                    self.drain_completions();
                 }
                 // SAFETY: `self.ring` was created by `self.api.create_io_ring`; closed before
                 // `self.api` drops and calls `FreeLibrary`.
@@ -3849,9 +4014,10 @@ mod windows_ioring {
                 }
             }
 
-            let slabs =
+            let slabs = Arc::new(
                 SlabBankRegistry::new(config.max_slab_banks, config.alignment_bytes, budget)
-                    .map_err(super::NativeOpenError::Fatal)?;
+                    .map_err(super::NativeOpenError::Fatal)?,
+            );
             let qcap = usize::try_from(config.queue_depth)
                 .map_err(|_| super::NativeOpenError::Fatal(LimboError::IntegerOverflow))?;
             let mut slots = Vec::new();
@@ -3883,6 +4049,7 @@ mod windows_ioring {
                 free_slots,
                 ready,
                 in_flight: 0,
+                lost: false,
             })
         }
 
@@ -4086,12 +4253,32 @@ mod windows_ioring {
             };
             self.ready.push_back(comp);
         }
+
+        fn pending_total(&self) -> usize {
+            usize::try_from(self.in_flight)
+                .unwrap_or(usize::MAX)
+                .saturating_add(self.ready.len())
+        }
     }
 
     impl IoRingBackend for WindowsIoRingBackend {
         fn submit_read(&mut self, token: u32, file_off: u64, dst: RegisteredSlice) -> Result<()> {
+            if self.lost {
+                return Err(IoRingError::BackendLost {
+                    reason: "windows ioring wait failed with in-flight buffers",
+                }
+                .into());
+            }
             self.try_refresh_registered_buffers_when_idle();
             validate_submission(self.files.len(), &self.slabs, file_off, dst)?;
+            if self.pending_total()
+                >= usize::try_from(self.config.queue_depth).unwrap_or(usize::MAX)
+            {
+                return Err(IoRingError::QueueFull {
+                    capacity: self.config.queue_depth,
+                }
+                .into());
+            }
             let Some(slot_idx) = self.free_slots.pop() else {
                 return Err(IoRingError::QueueFull {
                     capacity: self.config.queue_depth,
@@ -4156,8 +4343,22 @@ mod windows_ioring {
             _hint: WriteStreamHint,
             sync: bool,
         ) -> Result<()> {
+            if self.lost {
+                return Err(IoRingError::BackendLost {
+                    reason: "windows ioring wait failed with in-flight buffers",
+                }
+                .into());
+            }
             self.try_refresh_registered_buffers_when_idle();
             validate_submission(self.files.len(), &self.slabs, file_off, src)?;
+            if self.pending_total()
+                >= usize::try_from(self.config.queue_depth).unwrap_or(usize::MAX)
+            {
+                return Err(IoRingError::QueueFull {
+                    capacity: self.config.queue_depth,
+                }
+                .into());
+            }
             let Some(slot_idx) = self.free_slots.pop() else {
                 return Err(IoRingError::QueueFull {
                     capacity: self.config.queue_depth,
@@ -4208,7 +4409,9 @@ mod windows_ioring {
                     (self.api.build_flush_file)(
                         self.ring,
                         handle_ref,
-                        FILE_FLUSH_DATA,
+                        match self.config.sync_mode {
+                            SyncMode::FullDurability | SyncMode::Barrier => FILE_FLUSH_DEFAULT,
+                        },
                         encode_ud(slot_idx, PHASE_FLUSH),
                         IOSQE_FLAGS_DRAIN_PRECEDING_OPS,
                     )
@@ -4241,6 +4444,12 @@ mod windows_ioring {
             min_complete: usize,
             out: &mut [IoCompletion],
         ) -> Result<usize> {
+            if self.lost {
+                return Err(IoRingError::BackendLost {
+                    reason: "windows ioring wait failed with in-flight buffers",
+                }
+                .into());
+            }
             let total_avail = self
                 .ready
                 .len()
@@ -4259,6 +4468,8 @@ mod windows_ioring {
                     (self.api.submit_io_ring)(self.ring, wait_ops, INFINITE, &raw mut submitted)
                 };
                 if hr < 0 {
+                    self.lost = true;
+                    let _ = Arc::into_raw(Arc::clone(&self.slabs));
                     return Err(IoRingError::Os {
                         op: "SubmitIoRing",
                         code: hr,
@@ -4272,6 +4483,8 @@ mod windows_ioring {
                         (self.api.submit_io_ring)(self.ring, 1, INFINITE, &raw mut submitted)
                     };
                     if wait_hr < 0 {
+                        self.lost = true;
+                        let _ = Arc::into_raw(Arc::clone(&self.slabs));
                         return Err(IoRingError::Os {
                             op: "SubmitIoRing",
                             code: wait_hr,
@@ -4318,7 +4531,7 @@ mod windows_ioring {
     }
 
     struct IocpOpSlot {
-        overlapped: Box<OVERLAPPED>,
+        overlapped: Option<Box<OVERLAPPED>>,
         token: u32,
         file_idx: u16,
         buf_idx: u16,
@@ -4334,13 +4547,14 @@ mod windows_ioring {
     pub(super) struct WindowsIocpFallbackBackend {
         iocp: HANDLE,
         files: Box<[std::fs::File]>,
-        slabs: SlabBankRegistry,
+        slabs: Arc<SlabBankRegistry>,
         config: IoRingConfig,
         caps: BackendCapabilities,
         slots: Box<[IocpOpSlot]>,
         free_slots: Vec<usize>,
         ready: VecDeque<IoCompletion>,
         in_flight: u32,
+        lost: bool,
     }
 
     // SAFETY: Single-owner IOCP handle and overlapped slots (`&mut self`).
@@ -4349,25 +4563,36 @@ mod windows_ioring {
     impl Drop for WindowsIocpFallbackBackend {
         fn drop(&mut self) {
             if !self.iocp.is_null() && self.iocp != INVALID_HANDLE_VALUE {
-                // Drain all pending overlapped completions before releasing `self.slots` and `self.slabs`.
-                while self.in_flight > 0 {
-                    let mut transferred = 0u32;
-                    let mut key = 0usize;
-                    let mut overlapped_ptr: *mut OVERLAPPED = std::ptr::null_mut();
-                    // SAFETY: `self.iocp` is live until closed below.
-                    let _ = unsafe {
-                        GetQueuedCompletionStatus(
-                            self.iocp,
-                            &raw mut transferred,
-                            &raw mut key,
-                            &raw mut overlapped_ptr,
-                            INFINITE,
-                        )
-                    };
-                    if overlapped_ptr.is_null() {
-                        break;
+                if !self.lost {
+                    // Drain all pending overlapped completions before releasing `self.slots` and
+                    // `self.slabs`; if draining fails, leak `slabs` and active `OVERLAPPED` boxes
+                    // so kernel DMA / IRP completion can never touch freed memory.
+                    while self.in_flight > 0 {
+                        let mut transferred = 0u32;
+                        let mut key = 0usize;
+                        let mut overlapped_ptr: *mut OVERLAPPED = std::ptr::null_mut();
+                        // SAFETY: `self.iocp` is live until closed below.
+                        let _ = unsafe {
+                            GetQueuedCompletionStatus(
+                                self.iocp,
+                                &raw mut transferred,
+                                &raw mut key,
+                                &raw mut overlapped_ptr,
+                                INFINITE,
+                            )
+                        };
+                        if overlapped_ptr.is_null() {
+                            self.lost = true;
+                            self.leak_in_flight_dma();
+                            break;
+                        }
+                        if let Some(slot_idx) = self.find_slot_by_overlapped(overlapped_ptr) {
+                            if let Some(slot) = self.slots.get_mut(slot_idx) {
+                                slot.active = false;
+                            }
+                        }
+                        self.in_flight = self.in_flight.saturating_sub(1);
                     }
-                    self.in_flight = self.in_flight.saturating_sub(1);
                 }
                 // SAFETY: `self.iocp` was created by `CreateIoCompletionPort` and owned solely here.
                 let _ = unsafe { CloseHandle(self.iocp) };
@@ -4416,8 +4641,11 @@ mod windows_ioring {
                     Some(fallback_reason),
                 )?));
             }
-            let slabs =
-                SlabBankRegistry::new(config.max_slab_banks, config.alignment_bytes, budget)?;
+            let slabs = Arc::new(SlabBankRegistry::new(
+                config.max_slab_banks,
+                config.alignment_bytes,
+                budget,
+            )?);
             let qcap =
                 usize::try_from(config.queue_depth).map_err(|_| LimboError::IntegerOverflow)?;
             let mut slots = Vec::new();
@@ -4428,7 +4656,7 @@ mod windows_ioring {
                 // SAFETY: `OVERLAPPED` is a plain zero-initializable Win32 C struct.
                 let ov = unsafe { std::mem::zeroed::<OVERLAPPED>() };
                 slots.push(IocpOpSlot {
-                    overlapped: Box::new(ov),
+                    overlapped: Some(Box::new(ov)),
                     token: 0,
                     file_idx: 0,
                     buf_idx: 0,
@@ -4463,19 +4691,54 @@ mod windows_ioring {
                 free_slots,
                 ready,
                 in_flight: 0,
+                lost: false,
             }))
         }
 
+        fn pending_total(&self) -> usize {
+            usize::try_from(self.in_flight)
+                .unwrap_or(usize::MAX)
+                .saturating_add(self.ready.len())
+        }
+
+        fn leak_in_flight_dma(&mut self) {
+            let _ = Arc::into_raw(Arc::clone(&self.slabs));
+            for slot in &mut self.slots {
+                if slot.active {
+                    if let Some(ov) = slot.overlapped.take() {
+                        let _ = Box::into_raw(ov);
+                    }
+                }
+            }
+        }
+
         fn find_slot_by_overlapped(&self, ptr: *const OVERLAPPED) -> Option<usize> {
-            self.slots
-                .iter()
-                .position(|s| s.active && std::ptr::eq(s.overlapped.as_ref(), ptr))
+            self.slots.iter().position(|s| {
+                s.active
+                    && s.overlapped
+                        .as_deref()
+                        .is_some_and(|ov| std::ptr::eq(ov, ptr))
+            })
         }
     }
 
     impl IoRingBackend for WindowsIocpFallbackBackend {
         fn submit_read(&mut self, token: u32, file_off: u64, dst: RegisteredSlice) -> Result<()> {
+            if self.lost {
+                return Err(IoRingError::BackendLost {
+                    reason: "windows iocp wait failed with in-flight buffers",
+                }
+                .into());
+            }
             validate_submission(self.files.len(), &self.slabs, file_off, dst)?;
+            if self.pending_total()
+                >= usize::try_from(self.config.queue_depth).unwrap_or(usize::MAX)
+            {
+                return Err(IoRingError::QueueFull {
+                    capacity: self.config.queue_depth,
+                }
+                .into());
+            }
             let Some(slot_idx) = self.free_slots.pop() else {
                 return Err(IoRingError::QueueFull {
                     capacity: self.config.queue_depth,
@@ -4511,12 +4774,19 @@ mod windows_ioring {
                 }
                 .into());
             };
+            let Some(ov) = slot.overlapped.as_deref_mut() else {
+                self.free_slots.push(slot_idx);
+                return Err(IoRingError::BackendLost {
+                    reason: "windows iocp overlapped slot missing",
+                }
+                .into());
+            };
             // SAFETY: Zero-initialize `OVERLAPPED` and set 64-bit file offset.
-            *slot.overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
-            slot.overlapped.Anonymous.Anonymous.Offset =
-                u32::try_from(file_off & 0xFFFF_FFFF).unwrap_or(0);
-            slot.overlapped.Anonymous.Anonymous.OffsetHigh =
+            *ov = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+            ov.Anonymous.Anonymous.Offset = u32::try_from(file_off & 0xFFFF_FFFF).unwrap_or(0);
+            ov.Anonymous.Anonymous.OffsetHigh =
                 u32::try_from(file_off.wrapping_shr(32)).unwrap_or(0);
+            let ov_ptr: *mut OVERLAPPED = std::ptr::from_mut(ov);
             slot.token = token;
             slot.file_idx = dst.file_idx;
             slot.buf_idx = dst.buf_idx;
@@ -4524,29 +4794,25 @@ mod windows_ioring {
             slot.active = true;
 
             let _ = self.slabs.begin_in_flight(dst.buf_idx)?;
-            // SAFETY: `handle`, `ptr`, and `slot.overlapped` (heap-pinned `Box`) stay alive
-            // until the IOCP completion packet arrives.
-            let ok = unsafe {
-                ReadFile(
-                    handle,
-                    ptr,
-                    dst.len,
-                    std::ptr::null_mut(),
-                    slot.overlapped.as_mut(),
-                )
-            };
+            // SAFETY: `handle`, `ptr`, and `ov_ptr` (heap-pinned `Box`) stay alive until the IOCP
+            // completion packet arrives (or are leaked if wait/drain fails).
+            let ok = unsafe { ReadFile(handle, ptr, dst.len, std::ptr::null_mut(), ov_ptr) };
             if ok == 0 {
                 // SAFETY: `GetLastError` reads thread-local Win32 error immediately after `ReadFile`.
                 let err = unsafe { GetLastError() };
                 if err == ERROR_HANDLE_EOF {
-                    slot.active = false;
+                    if let Some(s) = self.slots.get_mut(slot_idx) {
+                        s.active = false;
+                    }
                     self.free_slots.push(slot_idx);
                     self.slabs.end_in_flight(dst.buf_idx);
                     self.ready.push_back(IoCompletion::ok(token, 0));
                     return Ok(());
                 }
                 if err != ERROR_IO_PENDING {
-                    slot.active = false;
+                    if let Some(s) = self.slots.get_mut(slot_idx) {
+                        s.active = false;
+                    }
                     self.free_slots.push(slot_idx);
                     self.slabs.end_in_flight(dst.buf_idx);
                     return Err(IoRingError::Os {
@@ -4568,7 +4834,21 @@ mod windows_ioring {
             _hint: WriteStreamHint,
             sync: bool,
         ) -> Result<()> {
+            if self.lost {
+                return Err(IoRingError::BackendLost {
+                    reason: "windows iocp wait failed with in-flight buffers",
+                }
+                .into());
+            }
             validate_submission(self.files.len(), &self.slabs, file_off, src)?;
+            if self.pending_total()
+                >= usize::try_from(self.config.queue_depth).unwrap_or(usize::MAX)
+            {
+                return Err(IoRingError::QueueFull {
+                    capacity: self.config.queue_depth,
+                }
+                .into());
+            }
             let Some(slot_idx) = self.free_slots.pop() else {
                 return Err(IoRingError::QueueFull {
                     capacity: self.config.queue_depth,
@@ -4604,12 +4884,19 @@ mod windows_ioring {
                 }
                 .into());
             };
+            let Some(ov) = slot.overlapped.as_deref_mut() else {
+                self.free_slots.push(slot_idx);
+                return Err(IoRingError::BackendLost {
+                    reason: "windows iocp overlapped slot missing",
+                }
+                .into());
+            };
             // SAFETY: Zero-initialize `OVERLAPPED` and populate 64-bit file offset.
-            *slot.overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
-            slot.overlapped.Anonymous.Anonymous.Offset =
-                u32::try_from(file_off & 0xFFFF_FFFF).unwrap_or(0);
-            slot.overlapped.Anonymous.Anonymous.OffsetHigh =
+            *ov = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+            ov.Anonymous.Anonymous.Offset = u32::try_from(file_off & 0xFFFF_FFFF).unwrap_or(0);
+            ov.Anonymous.Anonymous.OffsetHigh =
                 u32::try_from(file_off.wrapping_shr(32)).unwrap_or(0);
+            let ov_ptr: *mut OVERLAPPED = std::ptr::from_mut(ov);
             slot.token = token;
             slot.file_idx = src.file_idx;
             slot.buf_idx = src.buf_idx;
@@ -4617,21 +4904,16 @@ mod windows_ioring {
             slot.active = true;
 
             let _ = self.slabs.begin_in_flight(src.buf_idx)?;
-            // SAFETY: `handle`, `ptr`, and heap-pinned `slot.overlapped` outlive the async write.
-            let ok = unsafe {
-                WriteFile(
-                    handle,
-                    ptr,
-                    src.len,
-                    std::ptr::null_mut(),
-                    slot.overlapped.as_mut(),
-                )
-            };
+            // SAFETY: `handle`, `ptr`, and heap-pinned `ov_ptr` outlive the async write (or are
+            // leaked if wait/drain fails).
+            let ok = unsafe { WriteFile(handle, ptr, src.len, std::ptr::null_mut(), ov_ptr) };
             if ok == 0 {
                 // SAFETY: `GetLastError` reads thread-local Win32 error immediately after `WriteFile`.
                 let err = unsafe { GetLastError() };
                 if err != ERROR_IO_PENDING {
-                    slot.active = false;
+                    if let Some(s) = self.slots.get_mut(slot_idx) {
+                        s.active = false;
+                    }
                     self.free_slots.push(slot_idx);
                     self.slabs.end_in_flight(src.buf_idx);
                     return Err(IoRingError::Os {
@@ -4650,6 +4932,12 @@ mod windows_ioring {
             min_complete: usize,
             out: &mut [IoCompletion],
         ) -> Result<usize> {
+            if self.lost {
+                return Err(IoRingError::BackendLost {
+                    reason: "windows iocp wait failed with in-flight buffers",
+                }
+                .into());
+            }
             let total_avail = self
                 .ready
                 .len()
@@ -4673,6 +4961,8 @@ mod windows_ioring {
                 if overlapped_ptr.is_null() {
                     // SAFETY: Read error code for failed IOCP dequeue.
                     let err = unsafe { GetLastError() };
+                    self.lost = true;
+                    self.leak_in_flight_dma();
                     return Err(IoRingError::Os {
                         op: "GetQueuedCompletionStatus",
                         code: i32::from_ne_bytes(err.to_ne_bytes()),
