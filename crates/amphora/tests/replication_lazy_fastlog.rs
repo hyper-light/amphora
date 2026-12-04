@@ -458,7 +458,7 @@ fn s8_2_1_clock_step_and_disrupted_lease_safety() {
     let (l0, l_allocs) = count_thread_allocs(|| local.now_bounds());
     assert_eq!(l_allocs, 0);
     assert_eq!(l0.uncertainty_ns(), 0);
-    local.advance_ns(100); // backward physical time must not regress
+    assert_eq!(local.advance_ns(100).unwrap(), 500); // backward physical time must not regress
     let t1 = local.next_monotonic_ts();
     let t2 = local.next_monotonic_ts();
     assert!(t1 >= 500 && t2 > t1);
@@ -1113,6 +1113,12 @@ fn lazy_and_fastpath_bounds_conflicts_and_compaction_recovery() {
     assert!(i1.latest_ns > i0.latest_ns);
 }
 
+/// Requirement: S8.1.1 / AC-T1.8.5 / AC-T1.8.6.
+/// Do: issue non-rising `VirtualLog::append`, out-of-order `append_unordered`, and multi-shard
+/// `VirtualLog::append` across interleaved seals on `LazyOrderLoglet` (`LazyOnRead`).
+/// Expect: non-rising `VirtualLog::append` is refused with `InvalidArgument` without durable
+/// mutation, `append_unordered` seals in real-time ingest order, and every `LogPos` ticket names
+/// its own payload.
 #[test]
 fn r1_lazy_on_read_real_time_order_ticket_positions_and_rising_hlc() {
     // 1. VirtualLog::append in LazyOnRead enforces strictly rising hlc_ts (matching virtual_log.rs
@@ -1207,6 +1213,11 @@ fn r1_lazy_on_read_real_time_order_ticket_positions_and_rising_hlc() {
     }
 }
 
+/// Requirement: S8.1.1 / S8.1.2 / AC-T1.8.5.
+/// Do: kill a majority on shard 1, then append in `Eager` mode and in `LazyOnRead` auto-seal mode.
+/// Expect: `Eager` refuses atomically with `Busy` and 0 durable/HLC mutation (safe to retry);
+/// `LazyOnRead` returns the durable shard-0 ticket instead of reporting auto-seal `Busy` as a
+/// write refusal.
 #[test]
 fn r2_eager_quorum_loss_refuses_atomically_without_durable_leak() {
     let eager = LazyOrderLoglet::new(LazyLogConfig {
@@ -1263,6 +1274,11 @@ fn r2_eager_quorum_loss_refuses_atomically_without_durable_leak() {
     assert!(matches!(lazy.seal_barrier(), Err(LimboError::Busy)));
 }
 
+/// Requirement: S8.2.1 / AC-T1.10.W2.
+/// Do: publish a healthy refresh followed by a +500 ms jump between two `ShmBoundedClock` polls.
+/// Expect: the multi-publication jump is detected (`detected_steps >= 1`, `is_disrupted()`),
+/// `earliest_ns` stays conservatively widened across repeated polls, and recovers on the next
+/// in-lease refresh.
 #[test]
 fn r3_shm_clock_detects_multi_publication_forward_step_past_lease() {
     const MS: u64 = 1_000_000;
@@ -1325,6 +1341,9 @@ fn r3_shm_clock_detects_multi_publication_forward_step_past_lease() {
     assert_eq!(recovered.uncertainty_ns(), 2 * HALF_EPS);
 }
 
+/// Requirement: S8.2.1 / AC-T1.10.W2.
+/// Do: drive 16 concurrent `HuygensClock::record_probe` writers alongside 4 lock-free readers.
+/// Expect: readers observe monotonic, non-inverted intervals and 0 quiescent seqlock fallbacks.
 #[test]
 fn r4_huygens_concurrent_record_probe_preserves_seqlock_integrity() {
     const BASE: u64 = 1_000_000_000_000;
@@ -1387,28 +1406,44 @@ fn r4_huygens_concurrent_record_probe_preserves_seqlock_integrity() {
     }
 }
 
+/// Requirement: S8.2.1 / AC-T1.10.W2 / AC-T1.10.W5.
+/// Do: pass timestamps above the POSIX `i64::MAX` horizon into `observe_ns`, `observe_remote_ns`,
+/// `LocalHlcClock::advance_ns`, and `HuygensClock::advance_local_ns`, plus exhaust `u64::MAX` via
+/// `try_next_monotonic_ts`.
+/// Expect: out-of-horizon inputs are refused with descriptive `InvalidArgument` (zero silent drops),
+/// clocks continue advancing strictly monotonically, and an already-`u64::MAX` floor returns
+/// `IntegerOverflow` on `try_next_monotonic_ts`.
 #[test]
 fn r6_hlc_guards_u64_max_without_freezing() {
     const BASE: u64 = 1_000_000_000_000;
+    let assert_horizon_refused = |res: Result<u64, LimboError>, label: &str| {
+        assert!(
+            matches!(
+                res,
+                Err(LimboError::InvalidArgument(ref msg))
+                    if msg.contains("horizon") && msg.contains("exceeds")
+            ),
+            "{label}: expected descriptive InvalidArgument mentioning horizon; got {res:?}"
+        );
+    };
 
     let local = LocalHlcClock::new(BASE);
     let a = local.next_monotonic_ts();
-    assert!(matches!(
-        local.observe_ns(u64::MAX),
-        Err(LimboError::IntegerOverflow)
-    ));
-    assert!(matches!(
+    assert_horizon_refused(local.observe_ns(u64::MAX), "LocalHlcClock::observe_ns(MAX)");
+    assert_horizon_refused(
         local.observe_ns(u64::MAX - 1),
-        Err(LimboError::IntegerOverflow)
-    ));
+        "LocalHlcClock::observe_ns(MAX-1)",
+    );
+    assert_horizon_refused(local.advance_ns(u64::MAX), "LocalHlcClock::advance_ns(MAX)");
     let b = local.next_monotonic_ts();
     let d = local.next_monotonic_ts();
     assert!(
         a < b && b < d,
-        "LocalHlcClock must remain strictly increasing after observe_ns(u64::MAX): a={a} b={b} d={d}"
+        "LocalHlcClock must remain strictly increasing after refused u64::MAX inputs: a={a} b={b} d={d}"
     );
     assert_eq!(local.observe_ns(BASE + 10_000).unwrap(), BASE + 10_000);
-    assert!(local.try_next_monotonic_ts().unwrap() > BASE + 10_000);
+    assert_eq!(local.advance_ns(BASE + 20_000).unwrap(), BASE + 20_000);
+    assert!(local.try_next_monotonic_ts().unwrap() > BASE + 20_000);
     assert!(matches!(
         LocalHlcClock::new(u64::MAX).try_next_monotonic_ts(),
         Err(LimboError::IntegerOverflow)
@@ -1422,10 +1457,10 @@ fn r6_hlc_guards_u64_max_without_freezing() {
     ));
     let shm = ShmBoundedClock::from_cell(cell);
     let sa = shm.next_monotonic_ts();
-    assert!(matches!(
+    assert_horizon_refused(
         shm.observe_remote_ns(u64::MAX),
-        Err(LimboError::IntegerOverflow)
-    ));
+        "ShmBoundedClock::observe_remote_ns(MAX)",
+    );
     let sb = shm.next_monotonic_ts();
     let sd = shm.next_monotonic_ts();
     assert!(
@@ -1435,28 +1470,40 @@ fn r6_hlc_guards_u64_max_without_freezing() {
 
     let huygens = HuygensClock::new(BASE, 4).unwrap();
     let ha = huygens.next_monotonic_ts();
-    assert!(matches!(
+    assert_horizon_refused(
         huygens.observe_remote_ns(u64::MAX),
-        Err(LimboError::IntegerOverflow)
-    ));
+        "HuygensClock::observe_remote_ns(MAX)",
+    );
+    assert_horizon_refused(
+        huygens.advance_local_ns(u64::MAX),
+        "HuygensClock::advance_local_ns(MAX)",
+    );
+    assert_eq!(
+        huygens.advance_local_ns(BASE + 20_000).unwrap(),
+        BASE + 20_000
+    );
     let hb = huygens.next_monotonic_ts();
     let hd = huygens.next_monotonic_ts();
     assert!(
         ha < hb && hb < hd,
-        "HuygensClock must remain strictly increasing after observe_remote_ns(u64::MAX)"
+        "HuygensClock must remain strictly increasing after refused u64::MAX inputs"
     );
 
     let sim = SimulatedBoundedClock::new(BASE, 20_000, 10_000_000).unwrap();
     let ma = sim.next_monotonic_ts();
-    assert!(matches!(
+    assert_horizon_refused(
         sim.observe_remote_ns(u64::MAX),
-        Err(LimboError::IntegerOverflow)
-    ));
+        "SimulatedBoundedClock::observe_remote_ns(MAX)",
+    );
     let mb = sim.next_monotonic_ts();
     let md = sim.next_monotonic_ts();
     assert!(ma < mb && mb < md);
 }
 
+/// Requirement: S8.2.2 / S8.2.3 / AC-T1.8.M1.
+/// Do: seal a `FastPathLoglet` with an in-flight proposal and attempt to commit it.
+/// Expect: unknown proposals while open return `InvalidArgument`; committing after
+/// `seal_for_reconfig` returns `ReadOnly`.
 #[test]
 fn p5_fast_path_commit_proposal_after_seal_returns_read_only() {
     let clock = Arc::new(SimulatedBoundedClock::new(10_000_000, 10_000, 10_000_000).unwrap());
@@ -1489,4 +1536,296 @@ fn p5_fast_path_commit_proposal_after_seal_returns_read_only() {
         matches!(after_seal, Err(LimboError::ReadOnly)),
         "commit_proposal after seal_for_reconfig must return ReadOnly; got {after_seal:?}"
     );
+}
+
+/// Requirement: S8.1.1 / AC-T1.8.5 / AC-T1.8.6 (VirtualLog strict-rising HLC contract).
+/// Do: run concurrent `VirtualLog::append` writers across multiple shards in `LazyOnRead` mode
+/// (2 writers x 100k sparse HLCs on 2 shards, 8 writers x 40k dense HLCs on 8 shards, and 4
+/// writers x 5k under active concurrent auto-sealing).
+/// Expect: 0 accepted `(hlc_ts, pos)` inversions, 0 ticket mismatches, and 0 HLC rewrites on seal
+/// (`record.hlc_ts == payload's appended hlc` verbatim for every accepted append).
+#[test]
+fn w2_r1d_lazy_on_read_concurrent_strict_rising_preserves_hlc_order() {
+    let run_case = |label: &str,
+                    mode: LogOrderingMode,
+                    shards: u16,
+                    threads: usize,
+                    per_thread: u64,
+                    hlc_step: u64,
+                    initial_bps: Option<u64>,
+                    target_seal_ns: u64,
+                    require_auto_seals: bool| {
+        let log = Arc::new(
+            LazyOrderLoglet::new(LazyLogConfig {
+                mode,
+                shard_count: shards,
+                replicas_per_shard: 3,
+                memory_budget_bytes: 1 << 30,
+                target_seal_ns,
+                initial_seal_bytes_per_sec: initial_bps,
+            })
+            .unwrap(),
+        );
+        let ctr = Arc::new(AtomicU64::new(0));
+        let refused = Arc::new(AtomicU64::new(0));
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let accepted: Vec<(u64, u64)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let log = Arc::clone(&log);
+                    let ctr = Arc::clone(&ctr);
+                    let refused = Arc::clone(&refused);
+                    let barrier = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        let mut mine = Vec::with_capacity(usize::try_from(per_thread).unwrap());
+                        barrier.wait();
+                        for _ in 0..per_thread {
+                            let h = ctr.fetch_add(hlc_step, Ordering::AcqRel) + hlc_step;
+                            match log.append(&h.to_le_bytes(), h) {
+                                Ok(ticket) => mine.push((ticket.pos().0, h)),
+                                Err(LimboError::InvalidArgument(_)) => {
+                                    refused.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(err) => panic!("{label}: unexpected append error {err:?}"),
+                            }
+                        }
+                        mine
+                    })
+                })
+                .collect();
+
+            let mut all = Vec::new();
+            for h in handles {
+                all.extend(h.join().unwrap());
+            }
+            all
+        });
+
+        let recs = log.read_durable(LogPos(0)).unwrap();
+        assert!(
+            !recs.is_empty(),
+            "{label}: non-vacuity: expected accepted records"
+        );
+        assert_eq!(
+            recs.len(),
+            accepted.len(),
+            "{label}: sealed record count must equal accepted append count"
+        );
+        if require_auto_seals {
+            assert!(
+                log.stats().auto_seals > 0,
+                "{label}: non-vacuity: expected concurrent auto-seals; stats={:?}",
+                log.stats()
+            );
+        }
+
+        let mut max_appended = 0u64;
+        let mut inversions = 0u64;
+        let mut rewritten = 0u64;
+        let mut prev_pos = 0u64;
+        let mut by_pos = BTreeMap::new();
+        for rec in &recs {
+            assert_eq!(
+                rec.pos.0,
+                prev_pos + 1,
+                "{label}: log positions must remain contiguous"
+            );
+            prev_pos = rec.pos.0;
+            let appended_hlc = u64::from_le_bytes(rec.payload.as_slice().try_into().unwrap());
+            if appended_hlc <= max_appended {
+                inversions += 1;
+            }
+            if rec.hlc_ts != appended_hlc {
+                rewritten += 1;
+            }
+            max_appended = max_appended.max(appended_hlc);
+            assert!(
+                by_pos.insert(rec.pos.0, appended_hlc).is_none(),
+                "{label}: duplicate sealed position {:?}",
+                rec.pos
+            );
+        }
+
+        let mut ticket_mismatch = 0u64;
+        for (pos, hlc) in &accepted {
+            if by_pos.get(pos) != Some(hlc) {
+                ticket_mismatch += 1;
+            }
+        }
+
+        assert_eq!(
+            ticket_mismatch, 0,
+            "{label}: ticket positions pointed to another writer's record"
+        );
+        assert_eq!(
+            inversions,
+            0,
+            "{label}: accepted out-of-order (hlc_ts, pos) inversions (refused={})",
+            refused.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            rewritten, 0,
+            "{label}: seal silently rewrote accepted VirtualLog::append hlc_ts"
+        );
+        assert_eq!(
+            log.last_hlc().unwrap(),
+            max_appended,
+            "{label}: last_hlc must match final sealed record's exact hlc_ts"
+        );
+    };
+
+    // 1. Exact Wave-2 w2_r1d sparse-HLC 2-writer / 2-shard repro (LazyOnRead + Eager control).
+    run_case(
+        "lazy-2w-2s-sparse",
+        LogOrderingMode::LazyOnRead,
+        2,
+        2,
+        100_000,
+        1_000,
+        None,
+        1_000_000_000,
+        false,
+    );
+    run_case(
+        "eager-2w-2s-sparse-control",
+        LogOrderingMode::Eager,
+        2,
+        2,
+        25_000,
+        1_000,
+        None,
+        1_000_000_000,
+        false,
+    );
+
+    // 2. Exact Wave-2 w2_r1c dense-HLC 8-writer / 8-shard repro (LazyOnRead).
+    run_case(
+        "lazy-8w-8s-dense",
+        LogOrderingMode::LazyOnRead,
+        8,
+        8,
+        40_000,
+        1,
+        None,
+        1_000_000_000,
+        false,
+    );
+
+    // 3. Concurrent StrictRising writers racing with tight drain-rate auto-seals.
+    run_case(
+        "lazy-4w-4s-concurrent-autoseal",
+        LogOrderingMode::LazyOnRead,
+        4,
+        4,
+        5_000,
+        10,
+        Some(1_000_000),
+        1_000_000, // max_unordered_bytes = 1_000 B -> frequent live auto-seals
+        true,
+    );
+}
+
+/// Requirement: S8.2.1 / AC-T1.10.W2.
+/// Do: let a `ShmBoundedClock` reader stay idle across 3 healthy 60 ms daemon refreshes (100 ms
+/// lease), recover with an in-lease refresh, and then publish a +500 ms jump after one healthy
+/// refresh; also verify `SimulatedBoundedClock::lease_gap_widenings()`.
+/// Expect: the idle-reader gap widens uncertainty safely (`is_disrupted()`) while incrementing
+/// `lease_gap_widenings()` without inflating `detected_steps()`; the +500 ms multi-publication
+/// jump increments `detected_steps()` without inflating `lease_gap_widenings()`.
+#[test]
+fn w2_r3_idle_reader_separates_lease_gap_widenings_from_detected_steps() {
+    const MS: u64 = 1_000_000;
+    const BASE: u64 = 1_000_000_000_000;
+    const HALF_EPS: u64 = 50_000;
+    const LEASE: u64 = 100 * MS;
+
+    let publish = |cell: &ShmClockCell, t: u64| {
+        cell.publish(
+            t - HALF_EPS,
+            t + HALF_EPS,
+            t + HALF_EPS + LEASE,
+            ShmClockStatus::Synchronized,
+        )
+        .unwrap();
+    };
+
+    let cell = Arc::new(ShmClockCell::new_local(
+        BASE - HALF_EPS,
+        BASE + HALF_EPS,
+        BASE + HALF_EPS + LEASE,
+        ShmClockStatus::Synchronized,
+    ));
+    let clock = ShmBoundedClock::from_cell(Arc::clone(&cell));
+    let b0 = clock.now_bounds();
+    assert_eq!(clock.detected_steps(), 0);
+    assert_eq!(clock.lease_gap_widenings(), 0);
+    assert!(!clock.is_disrupted());
+
+    // Daemon refreshes 3x every 60 ms (well inside its 100 ms lease) while reader is idle.
+    let mut t = BASE;
+    for _ in 0..3 {
+        t += 60 * MS;
+        publish(&cell, t);
+    }
+    let after_idle = clock.now_bounds();
+    assert!(
+        clock.is_disrupted(),
+        "idle poll past prior lease must widen safely"
+    );
+    assert_eq!(
+        after_idle.earliest_ns, b0.earliest_ns,
+        "earliest_ns must remain pinned back to prior safe bound across lease gap"
+    );
+    assert!(after_idle.uncertainty_ns() >= 180 * MS);
+    assert_eq!(
+        clock.detected_steps(),
+        0,
+        "healthy idle reader must not inflate detected_steps"
+    );
+    assert_eq!(
+        clock.lease_gap_widenings(),
+        1,
+        "idle reader lease gap must be recorded in lease_gap_widenings"
+    );
+
+    // Next in-lease refresh recovers tight uncertainty without bumping either counter.
+    t += 60 * MS;
+    publish(&cell, t);
+    let recovered = clock.now_bounds();
+    assert!(!clock.is_disrupted());
+    assert_eq!(recovered.uncertainty_ns(), 2 * HALF_EPS);
+    assert_eq!(clock.detected_steps(), 0);
+    assert_eq!(clock.lease_gap_widenings(), 1);
+
+    // Now inject one healthy refresh + one +500 ms jump between polls: proven anomalous step!
+    let t_before_jump = t + 10 * MS;
+    publish(&cell, t_before_jump);
+    let t_jumped = t_before_jump + 500 * MS;
+    publish(&cell, t_jumped);
+    let jumped = clock.now_bounds();
+    let jumped_again = clock.now_bounds();
+    assert!(clock.is_disrupted());
+    assert!(jumped.earliest_ns <= recovered.earliest_ns);
+    assert!(jumped_again.earliest_ns <= recovered.earliest_ns);
+    assert_eq!(
+        clock.detected_steps(),
+        1,
+        "multi-publication +500 ms step exceeding lease chain must increment detected_steps"
+    );
+    assert_eq!(
+        clock.lease_gap_widenings(),
+        1,
+        "proven clock step must not be miscounted as a lease_gap_widening"
+    );
+
+    // Verify SimulatedBoundedClock forwards lease_gap_widenings cleanly across healthy refreshes.
+    let sim = SimulatedBoundedClock::new(BASE, 2 * HALF_EPS, LEASE).unwrap();
+    let _ = sim.now_bounds();
+    for _ in 0..3 {
+        sim.advance_ns(60 * MS);
+    }
+    let _ = sim.now_bounds();
+    assert_eq!(sim.detected_steps(), 0);
+    assert_eq!(sim.lease_gap_widenings(), 1);
 }

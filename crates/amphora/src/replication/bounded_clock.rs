@@ -109,7 +109,9 @@ pub trait BoundedClock: Send + Sync {
 #[inline]
 fn validate_remote_ns(ts_ns: u64) -> Result<u64> {
     if ts_ns > MAX_HLC_OBSERVE_NS {
-        return Err(LimboError::IntegerOverflow);
+        return Err(LimboError::InvalidArgument(format!(
+            "bounded clock: timestamp {ts_ns} ns exceeds POSIX i64::MAX horizon ({MAX_HLC_OBSERVE_NS} ns)"
+        )));
     }
     Ok(ts_ns)
 }
@@ -175,9 +177,11 @@ pub struct ShmBoundedClock {
     hlc_floor_ns: AtomicU64,
     safe_earliest_ns: AtomicU64,
     last_seq: AtomicU64,
+    last_latest_ns: AtomicU64,
     last_lease_expiry_ns: AtomicU64,
     disrupted: AtomicBool,
     detected_steps: AtomicU64,
+    lease_gap_widenings: AtomicU64,
 }
 
 impl ShmBoundedClock {
@@ -187,9 +191,11 @@ impl ShmBoundedClock {
             hlc_floor_ns: AtomicU64::new(0),
             safe_earliest_ns: AtomicU64::new(0),
             last_seq: AtomicU64::new(UNINITIALIZED_SEQ),
+            last_latest_ns: AtomicU64::new(0),
             last_lease_expiry_ns: AtomicU64::new(0),
             disrupted: AtomicBool::new(false),
             detected_steps: AtomicU64::new(0),
+            lease_gap_widenings: AtomicU64::new(0),
         }
     }
 
@@ -213,7 +219,7 @@ impl ShmBoundedClock {
     }
 
     /// Kulkarni's HLC receive rule: raises the monotonic floor to at least `remote_ts_ns`,
-    /// refusing values past [`MAX_HLC_OBSERVE_NS`] with [`LimboError::IntegerOverflow`].
+    /// refusing values past [`MAX_HLC_OBSERVE_NS`] with [`LimboError::InvalidArgument`].
     pub fn observe_remote_ns(&self, remote_ts_ns: u64) -> Result<u64> {
         let valid = validate_remote_ns(remote_ts_ns)?;
         Ok(atomic_raise_floor(&self.hlc_floor_ns, valid))
@@ -242,11 +248,20 @@ impl ShmBoundedClock {
         self.disrupted.load(Ordering::Acquire)
     }
 
-    /// Total anomalous clock steps detected since construction.
+    /// Total proven anomalous clock steps detected since construction (backward steps, single-tick
+    /// leaps past the prior lease, or multi-publication leaps exceeding the lease chain horizon).
     #[inline]
     #[must_use]
     pub fn detected_steps(&self) -> u64 {
         self.detected_steps.load(Ordering::Acquire)
+    }
+
+    /// Total conservative uncertainty widenings triggered when an idle reader polled after `> 1`
+    /// healthy daemon lease periods without proving an anomalous clock step.
+    #[inline]
+    #[must_use]
+    pub fn lease_gap_widenings(&self) -> u64 {
+        self.lease_gap_widenings.load(Ordering::Acquire)
     }
 }
 
@@ -256,6 +271,7 @@ impl BoundedClock for ShmBoundedClock {
         let prev_floor = self.hlc_floor_ns.load(Ordering::Acquire);
         let prev_earliest = self.safe_earliest_ns.load(Ordering::Acquire);
         let prev_seq = self.last_seq.load(Ordering::Acquire);
+        let prev_latest = self.last_latest_ns.load(Ordering::Acquire);
         let prev_lease = self.last_lease_expiry_ns.load(Ordering::Acquire);
         let initialized = prev_seq != UNINITIALIZED_SEQ;
 
@@ -288,25 +304,46 @@ impl BoundedClock for ShmBoundedClock {
         }
 
         // Any newly observed publication whose time horizon passed `prev_lease` cannot prove
-        // continuity from the prior certified lease (even if 2+ daemon updates landed between
-        // polls); widen uncertainty conservatively until the next in-lease refresh stabilizes.
-        let forward_step = initialized
+        // continuity from the prior certified lease; widen uncertainty conservatively until the
+        // next in-lease refresh stabilizes. Count proven steps (exceeding the maximum healthy
+        // advance across the observed publication count) separately from idle-reader lease gaps.
+        let past_prior_lease = initialized
             && sample.seq != prev_seq
             && prev_lease > 0
             && sample.latest_ns > prev_lease;
         let backward_step =
             initialized && (sample.latest_ns < prev_floor || sample.earliest_ns < prev_earliest);
 
-        if forward_step {
+        if past_prior_lease {
+            let prev_lease_len = prev_lease.saturating_sub(prev_latest);
+            let publications = sample
+                .seq
+                .checked_sub(prev_seq)
+                .and_then(|delta| delta.checked_div(2))
+                .unwrap_or(0);
+            let proven_forward_step = if publications <= 1 {
+                true
+            } else {
+                let extra_leases = publications.saturating_sub(1);
+                let max_healthy_horizon =
+                    prev_lease.saturating_add(extra_leases.saturating_mul(prev_lease_len));
+                sample.latest_ns > max_healthy_horizon
+            };
             if self
                 .last_seq
                 .compare_exchange(prev_seq, sample.seq, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 self.disrupted.store(true, Ordering::Release);
+                self.last_latest_ns
+                    .store(sample.latest_ns, Ordering::Release);
                 self.last_lease_expiry_ns
                     .store(sample.lease_expiry_ns, Ordering::Release);
-                self.detected_steps.fetch_add(1, Ordering::AcqRel);
+                if proven_forward_step || backward_step {
+                    self.detected_steps.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    self.lease_gap_widenings.fetch_add(1, Ordering::AcqRel);
+                }
             }
             let latest_ns = atomic_raise_floor(&self.hlc_floor_ns, sample.latest_ns);
             let earliest_ns = prev_earliest.min(sample.earliest_ns).min(latest_ns);
@@ -325,6 +362,8 @@ impl BoundedClock for ShmBoundedClock {
                     .compare_exchange(prev_seq, sample.seq, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
+                self.last_latest_ns
+                    .store(sample.latest_ns, Ordering::Release);
                 self.last_lease_expiry_ns
                     .store(sample.lease_expiry_ns, Ordering::Release);
                 self.disrupted.store(true, Ordering::Release);
@@ -348,6 +387,8 @@ impl BoundedClock for ShmBoundedClock {
                 .compare_exchange(prev_seq, sample.seq, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            self.last_latest_ns
+                .store(sample.latest_ns, Ordering::Release);
             self.last_lease_expiry_ns
                 .store(sample.lease_expiry_ns, Ordering::Release);
             self.safe_earliest_ns
@@ -585,16 +626,15 @@ impl HuygensClock {
         None
     }
 
-    /// Advances the local sans-IO physical clock reference monotonically, ignoring inputs past
-    /// [`MAX_HLC_OBSERVE_NS`].
-    pub fn advance_local_ns(&self, local_ns: u64) {
-        if local_ns <= MAX_HLC_OBSERVE_NS {
-            self.local_now_ns.fetch_max(local_ns, Ordering::AcqRel);
-        }
+    /// Advances the local sans-IO physical clock reference monotonically, refusing inputs past
+    /// [`MAX_HLC_OBSERVE_NS`] with [`LimboError::InvalidArgument`].
+    pub fn advance_local_ns(&self, local_ns: u64) -> Result<u64> {
+        let valid = validate_remote_ns(local_ns)?;
+        Ok(atomic_raise_floor(&self.local_now_ns, valid))
     }
 
     /// Kulkarni's HLC receive rule: advances the monotonic floor to at least `remote_ts_ns`,
-    /// refusing values past [`MAX_HLC_OBSERVE_NS`] with [`LimboError::IntegerOverflow`].
+    /// refusing values past [`MAX_HLC_OBSERVE_NS`] with [`LimboError::InvalidArgument`].
     pub fn observe_remote_ns(&self, remote_ts_ns: u64) -> Result<u64> {
         let valid = validate_remote_ns(remote_ts_ns)?;
         Ok(atomic_raise_floor(&self.hlc_floor_ns, valid))
@@ -669,16 +709,16 @@ impl LocalHlcClock {
         }
     }
 
-    /// Advances the physical clock input; backward values and inputs past [`MAX_HLC_OBSERVE_NS`]
-    /// are ignored cleanly.
-    pub fn advance_ns(&self, physical_ns: u64) {
-        if physical_ns <= MAX_HLC_OBSERVE_NS {
-            let _ = atomic_raise_floor(&self.floor_ns, physical_ns);
-        }
+    /// Advances the physical clock input monotonically (backward values leave the floor
+    /// unchanged), refusing inputs past [`MAX_HLC_OBSERVE_NS`] with
+    /// [`LimboError::InvalidArgument`].
+    pub fn advance_ns(&self, physical_ns: u64) -> Result<u64> {
+        let valid = validate_remote_ns(physical_ns)?;
+        Ok(atomic_raise_floor(&self.floor_ns, valid))
     }
 
     /// Kulkarni's HLC receive rule, refusing values past [`MAX_HLC_OBSERVE_NS`] with
-    /// [`LimboError::IntegerOverflow`].
+    /// [`LimboError::InvalidArgument`].
     pub fn observe_ns(&self, remote_ns: u64) -> Result<u64> {
         let valid = validate_remote_ns(remote_ns)?;
         Ok(atomic_raise_floor(&self.floor_ns, valid))
@@ -774,7 +814,9 @@ impl SimulatedBoundedClock {
         let _ = self.cell.publish(earliest, latest, lease_expiry, status);
     }
 
-    /// Advances simulated physical time normally (applying configured `drift_ppm`).
+    /// Advances simulated physical time in one seqlock publication (applying configured
+    /// `drift_ppm`). Call once per daemon refresh interval (`<= lease_duration_ns`) to model
+    /// continuous in-lease renewals.
     pub fn advance_ns(&self, delta_ns: u64) {
         let Ok(mut st) = self.state.lock() else {
             return;
@@ -844,7 +886,7 @@ impl SimulatedBoundedClock {
     }
 
     /// Kulkarni's HLC receive rule, refusing values past [`MAX_HLC_OBSERVE_NS`] with
-    /// [`LimboError::IntegerOverflow`].
+    /// [`LimboError::InvalidArgument`].
     pub fn observe_remote_ns(&self, remote_ts_ns: u64) -> Result<u64> {
         self.reader.observe_remote_ns(remote_ts_ns)
     }
@@ -868,11 +910,18 @@ impl SimulatedBoundedClock {
         self.reader.is_disrupted()
     }
 
-    /// Total anomalous clock steps detected by the underlying [`ShmBoundedClock`].
+    /// Total proven anomalous clock steps detected by the underlying [`ShmBoundedClock`].
     #[inline]
     #[must_use]
     pub fn detected_steps(&self) -> u64 {
         self.reader.detected_steps()
+    }
+
+    /// Total lease-gap uncertainty widenings observed by the underlying [`ShmBoundedClock`].
+    #[inline]
+    #[must_use]
+    pub fn lease_gap_widenings(&self) -> u64 {
+        self.reader.lease_gap_widenings()
     }
 
     /// Borrows the underlying [`ShmClockCell`].
