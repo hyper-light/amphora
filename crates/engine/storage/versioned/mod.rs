@@ -48,6 +48,7 @@ pub mod seqlock_pool;
 mod sql;
 pub mod ssi_raw;
 pub mod switch;
+pub mod txn_arena;
 #[cfg(test)]
 mod txn_model;
 pub mod txn_policy;
