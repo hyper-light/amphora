@@ -4,9 +4,16 @@
 //! Hosts PostgreSQL 19 wire (plaintext, `SSLRequest` TLS + `SCRAM-SHA-256-PLUS`, direct TLS with
 //! ALPN `postgresql`), native Amphora `Q`/`C`/`R`/`H` (optional mutual TLS 1.3), authenticated
 //! `AF_UNIX` local owner handoff (`hyper_rt::local`), and lock-free `/metrics` + `/healthz` +
-//! `/readyz` simultaneously over one canonical [`Database`] and one shared process memory budget.
+//! `/readyz` on one shared `hyper-rt` multi-shard runtime and shared process memory budget.
+//!
+//! Dialect isolation (`s0_3_2_a_second_dialect_on_an_open_database_is_refused`):
+//! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs PostgreSQL 19
+//!   wire sessions through the real [`crate::postgres::execute::Executor`] + [`Committer`] +
+//!   [`Coalescer`] stack (the exact same code path as `amphora postgres`).
+//! - `<data_dir>/state.db` (`SqliteDialect`) backs native `Q`/`C`, `AF_UNIX` local owner handoff,
+//!   Records, embedded `Database::open`, and Raft replication.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::{Cursor, Read, Write};
@@ -15,6 +22,7 @@ use std::net::SocketAddr;
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::task::{Context, Poll};
@@ -25,6 +33,7 @@ use amphora_api::replication::{Durability, MemberChange, QuorumPolicy, ReplicaCo
 use amphora_api::{Refusal, Statement, Value};
 use anyhow::{Context as _, anyhow, bail, ensure};
 use hmac::{Hmac, Mac};
+use hyper_rt::futures::sleep;
 use hyper_rt::local::{LocalListener, LocalStream};
 use hyper_rt::machine::calibration::{Calibration, Policy};
 use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
@@ -36,24 +45,31 @@ use hyper_tls::server::WebPkiClientVerifier;
 use hyper_tls::{RootCertStore, ServerConfig, ServerConnection};
 use sha2::Sha256;
 
-use crate::database::{AnswerBytes, AnswerMax, Database};
+use crate::database::{AnswerMax, Database};
 use crate::descriptors::Held as HeldDescriptor;
 use crate::lifecycle::{
-    Lifecycle, Refused, ShutdownReport, graceful_shutdown, race_shutdown, run_signal_loop,
-    subscribe_signals,
+    InFlightGuard, Lifecycle, Refused, ShutdownReport, graceful_shutdown, race_shutdown,
+    run_signal_loop, subscribe_signals,
 };
-use crate::memory::{Budget, Charge, Use};
+use crate::memory::{Budget, Charge, StorageMemory, Use};
 use crate::metrics_http::{
-    DaemonMetrics, MetricsContext, Protocol, RefusalReason, serve_http_connection,
+    DaemonMetrics, MAX_HTTP_HEADER_BYTES, MetricsContext, Protocol, RefusalReason,
+    serve_http_connection,
 };
-use crate::postgres::extended::{Message as ExtMessage, Object as ExtObject};
+use crate::postgres::coalesce::Coalescer;
+#[cfg(feature = "cli")]
+use crate::postgres::execute::SessionRole;
+use crate::postgres::execute::{Committer, Database as PgDatabase, Executor};
+use crate::postgres::extended::Message as ExtMessage;
 use crate::postgres::listener::{
-    PgTls, PgTlsMaterial, StoredRoles, drive_pg_session, log_ended, pg_seed, session_bytes,
+    PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, StoredRoles, drive_pg_session,
+    log_ended, open_pg_executor, pg_seed, session_bytes,
 };
 use crate::postgres::session::{
-    Config as PgSessionConfig, Flow, Session as PgSession, Statements, TxStatus, WaitLimits,
+    Config as PgSessionConfig, Copy as PgCopy, Flow, Session as PgSession, Statements, TxStatus,
+    WaitLimits,
 };
-use crate::postgres::wire::{self, PgError, SqlState};
+use crate::postgres::wire::{self, PgError};
 use crate::replication::ReplicaHandle;
 #[cfg(feature = "cli")]
 use crate::serve;
@@ -72,15 +88,9 @@ const PROBE_BUDGET: Duration = Duration::from_millis(40);
 /// RFC 8446 §5.1 maximum TLS plaintext record payload (16 KiB).
 const TLS_RECORD_CHUNK: usize = 16_384;
 
-/// PostgreSQL 19 built-in type OIDs (`amphora-pg-catalog`, `src/include/catalog/pg_type.dat`).
-const PG_OID_BYTEA: u32 = 17;
-const PG_OID_INT8: u32 = 20;
-const PG_OID_TEXT: u32 = 25;
-const PG_OID_FLOAT8: u32 = 701;
-
-/// Default PG role name for zero-config `amphora start`.
+/// Default PG role name for zero-config loopback `amphora start`.
 pub const DEFAULT_PG_USER: &str = "amphora";
-/// Default PG password for zero-config `amphora start` when no `--roles` file is passed.
+/// Default PG password for zero-config loopback `amphora start` when no `--roles` file is passed.
 pub const DEFAULT_PG_PASSWORD: &str = "amphora";
 
 /// Hybrid post-quantum mTLS provider matching `crate::transport::network` for native `Q`/`C`/`R`/`H`
@@ -151,6 +161,16 @@ pub struct TlsPaths {
     pub roots: Option<PathBuf>,
 }
 
+/// PostgreSQL wire TLS enforcement mode when [`ServerSpec::tls`] credentials are configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PgTlsMode {
+    /// Reject plaintext PostgreSQL logins (`FATAL 28000`) whenever TLS credentials are configured.
+    #[default]
+    Require,
+    /// Advertise TLS (`SSLRequest` and direct TLS ALPN `postgresql`) while permitting plaintext.
+    Optional,
+}
+
 /// Single-node laptop default vs multi-node Raft-replicated cluster topology.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClusterMode {
@@ -177,7 +197,9 @@ pub struct ServerSpec {
     pub metrics_listen: Option<SocketAddr>,
     pub cluster: ClusterMode,
     pub tls: Option<TlsPaths>,
-    /// Optional PG role table; defaults to a local SCRAM-SHA-256 superuser when `None`.
+    /// Enforcement policy when `tls` is configured on the PG listener (default: [`PgTlsMode::Require`]).
+    pub pg_tls_mode: PgTlsMode,
+    /// Optional PG role table; defaults to a loopback-only SCRAM-SHA-256 superuser when `None`.
     pub pg_roles: Option<StoredRoles>,
     /// Optional explicit session budget cap; when `None`, learned dynamically from descriptor and
     /// memory budgets with zero picked connection constants.
@@ -185,7 +207,7 @@ pub struct ServerSpec {
     /// Optional cluster secret for native `Q`/`C`/`R`/`H` HMAC authentication; auto-created in
     /// `data_dir/secret` when `None`.
     pub cluster_secret: Option<Vec<u8>>,
-    /// Per-request and drain deadline.
+    /// Per-request, pre-auth, `/metrics` head-read, and drain deadline.
     pub deadline: Duration,
     /// Optional explicit shard count; defaults to `std::thread::available_parallelism()`.
     pub cores: Option<usize>,
@@ -195,8 +217,8 @@ pub struct ServerSpec {
 }
 
 impl ServerSpec {
-    /// Zero-config single-node laptop defaults serving PG wire, native `Q`/`C`, and local owner
-    /// socket over `data_dir`.
+    /// Zero-config single-node laptop defaults serving PG wire (`postgres.db`), native `Q`/`C`
+    /// (`state.db`), and local owner socket over `data_dir`.
     #[must_use]
     pub fn local(data_dir: PathBuf) -> Self {
         let local_sock = data_dir.join("amphora.sock");
@@ -208,6 +230,7 @@ impl ServerSpec {
             metrics_listen: None,
             cluster: ClusterMode::SingleVoterLocal,
             tls: None,
+            pg_tls_mode: PgTlsMode::Require,
             pg_roles: None,
             session_budget_override: None,
             cluster_secret: None,
@@ -262,6 +285,25 @@ impl CoreIngress {
     fn set_max_sessions(&self, limit: u32) {
         self.max_sessions.store(limit.max(1), Ordering::Release);
     }
+
+    /// Atomically reserves one session slot on this core if below `max_sessions`.
+    fn try_claim(&self) -> Result<(), u32> {
+        let cap = self.max_sessions();
+        self.active_sessions
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur < cap { cur.checked_add(1) } else { None }
+            })
+            .map(|_| ())
+            .map_err(|_| cap)
+    }
+
+    fn release(&self) {
+        let _ = self
+            .active_sessions
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
 }
 
 fn learn_total_session_bound(budget: &Budget) -> Result<u32, Refusal> {
@@ -309,11 +351,7 @@ impl Drop for SessionPermit {
                 Some(cur.saturating_sub(1))
             });
         if let Some(core) = self.gate.cores.get(self.core_idx) {
-            let _ = core
-                .active_sessions
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(1))
-                });
+            core.release();
         }
         self.gate.metrics.session_closed(self.protocol);
     }
@@ -328,16 +366,20 @@ impl SessionGate {
         metrics: Arc<DaemonMetrics>,
     ) -> anyhow::Result<Arc<Self>> {
         let count = shard_count.max(1);
-        let total_limit = match override_limit {
-            Some(limit) => limit.max(1),
-            None => learn_total_session_bound(&budget)
-                .map_err(|e| anyhow!("learning session budget: {e}"))?,
-        };
-        metrics.set_sessions_limit(u64::from(total_limit));
-        let per_core = total_limit
+        let learned_total = learn_total_session_bound(&budget)
+            .map_err(|e| anyhow!("learning session budget: {e}"))?;
+        let learned_per_core = learned_total
             .checked_div(u32::try_from(count).unwrap_or(1))
             .unwrap_or(1)
             .max(1);
+        let (total_limit, per_core) = match override_limit {
+            Some(limit) => {
+                let capped = limit.max(1);
+                (capped, capped.min(learned_per_core).max(1))
+            }
+            None => (learned_total, learned_per_core),
+        };
+        metrics.set_sessions_limit(u64::from(total_limit));
         let mut cores = Vec::with_capacity(count);
         for core_id in 0..count {
             cores.push(Arc::new(CoreIngress::with_override(core_id, per_core)));
@@ -353,19 +395,28 @@ impl SessionGate {
     }
 
     fn current_limit(&self) -> u32 {
-        let limit = match self.override_limit {
-            Some(cap) => cap.max(1),
-            None => learn_total_session_bound(&self.budget).unwrap_or(1),
-        };
-        self.metrics.set_sessions_limit(u64::from(limit));
-        let per_core = limit
+        let learned_total = learn_total_session_bound(&self.budget).unwrap_or(1);
+        let learned_per_core = learned_total
             .checked_div(u32::try_from(self.cores.len().max(1)).unwrap_or(1))
             .unwrap_or(1)
             .max(1);
+        let (limit, per_core) = match self.override_limit {
+            Some(cap) => {
+                let capped = cap.max(1);
+                (capped, capped.min(learned_per_core).max(1))
+            }
+            None => (learned_total, learned_per_core),
+        };
+        self.metrics.set_sessions_limit(u64::from(limit));
         for core in &self.cores {
             core.set_max_sessions(per_core);
         }
         limit
+    }
+
+    fn per_core_limit(&self) -> u32 {
+        let _ = self.current_limit();
+        self.cores.first().map_or(1, |c| c.max_sessions())
     }
 
     fn try_admit(
@@ -394,9 +445,25 @@ impl SessionGate {
             self.metrics.connection_refused(RefusalReason::Full);
             return Err(refused);
         }
+        let idx = core_idx.checked_rem(self.cores.len().max(1)).unwrap_or(0);
+        if let Some(core) = self.cores.get(idx)
+            && let Err(core_limit) = core.try_claim()
+        {
+            let _ = self
+                .total_active
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(1))
+                });
+            let refused = Refused::Full { limit: core_limit };
+            self.metrics.connection_refused(RefusalReason::Full);
+            return Err(refused);
+        }
         let mem_charge = match self.budget.take(Use::Sessions, session_bytes()) {
             Ok(charge) => charge,
             Err(_) => {
+                if let Some(core) = self.cores.get(idx) {
+                    core.release();
+                }
                 let _ = self
                     .total_active
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -412,6 +479,9 @@ impl SessionGate {
                 Ok(fd) => fd,
                 Err(_) => {
                     drop(mem_charge);
+                    if let Some(core) = self.cores.get(idx) {
+                        core.release();
+                    }
                     let _ =
                         self.total_active
                             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -422,10 +492,6 @@ impl SessionGate {
                     return Err(refused);
                 }
             };
-        let idx = core_idx.checked_rem(self.cores.len().max(1)).unwrap_or(0);
-        if let Some(core) = self.cores.get(idx) {
-            core.active_sessions.fetch_add(1, Ordering::AcqRel);
-        }
         self.metrics.session_opened(protocol);
         Ok(SessionPermit {
             gate: Arc::clone(self),
@@ -787,884 +853,241 @@ impl AsyncStream {
 }
 
 // -----------------------------------------------------------------------------
-// Unified PG 19 `Statements` backend directly over `amphora::database::Database`
+// Real PostgreSQL 19 executor runtime (`postgres::execute::Executor`)
 // -----------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct PreparedStmt {
-    sql: String,
+struct PgRuntime {
+    db: Arc<PgDatabase>,
+    commits: Committer,
+    coalescer: Coalescer,
+    require_tls: bool,
 }
 
-#[derive(Clone)]
-struct BoundPortal {
-    sql: String,
-    params: Vec<Value>,
-}
-
-enum PgExecOutcome {
-    Done { tables: Vec<PgTableResult> },
-    Error { error: PgError, fatal: bool },
-}
-
-struct PgTableResult {
-    tag: String,
-    columns: Vec<(String, u32)>,
-    rows: Vec<Vec<Value>>,
-    has_rows_desc: bool,
-}
-
-fn pg_value_answer_bytes(v: &Value) -> usize {
-    let heap = match v {
-        Value::Null | Value::Integer(_) | Value::Real(_) => 0,
-        Value::Text(s) => s.capacity(),
-        Value::Blob(b) => b.capacity(),
-    };
-    std::mem::size_of::<Value>().saturating_add(heap)
-}
-
-impl AnswerBytes for PgTableResult {
-    fn answer_bytes(&self) -> usize {
-        let cols = self.columns.iter().fold(
-            std::mem::size_of::<Vec<(String, u32)>>().saturating_add(
-                self.columns
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(String, u32)>()),
-            ),
-            |acc, (name, _)| acc.saturating_add(name.answer_bytes()),
-        );
-        let rows = self.rows.iter().fold(
-            std::mem::size_of::<Vec<Vec<Value>>>().saturating_add(
-                self.rows
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Vec<Value>>()),
-            ),
-            |acc, row| {
-                let row_bytes = row.iter().fold(
-                    row.capacity().saturating_mul(std::mem::size_of::<Value>()),
-                    |r, v| r.saturating_add(pg_value_answer_bytes(v)),
-                );
-                acc.saturating_add(row_bytes)
-            },
-        );
-        std::mem::size_of::<Self>()
-            .saturating_add(self.tag.answer_bytes())
-            .saturating_add(cols)
-            .saturating_add(rows)
-    }
-}
-
-struct PendingPgOp {
-    rx: OneshotReceiver<PgExecOutcome>,
-    ready: Option<PgExecOutcome>,
-    started: Instant,
-    extended: bool,
-    /// When set, `finish_commit` updates `tx_status` on success.
-    next_tx_status: Option<TxStatus>,
-}
-
-struct DatabaseStatements {
-    db: Arc<Database>,
-    pool: Arc<DbExecutorPool>,
-    lifecycle: Arc<Lifecycle>,
-    metrics: Arc<DaemonMetrics>,
-    deadline: Duration,
-    tx_status: TxStatus,
-    tx_buffer: Vec<Statement>,
-    prepared: BTreeMap<String, PreparedStmt>,
-    portals: BTreeMap<String, BoundPortal>,
-    pending: Option<PendingPgOp>,
-}
-
-impl DatabaseStatements {
-    fn new(
-        db: Arc<Database>,
-        pool: Arc<DbExecutorPool>,
-        lifecycle: Arc<Lifecycle>,
-        metrics: Arc<DaemonMetrics>,
-        deadline: Duration,
-    ) -> Self {
-        Self {
-            db,
-            pool,
-            lifecycle,
-            metrics,
-            deadline,
-            tx_status: TxStatus::Idle,
-            tx_buffer: Vec::new(),
-            prepared: BTreeMap::new(),
-            portals: BTreeMap::new(),
-            pending: None,
-        }
-    }
-
-    fn enqueue_batch(
-        &mut self,
-        statements: Vec<Statement>,
-        extended: bool,
-        next_tx_status: Option<TxStatus>,
-        out: &mut Vec<u8>,
-    ) -> Result<Flow, PgError> {
-        let guard = match self.lifecycle.enter_in_flight() {
-            Ok(g) => g,
-            Err(refused) => {
-                let err = refused.to_pg_error();
-                wire::error_response(out, &err)?;
-                return Ok(Flow::Fatal);
-            }
+/// Checks whether any PostgreSQL wire frame in `slice` is an `ErrorResponse` (`b'E'`).
+fn pg_frames_have_error(slice: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while let Some(&tag) = slice.get(pos) {
+        let Some(len_bytes) = slice
+            .get(pos.saturating_add(1)..pos.saturating_add(5))
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        else {
+            break;
         };
-        let db = Arc::clone(&self.db);
-        let deadline = self.deadline;
-        let started = Instant::now();
-        let rx = match self.pool.run_async(move || {
-            let _guard = guard;
-            execute_pg_statements(&db, statements, deadline)
-        }) {
-            Ok(rx) => rx,
-            Err(refused) => {
-                let err = refused.to_pg_error();
-                wire::error_response(out, &err)?;
-                return Ok(Flow::Fatal);
-            }
-        };
-        self.pending = Some(PendingPgOp {
-            rx,
-            ready: None,
-            started,
-            extended,
-            next_tx_status,
-        });
-        Ok(Flow::Committing)
-    }
-}
-
-/// Splits top-level SQL statements on `;` outside single/double quotes and SQL comments.
-fn split_sql_statements(sql: &str) -> Vec<String> {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    while let Some(&b) = bytes.get(i) {
-        if in_single {
-            if b == b'\'' {
-                if bytes.get(i.saturating_add(1)) == Some(&b'\'') {
-                    i = i.saturating_add(2);
-                    continue;
-                }
-                in_single = false;
-            }
-            i = i.saturating_add(1);
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                if bytes.get(i.saturating_add(1)) == Some(&b'"') {
-                    i = i.saturating_add(2);
-                    continue;
-                }
-                in_double = false;
-            }
-            i = i.saturating_add(1);
-            continue;
-        }
-        match b {
-            b'\'' => {
-                in_single = true;
-                i = i.saturating_add(1);
-            }
-            b'"' => {
-                in_double = true;
-                i = i.saturating_add(1);
-            }
-            b'-' if bytes.get(i.saturating_add(1)) == Some(&b'-') => {
-                i = i.saturating_add(2);
-                while let Some(&c) = bytes.get(i) {
-                    i = i.saturating_add(1);
-                    if c == b'\n' {
-                        break;
-                    }
-                }
-            }
-            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'*') => {
-                let mut depth = 1usize;
-                i = i.saturating_add(2);
-                while depth > 0 {
-                    match (bytes.get(i), bytes.get(i.saturating_add(1))) {
-                        (Some(b'/'), Some(b'*')) => {
-                            depth = depth.saturating_add(1);
-                            i = i.saturating_add(2);
-                        }
-                        (Some(b'*'), Some(b'/')) => {
-                            depth = depth.saturating_sub(1);
-                            i = i.saturating_add(2);
-                        }
-                        (Some(_), _) => i = i.saturating_add(1),
-                        (None, _) => break,
-                    }
-                }
-            }
-            b';' => {
-                if let Some(chunk) = sql.get(start..i) {
-                    let trimmed = chunk.trim();
-                    if !trimmed.is_empty() {
-                        out.push(trimmed.to_owned());
-                    }
-                }
-                i = i.saturating_add(1);
-                start = i;
-            }
-            _ => i = i.saturating_add(1),
-        }
-    }
-    if let Some(chunk) = sql.get(start..) {
-        let trimmed = chunk.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_owned());
-        }
-    }
-    out
-}
-
-/// Rewrites PostgreSQL `$N` positional parameters outside quotes and comments to `?N`.
-fn rewrite_pg_placeholders(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < bytes.len() {
-        let Some(&b) = bytes.get(i) else { break };
-        if in_single {
-            if let Some(ch) = sql.get(i..).and_then(|s| s.chars().next()) {
-                out.push(ch);
-                i = i.saturating_add(ch.len_utf8());
-                if ch == '\'' {
-                    if bytes.get(i) == Some(&b'\'') {
-                        out.push('\'');
-                        i = i.saturating_add(1);
-                    } else {
-                        in_single = false;
-                    }
-                }
-            } else {
-                break;
-            }
-            continue;
-        }
-        if in_double {
-            if let Some(ch) = sql.get(i..).and_then(|s| s.chars().next()) {
-                out.push(ch);
-                i = i.saturating_add(ch.len_utf8());
-                if ch == '"' {
-                    if bytes.get(i) == Some(&b'"') {
-                        out.push('"');
-                        i = i.saturating_add(1);
-                    } else {
-                        in_double = false;
-                    }
-                }
-            } else {
-                break;
-            }
-            continue;
-        }
-        if b == b'\'' {
-            in_single = true;
-            out.push('\'');
-            i = i.saturating_add(1);
-            continue;
-        }
-        if b == b'"' {
-            in_double = true;
-            out.push('"');
-            i = i.saturating_add(1);
-            continue;
-        }
-        if b == b'$' {
-            let next_pos = i.saturating_add(1);
-            if bytes.get(next_pos).is_some_and(u8::is_ascii_digit) {
-                out.push('?');
-                i = next_pos;
-                while let Some(&d) = bytes.get(i) {
-                    if d.is_ascii_digit() {
-                        out.push(char::from(d));
-                        i = i.saturating_add(1);
-                    } else {
-                        break;
-                    }
-                }
-                continue;
-            }
-        }
-        if let Some(ch) = sql.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i = i.saturating_add(ch.len_utf8());
-        } else {
+        let len = usize::try_from(u32::from_be_bytes(len_bytes)).unwrap_or(0);
+        if len < 4 {
             break;
         }
-    }
-    out
-}
-
-fn first_keyword_upper(sql: &str) -> String {
-    sql.trim_start()
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase()
-}
-
-fn is_read_only_sql(sql: &str) -> bool {
-    matches!(
-        first_keyword_upper(sql).as_str(),
-        "SELECT" | "VALUES" | "EXPLAIN" | "SHOW"
-    )
-}
-
-fn pg_command_tag(sql: &str, row_count: usize, affected: u64) -> String {
-    match first_keyword_upper(sql).as_str() {
-        "SELECT" | "VALUES" | "EXPLAIN" => format!("SELECT {row_count}"),
-        "INSERT" => format!("INSERT 0 {affected}"),
-        "UPDATE" => format!("UPDATE {affected}"),
-        "DELETE" => format!("DELETE {affected}"),
-        "CREATE" => "CREATE TABLE".to_owned(),
-        "DROP" => "DROP TABLE".to_owned(),
-        "ALTER" => "ALTER TABLE".to_owned(),
-        "BEGIN" | "START" => "BEGIN".to_owned(),
-        "COMMIT" | "END" => "COMMIT".to_owned(),
-        "ROLLBACK" | "ABORT" => "ROLLBACK".to_owned(),
-        "SET" => "SET".to_owned(),
-        other if !other.is_empty() => other.to_owned(),
-        _ => "OK".to_owned(),
-    }
-}
-
-fn pg_oid_for_value(value: &Value) -> Option<u32> {
-    match value {
-        Value::Integer(_) => Some(PG_OID_INT8),
-        Value::Real(_) => Some(PG_OID_FLOAT8),
-        Value::Text(_) => Some(PG_OID_TEXT),
-        Value::Blob(_) => Some(PG_OID_BYTEA),
-        Value::Null => None,
-    }
-}
-
-fn pg_type_size(oid: u32) -> i16 {
-    match oid {
-        PG_OID_INT8 | PG_OID_FLOAT8 => 8,
-        _ => -1,
-    }
-}
-
-fn format_pg_text_value(value: &Value) -> Option<Vec<u8>> {
-    match value {
-        Value::Null => None,
-        Value::Integer(n) => Some(n.to_string().into_bytes()),
-        Value::Real(r) => Some(r.to_string().into_bytes()),
-        Value::Text(s) => Some(s.as_bytes().to_vec()),
-        Value::Blob(bytes) => {
-            let mut hex = String::with_capacity(bytes.len().saturating_mul(2).saturating_add(2));
-            hex.push_str("\\x");
-            for b in bytes {
-                use std::fmt::Write as _;
-                let _ = write!(hex, "{b:02x}");
-            }
-            Some(hex.into_bytes())
+        if tag == b'E' {
+            return true;
         }
+        let Some(next) = pos.checked_add(1).and_then(|p| p.checked_add(len)) else {
+            break;
+        };
+        pos = next;
     }
+    false
 }
 
-fn parse_pg_param_value(raw: Option<&[u8]>) -> Value {
-    let Some(bytes) = raw else {
-        return Value::Null;
-    };
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Value::Blob(bytes.to_vec());
-    };
-    if let Ok(i) = text.parse::<i64>() {
-        return Value::Integer(i);
-    }
-    if let Ok(f) = text.parse::<f64>()
-        && f.is_finite()
-    {
-        return Value::Real(f);
-    }
-    Value::Text(text.to_owned())
+/// Thin lifecycle + metrics observer wrapping the canonical PostgreSQL 19 [`Executor`].
+/// Every query, transaction, prepared statement, portal, copy stream, lock wait, and off-loop
+/// commit runs directly on [`Executor`] with zero SQL splitting, rewriting, or emulation.
+struct ObservedStatements {
+    inner: Executor,
+    lifecycle: Arc<Lifecycle>,
+    metrics: Arc<DaemonMetrics>,
+    active_guard: Option<InFlightGuard>,
+    started: Option<Instant>,
+    // Dropped last so `Executor` closes its engine connection before releasing the session permit.
+    _permit: SessionPermit,
 }
 
-fn refusal_to_pg(refusal: &Refusal) -> (PgError, bool) {
-    match refusal {
-        Refusal::Serialization { why, .. } => {
-            (PgError::error(SqlState::new("40001"), why.clone()), false)
-        }
-        Refusal::Fenced(why) => (
-            PgError::fatal(crate::lifecycle::PG_ADMIN_SHUTDOWN, why.clone()),
-            true,
-        ),
-        Refusal::Full { .. } => (
-            PgError::fatal(
-                SqlState::TOO_MANY_CONNECTIONS,
-                "sorry, too many clients already",
-            ),
-            true,
-        ),
-        Refusal::TooLarge { what, .. } => (
-            PgError::error(SqlState::OUT_OF_MEMORY, format!("{what} exceeds budget")),
-            false,
-        ),
-        Refusal::Invalid { what, why } => (
-            PgError::error(SqlState::SYNTAX_ERROR, format!("{what}: {why}")),
-            false,
-        ),
-        other => (
-            PgError::error(SqlState::INTERNAL_ERROR, other.to_string()),
-            false,
-        ),
-    }
-}
-
-fn run_pg_statements_on_conn(
-    conn: &crate::sql::Connection<'_>,
-    statements: Vec<Statement>,
-) -> anyhow::Result<Vec<PgTableResult>> {
-    let mut results = Vec::with_capacity(statements.len());
-    for stmt in statements {
-        let rewritten = rewrite_pg_placeholders(&stmt.sql);
-        let col_names = conn.column_names(&rewritten)?;
-        let has_rows_desc = !col_names.is_empty();
-        let mut rows: Vec<Vec<Value>> = Vec::new();
-        let mut prepared = conn.prepare(&rewritten)?;
-        prepared.each(stmt.params, |vals| {
-            rows.push(vals);
-            Ok(true)
-        })?;
-        drop(prepared);
-        let affected = conn.changes();
-        let mut columns = Vec::with_capacity(col_names.len());
-        for (col_idx, name) in col_names.into_iter().enumerate() {
-            let inferred_oid = rows
-                .iter()
-                .find_map(|r| r.get(col_idx).and_then(pg_oid_for_value))
-                .unwrap_or(PG_OID_TEXT);
-            columns.push((name, inferred_oid));
-        }
-        let tag = pg_command_tag(&rewritten, rows.len(), affected);
-        results.push(PgTableResult {
-            tag,
-            columns,
-            rows,
-            has_rows_desc,
-        });
-    }
-    Ok(results)
-}
-
-fn execute_pg_statements(
-    db: &Database,
-    statements: Vec<Statement>,
-    deadline: Duration,
-) -> PgExecOutcome {
-    let until = Instant::now()
-        .checked_add(deadline)
-        .unwrap_or_else(Instant::now);
-    let all_read = !statements.is_empty() && statements.iter().all(|s| is_read_only_sql(&s.sql));
-    let res = if all_read {
-        db.query(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
-            run_pg_statements_on_conn(c, statements)
-        })
-    } else {
-        db.call(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
-            run_pg_statements_on_conn(c, statements)
-        })
-    };
-    match res {
-        Ok(tables) => PgExecOutcome::Done { tables },
-        Err(refusal) => {
-            let (error, fatal) = refusal_to_pg(&refusal);
-            PgExecOutcome::Error { error, fatal }
-        }
-    }
-}
-
-fn write_pg_table_result(
-    result: &PgTableResult,
-    include_row_desc: bool,
-    out: &mut Vec<u8>,
-) -> Result<(), PgError> {
-    if include_row_desc && result.has_rows_desc {
-        let count = i16::try_from(result.columns.len())
-            .map_err(|_| PgError::error(SqlState::INTERNAL_ERROR, "too many columns"))?;
-        wire::message(out, b'T', |out| {
-            out.extend_from_slice(&count.to_be_bytes());
-            for (name, oid) in &result.columns {
-                wire::put_cstr(out, name.as_bytes());
-                out.extend_from_slice(&0i32.to_be_bytes()); // table OID
-                out.extend_from_slice(&0i16.to_be_bytes()); // attr num
-                out.extend_from_slice(&oid.to_be_bytes()); // type OID
-                out.extend_from_slice(&pg_type_size(*oid).to_be_bytes());
-                out.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
-                out.extend_from_slice(&0i16.to_be_bytes()); // text format
-            }
-        })?;
-    }
-    for row in &result.rows {
-        let count = i16::try_from(row.len())
-            .map_err(|_| PgError::error(SqlState::INTERNAL_ERROR, "too many row fields"))?;
-        wire::message(out, b'D', |out| {
-            out.extend_from_slice(&count.to_be_bytes());
-            for val in row {
-                match format_pg_text_value(val) {
-                    None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-                    Some(bytes) => {
-                        let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
-                        out.extend_from_slice(&len.to_be_bytes());
-                        out.extend_from_slice(&bytes);
+impl ObservedStatements {
+    fn begin_op(&mut self, out: &mut Vec<u8>) -> Result<bool, PgError> {
+        if self.active_guard.is_none() {
+            if self.inner.status() == TxStatus::Idle {
+                match self.lifecycle.enter_in_flight() {
+                    Ok(guard) => self.active_guard = Some(guard),
+                    Err(refused) => {
+                        wire::error_response(out, &refused.to_pg_error())?;
+                        return Ok(false);
                     }
                 }
+            } else {
+                // Allow an already-open transaction to finish draining cleanly.
+                self.active_guard = self.lifecycle.enter_in_flight().ok();
             }
-        })?;
+        }
+        if self.started.is_none() {
+            self.started = Some(Instant::now());
+        }
+        Ok(true)
     }
-    wire::message(out, b'C', |out| {
-        wire::put_cstr(out, result.tag.as_bytes());
-    })?;
-    Ok(())
+
+    fn observe_flow(&mut self, flow: Flow, appended: &[u8]) -> Flow {
+        match flow {
+            Flow::Waiting | Flow::Committing | Flow::CopyIn => {}
+            Flow::Done | Flow::Refused | Flow::Fatal => {
+                if let Some(started) = self.started.take() {
+                    let ok = !matches!(flow, Flow::Refused | Flow::Fatal)
+                        && !pg_frames_have_error(appended);
+                    self.metrics
+                        .query_finished(Protocol::Pg, ok, started.elapsed());
+                }
+                if self.inner.status() == TxStatus::Idle || matches!(flow, Flow::Fatal) {
+                    self.active_guard = None;
+                }
+            }
+        }
+        flow
+    }
 }
 
-impl Statements for DatabaseStatements {
+impl Statements for ObservedStatements {
     fn status(&self) -> TxStatus {
-        self.tx_status
+        self.inner.status()
     }
 
     fn simple_query(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        let parts = split_sql_statements(sql);
-        if parts.is_empty() {
-            wire::message(out, b'I', |_| {})?;
-            return Ok(Flow::Done);
+        if !self.begin_op(out)? {
+            return Ok(Flow::Fatal);
         }
-        if parts.len() == 1
-            && let Some(single) = parts.first()
-        {
-            match first_keyword_upper(single).as_str() {
-                "BEGIN" | "START" => {
-                    if self.tx_status == TxStatus::Idle {
-                        self.tx_status = TxStatus::InTransaction;
-                        self.tx_buffer.clear();
-                    }
-                    wire::message(out, b'C', |out| wire::put_cstr(out, b"BEGIN"))?;
-                    return Ok(Flow::Done);
-                }
-                "ROLLBACK" | "ABORT" => {
-                    self.tx_status = TxStatus::Idle;
-                    self.tx_buffer.clear();
-                    wire::message(out, b'C', |out| wire::put_cstr(out, b"ROLLBACK"))?;
-                    return Ok(Flow::Done);
-                }
-                "COMMIT" | "END" => {
-                    if self.tx_status == TxStatus::Failed {
-                        self.tx_status = TxStatus::Idle;
-                        self.tx_buffer.clear();
-                        wire::message(out, b'C', |out| wire::put_cstr(out, b"ROLLBACK"))?;
-                        return Ok(Flow::Done);
-                    }
-                    let buffered = std::mem::take(&mut self.tx_buffer);
-                    if buffered.is_empty() {
-                        self.tx_status = TxStatus::Idle;
-                        wire::message(out, b'C', |out| wire::put_cstr(out, b"COMMIT"))?;
-                        return Ok(Flow::Done);
-                    }
-                    return self.enqueue_batch(buffered, false, Some(TxStatus::Idle), out);
-                }
-                "SET" => {
-                    wire::message(out, b'C', |out| wire::put_cstr(out, b"SET"))?;
-                    return Ok(Flow::Done);
-                }
-                _ => {}
-            }
-        }
-        if self.tx_status == TxStatus::Failed {
-            wire::error_response(
-                out,
-                &PgError::error(
-                    SqlState::new("25P02"),
-                    "current transaction is aborted, commands ignored until end of transaction block",
-                ),
-            )?;
-            return Ok(Flow::Done);
-        }
-        // Filter explicit BEGIN/COMMIT wrappers inside a multi-statement simple query string.
-        let mut stmts = Vec::new();
-        for part in parts {
-            let kw = first_keyword_upper(&part);
-            if matches!(kw.as_str(), "BEGIN" | "START" | "COMMIT" | "END") {
-                continue;
-            }
-            stmts.push(Statement {
-                sql: part,
-                params: Vec::new(),
-            });
-        }
-        if stmts.is_empty() {
-            wire::message(out, b'C', |out| wire::put_cstr(out, b"OK"))?;
-            return Ok(Flow::Done);
-        }
-        if self.tx_status == TxStatus::InTransaction
-            && stmts.iter().all(|s| !is_read_only_sql(&s.sql))
-        {
-            if self.tx_buffer.len().saturating_add(stmts.len()) > amphora_api::TX_MAX {
-                self.tx_status = TxStatus::Failed;
-                wire::error_response(
-                    out,
-                    &PgError::error(
-                        SqlState::OUT_OF_MEMORY,
-                        "transaction statement limit reached",
-                    ),
-                )?;
-                return Ok(Flow::Done);
-            }
-            for s in stmts {
-                let tag = pg_command_tag(&s.sql, 0, 1);
-                self.tx_buffer.push(s);
-                wire::message(out, b'C', |out| wire::put_cstr(out, tag.as_bytes()))?;
-            }
-            return Ok(Flow::Done);
-        }
-        self.enqueue_batch(stmts, false, None, out)
+        let before = out.len();
+        let flow = self.inner.simple_query(sql, out)?;
+        Ok(self.observe_flow(flow, out.get(before..).unwrap_or_default()))
     }
 
-    fn poll_wait(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
-        Poll::Ready(())
+    fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.inner.poll_wait(cx)
     }
 
     fn wait_limits(&self) -> WaitLimits {
-        WaitLimits {
-            deadlock: self.deadline,
-            lock: None,
-        }
+        self.inner.wait_limits()
     }
 
     fn check_deadlock(&mut self) -> bool {
-        false
+        self.inner.check_deadlock()
     }
 
-    fn lock_timed_out(&mut self) {}
+    fn lock_timed_out(&mut self) {
+        self.inner.lock_timed_out();
+    }
 
-    fn resume(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        Ok(Flow::Done)
+    fn resume(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        let before = out.len();
+        let flow = self.inner.resume(out)?;
+        Ok(self.observe_flow(flow, out.get(before..).unwrap_or_default()))
     }
 
     fn poll_commit(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let Some(pending) = self.pending.as_mut() else {
-            return Poll::Ready(());
-        };
-        if pending.ready.is_some() {
-            return Poll::Ready(());
-        }
-        match Pin::new(&mut pending.rx).poll(cx) {
-            Poll::Ready(Ok(outcome)) => {
-                pending.ready = Some(outcome);
-                Poll::Ready(())
-            }
-            Poll::Ready(Err(_)) => {
-                pending.ready = Some(PgExecOutcome::Error {
-                    error: PgError::fatal(
-                        crate::lifecycle::PG_ADMIN_SHUTDOWN,
-                        "database worker terminated",
-                    ),
-                    fatal: true,
-                });
-                Poll::Ready(())
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        self.inner.poll_commit(cx)
     }
 
     fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        let Some(mut pending) = self.pending.take() else {
-            return Ok(Flow::Done);
-        };
-        let outcome = if let Some(ready) = pending.ready.take() {
-            ready
-        } else {
-            match pending.rx.try_recv() {
-                Ok(Some(res)) => res,
-                Ok(None) => {
-                    self.pending = Some(pending);
-                    return Ok(Flow::Committing);
-                }
-                Err(_) => PgExecOutcome::Error {
-                    error: PgError::fatal(
-                        crate::lifecycle::PG_ADMIN_SHUTDOWN,
-                        "database worker terminated",
-                    ),
-                    fatal: true,
-                },
-            }
-        };
-        let elapsed = pending.started.elapsed();
-        match outcome {
-            PgExecOutcome::Done { tables } => {
-                self.metrics.query_finished(Protocol::Pg, true, elapsed);
-                if let Some(next_status) = pending.next_tx_status {
-                    self.tx_status = next_status;
-                    wire::message(out, b'C', |out| wire::put_cstr(out, b"COMMIT"))?;
-                } else {
-                    for table in &tables {
-                        write_pg_table_result(table, !pending.extended, out)?;
-                    }
-                }
-                Ok(Flow::Done)
-            }
-            PgExecOutcome::Error { error, fatal } => {
-                self.metrics.query_finished(Protocol::Pg, false, elapsed);
-                if self.tx_status == TxStatus::InTransaction {
-                    self.tx_status = TxStatus::Failed;
-                }
-                wire::error_response(out, &error)?;
-                if fatal {
-                    Ok(Flow::Fatal)
-                } else if pending.extended {
-                    Ok(Flow::Refused)
-                } else {
-                    Ok(Flow::Done)
-                }
-            }
-        }
+        let before = out.len();
+        let flow = self.inner.finish_commit(out)?;
+        Ok(self.observe_flow(flow, out.get(before..).unwrap_or_default()))
     }
 
     fn extended(&mut self, message: ExtMessage<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        match message {
-            ExtMessage::Parse { statement, sql, .. } => {
-                if !self.prepared.contains_key(statement)
-                    && self.prepared.len() >= amphora_api::TX_MAX
-                {
-                    let err =
-                        PgError::error(SqlState::OUT_OF_MEMORY, "prepared statement limit reached");
-                    wire::error_response(out, &err)?;
-                    return Ok(Flow::Refused);
-                }
-                self.prepared.insert(
-                    statement.to_owned(),
-                    PreparedStmt {
-                        sql: sql.to_owned(),
-                    },
-                );
-                wire::message(out, b'1', |_| {})?;
-                Ok(Flow::Done)
-            }
-            ExtMessage::Bind {
-                portal,
-                statement,
-                mut values,
-            } => {
-                let Some(prep) = self.prepared.get(statement).cloned() else {
-                    let err = PgError::error(
-                        SqlState::UNDEFINED_PREPARED_STATEMENT,
-                        format!("prepared statement \"{statement}\" does not exist"),
-                    );
-                    wire::error_response(out, &err)?;
-                    return Ok(Flow::Refused);
-                };
-                if !self.portals.contains_key(portal) && self.portals.len() >= amphora_api::TX_MAX {
-                    let err = PgError::error(SqlState::OUT_OF_MEMORY, "portal limit reached");
-                    wire::error_response(out, &err)?;
-                    return Ok(Flow::Refused);
-                }
-                let _param_formats = values.formats()?;
-                let count = values.count()?;
-                let mut params = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let item = values.value()?;
-                    params.push(parse_pg_param_value(item));
-                }
-                let _result_formats = values.formats()?;
-                values.end()?;
-                self.portals.insert(
-                    portal.to_owned(),
-                    BoundPortal {
-                        sql: prep.sql,
-                        params,
-                    },
-                );
-                wire::message(out, b'2', |_| {})?;
-                Ok(Flow::Done)
-            }
-            ExtMessage::Describe(ExtObject::Statement(name)) => {
-                if !self.prepared.contains_key(name) {
-                    let err = PgError::error(
-                        SqlState::UNDEFINED_PREPARED_STATEMENT,
-                        format!("prepared statement \"{name}\" does not exist"),
-                    );
-                    wire::error_response(out, &err)?;
-                    return Ok(Flow::Refused);
-                }
-                wire::message(out, b't', |out| out.extend_from_slice(&0i16.to_be_bytes()))?;
-                wire::message(out, b'n', |_| {})?;
-                Ok(Flow::Done)
-            }
-            ExtMessage::Describe(ExtObject::Portal(name)) => {
-                if !self.portals.contains_key(name) {
-                    let err = PgError::error(
-                        SqlState::UNDEFINED_CURSOR,
-                        format!("portal \"{name}\" does not exist"),
-                    );
-                    wire::error_response(out, &err)?;
-                    return Ok(Flow::Refused);
-                }
-                wire::message(out, b'n', |_| {})?;
-                Ok(Flow::Done)
-            }
-            ExtMessage::Execute { portal, .. } => {
-                let Some(bound) = self.portals.get(portal).cloned() else {
-                    let err = PgError::error(
-                        SqlState::UNDEFINED_CURSOR,
-                        format!("portal \"{portal}\" does not exist"),
-                    );
-                    wire::error_response(out, &err)?;
-                    return Ok(Flow::Refused);
-                };
-                self.enqueue_batch(
-                    vec![Statement {
-                        sql: bound.sql,
-                        params: bound.params,
-                    }],
-                    true,
-                    None,
-                    out,
-                )
-            }
-            ExtMessage::Close(object) => {
-                match object {
-                    ExtObject::Statement(name) => {
-                        self.prepared.remove(name);
-                    }
-                    ExtObject::Portal(name) => {
-                        self.portals.remove(name);
-                    }
-                }
-                wire::message(out, b'3', |_| {})?;
-                Ok(Flow::Done)
-            }
+        if !self.begin_op(out)? {
+            return Ok(Flow::Fatal);
         }
+        let before = out.len();
+        let flow = self.inner.extended(message, out)?;
+        Ok(self.observe_flow(flow, out.get(before..).unwrap_or_default()))
     }
 
-    fn flush(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        Ok(Flow::Done)
+    fn copy(&mut self, message: PgCopy<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        let before = out.len();
+        let flow = self.inner.copy(message, out)?;
+        Ok(self.observe_flow(flow, out.get(before..).unwrap_or_default()))
     }
 
-    fn sync(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        if self.tx_status == TxStatus::Failed {
-            self.tx_status = TxStatus::Idle;
-            self.tx_buffer.clear();
-        }
-        Ok(Flow::Done)
+    fn flush(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        let before = out.len();
+        let flow = self.inner.flush(out)?;
+        Ok(self.observe_flow(flow, out.get(before..).unwrap_or_default()))
+    }
+
+    fn sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        let before = out.len();
+        let flow = self.inner.sync(out)?;
+        Ok(self.observe_flow(flow, out.get(before..).unwrap_or_default()))
     }
 
     fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
-        if self.tx_status == TxStatus::InTransaction {
-            self.tx_status = TxStatus::Failed;
+        self.inner.refuse(error, out)?;
+        if let Some(started) = self.started.take() {
+            self.metrics
+                .query_finished(Protocol::Pg, false, started.elapsed());
         }
-        wire::error_response(out, error)
+        if self.inner.status() == TxStatus::Idle {
+            self.active_guard = None;
+        }
+        Ok(())
+    }
+}
+
+/// Event-driven future timeout backed by `hyper_rt::futures::sleep` (zero polling).
+async fn with_deadline<F, T>(span: Duration, fut: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    let nanos = u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
+    let mut timer = std::pin::pin!(sleep(nanos));
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Exclusive OS-managed advisory lock (`<data_dir>/daemon.lock`) ensuring at most one live
+/// [`Daemon`] owns a data directory at a time, even when listeners use distinct ports or `--local
+/// off`. Released automatically by the OS kernel on `SIGKILL` or crash; never unlinked to avoid
+/// lockfile-inode races.
+struct DaemonLock {
+    _file: std::fs::File,
+}
+
+impl DaemonLock {
+    fn acquire(data_dir: &Path) -> anyhow::Result<Self> {
+        let lock_path = data_dir.join("daemon.lock");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("opening daemon lock {}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = writeln!(file, "pid={}", std::process::id());
+                let _ = file.flush();
+                Ok(Self { _file: file })
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let owner = std::fs::read_to_string(&lock_path)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "active process".to_owned());
+                bail!(
+                    "data directory {} is already owned by another running amphora daemon ({owner})",
+                    data_dir.display()
+                );
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                Err(err).with_context(|| format!("locking {}", lock_path.display()))
+            }
+        }
     }
 }
 
@@ -1674,6 +1097,7 @@ impl Statements for DatabaseStatements {
 
 struct DaemonContext {
     db: Arc<Database>,
+    pg_runtime: Option<PgRuntime>,
     pool: Arc<DbExecutorPool>,
     gate: Arc<SessionGate>,
     lifecycle: Arc<Lifecycle>,
@@ -1720,6 +1144,9 @@ fn current_core_idx() -> usize {
 }
 
 async fn handle_pg_connection(stream: TcpStream, ctx: Arc<DaemonContext>) {
+    let Some(pg_rt) = ctx.pg_runtime.as_ref() else {
+        return;
+    };
     let peer = stream.peer_addr().ok();
     let seed = match pg_seed() {
         Ok(s) => s,
@@ -1751,34 +1178,69 @@ async fn handle_pg_connection(stream: TcpStream, ctx: Arc<DaemonContext>) {
         time_zone: ctx.time_zone.clone(),
         mock_nonce: ctx.mock_nonce,
     };
-    let permit = ctx.gate.try_admit(current_core_idx(), Protocol::Pg);
-    let db = Arc::clone(&ctx.db);
-    let pool = Arc::clone(&ctx.pool);
+    let lifecycle_refused = ctx.lifecycle.check_admission().err();
+    let core_idx = current_core_idx();
+    let auth_done = Rc::new(Cell::new(false));
+    let auth_done_cb = Rc::clone(&auth_done);
+    let pg_db = Arc::clone(&pg_rt.db);
+    let pg_commits = pg_rt.commits.clone();
+    let pg_coalescer = pg_rt.coalescer.clone();
+    let pg_roles = Arc::clone(&ctx.pg_roles);
+    let gate = Arc::clone(&ctx.gate);
     let lifecycle = Arc::clone(&ctx.lifecycle);
     let metrics = Arc::clone(&ctx.metrics);
-    let deadline = ctx.deadline;
-    let mut session = PgSession::new(config, seed).with_database(Box::new(move |_startup| {
-        Ok(Box::new(DatabaseStatements::new(
-            db, pool, lifecycle, metrics, deadline,
-        )))
+    let budget = Arc::clone(&ctx.budget);
+    let time_zone = ctx.time_zone.clone();
+    let process_id = seed.process_id;
+
+    // Defer `SessionGate::try_admit` until authentication completes so unauthenticated TCP
+    // squatters occupy zero session slots and are reaped at `ctx.deadline`.
+    let mut session = PgSession::new(config, seed).with_database(Box::new(move |startup| {
+        auth_done_cb.set(true);
+        let permit = gate
+            .try_admit(core_idx, Protocol::Pg)
+            .map_err(|refused| refused.to_pg_error())?;
+        let executor = open_pg_executor(
+            PgExecutorContext {
+                database: &pg_db,
+                roles: &pg_roles,
+                time_zone: &time_zone,
+                budget,
+                commits: pg_commits,
+                coalescer: pg_coalescer,
+            },
+            startup,
+            process_id,
+        )?;
+        Ok(Box::new(ObservedStatements {
+            inner: executor,
+            lifecycle,
+            metrics,
+            active_guard: None,
+            started: None,
+            _permit: permit,
+        }))
     }));
-    let admitted = match &permit {
-        Ok(_) => true,
-        Err(refused) => {
-            session.refuse(refused.to_pg_error());
-            false
-        }
-    };
+    let pre_refused = lifecycle_refused.is_some();
+    if let Some(refused) = lifecycle_refused {
+        ctx.metrics
+            .connection_refused(RefusalReason::from_refused(&refused));
+        session.refuse(refused.to_pg_error());
+    }
     let ended = drive_pg_session(
         stream,
         session,
         &*ctx.pg_roles,
         &ctx.budget,
-        admitted,
+        PgSessionPolicy {
+            charge_frames: !pre_refused,
+            require_tls: pg_rt.require_tls,
+            auth_deadline: Some(ctx.deadline),
+            auth_done: Some(auth_done),
+        },
         tls_material,
     )
     .await;
-    drop(permit);
     log_ended(peer, ended);
 }
 
@@ -2235,10 +1697,14 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
             let Ok(material) = mtls.snapshot() else {
                 return;
             };
-            match AsyncMtlsStream::accept(tcp, &material).await {
-                Ok(tls) => AsyncStream::Mtls(Box::new(tls)),
-                Err(error) => {
+            match with_deadline(ctx.deadline, AsyncMtlsStream::accept(tcp, &material)).await {
+                Some(Ok(tls)) => AsyncStream::Mtls(Box::new(tls)),
+                Some(Err(error)) => {
                     tracing::info!(target: TARGET, event = "native_mtls_failed", error = %format!("{error:#}"));
+                    return;
+                }
+                None => {
+                    tracing::info!(target: TARGET, event = "native_mtls_timeout", "native mTLS handshake exceeded deadline");
                     return;
                 }
             }
@@ -2246,8 +1712,8 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
         None => AsyncStream::Tcp(tcp),
     };
     let mut kind = [0u8; 1];
-    match stream.read_exact(&mut kind).await {
-        Ok(true) => {}
+    match with_deadline(ctx.deadline, stream.read_exact(&mut kind)).await {
+        Some(Ok(true)) => {}
         _ => return,
     }
     // Challenge-response HMAC-SHA256 authentication matching `crate::serve`.
@@ -2255,12 +1721,15 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
     if getrandom::fill(&mut nonce).is_err() {
         return;
     }
-    if stream.write_all(&nonce).await.is_err() {
+    if !matches!(
+        with_deadline(ctx.deadline, stream.write_all(&nonce)).await,
+        Some(Ok(()))
+    ) {
         return;
     }
     let mut tag = [0u8; TAG];
-    match stream.read_exact(&mut tag).await {
-        Ok(true) => {}
+    match with_deadline(ctx.deadline, stream.read_exact(&mut tag)).await {
+        Some(Ok(true)) => {}
         _ => return,
     }
     let Ok(mut check) = keyed_hmac(ctx.peer_keys.secret_bytes()) else {
@@ -2305,8 +1774,8 @@ async fn handle_local_connection(local: LocalStream, ctx: Arc<DaemonContext>) {
     }
     let mut stream = AsyncStream::Local(local);
     let mut kind = [0u8; 1];
-    match stream.read_exact(&mut kind).await {
-        Ok(true) => {}
+    match with_deadline(ctx.deadline, stream.read_exact(&mut kind)).await {
+        Some(Ok(true)) => {}
         _ => return,
     }
     let permit = ctx.gate.try_admit(current_core_idx(), Protocol::Local);
@@ -2411,28 +1880,41 @@ impl Future for ReplicaDrainReady<'_> {
     }
 }
 
-/// Running unified thread-per-core Amphora daemon hosting PG wire, native `Q`/`C`/`R`/`H`,
-/// local `AF_UNIX` owner socket, and `/metrics` over one canonical [`Database`].
+/// Running unified thread-per-core Amphora daemon hosting PG wire (over `<data_dir>/postgres.db`
+/// via the real PostgreSQL 19 [`Executor`]), native `Q`/`C`/`R`/`H`, local `AF_UNIX` owner socket
+/// (over `<data_dir>/state.db`), and `/metrics` on one shared `hyper-rt` multi-shard runtime.
 pub struct Daemon {
     ctx: Arc<DaemonContext>,
     pg_serving: Option<Serving>,
     native_serving: Option<Serving>,
     metrics_serving: Option<Serving>,
     local_path: Option<PathBuf>,
+    pg_db_path: Option<PathBuf>,
     runtime: Option<Runtime>,
     peer_queues: Vec<Arc<PeerQueue>>,
     peer_threads: Vec<JoinHandle<()>>,
     relay_stop: Option<OneshotSender<()>>,
+    // Dropped LAST so storage files, sockets, and runtimes close before releasing `daemon.lock`.
+    _daemon_lock: DaemonLock,
 }
 
 impl Daemon {
-    /// Starts all enabled protocol listeners over one shared `hyper-rt` multi-shard runtime and
-    /// one canonical [`Database`].
+    /// Starts all enabled protocol listeners over one shared `hyper-rt` multi-shard runtime.
     pub fn start(spec: ServerSpec) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&spec.data_dir)
             .with_context(|| format!("creating data directory {}", spec.data_dir.display()))?;
+        let daemon_lock = DaemonLock::acquire(&spec.data_dir)?;
+        if let Some(pg_addr) = spec.pg_listen
+            && !pg_addr.ip().is_loopback()
+            && spec.pg_roles.is_none()
+        {
+            bail!(
+                "refusing to bind PostgreSQL listener on non-loopback address {pg_addr} without --roles credentials"
+            );
+        }
+
         let until = Instant::now()
-            .checked_add(spec.deadline)
+            .checked_add(spec.deadline.max(Duration::from_secs(10)))
             .unwrap_or_else(Instant::now);
         let state_db = spec.data_dir.join("state.db");
         let raft_log = spec.data_dir.join("raft.log");
@@ -2563,8 +2045,46 @@ impl Daemon {
             Arc::clone(&lifecycle),
             Arc::clone(&metrics),
         )?;
-        let session_limit = usize::try_from(gate.current_limit()).unwrap_or(128);
-        let tasks_per_shard = session_limit.saturating_mul(2).saturating_add(16);
+        let fd_bound = crate::descriptors::process()
+            .map_or(128, |d| d.bound())
+            .max(1);
+        let fd_half = fd_bound.checked_div(2).unwrap_or(1).max(1);
+        let session_limit = usize::try_from(gate.current_limit())
+            .unwrap_or(128)
+            .min(fd_half)
+            .max(1);
+        let per_core_limit = usize::try_from(gate.per_core_limit()).unwrap_or(16).max(1);
+        let tasks_per_shard = per_core_limit
+            .saturating_mul(2)
+            .saturating_add(16)
+            .min(fd_half.saturating_add(16));
+
+        let (pg_runtime, pg_db_path) = if spec.pg_listen.is_some() {
+            let path = spec.data_dir.join("postgres.db");
+            let path_str = path
+                .to_str()
+                .ok_or_else(|| anyhow!("non-UTF-8 postgres database path {}", path.display()))?;
+            let pg_db = Arc::new(
+                PgDatabase::open(path_str, Arc::new(StorageMemory(Arc::clone(&budget))))
+                    .with_context(|| format!("opening postgres database {}", path.display()))?,
+            );
+            let commits = Committer::new(session_limit);
+            let coalescer =
+                Coalescer::new(&pg_db, commits.clone(), Arc::clone(&budget), session_limit);
+            let require_tls = pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
+            (
+                Some(PgRuntime {
+                    db: pg_db,
+                    commits,
+                    coalescer,
+                    require_tls,
+                }),
+                Some(path),
+            )
+        } else {
+            (None, None)
+        };
+
         let rt_config = build_runtime_config(shard_count, tasks_per_shard)?;
         let runtime = Runtime::start(&rt_config)
             .map_err(|e| anyhow!("starting hyper-rt daemon runtime: {e}"))?;
@@ -2574,6 +2094,7 @@ impl Daemon {
         getrandom::fill(&mut mock_nonce).map_err(|e| anyhow!("mock nonce: {e}"))?;
         let ctx = Arc::new(DaemonContext {
             db: Arc::new(db),
+            pg_runtime,
             pool,
             gate,
             lifecycle: Arc::clone(&lifecycle),
@@ -2592,10 +2113,30 @@ impl Daemon {
             cut: AtomicBool::new(false),
         });
 
-        let conn_budget_cap = u64::from(ctx.gate.current_limit())
-            .saturating_mul(2)
-            .saturating_add(16);
+        let conn_budget_cap = u64::try_from(
+            session_limit
+                .saturating_mul(2)
+                .saturating_add(16)
+                .min(fd_half),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
         let backlog = u32::try_from(conn_budget_cap).unwrap_or(u32::MAX).max(16);
+
+        let fd_metrics = fd_bound.checked_div(8).unwrap_or(1).max(1);
+        let mem_metrics = usize::try_from(
+            budget
+                .room(Use::Sessions)
+                .unwrap_or(0)
+                .checked_div(u64::try_from(MAX_HTTP_HEADER_BYTES).unwrap_or(1).max(1))
+                .unwrap_or(1),
+        )
+        .unwrap_or(usize::MAX)
+        .max(1);
+        let metrics_conn_cap = u64::try_from(fd_metrics.min(mem_metrics))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let metrics_backlog = u32::try_from(metrics_conn_cap).unwrap_or(u32::MAX).max(16);
 
         let pg_serving = match spec.pg_listen {
             Some(addr) => {
@@ -2629,7 +2170,7 @@ impl Daemon {
 
         let metrics_serving = match spec.metrics_listen {
             Some(addr) => {
-                let conn_budget = ConnectionBudget::new(conn_budget_cap)
+                let conn_budget = ConnectionBudget::new(metrics_conn_cap)
                     .map_err(|e| anyhow!("metrics connection budget: {e}"))?;
                 let metrics_ctx = Arc::new(MetricsContext {
                     lifecycle: Arc::clone(&ctx.lifecycle),
@@ -2637,11 +2178,17 @@ impl Daemon {
                     budget: Arc::clone(&ctx.budget),
                     replica: ctx.db.replica(),
                 });
-                let serving =
-                    hyper_rt::tcp::serve(&runtime, addr, backlog, conn_budget, move |stream| {
-                        serve_http_connection(stream, Arc::clone(&metrics_ctx))
-                    })
-                    .map_err(|e| anyhow!("binding metrics listener on {addr}: {e}"))?;
+                let metrics_deadline = ctx.deadline;
+                let serving = hyper_rt::tcp::serve(
+                    &runtime,
+                    addr,
+                    metrics_backlog,
+                    conn_budget,
+                    move |stream| {
+                        serve_http_connection(stream, Arc::clone(&metrics_ctx), metrics_deadline)
+                    },
+                )
+                .map_err(|e| anyhow!("binding metrics listener on {addr}: {e}"))?;
                 Some(serving)
             }
             None => None,
@@ -2760,8 +2307,10 @@ impl Daemon {
                             if relay_ctx.cut.load(Ordering::Relaxed) {
                                 continue;
                             }
-                            if let Some(q) = routes.get(&(record.to, record.route)) {
-                                let _ = q.try_push(record.bytes, peer_limit);
+                            if let Some(q) = routes.get(&(record.to, record.route))
+                                && !q.try_push(record.bytes, peer_limit)
+                            {
+                                relay_ctx.metrics.peer_record_shed();
                             }
                         }
                     }
@@ -2799,10 +2348,12 @@ impl Daemon {
             native_serving,
             metrics_serving,
             local_path,
+            pg_db_path,
             runtime: Some(runtime),
             peer_queues,
             peer_threads,
             relay_stop,
+            _daemon_lock: daemon_lock,
         })
     }
 
@@ -2824,6 +2375,11 @@ impl Daemon {
     #[must_use]
     pub fn local_path(&self) -> Option<&Path> {
         self.local_path.as_deref()
+    }
+
+    #[must_use]
+    pub fn pg_database_path(&self) -> Option<&Path> {
+        self.pg_db_path.as_deref()
     }
 
     #[must_use]
@@ -3233,6 +2789,19 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         (None, None) => {}
         _ => bail!("--cert and --key must be given together"),
     }
+    if let Some(mode) = flag_value(rest, "--tls-mode")? {
+        spec.pg_tls_mode = match mode {
+            "required" | "require" => {
+                ensure!(
+                    spec.tls.is_some(),
+                    "--tls-mode required requires --cert and --key"
+                );
+                PgTlsMode::Require
+            }
+            "optional" | "prefer" => PgTlsMode::Optional,
+            other => bail!("unknown --tls-mode {other:?}: expected required or optional"),
+        };
+    }
 
     let daemon = Daemon::start(spec)?;
     let mut parts = Vec::new();
@@ -3295,57 +2864,248 @@ fn format_table_text(table: &Table) -> String {
     out
 }
 
+/// Parses SQLite statements using the canonical `amphora_engine_parser` AST (zero string-splitting
+/// heuristics) and returns `(statements, all_read_only)`.
 #[cfg(feature = "cli")]
-fn run_embedded_postgres_sql(
-    target: &str,
-    path: &Path,
-    sql: &str,
-    deadline: Duration,
-) -> anyhow::Result<String> {
-    let until = Instant::now()
-        .checked_add(deadline)
-        .unwrap_or_else(Instant::now);
-    let db = if target == ":memory:" {
-        Database::in_memory(until).map_err(|e| anyhow!("{e:?}"))?
-    } else {
-        Database::open(path, until).map_err(|e| anyhow!("opening {}: {e:?}", path.display()))?
-    };
-    let stmts: Vec<Statement> = split_sql_statements(sql)
-        .into_iter()
-        .map(|s| Statement {
-            sql: s,
-            params: Vec::new(),
-        })
-        .collect();
-    match execute_pg_statements(&db, stmts, deadline) {
-        PgExecOutcome::Done { tables } => {
-            let mut out = String::new();
-            for table in &tables {
-                if !table.columns.is_empty() {
-                    let names: Vec<&str> = table.columns.iter().map(|(n, _)| n.as_str()).collect();
-                    out.push_str(&names.join("\t"));
-                    out.push('\n');
-                }
-                for row in &table.rows {
-                    let cells: Vec<String> = row
-                        .iter()
-                        .map(|v| {
-                            format_pg_text_value(v)
-                                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                                .unwrap_or_else(|| "NULL".to_owned())
-                        })
-                        .collect();
-                    out.push_str(&cells.join("\t"));
-                    out.push('\n');
-                }
-                if table.columns.is_empty() && !table.tag.is_empty() {
-                    out.push_str(&table.tag);
-                    out.push('\n');
-                }
+fn parse_sqlite_statements(sql: &str) -> anyhow::Result<(Vec<Statement>, bool)> {
+    use amphora_engine_parser::ast::{Cmd, Stmt};
+    use amphora_engine_parser::parser::Parser;
+
+    let mut remaining = sql;
+    let mut statements = Vec::new();
+    let mut all_read = true;
+    while !remaining.trim().is_empty() {
+        let mut parser = Parser::new(remaining.as_bytes());
+        let cmd = parser
+            .next_cmd()
+            .map_err(|e| anyhow!("SQL parse error: {e}"))?;
+        let offset = parser.offset();
+        let Some(cmd) = cmd else {
+            break;
+        };
+        let chunk = remaining
+            .as_bytes()
+            .get(..offset)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .map(str::trim)
+            .unwrap_or_default();
+        if !chunk.is_empty() {
+            let is_read = matches!(
+                cmd,
+                Cmd::Stmt(Stmt::Select(_)) | Cmd::Explain(_) | Cmd::ExplainQueryPlan { .. }
+            );
+            if !is_read {
+                all_read = false;
             }
-            Ok(out)
+            statements.push(Statement {
+                sql: chunk.to_owned(),
+                params: Vec::new(),
+            });
         }
-        PgExecOutcome::Error { error, .. } => bail!("{}", error.message),
+        if offset == 0 {
+            break;
+        }
+        remaining = remaining.get(offset..).unwrap_or_default();
+    }
+    let read_only = !statements.is_empty() && all_read;
+    Ok((statements, read_only))
+}
+
+#[cfg(feature = "cli")]
+fn read_pg_cstr(body: &[u8], pos: &mut usize) -> anyhow::Result<String> {
+    let tail = body
+        .get(*pos..)
+        .ok_or_else(|| anyhow!("truncated PostgreSQL wire string"))?;
+    let nul = tail
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| anyhow!("unterminated PostgreSQL wire string"))?;
+    let text = std::str::from_utf8(tail.get(..nul).unwrap_or_default())
+        .map_err(|_| anyhow!("invalid UTF-8 in PostgreSQL wire string"))?
+        .to_owned();
+    *pos = pos
+        .checked_add(nul)
+        .and_then(|p| p.checked_add(1))
+        .ok_or_else(|| anyhow!("PostgreSQL wire offset overflow"))?;
+    Ok(text)
+}
+
+/// Decodes PostgreSQL 19 backend wire messages produced by [`Executor::simple_query`] into
+/// tab-separated text (or returns an `Err` carrying the exact PostgreSQL SQLSTATE and message).
+#[cfg(feature = "cli")]
+fn decode_pg_wire_text(bytes: &[u8]) -> anyhow::Result<String> {
+    let mut out = String::new();
+    let mut pos = 0usize;
+    let mut had_row_desc = false;
+    while let Some(&tag) = bytes.get(pos) {
+        let len_end = pos
+            .checked_add(5)
+            .ok_or_else(|| anyhow!("PG frame offset overflow"))?;
+        let len_bytes: [u8; 4] = bytes
+            .get(pos.saturating_add(1)..len_end)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| anyhow!("truncated PG wire frame header"))?;
+        let frame_len = usize::try_from(u32::from_be_bytes(len_bytes))
+            .map_err(|_| anyhow!("PG frame length overflow"))?;
+        ensure!(frame_len >= 4, "invalid PG wire frame length {frame_len}");
+        let body_len = frame_len
+            .checked_sub(4)
+            .ok_or_else(|| anyhow!("invalid PG wire frame length"))?;
+        let body_end = len_end
+            .checked_add(body_len)
+            .ok_or_else(|| anyhow!("PG frame body overflow"))?;
+        let body = bytes
+            .get(len_end..body_end)
+            .ok_or_else(|| anyhow!("truncated PG wire frame body"))?;
+        pos = body_end;
+
+        match tag {
+            b'T' => {
+                let count_bytes: [u8; 2] = body
+                    .get(..2)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| anyhow!("truncated PG RowDescription"))?;
+                let count = usize::try_from(i16::from_be_bytes(count_bytes))
+                    .map_err(|_| anyhow!("negative PG column count"))?;
+                let mut fpos = 2usize;
+                let mut cols = Vec::with_capacity(count);
+                for _ in 0..count {
+                    cols.push(read_pg_cstr(body, &mut fpos)?);
+                    // Skip fixed 18-byte field metadata: table_oid(4), attnum(2), type_oid(4),
+                    // typlen(2), typmod(4), format(2).
+                    fpos = fpos
+                        .checked_add(18)
+                        .ok_or_else(|| anyhow!("PG RowDescription offset overflow"))?;
+                    ensure!(fpos <= body.len(), "truncated PG RowDescription field");
+                }
+                if !cols.is_empty() {
+                    out.push_str(&cols.join("\t"));
+                    out.push('\n');
+                }
+                had_row_desc = true;
+            }
+            b'D' => {
+                let count_bytes: [u8; 2] = body
+                    .get(..2)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| anyhow!("truncated PG DataRow"))?;
+                let count = usize::try_from(i16::from_be_bytes(count_bytes))
+                    .map_err(|_| anyhow!("negative PG DataRow field count"))?;
+                let mut fpos = 2usize;
+                let mut cells = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let flen_end = fpos
+                        .checked_add(4)
+                        .ok_or_else(|| anyhow!("PG DataRow offset overflow"))?;
+                    let flen_bytes: [u8; 4] = body
+                        .get(fpos..flen_end)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| anyhow!("truncated PG DataRow length"))?;
+                    let flen = i32::from_be_bytes(flen_bytes);
+                    fpos = flen_end;
+                    if flen < 0 {
+                        cells.push("NULL".to_owned());
+                    } else {
+                        let n = usize::try_from(flen)
+                            .map_err(|_| anyhow!("invalid PG DataRow field length"))?;
+                        let val_end = fpos
+                            .checked_add(n)
+                            .ok_or_else(|| anyhow!("PG DataRow value overflow"))?;
+                        let raw = body
+                            .get(fpos..val_end)
+                            .ok_or_else(|| anyhow!("truncated PG DataRow value"))?;
+                        cells.push(String::from_utf8_lossy(raw).into_owned());
+                        fpos = val_end;
+                    }
+                }
+                out.push_str(&cells.join("\t"));
+                out.push('\n');
+            }
+            b'C' => {
+                let mut cpos = 0usize;
+                let cmd_tag = read_pg_cstr(body, &mut cpos)?;
+                if !had_row_desc && !cmd_tag.is_empty() {
+                    out.push_str(&cmd_tag);
+                    out.push('\n');
+                }
+                had_row_desc = false;
+            }
+            b'E' => {
+                let mut epos = 0usize;
+                let mut sqlstate = String::new();
+                let mut message = String::new();
+                while let Some(&code) = body.get(epos) {
+                    epos = epos.saturating_add(1);
+                    if code == 0 {
+                        break;
+                    }
+                    let val = read_pg_cstr(body, &mut epos)?;
+                    match code {
+                        b'C' => sqlstate = val,
+                        b'M' => message = val,
+                        _ => {}
+                    }
+                }
+                if sqlstate.is_empty() {
+                    bail!("{message}");
+                }
+                bail!("ERROR ({sqlstate}): {message}");
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "cli")]
+struct EmbeddedPgShell {
+    _db: PgDatabase,
+    executor: Executor,
+}
+
+#[cfg(feature = "cli")]
+impl EmbeddedPgShell {
+    fn open(target: &str) -> anyhow::Result<Self> {
+        let target_path = Path::new(target);
+        let db_path = if target == ":memory:" {
+            PathBuf::from(":memory:")
+        } else if target_path.is_dir() {
+            target_path.join("postgres.db")
+        } else {
+            target_path.to_path_buf()
+        };
+        let path_str = db_path
+            .to_str()
+            .ok_or_else(|| anyhow!("non-UTF-8 postgres database path {}", db_path.display()))?;
+        let budget = crate::memory::process();
+        let db = PgDatabase::open(path_str, Arc::new(StorageMemory(budget)))
+            .with_context(|| format!("opening postgres database {}", db_path.display()))?;
+        let time_zone = std::env::var("TZ").unwrap_or_else(|_| "UTC".to_owned());
+        let executor = db
+            .session(
+                SessionRole {
+                    name: DEFAULT_PG_USER,
+                    superuser: true,
+                },
+                &time_zone,
+                1,
+            )
+            .map_err(|e| {
+                anyhow!(
+                    "opening postgres session ({}): {}",
+                    e.code.code(),
+                    e.message
+                )
+            })?;
+        Ok(Self { _db: db, executor })
+    }
+
+    fn execute(&mut self, sql: &str) -> anyhow::Result<String> {
+        let mut wire_out = Vec::new();
+        self.executor
+            .simple_query(sql, &mut wire_out)
+            .map_err(|e| anyhow!("postgres execution ({}): {}", e.code.code(), e.message))?;
+        decode_pg_wire_text(&wire_out)
     }
 }
 
@@ -3390,8 +3150,12 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
         }
     }
 
+    let default_target = match dialect {
+        SqlDialect::Sqlite => "./amphora-data/state.db",
+        SqlDialect::Postgres => "./amphora-data/postgres.db",
+    };
     let (target, query) = match (positional.as_slice(), explicit_query) {
-        ([], q) => ("./amphora-data/state.db", q),
+        ([], q) => (default_target, q),
         ([t], q) => (*t, q),
         ([t, q], None) => (*t, Some((*q).to_owned())),
         _ => bail!("usage: amphora sql [TARGET] [--dialect sqlite|postgres] [QUERY]"),
@@ -3402,9 +3166,51 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
         .checked_add(deadline)
         .unwrap_or_else(Instant::now);
 
+    if dialect == SqlDialect::Postgres {
+        ensure!(
+            target.parse::<SocketAddr>().is_err(),
+            "remote TCP targets speak Amphora native SQLite protocol; pass a local postgres.db path or connect with a PostgreSQL client"
+        );
+        let mut pg_shell = EmbeddedPgShell::open(target)?;
+        if let Some(q) = query {
+            return pg_shell.execute(&q);
+        }
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout().lock();
+        let mut buffer = String::new();
+        for line in std::io::BufRead::lines(stdin.lock()) {
+            let line = line?;
+            let trimmed = line.trim();
+            if buffer.is_empty() && matches!(trimmed, ".quit" | ".exit" | "\\q") {
+                break;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            buffer.push_str(trimmed);
+            buffer.push(' ');
+            if trimmed.ends_with(';') || !trimmed.contains(' ') {
+                let reply = pg_shell.execute(&buffer)?;
+                buffer.clear();
+                stdout.write_all(reply.as_bytes())?;
+                stdout.flush()?;
+            }
+        }
+        if !buffer.trim().is_empty() {
+            let reply = pg_shell.execute(&buffer)?;
+            stdout.write_all(reply.as_bytes())?;
+            stdout.flush()?;
+        }
+        return Ok(String::new());
+    }
+
     let run_one = |sql: &str| -> anyhow::Result<String> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let (stmts, all_read) = parse_sqlite_statements(trimmed)?;
+        if stmts.is_empty() {
             return Ok(String::new());
         }
         // 1. Remote TCP host:port target (`serve::SqlClient`).
@@ -3422,22 +3228,14 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
             };
             let mut client =
                 serve::SqlClient::connect(&addr.to_string(), &Keys::plain(secret), deadline)?;
-            let stmts: Vec<Statement> = split_sql_statements(trimmed)
-                .into_iter()
-                .map(|s| Statement {
-                    sql: s,
-                    params: Vec::new(),
-                })
-                .collect();
-            let tables =
-                if stmts.len() == 1 && stmts.first().is_some_and(|s| is_read_only_sql(&s.sql)) {
-                    match stmts.into_iter().next() {
-                        Some(s) => vec![client.read(s)?],
-                        None => Vec::new(),
-                    }
-                } else {
-                    client.write(stmts)?
-                };
+            let tables = if stmts.len() == 1 && all_read {
+                match stmts.into_iter().next() {
+                    Some(s) => vec![client.read(s)?],
+                    None => Vec::new(),
+                }
+            } else {
+                client.write(stmts)?
+            };
             let mut text = String::new();
             for t in &tables {
                 text.push_str(&format_table_text(t));
@@ -3457,22 +3255,14 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
         if let Some(sock) = candidate_sock
             && let Ok(mut client) = LocalOwnerClient::connect(&sock, deadline)
         {
-            let stmts: Vec<Statement> = split_sql_statements(trimmed)
-                .into_iter()
-                .map(|s| Statement {
-                    sql: s,
-                    params: Vec::new(),
-                })
-                .collect();
-            let tables =
-                if stmts.len() == 1 && stmts.first().is_some_and(|s| is_read_only_sql(&s.sql)) {
-                    match stmts.into_iter().next() {
-                        Some(s) => vec![client.read(s)?],
-                        None => Vec::new(),
-                    }
-                } else {
-                    client.write(stmts)?
-                };
+            let tables = if stmts.len() == 1 && all_read {
+                match stmts.into_iter().next() {
+                    Some(s) => vec![client.read(s)?],
+                    None => Vec::new(),
+                }
+            } else {
+                client.write(stmts)?
+            };
             let mut text = String::new();
             for t in &tables {
                 text.push_str(&format_table_text(t));
@@ -3480,45 +3270,32 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
             return Ok(text);
         }
 
-        // 3. Embedded library mode (0 daemon threads!).
+        // 3. Embedded SQLite library mode (0 daemon threads!).
         let db_path = if target_path.is_dir() {
             target_path.join("state.db")
         } else {
             target_path.to_path_buf()
         };
-        match dialect {
-            SqlDialect::Postgres => run_embedded_postgres_sql(target, &db_path, trimmed, deadline),
-            SqlDialect::Sqlite => {
-                let db = if target == ":memory:" {
-                    Database::in_memory(until).map_err(|e| anyhow!("{e:?}"))?
-                } else {
-                    Database::open(&db_path, until)
-                        .map_err(|e| anyhow!("opening {}: {e:?}", db_path.display()))?
-                };
-                let stmts: Vec<Statement> = split_sql_statements(trimmed)
-                    .into_iter()
-                    .map(|s| Statement {
-                        sql: s,
-                        params: Vec::new(),
-                    })
-                    .collect();
-                let all_read = !stmts.is_empty() && stmts.iter().all(|s| is_read_only_sql(&s.sql));
-                let tables = if all_read {
-                    db.query_local(until, move |c| run_native_sql_tables(c, stmts))
-                        .map_err(|e| anyhow!("{e:?}"))?
-                } else {
-                    db.call(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
-                        run_native_sql_tables(c, stmts)
-                    })
-                    .map_err(|e| anyhow!("{e:?}"))?
-                };
-                let mut text = String::new();
-                for t in &tables {
-                    text.push_str(&format_table_text(t));
-                }
-                Ok(text)
-            }
+        let db = if target == ":memory:" {
+            Database::in_memory(until).map_err(|e| anyhow!("{e:?}"))?
+        } else {
+            Database::open(&db_path, until)
+                .map_err(|e| anyhow!("opening {}: {e:?}", db_path.display()))?
+        };
+        let tables = if all_read {
+            db.query_local(until, move |c| run_native_sql_tables(c, stmts))
+                .map_err(|e| anyhow!("{e:?}"))?
+        } else {
+            db.call(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
+                run_native_sql_tables(c, stmts)
+            })
+            .map_err(|e| anyhow!("{e:?}"))?
+        };
+        let mut text = String::new();
+        for t in &tables {
+            text.push_str(&format_table_text(t));
         }
+        Ok(text)
     };
 
     if let Some(q) = query {
@@ -3640,6 +3417,13 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
         bail!("usage: amphora backup DB ARCHIVE_DIR");
     };
     let db_path = Path::new(db_arg);
+    let versioned_dir = PathBuf::from(format!("{}-versioned", db_path.display()));
+    ensure!(
+        !versioned_dir.is_dir(),
+        "{} uses versioned PostgreSQL storage ({}); amphora backup archives WAL-backed SQLite databases such as state.db",
+        db_path.display(),
+        versioned_dir.display()
+    );
     let archive_path = Path::new(archive_arg);
     let until = Instant::now()
         .checked_add(Duration::from_secs(60))
@@ -3653,6 +3437,19 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     );
     let mut db = crate::db::Db::open(db_path)?;
     db.back_up(Arc::clone(&hooks));
+    if db.log_end().1 == 0 {
+        // An already-checkpointed database has zero WAL frames; rewriting the same `user_version`
+        // creates a single non-destructive WAL commit so the shipper anchors a restorable second.
+        let mut user_version: i64 = 0;
+        db.query("PRAGMA user_version", [], |r| {
+            user_version = r.get::<i64>(0).map_err(|e| anyhow!("{e}"))?;
+            Ok(false)
+        })?;
+        amphora_api::sql::Session::execute_batch(
+            &db,
+            &format!("PRAGMA user_version = {user_version};"),
+        )?;
+    }
     let mut shipper =
         crate::backup::Shipper::open("amphora", Arc::clone(&hooks), &blobs, &db, until)?;
     shipper.ship(&db, &blobs, until)?;
@@ -3660,6 +3457,15 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     let mut copy = shipper.begin_base(&db, &blobs, &budget, object_max)?;
     while shipper.copy_base(&db, &blobs, &mut copy, until)? {}
     shipper.end_base(&db, &blobs, copy, until)?;
+    // Deterministically seal the active point-in-time second in the archive without sleeping on
+    // the wall clock: once this standalone backup finishes, no further commits can land in this
+    // second before the archive's `ThroughKey` closes it.
+    let latest = hooks.marks.latest()?;
+    if latest > 0 {
+        let seal_ns = crate::backup::second_of(latest).saturating_mul(crate::backup::SECOND_NS);
+        hooks.marks.observe(seal_ns)?;
+        shipper.ship(&db, &blobs, until)?;
+    }
     let second = crate::backup::newest_second(&blobs, "amphora", until)?
         .ok_or_else(|| anyhow!("backup archive produced no restorable second"))?;
     Ok(format!(

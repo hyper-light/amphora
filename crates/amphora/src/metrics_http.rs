@@ -1,18 +1,21 @@
 //! Lock-free built-in observability endpoint (`docs/CONCURRENCY_DESIGN_PT2.md` Item 11.2;
 //! `CLAUDE.md §10`).
 //!
-//! Serves `/metrics` (Prometheus / OpenMetrics text exposition in base units `_total`, `_seconds`,
-//! `_bytes` with strictly bounded low-cardinality labels), `/healthz` (`200 OK` pure process
-//! liveness), and `/readyz` (`200 OK` when accepting traffic, `503 Service Unavailable` when
-//! starting, draining, fenced, or stopped).
+//! Serves `/metrics` (Prometheus text exposition format version 0.0.4 in base units `_total`,
+//! `_seconds`, `_bytes` with strictly bounded low-cardinality labels), `/healthz` (`200 OK` pure
+//! process liveness), and `/readyz` (`200 OK` when accepting traffic, `503 Service Unavailable`
+//! when starting, draining, fenced, or stopped).
 //!
 //! Every counter and gauge is read straight from `AtomicU64`s with zero locks on the commit path.
 
 use std::fmt::Write as _;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
+use hyper_rt::futures::sleep;
 use hyper_rt::tcp::TcpStream;
 
 use crate::lifecycle::{Lifecycle, Refused};
@@ -107,6 +110,7 @@ pub struct DaemonMetrics {
     queries_ok: [AtomicU64; 3],
     queries_err: [AtomicU64; 3],
     query_duration_ns: [AtomicU64; 3],
+    peer_records_shed: AtomicU64,
     scrapes: AtomicU64,
 }
 
@@ -165,6 +169,10 @@ impl DaemonMetrics {
         }
     }
 
+    pub fn peer_record_shed(&self) {
+        self.peer_records_shed.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_scrape(&self) {
         self.scrapes.fetch_add(1, Ordering::Relaxed);
     }
@@ -196,6 +204,10 @@ pub fn parse_http_request(buf: &[u8]) -> HttpParse {
     let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         if buf.len() == MAX_HTTP_HEADER_BYTES {
             return HttpParse::HeadersTooLarge;
+        }
+        // RFC 9112 §2.2 requires CRLF line endings; reject bare LF terminators immediately.
+        if buf.windows(2).any(|w| w == b"\n\n") {
+            return HttpParse::BadRequest;
         }
         return HttpParse::Incomplete;
     };
@@ -312,7 +324,7 @@ pub fn handle_http_request(method: &str, path: &str, ctx: &MetricsContext) -> Ht
     }
 }
 
-/// Renders Prometheus / OpenMetrics text exposition directly from lock-free atomics.
+/// Renders Prometheus text exposition (version 0.0.4) directly from lock-free atomics.
 #[must_use]
 pub fn render_metrics(ctx: &MetricsContext) -> String {
     let mut out = String::with_capacity(2048);
@@ -505,6 +517,17 @@ pub fn render_metrics(ctx: &MetricsContext) -> String {
 
     let _ = writeln!(
         out,
+        "# HELP amphora_daemon_peer_records_shed_total Total outbound Raft peer records shed when a peer queue reached its learned bound."
+    );
+    let _ = writeln!(out, "# TYPE amphora_daemon_peer_records_shed_total counter");
+    let _ = writeln!(
+        out,
+        "amphora_daemon_peer_records_shed_total {}",
+        m.peer_records_shed.load(Ordering::Relaxed)
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP amphora_daemon_metrics_scrapes_total Total /metrics scrapes served."
     );
     let _ = writeln!(out, "# TYPE amphora_daemon_metrics_scrapes_total counter");
@@ -569,11 +592,27 @@ pub fn render_metrics(ctx: &MetricsContext) -> String {
     out
 }
 
-/// Serves one HTTP/1.1 observability connection directly on a `hyper-rt` shard.
-pub async fn serve_http_connection(stream: TcpStream, ctx: Arc<MetricsContext>) {
+fn duration_nanos(span: Duration) -> u64 {
+    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Serves one HTTP/1.1 observability connection directly on a `hyper-rt` shard with a bounded
+/// total request-head read deadline (`read_deadline`) and process descriptor accounting.
+pub async fn serve_http_connection(
+    stream: TcpStream,
+    ctx: Arc<MetricsContext>,
+    read_deadline: Duration,
+) {
+    let Ok(_fd_charge) =
+        crate::descriptors::process().and_then(|d| d.take("metrics connection", 1))
+    else {
+        ctx.metrics.connection_refused(RefusalReason::Full);
+        return;
+    };
     ctx.metrics.connection_accepted(Protocol::Metrics);
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
+    let mut deadline = std::pin::pin!(sleep(duration_nanos(read_deadline)));
     let response = loop {
         match parse_http_request(&buf) {
             HttpParse::Incomplete => {
@@ -589,10 +628,22 @@ pub async fn serve_http_connection(stream: TcpStream, ctx: Arc<MetricsContext>) 
                 }
                 let take = remaining.min(chunk.len());
                 let slice = chunk.get_mut(..take).unwrap_or_default();
-                match stream.read(slice).await {
-                    Ok(0) => return,
-                    Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or_default()),
-                    Err(_) => return,
+                let read_result = {
+                    let mut read_fut = std::pin::pin!(stream.read(slice));
+                    std::future::poll_fn(|cx| {
+                        if let Poll::Ready(res) = read_fut.as_mut().poll(cx) {
+                            return Poll::Ready(Some(res));
+                        }
+                        if deadline.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(None);
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                };
+                match read_result {
+                    Some(Ok(0)) | Some(Err(_)) | None => return,
+                    Some(Ok(n)) => buf.extend_from_slice(chunk.get(..n).unwrap_or_default()),
                 }
             }
             HttpParse::Request { method, path } => {
@@ -619,7 +670,18 @@ pub async fn serve_http_connection(stream: TcpStream, ctx: Arc<MetricsContext>) 
         }
     };
     let encoded = response.encode();
-    let _ = stream.write_all(&encoded).await;
+    let mut write_fut = std::pin::pin!(stream.write_all(&encoded));
+    let mut write_deadline = std::pin::pin!(sleep(duration_nanos(read_deadline)));
+    let _ = std::future::poll_fn(|cx| {
+        if let Poll::Ready(res) = write_fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(res));
+        }
+        if write_deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -676,7 +738,20 @@ mod tests {
             }
         );
         assert_eq!(parse_http_request(b"BROKEN\r\n\r\n"), HttpParse::BadRequest);
+        assert_eq!(
+            parse_http_request(b"GET /metrics HTTP/1.1\n\n"),
+            HttpParse::BadRequest
+        );
         let huge = vec![b'A'; MAX_HTTP_HEADER_BYTES + 1];
         assert_eq!(parse_http_request(&huge), HttpParse::HeadersTooLarge);
+    }
+
+    #[test]
+    fn metrics_expose_peer_records_shed_counter() {
+        let ctx = test_ctx();
+        ctx.metrics.peer_record_shed();
+        ctx.metrics.peer_record_shed();
+        let body = render_metrics(&ctx);
+        assert!(body.contains("amphora_daemon_peer_records_shed_total 2\n"));
     }
 }

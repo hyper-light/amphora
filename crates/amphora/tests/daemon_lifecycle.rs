@@ -29,7 +29,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use amphora::daemon::{
-    ClusterMode, CoreIngress, Daemon, LocalEndpoint, LocalOwnerClient, ServerSpec, TlsPaths,
+    ClusterMode, CoreIngress, Daemon, LocalEndpoint, LocalOwnerClient, PgTlsMode, ServerSpec,
+    TlsPaths,
 };
 use amphora::database::{AnswerMax, Database};
 use amphora::lifecycle::{LifecycleState, Refused};
@@ -69,6 +70,7 @@ fn base_spec(data_dir: &Path) -> ServerSpec {
         metrics_listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         cluster: ClusterMode::SingleVoterLocal,
         tls: None,
+        pg_tls_mode: PgTlsMode::Require,
         pg_roles: Some(pg_roles()),
         session_budget_override: None,
         cluster_secret: Some(secret_bytes()),
@@ -545,8 +547,10 @@ fn s11_1_1_simultaneous_multi_protocol_convergence() {
     let native_addr = daemon.native_addr().unwrap();
     let local_path = daemon.local_path().unwrap().to_path_buf();
 
-    let mut pg = PgClient::connect_plain(pg_addr);
-    pg.log_in();
+    let mut pg1 = PgClient::connect_plain(pg_addr);
+    pg1.log_in();
+    let mut pg2 = PgClient::connect_plain(pg_addr);
+    pg2.log_in();
     let keys = Keys::plain(secret_bytes());
     let mut native_sql =
         SqlClient::connect(&native_addr.to_string(), &keys, Duration::from_secs(10)).unwrap();
@@ -555,14 +559,16 @@ fn s11_1_1_simultaneous_multi_protocol_convergence() {
             .unwrap();
     let mut local = LocalOwnerClient::connect(&local_path, Duration::from_secs(10)).unwrap();
 
-    // 1. Create table and insert via PG wire; verify immediate RYW on native Q & local owner.
-    let created = pg.query("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT, src TEXT)");
+    // 1. PostgreSQL 19 real-executor convergence on `<data_dir>/postgres.db` across simultaneous
+    // PG wire clients (simple query + extended protocol `$1, $2` + concurrent writes).
+    let created =
+        pg1.query("CREATE TABLE pg_items (id int not null, val text not null, src text not null)");
+    assert!(created.iter().all(|(tag, _)| *tag != b'E'), "{created:?}");
     assert_eq!(created.last().unwrap().0, b'Z');
-    pg.query("INSERT INTO items (id, val, src) VALUES (1, 'pg-1', 'pg')");
+    pg1.query("INSERT INTO pg_items (id, val, src) VALUES (1, 'pg-1', 'pg')");
 
-    // Extended query protocol ($1, $2) via PG wire.
     let mut parse = vec![0];
-    parse.extend_from_slice(b"INSERT INTO items (id, val, src) VALUES ($1, $2, 'pg-ext')\0");
+    parse.extend_from_slice(b"INSERT INTO pg_items (id, val, src) VALUES ($1, $2, 'pg-ext')\0");
     parse.extend_from_slice(&[0, 0]);
     let mut bind = vec![0, 0, 0, 0];
     bind.extend_from_slice(&2u16.to_be_bytes());
@@ -575,9 +581,9 @@ fn s11_1_1_simultaneous_multi_protocol_convergence() {
     ext.extend(pg_frontend(b'B', &bind));
     ext.extend(pg_frontend(b'E', &[0, 0, 0, 0, 0]));
     ext.extend(pg_frontend(b'S', b""));
-    pg.send(&ext);
+    pg1.send(&ext);
     loop {
-        let (tag, body) = pg.recv().unwrap();
+        let (tag, body) = pg1.recv().unwrap();
         assert_ne!(
             tag,
             b'E',
@@ -589,6 +595,37 @@ fn s11_1_1_simultaneous_multi_protocol_convergence() {
         }
     }
 
+    let (_, pg_seen) = pg2.query_rows("SELECT id, val, src FROM pg_items ORDER BY id");
+    assert_eq!(
+        pg_seen,
+        vec![
+            vec![Some("1".into()), Some("pg-1".into()), Some("pg".into())],
+            vec![Some("2".into()), Some("pg-2".into()), Some("pg-ext".into()),],
+        ]
+    );
+
+    // 2. Native `Q`, native `C`, `LocalOwnerClient`, and `Records` convergence on `<data_dir>/state.db`
+    // running simultaneously inside the exact same daemon and `hyper-rt` runtime.
+    native_sql
+        .write(vec![
+            st(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT, src TEXT)",
+                vec![],
+            ),
+            st(
+                "INSERT INTO items (id, val, src) VALUES (?1, ?2, 'native')",
+                vec![Value::Integer(1), Value::Text("native-1".into())],
+            ),
+        ])
+        .unwrap();
+
+    local
+        .write(vec![st(
+            "INSERT INTO items (id, val, src) VALUES (2, 'local-2', 'local')",
+            vec![],
+        )])
+        .unwrap();
+
     let seen_by_native = native_sql
         .read(st("SELECT id, val, src FROM items ORDER BY id", vec![]))
         .unwrap();
@@ -597,59 +634,19 @@ fn s11_1_1_simultaneous_multi_protocol_convergence() {
         vec![
             vec![
                 Value::Integer(1),
-                Value::Text("pg-1".into()),
-                Value::Text("pg".into()),
+                Value::Text("native-1".into()),
+                Value::Text("native".into()),
             ],
             vec![
                 Value::Integer(2),
-                Value::Text("pg-2".into()),
-                Value::Text("pg-ext".into()),
+                Value::Text("local-2".into()),
+                Value::Text("local".into()),
             ],
         ]
     );
-
-    // 2. Update row 1 and insert row 3 via native Q; verify immediate RYW on PG wire.
-    native_sql
-        .write(vec![
-            st(
-                "UPDATE items SET val = ?1, src = 'native' WHERE id = ?2",
-                vec![Value::Text("native-updated-1".into()), Value::Integer(1)],
-            ),
-            st(
-                "INSERT INTO items (id, val, src) VALUES (?1, ?2, 'native')",
-                vec![Value::Integer(3), Value::Text("native-3".into())],
-            ),
-        ])
-        .unwrap();
-
-    let (_, pg_rows) = pg.query_rows("SELECT id, val, src FROM items ORDER BY id");
-    assert_eq!(
-        pg_rows,
-        vec![
-            vec![
-                Some("1".into()),
-                Some("native-updated-1".into()),
-                Some("native".into()),
-            ],
-            vec![Some("2".into()), Some("pg-2".into()), Some("pg-ext".into()),],
-            vec![
-                Some("3".into()),
-                Some("native-3".into()),
-                Some("native".into()),
-            ],
-        ]
-    );
-
-    // 3. Write row 4 via hyper_rt::local owner socket & write a Records entry; verify convergence.
-    local
-        .write(vec![st(
-            "INSERT INTO items (id, val, src) VALUES (4, 'local-4', 'local')",
-            vec![],
-        )])
-        .unwrap();
     assert_eq!(
         native_ctl.ask("count SELECT count(*) FROM items").unwrap(),
-        "4"
+        "2"
     );
 
     let ns = daemon.database().namespace("conv").unwrap();
@@ -671,18 +668,30 @@ fn s11_1_1_simultaneous_multi_protocol_convergence() {
         .unwrap();
     assert_eq!(rec.value, b"v1");
 
-    // 4. Concurrent interleaved writes across all 3 protocols (60 rows total, 0 anomalies).
-    let pg_t = std::thread::spawn(move || {
+    // 3. Concurrent interleaved writes across PG wire (2 clients), native Q, and local owner.
+    let pg1_t = std::thread::spawn(move || {
         for i in 100..120 {
-            let ans = pg.query(&format!(
-                "INSERT INTO items (id, val, src) VALUES ({i}, 'p-{i}', 'pg')"
+            let ans = pg1.query(&format!(
+                "INSERT INTO pg_items (id, val, src) VALUES ({i}, 'p1-{i}', 'pg1')"
             ));
             assert!(
                 ans.iter().all(|(tag, _)| *tag != b'E'),
-                "pg concurrent insert failed: {ans:?}"
+                "pg1 concurrent insert failed: {ans:?}"
             );
         }
-        pg.close();
+        pg1.close();
+    });
+    let pg2_t = std::thread::spawn(move || {
+        for i in 150..170 {
+            let ans = pg2.query(&format!(
+                "INSERT INTO pg_items (id, val, src) VALUES ({i}, 'p2-{i}', 'pg2')"
+            ));
+            assert!(
+                ans.iter().all(|(tag, _)| *tag != b'E'),
+                "pg2 concurrent insert failed: {ans:?}"
+            );
+        }
+        pg2.close();
     });
     let native_t = std::thread::spawn(move || {
         for i in 200..220 {
@@ -707,16 +716,22 @@ fn s11_1_1_simultaneous_multi_protocol_convergence() {
                 .unwrap();
         }
     });
-    pg_t.join().unwrap();
+    pg1_t.join().unwrap();
+    pg2_t.join().unwrap();
     native_t.join().unwrap();
     local_t.join().unwrap();
     drop(local);
 
     let mut verify_pg = PgClient::connect_plain(pg_addr);
     verify_pg.log_in();
-    let (_, count_rows) = verify_pg.query_rows("SELECT count(*) FROM items");
-    assert_eq!(count_rows, vec![vec![Some("64".into())]]);
+    let (_, pg_count) = verify_pg.query_rows("SELECT count(*) FROM pg_items");
+    assert_eq!(pg_count, vec![vec![Some("42".into())]]);
     verify_pg.close();
+
+    assert_eq!(
+        native_ctl.ask("count SELECT count(*) FROM items").unwrap(),
+        "42"
+    );
 
     daemon.shutdown().unwrap();
 }
@@ -810,8 +825,10 @@ fn s11_1_2_session_budget_enforcement_and_bounded_threads() {
 fn s11_1_3_embedded_binary_interoperability() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("state.db");
+    let pg_db_path = dir.path().join("postgres.db");
 
-    // 1. Populate database directly via embedded Rust API (zero daemon).
+    // 1. Populate `<dir>/state.db` directly via embedded Rust API (zero daemon) AND
+    // populate `<dir>/postgres.db` directly via embedded `amphora sql --dialect postgres`!
     {
         let db = Database::open(&db_path, until()).unwrap();
         db.call(until(), AnswerMax::fixed(), |c| {
@@ -824,38 +841,54 @@ fn s11_1_3_embedded_binary_interoperability() {
         })
         .unwrap();
     }
+    let pg_seed_cli = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "sql",
+            pg_db_path.to_str().unwrap(),
+            "--dialect",
+            "postgres",
+            "CREATE TABLE accounts (id int not null, acct_name text not null, balance bigint not null);
+             INSERT INTO accounts (id, acct_name, balance) VALUES (1, 'alice', 100);
+             INSERT INTO accounts (id, acct_name, balance) VALUES (2, 'bob', 250);",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pg_seed_cli.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&pg_seed_cli.stderr)
+    );
 
     // 2. Start unified daemon over the exact same directory.
     let daemon = Daemon::start(base_spec(dir.path())).unwrap();
     let pg_addr = daemon.pg_addr().unwrap();
     let local_path = daemon.local_path().unwrap().to_path_buf();
 
-    // Verify identical rows, schema, and deterministic PG type OIDs over PG wire.
+    // Verify identical rows, PG 19 catalog metadata, and exact PG 19 OIDs over PG wire.
     let mut pg = PgClient::connect_plain(pg_addr);
     pg.log_in();
-    let (cols, rows) = pg.query_rows("SELECT id, name, balance FROM accounts ORDER BY id");
+    let (cols, rows) = pg.query_rows("SELECT id, acct_name, balance FROM accounts ORDER BY id");
     assert_eq!(
         cols,
         vec![
-            ("id".to_owned(), 20),       // INT8OID
-            ("name".to_owned(), 25),     // TEXTOID
-            ("balance".to_owned(), 701)  // FLOAT8OID
+            ("id".to_owned(), 23),        // INT4OID
+            ("acct_name".to_owned(), 25), // TEXTOID
+            ("balance".to_owned(), 20),   // INT8OID
         ]
     );
     assert_eq!(
         rows,
         vec![
-            vec![Some("1".into()), Some("alice".into()), Some("100.5".into())],
-            vec![Some("2".into()), Some("bob".into()), Some("250.25".into())],
+            vec![Some("1".into()), Some("alice".into()), Some("100".into())],
+            vec![Some("2".into()), Some("bob".into()), Some("250".into())],
         ]
     );
-    let (_, schema_rows) = pg.query_rows(
-        "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name = 'accounts'",
-    );
-    assert_eq!(schema_rows.len(), 1);
-    assert_eq!(schema_rows[0][0].as_deref(), Some("accounts"));
+    let (_, catalog_rows) =
+        pg.query_rows("SELECT relname FROM pg_class WHERE relname = 'accounts'");
+    assert_eq!(catalog_rows, vec![vec![Some("accounts".into())]]);
 
-    // Query via `amphora sql` CLI against the running daemon's local socket.
+    // Query SQLite `state.db` via `amphora sql` CLI against the running daemon's local socket.
     let cli_live = Command::new(env!("CARGO_BIN_EXE_amphora"))
         .args([
             "sql",
@@ -876,13 +909,22 @@ fn s11_1_3_embedded_binary_interoperability() {
         "{live_out}"
     );
 
-    // Write a third row through PG wire, then shut down daemon cleanly.
-    pg.query("INSERT INTO accounts VALUES (3, 'carol', 500.0)");
+    // Write a third row through PG wire AND a third row through local owner, then shut down cleanly.
+    pg.query("INSERT INTO accounts (id, acct_name, balance) VALUES (3, 'carol', 500)");
     pg.close();
+    let mut local = LocalOwnerClient::connect(&local_path, Duration::from_secs(10)).unwrap();
+    local
+        .write(vec![st(
+            "INSERT INTO accounts VALUES (3, 'carol', 500.0)",
+            vec![],
+        )])
+        .unwrap();
+    drop(local);
     daemon.shutdown().unwrap();
 
-    // 3. Query directly via embedded `amphora sql` CLI (no daemon!) and embedded Rust API.
-    let cli_embedded = Command::new(env!("CARGO_BIN_EXE_amphora"))
+    // 3. Query BOTH `state.db` (SQLite) AND `postgres.db` (PostgreSQL 19) directly via embedded CLI
+    // and embedded Rust API (zero daemon!).
+    let cli_embedded_sqlite = Command::new(env!("CARGO_BIN_EXE_amphora"))
         .args([
             "sql",
             db_path.to_str().unwrap(),
@@ -893,13 +935,32 @@ fn s11_1_3_embedded_binary_interoperability() {
         .output()
         .unwrap();
     assert_eq!(
-        cli_embedded.status.code(),
+        cli_embedded_sqlite.status.code(),
         Some(0),
         "stderr: {}",
-        String::from_utf8_lossy(&cli_embedded.stderr)
+        String::from_utf8_lossy(&cli_embedded_sqlite.stderr)
     );
-    let emb_out = String::from_utf8(cli_embedded.stdout).unwrap();
-    assert!(emb_out.contains('3'), "{emb_out}");
+    let emb_sqlite_out = String::from_utf8(cli_embedded_sqlite.stdout).unwrap();
+    assert!(emb_sqlite_out.contains('3'), "{emb_sqlite_out}");
+
+    let cli_embedded_pg = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "sql",
+            pg_db_path.to_str().unwrap(),
+            "--dialect",
+            "postgres",
+            "SELECT count(*) FROM accounts",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_embedded_pg.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_embedded_pg.stderr)
+    );
+    let emb_pg_out = String::from_utf8(cli_embedded_pg.stdout).unwrap();
+    assert!(emb_pg_out.contains('3'), "{emb_pg_out}");
 
     let reopened = Database::open(&db_path, until()).unwrap();
     let count: i64 = reopened
@@ -1012,6 +1073,20 @@ fn s11_2_2_live_pg_and_peer_tls_cert_rotation() {
     let metrics_addr = daemon.metrics_addr().unwrap();
 
     // Open active connections BEFORE rotation:
+    // 0. Plaintext PG login MUST be refused with FATAL 28000 when TLS is configured (PgTlsMode::Require).
+    let mut pg_plain = PgClient::connect_plain(pg_addr);
+    let plain_err = pg_plain
+        .try_log_in(PG_USER, PG_PASS)
+        .expect_err("plaintext PG login must be refused when TLS is required");
+    assert!(
+        plain_err.contains(&(b'S', "FATAL".to_owned())),
+        "{plain_err:?}"
+    );
+    assert!(
+        plain_err.contains(&(b'C', "28000".to_owned())),
+        "{plain_err:?}"
+    );
+
     // 1. PG SSLRequest + SCRAM-SHA-256-PLUS
     let mut pg_ssl = PgClient::connect_ssl_request(pg_addr, &ca.ca_pem);
     assert_eq!(
@@ -1019,8 +1094,8 @@ fn s11_2_2_live_pg_and_peer_tls_cert_rotation() {
         Some(cert1_der.as_slice())
     );
     pg_ssl.log_in();
-    pg_ssl.query("CREATE TABLE rot (id INTEGER PRIMARY KEY, phase TEXT)");
-    pg_ssl.query("INSERT INTO rot VALUES (1, 'before')");
+    pg_ssl.query("CREATE TABLE rot (id int not null, phase text not null)");
+    pg_ssl.query("INSERT INTO rot (id, phase) VALUES (1, 'before')");
 
     // 2. PG Direct TLS (ALPN postgresql) + SCRAM-SHA-256-PLUS
     let mut pg_direct = PgClient::connect_direct_tls(pg_addr, &ca.ca_pem);
@@ -1030,7 +1105,7 @@ fn s11_2_2_live_pg_and_peer_tls_cert_rotation() {
     );
     pg_direct.log_in();
 
-    // 3. Native mTLS connection (ALPN amphora-serve)
+    // 3. Native mTLS connection (ALPN amphora-serve) on `state.db`
     let client_keys = Keys::from_tls_files(
         secret_bytes(),
         &serve::TlsFiles {
@@ -1046,8 +1121,13 @@ fn s11_2_2_live_pg_and_peer_tls_cert_rotation() {
         Duration::from_secs(10),
     )
     .unwrap();
+    native_active
+        .ask("exec CREATE TABLE rot_native (id INTEGER PRIMARY KEY, phase TEXT); INSERT INTO rot_native VALUES (1, 'before');")
+        .unwrap();
     assert_eq!(
-        native_active.ask("count SELECT count(*) FROM rot").unwrap(),
+        native_active
+            .ask("count SELECT count(*) FROM rot_native")
+            .unwrap(),
         "1"
     );
 
@@ -1067,11 +1147,16 @@ fn s11_2_2_live_pg_and_peer_tls_cert_rotation() {
     daemon.reload_tls().unwrap();
 
     // Existing active connections stay alive uninterrupted!
-    pg_ssl.query("INSERT INTO rot VALUES (2, 'active-after-rotate')");
+    pg_ssl.query("INSERT INTO rot (id, phase) VALUES (2, 'active-after-rotate')");
     let (_, direct_rows) = pg_direct.query_rows("SELECT count(*) FROM rot");
     assert_eq!(direct_rows, vec![vec![Some("2".into())]]);
+    native_active
+        .ask("exec INSERT INTO rot_native VALUES (2, 'active-after-rotate');")
+        .unwrap();
     assert_eq!(
-        native_active.ask("count SELECT count(*) FROM rot").unwrap(),
+        native_active
+            .ask("count SELECT count(*) FROM rot_native")
+            .unwrap(),
         "2"
     );
 
@@ -1104,7 +1189,9 @@ fn s11_2_2_live_pg_and_peer_tls_cert_rotation() {
     )
     .unwrap();
     assert_eq!(
-        native_new.ask("count SELECT count(*) FROM rot").unwrap(),
+        native_new
+            .ask("count SELECT count(*) FROM rot_native")
+            .unwrap(),
         "2"
     );
 
@@ -1177,11 +1264,29 @@ fn s11_2_3_graceful_stop_and_abrupt_kill_recovery() {
 
     let mut pg = PgClient::connect_plain(pg_addr);
     pg.log_in();
-    pg.query("CREATE TABLE durable_t (id INTEGER PRIMARY KEY, v TEXT)");
+    pg.query("CREATE TABLE durable_t (id int not null, v text not null)");
     for i in 1..=10 {
-        pg.query(&format!("INSERT INTO durable_t VALUES ({i}, 'row-{i}')"));
+        pg.query(&format!(
+            "INSERT INTO durable_t (id, v) VALUES ({i}, 'row-{i}')"
+        ));
     }
     pg.close();
+
+    let keys_pre = Keys::plain(secret_bytes());
+    let mut native_pre =
+        SqlClient::connect(&native_addr.to_string(), &keys_pre, Duration::from_secs(10)).unwrap();
+    let mut pre_stmts = vec![st(
+        "CREATE TABLE durable_t (id INTEGER PRIMARY KEY, v TEXT)",
+        vec![],
+    )];
+    for i in 1..=10 {
+        pre_stmts.push(st(
+            "INSERT INTO durable_t (id, v) VALUES (?1, ?2)",
+            vec![Value::Integer(i), Value::Text(format!("row-{i}"))],
+        ));
+    }
+    native_pre.write(pre_stmts).unwrap();
+    drop(native_pre);
 
     // Hold an explicit in-flight guard and trigger draining.
     let guard = daemon.lifecycle().enter_in_flight().unwrap();
@@ -1216,7 +1321,7 @@ fn s11_2_3_graceful_stop_and_abrupt_kill_recovery() {
     drop(guard);
     daemon.shutdown().unwrap();
 
-    // Reopen embedded and verify all 10 commits survived.
+    // Reopen embedded (`state.db` AND `postgres.db`) and verify all 10 commits survived in both!
     {
         let db = Database::open(&dir.path().join("state.db"), until()).unwrap();
         let n: i64 = db
@@ -1225,6 +1330,22 @@ fn s11_2_3_graceful_stop_and_abrupt_kill_recovery() {
             })
             .unwrap();
         assert_eq!(n, 10);
+
+        let pg_check = Command::new(env!("CARGO_BIN_EXE_amphora"))
+            .args([
+                "sql",
+                dir.path().join("postgres.db").to_str().unwrap(),
+                "--dialect",
+                "postgres",
+                "SELECT count(*) FROM durable_t",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(pg_check.status.code(), Some(0));
+        assert!(
+            String::from_utf8(pg_check.stdout).unwrap().contains("10"),
+            "all 10 PG rows must survive clean shutdown"
+        );
     }
 
     // Part B: Replicated 3-node graceful leadership transfer via ReplicaHandle::transfer_any
@@ -1584,7 +1705,7 @@ fn metrics_healthz_readyz_contract_and_cli_commands() {
             pg_emb_db.to_str().unwrap(),
             "--dialect",
             "postgres",
-            "SELECT 1 + 2 AS sum",
+            "SELECT 1 + 2",
         ])
         .output()
         .unwrap();
@@ -1646,4 +1767,299 @@ fn metrics_healthz_readyz_contract_and_cli_commands() {
         })
         .unwrap();
     assert_eq!(val, 777);
+}
+
+// =============================================================================
+// Real PostgreSQL 19 Executor Semantics (RYW, Rollback, Extended Describe, Casts, SQLSTATE)
+// =============================================================================
+
+#[test]
+fn daemon_pg_real_executor_semantics_and_extended_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(base_spec(dir.path())).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+
+    let mut pg = PgClient::connect_plain(pg_addr);
+    pg.log_in();
+
+    // 1. Read-your-own-writes inside an open transaction + clean ROLLBACK undo.
+    pg.query("CREATE TABLE tx_t (x int)");
+    let begin_ans = pg.query("BEGIN");
+    assert!(begin_ans.iter().all(|(tag, _)| *tag != b'E'));
+    let ins_ans = pg.query("INSERT INTO tx_t (x) VALUES (10)");
+    assert!(ins_ans.iter().all(|(tag, _)| *tag != b'E'));
+    let (_, ryw_rows) = pg.query_rows("SELECT count(*) FROM tx_t");
+    assert_eq!(
+        ryw_rows,
+        vec![vec![Some("1".into())]],
+        "read-your-own-writes inside BEGIN must observe uncommitted insert"
+    );
+    let rb_ans = pg.query("ROLLBACK");
+    assert!(rb_ans.iter().all(|(tag, _)| *tag != b'E'));
+    let (_, after_rb) = pg.query_rows("SELECT count(*) FROM tx_t");
+    assert_eq!(
+        after_rb,
+        vec![vec![Some("0".into())]],
+        "ROLLBACK must undo uncommitted writes"
+    );
+
+    // 2. SAVEPOINT is safely refused with SQLSTATE 0A000 (matching `amphora postgres`),
+    // aborting the transaction cleanly with zero silent data loss.
+    pg.query("BEGIN");
+    pg.query("INSERT INTO tx_t (x) VALUES (10)");
+    let sp_ans = pg.query("SAVEPOINT s");
+    let sp_err = sp_ans
+        .iter()
+        .find(|(tag, _)| *tag == b'E')
+        .map(|(_, body)| pg_error_fields(body))
+        .expect("SAVEPOINT must return typed error response");
+    assert!(
+        sp_err.contains(&(b'C', "0A000".to_owned())),
+        "expected SQLSTATE 0A000 for SAVEPOINT, got {sp_err:?}"
+    );
+    pg.query("COMMIT");
+    let (_, after_sp) = pg.query_rows("SELECT count(*) FROM tx_t");
+    assert_eq!(
+        after_sp,
+        vec![vec![Some("0".into())]],
+        "aborted transaction after SAVEPOINT refusal must leave zero rows"
+    );
+
+    // 3. Extended protocol Parse + Describe(Statement) + Bind + Describe(Portal) + Execute + Sync
+    // on `SELECT $1::int + 1` must emit real ParameterDescription (1 x INT4OID=23),
+    // real RowDescription (1 x INT4OID=23), and DataRow("42").
+    let mut parse = vec![0]; // unnamed statement
+    parse.extend_from_slice(b"SELECT $1::int + 1\0");
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    let mut bind = vec![0, 0]; // unnamed portal, unnamed statement
+    bind.extend_from_slice(&0i16.to_be_bytes()); // 0 param format codes
+    bind.extend_from_slice(&1i16.to_be_bytes()); // 1 parameter value
+    bind.extend_from_slice(&2i32.to_be_bytes());
+    bind.extend_from_slice(b"41");
+    bind.extend_from_slice(&0i16.to_be_bytes()); // default text result format
+    let mut ext = pg_frontend(b'P', &parse);
+    ext.extend(pg_frontend(b'D', b"S\0")); // Describe Statement
+    ext.extend(pg_frontend(b'B', &bind));
+    ext.extend(pg_frontend(b'D', b"P\0")); // Describe Portal
+    ext.extend(pg_frontend(b'E', &[0, 0, 0, 0, 0])); // Execute unnamed portal, unlimited rows
+    ext.extend(pg_frontend(b'S', b"")); // Sync
+    pg.send(&ext);
+
+    let mut saw_param_desc = None;
+    let mut saw_row_descs = 0usize;
+    let mut saw_data = Vec::new();
+    loop {
+        let (tag, body) = pg.recv().unwrap();
+        assert_ne!(
+            tag,
+            b'E',
+            "extended PG $1::int + 1 failed: {:?}",
+            pg_error_fields(&body)
+        );
+        match tag {
+            b't' => {
+                let count = i16::from_be_bytes([body[0], body[1]]);
+                assert_eq!(count, 1, "ParameterDescription must report 1 parameter");
+                let oid = u32::from_be_bytes([body[2], body[3], body[4], body[5]]);
+                saw_param_desc = Some(oid);
+            }
+            b'T' => {
+                saw_row_descs += 1;
+            }
+            b'D' => {
+                let count = i16::from_be_bytes([body[0], body[1]]);
+                assert_eq!(count, 1);
+                let len = i32::from_be_bytes([body[2], body[3], body[4], body[5]]);
+                assert_eq!(len, 2);
+                saw_data.push(String::from_utf8(body[6..8].to_vec()).unwrap());
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(saw_param_desc, Some(23), "expected INT4OID (23) parameter");
+    assert_eq!(
+        saw_row_descs, 2,
+        "expected RowDescription from both Describe(Statement) and Describe(Portal)"
+    );
+    assert_eq!(saw_data, vec!["42".to_owned()]);
+
+    // 4. PG 19 syntax: CURRENT_TIMESTAMP, dollar-quoted `$$cost $1$$`, and exact SQLSTATE 42601.
+    let (_, pg_syntax) =
+        pg.query_rows("SELECT CURRENT_TIMESTAMP IS NOT NULL, $$cost $1$$, 41::int + 1");
+    assert_eq!(
+        pg_syntax,
+        vec![vec![
+            Some("t".into()),
+            Some("cost $1".into()),
+            Some("42".into()),
+        ]]
+    );
+    let syn_ans = pg.query("SELEC 1");
+    let syn_err = syn_ans
+        .iter()
+        .find(|(tag, _)| *tag == b'E')
+        .map(|(_, body)| pg_error_fields(body))
+        .expect("syntax error must emit ErrorResponse");
+    assert!(
+        syn_err.contains(&(b'C', "42601".to_owned())),
+        "expected SQLSTATE 42601, got {syn_err:?}"
+    );
+
+    pg.close();
+    let pg_db_path = daemon.pg_database_path().unwrap().to_path_buf();
+    daemon.shutdown().unwrap();
+
+    // 5. Embedded `amphora sql --dialect postgres` uses the exact same PG 19 executor.
+    let cli_pg = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "sql",
+            pg_db_path.to_str().unwrap(),
+            "--dialect",
+            "postgres",
+            "SELECT 41::int + 1, $$cost $1$$",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_pg.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_pg.stderr)
+    );
+    let cli_out = String::from_utf8(cli_pg.stdout).unwrap();
+    assert!(
+        cli_out.contains("42") && cli_out.contains("cost $1"),
+        "{cli_out}"
+    );
+
+    // 6. `amphora backup` on versioned postgres.db refuses cleanly instead of silently backing up an empty stub.
+    let pg_backup_archive = dir.path().join("pg-backup-refused");
+    let bk_refused = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "backup",
+            pg_db_path.to_str().unwrap(),
+            pg_backup_archive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(
+        bk_refused.status.code(),
+        Some(0),
+        "backup of versioned postgres.db must refuse cleanly"
+    );
+    assert!(
+        String::from_utf8_lossy(&bk_refused.stderr).contains("versioned"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bk_refused.stderr)
+    );
+}
+
+// =============================================================================
+// Hardening: /metrics Timeout & Bare LF, Exclusive --data Lock, Pre-Auth Squatters, Non-Loopback Auth
+// =============================================================================
+
+#[test]
+fn daemon_hardening_metrics_timeout_exclusive_lock_preauth_and_non_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Non-loopback PG bind without `--roles` is refused at Daemon::start.
+    let mut non_loopback = base_spec(&dir.path().join("non-loopback"));
+    non_loopback.pg_listen = Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    non_loopback.pg_roles = None;
+    let err = Daemon::start(non_loopback)
+        .err()
+        .expect("non-loopback PG listener without roles must be refused");
+    assert!(
+        format!("{err:#}").contains("--roles"),
+        "unexpected error: {err:#}"
+    );
+
+    // 2. Start daemon with short deadline (400ms) and `--max-connections 2`.
+    let data_dir = dir.path().join("hardened");
+    let mut spec = base_spec(&data_dir);
+    spec.deadline = Duration::from_millis(400);
+    spec.session_budget_override = Some(2);
+    spec.cores = Some(2);
+    let daemon = Daemon::start(spec).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+    let metrics_addr = daemon.metrics_addr().unwrap();
+
+    // 3. Duplicate Daemon::start on the SAME data_dir (even with different ports and local_owner=None)
+    // MUST fail fast with an exclusive lock error!
+    let mut dup_spec = base_spec(&data_dir);
+    dup_spec.local_owner = None;
+    let dup_err = Daemon::start(dup_spec)
+        .err()
+        .expect("duplicate daemon on same data_dir must be refused");
+    assert!(
+        format!("{dup_err:#}").contains("already owned"),
+        "unexpected duplicate lock error: {dup_err:#}"
+    );
+
+    // 4. `/metrics` rejects bare `\n\n` immediately with 400 Bad Request.
+    {
+        let mut s = StdTcpStream::connect(metrics_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\n\n").unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "bare LF terminator must be rejected with 400, got: {resp:?}"
+        );
+    }
+
+    // 5. `/metrics` slowloris/idle socket is closed promptly after `spec.deadline` (400ms).
+    {
+        let mut slow = StdTcpStream::connect(metrics_addr).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        slow.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n")
+            .unwrap();
+        slow.flush().unwrap();
+        let started = Instant::now();
+        let mut buf = [0u8; 64];
+        let n = slow.read(&mut buf).unwrap();
+        assert_eq!(n, 0, "slowloris /metrics socket must be closed cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "slowloris /metrics socket took too long to close: {:?}",
+            started.elapsed()
+        );
+    }
+
+    // 6. Pre-auth silent TCP squatters (2 sockets against max-connections=2) MUST NOT lock out a
+    // legitimate PG client, AND must be closed by `auth_deadline`!
+    let mut squatter1 = StdTcpStream::connect(pg_addr).unwrap();
+    let mut squatter2 = StdTcpStream::connect(pg_addr).unwrap();
+    squatter1
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    squatter2
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+
+    let mut legit = PgClient::connect_plain(pg_addr);
+    legit.log_in();
+    let (_, rows) = legit.query_rows("SELECT 1");
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+    legit.close();
+
+    let mut probe = [0u8; 16];
+    assert_eq!(
+        squatter1.read(&mut probe).unwrap(),
+        0,
+        "silent PG squatter 1 must be closed after auth deadline"
+    );
+    assert_eq!(
+        squatter2.read(&mut probe).unwrap(),
+        0,
+        "silent PG squatter 2 must be closed after auth deadline"
+    );
+
+    // 7. After clean shutdown releases `daemon.lock`, a fresh daemon starts cleanly on `data_dir`.
+    daemon.shutdown().unwrap();
+    let restarted = Daemon::start(base_spec(&data_dir)).unwrap();
+    restarted.shutdown().unwrap();
 }

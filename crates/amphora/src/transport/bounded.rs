@@ -68,6 +68,7 @@ pub(crate) fn statements<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<api::Sta
         .collect())
 }
 /// One statement, its parameters bounded as [`statements`]' are (a `Q` connection's read).
+#[cfg(feature = "server")]
 pub(crate) fn statement<'de, D: Deserializer<'de>>(d: D) -> Result<api::Statement, D::Error> {
     let s = Statement::deserialize(d)?;
     Ok(api::Statement {

@@ -598,14 +598,19 @@ impl PeerQueue {
 
 /// Divides the replica's learned outgoing bound evenly across active peer route queues.
 pub(crate) fn per_peer_bound(total: OutgoingBound, routes: usize) -> OutgoingBound {
-    let divisor = u64::try_from(routes.max(1)).unwrap_or(1);
+    let divisor_u64 = u64::try_from(routes.max(1)).unwrap_or(1);
+    let divisor_usize = routes.max(1);
     OutgoingBound {
         bytes: total
             .bytes
-            .checked_div(divisor)
+            .checked_div(divisor_u64)
             .unwrap_or(total.bytes)
             .max(1),
-        messages: total.messages.max(1),
+        messages: total
+            .messages
+            .checked_div(divisor_usize)
+            .unwrap_or(total.messages)
+            .max(1),
     }
 }
 

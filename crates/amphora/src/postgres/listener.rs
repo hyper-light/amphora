@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -501,9 +502,54 @@ pub(crate) enum Ended {
     Refused(amphora_api::Refusal),
     Cancel { process_id: i32 },
     Tls(String),
+    AuthTimeout,
     Unwritable(PgError),
     Socket(RtError),
     NoRandomness(getrandom::Error),
+}
+
+/// Per-session transport and authentication policy enforced by [`drive_pg_session`].
+pub(crate) struct PgSessionPolicy {
+    pub(crate) charge_frames: bool,
+    pub(crate) require_tls: bool,
+    pub(crate) auth_deadline: Option<Duration>,
+    pub(crate) auth_done: Option<Rc<Cell<bool>>>,
+}
+
+/// Shared backend resources used to open a PostgreSQL 19 [`Executor`] for an authenticated session.
+pub(crate) struct PgExecutorContext<'a> {
+    pub(crate) database: &'a Database,
+    pub(crate) roles: &'a StoredRoles,
+    pub(crate) time_zone: &'a str,
+    pub(crate) budget: Arc<Budget>,
+    pub(crate) commits: Committer,
+    pub(crate) coalescer: Coalescer,
+}
+
+/// Single shared constructor wiring a PostgreSQL 19 [`Executor`] onto [`Database`], [`Committer`],
+/// and [`Coalescer`] (shared by both `amphora postgres` and `amphora start`).
+pub(crate) fn open_pg_executor(
+    ctx: PgExecutorContext<'_>,
+    startup: &super::session::Startup,
+    process_id: i32,
+) -> Result<Executor, PgError> {
+    let role = SessionRole {
+        name: &startup.user,
+        superuser: ctx
+            .roles
+            .role(&startup.user)
+            .is_some_and(|role| role.superuser),
+    };
+    let mut executor = ctx
+        .database
+        .session(role, ctx.time_zone, process_id)?
+        .charged_to(ctx.budget)
+        .with_committer(ctx.commits)
+        .with_coalescer(ctx.coalescer);
+    if has_non_default_startup_gucs(startup.client_encoding, &startup.options) {
+        executor = executor.with_non_default_gucs();
+    }
+    Ok(executor)
 }
 
 /// A live session's place among `max_connections`, given back when the session ends.
@@ -623,20 +669,18 @@ impl Listener {
         let commits = self.commits.clone();
         let coalescer = self.coalescer.clone();
         let mut session = Session::new(config, seed).with_database(Box::new(move |startup| {
-            let role = SessionRole {
-                name: &startup.user,
-                superuser: superusers
-                    .role(&startup.user)
-                    .is_some_and(|role| role.superuser),
-            };
-            let mut executor = database
-                .session(role, &time_zone, process_id)?
-                .charged_to(budget)
-                .with_committer(commits)
-                .with_coalescer(coalescer);
-            if has_non_default_startup_gucs(startup.client_encoding, &startup.options) {
-                executor = executor.with_non_default_gucs();
-            }
+            let executor = open_pg_executor(
+                PgExecutorContext {
+                    database: &database,
+                    roles: &superusers,
+                    time_zone: &time_zone,
+                    budget,
+                    commits,
+                    coalescer,
+                },
+                startup,
+                process_id,
+            )?;
             Ok(Box::new(executor))
         }));
         let live = self.live.get();
@@ -657,12 +701,18 @@ impl Listener {
                 "sorry, too many clients already",
             ));
         }
+        let require_tls = tls_material.is_some();
         drive_pg_session(
             stream,
             session,
             &*self.roles,
             &self.budget,
-            admitted.is_some(),
+            PgSessionPolicy {
+                charge_frames: admitted.is_some(),
+                require_tls,
+                auth_deadline: None,
+                auth_done: None,
+            },
             tls_material,
         )
         .await
@@ -687,6 +737,9 @@ pub(crate) fn log_ended(peer: Option<std::net::SocketAddr>, ended: Ended) {
         Ended::Tls(reason) => {
             tracing::warn!(target: TARGET, event = "tls_error", ?peer, %reason);
         }
+        Ended::AuthTimeout => {
+            tracing::info!(target: TARGET, event = "auth_timeout", ?peer, "pre-authentication deadline exceeded");
+        }
         Ended::Unwritable(error) => {
             tracing::warn!(target: TARGET, event = "unwritable", ?peer, message = %error.message);
         }
@@ -708,6 +761,29 @@ fn map_tls_err(err: TlsIoError) -> Ended {
     }
 }
 
+async fn race_auth_deadline<F, T>(
+    fut: F,
+    timer: &mut Option<std::pin::Pin<Box<hyper_rt::futures::Sleep>>>,
+) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    let Some(auth_timer) = timer.as_mut() else {
+        return Some(fut.await);
+    };
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        if auth_timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// Shared PostgreSQL 19 event-loop session driver supporting plaintext TCP, `SSLRequest` TLS
 /// upgrade, and direct TLS with ALPN `postgresql`.
 pub(crate) async fn drive_pg_session<R: Roles>(
@@ -715,7 +791,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
     mut session: Session,
     roles: &R,
     budget: &Arc<Budget>,
-    admitted: bool,
+    policy: PgSessionPolicy,
     tls_material: Option<Arc<PgTlsMaterial>>,
 ) -> Ended {
     let mut transport = Some(PgTransport::Plain(stream));
@@ -723,6 +799,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
     let mut out = Vec::new();
     let mut held: Option<Charge> = None;
     let mut drive = Drive::Step;
+    let mut auth_timer = policy.auth_deadline.map(|d| Box::pin(sleep(nanos(d))));
     loop {
         let step = match drive {
             Drive::Step => session.step(&input, roles, &mut out),
@@ -735,6 +812,26 @@ pub(crate) async fn drive_pg_session<R: Roles>(
             Err(error) => return Ended::Unwritable(error),
         };
         input.drain(..step.consumed.min(input.len()));
+        if policy.auth_done.as_ref().is_some_and(|done| done.get()) {
+            auth_timer = None;
+        }
+        if policy.require_tls
+            && matches!(transport, Some(PgTransport::Plain(_)))
+            && session.startup().is_some()
+        {
+            out.clear();
+            let err = PgError::fatal(
+                SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                "TLS is required for PostgreSQL connections",
+            );
+            if let Err(unwritable) = wire::error_response(&mut out, &err) {
+                return Ended::Unwritable(unwritable);
+            }
+            if let Some(conn) = transport.as_mut() {
+                let _ = conn.flush(&mut out).await;
+            }
+            return Ended::Logged(err);
+        }
         match step.next {
             Next::Continue => {}
             Next::Flush => {
@@ -765,7 +862,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 if let Err(error) = conn.flush(&mut out).await {
                     return map_tls_err(error);
                 }
-                if admitted {
+                if policy.charge_frames {
                     drop(held.take());
                     match budget.take(Use::Sessions, u64::try_from(total).unwrap_or(u64::MAX)) {
                         Ok(charge) => held = Some(charge),
@@ -782,14 +879,15 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                         }
                     }
                 }
-                match conn.fill(&mut input, total).await {
-                    Ok(true) => {}
-                    Ok(false) => {
+                match race_auth_deadline(conn.fill(&mut input, total), &mut auth_timer).await {
+                    Some(Ok(true)) => {}
+                    Some(Ok(false)) => {
                         return Ended::PeerClosed {
                             partial: !input.is_empty(),
                         };
                     }
-                    Err(error) => return map_tls_err(error),
+                    Some(Err(error)) => return map_tls_err(error),
+                    None => return Ended::AuthTimeout,
                 }
             }
             Next::StartTls | Next::StartDirectTls => {
@@ -813,12 +911,18 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 } else {
                     Vec::new()
                 };
-                match AsyncTlsStream::accept(plain, material, &initial, direct).await {
-                    Ok((tls_stream, trailing)) => {
+                match race_auth_deadline(
+                    AsyncTlsStream::accept(plain, material, &initial, direct),
+                    &mut auth_timer,
+                )
+                .await
+                {
+                    Some(Ok((tls_stream, trailing))) => {
                         input.extend_from_slice(&trailing);
                         transport = Some(PgTransport::Tls(Box::new(tls_stream)));
                     }
-                    Err(error) => return map_tls_err(error),
+                    Some(Err(error)) => return map_tls_err(error),
+                    None => return Ended::AuthTimeout,
                 }
             }
             Next::Cancel { process_id, .. } => return Ended::Cancel { process_id },
