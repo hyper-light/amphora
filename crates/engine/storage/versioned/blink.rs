@@ -80,11 +80,20 @@ struct Pause {
     release: std::sync::mpsc::Receiver<()>,
 }
 
-/// Reusable key/value scratch buffers owned by [`Descender`] to avoid 1–2 KiB stack zero-fills on
-/// every optimistic descent, leaf lookup, and direct leaf modification.
+/// Reusable key/value scratch buffers owned inline by [`Descender`] to avoid 1–2 KiB stack
+/// zero-fills and heap allocations on every optimistic descent, leaf lookup, and direct leaf write.
 struct ScratchBufs {
     key: [u8; page::MAX_CELL],
     val: [u8; page::MAX_CELL],
+}
+
+impl Default for ScratchBufs {
+    fn default() -> Self {
+        Self {
+            key: [0u8; page::MAX_CELL],
+            val: [0u8; page::MAX_CELL],
+        }
+    }
 }
 
 /// The copies of inner pages one reader or writer descends through, by page, each under the
@@ -92,7 +101,7 @@ struct ScratchBufs {
 #[derive(Default)]
 pub struct Descender {
     copies: FxHashMap<u64, (u64, Vec<u8>)>,
-    scratch: Option<Box<ScratchBufs>>,
+    scratch: ScratchBufs,
 }
 
 impl Descender {
@@ -102,13 +111,7 @@ impl Descender {
 
     #[inline]
     fn scratch_mut(&mut self) -> (&mut [u8; page::MAX_CELL], &mut [u8; page::MAX_CELL]) {
-        let bufs = self.scratch.get_or_insert_with(|| {
-            Box::new(ScratchBufs {
-                key: [0u8; page::MAX_CELL],
-                val: [0u8; page::MAX_CELL],
-            })
-        });
-        (&mut bufs.key, &mut bufs.val)
+        (&mut self.scratch.key, &mut self.scratch.val)
     }
 
     /// Cached image of `page` if its frame's current version matches, without reading the pool.

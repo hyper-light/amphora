@@ -130,6 +130,12 @@ pub trait Disk: Send + Sync {
         self.write_at(file, offset, data)?;
         self.sync(file)
     }
+    /// Geometrically pre-extends `file` to cover `min_end` bytes (default no-op for in-memory /
+    /// simulated disks) so steady-state redo `write_sync` barriers avoid per-flush EOF metadata
+    /// updates on APFS/ext4/NTFS while [`Disk::write_sync`] preserves exact file length semantics.
+    fn preallocate(&self, _file: File, _min_end: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn io(what: &str, e: std::io::Error) -> LimboError {
@@ -992,32 +998,49 @@ impl Disk for Files {
         })
     }
 
+    fn preallocate(&self, file: File, min_end: u64) -> Result<()> {
+        let File::Redo { lane, turn } = file else {
+            return Ok(());
+        };
+        let (mu, local) = self.lane_ring(lane, turn)?;
+        let mut guard = mu.lock();
+        let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
+        if let Some(slot) = allocated.get_mut(turn) {
+            if min_end > *slot {
+                let page = u64::try_from(PAGE_SIZE).map_err(|_| LimboError::IntegerOverflow)?;
+                let next_alloc = min_end
+                    .checked_next_power_of_two()
+                    .unwrap_or(min_end)
+                    .max(page);
+                ch.file(local)?
+                    .set_len(next_alloc)
+                    .map_err(|e| io("a preallocate", e))?;
+                *slot = (*slot).max(next_alloc);
+            }
+        }
+        Ok(())
+    }
+
     fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
             let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
-            let end = offset
-                .checked_add(u64::try_from(data.len()).map_err(|_| LimboError::IntegerOverflow)?)
-                .ok_or(LimboError::IntegerOverflow)?;
-            if let Some(slot) = allocated.get_mut(turn) {
-                if end > *slot {
-                    let page = u64::try_from(PAGE_SIZE).map_err(|_| LimboError::IntegerOverflow)?;
-                    let next_alloc = end.checked_next_power_of_two().unwrap_or(end).max(page);
-                    ch.file(local)?
-                        .set_len(next_alloc)
-                        .map_err(|e| io("a preallocate", e))?;
-                    *slot = (*slot).max(next_alloc);
-                }
-            }
-            return ch.slot.write_at(
+            ch.slot.write_at(
                 &mut *ch.backend,
                 local,
                 offset,
                 data,
                 file.stream_hint(),
                 true,
-            );
+            )?;
+            let end = offset
+                .checked_add(u64::try_from(data.len()).map_err(|_| LimboError::IntegerOverflow)?)
+                .ok_or(LimboError::IntegerOverflow)?;
+            if let Some(slot) = allocated.get_mut(turn) {
+                *slot = (*slot).max(end);
+            }
+            return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {
             ch.slot.write_at(

@@ -68,6 +68,10 @@ impl Disk for Uring {
     fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
         self.files.write_sync(file, offset, data)
     }
+
+    fn preallocate(&self, file: File, min_end: u64) -> Result<()> {
+        self.files.preallocate(file, min_end)
+    }
 }
 
 #[cfg(test)]

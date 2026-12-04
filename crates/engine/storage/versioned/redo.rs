@@ -2741,13 +2741,6 @@ impl Redo {
             let write_len = ends.scratch.len();
             if write_len > 0 {
                 let end = ends.offsets.get(t).copied().unwrap_or(0);
-                if let Err(e) = disk.write_sync(File::Redo { lane: i, turn: t }, end, &ends.scratch)
-                {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(e);
-                }
                 let Ok(n) = u64::try_from(write_len) else {
                     self.poison();
                     drop(ends);
@@ -2760,6 +2753,16 @@ impl Redo {
                     drop(ticket);
                     return Err(LimboError::IntegerOverflow);
                 };
+                let file = File::Redo { lane: i, turn: t };
+                if let Err(e) = disk
+                    .preallocate(file, next_end)
+                    .and_then(|()| disk.write_sync(file, end, &ends.scratch))
+                {
+                    self.poison();
+                    drop(ends);
+                    drop(ticket);
+                    return Err(e);
+                }
                 if let Some(e) = ends.offsets.get_mut(t) {
                     *e = next_end;
                 }
