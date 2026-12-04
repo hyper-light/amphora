@@ -41,11 +41,13 @@ pub mod overflow;
 pub mod page;
 pub mod pool;
 pub mod redo;
+pub mod row_locks;
 #[cfg(test)]
 mod sql;
 pub mod switch;
 #[cfg(test)]
 mod txn_model;
+pub mod txn_policy;
 pub mod undo_slab;
 #[cfg(all(target_os = "linux", feature = "io_uring"))]
 pub mod uring;
