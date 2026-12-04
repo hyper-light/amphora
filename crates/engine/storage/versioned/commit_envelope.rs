@@ -26,6 +26,27 @@ pub const ENVELOPE_HEADER_BYTES: usize = 48;
 /// Prefix of the header covered by `header_checksum` (`0..40`).
 const HEADER_HASHED_LEN: usize = 40;
 
+/// Byte range of `payload_len` inside a [`CommitEnvelope`] header
+/// (`magic(4) + version(1) + flags(1) + reserved(2) + op_count(4)` precede it).
+const HEADER_PAYLOAD_LEN_OFFSET: usize = 12;
+const HEADER_PAYLOAD_LEN_END: usize = 16;
+
+/// Reads the unauthenticated `payload_len` field from the start of an encoded [`CommitEnvelope`]
+/// frame so stream decoders can slice a candidate frame before calling [`EnvelopeSlice::decode`].
+/// Returns `None` when fewer than [`ENVELOPE_HEADER_BYTES`] bytes are present.
+#[inline]
+#[must_use]
+pub fn peek_envelope_payload_len(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < ENVELOPE_HEADER_BYTES {
+        return None;
+    }
+    let raw: [u8; 4] = bytes
+        .get(HEADER_PAYLOAD_LEN_OFFSET..HEADER_PAYLOAD_LEN_END)?
+        .try_into()
+        .ok()?;
+    Some(u32::from_le_bytes(raw))
+}
+
 /// Minimum encoded byte width of one [`EnvelopeOp`] (`Remove` with 0-byte key = 13 bytes).
 pub const MIN_ENVELOPE_OP_BYTES: usize = 13;
 
