@@ -975,3 +975,49 @@ fn idle_reclaim_under_pressure_takes_exact_fit_without_starving_peers() {
     drop(worker_d);
     assert_eq!(budget.global_used(), 0);
 }
+
+/// P3 regression: concurrent `HierarchicalBudget::return_global` zero-drain Dekker handshake with
+/// an upstream `Capped` `Source` MUST NEVER strand pooled credit after all workers drop to zero.
+#[test]
+fn p3_return_global_dekker_zero_drain_never_strands_upstream_credit() {
+    use amphora_engine::storage::versioned::memory::Capped;
+    use std::sync::Arc;
+
+    let workers = 8usize;
+    let limit = 4 * MIB;
+    let upstream = Arc::new(Capped::new(limit));
+    let budget = Arc::new(HierarchicalBudget::with_source(upstream.clone(), workers));
+
+    for round in 0u64..128 {
+        let start = Barrier::new(workers);
+        let release_sync = Barrier::new(workers);
+        std::thread::scope(|scope| {
+            for tid in 0..workers {
+                let b = budget.clone();
+                let start_ref = &start;
+                let rel_ref = &release_sync;
+                scope.spawn(move || {
+                    let mut lease = b.acquire_lease().expect("acquire slot");
+                    start_ref.wait();
+                    let bytes = ((tid as u64) + 1 + (round % 4)) * 4 * KIB;
+                    lease.reserve("dekker_probe", bytes).expect("reserve");
+                    lease.release(bytes);
+                    rel_ref.wait();
+                    // Concurrent drop calls `return_global` simultaneously across all 8 workers;
+                    // the Dekker SeqCst handshake must drain 100% of `pooled_idle` back upstream.
+                    drop(lease);
+                });
+            }
+        });
+        assert_eq!(
+            budget.global_used(),
+            0,
+            "round {round}: global_used must be 0 after all leases drop"
+        );
+        assert_eq!(
+            upstream.held(),
+            0,
+            "round {round}: Dekker zero-drain must return 100% of pooled_idle bytes to upstream Source"
+        );
+    }
+}

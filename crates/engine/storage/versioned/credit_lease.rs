@@ -3,7 +3,7 @@
 //!
 //! Each worker holds a lifetime-bound [`CreditLease`] pinned to a dedicated 128-byte-aligned
 //! [`CreditSlot`] inside [`HierarchicalBudget`]. Steady-state [`CreditLease::reserve`] and
-//! [`CreditLease::release`] run with zero atomics and zero locks against the lease's private
+//! [`CreditLease::release`] run with zero global atomics and zero locks against the lease's private
 //! `available` balance. Refill quanta (`2× ewma_txn_bytes`) and amortized contraction
 //! (`> 4× ewma_txn_bytes` back to `2× ewma_txn_bytes`, CLRS §17.4) adapt dynamically from
 //! observed per-transaction footprints via RFC 6298 §2.3 EWMA (`α = 1/8`).
@@ -15,7 +15,7 @@
 
 use super::memory::{self, Source};
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use crate::sync::Arc;
 use crate::Result;
 use std::fmt;
@@ -79,7 +79,7 @@ impl CreditSlot {
         }
     }
 
-    /// Returns `true` while an owning worker is active (spending local credit with 0 atomics).
+    /// Returns `true` while an owning worker is active (spending local credit with 0 global atomics).
     pub fn is_active(&self) -> bool {
         self.active_flag.load(Ordering::Acquire)
     }
@@ -396,7 +396,8 @@ impl HierarchicalBudget {
             return;
         };
         if new_used == 0 || memory::has_waiters() {
-            let extra = self.pooled_idle.0.swap(0, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            let extra = self.pooled_idle.0.swap(0, Ordering::SeqCst);
             upstream.give(bytes.saturating_add(extra));
             return;
         }
@@ -407,7 +408,7 @@ impl HierarchicalBudget {
         let pool_after = prev_pool.saturating_add(bytes);
         let used_now = self.global_used.0.load(Ordering::SeqCst);
         if used_now == 0 || memory::has_waiters() {
-            let drained = self.pooled_idle.0.swap(0, Ordering::AcqRel);
+            let drained = self.pooled_idle.0.swap(0, Ordering::SeqCst);
             if drained > 0 {
                 upstream.give(drained);
             }

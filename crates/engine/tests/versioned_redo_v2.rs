@@ -1776,3 +1776,352 @@ fn phase1_versioned_steady_state_allocs_per_txn_and_scratch_reuse() {
         direct_commit_allocs as f64 / N as f64,
     );
 }
+
+/// `Disk` wrapper injecting deterministic I/O failures on redo syncs to test error propagation
+/// during OID persistence on abort and failed commits (`CLAUDE.md §3`).
+struct FailRedoSyncDisk {
+    inner: Arc<Simulated>,
+    fail_redo_sync: AtomicBool,
+}
+
+impl FailRedoSyncDisk {
+    fn new(inner: Arc<Simulated>) -> Self {
+        Self {
+            inner,
+            fail_redo_sync: AtomicBool::new(false),
+        }
+    }
+
+    fn set_fail_redo_sync(&self, fail: bool) {
+        self.fail_redo_sync.store(fail, Ordering::Release);
+    }
+}
+
+impl Disk for FailRedoSyncDisk {
+    fn lanes(&self) -> usize {
+        self.inner.lanes()
+    }
+
+    fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> amphora_engine::Result<usize> {
+        self.inner.read_at(file, offset, buf)
+    }
+
+    fn write_at(&self, file: File, offset: u64, data: &[u8]) -> amphora_engine::Result<()> {
+        self.inner.write_at(file, offset, data)
+    }
+
+    fn sync(&self, file: File) -> amphora_engine::Result<()> {
+        if matches!(file, File::Redo { .. }) && self.fail_redo_sync.load(Ordering::Acquire) {
+            return Err(LimboError::InternalError(
+                "injected redo sync failure".into(),
+            ));
+        }
+        self.inner.sync(file)
+    }
+
+    fn len(&self, file: File) -> amphora_engine::Result<u64> {
+        self.inner.len(file)
+    }
+
+    fn truncate(&self, file: File, len: u64) -> amphora_engine::Result<()> {
+        self.inner.truncate(file, len)
+    }
+}
+
+/// P1 #4 regression: concurrent `advance_pg_next_oid` and `commit_header` / `set_header` MUST
+/// NEVER clobber `schema_cookie`, `user_version`, or `application_id` in memory or across crash
+/// recovery, AND concurrent `set_header` writers MUST conflict (`WriteWriteConflict`) instead of
+/// silently overwriting each other while still persisting monotonic `pg_next_oid`.
+#[test]
+fn p1_4_advance_pg_next_oid_preserves_concurrent_header_updates_and_rejects_lost_update() {
+    // 1. Exact concurrent interleaving: `advance_pg_next_oid` races with `commit_header` updating
+    //    `schema_cookie` and `user_version` across 64 barrier-synchronized rounds + crash reopen.
+    let disk = Arc::new(Simulated::new(401, 2).unwrap());
+    let final_expected = {
+        let db = Arc::new(Database::open(disk.clone(), 512, 1, cmp).unwrap());
+        let mut d = Descender::new();
+        let initial = HeaderMetadata::new(1, 10, 0x4150_4852, 16_384);
+        db.commit_header(&mut d, initial).unwrap();
+
+        let rounds = 64u32;
+        let mut last_expected = initial;
+        for r in 1..=rounds {
+            let next_cookie = 1 + r;
+            let next_user_ver = 10 + (r as i32) * 3;
+            let next_oid = 16_384 + r * 10;
+            let cur_oid = last_expected.pg_next_oid;
+            let barrier = Arc::new(Barrier::new(2));
+
+            std::thread::scope(|s| {
+                let db1 = db.clone();
+                let b1 = barrier.clone();
+                let h1 = s.spawn(move || {
+                    let mut d1 = Descender::new();
+                    b1.wait();
+                    db1.commit_header(
+                        &mut d1,
+                        HeaderMetadata::new(next_cookie, next_user_ver, 0x4150_4852, cur_oid),
+                    )
+                    .expect("commit_header must not conflict with OID-only advance")
+                });
+
+                let db2 = db.clone();
+                let b2 = barrier.clone();
+                let h2 = s.spawn(move || {
+                    let mut d2 = Descender::new();
+                    b2.wait();
+                    db2.advance_pg_next_oid(&mut d2, next_oid)
+                        .expect("advance_pg_next_oid must succeed")
+                });
+
+                let _ = h1.join().unwrap();
+                let oid_out = h2.join().unwrap();
+                assert!(oid_out >= next_oid);
+            });
+
+            last_expected = HeaderMetadata::new(next_cookie, next_user_ver, 0x4150_4852, next_oid);
+            assert_eq!(
+                db.header_metadata(),
+                last_expected,
+                "round {r}: concurrent advance_pg_next_oid must never revert schema_cookie/user_version"
+            );
+        }
+        last_expected
+    };
+
+    // Power-cut crash recovery MUST preserve schema_cookie, user_version, application_id, AND pg_next_oid!
+    disk.power_cut().unwrap();
+    {
+        let reopened = Database::open(disk, 512, 1, cmp).unwrap();
+        assert_eq!(
+            reopened.header_metadata(),
+            final_expected,
+            "crash reopen must preserve all 4 header fields without lost updates"
+        );
+    }
+
+    // 2. Deterministic concurrent `set_header` lost-update guard: two transactions open at the same
+    //    snapshot both calling `set_header`; the second MUST fail with `WriteWriteConflict` rather
+    //    than silently overwriting the first's header fields, while still persisting its monotonic
+    //    `pg_next_oid` high-water mark cleanly across crash reopen.
+    let disk2 = Arc::new(Simulated::new(402, 2).unwrap());
+    {
+        let db = Database::open(disk2.clone(), 512, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let lane = db.lane();
+
+        let mut txn_a = db.begin().unwrap();
+        let mut txn_b = db.begin().unwrap();
+        db.set_header(&mut txn_a, HeaderMetadata::new(10, 100, 0x1111, 20_000))
+            .unwrap();
+        db.set_header(&mut txn_b, HeaderMetadata::new(11, 200, 0x2222, 25_000))
+            .unwrap();
+
+        db.commit(txn_a, &mut d, lane, true).unwrap();
+        assert_eq!(
+            db.header_metadata(),
+            HeaderMetadata::new(10, 100, 0x1111, 20_000)
+        );
+
+        let conflict = db.commit(txn_b, &mut d, lane, true);
+        assert!(
+            matches!(conflict, Err(LimboError::WriteWriteConflict)),
+            "concurrent set_header must fail with WriteWriteConflict instead of clobbering, got {conflict:?}"
+        );
+        // txn_a's cookie/user_version/app_id stay intact while txn_b's spent OID 25_000 persists.
+        assert_eq!(
+            db.header_metadata(),
+            HeaderMetadata::new(10, 100, 0x1111, 25_000)
+        );
+
+        // 3. Deterministic OID-only advance while a header txn is open must NOT cause a spurious
+        //    conflict and must NOT allow the header txn to regress `pg_next_oid`.
+        let mut txn_c = db.begin().unwrap();
+        db.set_header(&mut txn_c, HeaderMetadata::new(12, 300, 0x3333, 25_000))
+            .unwrap();
+        assert_eq!(db.advance_pg_next_oid(&mut d, 28_000).unwrap(), 28_000);
+        db.commit(txn_c, &mut d, lane, true)
+            .expect("header txn must commit cleanly after concurrent OID-only advance");
+        assert_eq!(
+            db.header_metadata(),
+            HeaderMetadata::new(12, 300, 0x3333, 28_000)
+        );
+    }
+
+    disk2.power_cut().unwrap();
+    let reopened2 = Database::open(disk2, 512, 1, cmp).unwrap();
+    assert_eq!(
+        reopened2.header_metadata(),
+        HeaderMetadata::new(12, 300, 0x3333, 28_000)
+    );
+}
+
+/// P1 #5 regression:
+/// 1. `commit_inner` MUST persist an advanced `pg_next_oid` high-water mark (including after a
+///    rolled-back savepoint with or without an earlier surviving `Op::Header`) inside the SAME
+///    atomic `ts` redo record, honoring `durable = false` with zero extra commits or forced syncs.
+/// 2. `abort`, `abort_returning_scratch`, and failed `commit_inner` MUST propagate typed errors
+///    when OID persistence fails instead of silently discarding them, while still completing abort
+///    cleanup first.
+#[test]
+fn p1_5_atomic_single_ts_oid_commit_and_abort_error_propagation() {
+    // Part 1: Single-ts atomic OID persistence honoring `durable = false`.
+    let disk = Arc::new(Simulated::new(501, 2).unwrap());
+    {
+        let db = Database::open(disk.clone(), 512, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let lane = db.lane();
+
+        let base = HeaderMetadata::new(4, 100, 0x4150_4852, 20_000);
+        db.commit_header(&mut d, base).unwrap();
+
+        // 1a. Savepoint rolled back all `Op::Header` ops; row write survives; `durable = false`.
+        let ts_before = db.newest();
+        let flushes_before = db.log_counters().flushes;
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"kept_row", b"kept_val")
+            .unwrap();
+        let sp = txn.savepoint();
+        db.set_header(&mut txn, HeaderMetadata::new(999, 888, 777, 30_000))
+            .unwrap();
+        db.rollback_to(&mut d, &mut txn, sp).unwrap();
+        assert_eq!(txn.latest_header(), None);
+        assert_eq!(txn.pg_next_oid_high_water(), 30_000);
+
+        let ts = db.commit(txn, &mut d, lane, false).unwrap();
+        assert_eq!(ts, ts_before + 1);
+        assert_eq!(
+            db.newest(),
+            ts,
+            "commit_inner must emit OID advance atomically at single ts (never ts + 1)"
+        );
+        assert_eq!(
+            db.log_counters().flushes,
+            flushes_before,
+            "commit_inner with durable=false must not force a post-commit flush"
+        );
+        assert_eq!(
+            db.header_metadata(),
+            HeaderMetadata::new(4, 100, 0x4150_4852, 30_000)
+        );
+
+        // 1b. Earlier `Op::Header` survives savepoint rollback with stale lower OID (31_000 < 35_000).
+        let ts_before_b = db.newest();
+        let flushes_before_b = db.log_counters().flushes;
+        let mut txn2 = db.begin().unwrap();
+        db.set_header(&mut txn2, HeaderMetadata::new(5, 101, 0x4150_4852, 31_000))
+            .unwrap();
+        let sp2 = txn2.savepoint();
+        db.set_header(&mut txn2, HeaderMetadata::new(6, 102, 0x4150_4852, 35_000))
+            .unwrap();
+        db.rollback_to(&mut d, &mut txn2, sp2).unwrap();
+        assert_eq!(txn2.pg_next_oid_high_water(), 35_000);
+
+        let ts2 = db.commit(txn2, &mut d, lane, false).unwrap();
+        assert_eq!(ts2, ts_before_b + 1);
+        assert_eq!(
+            db.newest(),
+            ts2,
+            "clamped surviving Op::Header must also commit atomically at a single ts"
+        );
+        assert_eq!(
+            db.log_counters().flushes,
+            flushes_before_b,
+            "durable=false must stay honored when clamping surviving Op::Header OID"
+        );
+        assert_eq!(
+            db.header_metadata(),
+            HeaderMetadata::new(5, 101, 0x4150_4852, 35_000)
+        );
+
+        // 1c. `advance_pg_next_oid` with `next_oid <= committed_pg_next_oid` MUST still flush the
+        //     earlier `durable = false` OID advance so power-cut recovery sees 35_000 without needing
+        //     an explicit `db.sync()` call.
+        assert_eq!(db.advance_pg_next_oid(&mut d, 35_000).unwrap(), 35_000);
+    }
+
+    disk.power_cut().unwrap();
+    {
+        let reopened = Database::open(disk, 512, 1, cmp).unwrap();
+        assert_eq!(
+            reopened.header_metadata(),
+            HeaderMetadata::new(5, 101, 0x4150_4852, 35_000)
+        );
+        assert_eq!(
+            read_all_rows(&reopened, 0),
+            BTreeMap::from([(b"kept_row".to_vec(), b"kept_val".to_vec())])
+        );
+    }
+
+    // Part 2a: `abort` MUST propagate OID persistence error while completing rollback cleanup first.
+    {
+        let sim = Arc::new(Simulated::new(502, 1).unwrap());
+        let failing_disk = Arc::new(FailRedoSyncDisk::new(sim));
+        let db = Database::open(failing_disk.clone(), 512, 1, cmp).unwrap();
+        let mut d = Descender::new();
+
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"aborted_row", b"must_vanish")
+            .unwrap();
+        db.set_header(&mut txn, HeaderMetadata::new(77, 88, 99, 40_000))
+            .unwrap();
+
+        failing_disk.set_fail_redo_sync(true);
+        let abort_res = db.abort(txn, &mut d);
+        assert!(
+            abort_res.is_err(),
+            "abort must propagate failed OID persistence error instead of swallowing it"
+        );
+        // Aborted row must have been rolled back BEFORE OID persistence failed.
+        assert_eq!(read_all_rows(&db, 0), BTreeMap::new());
+    }
+
+    // Part 2b: `abort_returning_scratch` MUST propagate OID persistence error and roll back rows.
+    {
+        let sim = Arc::new(Simulated::new(503, 1).unwrap());
+        let failing_disk = Arc::new(FailRedoSyncDisk::new(sim));
+        let db = Database::open(failing_disk.clone(), 512, 1, cmp).unwrap();
+        let mut d = Descender::new();
+
+        let scratch = TxnScratch::new(db.v.clock.budget());
+        let mut txn = db.begin_with_scratch(scratch).unwrap();
+        db.put(&mut d, &mut txn, 0, b"aborted_scratch_row", b"gone")
+            .unwrap();
+        db.set_header(&mut txn, HeaderMetadata::new(77, 88, 99, 41_000))
+            .unwrap();
+
+        failing_disk.set_fail_redo_sync(true);
+        let abort_res = db.abort_returning_scratch(txn, &mut d);
+        assert!(
+            abort_res.is_err(),
+            "abort_returning_scratch must propagate failed OID persistence error"
+        );
+        assert_eq!(read_all_rows(&db, 0), BTreeMap::new());
+    }
+
+    // Part 2c: failed `commit_inner` (e.g. `with()` failure before publish) MUST propagate OID
+    //          persistence error instead of swallowing it with `let _ =`.
+    {
+        let sim = Arc::new(Simulated::new(504, 1).unwrap());
+        let failing_disk = Arc::new(FailRedoSyncDisk::new(sim));
+        let db = Database::open(failing_disk.clone(), 512, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let lane = db.lane();
+
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"failed_commit_row", b"gone")
+            .unwrap();
+        db.set_header(&mut txn, HeaderMetadata::new(77, 88, 99, 42_000))
+            .unwrap();
+
+        failing_disk.set_fail_redo_sync(true);
+        let res = db.commit_with(txn, &mut d, lane, false, || {
+            Err(LimboError::WriteWriteConflict)
+        });
+        assert!(
+            matches!(res, Err(LimboError::InternalError(_))),
+            "failed commit_inner must propagate OID persistence failure (not swallow it), got {res:?}"
+        );
+        assert_eq!(read_all_rows(&db, 0), BTreeMap::new());
+    }
+}

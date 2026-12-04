@@ -226,14 +226,24 @@ pub fn encode_remove_into(out: &mut Vec<u8>, tree: u64, key: &[u8]) -> Result<()
     Ok(())
 }
 
-/// Appends one encoded `Header` op (28-byte LE CRC32C record on [`HEADER_META_TREE`]) to `out`.
-pub fn encode_header_into(out: &mut Vec<u8>, meta: HeaderMetadata) -> Result<()> {
+/// Encodes one `Header` op (28-byte LE CRC32C record on [`HEADER_META_TREE`]) into a fixed-width
+/// stack byte array (zero heap allocations).
+pub fn encode_header_bytes(meta: HeaderMetadata) -> Result<[u8; header_encoded_len()]> {
     let encoded = meta.encode();
     let len_u32 = u32::try_from(encoded.len()).map_err(|_| LimboError::TooBig)?;
-    out.extend_from_slice(&HEADER_META_TREE.to_le_bytes());
-    out.push(KIND_HEADER);
-    out.extend_from_slice(&len_u32.to_le_bytes());
-    out.extend_from_slice(&encoded);
+    let mut out = [0u8; header_encoded_len()];
+    let mut at = 0usize;
+    write_fixed(&mut out, &mut at, &HEADER_META_TREE.to_le_bytes());
+    write_fixed(&mut out, &mut at, &[KIND_HEADER]);
+    write_fixed(&mut out, &mut at, &len_u32.to_le_bytes());
+    write_fixed(&mut out, &mut at, &encoded);
+    Ok(out)
+}
+
+/// Appends one encoded `Header` op (28-byte LE CRC32C record on [`HEADER_META_TREE`]) to `out`.
+pub fn encode_header_into(out: &mut Vec<u8>, meta: HeaderMetadata) -> Result<()> {
+    let bytes = encode_header_bytes(meta)?;
+    out.extend_from_slice(&bytes);
     Ok(())
 }
 
@@ -764,23 +774,41 @@ impl PreparedFrame {
     /// Validates `ops_stream` lengths and computes `body_hash` off-lock for a raw (`FLAG_RAW`)
     /// `MAGIC_V2` record.
     pub fn prepare_raw(ops_stream: &[u8], op_count: u32) -> Result<Self> {
-        let raw_len = u32::try_from(ops_stream.len()).map_err(|_| LimboError::TooBig)?;
+        Self::prepare_raw_parts(ops_stream, &[], op_count)
+    }
+
+    /// Validates concatenated `prefix || suffix` lengths and computes streaming `body_hash`
+    /// without copying into an intermediate buffer.
+    pub fn prepare_raw_parts(prefix: &[u8], suffix: &[u8], op_count: u32) -> Result<Self> {
+        use std::hash::Hasher;
+        let combined_len = prefix
+            .len()
+            .checked_add(suffix.len())
+            .ok_or(LimboError::TooBig)?;
+        let raw_len = u32::try_from(combined_len).map_err(|_| LimboError::TooBig)?;
         if op_count == 0 && raw_len != 0 {
             return Err(LimboError::InternalError(
                 "versioned storage: non-empty redo stream with zero ops".into(),
             ));
         }
-        let max_ops = ops_stream.len().checked_div(MIN_OP_BYTES).unwrap_or(0);
+        let max_ops = combined_len.checked_div(MIN_OP_BYTES).unwrap_or(0);
         if usize::try_from(op_count).ok().is_none_or(|c| c > max_ops) {
             return Err(LimboError::InternalError(
                 "versioned storage: redo op_count exceeds stream bytes".into(),
             ));
         }
         let total = HEAD_V2
-            .checked_add(ops_stream.len())
+            .checked_add(combined_len)
             .ok_or(LimboError::TooBig)?;
         let _ = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
-        let body_hash = twox_hash::XxHash3_64::oneshot(ops_stream);
+        let body_hash = if suffix.is_empty() {
+            twox_hash::XxHash3_64::oneshot(prefix)
+        } else {
+            let mut hasher = twox_hash::XxHash3_64::with_seed(0);
+            hasher.write(prefix);
+            hasher.write(suffix);
+            hasher.finish()
+        };
         Ok(Self {
             flags: FLAG_RAW,
             op_count,
@@ -1882,6 +1910,7 @@ pub struct ReadyFrame<'a> {
     ts: u64,
     header: [u8; HEAD_V2],
     payload: &'a [u8],
+    suffix: &'a [u8],
 }
 
 /// A writer's lane, as [`Redo::lane`] or [`Redo::route_lane`] assigns it.
@@ -2136,18 +2165,33 @@ impl Redo {
         frame: &PreparedFrame,
         payload: &'a [u8],
     ) -> Result<ReadyFrame<'a>> {
+        self.ready_framed_with_suffix(lane, ts, frame, payload, &[])
+    }
+
+    /// [`Redo::ready_framed`] appending a second stack-backed slice (`suffix`, e.g. a synthesized
+    /// `Op::Header`) directly after `payload` in the same `MAGIC_V2` record without heap copies.
+    pub fn ready_framed_with_suffix<'a>(
+        &self,
+        lane: LaneId,
+        ts: u64,
+        frame: &PreparedFrame,
+        payload: &'a [u8],
+        suffix: &'a [u8],
+    ) -> Result<ReadyFrame<'a>> {
         self.usable()?;
         self.get(lane.0)?;
         let expected_body =
             usize::try_from(frame.body_len).map_err(|_| LimboError::IntegerOverflow)?;
-        if payload.len() != expected_body {
+        let actual_body = payload
+            .len()
+            .checked_add(suffix.len())
+            .ok_or(LimboError::TooBig)?;
+        if actual_body != expected_body {
             return Err(LimboError::InternalError(
                 "versioned storage: redo payload length mismatch".into(),
             ));
         }
-        let total = HEAD_V2
-            .checked_add(payload.len())
-            .ok_or(LimboError::TooBig)?;
+        let total = HEAD_V2.checked_add(actual_body).ok_or(LimboError::TooBig)?;
         let _ = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
         let turn = self.turn.load(Ordering::Acquire);
         let _ = self.logged.get(turn).ok_or_else(missing)?;
@@ -2156,6 +2200,7 @@ impl Redo {
             ts,
             header: frame.stamp(ts),
             payload,
+            suffix,
         })
     }
 
@@ -2167,9 +2212,11 @@ impl Redo {
             ts,
             header,
             payload,
+            suffix,
         } = ready;
         let total = HEAD_V2
             .checked_add(payload.len())
+            .and_then(|n| n.checked_add(suffix.len()))
             .ok_or(LimboError::IntegerOverflow)?;
         let n = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
         let turn = self.turn.load(Ordering::Acquire);
@@ -2178,9 +2225,13 @@ impl Redo {
         {
             let mut p = target.pending.lock();
             let dst = p.bytes.get_mut(turn).ok_or_else(missing)?;
-            dst.reserve(total);
+            dst.try_reserve(total)
+                .map_err(|_| LimboError::OutOfMemory)?;
             dst.extend_from_slice(&header);
             dst.extend_from_slice(payload);
+            if !suffix.is_empty() {
+                dst.extend_from_slice(suffix);
+            }
             if let Some(count) = p.records.get_mut(turn) {
                 *count = count.saturating_add(1);
             }

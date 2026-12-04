@@ -710,6 +710,13 @@ pub struct Database {
     /// Lock-free mirror of `header.pg_next_oid` updated under `header` lock for zero-lock
     /// steady-state commit/abort/end_unwritten checks.
     committed_pg_next_oid: AtomicU32,
+    /// Commit timestamp of the latest explicit `Op::Header` updating non-OID fields
+    /// (`schema_cookie`, `user_version`, `application_id`), used to detect concurrent header
+    /// lost updates without false conflicts against OID-only advances.
+    header_content_ts: AtomicU64,
+    /// Commit timestamp of the latest commit that advanced `pg_next_oid` (stored with `Release`
+    /// before `committed_pg_next_oid` so `advance_pg_next_oid` can verify durability).
+    header_oid_ts: AtomicU64,
     /// Monotonic mutation counter for `header`, compared with `settled_header_epoch` at checkpoint.
     header_epoch: AtomicU64,
     /// `header_epoch` as of the last settled checkpoint.
@@ -754,6 +761,15 @@ pub struct Collections {
 /// Orders the overflow tree's keys: by bytes, whatever the database's comparison.
 fn bytes_order() -> Comparator {
     Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+}
+
+/// Per-commit routing, durability, scratch retention, and monotonic OID floor options.
+#[derive(Clone, Copy)]
+struct CommitOpts {
+    fixed_lane: Option<LaneId>,
+    durable: bool,
+    keep_scratch: bool,
+    oid_floor: u32,
 }
 
 /// What [`Database::lock`] took: the version its statement's snapshot saw, a later one (whole), or
@@ -925,6 +941,8 @@ impl Database {
             orders: Mutex::new(orders),
             header: Mutex::new(recovered_header),
             committed_pg_next_oid: AtomicU32::new(recovered_header.pg_next_oid),
+            header_content_ts: AtomicU64::new(0),
+            header_oid_ts: AtomicU64::new(0),
             header_epoch: AtomicU64::new(header_epoch),
             settled_header_epoch: AtomicU64::new(0),
             collection: Collection::default(),
@@ -1060,6 +1078,8 @@ impl Database {
             orders: Mutex::new(HashMap::new()),
             header: Mutex::new(HeaderMetadata::default()),
             committed_pg_next_oid: AtomicU32::new(0),
+            header_content_ts: AtomicU64::new(0),
+            header_oid_ts: AtomicU64::new(0),
             header_epoch: AtomicU64::new(0),
             settled_header_epoch: AtomicU64::new(0),
             collection: Collection::default(),
@@ -1190,7 +1210,7 @@ impl Database {
     /// Buffers an atomic [`HeaderMetadata`] update on `txn` (`Op::Header`), enforcing the
     /// database's monotonic `pg_next_oid` floor so OIDs never regress.
     pub fn set_header(&self, txn: &mut Txn, meta: HeaderMetadata) -> Result<()> {
-        let floor = self.header.lock().pg_next_oid;
+        let floor = self.committed_pg_next_oid.load(Ordering::Acquire);
         txn.set_header(meta.with_monotonic_oid(floor))
     }
 
@@ -1199,25 +1219,44 @@ impl Database {
     pub fn commit_header(&self, d: &mut Descender, meta: HeaderMetadata) -> Result<HeaderMetadata> {
         let mut txn = self.begin()?;
         self.set_header(&mut txn, meta)?;
-        let _ = self.commit_once(txn, d, None, true, false, || Ok(()))?;
-        Ok(self.header_metadata())
+        let (_, _, _, committed) =
+            self.commit_inner_with_header(txn, d, None, true, false, || Ok(()))?;
+        Ok(committed.unwrap_or_else(|| self.header_metadata()))
     }
 
-    /// Monotonically advances and durably persists `pg_next_oid` via [`Op::Header`] without
-    /// altering `schema_cookie`, `user_version`, or `application_id` (`S1.5.4`).
+    /// Monotonically advances and durably persists `pg_next_oid` via [`Op::Header`] synthesized
+    /// under `Clock::publish` without altering `schema_cookie`, `user_version`, or
+    /// `application_id` (`S1.5.4`).
     pub fn advance_pg_next_oid(&self, d: &mut Descender, next_oid: u32) -> Result<u32> {
-        let cur = self.header_metadata();
-        if next_oid <= cur.pg_next_oid {
-            return Ok(cur.pg_next_oid);
+        let cur_oid = self.committed_pg_next_oid.load(Ordering::Acquire);
+        if next_oid <= cur_oid {
+            let oid_ts = self.header_oid_ts.load(Ordering::Acquire);
+            if oid_ts > 0 && self.redo.durable() < oid_ts {
+                self.redo.sync_all(&*self.disk, oid_ts)?;
+            }
+            return Ok(self.committed_pg_next_oid.load(Ordering::Acquire));
         }
-        let updated = cur.with_monotonic_oid(next_oid);
-        let committed = self.commit_header(d, updated)?;
-        Ok(committed.pg_next_oid)
+        let txn = self.begin()?;
+        let (_, _, _, committed) = self.commit_once(
+            txn,
+            d,
+            CommitOpts {
+                fixed_lane: None,
+                durable: true,
+                keep_scratch: false,
+                oid_floor: next_oid,
+            },
+            || Ok(()),
+        )?;
+        Ok(committed.map_or_else(
+            || self.committed_pg_next_oid.load(Ordering::Acquire),
+            |h| h.pg_next_oid,
+        ))
     }
 
-    /// Applies any [`Op::Header`] record present in `redo` into `self.header` under the publish
-    /// lock (enforcing monotonic `pg_next_oid`).
-    fn apply_committed_header_from_redo(&self, redo: &RedoBuf) -> Result<()> {
+    /// Extracts the latest [`Op::Header`] record encoded in `redo`, clamping `pg_next_oid`
+    /// monotonically across multiple header updates in the same transaction.
+    fn latest_header_in_redo(redo: &RedoBuf) -> Result<Option<HeaderMetadata>> {
         let mut latest: Option<HeaderMetadata> = None;
         for op in OpIter::new(redo.as_bytes()) {
             if let OpRef::Header(meta) = op? {
@@ -1227,15 +1266,7 @@ impl Database {
                 });
             }
         }
-        if let Some(meta) = latest {
-            let mut hdr = self.header.lock();
-            let floor = hdr.pg_next_oid.max(meta.pg_next_oid);
-            *hdr = meta.with_monotonic_oid(floor);
-            self.committed_pg_next_oid
-                .store(hdr.pg_next_oid, Ordering::Release);
-            self.header_epoch.fetch_add(1, Ordering::AcqRel);
-        }
-        Ok(())
+        Ok(latest)
     }
 
     pub fn begin(&self) -> Result<Txn> {
@@ -1611,27 +1642,11 @@ impl Database {
         keep_scratch: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
-        let oid_hw = txn.pg_next_oid_high_water();
-        let res = self.commit_once(txn, d, fixed_lane, durable, keep_scratch, with);
-        // S1.5.4: if a savepoint rollback (or failed commit) left an advanced monotonic
-        // `pg_next_oid` high-water mark beyond the committed header, durably persist it now via a
-        // standalone `Op::Header` commit (flat non-recursive call into `commit_once`).
-        if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
-            match res {
-                Ok(ok) => {
-                    self.advance_pg_next_oid(d, oid_hw)?;
-                    return Ok(ok);
-                }
-                Err(e) => {
-                    let _ = self.advance_pg_next_oid(d, oid_hw);
-                    return Err(e);
-                }
-            }
-        }
-        res
+        self.commit_inner_with_header(txn, d, fixed_lane, durable, keep_scratch, with)
+            .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
     }
 
-    fn commit_once(
+    fn commit_inner_with_header(
         &self,
         txn: Txn,
         d: &mut Descender,
@@ -1639,19 +1654,64 @@ impl Database {
         durable: bool,
         keep_scratch: bool,
         with: impl FnOnce() -> Result<()>,
-    ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
+    ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
+        let oid_hw = txn.pg_next_oid_high_water();
+        match self.commit_once(
+            txn,
+            d,
+            CommitOpts {
+                fixed_lane,
+                durable,
+                keep_scratch,
+                oid_floor: oid_hw,
+            },
+            with,
+        ) {
+            Ok(ok) => Ok(ok),
+            Err(e) => {
+                // S1.5.4: if a failed commit left an unpersisted monotonic `pg_next_oid`
+                // high-water mark beyond the committed header, durably persist it and propagate
+                // any persistence failure cleanly (`CLAUDE.md §3`).
+                if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
+                    let _ = self.advance_pg_next_oid(d, oid_hw)?;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn commit_once(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        opts: CommitOpts,
+        with: impl FnOnce() -> Result<()>,
+    ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
         // Shared for the publish, which a checkpoint's timestamp must not split, and for a
         // rollback a failed append makes, which changes pages.
+        let txn_start = txn.snapshot().start;
+        let txn_has_header = txn.latest_header().is_some();
+        let oid_floor = opts.oid_floor.max(txn.pg_next_oid_high_water());
         let mut changes = 0usize;
-        let mut chosen_lane = fixed_lane.unwrap_or_else(|| self.redo.route_lane(0));
+        let mut chosen_lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(0));
+        let mut committed_header: Option<HeaderMetadata> = None;
         let (ts, scratch) = {
             let _changing = self.gate.read();
             let prepare = |redo: &RedoBuf| {
-                let (frame, compressed) = self.lz4_scratch.prepare_frame(
-                    redo.as_bytes(),
-                    redo.op_count(),
-                    self.v.clock.budget(),
-                )?;
+                let needs_raw_oid_suffix = !txn_has_header
+                    && oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire);
+                let (frame, compressed) = if needs_raw_oid_suffix {
+                    (
+                        PreparedFrame::prepare_raw(redo.as_bytes(), redo.op_count())?,
+                        None,
+                    )
+                } else {
+                    self.lz4_scratch.prepare_frame(
+                        redo.as_bytes(),
+                        redo.op_count(),
+                        self.v.clock.budget(),
+                    )?
+                };
                 let whole = if self.columns.read().is_empty() {
                     None
                 } else {
@@ -1666,13 +1726,60 @@ impl Database {
                 Option<Lz4ScratchGuard<'_>>,
                 Option<Vec<Op>>,
             )| {
-                let lane = fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
+                let lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
                 chosen_lane = lane;
-                changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
-                let payload = compressed
-                    .as_ref()
-                    .map_or_else(|| redo.as_bytes(), Lz4ScratchGuard::as_slice);
-                let ready = self.redo.ready_framed(lane, ts, &frame, payload)?;
+
+                let latest_redo_header = if txn_has_header {
+                    Self::latest_header_in_redo(redo)?
+                } else {
+                    None
+                };
+                let (append_header, new_header) = if let Some(meta) = latest_redo_header {
+                    if self.header_content_ts.load(Ordering::Acquire) > txn_start {
+                        return Err(LimboError::WriteWriteConflict);
+                    }
+                    let cur = *self.header.lock();
+                    let floor = cur.pg_next_oid.max(oid_floor).max(meta.pg_next_oid);
+                    let effective = meta.with_monotonic_oid(floor);
+                    let append = if effective.pg_next_oid > meta.pg_next_oid {
+                        Some(effective)
+                    } else {
+                        None
+                    };
+                    (append, Some((effective, true)))
+                } else if oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire) {
+                    let cur = *self.header.lock();
+                    if oid_floor > cur.pg_next_oid {
+                        let effective = cur.with_monotonic_oid(oid_floor);
+                        (Some(effective), Some((effective, false)))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+
+                let hdr_op_buf = append_header.map(redo::encode_header_bytes).transpose()?;
+                let ready = if let Some(ref suffix) = hdr_op_buf {
+                    let op_count = redo.op_count().checked_add(1).ok_or(LimboError::TooBig)?;
+                    changes = usize::try_from(op_count).unwrap_or(usize::MAX);
+                    let synth_frame =
+                        PreparedFrame::prepare_raw_parts(redo.as_bytes(), suffix, op_count)?;
+                    self.redo.ready_framed_with_suffix(
+                        lane,
+                        ts,
+                        &synth_frame,
+                        redo.as_bytes(),
+                        suffix,
+                    )?
+                } else {
+                    changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
+                    let payload = compressed
+                        .as_ref()
+                        .map_or_else(|| redo.as_bytes(), Lz4ScratchGuard::as_slice);
+                    self.redo.ready_framed(lane, ts, &frame, payload)?
+                };
+
                 let feeds = self.columns.read();
                 let whole = if feeds.is_empty() {
                     None
@@ -1683,7 +1790,21 @@ impl Database {
                 };
                 with()?;
                 self.redo.push_framed(ready)?;
-                self.apply_committed_header_from_redo(redo)?;
+                if let Some((effective, is_content_update)) = new_header {
+                    let mut hdr = self.header.lock();
+                    let prev_oid = hdr.pg_next_oid;
+                    *hdr = effective;
+                    if effective.pg_next_oid > prev_oid {
+                        self.header_oid_ts.store(ts, Ordering::Release);
+                    }
+                    self.committed_pg_next_oid
+                        .store(effective.pg_next_oid, Ordering::Release);
+                    if is_content_update {
+                        self.header_content_ts.store(ts, Ordering::Release);
+                    }
+                    self.header_epoch.fetch_add(1, Ordering::AcqRel);
+                    committed_header = Some(effective);
+                }
                 drop(compressed);
                 if let Some(whole) = whole {
                     for feed in feeds.iter() {
@@ -1692,19 +1813,19 @@ impl Database {
                 }
                 Ok(())
             };
-            if keep_scratch {
+            if opts.keep_scratch {
                 self.v
                     .commit_logged_returning_scratch(txn, d, prepare, log)?
             } else {
                 (self.v.commit_logged(txn, d, prepare, log)?, None)
             }
         };
-        if durable {
+        if opts.durable {
             self.redo.sync(&*self.disk, chosen_lane, ts)?;
         }
         self.owe(changes, d);
         self.checkpoint_when_due();
-        Ok((ts, chosen_lane, scratch))
+        Ok((ts, chosen_lane, scratch, committed_header))
     }
 
     /// Checkpoints once the redo log a recovery would replay holds as many bytes as the data file
@@ -1940,10 +2061,10 @@ impl Database {
             let _changing = self.gate.read();
             self.v.abort(txn, d)?;
         }
-        // S1.5.4: rolled-back DDL never regresses `pg_next_oid`; persist the high-water mark if
-        // this aborted transaction advanced it past the committed header.
+        // S1.5.4: rolled-back DDL never regresses `pg_next_oid`; durably persist the high-water
+        // mark if this aborted transaction advanced it past the committed header.
         if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
-            let _ = self.advance_pg_next_oid(d, oid_hw);
+            let _ = self.advance_pg_next_oid(d, oid_hw)?;
         }
         Ok(())
     }
@@ -1960,7 +2081,7 @@ impl Database {
             self.v.abort_returning_scratch(txn, d)?
         };
         if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
-            let _ = self.advance_pg_next_oid(d, oid_hw);
+            let _ = self.advance_pg_next_oid(d, oid_hw)?;
         }
         Ok(scratch)
     }

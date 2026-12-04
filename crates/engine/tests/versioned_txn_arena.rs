@@ -1311,3 +1311,163 @@ fn deterministic_model_oracle_nested_savepoints_and_robin_hood_stress() {
     drop(credit);
     assert_eq!(budget.global_used(), 0);
 }
+
+/// P2 #7 regression: an invalidated savepoint from a rolled-back sibling branch whose final
+/// `BufferedWrite` (offset, key, value, kind, prev) matches the current branch MUST be rejected
+/// with `Err(LimboError::TxError(_))` and MUST NEVER corrupt `latest_header_idx` (both after full
+/// rollback to 0 and after partial rollback to a surviving prefix).
+#[test]
+fn p2_7_rollback_to_rejects_invalidated_sibling_branch_with_identical_tail_and_preserves_header() {
+    let budget = HierarchicalBudget::new(4 * MIB, 4);
+    let mut credit = budget.acquire_lease().expect("acquire lease");
+    let mut arena = TxnArena::new(&budget);
+
+    // Case 1: Full rollback to start, sibling branch has identical final `BufferedWrite` at offset 28
+    // (`HeaderMetadata::ENCODED_LEN`) while index 0 changed from `Put` (28B) to `HeaderUpdate` (28B).
+    let s0 = arena.mark();
+    arena
+        .put(&mut credit, 1, b"pad", &[0u8; 25])
+        .expect("branch1 28-byte pad put");
+    assert_eq!(arena.bytes_len(), HeaderMetadata::ENCODED_LEN);
+    arena
+        .put(&mut credit, 1, b"k", b"v")
+        .expect("branch1 tail put");
+    assert_eq!(arena.latest_header().expect("branch1 latest"), None);
+    let sp_branch1 = arena.mark();
+
+    arena.rollback_to(s0).expect("rollback to s0");
+
+    let header_branch2 = HeaderMetadata::new(7, 42, 0x4150_4852, 20_000);
+    arena
+        .put_header(&mut credit, header_branch2)
+        .expect("branch2 header at index 0");
+    assert_eq!(arena.bytes_len(), HeaderMetadata::ENCODED_LEN);
+    arena
+        .put(&mut credit, 1, b"k", b"v")
+        .expect("branch2 identical tail put");
+    assert_eq!(
+        arena.latest_header().expect("branch2 latest before probe"),
+        Some(header_branch2)
+    );
+
+    let err = arena.rollback_to(sp_branch1);
+    assert!(
+        matches!(err, Err(LimboError::TxError(_))),
+        "sibling-branch savepoint with identical final BufferedWrite must fail with TxError, got {err:?}"
+    );
+    assert_eq!(
+        arena.latest_header().expect("branch2 latest preserved"),
+        Some(header_branch2),
+        "rejected sibling-branch rollback must never corrupt latest_header_idx"
+    );
+    assert_eq!(arena.get(1, b"k"), Some(BufferedLookup::Put(b"v")));
+    assert_eq!(arena.charged_bytes(), arena.capacity_bytes());
+
+    // Case 2: Partial rollback to a non-empty surviving prefix (`writes_len == 1`), then diverge
+    // onto a sibling branch with identical length, byte cursor, and final `BufferedWrite`.
+    arena.reset(&mut credit);
+    arena
+        .put(&mut credit, 1, b"prefix", b"keep")
+        .expect("surviving prefix");
+    let sp_prefix = arena.mark();
+
+    arena
+        .put(&mut credit, 1, b"pad", &[0u8; 25])
+        .expect("partial branch1 28-byte pad");
+    arena
+        .put(&mut credit, 1, b"tail", b"same")
+        .expect("partial branch1 tail");
+    let sp_partial_sibling = arena.mark();
+
+    arena
+        .rollback_to(sp_prefix)
+        .expect("rollback to surviving prefix");
+
+    let partial_hdr = HeaderMetadata::new(11, 99, 0x1234_5678, 25_000);
+    arena
+        .put_header(&mut credit, partial_hdr)
+        .expect("partial branch2 header");
+    arena
+        .put(&mut credit, 1, b"tail", b"same")
+        .expect("partial branch2 identical tail");
+
+    let err2 = arena.rollback_to(sp_partial_sibling);
+    assert!(
+        matches!(err2, Err(LimboError::TxError(_))),
+        "partial-rollback sibling savepoint with identical tail must fail with TxError, got {err2:?}"
+    );
+    assert_eq!(
+        arena
+            .latest_header()
+            .expect("partial branch2 header intact"),
+        Some(partial_hdr)
+    );
+    assert_eq!(arena.get(1, b"prefix"), Some(BufferedLookup::Put(b"keep")));
+    assert_eq!(arena.get(1, b"tail"), Some(BufferedLookup::Put(b"same")));
+
+    // Ancestor savepoint `sp_prefix` on the live branch MUST remain valid and perform 0 allocations.
+    let allocs_before = arena.alloc_events();
+    arena
+        .rollback_to(sp_prefix)
+        .expect("ancestor savepoint must remain valid");
+    assert_eq!(arena.alloc_events(), allocs_before);
+    assert_eq!(
+        arena.latest_header().expect("after ancestor rollback"),
+        None
+    );
+    assert_eq!(arena.get(1, b"prefix"), Some(BufferedLookup::Put(b"keep")));
+    assert_eq!(arena.get(1, b"tail"), None);
+    assert_eq!(arena.charged_bytes(), arena.capacity_bytes());
+
+    // Case 3: Multi-level nested partial rollbacks (depth 3): ancestor marks stay valid while
+    // invalidated sibling marks at EVERY nested level fail with `TxError`.
+    arena.put(&mut credit, 1, b"lvl1", b"a").expect("lvl1 a");
+    let sp_lvl1_a = arena.mark();
+    arena.put(&mut credit, 1, b"lvl2", b"a").expect("lvl2 a");
+    let sp_lvl2_a = arena.mark();
+    arena.rollback_to(sp_lvl1_a).expect("rollback to lvl1_a");
+    arena.put(&mut credit, 1, b"lvl2", b"a").expect("lvl2 b");
+    assert!(matches!(
+        arena.rollback_to(sp_lvl2_a),
+        Err(LimboError::TxError(_))
+    ));
+    assert!(arena.rollback_to(sp_lvl1_a).is_ok());
+    assert!(arena.rollback_to(sp_prefix).is_ok());
+    assert_eq!(arena.charged_bytes(), arena.capacity_bytes());
+
+    drop(arena);
+    drop(credit);
+    assert_eq!(budget.global_used(), 0);
+
+    // Case 4: Tight budget refusal when `branch_runs` would grow after a partial rollback leaves
+    // all prior writes intact and maintains exact `charged_bytes() == capacity_bytes()`.
+    {
+        // 2 rows on 1 key (no ryow growth on 2nd write):
+        // write 0: "k0"(2B) + "v0"(2B) + 1 BufferedWrite(24B) + 2 RyowSlots(32B) = 60B
+        // write 1: "k0"(2B) + "v1"(2B) + 1 BufferedWrite(24B) = +28B -> 88B exact!
+        // After rolling back write 1 to `sp1`, re-writing "k0" needs 16B for `branch_runs` -> refuses!
+        let tight = HierarchicalBudget::new(88, 2);
+        let mut tight_credit = tight.acquire_lease().expect("tight lease");
+        let mut tight_arena = TxnArena::new(&tight);
+        tight_arena
+            .put(&mut tight_credit, 1, b"k0", b"v0")
+            .expect("write 0");
+        let sp1 = tight_arena.mark();
+        tight_arena
+            .put(&mut tight_credit, 1, b"k0", b"v1")
+            .expect("write 1");
+        assert_eq!(tight_arena.charged_bytes(), 88);
+        tight_arena.rollback_to(sp1).expect("rollback to sp1");
+        let refuse = tight_arena.put(&mut tight_credit, 1, b"k0", b"v2");
+        assert!(
+            matches!(refuse, Err(LimboError::MemoryBudget(ref f)) if f.what == ARENA_BUDGET_TAG),
+            "expected MemoryBudget refusal when branch_runs cannot grow, got {refuse:?}"
+        );
+        assert_eq!(tight_arena.writes_len(), 1);
+        assert_eq!(tight_arena.get(1, b"k0"), Some(BufferedLookup::Put(b"v0")));
+        assert_eq!(tight_arena.charged_bytes(), tight_arena.capacity_bytes());
+        drop(tight_arena);
+        drop(tight_credit);
+        assert_eq!(tight.global_used(), 0);
+    }
+}

@@ -399,8 +399,7 @@ pub struct SavepointMark {
     writes_len: usize,
     bytes_len: usize,
     latest_header_idx: Option<u32>,
-    tail_write: Option<BufferedWrite>,
-    tail_digest: u64,
+    tail_epoch: u64,
 }
 
 impl SavepointMark {
@@ -610,6 +609,10 @@ pub struct TxnArena<'a> {
     read_bytes_pinned: usize,
     latest_header_idx: Option<u32>,
     pg_next_oid_high_water: u32,
+    base_branch_epoch: u64,
+    active_branch_epoch: u64,
+    next_branch_epoch: u64,
+    branch_runs: Vec<(usize, u64)>,
     charged_bytes: u64,
     ewma_txn_bytes: u64,
     ewma_bytes_slab: u64,
@@ -618,6 +621,7 @@ pub struct TxnArena<'a> {
     ewma_read_spans_len: u64,
     ewma_ryow_slots_len: u64,
     ewma_order_scratch_len: u64,
+    ewma_branch_runs_len: u64,
     alloc_events: u64,
     last_rollback_steps: usize,
 }
@@ -663,6 +667,10 @@ impl<'a> TxnArena<'a> {
             read_bytes_pinned: 0,
             latest_header_idx: None,
             pg_next_oid_high_water: 0,
+            base_branch_epoch: 1,
+            active_branch_epoch: 1,
+            next_branch_epoch: 1,
+            branch_runs: Vec::new(),
             charged_bytes: 0,
             ewma_txn_bytes: 0,
             ewma_bytes_slab: 0,
@@ -671,6 +679,7 @@ impl<'a> TxnArena<'a> {
             ewma_read_spans_len: 0,
             ewma_ryow_slots_len: 0,
             ewma_order_scratch_len: 0,
+            ewma_branch_runs_len: 0,
             alloc_events: 0,
             last_rollback_steps: 0,
         }
@@ -718,14 +727,17 @@ impl<'a> TxnArena<'a> {
         header: HeaderMetadata,
     ) -> Result<()> {
         let new_write_idx = self.checked_next_write_index()?;
+        let write_pos = self.writes.len();
         let new_bytes_len = checked_slab_end(self.bytes.len(), 0, HeaderMetadata::ENCODED_LEN)?;
         let new_writes_len = self.writes.len().checked_add(1).ok_or(LimboError::TooBig)?;
+        let new_runs_len = self.next_branch_runs_len()?;
 
         let meta = WriteMeta::new(WriteKind::HeaderUpdate, self.latest_header_idx)?;
         let effective_oid = self.pg_next_oid_high_water.max(header.pg_next_oid);
         let encoded = header.with_monotonic_oid(effective_oid).encode();
 
-        let _ = self.reserve_write_buffers(credit, new_bytes_len, new_writes_len, None)?;
+        let _ =
+            self.reserve_write_buffers(credit, new_bytes_len, new_writes_len, new_runs_len, None)?;
 
         let off = u32::try_from(self.bytes.len()).map_err(|_| LimboError::TooBig)?;
         let val_len = u32::try_from(HeaderMetadata::ENCODED_LEN).map_err(|_| LimboError::TooBig)?;
@@ -737,6 +749,7 @@ impl<'a> TxnArena<'a> {
             val_len,
             meta,
         });
+        self.record_write_branch(write_pos);
         self.latest_header_idx = Some(new_write_idx);
         self.pg_next_oid_high_water = effective_oid;
         Ok(())
@@ -791,16 +804,13 @@ impl<'a> TxnArena<'a> {
     /// Captures an O(1) savepoint bookmark for later [`Self::rollback_to`].
     #[inline]
     pub fn mark(&self) -> SavepointMark {
-        let tail_write = self.writes.last().copied();
-        let tail_digest = tail_write.map_or(0, |w| self.write_entry_digest(&w));
         SavepointMark {
             arena_id: self.arena_id,
             txn_epoch: self.txn_epoch,
             writes_len: self.writes.len(),
             bytes_len: self.bytes.len(),
             latest_header_idx: self.latest_header_idx,
-            tail_write,
-            tail_digest,
+            tail_epoch: self.last_write_epoch(),
         }
     }
 
@@ -825,6 +835,24 @@ impl<'a> TxnArena<'a> {
                 "txn_arena: savepoint mark is invalid, stale, or already rolled past".into(),
             ));
         }
+        if mark.writes_len == 0 {
+            if mark.tail_epoch != 0 || mark.latest_header_idx.is_some() {
+                return Err(LimboError::TxError(
+                    "txn_arena: malformed savepoint mark".into(),
+                ));
+            }
+        } else {
+            let Some(tail_idx) = mark.writes_len.checked_sub(1) else {
+                return Err(LimboError::TxError(
+                    "txn_arena: malformed savepoint mark".into(),
+                ));
+            };
+            if self.epoch_at_write(tail_idx) != mark.tail_epoch {
+                return Err(LimboError::TxError(
+                    "txn_arena: savepoint mark belongs to a rolled-back branch".into(),
+                ));
+            }
+        }
         if let Some(hdr_idx) = mark.latest_header_idx {
             let hdr_usize = usize::try_from(hdr_idx).map_err(|_| LimboError::IntegerOverflow)?;
             let Some(hdr_write) = self.writes.get(hdr_usize) else {
@@ -835,25 +863,6 @@ impl<'a> TxnArena<'a> {
             if hdr_usize >= mark.writes_len || hdr_write.kind() != WriteKind::HeaderUpdate {
                 return Err(LimboError::TxError(
                     "txn_arena: savepoint header index no longer references a HeaderUpdate".into(),
-                ));
-            }
-        }
-        if let Some(expected_tail) = mark.tail_write {
-            let Some(tail_idx) = mark.writes_len.checked_sub(1) else {
-                return Err(LimboError::TxError(
-                    "txn_arena: malformed savepoint mark".into(),
-                ));
-            };
-            let Some(actual_tail) = self.writes.get(tail_idx) else {
-                return Err(LimboError::TxError(
-                    "txn_arena: savepoint tail out of range".into(),
-                ));
-            };
-            if *actual_tail != expected_tail
-                || self.write_entry_digest(actual_tail) != mark.tail_digest
-            {
-                return Err(LimboError::TxError(
-                    "txn_arena: savepoint mark belongs to a rolled-back branch".into(),
                 ));
             }
         }
@@ -871,6 +880,20 @@ impl<'a> TxnArena<'a> {
             self.last_rollback_steps = 0;
             return Ok(());
         }
+
+        let next_epoch = self
+            .next_branch_epoch
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        while self
+            .branch_runs
+            .last()
+            .is_some_and(|&(start, _)| start >= target_len)
+        {
+            let _ = self.branch_runs.pop();
+        }
+        self.next_branch_epoch = next_epoch;
+        self.active_branch_epoch = next_epoch;
 
         if target_len == 0 {
             self.writes.clear();
@@ -912,13 +935,15 @@ impl<'a> TxnArena<'a> {
         let used_rs = u64::try_from(self.read_spans.len()).unwrap_or(u64::MAX);
         let used_ryow_slots = u64::try_from(required_ryow_cap(self.ryow_live)).unwrap_or(u64::MAX);
         let used_order = u64::try_from(self.peak_order_scratch_len).unwrap_or(u64::MAX);
+        let used_runs = u64::try_from(self.branch_runs.len()).unwrap_or(u64::MAX);
 
         let txn_footprint = used_bytes
             .saturating_add(used_writes.saturating_mul(elem_bytes::<BufferedWrite>()))
             .saturating_add(used_rp.saturating_mul(elem_bytes::<KeySlice>()))
             .saturating_add(used_rs.saturating_mul(elem_bytes::<SpanSlice>()))
             .saturating_add(used_ryow_slots.saturating_mul(elem_bytes::<RyowSlot>()))
-            .saturating_add(used_order.saturating_mul(elem_bytes::<u32>()));
+            .saturating_add(used_order.saturating_mul(elem_bytes::<u32>()))
+            .saturating_add(used_runs.saturating_mul(elem_bytes::<(usize, u64)>()));
 
         update_ewma(&mut self.ewma_txn_bytes, txn_footprint);
         update_ewma(&mut self.ewma_bytes_slab, used_bytes);
@@ -927,6 +952,7 @@ impl<'a> TxnArena<'a> {
         update_ewma(&mut self.ewma_read_spans_len, used_rs);
         update_ewma(&mut self.ewma_ryow_slots_len, used_ryow_slots);
         update_ewma(&mut self.ewma_order_scratch_len, used_order);
+        update_ewma(&mut self.ewma_branch_runs_len, used_runs);
 
         credit.record_txn_footprint(txn_footprint);
 
@@ -935,6 +961,10 @@ impl<'a> TxnArena<'a> {
         self.read_points.clear();
         self.read_spans.clear();
         self.order_scratch.clear();
+        self.branch_runs.clear();
+        self.base_branch_epoch = 1;
+        self.active_branch_epoch = 1;
+        self.next_branch_epoch = 1;
         self.peak_order_scratch_len = 0;
         self.read_bytes_pinned = 0;
         self.latest_header_idx = None;
@@ -952,6 +982,10 @@ impl<'a> TxnArena<'a> {
         self.read_spans = Vec::new();
         self.ryow_slots = Vec::new();
         self.order_scratch = Vec::new();
+        self.branch_runs = Vec::new();
+        self.base_branch_epoch = 1;
+        self.active_branch_epoch = 1;
+        self.next_branch_epoch = 1;
         self.ryow_live = 0;
         self.peak_order_scratch_len = 0;
         self.read_bytes_pinned = 0;
@@ -1192,6 +1226,7 @@ impl<'a> TxnArena<'a> {
             .saturating_add(vec_cap_bytes(&self.read_spans))
             .saturating_add(vec_cap_bytes(&self.ryow_slots))
             .saturating_add(vec_cap_bytes(&self.order_scratch))
+            .saturating_add(vec_cap_bytes(&self.branch_runs))
     }
 
     /// Allocated byte capacity of the contiguous `bytes` slab.
@@ -1254,8 +1289,10 @@ impl<'a> TxnArena<'a> {
         kind: WriteKind,
     ) -> Result<()> {
         let new_write_idx = self.checked_next_write_index()?;
+        let write_pos = self.writes.len();
         let new_bytes_len = checked_slab_end(self.bytes.len(), key.len(), value.len())?;
         let new_writes_len = self.writes.len().checked_add(1).ok_or(LimboError::TooBig)?;
+        let new_runs_len = self.next_branch_runs_len()?;
 
         let hash = hash_tree_key(tree, key);
         let existing_slot = self.ryow_find_slot(tree, key, hash);
@@ -1275,8 +1312,13 @@ impl<'a> TxnArena<'a> {
             self.ryow_growth_target(next_live)?
         };
 
-        let new_ryow_vec =
-            self.reserve_write_buffers(credit, new_bytes_len, new_writes_len, new_ryow_len)?;
+        let new_ryow_vec = self.reserve_write_buffers(
+            credit,
+            new_bytes_len,
+            new_writes_len,
+            new_runs_len,
+            new_ryow_len,
+        )?;
 
         let off = u32::try_from(self.bytes.len()).map_err(|_| LimboError::TooBig)?;
         let key_len = u32::try_from(key.len()).map_err(|_| LimboError::TooBig)?;
@@ -1290,6 +1332,7 @@ impl<'a> TxnArena<'a> {
             val_len,
             meta,
         });
+        self.record_write_branch(write_pos);
 
         if let Some(pos) = existing_slot {
             if let Some(slot) = self.ryow_slots.get_mut(pos) {
@@ -1330,20 +1373,48 @@ impl<'a> TxnArena<'a> {
         Ok(())
     }
 
-    fn write_entry_digest(&self, write: &BufferedWrite) -> u64 {
-        let mut hasher = RapidHasher::default();
-        write.tree.hash(&mut hasher);
-        write.off.hash(&mut hasher);
-        write.key_len.hash(&mut hasher);
-        write.val_len.hash(&mut hasher);
-        write.meta.0.hash(&mut hasher);
-        if let Some(k) = slice_range(&self.bytes, write.off, write.key_len) {
-            k.hash(&mut hasher);
+    #[inline]
+    fn last_write_epoch(&self) -> u64 {
+        if self.writes.is_empty() {
+            0
+        } else {
+            self.branch_runs
+                .last()
+                .map_or(self.base_branch_epoch, |&(_, epoch)| epoch)
         }
-        if let Some(v) = slice_range(&self.bytes, write.val_offset(), write.val_len) {
-            v.hash(&mut hasher);
+    }
+
+    #[inline]
+    fn epoch_at_write(&self, idx: usize) -> u64 {
+        if self.branch_runs.is_empty() {
+            return self.base_branch_epoch;
         }
-        hasher.finish()
+        let pos = self.branch_runs.partition_point(|&(start, _)| start <= idx);
+        match pos.checked_sub(1).and_then(|i| self.branch_runs.get(i)) {
+            Some(&(_, epoch)) => epoch,
+            None => self.base_branch_epoch,
+        }
+    }
+
+    #[inline]
+    fn next_branch_runs_len(&self) -> Result<usize> {
+        if !self.writes.is_empty() && self.last_write_epoch() != self.active_branch_epoch {
+            self.branch_runs
+                .len()
+                .checked_add(1)
+                .ok_or(LimboError::TooBig)
+        } else {
+            Ok(self.branch_runs.len())
+        }
+    }
+
+    #[inline]
+    fn record_write_branch(&mut self, write_pos: usize) {
+        if write_pos == 0 {
+            self.base_branch_epoch = self.active_branch_epoch;
+        } else if self.last_write_epoch() != self.active_branch_epoch {
+            self.branch_runs.push((write_pos, self.active_branch_epoch));
+        }
     }
 
     fn checked_next_write_index(&self) -> Result<u32> {
@@ -1621,15 +1692,19 @@ impl<'a> TxnArena<'a> {
         credit: &mut CreditLease<'_>,
         bytes_needed: usize,
         writes_needed: usize,
+        runs_needed: usize,
         new_ryow_len: Option<usize>,
     ) -> Result<Option<(Vec<RyowSlot>, usize)>> {
         let bytes_cur_cap = self.bytes.capacity();
         let writes_cur_cap = self.writes.capacity();
+        let runs_cur_cap = self.branch_runs.capacity();
 
         let bytes_min_cap = bytes_needed.max(bytes_cur_cap);
         let writes_min_cap = writes_needed.max(writes_cur_cap);
+        let runs_min_cap = runs_needed.max(runs_cur_cap);
         let bytes_target_cap = geometric_target(bytes_cur_cap, bytes_needed);
         let writes_target_cap = geometric_target(writes_cur_cap, writes_needed);
+        let runs_target_cap = geometric_target(runs_cur_cap, runs_needed);
 
         let ryow_alloc_bytes = match new_ryow_len {
             Some(n) => checked_array_bytes::<RyowSlot>(n)?,
@@ -1640,6 +1715,11 @@ impl<'a> TxnArena<'a> {
                 writes_cur_cap,
                 writes_min_cap,
             )?)
+            .and_then(|v| {
+                v.checked_add(
+                    checked_growth_delta::<(usize, u64)>(runs_cur_cap, runs_min_cap).ok()?,
+                )
+            })
             .and_then(|v| v.checked_add(ryow_alloc_bytes))
             .ok_or(LimboError::IntegerOverflow)?;
         if total_min == 0 {
@@ -1651,51 +1731,69 @@ impl<'a> TxnArena<'a> {
                 writes_cur_cap,
                 writes_target_cap,
             )?)
+            .and_then(|v| {
+                v.checked_add(
+                    checked_growth_delta::<(usize, u64)>(runs_cur_cap, runs_target_cap).ok()?,
+                )
+            })
             .and_then(|v| v.checked_add(ryow_alloc_bytes))
             .ok_or(LimboError::IntegerOverflow)?;
 
-        let (grant_bytes_cap, grant_writes_cap, reserved) =
+        let (grant_bytes_cap, grant_writes_cap, grant_runs_cap, reserved) =
             match reserve_with_exact_fallback(credit, total_target, total_min)? {
-                ReserveGrant::Geometric => (bytes_target_cap, writes_target_cap, total_target),
-                ReserveGrant::ExactFit => (bytes_min_cap, writes_min_cap, total_min),
+                ReserveGrant::Geometric => (
+                    bytes_target_cap,
+                    writes_target_cap,
+                    runs_target_cap,
+                    total_target,
+                ),
+                ReserveGrant::ExactFit => (bytes_min_cap, writes_min_cap, runs_min_cap, total_min),
             };
 
         if let Err(err) = grow_vec_exact(&mut self.bytes, grant_bytes_cap, &mut self.alloc_events) {
-            rollback_pair_growth(
-                &mut self.bytes,
-                &mut self.writes,
+            self.rollback_write_growth(
                 bytes_cur_cap,
                 writes_cur_cap,
+                runs_cur_cap,
                 reserved,
                 credit,
-                &mut self.charged_bytes,
             );
             return Err(err);
         }
         if let Err(err) = grow_vec_exact(&mut self.writes, grant_writes_cap, &mut self.alloc_events)
         {
-            rollback_pair_growth(
-                &mut self.bytes,
-                &mut self.writes,
+            self.rollback_write_growth(
                 bytes_cur_cap,
                 writes_cur_cap,
+                runs_cur_cap,
                 reserved,
                 credit,
-                &mut self.charged_bytes,
+            );
+            return Err(err);
+        }
+        if let Err(err) = grow_vec_exact(
+            &mut self.branch_runs,
+            grant_runs_cap,
+            &mut self.alloc_events,
+        ) {
+            self.rollback_write_growth(
+                bytes_cur_cap,
+                writes_cur_cap,
+                runs_cur_cap,
+                reserved,
+                credit,
             );
             return Err(err);
         }
         let new_ryow = if let Some(n) = new_ryow_len {
             let mut table: Vec<RyowSlot> = Vec::new();
             if table.try_reserve_exact(n).is_err() {
-                rollback_pair_growth(
-                    &mut self.bytes,
-                    &mut self.writes,
+                self.rollback_write_growth(
                     bytes_cur_cap,
                     writes_cur_cap,
+                    runs_cur_cap,
                     reserved,
                     credit,
-                    &mut self.charged_bytes,
                 );
                 return Err(LimboError::OutOfMemory);
             }
@@ -1713,24 +1811,53 @@ impl<'a> TxnArena<'a> {
             >(
                 writes_cur_cap
             )))
+            .saturating_add(
+                vec_cap_bytes(&self.branch_runs)
+                    .saturating_sub(cap_bytes_sat::<(usize, u64)>(runs_cur_cap)),
+            )
             .saturating_add(new_ryow_cap_bytes);
 
         if let Err(err) =
             finalize_reserved_delta(credit, &mut self.charged_bytes, reserved, actual_delta)
         {
             drop(new_ryow);
-            rollback_pair_growth(
-                &mut self.bytes,
-                &mut self.writes,
+            self.rollback_write_growth(
                 bytes_cur_cap,
                 writes_cur_cap,
+                runs_cur_cap,
                 reserved,
                 credit,
-                &mut self.charged_bytes,
             );
             return Err(err);
         }
         Ok(new_ryow)
+    }
+
+    fn rollback_write_growth(
+        &mut self,
+        old_bytes_cap: usize,
+        old_writes_cap: usize,
+        old_runs_cap: usize,
+        reserved: u64,
+        credit: &mut CreditLease<'_>,
+    ) {
+        restore_vec_cap(&mut self.bytes, old_bytes_cap);
+        restore_vec_cap(&mut self.writes, old_writes_cap);
+        restore_vec_cap(&mut self.branch_runs, old_runs_cap);
+        let remaining = vec_cap_bytes(&self.bytes)
+            .saturating_sub(cap_bytes_sat::<u8>(old_bytes_cap))
+            .saturating_add(vec_cap_bytes(&self.writes).saturating_sub(cap_bytes_sat::<
+                BufferedWrite,
+            >(
+                old_writes_cap
+            )))
+            .saturating_add(
+                vec_cap_bytes(&self.branch_runs)
+                    .saturating_sub(cap_bytes_sat::<(usize, u64)>(old_runs_cap)),
+            );
+        let kept = remaining.min(reserved);
+        self.charged_bytes = self.charged_bytes.saturating_add(kept);
+        credit.release(reserved.saturating_sub(kept));
     }
 
     fn reserve_order_scratch(&mut self, credit: &mut CreditLease<'_>, needed: usize) -> Result<()> {
@@ -1802,6 +1929,11 @@ impl<'a> TxnArena<'a> {
             self.ewma_order_scratch_len,
             &mut self.alloc_events,
         ));
+        freed_total = freed_total.saturating_add(contract_vec(
+            &mut self.branch_runs,
+            self.ewma_branch_runs_len,
+            &mut self.alloc_events,
+        ));
         freed_total = freed_total.saturating_add(contract_ryow_slots(
             &mut self.ryow_slots,
             self.ewma_ryow_slots_len,
@@ -1826,6 +1958,7 @@ impl Drop for TxnArena<'_> {
             self.read_spans = Vec::new();
             self.ryow_slots = Vec::new();
             self.order_scratch = Vec::new();
+            self.branch_runs = Vec::new();
             self.budget.as_ref().give(bytes);
         }
     }
