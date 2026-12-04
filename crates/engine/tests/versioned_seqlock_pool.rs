@@ -4,9 +4,9 @@
 //! page with `LimboError::MemoryBudget` once every frame is pinned (S1.4.3).
 
 use amphora_engine::storage::machine_profile::{DurabilityKind, MachineProfile};
-use amphora_engine::storage::versioned::blink::{Descender, Tree};
+use amphora_engine::storage::versioned::blink::{Change, Descender, Tree};
 use amphora_engine::storage::versioned::disk::{Disk, File, Simulated};
-use amphora_engine::storage::versioned::page::{self, PAGE_SIZE};
+use amphora_engine::storage::versioned::page::{self, Flags, PAGE_SIZE};
 use amphora_engine::storage::versioned::pool::Pool;
 use amphora_engine::storage::versioned::seqlock_pool::{
     FrameId, OptimisticFrame, OutOfFrame, PageId, Pinned, ReadRefused, SlabPool, WriteLatch,
@@ -1281,4 +1281,303 @@ fn s1_4_4_d_concurrent_blink_splits_eviction_and_optimistic_readers_zero_torn_re
         assert_eq!(all.len(), TOTAL_KEYS);
         assert!(all.windows(2).all(|w| w[0].0 < w[1].0));
     }
+}
+
+/// CC-1.INT-ZERO-ALLOC Deliverable 2: verifies dirty-range `PageWrite` (`write_range`/`dirty_range`/
+/// `finish`) and zero-shadow-copy `DirectPageWrite` (`Pool::write_direct`) flush strictly the
+/// modified bytes/words (e.g. 8 B / 1 word vs 4096 B / 512 words baseline, 0 B 4 KiB copy-in),
+/// preserve surrounding bytes bit-for-bit across unaligned word boundaries, perform 0 heap
+/// allocations on steady-state B-link in-place overwrites, and never expose torn writes to
+/// concurrent optimistic readers.
+#[test]
+fn cc1_dirty_range_and_direct_page_write_eliminates_8kib_shadow_copy_with_concurrent_readers() {
+    let pool = Pool::new(64);
+    let p = pool.allocate().unwrap();
+
+    // Seed the page with a recognizable non-zero pattern.
+    let mut expected = [0u8; PAGE_SIZE];
+    for (idx, b) in expected.iter_mut().enumerate() {
+        *b = ((idx.wrapping_mul(37) ^ 0xA5) & 0xFF) as u8;
+    }
+    {
+        let mut w = pool.write(p).unwrap();
+        w.write_range(0, &expected).unwrap();
+        let (bytes, words) = w.finish();
+        assert_eq!(bytes, PAGE_SIZE);
+        assert_eq!(words, PAGE_WORDS);
+    }
+
+    // 1. Untouched PageWrite flushes 0 bytes / 0 words.
+    {
+        let w = pool.write(p).unwrap();
+        assert_eq!(w.dirty_range(), None);
+        let (bytes, words) = w.finish();
+        assert_eq!(bytes, 0);
+        assert_eq!(words, 0);
+    }
+
+    // 2. Aligned 8-byte dirty-range write flushes strictly 8 B / 1 u64 word (vs 4096 B / 512 words).
+    let aligned_patch = 0x1122_3344_5566_7788u64.to_le_bytes();
+    expected[512..520].copy_from_slice(&aligned_patch);
+    let (aligned_bytes, aligned_words) = {
+        let mut w = pool.write(p).unwrap();
+        w.write_range(512, &aligned_patch).unwrap();
+        assert_eq!(w.dirty_range(), Some(512..520));
+        w.finish()
+    };
+    assert_eq!(
+        aligned_bytes, 8,
+        "aligned 8B write must flush 8 bytes, not 4096"
+    );
+    assert_eq!(
+        aligned_words, 1,
+        "aligned 8B write must touch strictly 1 u64 word"
+    );
+    {
+        let r = pool.read(p).unwrap();
+        assert_eq!(&*r, &expected);
+    }
+
+    // 3. Unaligned 10-byte span crossing 3 u64 words (1007..1017 -> leading partial word 125,
+    //    full middle word 126, trailing partial word 127) must flush strictly 10 B / 3 words and
+    //    leave all surrounding bytes in words 125 & 127 bit-for-bit untouched.
+    let unaligned_patch = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x42, 0x99];
+    expected[1007..1017].copy_from_slice(&unaligned_patch);
+    let (unaligned_bytes, unaligned_words) = {
+        let mut w = pool.write(p).unwrap();
+        w.write_range(1007, &unaligned_patch).unwrap();
+        assert_eq!(w.dirty_range(), Some(1007..1017));
+        w.finish()
+    };
+    assert_eq!(unaligned_bytes, 10);
+    assert_eq!(unaligned_words, 3);
+    {
+        let r = pool.read(p).unwrap();
+        assert_eq!(&*r, &expected);
+    }
+
+    // 4. Out-of-frame range must fail closed with `OutOfFrame` without mutating dirty range.
+    {
+        let mut w = pool.write(p).unwrap();
+        assert!(w.write_range(PAGE_SIZE - 4, &[1, 2, 3, 4, 5]).is_err());
+        assert_eq!(w.dirty_range(), None);
+        let (bytes, words) = w.finish();
+        assert_eq!((bytes, words), (0, 0));
+    }
+
+    // 5. DirectPageWrite (`Pool::write_direct`): 0 B 4 KiB copy-in, targeted read + 8 B write.
+    let direct_patch = 0xFEED_FACE_CAFE_BABEu64.to_le_bytes();
+    expected[2048..2056].copy_from_slice(&direct_patch);
+    {
+        let mut dw = pool.write_direct(p).unwrap();
+        let mut before = [0u8; 8];
+        dw.read_at(512..520, &mut before).unwrap();
+        assert_eq!(before, aligned_patch);
+        let words = dw.write_at(2048, &direct_patch).unwrap();
+        assert_eq!(words, 1);
+        assert_eq!(dw.bytes_written(), 8);
+        assert_eq!(dw.words_written(), 1);
+    }
+    {
+        let r = pool.read(p).unwrap();
+        assert_eq!(&*r, &expected);
+    }
+
+    // 6. DirectPageWrite -> materialize() preserves prior direct writes and flushes new dirty span.
+    let mat_patch = [0x77u8; 6];
+    expected[3001..3007].copy_from_slice(&mat_patch);
+    {
+        let dw = pool.write_direct(p).unwrap();
+        let mut check = [0u8; 8];
+        dw.read_at(2048..2056, &mut check).unwrap();
+        assert_eq!(check, direct_patch);
+        let mut pw = dw.materialize();
+        assert_eq!(pw.dirty_range(), None);
+        pw.write_range(3001, &mat_patch).unwrap();
+        let (bytes, words) = pw.finish();
+        assert_eq!(bytes, 6);
+        assert_eq!(words, 1);
+    }
+    {
+        let r = pool.read(p).unwrap();
+        assert_eq!(&*r, &expected);
+    }
+
+    // 7. B-link in-place same-length & shrinking overwrites allocate 0 heap objects!
+    let tree = Tree::create(&pool, Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap();
+    let mut d = Descender::new();
+    for k in 0..32u64 {
+        tree.put(&pool, &mut d, &k.to_be_bytes(), &[0x11u8; 16])
+            .unwrap();
+    }
+    let inplace_allocs = allocations_in(|| {
+        for round in 0..200u64 {
+            let mut val = [0u8; 16];
+            val[..8].copy_from_slice(&round.to_le_bytes());
+            val[8..].copy_from_slice(&(!round).to_le_bytes());
+            tree.modify(&pool, &mut d, &7u64.to_be_bytes(), |_| {
+                Ok((
+                    Change::Put(std::borrow::Cow::Borrowed(val.as_slice()), Flags::default()),
+                    (),
+                ))
+            })
+            .unwrap();
+        }
+    });
+    assert_eq!(
+        inplace_allocs, 0,
+        "steady-state B-link in-place leaf overwrite must allocate 0 heap objects"
+    );
+    let final_val = tree
+        .get(&pool, &mut d, &7u64.to_be_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(&final_val[..8], &199u64.to_le_bytes());
+    assert_eq!(&final_val[8..], &(!199u64).to_le_bytes());
+
+    // Shrinking and growing overwrites (triggering direct shrink & materialize fallback) work cleanly.
+    tree.put(&pool, &mut d, &7u64.to_be_bytes(), b"tiny")
+        .unwrap();
+    assert_eq!(
+        tree.get(&pool, &mut d, &7u64.to_be_bytes()).unwrap(),
+        Some(b"tiny".to_vec())
+    );
+    let big = vec![0x5Au8; 256];
+    tree.put(&pool, &mut d, &7u64.to_be_bytes(), &big).unwrap();
+    assert_eq!(
+        tree.get(&pool, &mut d, &7u64.to_be_bytes()).unwrap(),
+        Some(big)
+    );
+
+    // 8. Concurrent dirty-range & direct writes under optimistic readers: 0 torn reads, 0 lost updates!
+    const SLOTS: usize = 8;
+    const WRITERS: usize = 4;
+    const READERS: usize = 8;
+    const UPDATES_PER_WRITER: u64 = 1_500;
+    // Unaligned 24-byte slots: offset = 13 + slot * 32 (crosses u64 word boundaries every write!).
+    let target_page = pool.allocate().unwrap();
+    let slot_off = |slot: usize| 13 + slot * 32;
+    let encode_slot = |slot: usize, gen: u64| -> [u8; 24] {
+        let mut buf = [0u8; 24];
+        let tag = (slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ gen;
+        let check = tag.rotate_left(19) ^ 0xA5A5_5A5A_1234_5678;
+        buf[0..8].copy_from_slice(&gen.to_le_bytes());
+        buf[8..16].copy_from_slice(&tag.to_le_bytes());
+        buf[16..24].copy_from_slice(&check.to_le_bytes());
+        buf
+    };
+    let verify_slot = |slot: usize, raw: &[u8]| -> Option<u64> {
+        let gen = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+        let tag = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+        let check = u64::from_le_bytes(raw[16..24].try_into().ok()?);
+        let expected_tag = (slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ gen;
+        let expected_check = expected_tag.rotate_left(19) ^ 0xA5A5_5A5A_1234_5678;
+        if tag == expected_tag && check == expected_check {
+            Some(gen)
+        } else {
+            None
+        }
+    };
+    {
+        let mut w = pool.write(target_page).unwrap();
+        for s in 0..SLOTS {
+            w.write_range(slot_off(s), &encode_slot(s, 0)).unwrap();
+        }
+        let _ = w.finish();
+    }
+
+    let committed: Vec<AtomicU64> = (0..SLOTS).map(|_| AtomicU64::new(0)).collect();
+    let remaining = AtomicU64::new(WRITERS as u64);
+    let done = AtomicBool::new(false);
+    let torn = AtomicU64::new(0);
+    let lost = AtomicU64::new(0);
+    let reads = AtomicU64::new(0);
+    let start = Barrier::new(WRITERS + READERS);
+
+    std::thread::scope(|s| {
+        for w_id in 0..WRITERS {
+            let (pool, committed, remaining, done, start) =
+                (&pool, &committed, &remaining, &done, &start);
+            s.spawn(move || {
+                start.wait();
+                for step in 1..=UPDATES_PER_WRITER {
+                    let slot = (w_id * 2) + ((step as usize) & 1);
+                    let off = slot_off(slot);
+                    let bytes = encode_slot(slot, step);
+                    if step % 2 == 0 {
+                        let mut dw = pool.write_direct(target_page).unwrap();
+                        let words = dw.write_at(off, &bytes).unwrap();
+                        assert_eq!(
+                            words, 4,
+                            "24B unaligned at off%8==5 spans strictly 4 u64 words"
+                        );
+                    } else {
+                        let mut pw = pool.write(target_page).unwrap();
+                        pw.write_range(off, &bytes).unwrap();
+                        let (flushed_bytes, flushed_words) = pw.finish();
+                        assert_eq!(flushed_bytes, 24);
+                        assert_eq!(flushed_words, 4);
+                    }
+                    committed[slot].store(step, Ordering::Release);
+                }
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    done.store(true, Ordering::Release);
+                }
+            });
+        }
+        for r_id in 0..READERS {
+            let (pool, committed, done, torn, lost, reads, start) =
+                (&pool, &committed, &done, &torn, &lost, &reads, &start);
+            s.spawn(move || {
+                start.wait();
+                let mut iter = 0u64;
+                while iter < 4_000 || !done.load(Ordering::Acquire) {
+                    let slot = ((r_id as u64 + iter) as usize) % SLOTS;
+                    let off = slot_off(slot);
+                    let floor = committed[slot].load(Ordering::Acquire);
+                    let raw = loop {
+                        match pool
+                            .try_read_optimistic(target_page, |snap| {
+                                let mut buf = [0u8; 24];
+                                snap.read_bytes(off..off + 24, &mut buf)?;
+                                Ok(buf)
+                            })
+                            .unwrap()
+                        {
+                            Some((buf, _)) => break buf,
+                            None => std::thread::yield_now(),
+                        }
+                    };
+                    match verify_slot(slot, &raw) {
+                        Some(gen) => {
+                            if gen < floor {
+                                lost.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        None => {
+                            torn.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    iter += 1;
+                }
+            });
+        }
+    });
+
+    assert_eq!(
+        torn.load(Ordering::Relaxed),
+        0,
+        "optimistic readers observed torn dirty-range write"
+    );
+    assert_eq!(
+        lost.load(Ordering::Relaxed),
+        0,
+        "optimistic readers observed stale generation"
+    );
+    assert!(reads.load(Ordering::Relaxed) >= (READERS as u64) * 4_000);
+    eprintln!(
+        "CC1_DIRTY_RANGE_WRITE: aligned_8b=({aligned_bytes}B, {aligned_words}w vs 4096B/512w) unaligned_10b=({unaligned_bytes}B, {unaligned_words}w) inplace_blink_allocs={inplace_allocs} concurrent_reads={} torn=0 lost=0",
+        reads.load(Ordering::Relaxed),
+    );
 }

@@ -47,6 +47,8 @@ use super::credit_lease::{CreditLease, HierarchicalBudget};
 use super::epoch_slots::{
     EpochGuard, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED, STATUS_OPEN,
 };
+use super::escrow_bamboo::{EscrowReservation, EscrowSlot, EscrowSlotId, EscrowTable};
+use super::hdcc_caracal::{HotKeyController, HotKeySketch};
 use super::memory::{self, ReclaimGuard, Source};
 use super::page::{self, Flags};
 use super::pool::Pool;
@@ -61,10 +63,51 @@ use crate::sync::atomic::{self, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::cmp::Ordering as Order;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::mem::size_of;
+use std::num::NonZeroUsize;
 use std::task::Waker;
+use std::time::Instant;
+
+/// RFC 6298 §2.3 (Jacobson/Karels) EWMA smoothing denominator (`α = 1/8`), matching `txn_arena.rs`
+/// and `credit_lease.rs`.
+const SCRATCH_EWMA_DENOMINATOR: u64 = 8;
+/// CLRS §17.4 dynamic-table contraction high-water multiplier (`4×` learned EWMA).
+const SCRATCH_HIGH_WATER_MULTIPLIER: u64 = 4;
+/// CLRS §17.4 dynamic-table contraction target multiplier (`2×` learned EWMA).
+const SCRATCH_TARGET_MULTIPLIER: u64 = 2;
+
+/// Deterministic 64-bit FNV-1a key hash over `(tree, key)` for [`HotKeyController`] /
+/// [`HotKeySketch`] tracking (zero allocations).
+#[inline]
+#[must_use]
+pub fn hot_key_hash(tree: u64, key: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in tree.to_le_bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in key {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// RFC 6298 §2.3 EWMA step (`α = 1/8`) matching `txn_arena.rs` and `credit_lease.rs`.
+#[inline]
+fn update_scratch_ewma(ewma: &mut u64, sample: u64) {
+    if *ewma == 0 {
+        *ewma = sample;
+        return;
+    }
+    let delta = sample.abs_diff(*ewma).div_ceil(SCRATCH_EWMA_DENOMINATOR);
+    *ewma = if sample >= *ewma {
+        ewma.saturating_add(delta)
+    } else {
+        ewma.saturating_sub(delta)
+    };
+}
 
 /// Ids at or above this name a transaction; below it, a commit timestamp.
 const TX: u64 = 1 << 63;
@@ -126,6 +169,21 @@ pub struct Clock {
     waiting: AtomicU64,
     /// What versions, transactions' records and kept commits may hold.
     budget: Budget,
+    /// Optional fixed-size HDCC [`HotKeyController`] / [`HotKeySketch`] initialized on demand via
+    /// [`Versioned::enable_hot_key_tracking`]; zero overhead when uninitialized.
+    hot_keys: OnceLock<HotKeyController>,
+    /// Exact byte charge recorded in `budget.credit_budget()` for `hot_keys` (refunded on drop).
+    hot_keys_charged: AtomicU64,
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        let charged = self.hot_keys_charged.swap(0, Ordering::AcqRel);
+        if charged > 0 {
+            drop(self.hot_keys.take());
+            self.budget.credit_budget().give(charged);
+        }
+    }
 }
 
 /// Which open transaction each waiting one waits for, and who is woken when one ends
@@ -138,18 +196,54 @@ struct Waits {
     told: FxHashMap<u64, Vec<(Option<u64>, Waker)>>,
 }
 
+/// Per-tree open writer state consolidated into one record (`data-structures-first`):
+/// `first` holds the single-writer fast slot with zero heap allocation, `extra` retains capacity
+/// across concurrent multi-writer overlaps, and `idle` holds waiters for `when_unwritten`.
+#[derive(Default)]
+struct TreeWriting {
+    count: u64,
+    first: Option<std::thread::ThreadId>,
+    extra: Vec<std::thread::ThreadId>,
+    idle: Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
+}
+
+impl TreeWriting {
+    fn add_writer(&mut self, thread: std::thread::ThreadId) -> Result<()> {
+        let next = self
+            .count
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if self.first.is_none() {
+            self.first = Some(thread);
+        } else {
+            self.extra.push(thread);
+        }
+        self.count = next;
+        Ok(())
+    }
+
+    fn remove_writer(&mut self, thread: Option<std::thread::ThreadId>) {
+        self.count = self.count.saturating_sub(1);
+        if let Some(thread) = thread {
+            if self.first == Some(thread) {
+                self.first = self.extra.pop();
+            } else if let Some(at) = self.extra.iter().position(|t| *t == thread) {
+                self.extra.swap_remove(at);
+            }
+        }
+    }
+
+    fn has_thread(&self, thread: std::thread::ThreadId) -> bool {
+        self.first == Some(thread) || self.extra.contains(&thread)
+    }
+}
+
 /// Each tree's open writers, and who waits for a tree to have none (G7 step 2, `AC-NS.2.1`): one
-/// lock, so a waiter that found writers is told by the last one's end.
+/// lock, so a waiter that found writers is told by the last one's end. Bounded by live trees
+/// (entries removed on [`Versioned::drop_tree`]).
 #[derive(Default)]
 struct Writing {
-    counts: BTreeMap<u64, u64>,
-    /// The thread each open writer of a tree changed it on, one entry a writer (lane g7s2-17): a
-    /// waiter on the same thread would wait on itself, so it is refused. Bounded as `counts` is.
-    threads: BTreeMap<u64, Vec<std::thread::ThreadId>>,
-    /// Woken, each once, when the tree's last open writer ends, by waiter: one a skipping build
-    /// that waits for its table's writers (`AMPHORA_SKIP_BUILD=wait`), so bounded by the builds
-    /// under way; a waiter that gives up first takes itself out ([`Clock::give_up`]).
-    idle: BTreeMap<u64, Vec<(u64, std::sync::mpsc::SyncSender<()>)>>,
+    trees: FxHashMap<u64, TreeWriting>,
     /// The next waiter's number.
     next_waiter: u64,
 }
@@ -172,21 +266,6 @@ pub enum UnwrittenRefusal {
     /// The waiter's deadline (its statement's) passed before the writers ended.
     #[error("the deadline passed before the table's writers ended")]
     Deadline,
-}
-
-fn count_in(map: &mut BTreeMap<Ts, u64>, at: Ts) -> Result<()> {
-    let n = map.entry(at).or_insert(0);
-    *n = n.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-    Ok(())
-}
-
-fn count_out(map: &mut BTreeMap<Ts, u64>, at: Ts) {
-    if let Some(n) = map.get_mut(&at) {
-        *n = n.saturating_sub(1);
-        if *n == 0 {
-            map.remove(&at);
-        }
-    }
 }
 
 /// Returns this host's available parallelism (at least 1) as the shard count for [`Budget`].
@@ -1474,12 +1553,47 @@ pub struct Snapshot {
     own: Option<u64>,
 }
 
-/// Reusable per-connection transaction scratch bundle holding a warm [`TxnArena`] and
-/// [`CreditLease`] across transactions (`Switch` reuse path).
+/// Reusable per-connection transaction scratch bundle holding a warm [`TxnArena`], [`CreditLease`],
+/// and pooled commit buffers (`redo`, `changed`, recycled key buffers, `trees`, `locked`, `reads`)
+/// across transactions (`Switch` reuse path). All retained capacities stay strictly accounted in
+/// `budget` and contract adaptively via CLRS §17.4 / RFC 6298 §2.3 EWMA.
 pub struct TxnScratch {
     budget: Arc<BudgetInner>,
     arena: TxnArena<'static>,
     lease: Option<CreditLease<'static>>,
+    redo: RedoBuf,
+    changed: Vec<(u64, Vec<u8>)>,
+    changed_cap_charged: u64,
+    key_pool: Vec<Vec<u8>>,
+    key_pool_cap_charged: u64,
+    key_pool_keys_charged: u64,
+    trees: Vec<u64>,
+    locked: Vec<(u64, Vec<u8>)>,
+    reads: Reads,
+    ewma_redo_bytes: u64,
+    ewma_changed_len: u64,
+    ewma_key_bytes: u64,
+    ewma_trees_len: u64,
+    ewma_locked_len: u64,
+}
+
+struct TxnScratchParts {
+    arena: TxnArena<'static>,
+    lease: Option<CreditLease<'static>>,
+    redo: RedoBuf,
+    changed: Vec<(u64, Vec<u8>)>,
+    changed_cap_charged: u64,
+    key_pool: Vec<Vec<u8>>,
+    key_pool_cap_charged: u64,
+    key_pool_keys_charged: u64,
+    trees: Vec<u64>,
+    locked: Vec<(u64, Vec<u8>)>,
+    reads: Reads,
+    ewma_redo_bytes: u64,
+    ewma_changed_len: u64,
+    ewma_key_bytes: u64,
+    ewma_trees_len: u64,
+    ewma_locked_len: u64,
 }
 
 impl TxnScratch {
@@ -1491,6 +1605,53 @@ impl TxnScratch {
             budget: Arc::clone(&budget.inner),
             arena: TxnArena::new_shared(Arc::clone(cb)),
             lease,
+            redo: RedoBuf::new(),
+            changed: Vec::new(),
+            changed_cap_charged: 0,
+            key_pool: Vec::new(),
+            key_pool_cap_charged: 0,
+            key_pool_keys_charged: 0,
+            trees: Vec::new(),
+            locked: Vec::new(),
+            reads: Reads::default(),
+            ewma_redo_bytes: 0,
+            ewma_changed_len: 0,
+            ewma_key_bytes: 0,
+            ewma_trees_len: 0,
+            ewma_locked_len: 0,
+        }
+    }
+
+    fn into_parts(mut self) -> TxnScratchParts {
+        let cb = Arc::clone(self.budget.credit_budget());
+        let arena = std::mem::replace(&mut self.arena, TxnArena::new_shared(cb));
+        let lease = self.lease.take();
+        let redo = std::mem::replace(&mut self.redo, RedoBuf::new());
+        let changed = std::mem::take(&mut self.changed);
+        let changed_cap_charged = std::mem::take(&mut self.changed_cap_charged);
+        let key_pool = std::mem::take(&mut self.key_pool);
+        let key_pool_cap_charged = std::mem::take(&mut self.key_pool_cap_charged);
+        let key_pool_keys_charged = std::mem::take(&mut self.key_pool_keys_charged);
+        let trees = std::mem::take(&mut self.trees);
+        let locked = std::mem::take(&mut self.locked);
+        let reads = std::mem::take(&mut self.reads);
+        TxnScratchParts {
+            arena,
+            lease,
+            redo,
+            changed,
+            changed_cap_charged,
+            key_pool,
+            key_pool_cap_charged,
+            key_pool_keys_charged,
+            trees,
+            locked,
+            reads,
+            ewma_redo_bytes: self.ewma_redo_bytes,
+            ewma_changed_len: self.ewma_changed_len,
+            ewma_key_bytes: self.ewma_key_bytes,
+            ewma_trees_len: self.ewma_trees_len,
+            ewma_locked_len: self.ewma_locked_len,
         }
     }
 
@@ -1506,6 +1667,42 @@ impl TxnScratch {
     #[must_use]
     pub fn arena_charged_bytes(&self) -> u64 {
         self.arena.charged_bytes()
+    }
+}
+
+impl Drop for TxnScratch {
+    fn drop(&mut self) {
+        // Free pooled buffers FIRST before releasing their charges to `HierarchicalBudget`.
+        let redo_bytes = std::mem::take(&mut self.redo.bytes);
+        let redo_charged = std::mem::take(&mut self.redo.charged);
+        self.redo.op_count = 0;
+        let changed = std::mem::take(&mut self.changed);
+        let changed_cap_charged = std::mem::take(&mut self.changed_cap_charged);
+        let key_pool = std::mem::take(&mut self.key_pool);
+        let key_pool_cap_charged = std::mem::take(&mut self.key_pool_cap_charged);
+        let key_pool_keys_charged = std::mem::take(&mut self.key_pool_keys_charged);
+        let trees = std::mem::take(&mut self.trees);
+        let locked = std::mem::take(&mut self.locked);
+        let reads = std::mem::take(&mut self.reads);
+        drop(redo_bytes);
+        drop(changed);
+        drop(key_pool);
+        drop(trees);
+        drop(locked);
+        drop(reads);
+        let total = redo_charged
+            .saturating_add(changed_cap_charged)
+            .saturating_add(key_pool_cap_charged)
+            .saturating_add(key_pool_keys_charged);
+        if total > 0 {
+            if let Some(mut lease) = self.lease.take() {
+                let _ = lease.resume();
+                lease.release(total);
+                drop(lease);
+            } else {
+                self.budget.credit_budget().give(total);
+            }
+        }
     }
 }
 
@@ -1529,6 +1726,20 @@ pub struct Txn {
     changed: Vec<(u64, Vec<u8>)>,
     /// Exact backing-array byte capacity currently charged for `changed` (subtotal of `charged`).
     changed_cap_charged: u64,
+    /// Recycled empty key buffers pooled across transactions in [`TxnScratch`] so steady-state
+    /// commits avoid per-row `Vec<u8>` allocations; tracked separately from `Txn::charged` and
+    /// strictly accounted in `HierarchicalBudget`.
+    key_pool: Vec<Vec<u8>>,
+    key_pool_cap_charged: u64,
+    key_pool_keys_charged: u64,
+    /// Learned per-transaction working-set EWMAs carried across [`TxnScratch`] reuses (RFC 6298).
+    ewma_redo_bytes: u64,
+    ewma_changed_len: u64,
+    ewma_key_bytes: u64,
+    ewma_trees_len: u64,
+    ewma_locked_len: u64,
+    /// Begin timestamp recorded only when `Clock::hot_keys` tracking is enabled (0 syscalls off).
+    started_at: Option<Instant>,
     /// The trees it has changed a row of, each once, counted in [`Clock`]'s `writing` until it
     /// ends (G7 step 2, `AC-NS.2.1`). A rollback to a savepoint keeps them: counted a little
     /// longer, a summary is only built again.
@@ -2013,20 +2224,91 @@ impl Txn {
         payer.release(bytes);
     }
 
-    /// Reserves and allocates `noted_key` via `try_reserve_exact(key.len())` and grows
-    /// `self.changed` backing capacity via [`grow_vec_budgeted`] so the subsequent
-    /// `self.changed.push((tree, noted_key))` is infallible and preserves the exact `Txn` ledger.
+    /// Reserves (or pops from the recycled `key_pool`) `noted_key` and grows `self.changed`
+    /// backing capacity via [`grow_vec_budgeted`] so the subsequent `self.changed.push((tree,
+    /// noted_key))` is infallible and preserves the exact canonical `Txn` ledger.
     fn prepare_changed_push(&mut self, key: &[u8]) -> Result<Vec<u8>> {
         let key_len = key.len();
-        let mut key_reserved = if key_len > 0 {
-            self.reserve_credit("a transaction's changes", key_len)?
+        let (noted_key, key_reserved) = if key_len == 0 {
+            (Vec::new(), 0u64)
+        } else if let Some(mut pooled) = self.key_pool.pop() {
+            let old_cap = u64::try_from(pooled.capacity()).unwrap_or(u64::MAX);
+            self.key_pool_keys_charged = self.key_pool_keys_charged.saturating_sub(old_cap);
+            pooled.clear();
+            if key_len <= pooled.capacity() {
+                pooled.extend_from_slice(key);
+                (pooled, old_cap)
+            } else {
+                let extra_needed = match key_len.checked_sub(pooled.capacity()) {
+                    Some(d) => d,
+                    None => {
+                        self.key_pool_keys_charged =
+                            self.key_pool_keys_charged.saturating_add(old_cap);
+                        self.key_pool.push(pooled);
+                        return Err(LimboError::IntegerOverflow);
+                    }
+                };
+                let extra_res = match self.reserve_credit("a transaction's changes", extra_needed) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.key_pool_keys_charged =
+                            self.key_pool_keys_charged.saturating_add(old_cap);
+                        self.key_pool.push(pooled);
+                        return Err(e);
+                    }
+                };
+                let mut total_reserved = match old_cap.checked_add(extra_res) {
+                    Some(t) => t,
+                    None => {
+                        drop(pooled);
+                        self.release_credit(old_cap);
+                        self.release_credit(extra_res);
+                        return Err(LimboError::IntegerOverflow);
+                    }
+                };
+                if pooled.try_reserve_exact(key_len).is_err() {
+                    drop(pooled);
+                    self.release_credit(total_reserved);
+                    return Err(LimboError::OutOfMemory);
+                }
+                pooled.extend_from_slice(key);
+                let actual_key_cap = match u64::try_from(pooled.capacity()) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        drop(pooled);
+                        self.release_credit(total_reserved);
+                        return Err(LimboError::IntegerOverflow);
+                    }
+                };
+                if actual_key_cap > total_reserved {
+                    let surplus = match actual_key_cap
+                        .checked_sub(total_reserved)
+                        .and_then(|d| usize::try_from(d).ok())
+                    {
+                        Some(s) => s,
+                        None => {
+                            drop(pooled);
+                            self.release_credit(total_reserved);
+                            return Err(LimboError::IntegerOverflow);
+                        }
+                    };
+                    if let Err(e) = self.reserve_credit("a transaction's changes", surplus) {
+                        drop(pooled);
+                        self.release_credit(total_reserved);
+                        return Err(e);
+                    }
+                    total_reserved = actual_key_cap;
+                } else if total_reserved > actual_key_cap {
+                    self.release_credit(total_reserved.saturating_sub(actual_key_cap));
+                    total_reserved = actual_key_cap;
+                }
+                (pooled, total_reserved)
+            }
         } else {
-            0
-        };
-        let mut noted_key = Vec::new();
-        if key_len > 0 {
+            let mut reserved = self.reserve_credit("a transaction's changes", key_len)?;
+            let mut noted_key = Vec::new();
             if noted_key.try_reserve_exact(key_len).is_err() {
-                self.release_credit(key_reserved);
+                self.release_credit(reserved);
                 return Err(LimboError::OutOfMemory);
             }
             noted_key.extend_from_slice(key);
@@ -2034,30 +2316,31 @@ impl Txn {
                 Ok(c) => c,
                 Err(_) => {
                     drop(noted_key);
-                    self.release_credit(key_reserved);
+                    self.release_credit(reserved);
                     return Err(LimboError::IntegerOverflow);
                 }
             };
-            if actual_key_cap > key_reserved {
+            if actual_key_cap > reserved {
                 let surplus = match actual_key_cap
-                    .checked_sub(key_reserved)
+                    .checked_sub(reserved)
                     .and_then(|d| usize::try_from(d).ok())
                 {
                     Some(s) => s,
                     None => {
                         drop(noted_key);
-                        self.release_credit(key_reserved);
+                        self.release_credit(reserved);
                         return Err(LimboError::IntegerOverflow);
                     }
                 };
                 if let Err(e) = self.reserve_credit("a transaction's changes", surplus) {
                     drop(noted_key);
-                    self.release_credit(key_reserved);
+                    self.release_credit(reserved);
                     return Err(e);
                 }
-                key_reserved = actual_key_cap;
+                reserved = actual_key_cap;
             }
-        }
+            (noted_key, reserved)
+        };
         let needed_cap = match self.changed.len().checked_add(1) {
             Some(n) => n,
             None => {
@@ -2122,64 +2405,288 @@ impl Txn {
         );
     }
 
-    /// Frees every heap buffer owned by this transaction FIRST, then releases its remaining
-    /// charged bytes to its originating `HierarchicalBudget` (idempotent on subsequent `Drop`).
+    /// Clears and returns reusable transaction buffers into a warmed [`TxnScratch`] when
+    /// `keep_scratch` is `true`, or frees every heap buffer FIRST and releases 100% of charged
+    /// bytes to `HierarchicalBudget` (idempotent on subsequent `Drop`).
     fn finish_buffers_and_scratch(&mut self, keep_scratch: bool) -> Option<TxnScratch> {
-        // Free transaction-local Vec/Redo/Reads buffers BEFORE releasing credit so freed memory
-        // never outlives its accounting.
+        if keep_scratch && self.arena.is_some() && self.credit_lease.is_some() {
+            let mut arena = self.arena.take()?;
+            let mut lease_slot = self.credit_lease.take();
+            let used_redo = u64::try_from(self.redo.len()).unwrap_or(u64::MAX);
+            let used_changed = u64::try_from(self.changed.len()).unwrap_or(u64::MAX);
+            let max_key_len = self.changed.iter().fold(0u64, |m, (_, k)| {
+                m.max(u64::try_from(k.len()).unwrap_or(u64::MAX))
+            });
+            let used_trees = u64::try_from(self.trees.len()).unwrap_or(u64::MAX);
+            let used_locked = u64::try_from(self.locked.len()).unwrap_or(u64::MAX);
+            let commit_footprint = self
+                .charged
+                .saturating_add(self.read_bytes)
+                .saturating_add(self.key_pool_cap_charged)
+                .saturating_add(self.key_pool_keys_charged);
+
+            if let Some(ref mut lease) = lease_slot {
+                let arena_active = !arena.writes().is_empty() || arena.charged_bytes() > 0;
+                if arena_active {
+                    arena.reset(lease);
+                }
+            }
+
+            // Clear reads and release per-txn read charges while retaining vector capacity.
+            self.reads.points.clear();
+            self.reads.spans.clear();
+            self.reads.lost = false;
+            let read_bytes = std::mem::take(&mut self.read_bytes);
+            if read_bytes > 0 {
+                if let Some(ref mut lease) = lease_slot {
+                    lease.release(read_bytes);
+                }
+            }
+
+            // Recycle `changed` inner key buffers into `key_pool` with zero heap frees/allocs.
+            let cb = self.budget.credit_budget();
+            let mut drained_changed = std::mem::take(&mut self.changed);
+            for (_, mut k) in drained_changed.drain(..) {
+                let k_cap = u64::try_from(k.capacity()).unwrap_or(u64::MAX);
+                self.charged = self.charged.saturating_sub(k_cap);
+                if k_cap == 0 {
+                    continue;
+                }
+                let needed = self.key_pool.len().saturating_add(1);
+                let mut pool_total = self.key_pool_cap_charged;
+                let grown = {
+                    let mut payer = CreditPayer {
+                        lease: &mut lease_slot,
+                        budget: cb,
+                    };
+                    grow_vec_budgeted(
+                        &mut self.key_pool,
+                        needed,
+                        &mut self.key_pool_cap_charged,
+                        &mut pool_total,
+                        &mut payer,
+                        "a transaction's changes",
+                    )
+                };
+                if grown.is_ok() {
+                    k.clear();
+                    self.key_pool.push(k);
+                    self.key_pool_keys_charged = self.key_pool_keys_charged.saturating_add(k_cap);
+                } else {
+                    drop(k);
+                    if let Some(ref mut lease) = lease_slot {
+                        lease.release(k_cap);
+                    }
+                }
+            }
+            self.changed = drained_changed;
+            self.redo.bytes.clear();
+            self.redo.op_count = 0;
+            self.trees.clear();
+            self.locked.clear();
+
+            if used_redo > 0 || used_changed > 0 {
+                if let Some(ref mut lease) = lease_slot {
+                    if commit_footprint > 0 {
+                        lease.record_txn_footprint(commit_footprint);
+                    }
+                }
+                update_scratch_ewma(&mut self.ewma_redo_bytes, used_redo);
+                update_scratch_ewma(&mut self.ewma_changed_len, used_changed);
+                if max_key_len > 0 {
+                    update_scratch_ewma(&mut self.ewma_key_bytes, max_key_len);
+                }
+                update_scratch_ewma(&mut self.ewma_trees_len, used_trees);
+                if used_locked > 0 {
+                    update_scratch_ewma(&mut self.ewma_locked_len, used_locked);
+                }
+
+                // CLRS §17.4 adaptive contraction of pooled commit buffers past 4x EWMA -> 2x EWMA.
+                let mut payer = CreditPayer {
+                    lease: &mut lease_slot,
+                    budget: cb,
+                };
+                let redo_high = self
+                    .ewma_redo_bytes
+                    .saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
+                if u64::try_from(self.redo.capacity()).unwrap_or(u64::MAX) > redo_high {
+                    let target = usize::try_from(
+                        self.ewma_redo_bytes
+                            .saturating_mul(SCRATCH_TARGET_MULTIPLIER),
+                    )
+                    .unwrap_or_else(|_| self.redo.capacity());
+                    let _ = self
+                        .redo
+                        .shrink_to_budgeted(target, &mut payer, &mut self.charged);
+                }
+                let changed_high = self
+                    .ewma_changed_len
+                    .saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
+                if u64::try_from(self.changed.capacity()).unwrap_or(u64::MAX) > changed_high {
+                    let target = usize::try_from(
+                        self.ewma_changed_len
+                            .saturating_mul(SCRATCH_TARGET_MULTIPLIER),
+                    )
+                    .unwrap_or_else(|_| self.changed.capacity());
+                    let _ = shrink_vec_budgeted(
+                        &mut self.changed,
+                        target,
+                        &mut self.changed_cap_charged,
+                        &mut self.charged,
+                        &mut payer,
+                        "a transaction's changes",
+                    );
+                }
+                let key_high = self
+                    .ewma_key_bytes
+                    .saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
+                if key_high > 0 {
+                    let mut idx = 0usize;
+                    while idx < self.key_pool.len() {
+                        let drop_it = self
+                            .key_pool
+                            .get(idx)
+                            .is_some_and(|k| u64::try_from(k.capacity()).unwrap_or(0) > key_high);
+                        if drop_it {
+                            let dropped = self.key_pool.swap_remove(idx);
+                            let freed = u64::try_from(dropped.capacity()).unwrap_or(u64::MAX);
+                            drop(dropped);
+                            self.key_pool_keys_charged =
+                                self.key_pool_keys_charged.saturating_sub(freed);
+                            payer.release(freed);
+                        } else {
+                            idx = idx.saturating_add(1);
+                        }
+                    }
+                }
+                let pool_target = usize::try_from(
+                    self.ewma_changed_len
+                        .saturating_mul(SCRATCH_TARGET_MULTIPLIER),
+                )
+                .unwrap_or(self.key_pool.len());
+                if u64::try_from(self.key_pool.len()).unwrap_or(u64::MAX) > changed_high {
+                    while self.key_pool.len() > pool_target {
+                        if let Some(dropped) = self.key_pool.pop() {
+                            let freed = u64::try_from(dropped.capacity()).unwrap_or(u64::MAX);
+                            drop(dropped);
+                            self.key_pool_keys_charged =
+                                self.key_pool_keys_charged.saturating_sub(freed);
+                            payer.release(freed);
+                        }
+                    }
+                }
+                if u64::try_from(self.key_pool.capacity()).unwrap_or(u64::MAX) > changed_high {
+                    let mut pool_total = self.key_pool_cap_charged;
+                    let _ = shrink_vec_budgeted(
+                        &mut self.key_pool,
+                        pool_target,
+                        &mut self.key_pool_cap_charged,
+                        &mut pool_total,
+                        &mut payer,
+                        "a transaction's changes",
+                    );
+                }
+            } else if memory::has_waiters() {
+                // Under global budget pressure, drop idle pooled commit buffers (0 allocs).
+                let mut payer = CreditPayer {
+                    lease: &mut lease_slot,
+                    budget: cb,
+                };
+                let _ = self
+                    .redo
+                    .shrink_to_budgeted(0, &mut payer, &mut self.charged);
+                let _ = shrink_vec_budgeted(
+                    &mut self.changed,
+                    0,
+                    &mut self.changed_cap_charged,
+                    &mut self.charged,
+                    &mut payer,
+                    "a transaction's changes",
+                );
+                let dropped_keys = std::mem::take(&mut self.key_pool);
+                drop(dropped_keys);
+                let freed_pool = std::mem::take(&mut self.key_pool_cap_charged)
+                    .saturating_add(std::mem::take(&mut self.key_pool_keys_charged));
+                payer.release(freed_pool);
+            }
+
+            let mut lease = lease_slot?;
+            lease.park();
+
+            let redo = std::mem::replace(&mut self.redo, RedoBuf::new());
+            let changed = std::mem::take(&mut self.changed);
+            let changed_cap_charged = std::mem::take(&mut self.changed_cap_charged);
+            let key_pool = std::mem::take(&mut self.key_pool);
+            let key_pool_cap_charged = std::mem::take(&mut self.key_pool_cap_charged);
+            let key_pool_keys_charged = std::mem::take(&mut self.key_pool_keys_charged);
+            let trees = std::mem::take(&mut self.trees);
+            let locked = std::mem::take(&mut self.locked);
+            let reads = std::mem::take(&mut self.reads);
+            // Ownership of `redo.charged + changed_cap_charged` moved into `TxnScratch`.
+            self.charged = 0;
+
+            return Some(TxnScratch {
+                budget: Arc::clone(&self.budget),
+                arena,
+                lease: Some(lease),
+                redo,
+                changed,
+                changed_cap_charged,
+                key_pool,
+                key_pool_cap_charged,
+                key_pool_keys_charged,
+                trees,
+                locked,
+                reads,
+                ewma_redo_bytes: self.ewma_redo_bytes,
+                ewma_changed_len: self.ewma_changed_len,
+                ewma_key_bytes: self.ewma_key_bytes,
+                ewma_trees_len: self.ewma_trees_len,
+                ewma_locked_len: self.ewma_locked_len,
+            });
+        }
+
+        // Free transaction-local Vec/Redo/Reads/KeyPool buffers BEFORE releasing credit so freed
+        // memory never outlives its accounting.
         let changed = std::mem::take(&mut self.changed);
         self.changed_cap_charged = 0;
+        let key_pool = std::mem::take(&mut self.key_pool);
+        let key_pool_charged = std::mem::take(&mut self.key_pool_cap_charged)
+            .saturating_add(std::mem::take(&mut self.key_pool_keys_charged));
         let redo_bytes = std::mem::take(&mut self.redo.bytes);
         self.redo.op_count = 0;
         self.redo.charged = 0;
         let reads = std::mem::take(&mut self.reads);
         let locked = std::mem::take(&mut self.locked);
         let trees = std::mem::take(&mut self.trees);
+        let arena = self.arena.take();
         drop(changed);
+        drop(key_pool);
         drop(redo_bytes);
         drop(reads);
         drop(locked);
         drop(trees);
+        drop(arena);
 
         let charged = std::mem::take(&mut self.charged);
         let read_bytes = std::mem::take(&mut self.read_bytes);
-        let total_footprint = charged.saturating_add(read_bytes);
+        let total_footprint = charged
+            .saturating_add(read_bytes)
+            .saturating_add(key_pool_charged);
 
-        if keep_scratch && self.arena.is_some() && self.credit_lease.is_some() {
-            let mut arena = self.arena.take()?;
-            let mut lease = self.credit_lease.take()?;
-            let arena_active = !arena.writes().is_empty() || arena.charged_bytes() > 0;
-            if arena_active {
-                arena.reset(&mut lease);
-            }
-            if total_footprint > 0 {
-                lease.record_txn_footprint(total_footprint);
-                if let Some(refund) = charged.checked_add(read_bytes) {
-                    lease.release(refund);
-                } else {
-                    lease.release(charged);
-                    lease.release(read_bytes);
-                }
-            }
-            lease.park();
-            return Some(TxnScratch {
-                budget: Arc::clone(&self.budget),
-                arena,
-                lease: Some(lease),
-            });
-        }
-
-        let arena = self.arena.take();
-        drop(arena);
         if total_footprint > 0 {
             if let Some(ref mut lease) = self.credit_lease {
                 lease.record_txn_footprint(total_footprint);
             }
-            if let Some(refund) = charged.checked_add(read_bytes) {
+            if let Some(refund) = charged
+                .checked_add(read_bytes)
+                .and_then(|s| s.checked_add(key_pool_charged))
+            {
                 self.release_credit(refund);
             } else {
                 self.release_credit(charged);
                 self.release_credit(read_bytes);
+                self.release_credit(key_pool_charged);
             }
         }
         None
@@ -2256,6 +2763,8 @@ impl Clock {
             waits: Mutex::new(Waits::default()),
             waiting: AtomicU64::new(0),
             budget,
+            hot_keys: OnceLock::new(),
+            hot_keys_charged: AtomicU64::new(0),
         }
     }
 
@@ -2348,21 +2857,76 @@ impl Clock {
             }
         };
 
-        let (credit_lease, arena) = match scratch {
-            Some(mut s) => {
-                if let Some(ref mut lease) = s.lease {
+        let (
+            credit_lease,
+            arena,
+            redo,
+            changed,
+            changed_cap_charged,
+            key_pool,
+            key_pool_cap_charged,
+            key_pool_keys_charged,
+            trees,
+            locked,
+            reads,
+            ewma_redo_bytes,
+            ewma_changed_len,
+            ewma_key_bytes,
+            ewma_trees_len,
+            ewma_locked_len,
+        ) = match scratch {
+            Some(s) => {
+                let mut parts = s.into_parts();
+                if let Some(ref mut lease) = parts.lease {
                     let _ = lease.resume();
                 } else {
-                    s.lease = self.budget.credit_budget().acquire_lease_shared().ok();
+                    parts.lease = self.budget.credit_budget().acquire_lease_shared().ok();
                 }
-                (s.lease, Some(s.arena))
+                (
+                    parts.lease,
+                    Some(parts.arena),
+                    parts.redo,
+                    parts.changed,
+                    parts.changed_cap_charged,
+                    parts.key_pool,
+                    parts.key_pool_cap_charged,
+                    parts.key_pool_keys_charged,
+                    parts.trees,
+                    parts.locked,
+                    parts.reads,
+                    parts.ewma_redo_bytes,
+                    parts.ewma_changed_len,
+                    parts.ewma_key_bytes,
+                    parts.ewma_trees_len,
+                    parts.ewma_locked_len,
+                )
             }
             None => (
                 self.budget.credit_budget().acquire_lease_shared().ok(),
                 None,
+                RedoBuf::new(),
+                Vec::new(),
+                0,
+                Vec::new(),
+                0,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Reads::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
             ),
         };
 
+        let charged = redo.charged.saturating_add(changed_cap_charged);
+        let started_at = if self.hot_keys.get().is_some() {
+            Some(Instant::now())
+        } else {
+            None
+        };
         let id = TX | n;
         Ok(Txn {
             id,
@@ -2374,22 +2938,31 @@ impl Clock {
             finalized: false,
             slot_released: false,
             in_overflow,
-            changed: Vec::new(),
-            changed_cap_charged: 0,
-            trees: Vec::new(),
+            changed,
+            changed_cap_charged,
+            key_pool,
+            key_pool_cap_charged,
+            key_pool_keys_charged,
+            ewma_redo_bytes,
+            ewma_changed_len,
+            ewma_key_bytes,
+            ewma_trees_len,
+            ewma_locked_len,
+            started_at,
+            trees,
             writer: None,
-            redo: RedoBuf::new(),
-            reads: Reads::default(),
+            redo,
+            reads,
             budget: Arc::clone(&self.budget.inner),
             credit_lease,
             arena,
             pg_next_oid_high_water: 0,
-            charged: 0,
+            charged,
             read_bytes: 0,
             rules: Rules::default(),
             siread: false,
             reading: None,
-            locked: Vec::new(),
+            locked,
         })
     }
 
@@ -2628,27 +3201,11 @@ impl Clock {
             {
                 let mut writing = self.writing.lock();
                 for tree in &txn.trees {
-                    count_out(&mut writing.counts, *tree);
-                    if let Some(thread) = txn.writer {
-                        let emptied = writing.threads.get_mut(tree).is_some_and(|threads| {
-                            if let Some(at) = threads.iter().position(|t| *t == thread) {
-                                threads.swap_remove(at);
-                            }
-                            threads.is_empty()
-                        });
-                        if emptied {
-                            writing.threads.remove(tree);
+                    if let Some(entry) = writing.trees.get_mut(tree) {
+                        entry.remove_writer(txn.writer);
+                        if entry.count == 0 && !entry.idle.is_empty() {
+                            woken.extend(entry.idle.drain(..).map(|(_, tell)| tell));
                         }
-                    }
-                    if !writing.counts.contains_key(tree) {
-                        woken.extend(
-                            writing
-                                .idle
-                                .remove(tree)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|(_, tell)| tell),
-                        );
                     }
                 }
             }
@@ -2690,10 +3247,120 @@ impl Clock {
             .writer
             .get_or_insert_with(|| std::thread::current().id());
         let mut writing = self.writing.lock();
-        count_in(&mut writing.counts, tree)?;
-        writing.threads.entry(tree).or_default().push(thread);
+        writing.trees.entry(tree).or_default().add_writer(thread)?;
         txn.trees.push(tree);
         Ok(())
+    }
+
+    /// Removes idle writer tracking state for a dropped tree so `writing.trees` stays bounded by
+    /// live trees.
+    fn forget_tree_writing(&self, tree: u64) {
+        let mut writing = self.writing.lock();
+        if writing
+            .trees
+            .get(&tree)
+            .is_some_and(|e| e.count == 0 && e.idle.is_empty())
+        {
+            writing.trees.remove(&tree);
+        }
+    }
+
+    /// Enables fixed-size HDCC [`HotKeyController`] / [`HotKeySketch`] tracking on this clock,
+    /// charging the sketch's exact byte footprint to `self.budget` (zero allocations after init).
+    pub fn enable_hot_key_tracking(
+        &self,
+        width: NonZeroUsize,
+        depth: NonZeroUsize,
+    ) -> Result<&HotKeyController> {
+        if let Some(ctrl) = self.hot_keys.get() {
+            return Ok(ctrl);
+        }
+        let submitters =
+            NonZeroUsize::new(budget_shard_count()).ok_or(LimboError::IntegerOverflow)?;
+        let estimated = width
+            .get()
+            .checked_mul(depth.get())
+            .and_then(|cells| cells.checked_mul(size_of::<AtomicU64>()))
+            .and_then(|half| half.checked_mul(2))
+            .and_then(|b| u64::try_from(b).ok())
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.budget
+            .credit_budget()
+            .take("hot-key sketch", estimated)?;
+        let ctrl = match HotKeyController::new(width, depth, submitters) {
+            Ok(c) => c,
+            Err(_) => {
+                self.budget.credit_budget().give(estimated);
+                return Err(LimboError::IntegerOverflow);
+            }
+        };
+        let actual = match u64::try_from(ctrl.sketch().bytes()) {
+            Ok(b) => b,
+            Err(_) => {
+                drop(ctrl);
+                self.budget.credit_budget().give(estimated);
+                return Err(LimboError::IntegerOverflow);
+            }
+        };
+        if actual > estimated {
+            let extra = actual.saturating_sub(estimated);
+            if let Err(e) = self.budget.credit_budget().take("hot-key sketch", extra) {
+                drop(ctrl);
+                self.budget.credit_budget().give(estimated);
+                return Err(e);
+            }
+        } else if estimated > actual {
+            self.budget
+                .credit_budget()
+                .give(estimated.saturating_sub(actual));
+        }
+        match self.hot_keys.set(ctrl) {
+            Ok(()) => {
+                self.hot_keys_charged.store(actual, Ordering::Release);
+                self.hot_keys.get().ok_or_else(|| {
+                    LimboError::InternalError(
+                        "versioned storage: missing hot-key controller".into(),
+                    )
+                })
+            }
+            Err(loser) => {
+                drop(loser);
+                self.budget.credit_budget().give(actual);
+                self.hot_keys.get().ok_or_else(|| {
+                    LimboError::InternalError(
+                        "versioned storage: missing hot-key controller".into(),
+                    )
+                })
+            }
+        }
+    }
+
+    /// Returns the enabled [`HotKeyController`], or `None` if hot-key tracking was not enabled.
+    #[inline]
+    #[must_use]
+    pub fn hot_keys(&self) -> Option<&HotKeyController> {
+        self.hot_keys.get()
+    }
+
+    #[inline]
+    fn observe_hot_key_conflict(&self, tree: u64, key: &[u8], started_at: Option<Instant>) {
+        let Some(ctrl) = self.hot_keys.get() else {
+            return;
+        };
+        let elapsed_ns = started_at.map_or(1u64, |t| {
+            u64::try_from(t.elapsed().as_nanos())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        });
+        ctrl.observe_attempt(hot_key_hash(tree, key), elapsed_ns);
+    }
+
+    #[inline]
+    fn observe_hot_key_commit(&self, tree: u64, key: &[u8]) {
+        let Some(ctrl) = self.hot_keys.get() else {
+            return;
+        };
+        ctrl.observe_attempt(hot_key_hash(tree, key), 0);
     }
 
     /// How many open transactions have changed a row of tree `tree` (G7 step 2, `AC-NS.2.1`): a
@@ -2701,7 +3368,7 @@ impl Clock {
     /// is no longer counted only after its commit was published ([`Clock::forget`]), so a caller
     /// that reads this first, then the newest commit, sees either the writer or its commit.
     pub fn writers_of(&self, tree: u64) -> u64 {
-        self.writing.lock().counts.get(&tree).copied().unwrap_or(0)
+        self.writing.lock().trees.get(&tree).map_or(0, |e| e.count)
     }
 
     /// Tree `tree`'s end of writing (G7 step 2, `AC-NS.2.1`), waited for on thread `thread`:
@@ -2716,20 +3383,21 @@ impl Clock {
         thread: std::thread::ThreadId,
     ) -> std::result::Result<Option<Unwritten>, UnwrittenRefusal> {
         let mut writing = self.writing.lock();
-        if !writing.counts.contains_key(&tree) {
+        let Some(entry) = writing.trees.get(&tree) else {
+            return Ok(None);
+        };
+        if entry.count == 0 {
             return Ok(None);
         }
-        if writing
-            .threads
-            .get(&tree)
-            .is_some_and(|threads| threads.contains(&thread))
-        {
+        if entry.has_thread(thread) {
             return Err(UnwrittenRefusal::OwnThread);
         }
         let waiter = writing.next_waiter;
         writing.next_waiter = waiter.wrapping_add(1);
         let (tell, told) = std::sync::mpsc::sync_channel(1);
-        writing.idle.entry(tree).or_default().push((waiter, tell));
+        if let Some(entry) = writing.trees.get_mut(&tree) {
+            entry.idle.push((waiter, tell));
+        }
         Ok(Some(Unwritten { told, waiter }))
     }
 
@@ -2737,17 +3405,18 @@ impl Clock {
     /// (lane g7s2-17), so waiters that give up hold nothing while writers keep the tree open.
     pub fn give_up(&self, tree: u64, waiter: u64) {
         let mut writing = self.writing.lock();
-        if let Some(waiters) = writing.idle.get_mut(&tree) {
-            waiters.retain(|(w, _)| *w != waiter);
-            if waiters.is_empty() {
-                writing.idle.remove(&tree);
-            }
+        if let Some(entry) = writing.trees.get_mut(&tree) {
+            entry.idle.retain(|(w, _)| *w != waiter);
         }
     }
 
     /// How many wait for tree `tree`'s last open writer to end ([`Clock::when_unwritten`]).
     pub fn waiting_on(&self, tree: u64) -> usize {
-        self.writing.lock().idle.get(&tree).map_or(0, Vec::len)
+        self.writing
+            .lock()
+            .trees
+            .get(&tree)
+            .map_or(0, |e| e.idle.len())
     }
 
     /// The oldest open snapshot's timestamp, or the last commit's with none open: versions older
@@ -2997,6 +3666,30 @@ impl VTree {
         })
     }
 
+    fn has_graveyard_row_as_of(&self, key: &[u8], snap_ts: Ts) -> Result<bool> {
+        let Some(gy) = self.graveyard.get() else {
+            return Ok(false);
+        };
+        gy.lookup_with(key, snap_ts, |entry| match entry {
+            Some(e) => {
+                if e.prev_handle.is_none() {
+                    return Ok(false);
+                }
+                let Some(undo) = self.undo.get() else {
+                    return Err(LimboError::Corrupt(
+                        "versioned storage: undo handle present without undo slab bank".into(),
+                    ));
+                };
+                let bank = undo.bank.read();
+                Ok(matches!(
+                    bank.resolve_as_of(e.prev_handle, snap_ts)?,
+                    Some(delta) if !delta.is_removed()
+                ))
+            }
+            None => Ok(false),
+        })
+    }
+
     #[inline]
     fn graveyard_has_newer_delete(&self, key: &[u8], snap_ts: Ts) -> bool {
         self.graveyard
@@ -3076,6 +3769,45 @@ impl VTree {
             }
         }
         self.lookup_graveyard_as_of(key, snap.start)
+    }
+
+    /// Whether `snap` sees a live (non-removed) row under `key`, without copying its payload.
+    fn is_visible(
+        &self,
+        clock: &Clock,
+        snap: &Snapshot,
+        key: &[u8],
+        cell: Option<Cell<'_>>,
+        head: Option<&Head>,
+    ) -> Result<bool> {
+        let Some(c) = cell else {
+            return self.has_graveyard_row_as_of(key, snap.start);
+        };
+        if !c.flags.versioned {
+            return Ok(!c.flags.removed);
+        }
+        let Some(head) = head else {
+            return Err(LimboError::InternalError(
+                "versioned storage: a versioned cell with no versions beside it".into(),
+            ));
+        };
+        let cell_seen = match clock.resolve(head.writer)? {
+            Writer::Open(id) => snap.own == Some(id),
+            Writer::Committed(ts) => ts <= snap.start,
+            Writer::Aborted => false,
+        };
+        if cell_seen {
+            return Ok(!c.flags.removed);
+        }
+        if head.undo_head.is_some() {
+            if let Some(undo) = self.undo.get() {
+                let bank = undo.bank.read();
+                if let Some(delta) = bank.resolve_as_of(head.undo_head, snap.start)? {
+                    return Ok(!delta.is_removed());
+                }
+            }
+        }
+        self.has_graveyard_row_as_of(key, snap.start)
     }
 
     /// The row under `key` as `snap` sees it. Unversioned cells bypass `heads`, `undo`, and
@@ -3281,29 +4013,35 @@ impl VTree {
 
     /// `txn` takes the row under `key` (its leaf latched, `cell` its cell): refused if another
     /// transaction's change to it is open or committed after `txn`'s snapshot; the version `txn`
-    /// replaces is appended into [`UndoSlabBank`] for the snapshots that see it. Returns the row
-    /// as `txn` saw it before.
-    fn take(
+    /// replaces is appended into [`UndoSlabBank`] for the snapshots that see it. Returns a zero-copy
+    /// slice of the row as `txn` saw it before.
+    fn take<'c>(
         &self,
         clock: &Clock,
         txn: &mut Txn,
         key: &[u8],
-        cell: Option<Cell<'_>>,
+        cell: Option<Cell<'c>>,
         heads: &mut FxHashMap<Vec<u8>, Head>,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<&'c [u8]>> {
         txn.check_budget(&clock.budget)?;
         self.bind_budget(&clock.budget)?;
-        let before = row_of(cell);
+        let before: Option<&'c [u8]> = cell.filter(|c| !c.flags.removed).map(|c| c.value);
         clock.writes_to(txn, self.id)?;
         let lane_hint = txn.snap_slot;
         match heads.get_mut(key) {
             Some(head) => match clock.resolve(head.writer)? {
                 Writer::Open(id) if id == txn.id => {}
-                Writer::Open(id) => return Err(txn.taken(Some(id))),
-                Writer::Committed(ts) if ts > txn.start => return Err(txn.taken(None)),
+                Writer::Open(id) => {
+                    clock.observe_hot_key_conflict(self.id, key, txn.started_at);
+                    return Err(txn.taken(Some(id)));
+                }
+                Writer::Committed(ts) if ts > txn.start => {
+                    clock.observe_hot_key_conflict(self.id, key, txn.started_at);
+                    return Err(txn.taken(None));
+                }
                 Writer::Committed(ts) => {
                     let noted_key = txn.prepare_changed_push(key)?;
-                    let (flags, payload): (u8, &[u8]) = match before.as_deref() {
+                    let (flags, payload): (u8, &[u8]) = match before {
                         Some(v) => (0, v),
                         None => (UNDO_FLAG_REMOVED, &[]),
                     };
@@ -3335,6 +4073,7 @@ impl VTree {
             None => {
                 // FWW conflict against a committed delete already moved to GraveyardIndex.
                 if self.graveyard_has_newer_delete(key, txn.start) {
+                    clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                     return Err(txn.taken(None));
                 }
                 let head_bytes = u64::try_from(head_entry_bytes(key.len()))
@@ -3353,7 +4092,7 @@ impl VTree {
                 // Brand-new key insert (`before.is_none()`): skip UndoSlabBank allocation
                 // (`undo_head = VersionHandle::NONE`, `older_len = 0`) so bulk inserts and
                 // rolled-back overflow rows hold zero undo slab bytes.
-                let (undo_head, older_len) = match before.as_deref() {
+                let (undo_head, older_len) = match before {
                     Some(v) => match self.append_undo(
                         &clock.budget,
                         lane_hint,
@@ -3424,6 +4163,7 @@ impl VTree {
                         if txn.rules.follows {
                             return Ok((Change::Keep, (entry.delete_ts, true)));
                         }
+                        clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                         return Err(txn.taken(None));
                     }
                     return Err(LimboError::InternalError(
@@ -3459,16 +4199,16 @@ impl VTree {
         Ok(Locked::Moved { removed })
     }
 
-    /// `txn` puts `value` under `key`: the row it saw there before, if any.
-    pub fn put(
+    fn put_inner<R>(
         &self,
         pool: &Pool,
         d: &mut Descender,
         clock: &Clock,
         txn: &mut Txn,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<Option<Vec<u8>>> {
+        row: (&[u8], &[u8]),
+        map_before: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Result<R> {
+        let (key, value) = row;
         Tree::check_row(key, value)?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
@@ -3487,7 +4227,7 @@ impl VTree {
                     .prepare_grow(op_len, &mut payer, &mut txn.charged)?
             };
             let before = match self.take(clock, txn, key, cell, &mut heads) {
-                Ok(before) => before,
+                Ok(before) => map_before(before),
                 Err(e) => {
                     if grew {
                         let cb = clock.budget.credit_budget();
@@ -3509,39 +4249,74 @@ impl VTree {
                 versioned: true,
                 removed: false,
             };
-            Ok((Change::Put(value.to_vec(), flags), before))
+            Ok((Change::Put(Cow::Borrowed(value), flags), before))
         })
     }
 
-    /// `txn` removes the row under `key`: the row it saw there, if any (none: nothing removed).
-    pub fn remove(
+    /// `txn` puts `value` under `key`: the row it saw there before, if any.
+    pub fn put(
         &self,
         pool: &Pool,
         d: &mut Descender,
         clock: &Clock,
         txn: &mut Txn,
         key: &[u8],
+        value: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        self.put_inner(pool, d, clock, txn, (key, value), |b| b.map(<[u8]>::to_vec))
+    }
+
+    /// `txn` puts `value` under `key` without cloning the prior row value (zero heap allocations
+    /// on steady-state in-place updates).
+    pub fn set(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        txn: &mut Txn,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        self.put_inner(pool, d, clock, txn, (key, value), |_| ())
+    }
+
+    fn remove_inner<R>(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        txn: &mut Txn,
+        key: &[u8],
+        map_before: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Result<R> {
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
         let op_len = redo::remove_encoded_len(key.len())?;
         self.tree.modify(pool, d, key, |cell| {
             let mut heads = self.heads(key)?.lock();
-            let seen = self.visible(clock, &txn.newest(), key, cell, heads.get(key))?;
-            if seen.is_none() {
+            let seen = self.is_visible(clock, &txn.newest(), key, cell, heads.get(key))?;
+            if !seen {
                 // Nothing to remove, unless the cell (or graveyard) holds another's newer change.
                 if let Some(head) = heads.get(key) {
                     match clock.resolve(head.writer)? {
-                        Writer::Open(id) if id != txn.id => return Err(txn.taken(Some(id))),
-                        Writer::Committed(ts) if ts > txn.start => return Err(txn.taken(None)),
+                        Writer::Open(id) if id != txn.id => {
+                            clock.observe_hot_key_conflict(self.id, key, txn.started_at);
+                            return Err(txn.taken(Some(id)));
+                        }
+                        Writer::Committed(ts) if ts > txn.start => {
+                            clock.observe_hot_key_conflict(self.id, key, txn.started_at);
+                            return Err(txn.taken(None));
+                        }
                         _ => {}
                     }
                 } else if self.graveyard_has_newer_delete(key, txn.start) {
+                    clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                     return Err(txn.taken(None));
                 }
-                return Ok((Change::Keep, None));
+                return Ok((Change::Keep, map_before(None)));
             }
             if cell.is_none() && self.graveyard_has_newer_delete(key, txn.start) {
+                clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                 return Err(txn.taken(None));
             }
             self.bind_budget(&clock.budget)?;
@@ -3556,7 +4331,7 @@ impl VTree {
                     .prepare_grow(op_len, &mut payer, &mut txn.charged)?
             };
             let before = match self.take(clock, txn, key, cell, &mut heads) {
-                Ok(before) => before,
+                Ok(before) => map_before(before),
                 Err(e) => {
                     if grew {
                         let cb = clock.budget.credit_budget();
@@ -3582,13 +4357,41 @@ impl VTree {
         })
     }
 
+    /// `txn` removes the row under `key`: the row it saw there, if any (none: nothing removed).
+    pub fn remove(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        txn: &mut Txn,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        self.remove_inner(pool, d, clock, txn, key, |b| b.map(<[u8]>::to_vec))
+    }
+
+    /// `txn` removes the row under `key` without cloning the prior row value, returning `true` if
+    /// a visible row was deleted.
+    pub fn delete(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        txn: &mut Txn,
+        key: &[u8],
+    ) -> Result<bool> {
+        self.remove_inner(pool, d, clock, txn, key, |b| b.is_some())
+    }
+
     /// `op` made directly, with no versions: recovery's corrections and replay (decision 8).
     pub fn apply_plain(&self, pool: &Pool, d: &mut Descender, op: &Op) -> Result<()> {
         match op {
             Op::Put { key, value, .. } => {
                 Tree::check_row(key, value)?;
                 self.tree.modify(pool, d, key, |_| {
-                    Ok((Change::Put(value.clone(), Flags::default()), ()))
+                    Ok((
+                        Change::Put(Cow::Borrowed(value.as_slice()), Flags::default()),
+                        (),
+                    ))
                 })
             }
             Op::Remove { key, .. } => self.tree.modify(pool, d, key, |_| Ok((Change::Remove, ()))),
@@ -3790,9 +4593,9 @@ impl VTree {
                     "versioned storage: a savepoint's row its transaction doesn't hold".into(),
                 ));
             };
-            let value = match value {
-                Some(value) => value.map(<[u8]>::to_vec),
-                None => self.resolve_undo_top_value(head.undo_head)?,
+            let value: Option<Cow<'_, [u8]>> = match value {
+                Some(value) => value.map(Cow::Borrowed),
+                None => self.resolve_undo_top_value(head.undo_head)?.map(Cow::Owned),
             };
             head.removed = value.is_none();
             let change = match (value, cell) {
@@ -3878,14 +4681,14 @@ impl VTree {
                     detached.detached = Some((removed_key, removed_head));
                 }
                 match (prior_value, cell) {
-                    (Some(v), _) => Change::Put(v, Flags::default()),
+                    (Some(v), _) => Change::Put(Cow::Owned(v), Flags::default()),
                     (None, Some(_)) => Change::Remove,
                     (None, None) => Change::Keep,
                 }
             } else {
                 match prior_value {
                     Some(v) => Change::Put(
-                        v,
+                        Cow::Owned(v),
                         Flags {
                             versioned: true,
                             removed: false,
@@ -4058,6 +4861,73 @@ impl TreeSlotEntry {
     }
 }
 
+/// Bounded escrow table + `(tree, key) -> EscrowSlotId` registry lazily enabled on [`Versioned`],
+/// with all table and key-map bytes strictly charged to `Clock::budget` and refunded on drop.
+struct EscrowState {
+    table: EscrowTable,
+    keys: RwLock<FxHashMap<u64, FxHashMap<Vec<u8>, EscrowSlotId>>>,
+    charged_bytes: AtomicU64,
+}
+
+/// Transaction-bound escrow reservation set tied to one [`Txn`] and one [`Versioned`] store.
+///
+/// Reservations settle atomically on [`Versioned::commit_with_escrow`]; any failed commit,
+/// explicit [`Versioned::abort_with_escrow`], or premature drop automatically aborts all held
+/// reservations with zero leaked bounds.
+pub struct TxnEscrow<'v> {
+    txn_id: u64,
+    reservations: Vec<(EscrowSlotId, EscrowReservation<'v>)>,
+}
+
+impl TxnEscrow<'_> {
+    /// The transaction ID this escrow reservation set is bound to.
+    #[inline]
+    #[must_use]
+    pub fn txn_id(&self) -> u64 {
+        self.txn_id
+    }
+
+    /// Number of active uncommitted escrow reservations held by this transaction.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.reservations.len()
+    }
+
+    /// Whether this transaction holds no uncommitted escrow reservations.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.reservations.is_empty()
+    }
+
+    fn commit_all(mut self) -> Result<Vec<(EscrowSlotId, i64)>> {
+        let mut committed = Vec::new();
+        let _ = committed.try_reserve_exact(self.reservations.len());
+        for (slot, res) in self.reservations.drain(..) {
+            let value = res.commit()?;
+            committed.push((slot, value));
+        }
+        Ok(committed)
+    }
+
+    /// Aborts all held reservations in reverse acquisition order (idempotent).
+    pub fn abort_all(mut self) -> Result<()> {
+        for (_, res) in self.reservations.drain(..).rev() {
+            res.abort()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TxnEscrow<'_> {
+    fn drop(&mut self) {
+        for (_, res) in self.reservations.drain(..).rev() {
+            let _ = res.abort();
+        }
+    }
+}
+
 /// A database's versioned trees, their pool, their clock, and how its commits are validated.
 pub struct Versioned {
     pub pool: Pool,
@@ -4080,6 +4950,9 @@ pub struct Versioned {
     recent: Mutex<VecDeque<Committed>>,
     /// The catalog's tree and its newest change ([`Versioned::keep_catalog`]).
     catalog: Catalog,
+    /// Optional bounded [`EscrowTable`] for lock-free hot-counter updates initialized on demand
+    /// via [`Versioned::enable_escrow`]; zero overhead when uninitialized.
+    escrow: OnceLock<EscrowState>,
 }
 
 /// The tree whose rows are the database's catalog (`sqlite_schema` on the switch), named once,
@@ -4151,6 +5024,7 @@ impl Versioned {
             validation: Validation::default(),
             recent: Mutex::new(VecDeque::new()),
             catalog: Catalog::new(),
+            escrow: OnceLock::new(),
         })
     }
 
@@ -4229,6 +5103,7 @@ impl Versioned {
             validation: Validation::default(),
             recent: Mutex::new(VecDeque::new()),
             catalog: Catalog::new(),
+            escrow: OnceLock::new(),
         })
     }
 
@@ -4373,6 +5248,7 @@ impl Versioned {
         // Reclaim strictly outside `tree_ddl` so `VTree::drop` never nests head-shard or budget
         // work inside the DDL lock.
         self.reclaim_dropped_trees();
+        self.clock.forget_tree_writing(id);
         Ok(())
     }
 
@@ -4439,13 +5315,12 @@ impl Versioned {
                 match w.kind() {
                     WriteKind::Put => {
                         self.with_tree(w.tree(), |t| {
-                            t.put(&self.pool, d, &self.clock, txn, key, val)?;
-                            Ok(())
+                            t.set(&self.pool, d, &self.clock, txn, key, val)
                         })?;
                     }
                     WriteKind::Remove => {
                         self.with_tree(w.tree(), |t| {
-                            t.remove(&self.pool, d, &self.clock, txn, key)?;
+                            let _ = t.delete(&self.pool, d, &self.clock, txn, key)?;
                             Ok(())
                         })?;
                     }
@@ -4529,8 +5404,8 @@ impl Versioned {
                 return Err(e);
             }
         };
-        let reads = std::mem::take(&mut txn.reads);
-        // The reads' charge moves to the kept commit, or is released here after dropping `reads`.
+        let mut reads = std::mem::take(&mut txn.reads);
+        // The reads' charge moves to the kept commit, or is released here after clearing `reads`.
         let read_bytes = std::mem::take(&mut txn.read_bytes);
         let mut reached = false;
         let published = self.clock.commit(&txn, |ts, redo| {
@@ -4541,7 +5416,9 @@ impl Versioned {
             if !txn.changed.is_empty()
                 && self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen
             {
-                drop(reads);
+                reads.points.clear();
+                reads.spans.clear();
+                reads.lost = false;
                 self.clock.budget.credit_budget().give(read_bytes);
                 return Err(LimboError::SchemaConflict);
             }
@@ -4549,13 +5426,30 @@ impl Versioned {
             let out_first = match self.validate(&txn, &reads, &recent, d) {
                 Ok(out_first) => out_first,
                 Err(e) => {
-                    drop(reads);
+                    if matches!(e, LimboError::SerializationFailure)
+                        && self.clock.hot_keys().is_some()
+                    {
+                        if txn.changed.is_empty() {
+                            for (tree, key) in &reads.points {
+                                self.clock
+                                    .observe_hot_key_conflict(*tree, key, txn.started_at);
+                            }
+                        } else {
+                            for (tree, key) in &txn.changed {
+                                self.clock
+                                    .observe_hot_key_conflict(*tree, key, txn.started_at);
+                            }
+                        }
+                    }
+                    reads.points.clear();
+                    reads.spans.clear();
+                    reads.lost = false;
                     self.clock.budget.credit_budget().give(read_bytes);
                     return Err(e);
                 }
             };
             self.let_go(&mut recent);
-            let kept = self.kept(&txn, reads, read_bytes, ts, out_first)?;
+            let kept = self.kept(&txn, &mut reads, read_bytes, ts, out_first)?;
             if let Err(e) = log(ts, redo, prepared) {
                 if let Some(c) = kept {
                     let charge_bytes = c.charge_bytes;
@@ -4573,6 +5467,7 @@ impl Versioned {
             }
             Ok(())
         });
+        txn.reads = reads;
         let ts = match published {
             Ok(ts) => {
                 txn.finalized = true;
@@ -4586,6 +5481,7 @@ impl Versioned {
                 return Err(e);
             }
         };
+        let track_hot_keys = self.clock.hot_keys().is_some();
         for (tree, key) in &txn.changed {
             self.with_tree(*tree, |t| {
                 let mut heads = t.heads(key)?.lock();
@@ -4596,6 +5492,9 @@ impl Versioned {
                 }
                 Ok(())
             })?;
+            if track_hot_keys {
+                self.clock.observe_hot_key_commit(*tree, key);
+            }
         }
         let scratch = self.clock.forget(&mut txn, keep_scratch)?;
         Ok((ts, scratch))
@@ -4939,7 +5838,7 @@ impl Versioned {
     fn kept(
         &self,
         txn: &Txn,
-        reads: Reads,
+        reads: &mut Reads,
         read_bytes: u64,
         ts: Ts,
         out_first: Option<Ts>,
@@ -4951,14 +5850,14 @@ impl Versioned {
         let ssi = self.keeps_reads(txn);
         let keeps_writes =
             ssi || matches!(self.validation, Validation::Precision | Validation::Ssi);
-        let reads = if ssi {
-            reads
-        } else {
-            drop(reads);
-            Reads::default()
-        };
-        let keep = (keeps_writes && !txn.changed.is_empty()) || !reads.is_empty();
-        let read_bytes = if keep && !reads.is_empty() {
+        let keep_reads = ssi && !reads.is_empty();
+        if !keep_reads {
+            reads.points.clear();
+            reads.spans.clear();
+            reads.lost = false;
+        }
+        let keep = (keeps_writes && !txn.changed.is_empty()) || keep_reads;
+        let read_bytes = if keep_reads {
             read_bytes
         } else {
             self.clock.budget.credit_budget().give(read_bytes);
@@ -4981,10 +5880,17 @@ impl Versioned {
             .credit_budget()
             .take("a commit kept for validation", size_u64)
         {
-            drop(reads);
+            reads.points.clear();
+            reads.spans.clear();
+            reads.lost = false;
             self.clock.budget.credit_budget().give(read_bytes);
             return Err(e);
         }
+        let kept_reads = if keep_reads {
+            std::mem::take(reads)
+        } else {
+            Reads::default()
+        };
         Ok(Some(Committed {
             ts,
             in_at: if txn.changed.is_empty() {
@@ -4993,7 +5899,7 @@ impl Versioned {
                 ts
             },
             writes: txn.changed.clone(),
-            reads,
+            reads: kept_reads,
             out_first,
             charge_bytes: size_u64.saturating_add(read_bytes),
         }))
@@ -5360,6 +6266,207 @@ impl Versioned {
         Ok(collected)
     }
 
+    /// Enables fixed-size HDCC [`HotKeyController`] / [`HotKeySketch`] tracking on this store's
+    /// clock (zero overhead when disabled; sketch bytes charged to `clock.budget`).
+    pub fn enable_hot_key_tracking(
+        &self,
+        width: NonZeroUsize,
+        depth: NonZeroUsize,
+    ) -> Result<&HotKeyController> {
+        self.clock.enable_hot_key_tracking(width, depth)
+    }
+
+    /// Returns the enabled [`HotKeyController`], or `None` if hot-key tracking is not enabled.
+    #[inline]
+    #[must_use]
+    pub fn hot_keys(&self) -> Option<&HotKeyController> {
+        self.clock.hot_keys()
+    }
+
+    /// Returns the fixed-size [`HotKeySketch`] when hot-key tracking is enabled.
+    #[inline]
+    #[must_use]
+    pub fn hot_key_sketch(&self) -> Option<&HotKeySketch> {
+        self.clock.hot_keys().map(HotKeyController::sketch)
+    }
+
+    /// Enables a bounded [`EscrowTable`] of `capacity` hot-counter slots on this store, charging
+    /// its exact slot array footprint to `clock.budget` (zero overhead when disabled).
+    pub fn enable_escrow(&self, capacity: usize) -> Result<&EscrowTable> {
+        if let Some(state) = self.escrow.get() {
+            return Ok(&state.table);
+        }
+        let table_bytes = capacity
+            .checked_mul(size_of::<EscrowSlot>())
+            .and_then(|b| u64::try_from(b).ok())
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.clock
+            .budget
+            .credit_budget()
+            .take("escrow table", table_bytes)?;
+        let state = EscrowState {
+            table: EscrowTable::new(capacity),
+            keys: RwLock::new(FxHashMap::default()),
+            charged_bytes: AtomicU64::new(table_bytes),
+        };
+        match self.escrow.set(state) {
+            Ok(()) => self.escrow.get().map(|s| &s.table).ok_or_else(|| {
+                LimboError::InternalError("versioned storage: missing escrow state".into())
+            }),
+            Err(loser) => {
+                drop(loser);
+                self.clock.budget.credit_budget().give(table_bytes);
+                self.escrow.get().map(|s| &s.table).ok_or_else(|| {
+                    LimboError::InternalError("versioned storage: missing escrow state".into())
+                })
+            }
+        }
+    }
+
+    /// Returns the enabled [`EscrowTable`], or `None` if escrow is not enabled.
+    #[inline]
+    #[must_use]
+    pub fn escrow_table(&self) -> Option<&EscrowTable> {
+        self.escrow.get().map(|s| &s.table)
+    }
+
+    /// Registers `(tree, key)` with an [`EscrowSlot`] initialized to `initial`, charging the key
+    /// index entry to `clock.budget`. Returns the existing [`EscrowSlotId`] if already registered.
+    pub fn register_escrow_key(&self, tree: u64, key: &[u8], initial: i64) -> Result<EscrowSlotId> {
+        let Some(state) = self.escrow.get() else {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: escrow table is not enabled".into(),
+            ));
+        };
+        let mut by_tree = state.keys.write();
+        if let Some(existing) = by_tree.get(&tree).and_then(|m| m.get(key).copied()) {
+            return Ok(existing);
+        }
+        let entry_bytes =
+            u64::try_from(size_of::<(Vec<u8>, EscrowSlotId)>().saturating_add(key.len()))
+                .map_err(|_| LimboError::IntegerOverflow)?;
+        self.clock
+            .budget
+            .credit_budget()
+            .take("escrow key", entry_bytes)?;
+        let mut key_buf = Vec::new();
+        if key_buf.try_reserve_exact(key.len()).is_err() {
+            self.clock.budget.credit_budget().give(entry_bytes);
+            return Err(LimboError::OutOfMemory);
+        }
+        key_buf.extend_from_slice(key);
+        let slot_id = match state.table.claim(initial) {
+            Ok(id) => id,
+            Err(e) => {
+                drop(key_buf);
+                self.clock.budget.credit_budget().give(entry_bytes);
+                return Err(e);
+            }
+        };
+        by_tree.entry(tree).or_default().insert(key_buf, slot_id);
+        state.charged_bytes.fetch_add(entry_bytes, Ordering::AcqRel);
+        Ok(slot_id)
+    }
+
+    /// Looks up the [`EscrowSlotId`] registered for `(tree, key)` with zero heap allocations.
+    #[must_use]
+    pub fn escrow_slot_for(&self, tree: u64, key: &[u8]) -> Option<EscrowSlotId> {
+        let state = self.escrow.get()?;
+        let by_tree = state.keys.read();
+        by_tree.get(&tree).and_then(|m| m.get(key).copied())
+    }
+
+    /// Creates a transaction-bound [`TxnEscrow`] handle tied to `txn`.
+    #[inline]
+    #[must_use]
+    pub fn begin_escrow(&self, txn: &Txn) -> TxnEscrow<'_> {
+        TxnEscrow {
+            txn_id: txn.id,
+            reservations: Vec::new(),
+        }
+    }
+
+    /// Atomically reserves `delta` on `slot_id` under `[min_bound, max_bound]` bounds for `txn`,
+    /// recording the reservation in `escrow` so it settles with `txn`'s commit or abort.
+    pub fn escrow_reserve<'v>(
+        &'v self,
+        txn: &Txn,
+        escrow: &mut TxnEscrow<'v>,
+        slot_id: EscrowSlotId,
+        delta: i64,
+        min_bound: Option<i64>,
+        max_bound: Option<i64>,
+    ) -> Result<()> {
+        if escrow.txn_id != txn.id {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: escrow reservations belong to a different transaction".into(),
+            ));
+        }
+        let Some(state) = self.escrow.get() else {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: escrow table is not enabled".into(),
+            ));
+        };
+        let slot = state.table.slot(slot_id)?;
+        let reservation = slot.try_reserve(delta, min_bound, max_bound)?;
+        if escrow.reservations.try_reserve(1).is_err() {
+            let _ = reservation.abort();
+            return Err(LimboError::OutOfMemory);
+        }
+        escrow.reservations.push((slot_id, reservation));
+        Ok(())
+    }
+
+    /// Commits `txn` and settles all held [`TxnEscrow`] reservations atomically at commit
+    /// publication; any failure automatically aborts both `txn` and every held escrow reservation.
+    pub fn commit_with_escrow<'v>(
+        &'v self,
+        txn: Txn,
+        escrow: TxnEscrow<'v>,
+        d: &mut Descender,
+    ) -> Result<(Ts, Vec<(EscrowSlotId, i64)>)> {
+        if escrow.txn_id != txn.id {
+            drop(escrow);
+            self.abort(txn, d)?;
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: escrow reservations belong to a different transaction".into(),
+            ));
+        }
+        let mut escrow_slot = Some(escrow);
+        let mut settled = Vec::new();
+        let ts = self.commit_logged(
+            txn,
+            d,
+            |_| Ok(()),
+            |_, _, ()| {
+                if let Some(e) = escrow_slot.take() {
+                    settled = e.commit_all()?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok((ts, settled))
+    }
+
+    /// Aborts `txn` and immediately releases all held [`TxnEscrow`] reservations.
+    pub fn abort_with_escrow<'v>(
+        &'v self,
+        txn: Txn,
+        escrow: TxnEscrow<'v>,
+        d: &mut Descender,
+    ) -> Result<()> {
+        let wrong_txn = escrow.txn_id != txn.id;
+        let abort_res = escrow.abort_all();
+        self.abort(txn, d)?;
+        abort_res?;
+        if wrong_txn {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: escrow reservations belong to a different transaction".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The bytes its [`Budget`] holds now: versions, transactions' records and kept commits.
     pub fn budget_held(&self) -> u64 {
         self.clock.budget.held()
@@ -5392,9 +6499,16 @@ impl Versioned {
 
 impl Drop for Versioned {
     fn drop(&mut self) {
-        // Free kept `Committed` buffers FIRST, then release their charges, and clear every tree
-        // slot in `TreeTable` before `Budget::drop` runs so retained `Arc<VTree>` / `Txn` handles
-        // keep only their own live bytes charged to `Source`.
+        // Free kept `Committed` buffers and optional `EscrowState` FIRST, then release their
+        // charges, and clear every tree slot in `TreeTable` before `Budget::drop` runs so
+        // retained `Arc<VTree>` / `Txn` handles keep only their own live bytes charged to `Source`.
+        if let Some(escrow) = self.escrow.take() {
+            let charged = escrow.charged_bytes.swap(0, Ordering::AcqRel);
+            drop(escrow);
+            if charged > 0 {
+                self.clock.budget.credit_budget().give(charged);
+            }
+        }
         let recent = std::mem::take(&mut *self.recent.lock());
         let total_recent: u64 = recent
             .iter()

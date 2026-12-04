@@ -297,67 +297,7 @@ impl ReadSnapshot<'_> {
         byte_range: Range<usize>,
         out: &mut [u8],
     ) -> Result<usize, ReadRefused> {
-        if byte_range.start > byte_range.end || byte_range.end > PAGE_SIZE {
-            return Err(ReadRefused::OutOfFrame);
-        }
-        let len = byte_range
-            .end
-            .checked_sub(byte_range.start)
-            .ok_or(ReadRefused::OutOfFrame)?;
-        let dst = out.get_mut(..len).ok_or(ReadRefused::OutOfFrame)?;
-        if len == 0 {
-            return Ok(0);
-        }
-        let word_bytes = std::mem::size_of::<u64>();
-        let start_word = byte_range
-            .start
-            .checked_div(word_bytes)
-            .ok_or(ReadRefused::OutOfFrame)?;
-        let end_word = byte_range
-            .end
-            .checked_sub(1)
-            .and_then(|last| last.checked_div(word_bytes))
-            .and_then(|w| w.checked_add(1))
-            .ok_or(ReadRefused::OutOfFrame)?;
-        let words = self
-            .frame
-            .words
-            .get(start_word..end_word)
-            .ok_or(ReadRefused::OutOfFrame)?;
-        let mut written = 0usize;
-        for (idx, word_atomic) in words.iter().enumerate() {
-            let word_idx = start_word.checked_add(idx).ok_or(ReadRefused::OutOfFrame)?;
-            let word_byte_start = word_idx
-                .checked_mul(word_bytes)
-                .ok_or(ReadRefused::OutOfFrame)?;
-            let word_byte_end = word_byte_start
-                .checked_add(word_bytes)
-                .ok_or(ReadRefused::OutOfFrame)?;
-            let copy_start = byte_range.start.max(word_byte_start);
-            let copy_end = byte_range.end.min(word_byte_end);
-            let in_word_start = copy_start
-                .checked_sub(word_byte_start)
-                .ok_or(ReadRefused::OutOfFrame)?;
-            let in_word_end = copy_end
-                .checked_sub(word_byte_start)
-                .ok_or(ReadRefused::OutOfFrame)?;
-            let chunk_len = in_word_end
-                .checked_sub(in_word_start)
-                .ok_or(ReadRefused::OutOfFrame)?;
-            let le = word_atomic.load(Ordering::Relaxed).to_le_bytes();
-            let src_slice = le
-                .get(in_word_start..in_word_end)
-                .ok_or(ReadRefused::OutOfFrame)?;
-            let dst_end = written
-                .checked_add(chunk_len)
-                .ok_or(ReadRefused::OutOfFrame)?;
-            let dst_slice = dst
-                .get_mut(written..dst_end)
-                .ok_or(ReadRefused::OutOfFrame)?;
-            dst_slice.copy_from_slice(src_slice);
-            written = dst_end;
-        }
-        Ok(written)
+        read_atomic_byte_range(&self.frame.words, byte_range, out).ok_or(ReadRefused::OutOfFrame)
     }
 
     /// Checks that no writer has touched the frame since the read began without consuming the
@@ -379,6 +319,49 @@ impl ReadSnapshot<'_> {
     }
 }
 
+/// Copies bytes `byte_range` from `words` into the front of `out`, touching only overlapping
+/// `AtomicU64` words. Returns `None` if `byte_range` or `out` is out of bounds.
+fn read_atomic_byte_range(
+    words_all: &[AtomicU64; PAGE_WORDS],
+    byte_range: Range<usize>,
+    out: &mut [u8],
+) -> Option<usize> {
+    if byte_range.start > byte_range.end || byte_range.end > PAGE_SIZE {
+        return None;
+    }
+    let len = byte_range.end.checked_sub(byte_range.start)?;
+    let dst = out.get_mut(..len)?;
+    if len == 0 {
+        return Some(0);
+    }
+    let word_bytes = std::mem::size_of::<u64>();
+    let start_word = byte_range.start.checked_div(word_bytes)?;
+    let end_word = byte_range
+        .end
+        .checked_sub(1)?
+        .checked_div(word_bytes)?
+        .checked_add(1)?;
+    let words = words_all.get(start_word..end_word)?;
+    let mut written = 0usize;
+    for (idx, word_atomic) in words.iter().enumerate() {
+        let word_idx = start_word.checked_add(idx)?;
+        let word_byte_start = word_idx.checked_mul(word_bytes)?;
+        let word_byte_end = word_byte_start.checked_add(word_bytes)?;
+        let copy_start = byte_range.start.max(word_byte_start);
+        let copy_end = byte_range.end.min(word_byte_end);
+        let in_word_start = copy_start.checked_sub(word_byte_start)?;
+        let in_word_end = copy_end.checked_sub(word_byte_start)?;
+        let chunk_len = in_word_end.checked_sub(in_word_start)?;
+        let le = word_atomic.load(Ordering::Relaxed).to_le_bytes();
+        let src_slice = le.get(in_word_start..in_word_end)?;
+        let dst_end = written.checked_add(chunk_len)?;
+        let dst_slice = dst.get_mut(written..dst_end)?;
+        dst_slice.copy_from_slice(src_slice);
+        written = dst_end;
+    }
+    Some(written)
+}
+
 /// A frame held for writing: its sequence odd until this is dropped.
 pub struct WriteLatch<'f> {
     frame: &'f OptimisticFrame,
@@ -386,6 +369,25 @@ pub struct WriteLatch<'f> {
 }
 
 impl WriteLatch<'_> {
+    /// Copies bytes `byte_range` directly from the exclusively latched frame into the front of
+    /// `out`, loading only the `AtomicU64` words overlapping `byte_range`.
+    pub fn read_bytes_locked(
+        &self,
+        byte_range: Range<usize>,
+        out: &mut [u8],
+    ) -> Result<usize, OutOfFrame> {
+        let refused = OutOfFrame {
+            at: byte_range.start,
+            len: byte_range.end.saturating_sub(byte_range.start),
+        };
+        read_atomic_byte_range(&self.frame.words, byte_range, out).ok_or(refused)
+    }
+
+    /// Copies all `PAGE_SIZE` bytes of the exclusively latched frame into `out`.
+    pub(crate) fn read_full_locked(&self, out: &mut [u8; PAGE_SIZE]) {
+        self.frame.read_bytes_locked(out);
+    }
+
     /// Stores `words` at word `at` of the page.
     pub fn write_words(&self, at: usize, words: &[u64]) -> Result<(), OutOfFrame> {
         let refused = OutOfFrame {
@@ -398,6 +400,55 @@ impl WriteLatch<'_> {
             slot.store(*word, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Stores `bytes` starting at `byte_offset`, writing ONLY the `AtomicU64` words overlapping
+    /// `[byte_offset .. byte_offset + bytes.len())` under this exclusive latch (Boehm MSPC 2012
+    /// compliant). Returns the exact number of `AtomicU64` words written.
+    pub fn write_byte_range(&self, byte_offset: usize, bytes: &[u8]) -> Result<usize, OutOfFrame> {
+        let refused = OutOfFrame {
+            at: byte_offset,
+            len: bytes.len(),
+        };
+        let end = byte_offset.checked_add(bytes.len()).ok_or(refused)?;
+        if end > PAGE_SIZE {
+            return Err(refused);
+        }
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let word_bytes = std::mem::size_of::<u64>();
+        let start_word = byte_offset.checked_div(word_bytes).ok_or(refused)?;
+        let end_word = end
+            .checked_sub(1)
+            .and_then(|last| last.checked_div(word_bytes))
+            .and_then(|w| w.checked_add(1))
+            .ok_or(refused)?;
+        let slots = self.frame.words.get(start_word..end_word).ok_or(refused)?;
+        let mut read = 0usize;
+        for (idx, slot) in slots.iter().enumerate() {
+            let word_idx = start_word.checked_add(idx).ok_or(refused)?;
+            let word_byte_start = word_idx.checked_mul(word_bytes).ok_or(refused)?;
+            let word_byte_end = word_byte_start.checked_add(word_bytes).ok_or(refused)?;
+            let copy_start = byte_offset.max(word_byte_start);
+            let copy_end = end.min(word_byte_end);
+            let in_word_start = copy_start.checked_sub(word_byte_start).ok_or(refused)?;
+            let in_word_end = copy_end.checked_sub(word_byte_start).ok_or(refused)?;
+            let chunk_len = in_word_end.checked_sub(in_word_start).ok_or(refused)?;
+            let read_end = read.checked_add(chunk_len).ok_or(refused)?;
+            let src = bytes.get(read..read_end).ok_or(refused)?;
+            if in_word_start == 0 && in_word_end == word_bytes {
+                let arr: [u8; 8] = src.try_into().map_err(|_| refused)?;
+                slot.store(u64::from_le_bytes(arr), Ordering::Relaxed);
+            } else {
+                let mut le = slot.load(Ordering::Relaxed).to_le_bytes();
+                let dst = le.get_mut(in_word_start..in_word_end).ok_or(refused)?;
+                dst.copy_from_slice(src);
+                slot.store(u64::from_le_bytes(le), Ordering::Relaxed);
+            }
+            read = read_end;
+        }
+        Ok(slots.len())
     }
 
     /// Stores all `PAGE_SIZE` bytes of `bytes` as little-endian words.

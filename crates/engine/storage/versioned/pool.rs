@@ -481,19 +481,175 @@ impl Deref for PageRead<'_> {
     }
 }
 
-/// A page written under its frame's exclusive latch; its version moves on as it ends, and it is
-/// written in the epoch it began in, for the checkpoint that ends that epoch to copy.
-pub struct PageWrite<'a> {
-    buf: [u8; PAGE_SIZE],
-    modified: bool,
+/// Direct exclusive handle over a resident [`OptimisticFrame`] with zero 4 KiB shadow copy:
+/// reads and writes touch only the `AtomicU64` words overlapping the accessed byte ranges,
+/// publishing the new even seqlock generation on drop.
+pub struct DirectPageWrite<'a> {
     latch: Option<WriteLatch<'a>>,
     frame: &'a Frame,
     slot: &'a Slot,
     dirty_frames: &'a AtomicU64,
     dirty_epoch: &'a AtomicU64,
     epoch: u64,
+    words_written: usize,
+    bytes_written: usize,
     /// Declared last so the exclusive latch drops after `WriteLatch` publishes the new even seq.
     _guard: RwLockWriteGuard<'a, Option<FrameId>>,
+}
+
+impl<'a> DirectPageWrite<'a> {
+    /// Reads bytes in `byte_range` directly from the exclusively latched [`OptimisticFrame`]
+    /// into the prefix of `out`, loading only the overlapping `AtomicU64` words.
+    pub fn read_at(&self, byte_range: std::ops::Range<usize>, out: &mut [u8]) -> Result<usize> {
+        let wl = self.latch.as_ref().ok_or_else(|| {
+            LimboError::InternalError("versioned storage: write latch already released".into())
+        })?;
+        wl.read_bytes_locked(byte_range, out).map_err(|bad| {
+            LimboError::Corrupt(format!(
+                "versioned page: direct read out of frame (at={}, len={})",
+                bad.at, bad.len
+            ))
+        })
+    }
+
+    /// Writes `bytes` at `offset` directly into the exclusively latched [`OptimisticFrame`],
+    /// touching only the `AtomicU64` words overlapping `[offset .. offset + bytes.len())`.
+    /// Returns the number of `AtomicU64` words stored.
+    pub fn write_at(&mut self, offset: usize, bytes: &[u8]) -> Result<usize> {
+        let wl = self.latch.as_ref().ok_or_else(|| {
+            LimboError::InternalError("versioned storage: write latch already released".into())
+        })?;
+        let words = wl.write_byte_range(offset, bytes).map_err(|bad| {
+            LimboError::InvalidArgument(format!(
+                "versioned page: direct write out of frame (at={}, len={})",
+                bad.at, bad.len
+            ))
+        })?;
+        self.words_written = self.words_written.saturating_add(words);
+        self.bytes_written = self.bytes_written.saturating_add(bytes.len());
+        Ok(words)
+    }
+
+    /// Total `AtomicU64` words written through this handle so far.
+    #[inline]
+    #[must_use]
+    pub fn words_written(&self) -> usize {
+        self.words_written
+    }
+
+    /// Total dirty bytes written through this handle so far.
+    #[inline]
+    #[must_use]
+    pub fn bytes_written(&self) -> usize {
+        self.bytes_written
+    }
+
+    /// Materializes the full 4 KiB page into a [`PageWrite`] shadow buffer without releasing the
+    /// exclusive latch (used when a structural B-link mutation needs `&mut [u8]` slice access).
+    pub fn materialize(self) -> PageWrite<'a> {
+        let mut buf = [0u8; PAGE_SIZE];
+        if let Some(wl) = self.latch.as_ref() {
+            wl.read_full_locked(&mut buf);
+        }
+        PageWrite {
+            buf,
+            dirty_start: PAGE_SIZE,
+            dirty_end: 0,
+            inner: self,
+        }
+    }
+}
+
+impl Drop for DirectPageWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(wl) = self.latch.take() {
+            if !self.frame.dirty.swap(true, Ordering::AcqRel) {
+                self.dirty_frames.fetch_add(1, Ordering::Relaxed);
+            }
+            self.slot.written.store(low(self.epoch), Ordering::Release);
+            record_dirty_epoch(self.dirty_epoch, self.epoch);
+            drop(wl);
+        }
+    }
+}
+
+/// A page written under its frame's exclusive latch; its version moves on as it ends, and it is
+/// written in the epoch it began in, for the checkpoint that ends that epoch to copy.
+///
+/// Tracks the minimal modified byte span `[dirty_start..dirty_end)` so mutations through
+/// [`Self::write_range`] / [`Self::write_at`] flush only the dirty bytes to the underlying
+/// [`OptimisticFrame`], while [`DerefMut`] marks the full page dirty for whole-slice callers.
+pub struct PageWrite<'a> {
+    buf: [u8; PAGE_SIZE],
+    dirty_start: usize,
+    dirty_end: usize,
+    inner: DirectPageWrite<'a>,
+}
+
+impl PageWrite<'_> {
+    /// Writes `bytes` at `offset` in the page buffer and expands the dirty span to cover
+    /// `[offset .. offset + bytes.len())` so drop/finish writes only the modified words.
+    pub fn write_range(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(LimboError::IntegerOverflow)?;
+        let dst = self.buf.get_mut(offset..end).ok_or_else(|| {
+            LimboError::InvalidArgument(format!(
+                "versioned page: write_range out of bounds (offset={offset}, len={})",
+                bytes.len()
+            ))
+        })?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        dst.copy_from_slice(bytes);
+        self.dirty_start = self.dirty_start.min(offset);
+        self.dirty_end = self.dirty_end.max(end);
+        Ok(())
+    }
+
+    /// Alias for [`Self::write_range`]: writes `bytes` at `offset` and tracks the dirty span.
+    pub fn write_at(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.write_range(offset, bytes)
+    }
+
+    /// Current minimal dirty byte span `[min_off..max_off)`, or `None` if clean.
+    #[inline]
+    #[must_use]
+    pub fn dirty_range(&self) -> Option<std::ops::Range<usize>> {
+        if self.dirty_start < self.dirty_end {
+            Some(self.dirty_start..self.dirty_end)
+        } else {
+            None
+        }
+    }
+
+    /// Flushes strictly the tracked dirty span to the [`OptimisticFrame`], returning the exact
+    /// dirty byte count flushed (0 when clean).
+    fn flush_dirty(&mut self) -> usize {
+        if self.dirty_start >= self.dirty_end {
+            return 0;
+        }
+        let start = self.dirty_start;
+        let end = self.dirty_end;
+        self.dirty_start = PAGE_SIZE;
+        self.dirty_end = 0;
+        if let Some(slice) = self.buf.get(start..end) {
+            if self.inner.write_at(start, slice).is_ok() {
+                return slice.len();
+            }
+        }
+        0
+    }
+
+    /// Flushes strictly the dirty span to the [`OptimisticFrame`], releases the exclusive latch,
+    /// and returns `(bytes_flushed, words_written)`.
+    pub fn finish(mut self) -> (usize, usize) {
+        let bytes = self.flush_dirty();
+        let words = self.inner.words_written();
+        drop(self);
+        (bytes, words)
+    }
 }
 
 impl Deref for PageWrite<'_> {
@@ -505,24 +661,15 @@ impl Deref for PageWrite<'_> {
 
 impl DerefMut for PageWrite<'_> {
     fn deref_mut(&mut self) -> &mut [u8] {
-        self.modified = true;
+        self.dirty_start = 0;
+        self.dirty_end = PAGE_SIZE;
         &mut self.buf
     }
 }
 
 impl Drop for PageWrite<'_> {
     fn drop(&mut self) {
-        if let Some(wl) = self.latch.take() {
-            if self.modified {
-                wl.write_bytes(&self.buf);
-            }
-            if !self.frame.dirty.swap(true, Ordering::AcqRel) {
-                self.dirty_frames.fetch_add(1, Ordering::Relaxed);
-            }
-            self.slot.written.store(low(self.epoch), Ordering::Release);
-            record_dirty_epoch(self.dirty_epoch, self.epoch);
-            drop(wl);
-        }
+        let _ = self.flush_dirty();
     }
 }
 
@@ -1302,10 +1449,10 @@ impl Pool {
         Err(self.refused("a page that left its frame on every try"))
     }
 
-    /// `page`, latched exclusive; read in first if it isn't resident. The first write to a page
-    /// the checkpoint copying now still owes keeps its bytes first, as they were at the
-    /// checkpoint's pause.
-    pub fn write(&self, page: u64) -> Result<PageWrite<'_>> {
+    /// `page`, latched exclusive directly over its [`OptimisticFrame`] with zero 4 KiB shadow
+    /// copy-in; read in first if it isn't resident. The first write to a page the checkpoint
+    /// copying now still owes keeps its bytes first, as they were at the checkpoint's pause.
+    pub fn write_direct(&self, page: u64) -> Result<DirectPageWrite<'_>> {
         let slot = self.slot(page)?;
         // Bounded by the frames made, read again at each try: a pool making its frames lazily has
         // as many tries as frames once they are made.
@@ -1323,8 +1470,15 @@ impl Pool {
                     continue;
                 };
                 let opt = self.slab_frame(fid)?;
-                let mut buf = [0u8; PAGE_SIZE];
-                opt.read_bytes_locked(&mut buf);
+                let copying = self.copying.load(Ordering::Acquire);
+                if copying != 0
+                    && self.owes(slot.written.load(Ordering::Acquire), copying)
+                    && slot.copied.load(Ordering::Acquire) != low(copying)
+                {
+                    let mut copy_buf = [0u8; PAGE_SIZE];
+                    opt.read_bytes_locked(&mut copy_buf);
+                    self.keep(page, slot, &copy_buf, copying);
+                }
                 let wl = opt.try_write_lock().ok_or_else(|| {
                     LimboError::InternalError(format!(
                         "versioned storage: slab frame {} already write-latched",
@@ -1335,22 +1489,15 @@ impl Pool {
                     opt.touch();
                 }
                 frame.touch();
-                let copying = self.copying.load(Ordering::Acquire);
-                if copying != 0
-                    && self.owes(slot.written.load(Ordering::Acquire), copying)
-                    && slot.copied.load(Ordering::Acquire) != low(copying)
-                {
-                    self.keep(page, slot, &buf, copying);
-                }
-                return Ok(PageWrite {
-                    buf,
-                    modified: false,
+                return Ok(DirectPageWrite {
                     latch: Some(wl),
                     frame,
                     slot,
                     dirty_frames: &self.dirty_frames,
                     dirty_epoch: &self.dirty_epoch,
                     epoch: self.epoch.load(Ordering::Acquire),
+                    words_written: 0,
+                    bytes_written: 0,
                     _guard: guard,
                 });
             }
@@ -1358,6 +1505,12 @@ impl Pool {
             loaded_here = true;
         }
         Err(self.refused("a page that left its frame on every try"))
+    }
+
+    /// `page`, latched exclusive with a [`PageWrite`] shadow buffer and dirty-range tracking; read
+    /// in first if it isn't resident.
+    pub fn write(&self, page: u64) -> Result<PageWrite<'_>> {
+        Ok(self.write_direct(page)?.materialize())
     }
 
     /// Keeps `bytes`, page `page`'s at the pause of the checkpoint copying epoch `copying`, for

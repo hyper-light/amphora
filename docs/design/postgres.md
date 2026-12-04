@@ -626,17 +626,19 @@ the same `search_path`.
 **The decision.** Each PostgreSQL level is given exactly; where the engine can't yet, the gap is
 named and counted, never hidden.
 
-SQL's storage runs one validation for every transaction today: `Precision`, HyPer's precision
-locking, the `#[default]` of `Validation` (`crates/engine/storage/versioned/version.rs:330-336`,
-taken at `:1504`); the other variants (`Snapshot`, `Ssi`, `Occ`) serve only the Elle checks.
-Choosing the validation per transaction, from the session's isolation level, is the first engine
-work every level below needs.
+The versioned storage defaults to `Validation::Precision` (HyPer's precision locking) for the
+storage-level API, while PostgreSQL sessions choose validation per transaction from the session's
+isolation level (`Level::rules` in `crates/engine/storage/versioned/switch.rs`, wired through
+`Txn::isolate` / `Rules` in `crates/engine/storage/versioned/version.rs`):
 
-- **SERIALIZABLE** refuses with `40001`. Precision refuses different transactions than
-  PostgreSQL's SSI does, and the versioned storage's `Ssi` validation is not yet PostgreSQL's
-  algorithm as PostgreSQL builds it. Ada decided that SERIALIZABLE aborts exactly the transactions
-  PostgreSQL would (Choices for Ada), so PostgreSQL's predicate locks are ported at their
-  granularity, measured by the isolation suite's serializable specs.
+- **SERIALIZABLE** validates per transaction with `Validation::Ssi` (Cahill, Röhm, Fekete, SIGMOD
+  2008; Ports & Grittner, PVLDB 5(12) 2012) and refuses dangerous `in -> pivot -> out` structures
+  with `40001`, never aborting on a single read-write antidependency alone. Each `SERIALIZABLE`
+  transaction marks `Txn::siread = true` so its read sets remain kept past commit for concurrent
+  SSI transactions (even if a catalog change escalates its own commit via `Txn::validate_fully`),
+  and read-only transactions record `Committed::in_at = txn.start` so a read-only `in` completes a
+  dangerous structure only when `out` committed before its snapshot. Remaining gap vs PostgreSQL 19:
+  `SERIALIZABLE READ ONLY DEFERRABLE` does not yet wait for a safe snapshot.
 - **REPEATABLE READ** is snapshot isolation, which needs the `Snapshot` validation chosen per
   transaction: under Precision a writing transaction is refused when something it read changed,
   which PostgreSQL's REPEATABLE READ never does. A second difference to close: Amphora's first writer
@@ -660,8 +662,9 @@ work every level below needs.
 LEVEL and SET TRANSACTION ISOLATION LEVEL choose it (`Level`, `crates/engine/storage/versioned/switch.rs`), SHOW
 transaction_isolation names it (READ UNCOMMITTED by its own name, run as READ COMMITTED, as 19 does), and READ
 COMMITTED is the default. Each transaction has its validation and whether it waits (`Rules`,
-`crates/engine/storage/versioned/version.rs`): READ COMMITTED and REPEATABLE READ are `Snapshot`, and SERIALIZABLE
-keeps the storage's `Precision` until SSI is ported. READ COMMITTED's snapshot moves to every commit published when a
+`crates/engine/storage/versioned/version.rs`): READ COMMITTED and REPEATABLE READ run `Snapshot`,
+and SERIALIZABLE runs per-transaction SSI (`Validation::Ssi`, with `Txn::siread` keeping SIREAD
+locks past commit and read-only `Committed::in_at = txn.start` refinement). READ COMMITTED's snapshot moves to every commit published when a
 statement starts (`Clock::renew`), under the open snapshots' lock. A statement that comes to a row another open
 transaction changed waits for that transaction's end, told of it by a waker (`Clock::wait_for`, called as it ends by
 `Clock::forget`), with no timer. The listener's other sessions run meanwhile. A statement
@@ -716,9 +719,10 @@ transaction refuses `25006` (`cannot execute INSERT in a read-only transaction`)
 TRUNCATE TABLE, COPY FROM and every `SELECT ... FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, named by
 19's command tag (`SELECT FOR UPDATE`); through Bind too, where a READ ONLY transaction's INSERT skips the fused INSERT
 path so Bind refuses it. SET TRANSACTION READ WRITE after a query of a READ ONLY transaction is refused `25001`, as is
-SET TRANSACTION [NOT] DEFERRABLE after any query. DEFERRABLE is kept and shown, and does nothing more: 19 waits for a
-safe snapshot only for a SERIALIZABLE READ ONLY DEFERRABLE transaction, and Amphora's SERIALIZABLE isn't 19's SSI yet,
-so such a transaction is not yet kept from `40001`.
+SET TRANSACTION [NOT] DEFERRABLE after any query. DEFERRABLE is kept and shown, and does nothing more: although
+Amphora's SERIALIZABLE now runs per-transaction SSI (`Validation::Ssi`, read-only `Committed::in_at` refinement, and
+`Txn::siread`), safe-snapshot waiting for `SERIALIZABLE READ ONLY DEFERRABLE` is not yet implemented, so such a
+transaction is not yet kept from `40001`.
 
 **SELECT ... FOR UPDATE** (CC-2.INT-PARSER). gram.y's `for_locking_clause` is ported whole: `FOR UPDATE`, `FOR NO KEY
 UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `OF` tables, `NOWAIT`, `SKIP LOCKED`, several clauses (the strongest strength and

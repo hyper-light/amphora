@@ -14,12 +14,13 @@
 //! moving right.
 
 use super::page::{self, Compare, Kind, Tail};
-use super::pool::Pool;
+use super::pool::{DirectPageWrite, Pool};
 use super::seqlock_pool::{ReadRefused, ReadSnapshot};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::Result;
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::cmp::Ordering as Order;
 
 /// On-page layout constants mirroring `super::page` for targeted-word optimistic seqlock reads.
@@ -400,6 +401,201 @@ fn optimistic_leaf_lookup(
     Ok(LeafProbe::Absent)
 }
 
+fn corrupt_page(what: &str) -> LimboError {
+    LimboError::Corrupt(format!("versioned page: {what}"))
+}
+
+fn flags_to_bits(flags: page::Flags) -> u16 {
+    (if flags.versioned { VERSIONED_BIT } else { 0 })
+        | (if flags.removed { REMOVED_BIT } else { 0 })
+}
+
+fn direct_u16(w: &DirectPageWrite<'_>, at: usize) -> Result<u16> {
+    let end = at.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+    let mut b = [0u8; 2];
+    w.read_at(at..end, &mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn direct_header(w: &DirectPageWrite<'_>) -> Result<PageHeader> {
+    let mut raw = [0u8; PAGE_HEADER];
+    w.read_at(0..PAGE_HEADER, &mut raw)?;
+    let kind = *raw.first().ok_or_else(|| corrupt_page("empty header"))?;
+    let level = *raw.get(1).ok_or_else(|| corrupt_page("empty header"))?;
+    let count = usize::from(u16::from_le_bytes(
+        raw.get(2..4)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .ok_or_else(|| corrupt_page("truncated header count"))?,
+    ));
+    if count > PAGE_MAX_SLOTS {
+        return Err(corrupt_page("slot count past page"));
+    }
+    let high_off = usize::from(u16::from_le_bytes(
+        raw.get(6..8)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .ok_or_else(|| corrupt_page("truncated header high"))?,
+    ));
+    let right_raw = u64::from_le_bytes(
+        raw.get(8..16)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .ok_or_else(|| corrupt_page("truncated header right"))?,
+    );
+    let first = u64::from_le_bytes(
+        raw.get(16..24)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .ok_or_else(|| corrupt_page("truncated header first"))?,
+    );
+    Ok(PageHeader {
+        kind,
+        level,
+        count,
+        high_off,
+        right: if right_raw == 0 {
+            None
+        } else {
+            Some(right_raw)
+        },
+        first,
+    })
+}
+
+fn direct_slot_pos(i: usize) -> Result<usize> {
+    i.checked_mul(PAGE_SLOT)
+        .and_then(|o| o.checked_add(PAGE_HEADER))
+        .ok_or(LimboError::IntegerOverflow)
+}
+
+fn direct_slot_offset(w: &DirectPageWrite<'_>, i: usize) -> Result<usize> {
+    Ok(usize::from(direct_u16(w, direct_slot_pos(i)?)?))
+}
+
+fn direct_key_at(
+    w: &DirectPageWrite<'_>,
+    at: usize,
+    key_buf: &mut [u8; page::MAX_CELL],
+) -> Result<(u16, page::Flags, usize, usize)> {
+    let raw_hdr = direct_u16(w, at)?;
+    let flags = page::Flags {
+        versioned: raw_hdr & VERSIONED_BIT != 0,
+        removed: raw_hdr & REMOVED_BIT != 0,
+    };
+    let klen = usize::from(raw_hdr & KEY_LEN_MASK);
+    if klen > page::MAX_CELL {
+        return Err(corrupt_page("key length past max cell"));
+    }
+    let start = at.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+    let end = start.checked_add(klen).ok_or(LimboError::IntegerOverflow)?;
+    if end > page::PAGE_SIZE {
+        return Err(corrupt_page("a key past the page"));
+    }
+    w.read_at(start..end, key_buf)?;
+    Ok((raw_hdr, flags, klen, end))
+}
+
+struct FoundLeafCell {
+    slot_idx: usize,
+    cell_off: usize,
+    raw_hdr: u16,
+    flags: page::Flags,
+    vlen_off: usize,
+    vlen: usize,
+    vstart: usize,
+}
+
+fn direct_search_leaf(
+    w: &DirectPageWrite<'_>,
+    hdr: &PageHeader,
+    key: &[u8],
+    cmp: Compare<'_>,
+    val_buf: &mut [u8; page::MAX_CELL],
+) -> Result<std::result::Result<FoundLeafCell, usize>> {
+    let mut key_buf = [0u8; page::MAX_CELL];
+    let (mut lo, mut hi) = (0usize, hdr.count);
+    while lo < hi {
+        let mid = lo
+            .checked_add(
+                hi.checked_sub(lo)
+                    .and_then(|d| d.checked_div(2))
+                    .ok_or(LimboError::IntegerOverflow)?,
+            )
+            .ok_or(LimboError::IntegerOverflow)?;
+        let cell_off = direct_slot_offset(w, mid)?;
+        let (raw_hdr, flags, klen, key_end) = direct_key_at(w, cell_off, &mut key_buf)?;
+        let cell_key = key_buf
+            .get(..klen)
+            .ok_or_else(|| corrupt_page("key past scratch"))?;
+        match cmp(cell_key, key) {
+            Order::Less => lo = mid.checked_add(1).ok_or(LimboError::IntegerOverflow)?,
+            Order::Greater => hi = mid,
+            Order::Equal => {
+                let vlen = usize::from(direct_u16(w, key_end)?);
+                if vlen > page::MAX_CELL {
+                    return Err(corrupt_page("value length past max cell"));
+                }
+                let vstart = key_end.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+                let vend = vstart
+                    .checked_add(vlen)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                if vend > page::PAGE_SIZE {
+                    return Err(corrupt_page("a value past the page"));
+                }
+                w.read_at(vstart..vend, val_buf)?;
+                return Ok(Ok(FoundLeafCell {
+                    slot_idx: mid,
+                    cell_off,
+                    raw_hdr,
+                    flags,
+                    vlen_off: key_end,
+                    vlen,
+                    vstart,
+                }));
+            }
+        }
+    }
+    Ok(Err(lo))
+}
+
+fn direct_remove_slot(w: &mut DirectPageWrite<'_>, count: usize, at: usize) -> Result<()> {
+    if at >= count {
+        return Err(corrupt_page("a removal past the cells"));
+    }
+    let last = count.checked_sub(1).ok_or(LimboError::IntegerOverflow)?;
+    let rem_slots = last.checked_sub(at).ok_or(LimboError::IntegerOverflow)?;
+    let total_bytes = rem_slots
+        .checked_mul(PAGE_SLOT)
+        .ok_or(LimboError::IntegerOverflow)?;
+    if total_bytes > 0 {
+        let mut chunk = [0u8; page::MAX_CELL];
+        let src_base = direct_slot_pos(at.checked_add(1).ok_or(LimboError::IntegerOverflow)?)?;
+        let dst_base = direct_slot_pos(at)?;
+        let mut moved = 0usize;
+        while moved < total_bytes {
+            let remaining = total_bytes
+                .checked_sub(moved)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let take = remaining.min(chunk.len());
+            let src_start = src_base
+                .checked_add(moved)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let src_end = src_start
+                .checked_add(take)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let dst_start = dst_base
+                .checked_add(moved)
+                .ok_or(LimboError::IntegerOverflow)?;
+            w.read_at(src_start..src_end, &mut chunk)?;
+            let slice = chunk
+                .get(..take)
+                .ok_or_else(|| corrupt_page("slot move slice"))?;
+            w.write_at(dst_start, slice)?;
+            moved = moved.checked_add(take).ok_or(LimboError::IntegerOverflow)?;
+        }
+    }
+    let last_u16 = u16::try_from(last).map_err(|_| LimboError::IntegerOverflow)?;
+    w.write_at(2, &last_u16.to_le_bytes())?;
+    Ok(())
+}
+
 fn leaf_has_versioned(p: &[u8]) -> Result<bool> {
     for i in 0..page::count(p)? {
         if page::flags(p, i)?.versioned {
@@ -589,73 +785,119 @@ impl Tree {
     /// `f` on `key`'s cell (None: no cell) under its leaf's exclusive latch, then the change it
     /// returns made to the cell before the latch goes; what `f` returned besides. A value put must
     /// fit ([`Tree::check_row`], asked before: `f` has run by the time a page could refuse it).
-    pub fn modify<R>(
+    ///
+    /// Uses [`Pool::write_direct`] to read only the probed slots/cell and mutate in-place updates
+    /// (`Mark`, `Remove`, or same/smaller-size `Put`) directly on the [`OptimisticFrame`] without
+    /// a 4 KiB shadow copy-in or copy-out, materializing a full [`PageWrite`] only when a cell
+    /// insertion, growth, compaction, or split needs slice layout access.
+    pub fn modify<'v, R>(
         &self,
         pool: &Pool,
         d: &mut Descender,
         key: &[u8],
-        f: impl FnOnce(Option<Cell<'_>>) -> Result<(Change, R)>,
+        f: impl FnOnce(Option<Cell<'_>>) -> Result<(Change<'v>, R)>,
     ) -> Result<R> {
         let cmp = self.compare();
         let (mut leaf, path) = self.descend(pool, d, key)?;
         let mut moves = 0u64;
-        let mut w = loop {
-            let w = pool.write(leaf)?;
-            if page::beyond(&w, key, cmp)? {
-                leaf = step_right(pool, &mut moves, leaf, page::right(&w)?)?;
-                continue;
+        let mut high_buf = [0u8; page::MAX_CELL];
+        let (mut w, hdr) = loop {
+            let w = pool.write_direct(leaf)?;
+            let hdr = direct_header(&w)?;
+            if hdr.high_off != 0 {
+                let (_, _, hlen, _) = direct_key_at(&w, hdr.high_off, &mut high_buf)?;
+                let high = high_buf
+                    .get(..hlen)
+                    .ok_or_else(|| corrupt_page("high key past scratch"))?;
+                if cmp(key, high) != Order::Less {
+                    leaf = step_right(pool, &mut moves, leaf, hdr.right)?;
+                    continue;
+                }
             }
-            break w;
+            break (w, hdr);
         };
-        let found = page::search(&w, key, cmp)?;
-        let cell = match found {
-            Ok(i) => Some(Cell {
-                flags: page::flags(&w, i)?,
-                value: page::value(&w, i)?,
+        let mut val_buf = [0u8; page::MAX_CELL];
+        let found = direct_search_leaf(&w, &hdr, key, cmp, &mut val_buf)?;
+        let cell = match &found {
+            Ok(loc) => Some(Cell {
+                flags: loc.flags,
+                value: val_buf
+                    .get(..loc.vlen)
+                    .ok_or_else(|| corrupt_page("cell value past scratch"))?,
             }),
             Err(_) => None,
         };
         let (change, out) = f(cell)?;
-        let split = match (change, found) {
-            (Change::Keep, _) => None,
-            (Change::Mark(flags), Ok(i)) => {
-                page::set_flags(&mut w, i, flags)?;
-                None
+        // A split root makes the new root before its latch goes (the module's note).
+        let (split, grew) = match (change, found) {
+            (Change::Keep, _) => (None, false),
+            (Change::Mark(flags), Ok(loc)) => {
+                let new_hdr = (loc.raw_hdr & KEY_LEN_MASK) | flags_to_bits(flags);
+                if new_hdr != loc.raw_hdr {
+                    w.write_at(loc.cell_off, &new_hdr.to_le_bytes())?;
+                }
+                (None, false)
             }
             (Change::Mark(_), Err(_)) => {
                 return Err(LimboError::InternalError(
                     "versioned storage: flags set on a cell that isn't there".into(),
                 ))
             }
-            (Change::Remove, Ok(i)) => {
-                page::remove(&mut w, i)?;
-                None
+            (Change::Remove, Ok(loc)) => {
+                direct_remove_slot(&mut w, hdr.count, loc.slot_idx)?;
+                (None, false)
             }
-            (Change::Remove, Err(_)) => None,
-            (Change::Put(value, flags), Ok(i)) => {
-                if page::replace_flagged(&mut w, i, &value, flags)? {
-                    None
+            (Change::Remove, Err(_)) => (None, false),
+            (Change::Put(value, flags), Ok(loc)) if value.len() <= loc.vlen => {
+                let new_hdr = (loc.raw_hdr & KEY_LEN_MASK) | flags_to_bits(flags);
+                if new_hdr != loc.raw_hdr {
+                    w.write_at(loc.cell_off, &new_hdr.to_le_bytes())?;
+                }
+                if value.len() != loc.vlen {
+                    let new_vlen =
+                        u16::try_from(value.len()).map_err(|_| LimboError::IntegerOverflow)?;
+                    w.write_at(loc.vlen_off, &new_vlen.to_le_bytes())?;
+                }
+                w.write_at(loc.vstart, &value)?;
+                (None, false)
+            }
+            (Change::Put(value, flags), Ok(loc)) => {
+                let mut full = w.materialize();
+                page::remove(&mut full, loc.slot_idx)?;
+                if page::insert_flagged(&mut full, loc.slot_idx, key, Tail::Value(&value), flags)? {
+                    (None, false)
                 } else {
-                    // No room for the new value: the old goes, the new is inserted after the
-                    // leaf splits.
-                    page::remove(&mut w, i)?;
-                    Some(self.split_and_insert(pool, &mut w, leaf, key, &value, flags)?)
+                    match self.split_and_insert(pool, &mut full, leaf, key, &value, flags) {
+                        Ok(split) => {
+                            let grew = self.grow(pool, &split)?;
+                            (Some(split), grew)
+                        }
+                        Err(err) => {
+                            if let Some(old_val) = val_buf.get(..loc.vlen) {
+                                let _ = page::insert_flagged(
+                                    &mut full,
+                                    loc.slot_idx,
+                                    key,
+                                    Tail::Value(old_val),
+                                    loc.flags,
+                                );
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
             }
-            (Change::Put(value, flags), Err(i)) => {
-                if page::insert_flagged(&mut w, i, key, Tail::Value(&value), flags)? {
-                    None
+            (Change::Put(value, flags), Err(ins_idx)) => {
+                let mut full = w.materialize();
+                if page::insert_flagged(&mut full, ins_idx, key, Tail::Value(&value), flags)? {
+                    (None, false)
                 } else {
-                    Some(self.split_and_insert(pool, &mut w, leaf, key, &value, flags)?)
+                    let split = self.split_and_insert(pool, &mut full, leaf, key, &value, flags)?;
+                    let grew = self.grow(pool, &split)?;
+                    (Some(split), grew)
                 }
             }
         };
-        // A split root makes the new root before its latch goes (the module's note).
-        let grew = match &split {
-            Some(split) => self.grow(pool, split)?,
-            None => false,
-        };
-        drop(w);
         #[cfg(test)]
         if grew {
             self.pause_after_root_split();
@@ -683,7 +925,10 @@ impl Tree {
         Self::check_row(key, value)?;
         self.modify(pool, d, key, |cell| {
             let old = cell.map(|c| c.value.to_vec());
-            Ok((Change::Put(value.to_vec(), page::Flags::default()), old))
+            Ok((
+                Change::Put(Cow::Borrowed(value), page::Flags::default()),
+                old,
+            ))
         })
     }
 
@@ -1111,11 +1356,11 @@ pub struct Cell<'a> {
 
 /// What [`Tree::modify`] makes of a key's cell.
 #[derive(Debug)]
-pub enum Change {
+pub enum Change<'a> {
     /// Leaves it as it is.
     Keep,
     /// Puts this value with these flags (the cell made if there was none).
-    Put(Vec<u8>, page::Flags),
+    Put(Cow<'a, [u8]>, page::Flags),
     /// Sets the cell's flags.
     Mark(page::Flags),
     /// Removes the cell.

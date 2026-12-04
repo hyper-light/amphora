@@ -16,12 +16,53 @@ use amphora_engine::storage::versioned::memory::{
     reclaim_idle_credits, register_reclaimer, Capped, Source,
 };
 use amphora_engine::storage::versioned::pool::Pool;
-use amphora_engine::storage::versioned::version::{Budget as VersionBudget, Clock, Versioned};
+use amphora_engine::storage::versioned::version::{
+    hot_key_hash, Budget as VersionBudget, Clock, TxnScratch, Validation, Versioned,
+};
 use amphora_engine::{
     BudgetFull, ConnectOpts, Database, LimboError, MemoryIO, Result, SqliteDialect, IO,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
+
+/// Per-thread counting allocator shim (inactive unless explicitly toggled via `allocations_in`).
+struct Counting;
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+// SAFETY: delegates directly to `System`; const-initialized thread-locals have no destructors
+// and never allocate.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = COUNT.try_with(|n| n.set(n.get() + 1));
+            }
+        });
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn allocations_in(work: impl FnOnce()) -> u64 {
+    COUNT.with(|n| n.set(0));
+    COUNTING.with(|on| on.set(true));
+    work();
+    COUNTING.with(|on| on.set(false));
+    COUNT.with(Cell::get)
+}
 
 fn cmp(_: usize) -> Comparator {
     Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
@@ -1383,4 +1424,547 @@ fn w4_c3_r3_pool_concurrent_same_run_miss_single_flights_under_one_run_cap() {
         drop(pool);
         assert_eq!(src.held.load(Ordering::Acquire), 0);
     }
+}
+
+/// CC-1.INT-ZERO-ALLOC Deliverable 1: steady-state single-row commits reusing `TxnScratch` must
+/// allocate `<= 1.0/txn` (and `0.0/txn` for buffered/set commits outside amortized slab creation),
+/// while preserving `0.00/txn` for read-only & buffered-abort paths, exact prior-value semantics
+/// on `VTree::put`, and zero memory leaks on `Source` teardown.
+#[test]
+fn cc1_steady_state_single_row_commit_zero_hot_allocs_and_scratch_reuse() {
+    let source = Arc::new(CheckedSource::new(16 << 20));
+    let mut v = Versioned::new(256, 1, cmp)
+        .unwrap()
+        .with_validation(Validation::Snapshot);
+    v.clock = Clock::within(VersionBudget::shared(source.clone()));
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+
+    // Seed an existing row so updates traverse the real MVCC update path.
+    {
+        let mut seed = v.clock.begin().unwrap();
+        t.put(
+            &v.pool,
+            &mut d,
+            &v.clock,
+            &mut seed,
+            b"hot_key",
+            b"seed_val",
+        )
+        .unwrap();
+        v.commit(seed, &mut d).unwrap();
+    }
+
+    const N: u64 = 200;
+
+    // 1. Warmed read-only / end_unwritten: strictly 0 allocs/txn.
+    let mut ro_scratch = Some(TxnScratch::new(v.clock.budget()));
+    {
+        let txn = v
+            .clock
+            .begin_with_scratch(ro_scratch.take().unwrap())
+            .unwrap();
+        let (leftover, back) = v.end_unwritten_returning_scratch(txn).unwrap();
+        assert!(leftover.is_none());
+        ro_scratch = Some(back.expect("scratch must return on end_unwritten"));
+    }
+    let ro_allocs = allocations_in(|| {
+        for _ in 0..N {
+            let txn = v
+                .clock
+                .begin_with_scratch(ro_scratch.take().unwrap())
+                .unwrap();
+            let (leftover, back) = v.end_unwritten_returning_scratch(txn).unwrap();
+            assert!(leftover.is_none());
+            ro_scratch = Some(back.expect("scratch must return on end_unwritten"));
+        }
+    });
+    drop(ro_scratch);
+    assert_eq!(ro_allocs, 0, "warmed RO txns must perform 0 heap allocs");
+
+    // Warm up a write `TxnScratch` across 16 commits so pooled redo/changed/key_pool/trees/arena
+    // reach steady-state capacity.
+    let mut scratch = Some(TxnScratch::new(v.clock.budget()));
+    for i in 0..16u64 {
+        let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+        txn.put_buffered(0, b"hot_key", &i.to_le_bytes()).unwrap();
+        let (_, back) = v
+            .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+            .unwrap();
+        scratch = Some(back.expect("scratch must return on commit"));
+    }
+
+    // 2. Warmed buffered abort: strictly 0 allocs/txn & 0 arena reallocs.
+    let arena_events_before = scratch.as_ref().unwrap().arena_alloc_events();
+    let abort_allocs = allocations_in(|| {
+        for i in 0..N {
+            let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            txn.put_buffered(0, b"hot_key", &i.to_le_bytes()).unwrap();
+            let back = v.abort_returning_scratch(txn, &mut d).unwrap();
+            scratch = Some(back.expect("scratch must return on abort"));
+        }
+    });
+    assert_eq!(
+        scratch.as_ref().unwrap().arena_alloc_events(),
+        arena_events_before
+    );
+    assert_eq!(
+        abort_allocs, 0,
+        "warmed buffered aborts must perform 0 heap allocs"
+    );
+
+    // 3. Steady-state single-row buffered commit: <= 0.1/txn (amortized slabs only).
+    let buffered_commit_allocs = allocations_in(|| {
+        for i in 0..N {
+            let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            txn.put_buffered(0, b"hot_key", &i.to_le_bytes()).unwrap();
+            let (_, back) = v
+                .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap();
+            scratch = Some(back.expect("scratch must return on commit"));
+        }
+    });
+    assert!(
+        buffered_commit_allocs <= N / 10,
+        "buffered_commit_allocs={buffered_commit_allocs} for N={N} ({:.2}/txn), expected <= 0.10/txn",
+        buffered_commit_allocs as f64 / N as f64
+    );
+
+    // 4. Steady-state direct `VTree::set` commit: <= 0.1/txn (0 per-txn heap allocs).
+    let set_commit_allocs = allocations_in(|| {
+        for i in 0..N {
+            let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            t.set(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut txn,
+                b"hot_key",
+                &(1_000 + i).to_le_bytes(),
+            )
+            .unwrap();
+            let (_, back) = v
+                .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap();
+            scratch = Some(back.expect("scratch must return on commit"));
+        }
+    });
+    assert!(
+        set_commit_allocs <= N / 10,
+        "set_commit_allocs={set_commit_allocs} for N={N} ({:.2}/txn), expected <= 0.10/txn",
+        set_commit_allocs as f64 / N as f64
+    );
+
+    // 5. Direct `VTree::put` (caller requests prior `Option<Vec<u8>>`): exact prior value & <= 1.1/txn.
+    let mut expected_prev = (1_000 + N - 1).to_le_bytes().to_vec();
+    let put_commit_allocs = allocations_in(|| {
+        for i in 0..N {
+            let next_val = (2_000 + i).to_le_bytes();
+            let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            let prev = t
+                .put(&v.pool, &mut d, &v.clock, &mut txn, b"hot_key", &next_val)
+                .unwrap();
+            assert_eq!(prev.as_deref(), Some(expected_prev.as_slice()));
+            expected_prev.clear();
+            expected_prev.extend_from_slice(&next_val);
+            let (_, back) = v
+                .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap();
+            scratch = Some(back.expect("scratch must return on commit"));
+        }
+    });
+    assert!(
+        put_commit_allocs <= N + N / 10,
+        "put_commit_allocs={put_commit_allocs} for N={N} ({:.2}/txn), expected <= 1.10/txn",
+        put_commit_allocs as f64 / N as f64
+    );
+
+    // Verify `VTree::delete` + re-read semantics and clean `Source` teardown.
+    {
+        let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+        assert!(t
+            .delete(&v.pool, &mut d, &v.clock, &mut txn, b"hot_key")
+            .unwrap());
+        assert!(!t
+            .delete(&v.pool, &mut d, &v.clock, &mut txn, b"hot_key")
+            .unwrap());
+        let (_, back) = v
+            .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+            .unwrap();
+        scratch = Some(back.expect("scratch must return on delete commit"));
+    }
+    let snap = v.clock.snapshot().unwrap();
+    assert_eq!(
+        t.get(&v.pool, &mut d, &v.clock, &snap, b"hot_key").unwrap(),
+        None
+    );
+    v.clock.close(snap.start);
+
+    eprintln!(
+        "CC1_STEADY_STATE_ALLOCS: N={N} ro={:.2}/txn ({ro_allocs}) buffered_abort={:.2}/txn ({abort_allocs}) buffered_commit={:.2}/txn ({buffered_commit_allocs}) set_commit={:.2}/txn ({set_commit_allocs}) put_commit={:.2}/txn ({put_commit_allocs})",
+        ro_allocs as f64 / N as f64,
+        abort_allocs as f64 / N as f64,
+        buffered_commit_allocs as f64 / N as f64,
+        set_commit_allocs as f64 / N as f64,
+        put_commit_allocs as f64 / N as f64,
+    );
+
+    drop(scratch);
+    v.collect(&mut d).unwrap();
+    drop(t);
+    drop(v);
+    assert_eq!(
+        source.held(),
+        0,
+        "teardown must refund 100% of Source bytes"
+    );
+}
+
+/// CC-1.INT-ZERO-ALLOC Deliverable 3: clean `HotKeySketch`/`HotKeyController` and `EscrowTable`
+/// hooks on `Versioned`:
+/// - fixed-size `HotKeySketch` stays constant bytes across 1,000+ keys, promotes contended keys on
+///   real write-write conflict, cools down on clean commits, and refuses init past `MemoryBudget`;
+/// - 16 concurrent threads reserve, commit, and abort bounded hot-counter deltas tied to `Txn`
+///   with B-link audit writes, preserving exact conservation, bounds `[0, 1000]`, zero deadlocks,
+///   and 0 leaked `Source` bytes on drop.
+#[test]
+fn cc1_escrow_and_hot_key_hooks_concurrent_conservation_bounded_budget_zero_deadlocks() {
+    // 1. Tight budget refuses hot-key sketch and escrow table BEFORE allocating, with 0 leaks.
+    {
+        let tiny_src = Arc::new(CheckedSource::new(64));
+        let mut tiny_v = Versioned::new(32, 1, cmp).unwrap();
+        tiny_v.clock = Clock::within(VersionBudget::shared(tiny_src.clone()));
+        assert!(matches!(
+            tiny_v.enable_hot_key_tracking(
+                NonZeroUsize::new(64).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+            ),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert!(tiny_v.hot_keys().is_none());
+        assert!(matches!(
+            tiny_v.enable_escrow(64),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert!(tiny_v.escrow_table().is_none());
+        drop(tiny_v);
+        assert_eq!(tiny_src.held(), 0);
+    }
+
+    // 2. Full store with shared bounded `CheckedSource`.
+    let source = Arc::new(CheckedSource::new(32 << 20));
+    let mut v = Versioned::new(512, 1, cmp).unwrap();
+    v.clock = Clock::within(VersionBudget::shared(source.clone()));
+    let v = Arc::new(v);
+
+    assert!(v.hot_keys().is_none());
+    assert!(v.hot_key_sketch().is_none());
+    assert!(v.escrow_table().is_none());
+
+    let ctrl = v
+        .enable_hot_key_tracking(
+            NonZeroUsize::new(128).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .unwrap();
+    let sketch_bytes = v.hot_key_sketch().unwrap().bytes();
+    assert_eq!(sketch_bytes, 128 * 4 * 16);
+    assert!(source.held() >= sketch_bytes as u64);
+
+    // Commit 500 distinct cold keys and verify fixed sketch size & zero false promotion.
+    {
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        for i in 0..500u64 {
+            let mut txn = v.clock.begin().unwrap();
+            let k = format!("cold-{i:04}");
+            t.set(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut txn,
+                k.as_bytes(),
+                &i.to_le_bytes(),
+            )
+            .unwrap();
+            v.commit(txn, &mut d).unwrap();
+        }
+        assert_eq!(
+            v.hot_key_sketch().unwrap().bytes(),
+            sketch_bytes,
+            "HotKeySketch byte footprint must remain strictly fixed"
+        );
+        let cold_hash = hot_key_hash(0, b"cold-0001");
+        assert!(!ctrl.is_hot(cold_hash));
+        assert_eq!(ctrl.costs(cold_hash).ewma_abort_cost_ns, 0);
+
+        // Trigger a real write-write conflict on `hot_item` -> promotes to hot.
+        let mut seed = v.clock.begin().unwrap();
+        t.set(&v.pool, &mut d, &v.clock, &mut seed, b"hot_item", b"v0")
+            .unwrap();
+        v.commit(seed, &mut d).unwrap();
+
+        let mut t1 = v.clock.begin().unwrap();
+        let mut t2 = v.clock.begin().unwrap();
+        t.set(&v.pool, &mut d, &v.clock, &mut t1, b"hot_item", b"v1")
+            .unwrap();
+        let conflict = t.set(&v.pool, &mut d, &v.clock, &mut t2, b"hot_item", b"v2");
+        assert!(matches!(conflict, Err(LimboError::WriteWriteConflict)));
+        v.abort(t2, &mut d).unwrap();
+        v.commit(t1, &mut d).unwrap();
+
+        let hot_hash = hot_key_hash(0, b"hot_item");
+        assert!(
+            ctrl.is_hot(hot_hash),
+            "contended key must be promoted in HotKeyController after conflict"
+        );
+        assert!(ctrl.costs(hot_hash).ewma_abort_cost_ns > 0);
+
+        // Sustained uncontended commits cool the key back down to 0 abort cost.
+        for round in 0..512u64 {
+            let mut txn = v.clock.begin().unwrap();
+            t.set(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut txn,
+                b"hot_item",
+                &round.to_le_bytes(),
+            )
+            .unwrap();
+            v.commit(txn, &mut d).unwrap();
+        }
+        assert!(
+            !ctrl.is_hot(hot_hash),
+            "uncontended commits must cool hot key back down"
+        );
+        assert_eq!(ctrl.costs(hot_hash).ewma_abort_cost_ns, 0);
+    }
+
+    // 3. Escrow table registration, capacity bound, zero-alloc lookup, and wrong-txn rejection.
+    v.enable_escrow(4).unwrap();
+    let initial: i64 = 25;
+    let inv_slot = v.register_escrow_key(0, b"inventory", initial).unwrap();
+    assert_eq!(
+        v.register_escrow_key(0, b"inventory", 999).unwrap(),
+        inv_slot
+    );
+    let lookup_allocs = allocations_in(|| {
+        assert_eq!(v.escrow_slot_for(0, b"inventory"), Some(inv_slot));
+    });
+    assert_eq!(lookup_allocs, 0, "escrow_slot_for must allocate 0 bytes");
+
+    // Fill remaining 3 slots, verify 5th fails cleanly with typed error.
+    let _ = v.register_escrow_key(0, b"slot-1", 0).unwrap();
+    let _ = v.register_escrow_key(0, b"slot-2", 0).unwrap();
+    let _ = v.register_escrow_key(0, b"slot-3", 0).unwrap();
+    assert!(v.register_escrow_key(0, b"slot-overflow", 0).is_err());
+
+    // Wrong-txn reservation, drop-auto-abort, and commit-failure (`SerializationFailure`) auto-abort
+    // must all restore escrow headroom cleanly.
+    {
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let txn_a = v.clock.begin().unwrap();
+        let txn_b = v.clock.begin().unwrap();
+        let mut esc_a = v.begin_escrow(&txn_a);
+        assert!(v
+            .escrow_reserve(&txn_b, &mut esc_a, inv_slot, -10, Some(0), Some(1_000))
+            .is_err());
+        v.escrow_reserve(&txn_a, &mut esc_a, inv_slot, -15, Some(0), Some(1_000))
+            .unwrap();
+        assert_eq!(
+            v.escrow_table().unwrap().slot(inv_slot).unwrap().floor(),
+            10
+        );
+        // Drop `esc_a` without committing -> automatic abort restores floor immediately!
+        drop(esc_a);
+        assert_eq!(
+            v.escrow_table().unwrap().slot(inv_slot).unwrap().floor(),
+            25
+        );
+        v.abort(txn_a, &mut d).unwrap();
+        v.abort(txn_b, &mut d).unwrap();
+
+        // Precision serialization failure during `commit_with_escrow` must roll back escrow too.
+        let mut reader_writer = v.clock.begin().unwrap();
+        let _ = t
+            .read(&v.pool, &mut d, &v.clock, &mut reader_writer, b"hot_item")
+            .unwrap();
+        let mut concurrent = v.clock.begin().unwrap();
+        t.set(
+            &v.pool,
+            &mut d,
+            &v.clock,
+            &mut concurrent,
+            b"hot_item",
+            b"new",
+        )
+        .unwrap();
+        v.commit(concurrent, &mut d).unwrap();
+        let mut esc_fail = v.begin_escrow(&reader_writer);
+        v.escrow_reserve(
+            &reader_writer,
+            &mut esc_fail,
+            inv_slot,
+            -20,
+            Some(0),
+            Some(1_000),
+        )
+        .unwrap();
+        t.set(
+            &v.pool,
+            &mut d,
+            &v.clock,
+            &mut reader_writer,
+            b"other_key",
+            b"x",
+        )
+        .unwrap();
+        assert!(matches!(
+            v.commit_with_escrow(reader_writer, esc_fail, &mut d),
+            Err(LimboError::SerializationFailure)
+        ));
+        let slot = v.escrow_table().unwrap().slot(inv_slot).unwrap();
+        assert_eq!((slot.committed(), slot.floor(), slot.ceil()), (25, 25, 25));
+    }
+
+    // 4. 16 concurrent threads running mixed withdrawals, deposits, commits, and aborts against
+    //    the same hot escrow slot + B-link audit writes (0 deadlocks, exact conservation).
+    const THREADS: usize = 16;
+    const OPS_PER_THREAD: usize = 80;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let committed_delta = Arc::new(AtomicI64::new(0));
+    let committed_ops = Arc::new(AtomicU64::new(0));
+    let aborted_ops = Arc::new(AtomicU64::new(0));
+    let rejected_ops = Arc::new(AtomicU64::new(0));
+
+    std::thread::scope(|s| {
+        for tid in 0..THREADS {
+            let v = Arc::clone(&v);
+            let barrier = Arc::clone(&barrier);
+            let committed_delta = Arc::clone(&committed_delta);
+            let committed_ops = Arc::clone(&committed_ops);
+            let aborted_ops = Arc::clone(&aborted_ops);
+            let rejected_ops = Arc::clone(&rejected_ops);
+            s.spawn(move || {
+                let t = v.tree(0).unwrap();
+                let mut d = Descender::new();
+                barrier.wait();
+                for op in 0..OPS_PER_THREAD {
+                    let delta: i64 = if (tid + op) % 2 == 0 {
+                        -((op % 5) as i64 + 1)
+                    } else {
+                        (op % 3) as i64 + 1
+                    };
+                    let mut txn = v.clock.begin().unwrap();
+                    let mut esc = v.begin_escrow(&txn);
+                    match v.escrow_reserve(&txn, &mut esc, inv_slot, delta, Some(0), Some(1_000)) {
+                        Ok(()) => {}
+                        Err(LimboError::Constraint(_)) => {
+                            rejected_ops.fetch_add(1, Ordering::Relaxed);
+                            v.abort_with_escrow(txn, esc, &mut d).unwrap();
+                            continue;
+                        }
+                        Err(other) => panic!("unexpected escrow error: {other:?}"),
+                    }
+                    let slot = v.escrow_table().unwrap().slot(inv_slot).unwrap();
+                    assert!(slot.floor() >= 0, "escrow floor dropped below min_bound");
+                    assert!(slot.ceil() <= 1_000, "escrow ceil exceeded max_bound");
+
+                    let audit_key = format!("audit-{tid:02}-{op:04}");
+                    t.set(
+                        &v.pool,
+                        &mut d,
+                        &v.clock,
+                        &mut txn,
+                        audit_key.as_bytes(),
+                        &delta.to_le_bytes(),
+                    )
+                    .unwrap();
+
+                    if op % 3 == 0 {
+                        v.abort_with_escrow(txn, esc, &mut d).unwrap();
+                        aborted_ops.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let (_, settled) = v.commit_with_escrow(txn, esc, &mut d).unwrap();
+                        assert_eq!(settled.len(), 1);
+                        assert_eq!(settled[0].0, inv_slot);
+                        committed_delta.fetch_add(delta, Ordering::AcqRel);
+                        committed_ops.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    let slot = v.escrow_table().unwrap().slot(inv_slot).unwrap();
+    let expected_final = initial + committed_delta.load(Ordering::Acquire);
+    assert_eq!(
+        slot.committed(),
+        expected_final,
+        "exact escrow conservation"
+    );
+    assert_eq!(
+        slot.floor(),
+        expected_final,
+        "all uncommitted negative reservations must be settled"
+    );
+    assert_eq!(
+        slot.ceil(),
+        expected_final,
+        "all uncommitted positive reservations must be settled"
+    );
+    assert!(committed_ops.load(Ordering::Relaxed) > 0);
+    assert!(aborted_ops.load(Ordering::Relaxed) > 0);
+    assert!(
+        rejected_ops.load(Ordering::Relaxed) > 0,
+        "tight initial=25 with 16 concurrent threads must exercise min_bound=0 rejections"
+    );
+
+    // Verify B-link audit rows match committed vs aborted transactions exactly.
+    {
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let snap = v.clock.snapshot().unwrap();
+        let mut found_committed = 0u64;
+        for tid in 0..THREADS {
+            for op in 0..OPS_PER_THREAD {
+                let audit_key = format!("audit-{tid:02}-{op:04}");
+                let val = t
+                    .get(&v.pool, &mut d, &v.clock, &snap, audit_key.as_bytes())
+                    .unwrap();
+                if op % 3 == 0 {
+                    assert_eq!(
+                        val, None,
+                        "aborted audit key {audit_key} must not be visible"
+                    );
+                } else if val.is_some() {
+                    found_committed += 1;
+                }
+            }
+        }
+        v.clock.close(snap.start);
+        assert_eq!(found_committed, committed_ops.load(Ordering::Relaxed));
+        v.collect(&mut d).unwrap();
+    }
+
+    eprintln!(
+        "CC1_ESCROW_HOTKEY: committed={} aborted={} bound_rejected={} final_counter={} sketch_bytes={}",
+        committed_ops.load(Ordering::Relaxed),
+        aborted_ops.load(Ordering::Relaxed),
+        rejected_ops.load(Ordering::Relaxed),
+        slot.committed(),
+        sketch_bytes,
+    );
+
+    let v = Arc::try_unwrap(v)
+        .ok()
+        .expect("only reference to Versioned");
+    drop(v);
+    assert_eq!(
+        source.held(),
+        0,
+        "dropping Versioned must refund 100% of hot-key sketch, escrow table, and version bytes"
+    );
 }
