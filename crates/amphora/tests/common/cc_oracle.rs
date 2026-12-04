@@ -93,6 +93,29 @@ impl HistoryTranscript {
             .filter(|t| matches!(t.outcome, Outcome::Committed { .. }))
             .count()
     }
+
+    /// Committed transactions that began before an earlier-begun committed one was acknowledged:
+    /// the history's concurrency, without which an isolation check is vacuous.
+    pub fn overlapping(&self) -> usize {
+        let mut spans: Vec<(u64, u64)> = self
+            .txns
+            .iter()
+            .filter_map(|t| match t.outcome {
+                Outcome::Committed { acked, .. } => Some((t.start, acked)),
+                Outcome::Aborted => None,
+            })
+            .collect();
+        spans.sort_unstable();
+        let mut latest: Option<u64> = None;
+        let mut overlapping = 0usize;
+        for (start, acked) in spans {
+            if latest.is_some_and(|l| start < l) {
+                overlapping = overlapping.saturating_add(1);
+            }
+            latest = Some(latest.map_or(acked, |l| l.max(acked)));
+        }
+        overlapping
+    }
 }
 
 /// When the power is cut, relative to a victim transaction that writes `writes`.

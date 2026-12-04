@@ -178,6 +178,21 @@ fn s0_3_1_a_serial_control_shows_no_anomaly() {
     assert!(committed > 0 && u64::try_from(committed).unwrap() < all);
 }
 
+/// The engine runs' concurrency counter: the serial control's history never has a transaction
+/// begin before another was acknowledged; the snapshot-isolation store's, four open at once, does.
+#[test]
+fn s0_3_1_the_concurrency_counter_tells_serial_from_concurrent() {
+    let p = plan(1, SHAPE);
+    let serial = Reference::new(Weakness::Serial, CLIENTS)
+        .run_history(1, &p)
+        .unwrap();
+    assert_eq!(serial.overlapping(), 0);
+    let concurrent = Reference::new(Weakness::SnapshotIsolation, CLIENTS)
+        .run_history(1, &p)
+        .unwrap();
+    assert!(concurrent.overlapping() > 0);
+}
+
 /// S0.3.1 (a): two transactions take one snapshot; each reads both keys absent and writes the
 /// other's (write skew). Under snapshot isolation both commit. Expect G2-item, closed by both
 /// anti-dependencies; over the seeded histories, G2 cycles (some closed only by the real-time
@@ -314,9 +329,10 @@ fn s0_3_1d_a_stale_read_is_caught_by_the_real_time_order() {
 
 /// Every seed's history on the live engine under `kind`, from `CLIENTS` connections at once, each
 /// seed on a database of its own in memory (isolation, not durability, is what these check).
-fn engine_run(kind: DialectKind) -> (Anomalies, usize, usize) {
-    let mut total = Anomalies::new();
-    let (mut committed, mut ran) = (0, 0);
+/// Expect no anomaly in any seed, every planned transaction ended, some committed, and some
+/// committed while another was still unacknowledged (the clients ran at once).
+fn engine_histories_are_strictly_serializable(kind: DialectKind) {
+    let (mut committed, mut overlapping, mut ran) = (0, 0, 0);
     for (seed, t) in each_seed(|seed| {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let mut target =
@@ -326,42 +342,36 @@ fn engine_run(kind: DialectKind) -> (Anomalies, usize, usize) {
             .run_history(seed, &plan(seed, SHAPE))
             .unwrap_or_else(|r| panic!("{kind:?} seed {seed}: {r}"))
     }) {
+        assert_eq!(check(&t), Anomalies::new(), "{kind:?} seed {seed}: {t:?}");
         committed += t.committed();
+        overlapping += t.overlapping();
         ran += t.txns.len();
-        let found = check(&t);
-        assert_eq!(found, Anomalies::new(), "{kind:?} seed {seed}: {t:?}");
-        add(&mut total, &found);
     }
-    (total, committed, ran)
+    assert_eq!(
+        u64::try_from(ran).unwrap(),
+        seeds() * u64::try_from(SHAPE.txns).unwrap()
+    );
+    assert!(
+        committed > 0 && overlapping > 0,
+        "{committed} {overlapping}"
+    );
 }
 
 fn platform() -> Arc<dyn IO> {
     Arc::new(PlatformIO::new().unwrap())
 }
 
-/// S0.3.2: seeded histories from four SqliteDialect connections at once on the versioned storage.
-/// Expect no anomaly, strict serializability's real-time edges included, every transaction ended.
+/// S0.3.2: seeded histories from four SqliteDialect connections at once on the versioned storage,
+/// strict serializability's real-time edges included.
 #[test]
 fn s0_3_2_sqlite_dialect_histories_are_strictly_serializable() {
-    let (anomalies, committed, ran) = engine_run(DialectKind::Sqlite);
-    assert_eq!(anomalies, Anomalies::new());
-    assert_eq!(
-        u64::try_from(ran).unwrap(),
-        seeds() * u64::try_from(SHAPE.txns).unwrap()
-    );
-    assert!(committed > 0);
+    engine_histories_are_strictly_serializable(DialectKind::Sqlite);
 }
 
 /// S0.3.2: the same histories from four PostgresDialect connections at once.
 #[test]
 fn s0_3_2_postgres_dialect_histories_are_strictly_serializable() {
-    let (anomalies, committed, ran) = engine_run(DialectKind::Postgres);
-    assert_eq!(anomalies, Anomalies::new());
-    assert_eq!(
-        u64::try_from(ran).unwrap(),
-        seeds() * u64::try_from(SHAPE.txns).unwrap()
-    );
-    assert!(committed > 0);
+    engine_histories_are_strictly_serializable(DialectKind::Postgres);
 }
 
 /// S0.3.2: a database open under SqliteDialect asked for again under PostgresDialect. The engine
