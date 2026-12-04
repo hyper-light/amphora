@@ -453,12 +453,19 @@ macOS and Windows lints) and the evidence its requirement names is recorded.
   The model test with eviction under 32 threads (`T-NS.3.1`) passes on all three. Not yet: the
   harness's runs (point reads and scans at 1 and 32 clients, cached and a pool a tenth of the file)
   and the choice by their numbers, the coordinator's; misses read an in-memory stand-in for the file.
-- **Serializable validation, three prototypes behind one switch** (G8 step 1, docs/design/engine.md
-  decision 5, `crates/engine/storage/versioned/{version,elle}.rs`, `amphora-bench --cc`): precision
-  locking (the default), SSI and Silo-style OCC validate commits on the versioned storage's commit
-  path; Elle's list-append and register histories checked for G0, G1a, G1b, G1c, G-single and G2
-  (snapshot isolation the control, showing G2). Not yet: the 10,000-seed runs and the three schemes'
-  throughput, refusals and p99 on the suite's write classes and K0 (the batch's), then the choice.
+- **Serializable validation on the versioned storage** (G8 step 1, docs/design/engine.md
+  decision 5, `crates/engine/storage/versioned/{version,elle,switch,ssi_raw}.rs`, `amphora-bench --cc`):
+  precision locking (`Validation::Precision`, storage default), per-transaction SSI (`Validation::Ssi`,
+  used by PostgreSQL `SERIALIZABLE` sessions via `Level::rules` over row/span read sets with
+  whole-tree escalation on budget overflow, `Txn::siread`, and read-only `Committed::in_at`
+  refinement) and Silo-style OCC (`Validation::Occ`) validate commits on the versioned storage's
+  commit path; Elle's list-append and register histories checked for G0, G1a, G1b, G1c, G-single and
+  G2 (snapshot isolation the control, showing G2). Separately, `ssi_raw::PostgresSsi` (PostgreSQL
+  tuple/page/relation `SIREAD` grain and event-driven `READ ONLY DEFERRABLE` safe-snapshot tracking)
+  is implemented and tested as a standalone module (`crates/engine/tests/versioned_ssi_raw.rs`), not
+  yet wired into the shipped PostgreSQL `SERIALIZABLE` path. Not yet: wiring `ssi_raw::PostgresSsi`
+  into the shipped PostgreSQL path, and the 10,000-seed comparative runs of the three schemes'
+  throughput, refusals and p99 on the suite's write classes and K0 (the batch's).
 - **Many writers through SQL, the harnesses** (G7 step 5, G8 steps 4-5, `crates/engine/storage/versioned/{many_writers,elle_sql}.rs`):
   N connections run the suite's write classes at once and every committed transaction answers as a
   serial replay in commit order does (`T-G7.5.1`), passing on the pager's storage and the versioned
@@ -1189,7 +1196,7 @@ measure and each record's `waits` says so (lane scaleout-harness-11, AC-SH.11).
   T-T1.1.1's crash injection proves it.
 - **CP-T1.1**: kiln vendors Amphora and its conversation store runs on `amphora::store` in place of its one writer thread; the soak bench for drops (AC-T1.1.5) and the stalled-disk test (T-T1.1.2); the bar measured on a quiet machine, best of 3 (AC-T1.1.2–4), with vanilla Turso, SQLite and Vitess beside Amphora (`bench/`).
 - **CP-T1.2**: Baselines on a quiet machine against SQLite, Postgres 17, Vitess, CockroachDB and TiDB; the research; the client protocol; `docs/design/` written to it.
-- **CP-T1.3**: many writers on one database: the storage of docs/design/engine.md (in-place versions with undo in one shared buffer pool, B-link trees, row-level redo at commit, storage default precision locking with per-transaction PostgreSQL `SERIALIZABLE` SSI via `Validation::Ssi`, read-only `Committed::in_at` refinement, and `Txn::siread`), built beside the current engine and the default once the suite says so. Turso's MVCC was measured as the way there and set aside: on the whole suite, reads 0.64 times the store's at the median, point reads at 32 clients 0.2 times, 4.5 GB resident against 1.3 (fedora, 2026-10-22, checks).
+- **CP-T1.3**: many writers on one database: the storage of docs/design/engine.md (in-place versions with undo in one shared buffer pool, B-link trees, row-level redo at commit, storage default precision locking with per-transaction PostgreSQL `SERIALIZABLE` SSI via `Validation::Ssi` over row/span read sets with whole-tree escalation on budget overflow, read-only `Committed::in_at` refinement, and `Txn::siread`; `ssi_raw::PostgresSsi` with PostgreSQL tuple/page/relation `SIREAD` grain and `READ ONLY DEFERRABLE` safe-snapshot tracking is implemented and tested as a standalone module not yet wired into the shipped PostgreSQL path), built beside the current engine and the default once the suite says so. Turso's MVCC was measured as the way there and set aside: on the whole suite, reads 0.64 times the store's at the median, point reads at 32 clients 0.2 times, 4.5 GB resident against 1.3 (fedora, 2026-10-22, checks).
 - **The planner** (docs/research/planner.md; plan 01a16eab7f457673b4cf9933adacfc4d). Today it orders joins
   left-deep, by a dynamic program over its connected subsets, a size at a time on a worklist, while
   they number 10,000 or fewer, and past that by a greedy search that adds the table of fewest joined

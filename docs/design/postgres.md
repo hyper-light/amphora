@@ -632,39 +632,44 @@ isolation level (`Level::rules` in `crates/engine/storage/versioned/switch.rs`, 
 `Txn::isolate` / `Rules` in `crates/engine/storage/versioned/version.rs`):
 
 - **SERIALIZABLE** validates per transaction with `Validation::Ssi` (Cahill, Röhm, Fekete, SIGMOD
-  2008; Ports & Grittner, PVLDB 5(12) 2012) and refuses dangerous `in -> pivot -> out` structures
-  with `40001`, never aborting on a single read-write antidependency alone. Each `SERIALIZABLE`
-  transaction marks `Txn::siread = true` so its read sets remain kept past commit for concurrent
-  SSI transactions (even if a catalog change escalates its own commit via `Txn::validate_fully`),
-  and read-only transactions record `Committed::in_at = txn.start` so a read-only `in` completes a
-  dangerous structure only when `out` committed before its snapshot. Remaining gap vs PostgreSQL 19:
-  `SERIALIZABLE READ ONLY DEFERRABLE` does not yet wait for a safe snapshot.
-- **REPEATABLE READ** is snapshot isolation, which needs the `Snapshot` validation chosen per
-  transaction: under Precision a writing transaction is refused when something it read changed,
-  which PostgreSQL's REPEATABLE READ never does. A second difference to close: Amphora's first writer
-  wins at once (`WriteWriteConflict`, `crates/engine/error.rs:109`), where PostgreSQL makes the
-  second writer wait for the first and then fails it with `40001` only if the first committed.
-  Engine work: a row-lock wait queue woken by the holder's commit or abort (an event, no timer), a
-  wait-for graph refusing deadlocks with `40P01`, and `lock_timeout` refusing with `55P03`. Until
-  then, every `40001` PostgreSQL wouldn't raise is counted as a failure, as READ COMMITTED's are.
-- **READ COMMITTED** (PostgreSQL's default, and pgbench's) does not exist in the engine: a
-  transaction's snapshot is fixed at its start (`version.rs:631-650`), and the engine's own
-  Hermitage tests mark the difference (`crates/engine/mvcc/database/hermitage_tests.rs:101`). Engine
-  work: a new snapshot for each statement under one transaction id, the same row-lock waits, and
-  PostgreSQL's recheck (EvalPlanQual): after the waited-on writer commits, UPDATE, DELETE and
-  `SELECT ... FOR UPDATE` re-read the newest version, re-test the statement's WHERE on it, and apply
-  or skip. `FOR UPDATE`, `FOR SHARE`, `LOCK TABLE` and advisory locks share that lock manager.
-  Until it lands, `BEGIN ISOLATION LEVEL READ COMMITTED` and the default run as REPEATABLE READ and
-  say so in `SHOW transaction_isolation`; any `40001` this causes that PostgreSQL wouldn't is counted
-  as a failure of section 10's pgbench measure.
+  2008; Ports & Grittner, PVLDB 5(12) 2012) over `version.rs`'s row/span read sets
+  (`Reads { points, spans }`, escalating a tree's reads to the whole tree on budget overflow via
+  `Reads::keep`) and refuses dangerous `in -> pivot -> out` structures with `40001`, never aborting
+  on a single read-write antidependency alone. Each `SERIALIZABLE` transaction marks
+  `Txn::siread = true` so its read sets remain kept past commit for concurrent SSI transactions
+  (even if a catalog change escalates its own commit via `Txn::validate_fully`), and read-only
+  transactions record `Committed::in_at = txn.start` so a read-only `in` completes a dangerous
+  structure only when `out` committed before its snapshot. Remaining gaps vs PostgreSQL 19 (and
+  Choice #3 below):
+  - The shipped `SERIALIZABLE` path validates row/span read sets (escalating to whole-tree on budget
+    overflow) rather than PostgreSQL 19's tuple/page/relation `SIREAD` predicate-lock grain, so
+    isolation specs driven by page- or relation-grain `SIREAD` false positives can differ.
+  - `SERIALIZABLE READ ONLY DEFERRABLE` does not yet wait for a safe snapshot on the shipped path.
+  - `ssi_raw::PostgresSsi` (`crates/engine/storage/versioned/ssi_raw.rs`), which implements
+    PostgreSQL's three-granularity `Row -> LeafPage -> Relation` `SIREAD` lock table and
+    event-driven `READ ONLY DEFERRABLE` safe-snapshot tracking, is implemented and tested as a
+    standalone module (`crates/engine/tests/versioned_ssi_raw.rs`) and is not yet wired into the
+    shipped PostgreSQL path.
+- **REPEATABLE READ** validates per transaction with `Validation::Snapshot` (`waits: true`,
+  `follows: false` in `Level::rules`), keeping one transaction-start snapshot across the block. A
+  writer hitting a row held by an open transaction waits on the holder's end event
+  (`Clock::wait_for`, with `deadlock_timeout` refusing `40P01` and `lock_timeout` refusing `55P03`),
+  fails with `40001` if the holder commits, and proceeds if the holder rolls back.
+- **READ COMMITTED** (PostgreSQL's default, and `READ UNCOMMITTED`'s execution level) validates per
+  transaction with `Validation::Snapshot` (`waits: true`, `follows: true` in `Level::rules`). Each
+  statement renews its snapshot (`Clock::renew`); a writer or `SELECT ... FOR UPDATE` hitting a row
+  held by an open transaction waits on the holder's end event, and when the holder commits re-reads
+  the newest version and re-tests `WHERE` (EvalPlanQual via `Clock::follow` and `Insn::LockRow`),
+  applying or skipping without `40001`. Remaining gaps vs PostgreSQL 19: `DELETE`, `LOCK TABLE`, and
+  advisory locks are not yet wired on this path.
 
 **What is built** (lane PG21, unit 14). The level is the session's: BEGIN and START TRANSACTION ISOLATION
 LEVEL and SET TRANSACTION ISOLATION LEVEL choose it (`Level`, `crates/engine/storage/versioned/switch.rs`), SHOW
 transaction_isolation names it (READ UNCOMMITTED by its own name, run as READ COMMITTED, as 19 does), and READ
 COMMITTED is the default. Each transaction has its validation and whether it waits (`Rules`,
 `crates/engine/storage/versioned/version.rs`): READ COMMITTED and REPEATABLE READ run `Snapshot`,
-and SERIALIZABLE runs per-transaction SSI (`Validation::Ssi`, with `Txn::siread` keeping SIREAD
-locks past commit and read-only `Committed::in_at = txn.start` refinement). READ COMMITTED's snapshot moves to every commit published when a
+and SERIALIZABLE runs per-transaction SSI (`Validation::Ssi` over row/span read sets, with `Txn::siread` keeping
+read sets past commit and read-only `Committed::in_at = txn.start` refinement). READ COMMITTED's snapshot moves to every commit published when a
 statement starts (`Clock::renew`), under the open snapshots' lock. A statement that comes to a row another open
 transaction changed waits for that transaction's end, told of it by a waker (`Clock::wait_for`, called as it ends by
 `Clock::forget`), with no timer. The listener's other sessions run meanwhile. A statement
@@ -720,8 +725,9 @@ TRUNCATE TABLE, COPY FROM and every `SELECT ... FOR UPDATE`, `FOR NO KEY UPDATE`
 19's command tag (`SELECT FOR UPDATE`); through Bind too, where a READ ONLY transaction's INSERT skips the fused INSERT
 path so Bind refuses it. SET TRANSACTION READ WRITE after a query of a READ ONLY transaction is refused `25001`, as is
 SET TRANSACTION [NOT] DEFERRABLE after any query. DEFERRABLE is kept and shown, and does nothing more: although
-Amphora's SERIALIZABLE now runs per-transaction SSI (`Validation::Ssi`, read-only `Committed::in_at` refinement, and
-`Txn::siread`), safe-snapshot waiting for `SERIALIZABLE READ ONLY DEFERRABLE` is not yet implemented, so such a
+Amphora's SERIALIZABLE now runs per-transaction SSI (`Validation::Ssi` over row/span read sets, read-only
+`Committed::in_at` refinement, and `Txn::siread`), safe-snapshot waiting for `SERIALIZABLE READ ONLY DEFERRABLE`
+exists only in standalone `ssi_raw::PostgresSsi` and is not yet wired into the shipped PostgreSQL path, so such a
 transaction is not yet kept from `40001`.
 
 **SELECT ... FOR UPDATE** (CC-2.INT-PARSER). gram.y's `for_locking_clause` is ported whole: `FOR UPDATE`, `FOR NO KEY
@@ -729,10 +735,11 @@ UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `OF` tables, `NOWAIT`, `SKIP LOCKED`, sev
 wait policy standing, as `applyLockingClause` keeps them), before or after LIMIT, and `FOR READ ONLY` as none. Analysis
 refuses as 19's `CheckSelectLocking` and `transformLockingClause` do: `0A000` with GROUP BY or aggregates, `42P01` for an
 `OF` table not in FROM, `42601` for a qualified one; a FROM of a join is refused `0A000` here. The SELECT runs as 19's
-`ExecLockRows` (src/backend/executor/nodeLockRows.c) runs: its rows are read at the statement's snapshot in its order,
-without its LIMIT, each with its rowid; each is then taken by an UPDATE of it to the value it has (`RowLock`,
-`crates/pg-analysis/src/lower.rs`), which takes the row through `Insn::LockRow` as any UPDATE does, and gives the
-SELECT's columns of the version it took, until LIMIT rows are taken. A row a later commit changed is judged again on
+`ExecLockRows` (src/backend/executor/nodeLockRows.c) runs: candidate rows are stepped one at a time at the statement's
+snapshot in its order, without its LIMIT, each with its rowid; each is then taken by an UPDATE of it to the value it has
+(`RowLock`, `crates/pg-analysis/src/lower.rs`), which takes the row through `Insn::LockRow` as any UPDATE does, and gives
+the SELECT's columns of the version it took, stopping as soon as LIMIT rows are taken (charging buffered taken rows to
+the session's `Use::Sessions` budget). A row a later commit changed is judged again on
 that version under READ COMMITTED and given as it now is, or passed by; under REPEATABLE READ and SERIALIZABLE it is
 refused `40001`. A row another open transaction holds is waited for (the statement runs again from its start once that
 one ends, what it took before kept by the transaction), refused `55P03` at once under NOWAIT (`could not obtain lock on
@@ -744,9 +751,13 @@ statement's transaction is its own and ends without its writes, since the locks 
 
 What differs from 19 here: every strength takes the row as FOR UPDATE does, so two `FOR SHARE` or `FOR KEY SHARE`
 lockers of one row wait for each other where 19 lets them share it, and `FOR KEY SHARE` holds back an UPDATE of non-key
-columns 19 lets through; the lock is the UPDATE's change, so a REPEATABLE READ transaction that changes the row after a
-locker in a block committed is refused `40001`, where 19's lock-only `xmax` refuses nothing; the rows are taken one
-statement each; and Bind refuses a SELECT that locks with `0A000`, the simple Query protocol alone running it.
+columns 19 lets through; the lock is the UPDATE's change (recording the locked row in `Txn::changed` unless/until
+lock-only rows are tracked outside `changed`), so (1) a REPEATABLE READ transaction that changes the row after a locker
+in a block committed is refused `40001`, where 19's lock-only `xmax` refuses nothing, and (2) under SERIALIZABLE,
+`Validation::Ssi` treats the locker as a writer of the row and can raise an extra `40001` on a single read-write
+antidependency where PostgreSQL 19's lock-only `xmax` (`heap_lock_tuple`, which does not call
+`CheckForSerializableConflictIn`) does not; the rows are taken one statement each; and Bind refuses a SELECT that locks
+with `0A000`, the simple Query protocol alone running it.
 
 An error inside a transaction block puts the session in PostgreSQL's aborted state (`25P02` until
 ROLLBACK); SAVEPOINT and ROLLBACK TO map to the engine's savepoints (`crates/engine/translate/rollback.rs`).

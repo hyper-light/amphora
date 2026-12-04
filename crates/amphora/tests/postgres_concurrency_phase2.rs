@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use amphora::memory::{Budget, Reading, Readings, Use};
 use amphora::postgres::execute::{Database, Executor, SessionRole};
+use amphora::postgres::extended::{Message, Values};
 use amphora::postgres::session::{Flow, Statements, TxStatus};
 
 #[derive(Default)]
@@ -966,4 +968,381 @@ fn cc_2_int_parser_skip_locked_passing_a_held_row_leaves_the_transaction_to_comm
             [Some("2".to_owned()), Some("6".to_owned())]
         ]
     );
+}
+
+struct FixedLimit(u64);
+
+impl Readings for FixedLimit {
+    fn read(&self) -> Reading {
+        Reading {
+            limit: Some(self.0),
+            resident: Some(0),
+        }
+    }
+}
+
+/// CC-2.INT-PARSER / Item 2.2 / CLAUDE.md §2: `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` over a
+/// large table steps candidates row-by-row instead of buffering the entire table before applying
+/// `LIMIT`, and charges buffered locked rows to the session's `Use::Sessions` budget.
+#[test]
+fn cc_2_int_parser_for_update_skip_locked_limit_streams_and_honors_memory_budget() {
+    const TOTAL_ROWS: usize = 256;
+    const PAYLOAD_BYTES: usize = 2048;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("postgres.db");
+    let database = Database::open(
+        path.to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let role = SessionRole {
+        name: "ada",
+        superuser: true,
+    };
+    let make_session = |pid: i32, budget: Option<Arc<Budget>>| {
+        let mut executor = database.session(role, "UTC", pid).unwrap();
+        if let Some(budget) = budget {
+            executor = executor.charged_to(budget);
+        }
+        Session {
+            executor,
+            woken: Arc::new(Woken::default()),
+            answered: Vec::new(),
+        }
+    };
+
+    let mut admin = make_session(3000, None);
+    let mut holder = make_session(3001, None);
+    let mut probe = make_session(3002, None);
+
+    admin.ok("create table jobs(id int not null, worker int not null, payload text not null)");
+    admin.ok("alter table jobs add primary key (id)");
+    let payload = "x".repeat(PAYLOAD_BYTES);
+    admin.ok("begin");
+    for id in 1..=TOTAL_ROWS {
+        admin.ok(&format!(
+            "insert into jobs(id, worker, payload) values ({id}, 0, '{payload}')"
+        ));
+    }
+    admin.ok("commit");
+
+    // Hold rows 1 and 2 in another open transaction so SKIP LOCKED must advance past them.
+    holder.ok("begin");
+    let held = holder.ok("select id from jobs where id <= 2 order by id for update");
+    assert_eq!(held.tags, ["SELECT 2"]);
+
+    // 1. A tight session budget that fits 1 locked row (~2.2 KiB) but not 2 rows (~4.4 KiB) or the
+    //    entire 256-row table (~524 KiB): LIMIT 1 succeeds, while LIMIT 2 and unbounded FOR UPDATE
+    //    refuse 53200 (OUT_OF_MEMORY) with zero leaked Use::Sessions charges.
+    let one_row_budget = Budget::new(Box::new(FixedLimit(3072)));
+    let mut worker = make_session(3003, Some(Arc::clone(&one_row_budget)));
+
+    worker.ok("begin");
+    let unbounded = worker
+        .run("select id, payload from jobs where worker = 0 order by id for update skip locked");
+    assert_eq!(unbounded.sqlstates, ["53200"]);
+    assert_eq!(worker.executor.status(), TxStatus::Failed);
+    assert_eq!(one_row_budget.held(Use::Sessions), 0);
+    worker.ok("rollback");
+
+    worker.ok("begin");
+    let two_rows = worker.run(
+        "select id, payload from jobs where worker = 0 order by id limit 2 for update skip locked",
+    );
+    assert_eq!(two_rows.sqlstates, ["53200"]);
+    assert_eq!(worker.executor.status(), TxStatus::Failed);
+    assert_eq!(one_row_budget.held(Use::Sessions), 0);
+    worker.ok("rollback");
+
+    // 2. LIMIT 1 SKIP LOCKED with a poison predicate at row 100 (`1000 / (id - 100)`): verify the
+    //    control scan fails 22012 when reaching row 100, then prove stepping row-by-row stops
+    //    immediately after locking row 3, never scanning row 100, and fits in the 3 KiB budget
+    //    with zero leaked charge.
+    assert_eq!(
+        probe
+            .run("select id from jobs where worker = 0 and 1000 / (id - 100) <> 0")
+            .sqlstates,
+        ["22012"]
+    );
+    worker.ok("begin");
+    let claimed = worker.ok(
+        "select id, payload from jobs where worker = 0 and 1000 / (id - 100) <> 0 limit 1 for update skip locked",
+    );
+    assert_eq!(claimed.tags, ["SELECT 1"]);
+    assert_eq!(claimed.rows.len(), 1);
+    assert_eq!(claimed.rows[0][0].as_deref(), Some("3"));
+    assert_eq!(
+        claimed.rows[0][1].as_deref().map(str::len),
+        Some(PAYLOAD_BYTES)
+    );
+    assert_eq!(one_row_budget.held(Use::Sessions), 0);
+    // Row 3 is genuinely locked; row 4 was never locked.
+    assert_eq!(
+        probe
+            .run("select id from jobs where id = 3 for update nowait")
+            .sqlstates,
+        ["55P03"]
+    );
+    assert_eq!(
+        cell(&probe.ok("select id from jobs where id = 4 for update nowait")),
+        "4"
+    );
+    worker.ok("commit");
+
+    // 3. Multi-row streaming (LIMIT 3) under a 16 KiB budget locks rows 3, 4, 5 in exact order
+    //    without skipping or duplicating rows after in-place lock updates, and LIMIT 0 steps zero
+    //    rows (never hitting the poison expression on row 1) and locks none.
+    let multi_budget = Budget::new(Box::new(FixedLimit(16 * 1024)));
+    let mut batch_worker = make_session(3004, Some(Arc::clone(&multi_budget)));
+    batch_worker.ok("begin");
+    let zero = batch_worker
+        .ok("select id from jobs where 1000 / (id - 1) <> 0 limit 0 for update skip locked");
+    assert_eq!(zero.tags, ["SELECT 0"]);
+    assert_eq!(multi_budget.held(Use::Sessions), 0);
+    assert_eq!(
+        cell(&probe.ok("select id from jobs where id = 3 for update nowait")),
+        "3"
+    );
+    let three = batch_worker.ok(
+        "select id, payload from jobs where worker = 0 and 1000 / (id - 100) <> 0 limit 3 for update skip locked",
+    );
+    assert_eq!(three.tags, ["SELECT 3"]);
+    let ids: Vec<&str> = three
+        .rows
+        .iter()
+        .map(|row| row[0].as_deref().unwrap())
+        .collect();
+    assert_eq!(ids, ["3", "4", "5"]);
+    assert_eq!(multi_budget.held(Use::Sessions), 0);
+    batch_worker.ok("commit");
+
+    // 4. Ordered LIMIT 1 SKIP LOCKED also honors the 3 KiB session budget (buffering only the
+    //    taken row, never all 256 candidates).
+    worker.ok("begin");
+    let ordered = worker.ok(
+        "select id, payload from jobs where worker = 0 order by id limit 1 for update skip locked",
+    );
+    assert_eq!(ordered.tags, ["SELECT 1"]);
+    assert_eq!(ordered.rows[0][0].as_deref(), Some("3"));
+    assert_eq!(one_row_budget.held(Use::Sessions), 0);
+    worker.ok("commit");
+
+    // 5. SSI minimal-scan witness: under SERIALIZABLE, claiming row 3 via LIMIT 1 SKIP LOCKED must
+    //    not record a read of row 250, so a concurrent SERIALIZABLE writer that reads `flag` and
+    //    updates row 250 does not form a write-skew cycle when the claimer updates `flag`.
+    admin.ok("create table flag(id int not null, v int not null)");
+    admin.ok("alter table flag add primary key (id)");
+    admin.ok("insert into flag(id, v) values (1, 0)");
+    let mut ser_claimer = make_session(3005, None);
+    let mut ser_tail = make_session(3006, None);
+    ser_claimer.ok("begin isolation level serializable");
+    ser_tail.ok("begin isolation level serializable");
+    assert_eq!(
+        cell(
+            &ser_claimer.ok("select id from jobs where worker = 0 limit 1 for update skip locked")
+        ),
+        "3"
+    );
+    assert_eq!(cell(&ser_tail.ok("select v from flag where id = 1")), "0");
+    assert_eq!(
+        ser_tail
+            .ok("update jobs set worker = 9 where id = 250")
+            .tags,
+        ["UPDATE 1"]
+    );
+    commits(&mut ser_tail);
+    assert_eq!(
+        ser_claimer.ok("update flag set v = 1 where id = 1").tags,
+        ["UPDATE 1"]
+    );
+    commits(&mut ser_claimer);
+    holder.ok("rollback");
+}
+
+/// Item 2.1 / PG 19 `check_transaction_isolation`: `BEGIN ... ISOLATION LEVEL` inside
+/// `Block::Started` after a query or started engine transaction refuses `25001` instead of letting
+/// `SHOW transaction_isolation` (and `Switch::renew`) diverge from the open `Txn`'s rules.
+#[test]
+fn item_2_1_begin_isolation_level_in_started_block_after_query_refuses_25001() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 4);
+    acct(&mut s, 100);
+    let shown = |session: &mut Session, name: &str| cell(&session.ok(&format!("show {name}")));
+    let empty_bind = [0u8; 6];
+    let send_ext = |session: &mut Session, msg: Message<'_>| -> (Flow, Answer) {
+        let mut out = Vec::new();
+        let flow = session.executor.extended(msg, &mut out).unwrap();
+        (flow, answer(&out))
+    };
+    let send_sync = |session: &mut Session| -> (Flow, Answer) {
+        let mut out = Vec::new();
+        let flow = session.executor.sync(&mut out).unwrap();
+        (flow, answer(&out))
+    };
+
+    // Case A: Extended protocol Bind runs a SELECT (setting `queried = true` in `Block::Started`),
+    // followed by BEGIN ISOLATION LEVEL READ COMMITTED before Sync -> must refuse 25001 and keep
+    // `SHOW transaction_isolation` at `serializable`.
+    s[1].ok("set default_transaction_isolation = 'serializable'");
+    assert_eq!(shown(&mut s[1], "transaction_isolation"), "serializable");
+    let (flow, _) = send_ext(
+        &mut s[1],
+        Message::Parse {
+            statement: "q",
+            sql: "select balance from acct where id = 1",
+            types: Vec::new(),
+        },
+    );
+    assert_eq!(flow, Flow::Done);
+    let (flow, _) = send_ext(
+        &mut s[1],
+        Message::Bind {
+            portal: "pq",
+            statement: "q",
+            values: Values::from_bytes(&empty_bind),
+        },
+    );
+    assert_eq!(flow, Flow::Done);
+    let (flow, _) = send_ext(
+        &mut s[1],
+        Message::Parse {
+            statement: "b",
+            sql: "begin isolation level read committed",
+            types: Vec::new(),
+        },
+    );
+    assert_eq!(flow, Flow::Done);
+    let (flow, _) = send_ext(
+        &mut s[1],
+        Message::Bind {
+            portal: "pb",
+            statement: "b",
+            values: Values::from_bytes(&empty_bind),
+        },
+    );
+    assert_eq!(flow, Flow::Done);
+    let (flow, refused) = send_ext(
+        &mut s[1],
+        Message::Execute {
+            portal: "pb",
+            max_rows: 0,
+        },
+    );
+    assert_eq!(flow, Flow::Refused);
+    assert_eq!(refused.sqlstates, ["25001"]);
+    let (flow, _) = send_sync(&mut s[1]);
+    assert_eq!(flow, Flow::Done);
+    assert_eq!(s[1].executor.status(), TxStatus::Idle);
+    assert_eq!(shown(&mut s[1], "transaction_isolation"), "serializable");
+
+    // Case B: An engine transaction is already open in `Block::Started` (DDL opened the engine txn
+    // at SERIALIZABLE), then `BEGIN ISOLATION LEVEL READ COMMITTED` arrives in the same batch ->
+    // must refuse 25001, roll back the open txn, and keep `SHOW transaction_isolation` aligned.
+    let (flow, _) = send_ext(
+        &mut s[1],
+        Message::Parse {
+            statement: "noop",
+            sql: "select 1",
+            types: Vec::new(),
+        },
+    );
+    assert_eq!(flow, Flow::Done);
+    let batch = s[1].run(
+        "create table probe(id int not null); begin isolation level read committed; show transaction_isolation",
+    );
+    assert_eq!(batch.sqlstates, ["25001"]);
+    assert!(
+        batch.rows.is_empty(),
+        "must not continue after 25001: {batch:?}"
+    );
+    assert_eq!(s[1].executor.status(), TxStatus::Idle);
+    assert_eq!(shown(&mut s[1], "transaction_isolation"), "serializable");
+    assert_eq!(
+        s[1].run("select id from probe").sqlstates,
+        ["42P01"],
+        "rolled back DDL must not persist"
+    );
+
+    // Case C: In `Block::Started` after a query, changing `default_transaction_isolation` then
+    // calling plain `BEGIN` must preserve the already-started transaction's isolation level rather
+    // than overwriting `self.level` from the new default.
+    let (flow, _) = send_ext(
+        &mut s[1],
+        Message::Parse {
+            statement: "noop2",
+            sql: "select 1",
+            types: Vec::new(),
+        },
+    );
+    assert_eq!(flow, Flow::Done);
+    s[1].ok(
+        "select balance from acct where id = 1; set default_transaction_isolation = 'read committed'; begin",
+    );
+    assert_eq!(s[1].executor.status(), TxStatus::InTransaction);
+    assert_eq!(shown(&mut s[1], "transaction_isolation"), "serializable");
+    s[1].ok("rollback");
+
+    // Case D: Clean `BEGIN ISOLATION LEVEL SERIALIZABLE` via extended protocol BEFORE any query
+    // still succeeds and opens a genuine SERIALIZABLE transaction (write skew refused 40001).
+    s[0].ok("create table doctors(doctor char(8) not null, on_call int not null)");
+    s[0].ok("alter table doctors add primary key (doctor)");
+    s[0].ok("insert into doctors(doctor, on_call) values ('alice', 1)");
+    s[0].ok("insert into doctors(doctor, on_call) values ('bob', 1)");
+    let (flow, _) = send_ext(
+        &mut s[2],
+        Message::Parse {
+            statement: "bs",
+            sql: "begin isolation level serializable",
+            types: Vec::new(),
+        },
+    );
+    assert_eq!(flow, Flow::Done);
+    let (flow, _) = send_ext(
+        &mut s[2],
+        Message::Bind {
+            portal: "pbs",
+            statement: "bs",
+            values: Values::from_bytes(&empty_bind),
+        },
+    );
+    assert_eq!(flow, Flow::Done);
+    let (flow, began) = send_ext(
+        &mut s[2],
+        Message::Execute {
+            portal: "pbs",
+            max_rows: 0,
+        },
+    );
+    assert_eq!(flow, Flow::Done);
+    assert_eq!(began.tags, ["BEGIN"]);
+    assert!(began.sqlstates.is_empty(), "{began:?}");
+    let (flow, _) = send_sync(&mut s[2]);
+    assert_eq!(flow, Flow::Done);
+    assert_eq!(s[2].executor.status(), TxStatus::InTransaction);
+    assert_eq!(shown(&mut s[2], "transaction_isolation"), "serializable");
+    s[3].ok("begin isolation level serializable");
+    assert_eq!(
+        cell(&s[2].ok("select count(*) from doctors where on_call = 1")),
+        "2"
+    );
+    assert_eq!(
+        cell(&s[3].ok("select count(*) from doctors where on_call = 1")),
+        "2"
+    );
+    s[2].ok("update doctors set on_call = 0 where doctor = 'alice'");
+    s[3].ok("update doctors set on_call = 0 where doctor = 'bob'");
+    s[2].ok("commit");
+    assert_eq!(s[3].run("commit").sqlstates, ["40001"]);
+
+    // Case E: Repeated `BEGIN ISOLATION LEVEL ...` in `Block::None` after a committed queried
+    // transaction succeeds cleanly (`queried` was cleared on `end()`).
+    s[2].ok("begin");
+    assert_eq!(
+        cell(&s[2].ok("select balance from acct where id = 1")),
+        "100"
+    );
+    s[2].ok("commit");
+    s[2].ok("begin isolation level repeatable read");
+    assert_eq!(shown(&mut s[2], "transaction_isolation"), "repeatable read");
+    s[2].ok("rollback");
 }

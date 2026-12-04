@@ -1233,6 +1233,7 @@ impl Executor {
     fn retire(&mut self) {
         self.fused = None;
         self.block = Block::None;
+        self.queried = false;
         self.portals.clear();
         self.fresh.clear();
         self.settings.rollback();
@@ -1628,55 +1629,85 @@ impl Executor {
         if conn.get_auto_commit() {
             conn.execute("BEGIN").map_err(engine)?;
         }
-        let rows = self.locked(lowered, lock)?;
+        let locked = self.locked(lowered, lock)?;
         if self.block == Block::None {
             conn.execute("ROLLBACK").map_err(engine)?;
         }
         let text = Formats::default();
         row_description(out, &lowered.fields, &text)?;
-        for row in &rows {
+        for row in &locked.rows {
             self.data_row(&lowered.fields, &text, row, out)?;
         }
-        Ok(complete(out, &format!("SELECT {}", rows.len()))?)
+        let count = locked.rows.len();
+        drop(locked);
+        Ok(complete(out, &format!("SELECT {count}"))?)
     }
 
-    /// The rows a SELECT that locks them took, each as its [`RowLock`] gave it.
-    fn locked(&self, lowered: &Lowered, lock: &RowLock) -> Result<Vec<Vec<Value>>, Stop> {
-        let mut statement = self.prepared(lowered).map_err(engine)?;
-        let (candidates, refused) = collect(&mut statement);
-        drop(statement);
-        if let Some(error) = refused {
-            return Err(engine(error).into());
+    /// The rows a SELECT that locks them took, each as its [`RowLock`] gave it. Steps the
+    /// candidate query one row at a time so `LIMIT` stops scanning immediately and charges every
+    /// buffered row against the session's `Use::Sessions` memory budget.
+    fn locked(&self, lowered: &Lowered, lock: &RowLock) -> Result<LockedRows, Stop> {
+        let limit = lock
+            .limit
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        if limit == Some(0) {
+            return Ok(LockedRows {
+                rows: Vec::new(),
+                _held: Vec::new(),
+            });
         }
-        let limit = match lock.limit {
-            None => candidates.len(),
-            Some(limit) => usize::try_from(limit).unwrap_or(usize::MAX),
-        };
-        let mut rows = Vec::new();
-        for candidate in candidates {
-            if rows.len() >= limit {
-                break;
-            }
-            let rowid = candidate
-                .last()
-                .and_then(Value::as_int)
-                .ok_or_else(|| internal("a row to lock has no rowid"))?;
-            match self.lock_row(lock, rowid)? {
-                Took::Row(row) => rows.push(row),
-                Took::Passed => {}
-                Took::Held(holder) => match lock.wait {
-                    LockWait::Block => {
-                        return Err(Stop::Wait {
-                            holder,
-                            running: None,
-                        });
+        loop {
+            let mut statement = self.prepared(lowered).map_err(engine)?;
+            let mut rows = Vec::new();
+            let mut held = Vec::new();
+            let mut buffered = 0usize;
+            let mut charged = 0usize;
+            let mut renew = false;
+            loop {
+                if limit.is_some_and(|limit| rows.len() >= limit) {
+                    break;
+                }
+                let Some(rowid) = next_locked_rowid(&mut statement).map_err(engine)? else {
+                    break;
+                };
+                match self.lock_row(lock, rowid)? {
+                    Took::Row(row) => {
+                        let row_bytes = std::mem::size_of::<Vec<Value>>()
+                            .saturating_add(stored_row_bytes(&row));
+                        self.reserve_session_bytes(
+                            &mut held,
+                            &mut buffered,
+                            &mut charged,
+                            row_bytes,
+                        )?;
+                        rows.push(row);
                     }
-                    LockWait::Error => return Err(not_locked(&lock.relation).into()),
-                    LockWait::Skip => {}
-                },
+                    Took::Passed => {}
+                    Took::Held(holder) => match lock.wait {
+                        LockWait::Block => {
+                            return Err(Stop::Wait {
+                                holder,
+                                running: None,
+                            });
+                        }
+                        LockWait::Error => return Err(not_locked(&lock.relation).into()),
+                        LockWait::Skip => {}
+                    },
+                    Took::Renew => {
+                        renew = true;
+                        break;
+                    }
+                }
             }
+            drop(statement);
+            if renew {
+                drop(rows);
+                drop(held);
+                self.conn()?.renew_snapshot().map_err(engine)?;
+                continue;
+            }
+            return Ok(LockedRows { rows, _held: held });
         }
-        Ok(rows)
     }
 
     /// Takes the row `rowid` by `lock`'s UPDATE of it, in a statement of its own undone when the row
@@ -1684,31 +1715,27 @@ impl Executor {
     /// ([`Self::change`]).
     fn lock_row(&self, lock: &RowLock, rowid: i64) -> Result<Took, PgError> {
         let conn = self.conn()?;
-        loop {
-            conn.open_statement().map_err(engine)?;
-            let mut statement = match self.lock_statement(lock, rowid) {
-                Ok(statement) => statement,
-                Err(error) => {
-                    conn.close_statement(true).map_err(engine)?;
-                    return Err(engine(error));
-                }
-            };
-            let (row, error) = self.take_row(&mut statement);
-            drop(statement);
-            match error {
-                None => {
-                    conn.close_statement(false).map_err(engine)?;
-                    return Ok(row.map_or(Took::Passed, Took::Row));
-                }
-                Some(error) => {
-                    conn.close_statement(true).map_err(engine)?;
-                    match error {
-                        LimboError::RowTaken(Some(holder)) => return Ok(Took::Held(holder)),
-                        LimboError::RowTaken(None) if policy(self.level).needs_epq() => {
-                            conn.renew_snapshot().map_err(engine)?;
-                        }
-                        error => return Err(engine(error)),
-                    }
+        conn.open_statement().map_err(engine)?;
+        let mut statement = match self.lock_statement(lock, rowid) {
+            Ok(statement) => statement,
+            Err(error) => {
+                conn.close_statement(true).map_err(engine)?;
+                return Err(engine(error));
+            }
+        };
+        let (row, error) = self.take_row(&mut statement);
+        drop(statement);
+        match error {
+            None => {
+                conn.close_statement(false).map_err(engine)?;
+                Ok(row.map_or(Took::Passed, Took::Row))
+            }
+            Some(error) => {
+                conn.close_statement(true).map_err(engine)?;
+                match error {
+                    LimboError::RowTaken(Some(holder)) => Ok(Took::Held(holder)),
+                    LimboError::RowTaken(None) if policy(self.level).needs_epq() => Ok(Took::Renew),
+                    error => Err(engine(error)),
                 }
             }
         }
@@ -1970,36 +1997,7 @@ impl Executor {
             wire::notice_response(out, "WARNING", "25P01", text)?;
             return complete(out, "SET");
         }
-        let after_a_query = |text: &str| PgError::error(SqlState::new("25001"), text);
-        for mode in modes {
-            match mode {
-                Mode::Level(level) if level != self.level => {
-                    if self.queried {
-                        return Err(after_a_query(
-                            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
-                        ));
-                    }
-                    self.set_level(level);
-                }
-                Mode::Level(_) => {}
-                Mode::ReadOnly(read_only) => {
-                    if !read_only && self.read_only && self.queried {
-                        return Err(after_a_query(
-                            "transaction read-write mode must be set before any query",
-                        ));
-                    }
-                    self.read_only = read_only;
-                }
-                Mode::Deferrable(deferrable) => {
-                    if self.queried {
-                        return Err(after_a_query(
-                            "SET TRANSACTION [NOT] DEFERRABLE must be called before any query",
-                        ));
-                    }
-                    self.deferrable = deferrable;
-                }
-            }
-        }
+        self.apply_modes(&modes, self.queried)?;
         complete(out, "SET")
     }
 
@@ -2136,13 +2134,13 @@ impl Executor {
         };
         match (kind, self.block) {
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::None) => {
-                self.take_modes(&modes);
+                self.take_modes(&modes)?;
                 self.begin()?;
                 self.block = Block::Explicit;
                 Ok(complete(out, tag)?)
             }
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::Started) => {
-                self.take_modes(&modes);
+                self.take_modes(&modes)?;
                 self.ensure_transaction()?;
                 self.block = Block::Explicit;
                 Ok(complete(out, tag)?)
@@ -2218,19 +2216,59 @@ impl Executor {
 
     /// The modes a BEGIN or START TRANSACTION names, in the order written (19 sets each in turn,
     /// the last of a kind standing), over the defaults: `default_transaction_isolation`'s level,
-    /// READ WRITE and NOT DEFERRABLE.
-    fn take_modes(&mut self, modes: &[Mode]) {
-        let mut level = self.settings.current().default_isolation();
-        self.read_only = false;
-        self.deferrable = false;
-        for mode in modes {
-            match *mode {
-                Mode::Level(named) => level = named,
-                Mode::ReadOnly(read_only) => self.read_only = read_only,
-                Mode::Deferrable(deferrable) => self.deferrable = deferrable,
+    /// READ WRITE and NOT DEFERRABLE. Once a query has taken a snapshot or the engine's transaction
+    /// has begun, mode changes are checked by the same `25001` rules as [`Self::set_transaction`].
+    fn take_modes(&mut self, modes: &[Mode]) -> Result<(), PgError> {
+        let started = self.queried || !self.conn()?.get_auto_commit();
+        if !started {
+            self.read_only = false;
+            self.deferrable = false;
+            self.set_level(self.settings.current().default_isolation());
+        }
+        self.apply_modes(modes, started)
+    }
+
+    /// Validates and applies transaction `modes` in order (`check_transaction_isolation`,
+    /// `check_transaction_read_only`, `check_transaction_deferrable`, REL_19_0
+    /// src/backend/commands/variable.c), leaving session state unchanged on refusal.
+    fn apply_modes(&mut self, modes: &[Mode], started: bool) -> Result<(), PgError> {
+        let after_a_query = |text: &str| PgError::error(SqlState::new("25001"), text);
+        let mut level = self.level;
+        let mut read_only = self.read_only;
+        let mut deferrable = self.deferrable;
+        for &mode in modes {
+            match mode {
+                Mode::Level(named) if named != level => {
+                    if started {
+                        return Err(after_a_query(
+                            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+                        ));
+                    }
+                    level = named;
+                }
+                Mode::Level(_) => {}
+                Mode::ReadOnly(want) => {
+                    if !want && read_only && started {
+                        return Err(after_a_query(
+                            "transaction read-write mode must be set before any query",
+                        ));
+                    }
+                    read_only = want;
+                }
+                Mode::Deferrable(want) => {
+                    if started {
+                        return Err(after_a_query(
+                            "SET TRANSACTION [NOT] DEFERRABLE must be called before any query",
+                        ));
+                    }
+                    deferrable = want;
+                }
             }
         }
+        self.read_only = read_only;
+        self.deferrable = deferrable;
         self.set_level(level);
+        Ok(())
     }
 
     pub(super) fn begin(&mut self) -> Result<(), PgError> {
@@ -2244,6 +2282,7 @@ impl Executor {
     pub(super) fn end(&mut self) {
         self.fused = None;
         self.block = Block::None;
+        self.queried = false;
         self.portals.clear();
         self.fresh.clear();
         self.abandon();
@@ -2541,29 +2580,46 @@ impl Executor {
         batch: &mut FusedBatch,
         added_bytes: usize,
     ) -> Result<(), PgError> {
-        let needed = batch.bytes.saturating_add(added_bytes);
-        if needed <= batch.charged {
-            batch.bytes = needed;
+        self.reserve_session_bytes(
+            &mut batch.held,
+            &mut batch.bytes,
+            &mut batch.charged,
+            added_bytes,
+        )
+    }
+
+    /// Reserves `Use::Sessions` budget room for buffered rows using Cormen §17.4 doubling grants
+    /// with exact-deficit fallback (zero picked constants).
+    fn reserve_session_bytes(
+        &self,
+        held: &mut Vec<Charge>,
+        bytes: &mut usize,
+        charged: &mut usize,
+        added_bytes: usize,
+    ) -> Result<(), PgError> {
+        let needed = bytes.saturating_add(added_bytes);
+        if needed <= *charged {
+            *bytes = needed;
             return Ok(());
         }
-        let deficit = needed.saturating_sub(batch.charged);
-        let grant = deficit.max(batch.charged);
+        let deficit = needed.saturating_sub(*charged);
+        let grant = deficit.max(*charged);
         if let Ok(charge) = self.charge(grant) {
             if let Some(charge) = charge {
-                batch.held.push(charge);
+                held.push(charge);
             }
-            batch.charged = batch.charged.saturating_add(grant);
-            batch.bytes = needed;
+            *charged = charged.saturating_add(grant);
+            *bytes = needed;
             return Ok(());
         }
         if grant > deficit
             && let Ok(charge) = self.charge(deficit)
         {
             if let Some(charge) = charge {
-                batch.held.push(charge);
+                held.push(charge);
             }
-            batch.charged = batch.charged.saturating_add(deficit);
-            batch.bytes = needed;
+            *charged = charged.saturating_add(deficit);
+            *bytes = needed;
             return Ok(());
         }
         Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
@@ -3705,6 +3761,7 @@ impl Drop for Executor {
                 CommitState::InFlight(_) => {
                     drop(committing);
                     self.block = Block::None;
+                    self.queried = false;
                     self.portals.clear();
                     self.fresh.clear();
                     self.settings.rollback();
@@ -4276,6 +4333,42 @@ fn not_locked(relation: &str) -> PgError {
     )
 }
 
+/// Steps a locking SELECT's candidate statement to the next row and returns its trailing `rowid`
+/// without buffering candidate rows.
+fn next_locked_rowid(statement: &mut Statement) -> Result<Option<i64>, LimboError> {
+    loop {
+        match statement.step() {
+            Ok(StepResult::Done) => return Ok(None),
+            Ok(StepResult::Row) => {
+                let row = statement
+                    .row()
+                    .ok_or_else(|| LimboError::InternalError("a row is missing".to_owned()))?;
+                let rowid = row
+                    .get_values()
+                    .last()
+                    .and_then(Value::as_int)
+                    .ok_or_else(|| {
+                        LimboError::InternalError("a row to lock has no rowid".to_owned())
+                    })?;
+                return Ok(Some(rowid));
+            }
+            Ok(StepResult::IO | StepResult::Yield | StepResult::Sleep { .. }) => {
+                statement.get_pager().io.step()?;
+            }
+            Ok(StepResult::Interrupt) => return Err(LimboError::Interrupt),
+            Ok(StepResult::Busy) => return Err(LimboError::Busy),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Rows locked by [`Executor::locked`], paired with their `Use::Sessions` memory charges so the
+/// budget stays charged until the rows are written to the wire and dropped.
+struct LockedRows {
+    rows: Vec<Vec<Value>>,
+    _held: Vec<Charge>,
+}
+
 /// What a row's lock came to.
 enum Took {
     /// The row, as the SELECT's columns of the version locked.
@@ -4284,6 +4377,9 @@ enum Took {
     Passed,
     /// Another open transaction holds it: that one.
     Held(u64),
+    /// A concurrent commit superseded the snapshot under READ COMMITTED; drop open cursors, renew
+    /// the statement's snapshot, and re-run from the start.
+    Renew,
 }
 
 /// The parser's refusal, at its cursor.
