@@ -82,6 +82,19 @@ fn to_u64(v: usize) -> Result<u64> {
     u64::try_from(v).map_err(|_| LimboError::IntegerOverflow)
 }
 
+/// A member's appends `from..=through` were refused: another leader's entries took them, or the
+/// group dropped them while the member did not lead.
+fn refused_event(member: u64, from: u64, through: u64) {
+    tracing::warn!(
+        target: "amphora.replication.loglet",
+        event = "positions.refused",
+        member,
+        from,
+        through,
+        "raft loglet appends refused"
+    );
+}
+
 fn poisoned() -> LimboError {
     LimboError::InternalError("raft loglet: a lock was poisoned".into())
 }
@@ -233,6 +246,7 @@ impl Tail {
                 st.held = st.held.saturating_sub(freed);
                 st.refused = Some((pos, through));
                 st.lead = None;
+                refused_event(self.id, pos, through);
             }
         }
         let kept = to_u64(payload.len()).map_err(|_| Fatal("raft loglet: entry size"))?;
@@ -280,6 +294,7 @@ impl Tail {
                     st.pending.clear();
                     st.held = st.held.saturating_sub(freed);
                     st.refused = Some((from, through));
+                    refused_event(self.id, from, through);
                 }
                 st.next_pos = st
                     .durable
@@ -698,8 +713,21 @@ fn index_of(id: u64) -> Option<usize> {
     usize::try_from(id.checked_sub(1)?).ok()
 }
 
-fn halt<F: BlockFile + 'static>(members: &mut [Option<Member<F>>], i: usize) {
+/// Stops member `i` for `cause`: it drives, sends and applies nothing more, and its waiters are
+/// refused.
+fn halt<F: BlockFile + 'static>(
+    members: &mut [Option<Member<F>>],
+    i: usize,
+    cause: &dyn std::fmt::Display,
+) {
     if let Some(m) = members.get_mut(i).and_then(Option::take) {
+        tracing::warn!(
+            target: "amphora.replication.loglet",
+            event = "member.halted",
+            member = m.id,
+            %cause,
+            "raft loglet member halted"
+        );
         m.tail.stop();
     }
 }
@@ -727,7 +755,7 @@ fn run<F: BlockFile + 'static>(
             let done = match command {
                 Command::Stop(id) => {
                     if let Some(i) = index_of(id) {
-                        halt(&mut members, i);
+                        halt(&mut members, i, &"stopped by its owner");
                     }
                     Ok(())
                 }
@@ -753,8 +781,8 @@ fn run<F: BlockFile + 'static>(
                     Some(Some(m)) => m.replica.tick().map(|_| ()),
                     _ => continue,
                 };
-                if ticked.is_err() {
-                    halt(&mut members, i);
+                if let Err(e) = ticked {
+                    halt(&mut members, i, &e);
                 }
             }
             next_tick = now.checked_add(tick).unwrap_or(now);
@@ -768,7 +796,7 @@ fn run<F: BlockFile + 'static>(
             };
             match drive_member(m, at, &waker, &mut inbox) {
                 Ok(more) => again |= more,
-                Err(_) => halt(&mut members, i),
+                Err(e) => halt(&mut members, i, &e),
             }
             for message in inbox.drain(..) {
                 again = true;
@@ -782,7 +810,7 @@ fn run<F: BlockFile + 'static>(
                     if let hyper_durable::ReplicaError::Fenced(_) = e
                         && let Some(t) = index_of(id)
                     {
-                        halt(&mut members, t);
+                        halt(&mut members, t, &e);
                     }
                 }
             }
@@ -793,7 +821,7 @@ fn run<F: BlockFile + 'static>(
         }
     }
     for i in 0..members.len() {
-        halt(&mut members, i);
+        halt(&mut members, i, &"its group closed");
     }
 }
 
