@@ -542,7 +542,14 @@ impl Db {
             d.kept_log_bytes(),
             Arc::new(crate::memory::StorageMemory(crate::memory::process())),
         );
-        d.exec("PRAGMA synchronous = NORMAL")?;
+        // On versioned storage, `PRAGMA synchronous = NORMAL` still syncs every commit inline;
+        // defer durability to `Db::flusher` / `Db::settled_flusher` (which flush versioned redo
+        // via `Database::flush_wal`), matching row-store `PRAGMA synchronous = NORMAL`.
+        if d.conn.versioned_storage().is_some() {
+            d.exec("PRAGMA synchronous = OFF")?;
+        } else {
+            d.exec("PRAGMA synchronous = NORMAL")?;
+        }
         d.exec("PRAGMA foreign_keys = ON")?;
         d.exec("PRAGMA wal_autocheckpoint = 0")?;
         d.exec(&format!("PRAGMA cache_size = {WRITER_PAGES}"))?;
@@ -591,6 +598,9 @@ impl Db {
         };
         let keep = pages.unwrap_or_else(|| reader_cache_pages(&peer.conn));
         peer.keep_pages(keep)?;
+        if peer.conn.versioned_storage().is_some() {
+            peer.exec("PRAGMA synchronous = OFF")?;
+        }
         Ok(peer)
     }
 
@@ -658,6 +668,9 @@ impl Db {
             };
             let keep = fixed_pages.unwrap_or_else(|| reader_cache_pages(&r.conn));
             r.keep_pages(keep)?;
+            if r.conn.versioned_storage().is_some() {
+                r.exec("PRAGMA synchronous = OFF")?;
+            }
             Ok(r)
         })
     }
@@ -3472,5 +3485,189 @@ mod tests {
                 vec![i64::try_from(cap / 2).unwrap(); 2]
             );
         }
+    }
+
+    /// P0-2 (`AC-NS.2.1`, `T-T1.3.1`): `Db` + `Store` on versioned storage buffers writer commits
+    /// under `PRAGMA synchronous = OFF` and batches them into `Db::flusher()` / `Database::flush_wal`
+    /// redo syncs, preserving every acknowledged row across reopen.
+    #[test]
+    fn p0_store_on_versioned_group_commits_through_flusher_and_survives_reopen() {
+        struct KvEngine(Db);
+
+        impl crate::store::Engine for KvEngine {
+            type Row = (i64, String);
+            type Reader = Db;
+
+            fn key(row: &Self::Row) -> &str {
+                &row.1
+            }
+
+            fn row_bytes(row: &Self::Row) -> usize {
+                std::mem::size_of::<Self::Row>().saturating_add(row.1.capacity())
+            }
+
+            fn apply(&mut self, rows: &[Self::Row]) -> anyhow::Result<usize> {
+                self.0.transaction(|db| {
+                    for (k, v) in rows {
+                        db.query(
+                            "INSERT INTO kv (k, v) VALUES (?1, ?2)",
+                            [Value::from_i64(*k), Value::from_text(v.clone())],
+                            |_| Ok(true),
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                Ok(rows.len())
+            }
+
+            fn flusher(&self) -> Option<Flush> {
+                Some(self.0.flusher())
+            }
+
+            fn settled_flusher(&self) -> Option<crate::store::SettledFlush> {
+                Some(self.0.settled_flusher())
+            }
+
+            fn opener(&self) -> Option<Opener<Db>> {
+                Some(self.0.opener())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ver-store.db");
+        let name = path.to_str().unwrap();
+
+        let open_versioned = |p: &Path| -> Db {
+            let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+            let db = Database::open(
+                io.clone(),
+                p.to_str().unwrap(),
+                OpenOptions::new(Arc::new(SqliteDialect))
+                    .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+            )
+            .unwrap();
+            let conn = db.connect(connect_opts().with_versioned_storage()).unwrap();
+            conn.set_statement_journals(false);
+            let d = Db {
+                io,
+                db,
+                conn,
+                path: p.to_path_buf(),
+                statements: cache::Cache::default(),
+                owner: None,
+                fenced: Arc::new(AtomicBool::new(false)),
+                log_kept: log_kept(),
+                backup: None,
+                lock: None,
+            };
+            d.db.keep_wal_writes(
+                d.kept_log_bytes(),
+                Arc::new(crate::memory::StorageMemory(crate::memory::process())),
+            );
+            assert!(d.conn.versioned_storage().is_some());
+            d.exec("PRAGMA synchronous = OFF").unwrap();
+            d.exec("PRAGMA foreign_keys = ON").unwrap();
+            d.exec("PRAGMA wal_autocheckpoint = 0").unwrap();
+            d
+        };
+
+        // Part 1: Direct Db::flusher() batches 10 versioned commits into 1 single redo flush.
+        {
+            let db = open_versioned(&path);
+            db.exec("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+                .unwrap();
+            db.flusher()().unwrap();
+            let before = db.conn.versioned_storage().unwrap();
+            let before_counters = before.log_counters();
+            for k in 1..=10i64 {
+                db.exec(&format!("INSERT INTO kv VALUES ({k}, 'v{k}')"))
+                    .unwrap();
+            }
+            let after_writes = before.log_counters();
+            assert_eq!(
+                after_writes, before_counters,
+                "versioned Store writer must not sync inline on every commit"
+            );
+            db.flusher()().unwrap();
+            let after_flush = before.log_counters();
+            assert_eq!(
+                after_flush.flushes,
+                before_counters.flushes + 1,
+                "Db::flusher() must flush all 10 buffered versioned commits in 1 redo sync"
+            );
+            assert_eq!(
+                after_flush.records,
+                before_counters.records + 10,
+                "Db::flusher() must persist all 10 redo records"
+            );
+
+            // Part 2: Store async group-commit through settled_flusher on versioned storage.
+            let store = crate::store::Store::start(KvEngine(db), Config::default()).unwrap();
+            let mut rxs = Vec::new();
+            for k in 11..=42i64 {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let _ticket = store
+                    .put_then(
+                        vec![(k, format!("s{k}"))],
+                        Instant::now() + Duration::from_secs(10),
+                        move |r| {
+                            let _ = tx.send(r);
+                        },
+                    )
+                    .unwrap();
+                rxs.push(rx);
+            }
+            for rx in rxs {
+                rx.recv().unwrap().unwrap();
+            }
+            let counters = store.counters();
+            assert!(
+                counters.flushes > 0,
+                "Store on versioned must execute async flushes (got {counters:?})"
+            );
+            assert!(
+                counters.commits >= 1,
+                "Store on versioned must record commits (got {counters:?})"
+            );
+            let read_count = store
+                .read_committed(
+                    Instant::now() + Duration::from_secs(10),
+                    |r| {
+                        let mut n = 0i64;
+                        r.query("SELECT COUNT(*) FROM kv", [], |row| {
+                            n = row.get::<i64>(0).map_err(fail)?;
+                            Ok(false)
+                        })?;
+                        Ok(n)
+                    },
+                    |e| {
+                        let mut n = 0i64;
+                        e.0.query("SELECT COUNT(*) FROM kv", [], |row| {
+                            n = row.get::<i64>(0).map_err(fail)?;
+                            Ok(false)
+                        })?;
+                        Ok(n)
+                    },
+                )
+                .unwrap();
+            assert_eq!(read_count, 42);
+            drop(store);
+        }
+
+        // Part 3: Reopen from disk and confirm all 42 rows persisted cleanly.
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let reopened = Database::open(
+            io,
+            name,
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+        )
+        .unwrap();
+        let conn = reopened
+            .connect(connect_opts().with_versioned_storage())
+            .unwrap();
+        let mut stmt = conn.prepare("SELECT COUNT(*) FROM kv").unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows, vec![vec![Value::from_i64(42)]]);
     }
 }

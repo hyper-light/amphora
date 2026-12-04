@@ -60,10 +60,11 @@ use super::undo_slab::{
     RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES, UNDO_FLAG_REMOVED,
 };
 use crate::error::LimboError;
-use crate::sync::atomic::{self, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{self, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cmp::Ordering as Order;
 use std::collections::VecDeque;
@@ -169,6 +170,12 @@ struct OverflowStates {
 pub struct Clock {
     /// Every commit at or below it is published: snapshots begin here.
     visible: AtomicU64,
+    /// Highest commit timestamp known to be both published (`<= visible`) and durable on disk.
+    durable_visible: AtomicU64,
+    /// True when [`super::durable::Database`] enables durable-snapshot reads, bounding GC and
+    /// validation history by `durable_visible` so new readers pinning at `durable_visible` never
+    /// observe pruned versions or history.
+    durable_bounded: AtomicBool,
     /// Held to publish a commit: the last timestamp handed out.
     publish: Mutex<Ts>,
     next_tx: AtomicU64,
@@ -1747,6 +1754,12 @@ impl Drop for TxnScratch {
 pub struct Txn {
     pub id: u64,
     pub start: Ts,
+    /// Highest snapshot timestamp this transaction has ever observed across `begin`, `renew`,
+    /// and `follow`.
+    max_seen: Ts,
+    /// Monotonic per-transaction counter bumped on every mutation (`put`, `remove`, `rollback_to`)
+    /// or snapshot shift (`renew`, `follow`) so cursors can detect self-writes in O(1).
+    mutation_seq: u64,
     /// The newest commit the schema its statements were checked against can hold (lane
     /// g7s2-19, `AC-NS.2.1`): its start, or earlier, the newest commit published before its
     /// connection's pager began the read whose header its schema checks read
@@ -1888,10 +1901,14 @@ pub enum Validation {
     Occ,
 }
 
+/// Inline key storage for transaction read-set tracking: avoids per-key heap allocations for
+/// 8-byte rowids and short composite index keys while spilling transparently for long keys.
+type ReadKey = SmallVec<[u8; 24]>;
+
 /// What a transaction read: rows by key, and spans of keys, each in its tree.
 #[derive(Default)]
 struct Reads {
-    points: Vec<(u64, Vec<u8>)>,
+    points: Vec<(u64, ReadKey)>,
     spans: Vec<Span>,
     /// Whether a read went unkept: the budget refused even the whole-tree span after the
     /// narrower reads were let go ([`Reads::keep`]), so these reads no longer stand for what the
@@ -1905,8 +1922,8 @@ struct Reads {
 /// The keys of a tree from `from` to `to`, both included (none: from the least, to the greatest).
 struct Span {
     tree: u64,
-    from: Option<Vec<u8>>,
-    to: Option<Vec<u8>>,
+    from: Option<ReadKey>,
+    to: Option<ReadKey>,
 }
 
 impl Reads {
@@ -2030,7 +2047,7 @@ impl Reads {
 
 /// The bytes a row read keeps (its key and its entry).
 fn point_bytes(key: &[u8]) -> u64 {
-    u64::try_from(size_of::<(u64, Vec<u8>)>().saturating_add(key.len())).unwrap_or(u64::MAX)
+    u64::try_from(size_of::<(u64, ReadKey)>().saturating_add(key.len())).unwrap_or(u64::MAX)
 }
 
 impl Span {
@@ -2039,8 +2056,8 @@ impl Span {
         let ends = self
             .from
             .as_ref()
-            .map_or(0, Vec::len)
-            .saturating_add(self.to.as_ref().map_or(0, Vec::len));
+            .map_or(0, ReadKey::len)
+            .saturating_add(self.to.as_ref().map_or(0, ReadKey::len));
         u64::try_from(size_of::<Span>().saturating_add(ends)).unwrap_or(u64::MAX)
     }
 }
@@ -2091,6 +2108,28 @@ impl Txn {
     /// against, though its snapshot, begun later, holds it (lane g7s2-19, `AC-NS.2.1`).
     pub fn schema_seen_by(&mut self, ts: Ts) {
         self.schema_seen = self.schema_seen.min(ts);
+    }
+
+    /// Highest snapshot timestamp observed by this transaction across `begin`, `renew`, and
+    /// `follow`.
+    #[inline]
+    #[must_use]
+    pub fn max_seen_ts(&self) -> Ts {
+        self.max_seen
+    }
+
+    /// Monotonic counter bumped on every mutation or snapshot shift of this transaction.
+    #[inline]
+    #[must_use]
+    pub fn mutation_seq(&self) -> u64 {
+        self.mutation_seq
+    }
+
+    /// Whether its reads need keeping for validation (`false` under Snapshot isolation).
+    #[inline]
+    #[must_use]
+    pub fn tracks_reads(&self) -> bool {
+        self.rules.validation != Some(Validation::Snapshot)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -2199,7 +2238,9 @@ impl Txn {
         let Some(lease) = self.credit_lease.as_mut() else {
             return Err(LimboError::Busy);
         };
-        arena.put(lease, tree, key, value)
+        arena.put(lease, tree, key, value)?;
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        Ok(())
     }
 
     /// Buffers a `Remove(tree, key)` in this transaction's contiguous [`TxnArena`] with O(1) RYOW
@@ -2214,7 +2255,9 @@ impl Txn {
         let Some(lease) = self.credit_lease.as_mut() else {
             return Err(LimboError::Busy);
         };
-        arena.remove(lease, tree, key)
+        arena.remove(lease, tree, key)?;
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        Ok(())
     }
 
     /// O(1) read-your-own-writes lookup against buffered writes in this transaction's [`TxnArena`].
@@ -2877,6 +2920,8 @@ impl Clock {
         let max_workers = usize::from(VersionHandle::MAX_WORKERS);
         Self {
             visible: AtomicU64::new(0),
+            durable_visible: AtomicU64::new(0),
+            durable_bounded: AtomicBool::new(false),
             publish: Mutex::new(0),
             next_tx: AtomicU64::new(0),
             statuses: Arc::new(TxnStatusTable::new_ring_infallible(
@@ -2922,6 +2967,38 @@ impl Clock {
         self.visible.load(Ordering::Acquire)
     }
 
+    /// Enables durable-snapshot reads anchored at `durable_visible` (`<= visible`).
+    pub fn enable_durable_snapshots(&self, durable: Ts) {
+        let clamped = durable.min(self.visible.load(Ordering::Acquire));
+        self.durable_visible.fetch_max(clamped, Ordering::Release);
+        self.durable_bounded.store(true, Ordering::Release);
+    }
+
+    /// Advances the durable published watermark up to `ts` (clamped to `visible`).
+    #[inline]
+    pub fn advance_durable(&self, ts: Ts) {
+        let clamped = ts.min(self.visible.load(Ordering::Acquire));
+        if self.durable_visible.load(Ordering::Acquire) < clamped {
+            self.durable_visible.fetch_max(clamped, Ordering::Release);
+        }
+    }
+
+    /// Highest commit timestamp known to be both published and durable on disk.
+    #[inline]
+    #[must_use]
+    pub fn durable_published(&self) -> Ts {
+        self.durable_visible.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn snapshot_floor(&self) -> &AtomicU64 {
+        if self.durable_bounded.load(Ordering::Acquire) {
+            &self.durable_visible
+        } else {
+            &self.visible
+        }
+    }
+
     /// Ends a read-only snapshot that began at `start` ([`Clock::snapshot`]).
     pub fn close(&self, start: Ts) {
         self.snap_workers.close_read_snapshot(start);
@@ -2935,7 +3012,7 @@ impl Clock {
 
     /// A transaction on a snapshot of every commit published now.
     pub fn begin(&self) -> Result<Txn> {
-        self.begin_inner(None)
+        self.begin_inner(None, &self.visible)
     }
 
     /// A transaction on a snapshot of every commit published now, reusing a connection's warmed
@@ -2947,11 +3024,25 @@ impl Clock {
                     .into(),
             ));
         }
-        self.begin_inner(Some(scratch))
+        self.begin_inner(Some(scratch), &self.visible)
     }
 
-    fn begin_inner(&self, scratch: Option<TxnScratch>) -> Result<Txn> {
-        let (snap_slot, start) = self.snap_workers.pin_txn_snapshot(&self.visible)?;
+    /// A transaction on a snapshot of every durable published commit (`durable_visible`),
+    /// reusing a connection's warmed [`TxnScratch`]. Because every row visible to this snapshot
+    /// is already durable on disk before the transaction begins, an unwritten `FULL` read ends
+    /// with zero redo flushes while preserving strict linearizability (`AC-NS.2.1`, `T-T1.3.1`).
+    pub fn begin_durable_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
+        if !Arc::ptr_eq(&scratch.budget, &self.budget.inner) {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: transaction scratch belongs to a different memory budget"
+                    .into(),
+            ));
+        }
+        self.begin_inner(Some(scratch), self.snapshot_floor())
+    }
+
+    fn begin_inner(&self, scratch: Option<TxnScratch>, clock_source: &AtomicU64) -> Result<Txn> {
+        let (snap_slot, start) = self.snap_workers.pin_txn_snapshot(clock_source)?;
         let n = self.next_tx.fetch_add(1, Ordering::AcqRel);
         if n >= TX {
             self.snap_workers.release_txn_slot(snap_slot);
@@ -3070,6 +3161,8 @@ impl Clock {
         Ok(Txn {
             id,
             start,
+            max_seen: start,
+            mutation_seq: 0,
             schema_seen: start,
             snap_slot,
             snap_workers: Arc::clone(&self.snap_workers),
@@ -3116,6 +3209,20 @@ impl Clock {
             .renew_txn_snapshot(txn.snap_slot, &self.visible)?;
         txn.reading = None;
         txn.start = start;
+        txn.max_seen = txn.max_seen.max(start);
+        txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
+        Ok(())
+    }
+
+    /// [`Clock::renew`] anchored at durable published commits (`durable_visible`).
+    pub fn renew_durable(&self, txn: &mut Txn) -> Result<()> {
+        let start = self
+            .snap_workers
+            .renew_txn_snapshot(txn.snap_slot, self.snapshot_floor())?;
+        txn.reading = None;
+        txn.start = start;
+        txn.max_seen = txn.max_seen.max(start);
+        txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
         Ok(())
     }
 
@@ -3136,6 +3243,8 @@ impl Clock {
             txn.reading = Some(cur_snap);
         }
         txn.start = new_start;
+        txn.max_seen = txn.max_seen.max(new_start);
+        txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
         Ok(())
     }
 
@@ -3569,19 +3678,21 @@ impl Clock {
     /// The oldest open snapshot's timestamp, or the last commit's with none open: versions older
     /// than the newest one committed at or before it no snapshot can see.
     pub fn low_watermark(&self) -> Ts {
-        self.snap_workers.gc_snapshot(&self.visible).low_watermark
+        self.snap_workers
+            .gc_snapshot(self.snapshot_floor())
+            .low_watermark
     }
 
     /// The oldest open transaction's start, or the last commit's with none open: no commit at or
     /// before it is concurrent with a transaction that may still commit.
     fn oldest_txn(&self) -> Ts {
-        self.snap_workers.oldest_txn_ts(&self.visible)
+        self.snap_workers.oldest_txn_ts(self.snapshot_floor())
     }
 
     /// Every open snapshot's start, oldest first, and the last commit's, read at once: a snapshot
     /// opened after begins at or after that commit (collection's pruning).
     fn open_starts(&self) -> (Vec<Ts>, Ts) {
-        self.snap_workers.open_starts(&self.visible)
+        self.snap_workers.open_starts(self.snapshot_floor())
     }
 }
 
@@ -3977,6 +4088,46 @@ impl VTree {
         })
     }
 
+    /// Reads the row under `key` as `snap` sees it directly into `out`, returning `true` when
+    /// present. Avoids allocating a fresh `Vec<u8>` on the optimistic unversioned fast path.
+    pub fn get_into(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        snap: &Snapshot,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        self.tree.read_with(pool, d, key, |cell| match cell {
+            Some(c) if !c.flags.versioned => {
+                if c.flags.removed {
+                    Ok(false)
+                } else {
+                    out.extend_from_slice(c.value);
+                    Ok(true)
+                }
+            }
+            Some(c) => {
+                let heads = self.heads(key)?.lock();
+                match self.visible(clock, snap, key, Some(c), heads.get(key))? {
+                    Some(v) => {
+                        out.extend_from_slice(&v);
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            }
+            None => match self.lookup_graveyard_as_of(key, snap.start)? {
+                Some(v) => {
+                    out.extend_from_slice(&v);
+                    Ok(true)
+                }
+                None => Ok(false),
+            },
+        })
+    }
+
     /// `f` on each row from `from` on as `snap` sees it, in key order, while it returns true.
     ///
     /// Walks leaves one shared latch at a time via [`Tree::leaf_for`] / [`Tree::read_leaf`] and
@@ -4102,7 +4253,7 @@ impl VTree {
         if txn.rules.validation == Some(Validation::Snapshot) {
             return Ok(row);
         }
-        let size = size_of::<(u64, Vec<u8>)>().saturating_add(key.len());
+        let size = size_of::<(u64, ReadKey)>().saturating_add(key.len());
         let tree = self.id;
         let cb = clock.budget.credit_budget();
         let mut payer = CreditPayer {
@@ -4111,7 +4262,7 @@ impl VTree {
         };
         txn.reads
             .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
-                r.points.push((tree, key.to_vec()));
+                r.points.push((tree, ReadKey::from_slice(key)));
             })?;
         Ok(row)
     }
@@ -4138,11 +4289,11 @@ impl VTree {
         let to = if rows.len() < most {
             None
         } else {
-            rows.last().map(|(k, _)| k.clone())
+            rows.last().map(|(k, _)| ReadKey::from_slice(k))
         };
         let span = Span {
             tree: self.id,
-            from: from.map(<[u8]>::to_vec),
+            from: from.map(ReadKey::from_slice),
             to,
         };
         let size = usize::try_from(span.bytes()).map_err(|_| LimboError::IntegerOverflow)?;
@@ -4389,6 +4540,7 @@ impl VTree {
                 }
             };
             txn.redo.push_put_unchecked_cap(self.id, key, value)?;
+            txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
             if let Some(head) = heads.get_mut(key) {
                 head.removed = false;
             }
@@ -4493,6 +4645,7 @@ impl VTree {
                 }
             };
             txn.redo.push_remove_unchecked_cap(self.id, key)?;
+            txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
             if let Some(head) = heads.get_mut(key) {
                 head.removed = true;
             }
@@ -5882,23 +6035,46 @@ impl Versioned {
                 .reads
                 .keep(&mut payer, &mut txn.read_bytes, tree, grown, |r| {
                     if let Some(last) = r.spans.last_mut() {
-                        if ahead {
-                            last.to = to.map(<[u8]>::to_vec);
-                        } else {
-                            last.from = from.map(<[u8]>::to_vec);
+                        let slot = if ahead { &mut last.to } else { &mut last.from };
+                        let src = if ahead { to } else { from };
+                        match (slot.as_mut(), src) {
+                            (Some(buf), Some(bytes)) => {
+                                buf.clear();
+                                buf.extend_from_slice(bytes);
+                            }
+                            (_, Some(bytes)) => *slot = Some(ReadKey::from_slice(bytes)),
+                            (_, None) => *slot = None,
                         }
                     }
                 });
         }
         let span = Span {
             tree,
-            from: from.map(<[u8]>::to_vec),
-            to: to.map(<[u8]>::to_vec),
+            from: from.map(ReadKey::from_slice),
+            to: to.map(ReadKey::from_slice),
         };
         let size = usize::try_from(span.bytes()).map_err(|_| LimboError::IntegerOverflow)?;
         txn.reads
             .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
                 r.spans.push(span);
+            })
+    }
+
+    /// Keeps, for `txn`'s commit's validation, that a point lookup read `key` in `tree`.
+    pub(super) fn keep_point(&self, txn: &mut Txn, tree: u64, key: &[u8]) -> Result<()> {
+        txn.check_budget(&self.clock.budget)?;
+        if txn.rules.validation == Some(Validation::Snapshot) {
+            return Ok(());
+        }
+        let size = size_of::<(u64, ReadKey)>().saturating_add(key.len());
+        let cb = self.clock.budget.credit_budget();
+        let mut payer = CreditPayer {
+            lease: &mut txn.credit_lease,
+            budget: cb,
+        };
+        txn.reads
+            .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
+                r.points.push((tree, ReadKey::from_slice(key)));
             })
     }
 
@@ -6236,6 +6412,7 @@ impl Versioned {
             ));
         }
         // O(1) rollback of buffered `TxnArena` writes & header updates (preserving monotonic OID).
+        txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
         if let Some(ref mut arena) = txn.arena {
             txn.pg_next_oid_high_water = txn
                 .pg_next_oid_high_water

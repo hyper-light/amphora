@@ -203,6 +203,12 @@ struct Rows {
     low: Option<Vec<u8>>,
     high: Option<Vec<u8>>,
     right: Option<u64>,
+    /// Whether this buffer holds a single row fetched directly via optimistic `VTree::get_into`
+    /// (`eq_only: true` point lookup) rather than a copied leaf slice.
+    exact: bool,
+    /// `Txn::mutation_seq()` when this copy (or single-row fetch) was populated; unchanged
+    /// `mutation_seq` proves no write in our transaction invalidated our snapshot view.
+    mutation_seq: u64,
     /// Whether the copy runs to the leaf's last cell: not when copied going back from a point
     /// inside it.
     end: bool,
@@ -350,6 +356,7 @@ impl Rows {
         let had_joined_cap = self.joined.value.capacity() > 0;
         let mut has_overflow = false;
         self.copy = COPIES.fetch_add(1, AtomicOrdering::Relaxed);
+        self.exact = false;
         self.leaf = leaf.no;
         self.version = leaf.version;
         let high = super::page::high(leaf.page)?;
@@ -566,6 +573,7 @@ impl VersionedCursor {
     /// or a copy no longer the leaf's rows (the row is then read again, row-at-a-time).
     pub(crate) fn table_leaf_under_cursor(&self) -> Option<LeafUnderCursor<'_>> {
         if self.null_flag
+            || self.rows.exact
             || self.order.index.is_some()
             || self.blob.is_some()
             || self.moved.is_some()
@@ -615,8 +623,24 @@ impl VersionedCursor {
         )
     }
 
-    /// Whether the copy is still the leaf's rows.
+    /// Current mutation sequence of this cursor's transaction (`0` for read-only snapshots).
+    fn current_mutation_seq(&self) -> Option<u64> {
+        match &self.txn {
+            None => Some(0),
+            Some(shared) => shared.lock().as_ref().map(|txn| txn.mutation_seq()),
+        }
+    }
+
+    /// Whether the copy (or single-row fetch) still reflects everything `self.snap` sees:
+    /// concurrent other transactions cannot alter `self.snap`'s immutable snapshot, so an
+    /// unchanged `Txn::mutation_seq` proves freshness without re-copying leaves under write load.
     fn fresh(&self) -> Result<bool> {
+        if self.rows.exact {
+            return Ok(self.current_mutation_seq() == Some(self.rows.mutation_seq));
+        }
+        if self.current_mutation_seq() == Some(self.rows.mutation_seq) {
+            return Ok(true);
+        }
         Ok(self.db.v.pool.version(self.rows.leaf)? == self.rows.version)
     }
 
@@ -627,6 +651,7 @@ impl VersionedCursor {
         point: &Point<'_>,
         from: Option<(u64, Option<Vec<u8>>)>,
     ) -> Result<bool> {
+        let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
         let Self {
             db,
             tree,
@@ -638,6 +663,7 @@ impl VersionedCursor {
             conn,
             ..
         } = self;
+        rows.mutation_seq = mutation_seq;
         let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
         let pool = &db.v.pool;
         let mut first_edge: Option<Vec<u8>> = None;
@@ -687,6 +713,7 @@ impl VersionedCursor {
     /// Places the cursor on the last row before `point`; on no row if there is none. Whether it
     /// found one.
     fn last_before(&mut self, point: &Point<'_>) -> Result<bool> {
+        let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
         let Self {
             db,
             tree,
@@ -697,6 +724,7 @@ impl VersionedCursor {
             at,
             ..
         } = self;
+        rows.mutation_seq = mutation_seq;
         let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
         let pool = &db.v.pool;
         let mut first_edge: Option<Vec<u8>> = None;
@@ -827,7 +855,7 @@ impl VersionedCursor {
         let key = match std::mem::replace(&mut self.at, At::Nowhere) {
             At::Nowhere => return Ok(()),
             At::Row(i) => {
-                if self.fresh()? {
+                if !self.rows.exact && self.fresh()? {
                     let next = i.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
                     if next < self.rows.len() {
                         self.note(Some(self.rows.key(i)?), Some(self.rows.key(next)?))?;
@@ -866,7 +894,7 @@ impl VersionedCursor {
         let key = match std::mem::replace(&mut self.at, At::Nowhere) {
             At::Nowhere => return Ok(()),
             At::Row(i) => {
-                if self.fresh()? {
+                if !self.rows.exact && self.fresh()? {
                     if let Some(prev) = i.checked_sub(1) {
                         self.note(Some(self.rows.key(prev)?), Some(self.rows.key(i)?))?;
                         self.at = At::Row(prev);
@@ -911,11 +939,65 @@ impl VersionedCursor {
         }
     }
 
+    /// Optimistic lock-free exact rowid lookup (`SeekRowid` / `eq_only: true`): fetches only the
+    /// single matching cell directly into `self.rows.bytes` via `VTree::get_into`, avoiding page
+    /// latches and whole-leaf copies of unrelated rows.
+    fn seek_rowid_exact(&mut self, key: [u8; 8]) -> Result<SeekResult> {
+        self.null_flag = false;
+        self.leave();
+        self.rows.joined.row = None;
+        self.rows.bytes.clear();
+        self.rows.at.clear();
+        self.rows.exact = false;
+        self.rows.bytes.extend_from_slice(&key);
+        let found = self.db.v.with_tree(self.tree, |vt| {
+            vt.get_into(
+                &self.db.v.pool,
+                &mut self.d,
+                &self.db.v.clock,
+                &self.snap,
+                &key,
+                &mut self.rows.bytes,
+            )
+        })?;
+        let mutation_seq = match &self.txn {
+            None => 0,
+            Some(shared) => {
+                let mut guard = shared.lock();
+                if let Some(txn) = guard.as_mut() {
+                    self.db.v.keep_point(txn, self.tree, &key)?;
+                    txn.mutation_seq()
+                } else {
+                    u64::MAX
+                }
+            }
+        };
+        if found {
+            let val_len = self.rows.bytes.len().saturating_sub(key.len());
+            self.rows.at.push((0, key.len(), val_len));
+            self.rows.exact = true;
+            self.rows.mutation_seq = mutation_seq;
+            self.rows.copy = COPIES.fetch_add(1, AtomicOrdering::Relaxed);
+            self.at = At::Row(0);
+            Ok(SeekResult::Found)
+        } else {
+            self.rows.bytes.clear();
+            self.at = At::Nowhere;
+            Ok(SeekResult::NotFound)
+        }
+    }
+
     fn seek_rowid(&mut self, rowid: i64, op: SeekOp) -> Result<SeekResult> {
         if self.order.index.is_some() {
             return Err(corrupt("a rowid's seek on an index's tree"));
         }
         let key = rowid_key(rowid);
+        if matches!(
+            op,
+            SeekOp::GE { eq_only: true } | SeekOp::LE { eq_only: true }
+        ) {
+            return self.seek_rowid_exact(key);
+        }
         let point = match op {
             SeekOp::GE { .. } | SeekOp::LT => Point::Below(&key),
             SeekOp::GT | SeekOp::LE { .. } => Point::Above(&key),

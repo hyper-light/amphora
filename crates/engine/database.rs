@@ -716,6 +716,9 @@ pub struct WalPrefix {
     /// Amphora: the segment whose state it was read from, under that segment's lock: its file is
     /// the one a flush of the prefix syncs (decision 45).
     segment: storage::log_segments::SegmentId,
+    /// Amphora: committed versioned redo timestamp to flush alongside the pager WAL (`None` when
+    /// versioned storage is inactive or already durable through its latest published commit).
+    versioned_ts: Option<u64>,
 }
 
 impl WalPrefix {
@@ -723,7 +726,7 @@ impl WalPrefix {
     /// not covered. A prefix of a shared multi-process WAL is conservatively never reported so.
     #[must_use]
     pub fn is_durable(&self) -> bool {
-        self.already_durable
+        self.already_durable && self.versioned_ts.is_none()
     }
 }
 
@@ -858,6 +861,9 @@ pub struct Database<
     /// Amphora (G7 step 2, `AC-NS.2.1`): the versioned storage its connections' B-trees are on,
     /// once a connection has asked for it (`storage::versioned::switch`).
     versioned: Mutex<Option<Arc<crate::storage::versioned::switch::Storage>>>,
+    /// Lock-free mirror indicating `versioned` is initialized so `row` storage flushes skip
+    /// locking `versioned`.
+    has_versioned: AtomicBool,
     /// Amphora: the flushes of the log begun by every caller of [`Database::flush_wal`], in the
     /// order they began (docs/design/store.md, decision 9).
     wal_flushes: parking_lot::Mutex<storage::write_back::Flushes<WalPrefix>>,
@@ -1114,6 +1120,7 @@ impl Database {
 
             durable_storage: None,
             versioned: Mutex::new(None),
+            has_versioned: AtomicBool::new(false),
             wal_flushes: parking_lot::Mutex::new(storage::write_back::Flushes::default()),
             wal_flushes_moved: parking_lot::Condvar::new(),
             jit_executor: ArcSwapOption::empty(),
@@ -3264,6 +3271,7 @@ impl Database {
                 Some(storage) => storage,
                 None => make()?,
             });
+            self.has_versioned.store(true, Ordering::Release);
         }
         Ok(slot.clone())
     }
@@ -3658,6 +3666,7 @@ impl Database {
             already_durable: !self.opts.enable_multiprocess_wal
                 && durable.is_some_and(|(g, f)| g == generation && f >= frame),
             segment,
+            versioned_ts: None,
         }
     }
 
@@ -3778,7 +3787,7 @@ impl Database {
             WalFlush::Behind(ticket) => ticket,
             WalFlush::Own(ticket, prefix) => {
                 let flushing = WalFlushing::began(self, ticket, None);
-                let synced = self.sync_wal(prefix.segment, ticket);
+                let synced = self.sync_wal_prefix(&prefix, ticket);
                 let settle = flushing.end();
                 self.end_wal_flush(ticket, prefix, synced, settle)?;
                 ticket
@@ -3810,7 +3819,7 @@ impl Database {
             WalFlush::Behind(ticket) => (ticket, self.park_wal_settle(ticket, settle)),
             WalFlush::Own(ticket, prefix) => {
                 let flushing = WalFlushing::began(self, ticket, Some(settle));
-                let synced = self.sync_wal(prefix.segment, ticket);
+                let synced = self.sync_wal_prefix(&prefix, ticket);
                 let settle = flushing.end();
                 (ticket, self.end_wal_flush(ticket, prefix, synced, settle)?)
             }
@@ -3823,18 +3832,42 @@ impl Database {
         settled
     }
 
+    fn active_versioned(&self) -> Option<Arc<crate::storage::versioned::switch::Storage>> {
+        if self.has_versioned.load(Ordering::Acquire) {
+            self.versioned.lock().clone()
+        } else {
+            None
+        }
+    }
+
+    fn sync_wal_prefix(&self, prefix: &WalPrefix, ticket: u64) -> Result<()> {
+        if !prefix.already_durable {
+            self.sync_wal(prefix.segment, ticket)?;
+        }
+        if let Some(ts) = prefix.versioned_ts {
+            if let Some(storage) = self.active_versioned() {
+                storage.db().sync_through(ts)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Amphora: a flush of the log begins ([`WalFlush`]). Refused once a flush failed, and once a
     /// file of the log refuses writes, a write, truncate or sync of it having failed outside a
     /// flush of the log: that refusal is every later flush's too. The kept files it looks at are
     /// taken under the lock on the flushes, after its prefix, so they hold the segment its prefix
     /// is of, and dropped once that lock is let go.
     fn begin_wal_flush(&self) -> Result<WalFlush> {
+        let versioned = self.active_versioned();
         let kept;
         let mut flushes = self.wal_flushes.lock();
         flushes.check()?;
-        let prefix = self.wal_prefix();
+        let mut prefix = self.wal_prefix();
         kept = self.shared_wal.kept_in_use();
-        if kept.iter().any(|file| file.refuses()) {
+        let versioned_refuses = versioned
+            .as_ref()
+            .is_some_and(|storage| storage.db().usable().is_err());
+        if versioned_refuses || kept.iter().any(|file| file.refuses()) {
             flushes.refuse();
             let told = flushes.told();
             drop(flushes);
@@ -3843,6 +3876,13 @@ impl Database {
                 settle(settled);
             }
             return Err(storage::write_back::refused());
+        }
+        if let Some(ref storage) = versioned {
+            let vdb = storage.db();
+            let published = vdb.newest();
+            if vdb.durable() < published {
+                prefix.versioned_ts = Some(published);
+            }
         }
         if !prefix.is_durable() {
             return Ok(WalFlush::Own(flushes.begin()?, prefix));
@@ -3889,13 +3929,17 @@ impl Database {
         synced: Result<()>,
         settle: Option<storage::write_back::Settle>,
     ) -> Result<Option<storage::write_back::Settle>> {
+        let versioned = self.active_versioned();
         let kept;
         let mut flushes = self.wal_flushes.lock();
         #[cfg(all(test, not(shuttle)))]
         wal_flush_tests::flushes_held();
         kept = self.shared_wal.kept_in_use();
+        let versioned_refuses = versioned
+            .as_ref()
+            .is_some_and(|storage| storage.db().usable().is_err());
         let ended = match synced {
-            Ok(()) if kept.iter().any(|file| file.refuses()) => {
+            Ok(()) if versioned_refuses || kept.iter().any(|file| file.refuses()) => {
                 flushes.failed(ticket);
                 Err((storage::write_back::refused(), settle))
             }

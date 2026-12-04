@@ -42,7 +42,7 @@ use super::version::{
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use crate::sync::{Arc, Mutex, RwLock, Weak};
+use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::Result;
 use std::collections::HashMap;
 
@@ -426,6 +426,12 @@ enum ScratchBudget {
     Local,
 }
 
+struct CachedLz4Scratch {
+    buf: Vec<u8>,
+    buf_charged: u64,
+    table_credit: u64,
+}
+
 /// Budget-charged, reclaim-registered reusable pool of LZ4 compression scratch buffers
 /// (`docs/design/engine.md §16.1`, `CLAUDE.md §2`). Borrowed by lifetime on the hot commit path
 /// (`Lz4ScratchGuard<'a>`): zero `Arc` refcount churn and zero steady-state reallocations.
@@ -433,7 +439,7 @@ struct Lz4ScratchInner {
     budget: ScratchBudget,
     max_cached: usize,
     charged: AtomicU64,
-    cached: Mutex<Vec<Vec<u8>>>,
+    cached: Mutex<Vec<CachedLz4Scratch>>,
     _reclaim: Option<ReclaimGuard>,
 }
 
@@ -527,21 +533,29 @@ impl Lz4ScratchInner {
         }
     }
 
-    /// Frees every cached idle buffer BEFORE refunding its exact capacity (`engine.md §16.4`).
+    /// Frees every cached idle buffer BEFORE refunding its exact capacity and retained table credit
+    /// (`engine.md §16.4`).
     fn reclaim_idle(&self) -> u64 {
-        let bufs = std::mem::take(&mut *self.cached.lock());
-        if bufs.is_empty() {
+        let entries = std::mem::take(&mut *self.cached.lock());
+        if entries.is_empty() {
             return 0;
         }
-        let freed = bufs.iter().fold(0u64, |acc, b| {
-            acc.saturating_add(u64::try_from(b.capacity()).unwrap_or(u64::MAX))
+        let freed = entries.iter().fold(0u64, |acc, e| {
+            acc.saturating_add(e.buf_charged)
+                .saturating_add(e.table_credit)
         });
-        drop(bufs);
+        drop(entries);
         self.release(freed);
         freed
     }
 
-    fn return_or_drop(&self, mut buf: Vec<u8>, charged: u64, needed_cap: usize) {
+    fn return_or_drop(
+        &self,
+        mut buf: Vec<u8>,
+        buf_charged: u64,
+        table_credit: u64,
+        needed_cap: usize,
+    ) {
         buf.clear();
         let cap = buf.capacity();
         if cap > 0
@@ -551,12 +565,16 @@ impl Lz4ScratchInner {
         {
             let mut cached = self.cached.lock();
             if cached.len() < self.max_cached {
-                cached.push(buf);
+                cached.push(CachedLz4Scratch {
+                    buf,
+                    buf_charged,
+                    table_credit,
+                });
                 return;
             }
         }
         drop(buf);
-        self.release(charged);
+        self.release(buf_charged.saturating_add(table_credit));
     }
 
     /// Compresses `raw` off-lock with `lz4_flex::block::compress_into` strictly inside the memory
@@ -568,7 +586,11 @@ impl Lz4ScratchInner {
         op_count: u32,
         local_budget: &Budget,
     ) -> Result<(PreparedFrame, Option<Lz4ScratchGuard<'a>>)> {
-        if raw.is_empty() || op_count == 0 {
+        // LZ4 Block Format Specification §"Parsing restrictions" (MFLIMIT = 12): an input shorter
+        // than 13 bytes (1 token + 4-byte match + 2-byte offset + 5-byte end literals) cannot
+        // compress strictly smaller than `raw.len()`.
+        const LZ4_MIN_COMPRESSIBLE_BYTES: usize = 13;
+        if raw.len() < LZ4_MIN_COMPRESSIBLE_BYTES || op_count == 0 {
             return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
         }
         let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
@@ -577,32 +599,41 @@ impl Lz4ScratchInner {
             return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
         };
 
-        let mut buf = self.cached.lock().pop().unwrap_or_default();
+        let CachedLz4Scratch {
+            mut buf,
+            buf_charged: old_buf_charged,
+            table_credit: cached_table,
+        } = self.cached.lock().pop().unwrap_or(CachedLz4Scratch {
+            buf: Vec::new(),
+            buf_charged: 0,
+            table_credit: 0,
+        });
         let old_cap = buf.capacity();
-        let old_cap_u64 = u64::try_from(old_cap).unwrap_or(u64::MAX);
         let grow_delta = max_out.saturating_sub(old_cap);
+        let table_delta = table_u64.saturating_sub(cached_table);
         let Some(need) = u64::try_from(grow_delta)
             .ok()
-            .and_then(|g| g.checked_add(table_u64))
+            .and_then(|g| g.checked_add(table_delta))
         else {
             drop(buf);
-            self.release(old_cap_u64);
+            self.release(old_buf_charged.saturating_add(cached_table));
             return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
         };
 
         if !self.try_reserve(need, local_budget) {
             drop(buf);
-            self.release(old_cap_u64);
+            self.release(old_buf_charged.saturating_add(cached_table));
             return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
         }
 
+        let held_table = cached_table.saturating_add(table_delta);
         let buf_charged = if max_out > old_cap {
             buf.clear();
             let expected_cap = old_cap.saturating_add(grow_delta);
             let expected_u64 = u64::try_from(expected_cap).unwrap_or(u64::MAX);
             if buf.try_reserve_exact(max_out).is_err() {
                 drop(buf);
-                self.release(expected_u64.saturating_add(table_u64));
+                self.release(expected_u64.saturating_add(held_table));
                 return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
             }
             let actual_cap = buf.capacity();
@@ -611,7 +642,7 @@ impl Lz4ScratchInner {
                     u64::try_from(actual_cap.saturating_sub(expected_cap)).unwrap_or(u64::MAX);
                 if !self.try_reserve(surplus_u64, local_budget) {
                     drop(buf);
-                    self.release(expected_u64.saturating_add(table_u64));
+                    self.release(expected_u64.saturating_add(held_table));
                     return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
                 }
                 u64::try_from(actual_cap).unwrap_or(u64::MAX)
@@ -619,13 +650,11 @@ impl Lz4ScratchInner {
                 expected_u64
             }
         } else {
-            old_cap_u64
+            old_buf_charged
         };
 
         buf.resize(max_out, 0);
         let compressed = lz4_flex::block::compress_into(raw, &mut buf);
-        // `compress_into` has dropped its internal hash table; refund it immediately.
-        self.release(table_u64);
 
         match compressed {
             Ok(n) if n > 0 && n < raw.len() => {
@@ -636,18 +665,19 @@ impl Lz4ScratchInner {
                         Some(Lz4ScratchGuard {
                             pool: self,
                             buf,
-                            charged: buf_charged,
+                            buf_charged,
+                            table_credit: held_table,
                             needed_cap: max_out,
                         }),
                     )),
                     Err(_) => {
-                        self.return_or_drop(buf, buf_charged, max_out);
+                        self.return_or_drop(buf, buf_charged, held_table, max_out);
                         Ok((PreparedFrame::prepare_raw(raw, op_count)?, None))
                     }
                 }
             }
             _ => {
-                self.return_or_drop(buf, buf_charged, max_out);
+                self.return_or_drop(buf, buf_charged, held_table, max_out);
                 Ok((PreparedFrame::prepare_raw(raw, op_count)?, None))
             }
         }
@@ -665,7 +695,8 @@ impl Drop for Lz4ScratchInner {
 struct Lz4ScratchGuard<'a> {
     pool: &'a Lz4ScratchInner,
     buf: Vec<u8>,
-    charged: u64,
+    buf_charged: u64,
+    table_credit: u64,
     needed_cap: usize,
 }
 
@@ -678,7 +709,68 @@ impl Lz4ScratchGuard<'_> {
 impl Drop for Lz4ScratchGuard<'_> {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);
-        self.pool.return_or_drop(buf, self.charged, self.needed_cap);
+        self.pool
+            .return_or_drop(buf, self.buf_charged, self.table_credit, self.needed_cap);
+    }
+}
+
+/// Event-driven background checkpointer state (`CLAUDE.md §2`, `event-driven`): writers wake the
+/// single worker via [`parking_lot::Condvar`] when `redo.logged() >= checkpointed` and apply
+/// bounded backpressure only when redo reaches the CLRS §17.4 `2 * threshold` ceiling.
+struct BgCkptState {
+    wake_pending: AtomicBool,
+    runs: AtomicU64,
+    inner: parking_lot::Mutex<BgCkptInner>,
+    due_cv: parking_lot::Condvar,
+    done_cv: parking_lot::Condvar,
+}
+
+struct BgCkptInner {
+    due: bool,
+    stop: bool,
+    generation: u64,
+}
+
+struct BgCheckpointer {
+    state: Arc<BgCkptState>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl BgCheckpointer {
+    fn wake(&self) {
+        if !self.state.wake_pending.swap(true, Ordering::AcqRel) {
+            let mut inner = self.state.inner.lock();
+            inner.due = true;
+            self.state.due_cv.notify_one();
+        }
+    }
+
+    fn wait_one_cycle(&self, still_above_ceiling: impl Fn() -> bool) {
+        let mut inner = self.state.inner.lock();
+        if inner.stop || !still_above_ceiling() {
+            return;
+        }
+        inner.due = true;
+        self.state.wake_pending.store(true, Ordering::Release);
+        self.state.due_cv.notify_one();
+        let target_gen = inner.generation.wrapping_add(1);
+        while !inner.stop && inner.generation != target_gen && still_above_ceiling() {
+            self.state.done_cv.wait(&mut inner);
+        }
+    }
+
+    fn stop(&self) {
+        {
+            let mut inner = self.state.inner.lock();
+            inner.stop = true;
+            self.state.due_cv.notify_all();
+            self.state.done_cv.notify_all();
+        }
+        if let Some(handle) = self.handle.lock().take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -730,6 +822,15 @@ pub struct Database {
     settled_catalog: AtomicU64,
     /// Published commit timestamp as of the last settled checkpoint.
     settled_ts: AtomicU64,
+    /// Optional event-driven background checkpointer enabled on SQL [`super::switch::Storage`]
+    /// instances so commits never stall behind disk checkpoints.
+    bg_checkpoint: OnceLock<BgCheckpointer>,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        self.stop_background_checkpoint();
+    }
 }
 
 /// When commits collect the versions no snapshot sees (decision 10). A collection visits every
@@ -922,6 +1023,7 @@ impl Database {
         Self::apply(&v, changes, &comparator)?;
         v.clear_versions(&mut Descender::new())?;
         v.clock.recovered(replay.newest);
+        v.clock.enable_durable_snapshots(replay.newest);
         // Appends go to turn `seq % 2` after checkpoint `seq`, unless a checkpoint refused after
         // its switch moved them. Either turn may take them: the replay cut each file after the
         // last record it replayed, so every record either holds is older than the next commit,
@@ -929,7 +1031,10 @@ impl Database {
         // ([`Redo::switch`]).
         let turn = usize::from(!stamp.seq.is_multiple_of(2));
         let redo = Redo::new(replay.ends, turn, stamp.ts, replay.newest)?;
-        let lz4_scratch = Lz4ScratchInner::new(v.pool.source(), redo.lane_count());
+        let lz4_scratch = Lz4ScratchInner::new(
+            v.pool.source().map(|_| v.clock.budget().credit_source()),
+            redo.lane_count(),
+        );
         Ok(Self {
             disk,
             v,
@@ -950,6 +1055,7 @@ impl Database {
             checkpointed: AtomicU64::new(data_bytes(stamp.allocated)?),
             settled_catalog: AtomicU64::new(settled_catalog),
             settled_ts: AtomicU64::new(stamp.ts),
+            bg_checkpoint: OnceLock::new(),
         })
     }
 
@@ -1065,8 +1171,12 @@ impl Database {
         })?;
         Journal::apply(&*disk, &stamp, &pages)?;
         v.pool.settle(epoch, allocated)?;
+        v.clock.enable_durable_snapshots(0);
         let redo = Redo::new(ends, 0, 0, 0)?;
-        let lz4_scratch = Lz4ScratchInner::new(v.pool.source(), redo.lane_count());
+        let lz4_scratch = Lz4ScratchInner::new(
+            v.pool.source().map(|_| v.clock.budget().credit_source()),
+            redo.lane_count(),
+        );
         Ok(Self {
             disk,
             v,
@@ -1087,6 +1197,7 @@ impl Database {
             checkpointed: AtomicU64::new(data_bytes(allocated)?),
             settled_catalog: AtomicU64::new(settled_catalog),
             settled_ts: AtomicU64::new(0),
+            bg_checkpoint: OnceLock::new(),
         })
     }
 
@@ -1178,7 +1289,9 @@ impl Database {
             },
         )?;
         drop(compressed);
-        self.redo.sync(&*self.disk, lane, ts)
+        self.redo.sync(&*self.disk, lane, ts)?;
+        self.v.clock.advance_durable(ts);
+        Ok(())
     }
 
     fn write_header(disk: &dyn Disk, stamp: &Stamp) -> Result<()> {
@@ -1234,6 +1347,7 @@ impl Database {
             let oid_ts = self.header_oid_ts.load(Ordering::Acquire);
             if oid_ts > 0 && self.redo.durable() < oid_ts {
                 self.redo.sync_all(&*self.disk, oid_ts)?;
+                self.v.clock.advance_durable(oid_ts);
             }
             return Ok(self.committed_pg_next_oid.load(Ordering::Acquire));
         }
@@ -1277,6 +1391,24 @@ impl Database {
     /// Begins a transaction reusing a connection's warmed [`TxnScratch`] bundle.
     pub fn begin_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
         self.v.clock.begin_with_scratch(scratch)
+    }
+
+    /// Begins a transaction anchored at durable published commits (`durable_visible`), reusing
+    /// a connection's warmed [`TxnScratch`] bundle (`AC-NS.2.1`, `T-T1.3.1`).
+    pub fn begin_durable_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
+        self.v.clock.begin_durable_with_scratch(scratch)
+    }
+
+    /// Highest commit timestamp known to be both published and durable on disk.
+    #[inline]
+    #[must_use]
+    pub fn durable_published(&self) -> Ts {
+        self.v.clock.durable_published()
+    }
+
+    /// Refuses once the redo log or a checkpoint has poisoned durability until reopen.
+    pub fn usable(&self) -> Result<()> {
+        self.redo.usable()
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -1908,10 +2040,113 @@ impl Database {
         };
         if opts.durable {
             self.redo.sync(&*self.disk, chosen_lane, ts)?;
+            self.v.clock.advance_durable(ts);
+        } else if self.redo.durable() >= ts {
+            self.v.clock.advance_durable(ts);
         }
         self.owe(changes, d);
         self.checkpoint_when_due();
         Ok((ts, chosen_lane, scratch, committed_header))
+    }
+
+    /// Starts the dedicated event-driven background checkpointer for this database so commits
+    /// never stall behind disk checkpoints while recovery redo size stays bounded within the
+    /// CLRS §17.4 doubling envelope (`2 * checkpointed`). Safe to call more than once.
+    pub fn enable_background_checkpoint(self: &Arc<Self>) {
+        if self.bg_checkpoint.get().is_some() {
+            return;
+        }
+        let state = Arc::new(BgCkptState {
+            wake_pending: AtomicBool::new(false),
+            runs: AtomicU64::new(0),
+            inner: parking_lot::Mutex::new(BgCkptInner {
+                due: false,
+                stop: false,
+                generation: 0,
+            }),
+            due_cv: parking_lot::Condvar::new(),
+            done_cv: parking_lot::Condvar::new(),
+        });
+        let worker_state = Arc::clone(&state);
+        let weak = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("amphora-vckpt".into())
+            .spawn(move || loop {
+                {
+                    let mut inner = worker_state.inner.lock();
+                    while !inner.due && !inner.stop {
+                        worker_state.due_cv.wait(&mut inner);
+                    }
+                    if inner.stop {
+                        break;
+                    }
+                    inner.due = false;
+                    worker_state.wake_pending.store(false, Ordering::Release);
+                }
+                let Some(db) = weak.upgrade() else {
+                    break;
+                };
+                if db.is_checkpoint_due() {
+                    if let Some(mut last) = db.last.try_lock() {
+                        if db.is_checkpoint_due() {
+                            if let Err(error) = db
+                                .checkpoint_locked(&mut last)
+                                .and_then(|_| db.v.pool.reclaim())
+                            {
+                                tracing::warn!(
+                                    target: "amphora.versioned",
+                                    event = "checkpoint_refused",
+                                    %error,
+                                    "a background checkpoint the redo log made due was refused"
+                                );
+                            } else {
+                                worker_state.runs.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                drop(db);
+                {
+                    let mut inner = worker_state.inner.lock();
+                    inner.generation = inner.generation.wrapping_add(1);
+                    worker_state.done_cv.notify_all();
+                }
+            });
+        if let Ok(handle) = spawned {
+            let bg = BgCheckpointer {
+                state,
+                handle: Mutex::new(Some(handle)),
+            };
+            if let Err(unused) = self.bg_checkpoint.set(bg) {
+                unused.stop();
+            }
+        }
+    }
+
+    /// Stops and joins the background checkpointer thread, if enabled.
+    pub fn stop_background_checkpoint(&self) {
+        if let Some(bg) = self.bg_checkpoint.get() {
+            bg.stop();
+        }
+    }
+
+    /// Number of background checkpoints completed since [`Database::enable_background_checkpoint`].
+    #[must_use]
+    pub fn background_checkpoints(&self) -> u64 {
+        self.bg_checkpoint
+            .get()
+            .map_or(0, |bg| bg.state.runs.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn checkpoint_threshold(&self) -> u64 {
+        let at_least = data_bytes(1).unwrap_or(u64::MAX);
+        self.checkpointed.load(Ordering::Acquire).max(at_least)
+    }
+
+    #[inline]
+    fn is_checkpoint_due(&self) -> bool {
+        self.redo.logged() >= self.checkpoint_threshold()
     }
 
     /// Checkpoints once the redo log a recovery would replay holds as many bytes as the data file
@@ -1926,18 +2161,27 @@ impl Database {
     /// one is reported and the next commit due runs it again; a failed one leaves the database
     /// making nothing more durable until it is reopened, as [`Database::checkpoint`]'s does.
     fn checkpoint_when_due(&self) {
-        let due = || {
-            let at_least = data_bytes(1).unwrap_or(u64::MAX);
-            self.redo.logged() >= self.checkpointed.load(Ordering::Acquire).max(at_least)
-        };
-        if !due() {
+        let threshold = self.checkpoint_threshold();
+        let logged = self.redo.logged();
+        if logged < threshold {
+            return;
+        }
+        if let Some(bg) = self.bg_checkpoint.get() {
+            bg.wake();
+            let ceiling = threshold.saturating_mul(2);
+            if logged >= ceiling && self.redo.usable().is_ok() {
+                bg.wait_one_cycle(|| {
+                    let cur_ceiling = self.checkpoint_threshold().saturating_mul(2);
+                    self.redo.logged() >= cur_ceiling && self.redo.usable().is_ok()
+                });
+            }
             return;
         }
         let Some(mut last) = self.last.try_lock() else {
             return;
         };
         // A checkpoint that ended since the look above made it due no more.
-        if !due() {
+        if !self.is_checkpoint_due() {
             return;
         }
         if let Err(error) = self
@@ -2027,6 +2271,7 @@ impl Database {
             self.v.clock.published()
         };
         self.redo.sync_all(&*self.disk, target)?;
+        self.v.clock.advance_durable(target);
         Ok(None)
     }
 
@@ -2041,11 +2286,16 @@ impl Database {
     /// [`Database::end_unwritten_returning_scratch`], its durable finish made only if `durable`;
     /// else what it saw is durable once a later durable commit or [`Database::sync`] returns, as
     /// a commit made with `durable` false is (`PRAGMA synchronous = OFF`).
+    ///
+    /// When `durable` is true and every commit visible to `txn` (plus any concurrent `pg_next_oid`
+    /// advance when `txn` spent OIDs) is already covered by [`Database::durable_published`],
+    /// returns immediately with zero redo flushes (`AC-NS.2.1`, `T-T1.3.1`).
     pub fn end_unwritten_durable_if(
         &self,
         txn: Txn,
         durable: bool,
     ) -> Result<(Option<Txn>, Option<TxnScratch>)> {
+        let seen_ts = txn.max_seen_ts();
         let oid_hw = txn.pg_next_oid_high_water();
         if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
             return Ok((Some(txn), None));
@@ -2056,14 +2306,14 @@ impl Database {
         }
         if durable {
             let target = if oid_hw > 0 {
-                self.v
-                    .clock
-                    .published()
-                    .max(self.header_oid_ts.load(Ordering::Acquire))
+                seen_ts.max(self.header_oid_ts.load(Ordering::Acquire))
             } else {
-                self.v.clock.published()
+                seen_ts
             };
-            self.redo.sync_all(&*self.disk, target)?;
+            if target > self.v.clock.durable_published() {
+                self.redo.sync_all(&*self.disk, target)?;
+                self.v.clock.advance_durable(target);
+            }
         }
         Ok((None, scratch))
     }
@@ -2209,10 +2459,18 @@ impl Database {
         self.redo.counters()
     }
 
+    /// Makes every commit through `ts` durable across all dirty lanes and advances the durable
+    /// published snapshot watermark.
+    pub fn sync_through(&self, ts: Ts) -> Result<()> {
+        self.redo.sync_all(&*self.disk, ts)?;
+        self.v.clock.advance_durable(ts);
+        Ok(())
+    }
+
     /// Makes every commit so far durable: the newest durable commit.
     pub fn sync(&self) -> Result<Ts> {
         let ts = self.v.clock.at_publish(|ts| ts);
-        self.redo.sync_all(&*self.disk, ts)?;
+        self.sync_through(ts)?;
         Ok(ts)
     }
 
@@ -2316,6 +2574,7 @@ impl Database {
             self.v.pool.settle(epoch, stamp.allocated)?;
             // Commits up to T are in the file now; the redo file switched from holds no others.
             self.redo.cut(&*self.disk, from, stamp.ts)?;
+            self.v.clock.advance_durable(stamp.ts);
             self.checkpointed
                 .store(data_bytes(stamp.allocated)?, Ordering::Release);
             self.settled_catalog.store(catalog, Ordering::Release);
@@ -5018,5 +5277,137 @@ mod tests {
         assert_eq!(rows(&reopened), want);
         assert_eq!(reopened.checkpoint_durable(), 2);
         assert_eq!(reopened.durable(), 2);
+    }
+
+    /// Counting memory source proving `Lz4ScratchInner` routes compression workspace charges
+    /// through `HierarchicalBudget` with zero steady-state upstream `Source::take` round trips.
+    struct CountingSource {
+        inner: crate::storage::versioned::memory::Capped,
+        takes: AtomicU64,
+        lz4_takes: AtomicU64,
+    }
+
+    impl CountingSource {
+        fn new(limit: u64) -> Self {
+            Self {
+                inner: crate::storage::versioned::memory::Capped::new(limit),
+                takes: AtomicU64::new(0),
+                lz4_takes: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl Source for CountingSource {
+        fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+            self.takes.fetch_add(1, Ordering::Relaxed);
+            if what == "a redo record's compression buffer" {
+                self.lz4_takes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.take(what, bytes)
+        }
+
+        fn give(&self, bytes: u64) {
+            self.inner.give(bytes);
+        }
+
+        fn room(&self) -> Result<u64> {
+            self.inner.room()
+        }
+    }
+
+    /// P0-5 (`AC-MB.1.1`): steady-state commits with LZ4 redo compression must reuse
+    /// `HierarchicalBudget` idle credit and cached LZ4 table credit instead of calling upstream
+    /// `Source::take` on every commit.
+    #[test]
+    fn p0_lz4_scratch_reuses_credit_pool_with_zero_steady_state_upstream_takes() {
+        let source = Arc::new(CountingSource::new(64 * 1024 * 1024));
+        let disk = Arc::new(Simulated::new(83, 1).unwrap());
+        let db = Database::open_in(
+            disk,
+            Room::Shared(source.clone()),
+            1,
+            cmp,
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut d = Descender::new();
+        let mut scratch = Some(TxnScratch::new(db.v.clock.budget()));
+        // Warm up pool frames, version heads, redo log, commit history, and LZ4 scratch buffer +
+        // table credit through one full write + overwrite + GC cycle.
+        for pass in 0..2u8 {
+            let fill = if pass == 0 { b'A' } else { b'B' };
+            for i in 0..8u32 {
+                let mut tx = db.begin_with_scratch(scratch.take().unwrap()).unwrap();
+                db.put(&mut d, &mut tx, 0, &i.to_be_bytes(), &[fill; 512])
+                    .unwrap();
+                let (_, _, returned) = db
+                    .commit_with_routed_returning_scratch(tx, &mut d, true, || Ok(()))
+                    .unwrap();
+                scratch = returned;
+                let _ = db.collect(&mut d).unwrap();
+            }
+        }
+        let lz4_before = source.lz4_takes.load(Ordering::Relaxed);
+        let takes_before = source.takes.load(Ordering::Relaxed);
+        // 64 steady-state compressible updates to existing keys must make ZERO upstream LZ4 takes
+        // and ZERO upstream Source::take calls once GC recycles superseded versions.
+        for round in 0..64u32 {
+            let k = (round % 8).to_be_bytes();
+            let mut tx = db.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            db.put(&mut d, &mut tx, 0, &k, &[b'B'; 512]).unwrap();
+            let (_, _, returned) = db
+                .commit_with_routed_returning_scratch(tx, &mut d, true, || Ok(()))
+                .unwrap();
+            scratch = returned;
+            let _ = db.collect(&mut d).unwrap();
+        }
+        let lz4_after = source.lz4_takes.load(Ordering::Relaxed);
+        let takes_after = source.takes.load(Ordering::Relaxed);
+        assert_eq!(
+            lz4_after,
+            lz4_before,
+            "steady-state commits hit upstream LZ4 Source::take {} times (expected 0)",
+            lz4_after - lz4_before
+        );
+        assert_eq!(
+            takes_after,
+            takes_before,
+            "steady-state commits hit upstream Source::take {} times (expected 0)",
+            takes_after - takes_before
+        );
+    }
+
+    /// P0-4 (`CLAUDE.md §2`, `T-T1.3.1`, `event-driven`): background checkpointer executes off the
+    /// committing thread, keeps redo bounded, joins cleanly on stop/drop, and preserves every
+    /// acknowledged commit across a power cut.
+    #[test]
+    fn p0_background_checkpoint_keeps_redo_bounded_and_joins_cleanly_across_power_cut() {
+        let sim = Arc::new(Simulated::new(89, 2).unwrap());
+        let mut want = BTreeMap::new();
+        {
+            let db = Arc::new(Database::open(sim.clone(), 2_000, 1, cmp).unwrap());
+            db.enable_background_checkpoint();
+            let mut d = Descender::new();
+            for round in 0..8u16 {
+                let start = round * 150;
+                commit_rows(&db, &mut d, &mut want, start..start + 150, round as u8);
+            }
+            // Wait deterministically via explicit checkpoint synchronization / stop so the
+            // background worker completes any in-flight cycle and joins cleanly.
+            db.stop_background_checkpoint();
+            assert!(
+                db.background_checkpoints() >= 1 || *db.last.lock() >= 1,
+                "expected at least one background checkpoint to run under redo load"
+            );
+            assert!(
+                db.redo.logged() <= db.checkpoint_threshold().saturating_mul(2) + 64 * 1024,
+                "redo log exceeded bounded ceiling: logged={} threshold={}",
+                db.redo.logged(),
+                db.checkpoint_threshold()
+            );
+        }
+        sim.power_cut().unwrap();
+        let reopened = Database::open(sim, 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&reopened), want);
     }
 }

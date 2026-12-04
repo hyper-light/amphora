@@ -2,16 +2,22 @@
 //! commit, durable by its flusher, readers of their own). A write is handed to the store and waited
 //! for until it is durable; a read takes the session's latest page whole.
 
-use std::collections::HashSet;
-use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::{HashSet, VecDeque};
+use std::num::{NonZero, NonZeroUsize};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use amphora::db::Db;
 use amphora::groups::Groups;
 use amphora::store::{Checkpointed, Config, Engine, Flush, Opener};
-use amphora_engine::Value;
+use amphora_engine::busy::BusyWake;
+use amphora_engine::storage::versioned::switch::Storage as VersionedStorage;
+use amphora_engine::{
+    ConnectOpts, Connection, Database, DatabaseOpts, IO, LimboError, OpenOptions, PlatformIO,
+    Row as DbRow, SqliteDialect, Statement, StepResult, Value,
+};
 
 use crate::schema;
 use crate::suite_db::AmphoraStorage;
@@ -327,8 +333,969 @@ fn search_on(db: &mut Db, word: &str, limit: usize) -> anyhow::Result<usize> {
 
 const WAIT: Duration = Duration::from_secs(60);
 
+struct ThreadUnpark(std::thread::Thread);
+
+impl std::task::Wake for ThreadUnpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+thread_local! {
+    static LOCAL_WAKER: std::task::Waker =
+        std::task::Waker::from(Arc::new(ThreadUnpark(std::thread::current())));
+    static READER_SLOT_ID: usize = NEXT_READER_SLOT.fetch_add(1, Ordering::Relaxed);
+}
+
+static NEXT_READER_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+fn is_retryable_mvcc(err: &LimboError) -> bool {
+    matches!(
+        err,
+        LimboError::Busy
+            | LimboError::BusySnapshot
+            | LimboError::SnapshotTooOld
+            | LimboError::WriteWriteConflict
+            | LimboError::SerializationFailure
+            | LimboError::Conflict(_)
+            | LimboError::SchemaUpdated
+            | LimboError::SchemaConflict
+    )
+}
+
+fn step_versioned_stmt(
+    io: &dyn IO,
+    stmt: &mut Statement,
+    params: impl IntoIterator<Item = Value>,
+    mut each: impl FnMut(&DbRow) -> anyhow::Result<bool>,
+) -> Result<(), LimboError> {
+    stmt.reset()?;
+    for (i, p) in params.into_iter().enumerate() {
+        let at = NonZero::new(i.saturating_add(1)).ok_or(LimboError::IntegerOverflow)?;
+        stmt.bind_at(at, p)?;
+    }
+    let waker = LOCAL_WAKER
+        .try_with(std::task::Waker::clone)
+        .unwrap_or_else(|_| std::task::Waker::from(Arc::new(ThreadUnpark(std::thread::current()))));
+    loop {
+        match stmt.step_with_waker(&waker)? {
+            StepResult::Row => {
+                if let Some(row) = stmt.row() {
+                    let keep = each(row).map_err(|e| LimboError::InternalError(e.to_string()))?;
+                    if !keep {
+                        return stmt.reset();
+                    }
+                }
+            }
+            StepResult::Done => return Ok(()),
+            StepResult::IO | StepResult::Yield => {
+                io.step()?;
+            }
+            StepResult::Sleep { duration } => {
+                if stmt.busy_wake() == BusyWake::Schedule {
+                    let until = Instant::now()
+                        .checked_add(duration)
+                        .unwrap_or_else(Instant::now);
+                    loop {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        std::thread::park_timeout(left);
+                    }
+                } else if !duration.is_zero() {
+                    std::thread::park_timeout(duration);
+                }
+                io.step()?;
+            }
+            StepResult::Busy => return Err(LimboError::Busy),
+            StepResult::Interrupt => return Err(LimboError::Interrupt),
+        }
+    }
+}
+
+fn versioned_connect_opts() -> ConnectOpts {
+    ConnectOpts::new()
+        .with_versioned_storage()
+        .with_memory(Arc::new(amphora::memory::StorageMemory(
+            amphora::memory::process(),
+        )))
+}
+
+fn open_versioned_conn(
+    db: &Arc<Database>,
+    io: &dyn IO,
+    synchronous_off: bool,
+    cache_pages: Option<i64>,
+) -> anyhow::Result<Arc<Connection>> {
+    let conn = db
+        .connect(versioned_connect_opts())
+        .map_err(|e| anyhow::anyhow!("connecting versioned database: {e}"))?;
+    conn.set_statement_journals(false);
+    conn.set_busy_timeout(Duration::MAX);
+    if synchronous_off {
+        let mut s = conn
+            .prepare("PRAGMA synchronous = OFF")
+            .map_err(|e| anyhow::anyhow!("PRAGMA synchronous = OFF: {e}"))?;
+        step_versioned_stmt(io, &mut s, [], |_| Ok(true))
+            .map_err(|e| anyhow::anyhow!("PRAGMA synchronous = OFF: {e}"))?;
+    }
+    let mut fk = conn
+        .prepare("PRAGMA foreign_keys = ON")
+        .map_err(|e| anyhow::anyhow!("PRAGMA foreign_keys = ON: {e}"))?;
+    step_versioned_stmt(io, &mut fk, [], |_| Ok(true))
+        .map_err(|e| anyhow::anyhow!("PRAGMA foreign_keys = ON: {e}"))?;
+    let mut ac = conn
+        .prepare("PRAGMA wal_autocheckpoint = 0")
+        .map_err(|e| anyhow::anyhow!("PRAGMA wal_autocheckpoint = 0: {e}"))?;
+    step_versioned_stmt(io, &mut ac, [], |_| Ok(true))
+        .map_err(|e| anyhow::anyhow!("PRAGMA wal_autocheckpoint = 0: {e}"))?;
+    if let Some(pages) = cache_pages {
+        let mut cs = conn
+            .prepare(format!("PRAGMA cache_size = {pages}"))
+            .map_err(|e| anyhow::anyhow!("PRAGMA cache_size: {e}"))?;
+        step_versioned_stmt(io, &mut cs, [], |_| Ok(true))
+            .map_err(|e| anyhow::anyhow!("PRAGMA cache_size: {e}"))?;
+    }
+    Ok(conn)
+}
+
+fn fnv1a_shard(key: &str, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    usize::try_from(h)
+        .unwrap_or(0)
+        .checked_rem(count)
+        .unwrap_or(0)
+}
+
+struct WriteJob {
+    new_sessions: Vec<String>,
+    events: Vec<Event>,
+    seen: Arc<RwLock<HashSet<String>>>,
+    done: Done,
+}
+
+#[derive(Default)]
+struct WorkQueue {
+    pending: VecDeque<WriteJob>,
+    closed: bool,
+}
+
+struct PendingFlush {
+    ts: u64,
+    new_sessions: Vec<String>,
+    seen: Arc<RwLock<HashSet<String>>>,
+    dones: Vec<Done>,
+}
+
+#[derive(Default)]
+struct FlushQueue {
+    pending: Vec<PendingFlush>,
+    closed: bool,
+}
+
+struct ReaderConn {
+    _conn: Arc<Connection>,
+    events_last: Statement,
+    search: Statement,
+    row_buf: Vec<Value>,
+}
+
+impl ReaderConn {
+    fn open(db: &Arc<Database>, io: &dyn IO, reader_pages: Option<i64>) -> anyhow::Result<Self> {
+        // Keep `PRAGMA synchronous = FULL` (default) so reads snapshot at `durable_visible`
+        // with zero `F_FULLFSYNC`s and never observe undurable writes.
+        let conn = open_versioned_conn(db, io, false, reader_pages)?;
+        let events_last = conn
+            .prepare(schema::EVENTS_LAST)
+            .map_err(|e| anyhow::anyhow!("prepare EVENTS_LAST: {e}"))?;
+        let search = conn
+            .prepare(schema::SEARCH)
+            .map_err(|e| anyhow::anyhow!("prepare SEARCH: {e}"))?;
+        Ok(Self {
+            _conn: conn,
+            events_last,
+            search,
+            row_buf: Vec::with_capacity(schema::EVENT_COLUMNS),
+        })
+    }
+}
+
+#[repr(align(128))]
+struct ReaderSlot(Mutex<Option<ReaderConn>>);
+
+#[derive(Default)]
+struct ShardStats {
+    commits: AtomicU64,
+    rows: AtomicU64,
+    flushes: AtomicU64,
+    flush_us: AtomicU64,
+    apply_us: AtomicU64,
+    retries: AtomicU64,
+    failed: AtomicU64,
+    slowest_apply_us: AtomicU64,
+    slowest_flush_us: AtomicU64,
+}
+
+struct VersionedShard {
+    io: Arc<PlatformIO>,
+    db: Arc<Database>,
+    storage: Arc<VersionedStorage>,
+    reader_pages: Option<i64>,
+    rev: AtomicU64,
+    work_queue: Mutex<WorkQueue>,
+    work_cv: Condvar,
+    flush_queue: Mutex<FlushQueue>,
+    flush_cv: Condvar,
+    readers: Vec<ReaderSlot>,
+    stats: ShardStats,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    flusher: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl VersionedShard {
+    fn open(
+        path: &Path,
+        group: usize,
+        worker_count: usize,
+        writer_pages: Option<i64>,
+        reader_pages: Option<i64>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let name = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 database path: {}", path.display()))?;
+        let io = Arc::new(PlatformIO::new().map_err(|e| anyhow::anyhow!("PlatformIO: {e}"))?);
+        let db = Database::open(
+            io.clone(),
+            name,
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+        )
+        .map_err(|e| anyhow::anyhow!("opening {name}: {e}"))?;
+        let setup_conn = open_versioned_conn(&db, io.as_ref(), true, writer_pages)?;
+        for s in schema::SCHEMA {
+            let mut stmt = setup_conn
+                .prepare(s)
+                .map_err(|e| anyhow::anyhow!("prepare schema `{s}`: {e}"))?;
+            step_versioned_stmt(io.as_ref(), &mut stmt, [], |_| Ok(true))
+                .map_err(|e| anyhow::anyhow!("exec schema `{s}`: {e}"))?;
+        }
+        let storage = setup_conn
+            .versioned_storage()
+            .ok_or_else(|| anyhow::anyhow!("versioned storage was not attached on {name}"))?;
+        storage
+            .sync_through(storage.newest())
+            .map_err(|e| anyhow::anyhow!("sync initial schema: {e}"))?;
+        drop(setup_conn);
+
+        let reader_slots = std::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .saturating_mul(4)
+            .max(16);
+        let readers = (0..reader_slots)
+            .map(|_| ReaderSlot(Mutex::new(None)))
+            .collect();
+
+        let shard = Arc::new(Self {
+            io,
+            db,
+            storage,
+            reader_pages,
+            rev: AtomicU64::new(0),
+            work_queue: Mutex::new(WorkQueue::default()),
+            work_cv: Condvar::new(),
+            flush_queue: Mutex::new(FlushQueue::default()),
+            flush_cv: Condvar::new(),
+            readers,
+            stats: ShardStats::default(),
+            workers: Mutex::new(Vec::with_capacity(worker_count)),
+            flusher: Mutex::new(None),
+        });
+
+        let flush_shard = Arc::clone(&shard);
+        let flusher_handle = std::thread::Builder::new()
+            .name(format!("amphora-vf-{group}"))
+            .spawn(move || flusher_loop(&flush_shard))
+            .map_err(|e| anyhow::anyhow!("spawning versioned flusher: {e}"))?;
+        if let Ok(mut guard) = shard.flusher.lock() {
+            *guard = Some(flusher_handle);
+        }
+
+        let mut worker_handles = Vec::with_capacity(worker_count);
+        for w in 0..worker_count {
+            let w_shard = Arc::clone(&shard);
+            let handle = std::thread::Builder::new()
+                .name(format!("amphora-vw-{group}-{w}"))
+                .spawn(move || writer_loop(&w_shard, worker_count, writer_pages))
+                .map_err(|e| anyhow::anyhow!("spawning versioned writer {w}: {e}"))?;
+            worker_handles.push(handle);
+        }
+        if let Ok(mut guard) = shard.workers.lock() {
+            *guard = worker_handles;
+        }
+        Ok(shard)
+    }
+
+    fn submit(&self, job: WriteJob) -> anyhow::Result<()> {
+        let mut q = self
+            .work_queue
+            .lock()
+            .map_err(|_| anyhow::anyhow!("versioned work queue poisoned"))?;
+        if q.closed {
+            anyhow::bail!("versioned shard is closed");
+        }
+        q.pending.push_back(job);
+        self.work_cv.notify_one();
+        Ok(())
+    }
+
+    fn with_reader<T>(
+        &self,
+        mut f: impl FnMut(&mut ReaderConn, &dyn IO) -> Result<T, LimboError>,
+    ) -> anyhow::Result<T> {
+        let slot_idx = READER_SLOT_ID
+            .try_with(|&id| id)
+            .unwrap_or(0)
+            .checked_rem(self.readers.len())
+            .unwrap_or(0);
+        let slot = self
+            .readers
+            .get(slot_idx)
+            .ok_or_else(|| anyhow::anyhow!("missing reader slot"))?;
+        let mut guard = slot
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("versioned reader slot poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(ReaderConn::open(
+                &self.db,
+                self.io.as_ref(),
+                self.reader_pages,
+            )?);
+        }
+        loop {
+            let reader = guard
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("reader connection missing"))?;
+            match f(reader, self.io.as_ref()) {
+                Ok(v) => return Ok(v),
+                Err(ref e) if is_retryable_mvcc(e) => {
+                    if matches!(e, LimboError::SchemaUpdated | LimboError::SchemaConflict) {
+                        *guard = Some(ReaderConn::open(
+                            &self.db,
+                            self.io.as_ref(),
+                            self.reader_pages,
+                        )?);
+                    }
+                }
+                Err(e) => return Err(anyhow::Error::new(e)),
+            }
+        }
+    }
+
+    fn history(&self, session: &str, limit: usize) -> anyhow::Result<usize> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_reader(|reader, io| {
+            let mut n = 0usize;
+            let row_buf = &mut reader.row_buf;
+            step_versioned_stmt(
+                io,
+                &mut reader.events_last,
+                [t(session), Value::from_i64(limit_i64)],
+                |r| {
+                    row_buf.clear();
+                    for i in 0..schema::EVENT_COLUMNS {
+                        row_buf.push(r.get_value(i).clone());
+                    }
+                    std::hint::black_box(&*row_buf);
+                    n = n.saturating_add(1);
+                    Ok(true)
+                },
+            )?;
+            Ok(n)
+        })
+    }
+
+    fn page(&self, session: &str, limit: usize) -> anyhow::Result<Vec<String>> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_reader(|reader, io| {
+            let mut ids = Vec::new();
+            step_versioned_stmt(
+                io,
+                &mut reader.events_last,
+                [t(session), Value::from_i64(limit_i64)],
+                |r| {
+                    ids.push(r.get_value(1).to_text().unwrap_or_default().to_owned());
+                    Ok(true)
+                },
+            )?;
+            Ok(ids)
+        })
+    }
+
+    fn search(&self, word: &str, limit: usize) -> anyhow::Result<usize> {
+        let pattern = format!("%{word}%");
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_reader(|reader, io| {
+            let mut n = 0usize;
+            step_versioned_stmt(
+                io,
+                &mut reader.search,
+                [
+                    Value::from_text(pattern.clone()),
+                    Value::from_i64(limit_i64),
+                ],
+                |_| {
+                    n = n.saturating_add(1);
+                    Ok(true)
+                },
+            )?;
+            Ok(n)
+        })
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut q) = self.work_queue.lock() {
+            q.closed = true;
+            self.work_cv.notify_all();
+        }
+        let workers = self
+            .workers
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for h in workers {
+            let _ = h.join();
+        }
+        if let Ok(mut fq) = self.flush_queue.lock() {
+            fq.closed = true;
+            self.flush_cv.notify_all();
+        }
+        let flusher = self.flusher.lock().ok().and_then(|mut g| g.take());
+        if let Some(h) = flusher {
+            let _ = h.join();
+        }
+        for slot in &self.readers {
+            if let Ok(mut guard) = slot.0.lock() {
+                *guard = None;
+            }
+        }
+    }
+}
+
+impl Drop for VersionedShard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct WriterStmts {
+    conn: Arc<Connection>,
+    session_upsert: Statement,
+    event_one: Statement,
+    begin: Statement,
+    commit: Statement,
+    rollback: Statement,
+    batch_sql: Option<(usize, String)>,
+    batch_stmt: Option<(usize, Statement)>,
+}
+
+impl WriterStmts {
+    fn open(db: &Arc<Database>, io: &dyn IO, writer_pages: Option<i64>) -> anyhow::Result<Self> {
+        let conn = open_versioned_conn(db, io, true, writer_pages)?;
+        let session_upsert = conn
+            .prepare(schema::SESSION_UPSERT)
+            .map_err(|e| anyhow::anyhow!("prepare SESSION_UPSERT: {e}"))?;
+        let event_one = conn
+            .prepare(schema::EVENT_UPSERT)
+            .map_err(|e| anyhow::anyhow!("prepare EVENT_UPSERT: {e}"))?;
+        let begin = conn
+            .prepare("BEGIN")
+            .map_err(|e| anyhow::anyhow!("prepare BEGIN: {e}"))?;
+        let commit = conn
+            .prepare("COMMIT")
+            .map_err(|e| anyhow::anyhow!("prepare COMMIT: {e}"))?;
+        let rollback = conn
+            .prepare("ROLLBACK")
+            .map_err(|e| anyhow::anyhow!("prepare ROLLBACK: {e}"))?;
+        Ok(Self {
+            conn,
+            session_upsert,
+            event_one,
+            begin,
+            commit,
+            rollback,
+            batch_sql: None,
+            batch_stmt: None,
+        })
+    }
+
+    fn event_stmt(&mut self, rows: usize) -> Result<&mut Statement, LimboError> {
+        if rows <= 1 {
+            return Ok(&mut self.event_one);
+        }
+        let rebuild = !matches!(self.batch_stmt, Some((n, _)) if n == rows);
+        if rebuild {
+            let sql = event_upsert_sql(&mut self.batch_sql, rows);
+            let stmt = self.conn.prepare(sql)?;
+            self.batch_stmt = Some((rows, stmt));
+        }
+        match self.batch_stmt.as_mut() {
+            Some((_, stmt)) => Ok(stmt),
+            None => Ok(&mut self.event_one),
+        }
+    }
+
+    fn run_wave(
+        &mut self,
+        io: &dyn IO,
+        rev_counter: &AtomicU64,
+        sessions: &[String],
+        events: &[&Event],
+    ) -> Result<(), LimboError> {
+        let count_u64 = u64::try_from(sessions.len().saturating_add(events.len())).unwrap_or(1);
+        let first_rev = rev_counter.fetch_add(count_u64, Ordering::Relaxed);
+        let mut rev = i64::try_from(first_rev).unwrap_or(i64::MAX);
+
+        // Steady-state single-statement autocommit when no new sessions exist and the batch fits
+        // in one multi-row `EVENT_UPSERT` (zero BEGIN/COMMIT VDBE round-trips).
+        if sessions.is_empty() && events.len() <= schema::MAX_EVENT_UPSERT_ROWS {
+            if events.is_empty() {
+                return Ok(());
+            }
+            let stmt = self.event_stmt(events.len())?;
+            let params = events.iter().flat_map(|e| {
+                rev = rev.saturating_add(1);
+                event_params(e, rev)
+            });
+            return step_versioned_stmt(io, stmt, params, |_| Ok(true));
+        }
+
+        step_versioned_stmt(io, &mut self.begin, [], |_| Ok(true))?;
+        let res = (|| -> Result<(), LimboError> {
+            for id in sessions {
+                rev = rev.saturating_add(1);
+                let params = [
+                    t(id),
+                    Value::from_text("{}"),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::from_i64(0),
+                    Value::from_i64(0),
+                    Value::from_i64(rev),
+                ];
+                step_versioned_stmt(io, &mut self.session_upsert, params, |_| Ok(true))?;
+            }
+            for chunk in events.chunks(schema::MAX_EVENT_UPSERT_ROWS) {
+                let stmt = self.event_stmt(chunk.len())?;
+                let params = chunk.iter().flat_map(|e| {
+                    rev = rev.saturating_add(1);
+                    event_params(e, rev)
+                });
+                step_versioned_stmt(io, stmt, params, |_| Ok(true))?;
+            }
+            step_versioned_stmt(io, &mut self.commit, [], |_| Ok(true))
+        })();
+        if res.is_err() {
+            let _ = step_versioned_stmt(io, &mut self.rollback, [], |_| Ok(true));
+        }
+        res
+    }
+}
+
+fn writer_loop(shard: &Arc<VersionedShard>, worker_count: usize, writer_pages: Option<i64>) {
+    let mut stmts = match WriterStmts::open(&shard.db, shard.io.as_ref(), writer_pages) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if let Ok(mut q) = shard.work_queue.lock() {
+                while let Some(job) = q.pending.pop_front() {
+                    (job.done)(Err(anyhow::anyhow!("{msg}")));
+                }
+            }
+            return;
+        }
+    };
+
+    let mut wave: Vec<WriteJob> = Vec::new();
+    let mut wave_sessions: Vec<String> = Vec::new();
+    let mut dedup_sessions: HashSet<String> = HashSet::new();
+
+    loop {
+        wave.clear();
+        {
+            let Ok(mut q) = shard.work_queue.lock() else {
+                return;
+            };
+            while q.pending.is_empty() && !q.closed {
+                let Ok(next) = shard.work_cv.wait(q) else {
+                    return;
+                };
+                q = next;
+            }
+            let Some(first) = q.pending.pop_front() else {
+                if q.closed {
+                    return;
+                }
+                continue;
+            };
+            let mut total_events = first.events.len();
+            wave.push(first);
+            // When more concurrent writers are queued than CPU workers, coalesce an even share
+            // (`ceil(pending / workers)`) up to SQLite's `MAX_EVENT_UPSERT_ROWS` bound so all
+            // workers still execute parallel MVCC transactions without redundant single-row rounds.
+            let remaining = q.pending.len();
+            if remaining >= worker_count {
+                let target_jobs = remaining.saturating_add(1).div_ceil(worker_count);
+                while wave.len() < target_jobs {
+                    let Some(front) = q.pending.front() else {
+                        break;
+                    };
+                    if total_events.saturating_add(front.events.len())
+                        > schema::MAX_EVENT_UPSERT_ROWS
+                    {
+                        break;
+                    }
+                    if let Some(job) = q.pending.pop_front() {
+                        total_events = total_events.saturating_add(job.events.len());
+                        wave.push(job);
+                    }
+                }
+            }
+        }
+
+        wave_sessions.clear();
+        dedup_sessions.clear();
+        for job in &wave {
+            for s in &job.new_sessions {
+                if dedup_sessions.insert(s.clone()) {
+                    wave_sessions.push(s.clone());
+                }
+            }
+        }
+        let wave_event_count: usize;
+        let outcome = {
+            let mut wave_events: Vec<&Event> = Vec::new();
+            for job in &wave {
+                for e in &job.events {
+                    wave_events.push(e);
+                }
+            }
+            wave_event_count = wave_events.len();
+
+            let began = Instant::now();
+            let res = loop {
+                match stmts.run_wave(shard.io.as_ref(), &shard.rev, &wave_sessions, &wave_events) {
+                    Ok(()) => break Ok(()),
+                    Err(ref e) if is_retryable_mvcc(e) => {
+                        shard.stats.retries.fetch_add(1, Ordering::Relaxed);
+                        if matches!(e, LimboError::SchemaUpdated | LimboError::SchemaConflict)
+                            && let Ok(rebuilt) =
+                                WriterStmts::open(&shard.db, shard.io.as_ref(), writer_pages)
+                        {
+                            stmts = rebuilt;
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            let elapsed_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+            shard
+                .stats
+                .apply_us
+                .fetch_add(elapsed_us, Ordering::Relaxed);
+            shard
+                .stats
+                .slowest_apply_us
+                .fetch_max(elapsed_us, Ordering::Relaxed);
+            res
+        };
+
+        match outcome {
+            Ok(()) => {
+                let ts = shard.storage.newest();
+                let row_count = u64::try_from(wave_sessions.len().saturating_add(wave_event_count))
+                    .unwrap_or(0);
+                shard.stats.commits.fetch_add(1, Ordering::Relaxed);
+                shard.stats.rows.fetch_add(row_count, Ordering::Relaxed);
+                let Some(seen) = wave.first().map(|j| Arc::clone(&j.seen)) else {
+                    continue;
+                };
+                let dones: Vec<Done> = wave.drain(..).map(|j| j.done).collect();
+                let pending = PendingFlush {
+                    ts,
+                    new_sessions: std::mem::take(&mut wave_sessions),
+                    seen,
+                    dones,
+                };
+                if let Ok(mut fq) = shard.flush_queue.lock() {
+                    fq.pending.push(pending);
+                    shard.flush_cv.notify_one();
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                shard.stats.failed.fetch_add(1, Ordering::Relaxed);
+                for job in wave.drain(..) {
+                    (job.done)(Err(anyhow::anyhow!("{msg}")));
+                }
+            }
+        }
+    }
+}
+
+fn flusher_loop(shard: &Arc<VersionedShard>) {
+    loop {
+        let batch = {
+            let Ok(mut fq) = shard.flush_queue.lock() else {
+                return;
+            };
+            while fq.pending.is_empty() && !fq.closed {
+                let Ok(next) = shard.flush_cv.wait(fq) else {
+                    return;
+                };
+                fq = next;
+            }
+            if fq.pending.is_empty() && fq.closed {
+                return;
+            }
+            std::mem::take(&mut fq.pending)
+        };
+        let max_ts = batch.iter().fold(0u64, |m, p| m.max(p.ts));
+        let began = Instant::now();
+        let res = shard.storage.sync_through(max_ts);
+        let flush_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        shard.stats.flushes.fetch_add(1, Ordering::Relaxed);
+        shard.stats.flush_us.fetch_add(flush_us, Ordering::Relaxed);
+        shard
+            .stats
+            .slowest_flush_us
+            .fetch_max(flush_us, Ordering::Relaxed);
+
+        match res {
+            Ok(()) => {
+                for item in batch {
+                    if !item.new_sessions.is_empty()
+                        && let Ok(mut guard) = item.seen.write()
+                    {
+                        for s in item.new_sessions {
+                            guard.insert(s);
+                        }
+                    }
+                    for done in item.dones {
+                        done(Ok(()));
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                shard.stats.failed.fetch_add(1, Ordering::Relaxed);
+                for item in batch {
+                    for done in item.dones {
+                        done(Err(anyhow::anyhow!("{msg}")));
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct MultiWriterVersioned {
+    shards: Vec<Arc<VersionedShard>>,
+}
+
+impl MultiWriterVersioned {
+    fn open(dir: &Path, cfg: &AmphoraConfig) -> anyhow::Result<Self> {
+        let groups = cfg.groups.get();
+        let workers_per_shard = std::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .div_ceil(groups)
+            .max(1);
+        let mut shards = Vec::with_capacity(groups);
+        for g in 0..groups {
+            let shard = VersionedShard::open(
+                &dir.join(format!("bench-{g}.db")),
+                g,
+                workers_per_shard,
+                cfg.writer_pages,
+                cfg.reader_pages,
+            )?;
+            shards.push(shard);
+        }
+        Ok(Self { shards })
+    }
+
+    fn shard_for(&self, session: &str) -> anyhow::Result<&Arc<VersionedShard>> {
+        let idx = fnv1a_shard(session, self.shards.len());
+        self.shards
+            .get(idx)
+            .ok_or_else(|| anyhow::anyhow!("versioned shard {idx} missing"))
+    }
+
+    fn write(
+        &self,
+        new_sessions: Vec<String>,
+        events: Vec<Event>,
+        seen: Arc<RwLock<HashSet<String>>>,
+        done: Done,
+    ) -> anyhow::Result<()> {
+        if self.shards.len() == 1 {
+            let shard = self
+                .shards
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("no versioned shard"))?;
+            return shard.submit(WriteJob {
+                new_sessions,
+                events,
+                seen,
+                done,
+            });
+        }
+        let mut by_shard: Vec<(Vec<String>, Vec<Event>)> = (0..self.shards.len())
+            .map(|_| (Vec::new(), Vec::new()))
+            .collect();
+        for s in new_sessions {
+            let idx = fnv1a_shard(&s, self.shards.len());
+            if let Some((ss, _)) = by_shard.get_mut(idx) {
+                ss.push(s);
+            }
+        }
+        for e in events {
+            let idx = fnv1a_shard(&e.session, self.shards.len());
+            if let Some((_, es)) = by_shard.get_mut(idx) {
+                es.push(e);
+            }
+        }
+        let non_empty: Vec<(usize, Vec<String>, Vec<Event>)> = by_shard
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (ss, es))| !ss.is_empty() || !es.is_empty())
+            .map(|(idx, (ss, es))| (idx, ss, es))
+            .collect();
+        if non_empty.is_empty() {
+            done(Ok(()));
+            return Ok(());
+        }
+        if non_empty.len() == 1 {
+            if let Some((idx, ss, es)) = non_empty.into_iter().next()
+                && let Some(shard) = self.shards.get(idx)
+            {
+                return shard.submit(WriteJob {
+                    new_sessions: ss,
+                    events: es,
+                    seen,
+                    done,
+                });
+            }
+            return Ok(());
+        }
+        let remaining = Arc::new(AtomicUsize::new(non_empty.len()));
+        let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let final_done: Arc<Mutex<Option<Done>>> = Arc::new(Mutex::new(Some(done)));
+        for (idx, ss, es) in non_empty {
+            let shard = self
+                .shards
+                .get(idx)
+                .ok_or_else(|| anyhow::anyhow!("versioned shard {idx} missing"))?;
+            let rem = Arc::clone(&remaining);
+            let err_slot = Arc::clone(&first_err);
+            let done_slot = Arc::clone(&final_done);
+            let seen_c = Arc::clone(&seen);
+            shard.submit(WriteJob {
+                new_sessions: ss,
+                events: es,
+                seen: seen_c,
+                done: Box::new(move |r| {
+                    if let Err(e) = r
+                        && let Ok(mut g) = err_slot.lock()
+                        && g.is_none()
+                    {
+                        *g = Some(format!("{e:#}"));
+                    }
+                    if rem.fetch_sub(1, Ordering::AcqRel) == 1
+                        && let Ok(mut d) = done_slot.lock()
+                        && let Some(cb) = d.take()
+                    {
+                        let res = match err_slot.lock().ok().and_then(|mut g| g.take()) {
+                            Some(msg) => Err(anyhow::anyhow!("{msg}")),
+                            None => Ok(()),
+                        };
+                        cb(res);
+                    }
+                }),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn stats(&self) -> serde_json::Value {
+        let mut commits = 0u64;
+        let mut rows = 0u64;
+        let mut flushes = 0u64;
+        let mut flush_us = 0u64;
+        let mut apply_us = 0u64;
+        let mut retries = 0u64;
+        let mut failed = 0u64;
+        let mut checkpoints = 0u64;
+        let mut redo_flushes = 0u64;
+        let mut redo_records = 0u64;
+        let mut slowest_apply_us = 0u64;
+        let mut slowest_flush_us = 0u64;
+        for shard in &self.shards {
+            commits = commits.saturating_add(shard.stats.commits.load(Ordering::Relaxed));
+            rows = rows.saturating_add(shard.stats.rows.load(Ordering::Relaxed));
+            flushes = flushes.saturating_add(shard.stats.flushes.load(Ordering::Relaxed));
+            flush_us = flush_us.saturating_add(shard.stats.flush_us.load(Ordering::Relaxed));
+            apply_us = apply_us.saturating_add(shard.stats.apply_us.load(Ordering::Relaxed));
+            retries = retries.saturating_add(shard.stats.retries.load(Ordering::Relaxed));
+            failed = failed.saturating_add(shard.stats.failed.load(Ordering::Relaxed));
+            checkpoints = checkpoints.saturating_add(shard.storage.background_checkpoints());
+            let lc = shard.storage.log_counters();
+            redo_flushes = redo_flushes.saturating_add(lc.flushes);
+            redo_records = redo_records.saturating_add(lc.records);
+            slowest_apply_us =
+                slowest_apply_us.max(shard.stats.slowest_apply_us.load(Ordering::Relaxed));
+            slowest_flush_us =
+                slowest_flush_us.max(shard.stats.slowest_flush_us.load(Ordering::Relaxed));
+        }
+        serde_json::json!({
+            "storage": "versioned",
+            "groups": self.shards.len(),
+            "commits": commits,
+            "rows": rows,
+            "flushes": flushes,
+            "flush_ms": flush_us / 1000,
+            "apply_ms": apply_us / 1000,
+            "retries": retries,
+            "failed": failed,
+            "checkpoints": checkpoints,
+            "redo_flushes": redo_flushes,
+            "redo_records": redo_records,
+            "slowest_apply_us": slowest_apply_us,
+            "slowest_flush_us": slowest_flush_us,
+        })
+    }
+}
+
+enum Backend {
+    Row(Groups<Convo>),
+    Versioned(MultiWriterVersioned),
+}
+
 pub struct Amphora {
-    groups: Groups<Convo>,
+    backend: Backend,
     storage: AmphoraStorage,
     seen: Arc<RwLock<HashSet<String>>>,
 }
@@ -343,36 +1310,42 @@ impl Amphora {
         let dir = std::path::Path::new(dir);
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir)?;
-        let sharing = cfg.sharing;
-        let pack_log = cfg.pack_log;
-        let writer_pages = cfg.writer_pages;
-        let reader_pages = cfg.reader_pages;
-        let groups = Groups::start(
-            cfg.groups.get(),
-            cfg.store,
-            &dir.join("bench.retired"),
-            |g| {
-                let db = Db::open_sharing(&dir.join(format!("bench-{g}.db")), &sharing)?;
-                if pack_log {
-                    db.log_format(amphora::db::LogFormat::Packed)?;
-                }
-                for s in schema::SCHEMA {
-                    db.exec(s)?;
-                }
-                if let Some(p) = writer_pages {
-                    db.keep_pages(p)?;
-                }
-                Ok(Convo {
-                    db,
-                    rev: 0,
-                    reader_pages,
-                    last_batch_sql: None,
-                    event_statements: 0,
-                })
-            },
-        )?;
+        let backend = match cfg.storage {
+            AmphoraStorage::Versioned => Backend::Versioned(MultiWriterVersioned::open(dir, &cfg)?),
+            AmphoraStorage::Row => {
+                let sharing = cfg.sharing;
+                let pack_log = cfg.pack_log;
+                let writer_pages = cfg.writer_pages;
+                let reader_pages = cfg.reader_pages;
+                let groups = Groups::start(
+                    cfg.groups.get(),
+                    cfg.store,
+                    &dir.join("bench.retired"),
+                    |g| {
+                        let db = Db::open_sharing(&dir.join(format!("bench-{g}.db")), &sharing)?;
+                        if pack_log {
+                            db.log_format(amphora::db::LogFormat::Packed)?;
+                        }
+                        for s in schema::SCHEMA {
+                            db.exec(s)?;
+                        }
+                        if let Some(p) = writer_pages {
+                            db.keep_pages(p)?;
+                        }
+                        Ok(Convo {
+                            db,
+                            rev: 0,
+                            reader_pages,
+                            last_batch_sql: None,
+                            event_statements: 0,
+                        })
+                    },
+                )?;
+                Backend::Row(groups)
+            }
+        };
         Ok(Self {
-            groups,
+            backend,
             storage: cfg.storage,
             seen: Arc::new(RwLock::new(HashSet::new())),
         })
@@ -398,96 +1371,127 @@ impl Amphora {
 impl Driver for Amphora {
     fn write(&self, events: Vec<Event>, done: Done) -> anyhow::Result<()> {
         let new_sessions = self.unseen_sessions(&events)?;
-        let mut rows = Vec::with_capacity(new_sessions.len() + events.len());
-        for s in &new_sessions {
-            rows.push(Row::Session(s.clone()));
-        }
-        rows.extend(events.into_iter().map(Row::Event));
-        // Publish newly created sessions into `seen` only after the group's commit and durable
-        // flush succeed so retries and simultaneous first writers never orphan an event.
-        let seen = Arc::clone(&self.seen);
-        self.groups
-            .put_then(rows, Instant::now() + WAIT, move |answer| {
-                if answer.is_ok()
-                    && !new_sessions.is_empty()
-                    && let Ok(mut guard) = seen.write()
-                {
-                    for s in new_sessions {
-                        guard.insert(s);
-                    }
+        match &self.backend {
+            Backend::Versioned(mv) => mv.write(new_sessions, events, Arc::clone(&self.seen), done),
+            Backend::Row(groups) => {
+                let mut rows = Vec::with_capacity(new_sessions.len().saturating_add(events.len()));
+                for s in &new_sessions {
+                    rows.push(Row::Session(s.clone()));
                 }
-                done(answer.map_err(anyhow::Error::from))
-            })?;
-        Ok(())
+                rows.extend(events.into_iter().map(Row::Event));
+                // Publish newly created sessions into `seen` only after the group's commit and
+                // durable flush succeed so retries and simultaneous first writers never orphan an
+                // event.
+                let seen = Arc::clone(&self.seen);
+                groups.put_then(rows, Instant::now() + WAIT, move |answer| {
+                    if answer.is_ok()
+                        && !new_sessions.is_empty()
+                        && let Ok(mut guard) = seen.write()
+                    {
+                        for s in new_sessions {
+                            guard.insert(s);
+                        }
+                    }
+                    done(answer.map_err(anyhow::Error::from))
+                })?;
+                Ok(())
+            }
+        }
     }
 
     fn history(&self, session: &str, limit: usize) -> anyhow::Result<usize> {
-        let s: Arc<str> = Arc::from(session);
-        let w = Arc::clone(&s);
-        self.groups.read_committed(
-            session,
-            Instant::now() + WAIT,
-            move |db| page(db, &s, limit),
-            move |e| page(&mut e.db, &w, limit),
-        )
+        match &self.backend {
+            Backend::Versioned(mv) => mv.shard_for(session)?.history(session, limit),
+            Backend::Row(groups) => {
+                let s: Arc<str> = Arc::from(session);
+                let w = Arc::clone(&s);
+                groups.read_committed(
+                    session,
+                    Instant::now() + WAIT,
+                    move |db| page(db, &s, limit),
+                    move |e| page(&mut e.db, &w, limit),
+                )
+            }
+        }
     }
 
     fn page(&self, session: &str, limit: usize) -> anyhow::Result<Vec<String>> {
-        let s: Arc<str> = Arc::from(session);
-        let w = Arc::clone(&s);
-        self.groups.read_committed(
-            session,
-            Instant::now() + WAIT,
-            move |db| page_ids(db, &s, limit),
-            move |e| page_ids(&mut e.db, &w, limit),
-        )
+        match &self.backend {
+            Backend::Versioned(mv) => mv.shard_for(session)?.page(session, limit),
+            Backend::Row(groups) => {
+                let s: Arc<str> = Arc::from(session);
+                let w = Arc::clone(&s);
+                groups.read_committed(
+                    session,
+                    Instant::now() + WAIT,
+                    move |db| page_ids(db, &s, limit),
+                    move |e| page_ids(&mut e.db, &w, limit),
+                )
+            }
+        }
     }
 
     fn search(&self, word: &str, limit: usize) -> anyhow::Result<usize> {
-        let s: Arc<str> = Arc::from(word);
-        let w = Arc::clone(&s);
-        let each = self.groups.read_each(
-            Instant::now() + WAIT,
-            true,
-            move |db| search_on(db, &s, limit),
-            move |e| search_on(&mut e.db, &w, limit),
-        )?;
-        Ok(each.into_iter().sum::<usize>().min(limit))
+        match &self.backend {
+            Backend::Versioned(mv) => {
+                let mut total = 0usize;
+                for shard in &mv.shards {
+                    total = total.saturating_add(shard.search(word, limit)?);
+                }
+                Ok(total.min(limit))
+            }
+            Backend::Row(groups) => {
+                let s: Arc<str> = Arc::from(word);
+                let w = Arc::clone(&s);
+                let each = groups.read_each(
+                    Instant::now() + WAIT,
+                    true,
+                    move |db| search_on(db, &s, limit),
+                    move |e| search_on(&mut e.db, &w, limit),
+                )?;
+                Ok(each.into_iter().sum::<usize>().min(limit))
+            }
+        }
     }
 
     fn stats(&self) -> serde_json::Value {
-        let mut all = amphora::meter::Counters::default();
-        let mut longest = vec![0u64; 5];
-        for c in self.groups.counters() {
-            all.commits += c.commits;
-            all.rows += c.rows;
-            all.busy_ms = all.busy_ms.max(c.busy_ms);
-            all.apply_ms += c.apply_ms;
-            all.flushes += c.flushes;
-            all.flush_ms += c.flush_ms;
-            all.dropped += c.dropped;
-            all.failed += c.failed;
-            all.timeouts += c.timeouts;
-            all.checkpoints += c.checkpoints;
-            all.checkpoint_ms += c.checkpoint_ms;
-            all.restarts += c.restarts;
-            all.restart_wait_ms += c.restart_wait_ms;
-            all.restart_ms += c.restart_ms;
-            for (l, x) in longest.iter_mut().zip(&c.longest_us) {
-                *l = (*l).max(*x);
+        match &self.backend {
+            Backend::Versioned(mv) => mv.stats(),
+            Backend::Row(groups) => {
+                let mut all = amphora::meter::Counters::default();
+                let mut longest = vec![0u64; 5];
+                for c in groups.counters() {
+                    all.commits += c.commits;
+                    all.rows += c.rows;
+                    all.busy_ms = all.busy_ms.max(c.busy_ms);
+                    all.apply_ms += c.apply_ms;
+                    all.flushes += c.flushes;
+                    all.flush_ms += c.flush_ms;
+                    all.dropped += c.dropped;
+                    all.failed += c.failed;
+                    all.timeouts += c.timeouts;
+                    all.checkpoints += c.checkpoints;
+                    all.checkpoint_ms += c.checkpoint_ms;
+                    all.restarts += c.restarts;
+                    all.restart_wait_ms += c.restart_wait_ms;
+                    all.restart_ms += c.restart_ms;
+                    for (l, x) in longest.iter_mut().zip(&c.longest_us) {
+                        *l = (*l).max(*x);
+                    }
+                }
+                let c = all;
+                serde_json::json!({
+                    "storage": self.storage.as_str(),
+                    "groups": groups.len(),
+                    "commits": c.commits, "rows": c.rows, "busy_ms": c.busy_ms, "apply_ms": c.apply_ms,
+                    "flushes": c.flushes, "flush_ms": c.flush_ms, "dropped": c.dropped, "failed": c.failed, "timeouts": c.timeouts,
+                    "checkpoints": c.checkpoints, "checkpoint_ms": c.checkpoint_ms, "restarts": c.restarts, "restart_wait_ms": c.restart_wait_ms,
+                    "restart_ms": c.restart_ms, "longest_us": longest,
+                    "slowest_commit_stmt_us": SLOWEST.1.load(Ordering::Relaxed),
+                    "slowest_apply_us": SLOWEST.2.load(Ordering::Relaxed),
+                })
             }
         }
-        let c = all;
-        serde_json::json!({
-            "storage": self.storage.as_str(),
-            "groups": self.groups.len(),
-            "commits": c.commits, "rows": c.rows, "busy_ms": c.busy_ms, "apply_ms": c.apply_ms,
-            "flushes": c.flushes, "flush_ms": c.flush_ms, "dropped": c.dropped, "failed": c.failed, "timeouts": c.timeouts,
-            "checkpoints": c.checkpoints, "checkpoint_ms": c.checkpoint_ms, "restarts": c.restarts, "restart_wait_ms": c.restart_wait_ms,
-            "restart_ms": c.restart_ms, "longest_us": longest,
-            "slowest_commit_stmt_us": SLOWEST.1.load(Ordering::Relaxed),
-            "slowest_apply_us": SLOWEST.2.load(Ordering::Relaxed),
-        })
     }
 }
 
@@ -671,5 +1675,81 @@ mod tests {
 
         // Only after durable commit does `s-new` become cached as seen.
         assert!(amphora.unseen_sessions(&evs).unwrap().is_empty());
+    }
+
+    /// P0-3: Multi-writer versioned K0 driver commits concurrently across 16 writers while 4
+    /// readers run `history()` + `page()` simultaneously with zero errors, zero lost writes,
+    /// durable redo group-commit flushes, and exact newest-first page ordering.
+    #[test]
+    fn p0_versioned_multi_writer_concurrent_commits_and_reads_zero_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AmphoraConfig {
+            groups: NonZeroUsize::MIN,
+            storage: AmphoraStorage::Versioned,
+            store: Config::default(),
+            pack_log: false,
+            writer_pages: None,
+            reader_pages: None,
+            sharing: amphora::db::Sharing::Off,
+        };
+        let driver = Arc::new(
+            Amphora::open_with_config(dir.path().join("mv").to_str().unwrap(), cfg).unwrap(),
+        );
+        let writers = 16usize;
+        let per_writer = 8usize;
+        let stop_readers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut reader_handles = Vec::new();
+        for r in 0..4usize {
+            let d = Arc::clone(&driver);
+            let stop = Arc::clone(&stop_readers);
+            reader_handles.push(std::thread::spawn(move || {
+                let mut reads = 0usize;
+                let session = format!("s-mw-{}", r % writers);
+                while !stop.load(Ordering::Acquire) {
+                    let count = d.history(&session, 50).unwrap();
+                    assert!(count <= per_writer);
+                    reads = reads.saturating_add(1);
+                }
+                reads
+            }));
+        }
+
+        let mut writer_handles = Vec::new();
+        for w in 0..writers {
+            let d = Arc::clone(&driver);
+            writer_handles.push(std::thread::spawn(move || {
+                let session = format!("s-mw-{w}");
+                for seq in 0..per_writer {
+                    let ev = mk_event(&session, &format!("e-{w}-{seq}"), seq as u64);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    d.write(vec![ev], Box::new(move |res| drop(tx.send(res))))
+                        .unwrap();
+                    rx.recv().unwrap().unwrap();
+                }
+            }));
+        }
+        for h in writer_handles {
+            h.join().unwrap();
+        }
+        stop_readers.store(true, Ordering::Release);
+        for h in reader_handles {
+            let _ = h.join().unwrap();
+        }
+
+        for w in 0..writers {
+            let session = format!("s-mw-{w}");
+            assert_eq!(driver.history(&session, 50).unwrap(), per_writer);
+            let ids = driver.page(&session, 50).unwrap();
+            let expected: Vec<String> = (0..per_writer)
+                .rev()
+                .map(|seq| format!("e-{w}-{seq}"))
+                .collect();
+            assert_eq!(ids, expected, "session {session} lost or misordered events");
+        }
+        let stats = driver.stats();
+        assert_eq!(stats["storage"], "versioned");
+        assert_eq!(stats["failed"], 0);
+        assert!(stats["flushes"].as_u64().unwrap() >= 1);
     }
 }

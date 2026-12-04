@@ -25,12 +25,12 @@ use super::txn_arena::HeaderMetadata;
 use super::version::{Rules, Savepoint, Ts, TxnScratch, UnwrittenRefusal, Validation};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::sync::{Arc, Mutex, OnceLock};
+use crate::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::types::{IndexInfo, KeyInfo};
 use crate::{Pager, Result};
 use amphora_engine_parser::ast::{NullsOrder, SortOrder};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 /// The environment variable that turns the switch on for every connection: `versioned`.
 pub const ENV: &str = "AMPHORA_STORAGE";
@@ -64,7 +64,7 @@ const TREES: usize = 2;
 /// tree's own comparison, which share it.
 pub struct Storage {
     db: Arc<VDatabase>,
-    orders: Mutex<HashMap<u64, Arc<OnceLock<KeyOrder>>>>,
+    orders: RwLock<FxHashMap<u64, Arc<OnceLock<KeyOrder>>>>,
     /// The SQL tables' column copies (G11 step 5, CS.5; [`super::columns_sql`]).
     pub(crate) copies: super::columns_sql::Copies,
     /// A test's pause of a skipping build ([`Switch::pause_next_build`]): the table's root page,
@@ -79,6 +79,12 @@ pub struct Storage {
     /// ([`Switch::tell_next_publish_wait`]).
     #[cfg(test)]
     publish_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        self.db.stop_background_checkpoint();
+    }
 }
 
 #[cfg(test)]
@@ -109,7 +115,8 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         Arc::new(Files::open(&dir, lanes)?)
     };
     // The index trees' orders the storage recorded, decoded once each as recovery reads them.
-    let recovered: Mutex<HashMap<u64, Arc<OnceLock<KeyOrder>>>> = Mutex::new(HashMap::new());
+    let recovered: Mutex<FxHashMap<u64, Arc<OnceLock<KeyOrder>>>> =
+        Mutex::new(FxHashMap::default());
     let db = Arc::new(VDatabase::open_in(
         disk,
         Room::Shared(source.clone()),
@@ -131,9 +138,11 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
     // Online demand-driven redo lane adaptation: starts at `active_lanes = 1` with zero open-time
     // probes (`docs/design/engine.md §16.2`).
     db.enable_adaptive_lanes();
+    // Move due checkpoints off the committing writer thread onto an event-driven worker.
+    db.enable_background_checkpoint();
     Ok(Arc::new(Storage {
         db,
-        orders: Mutex::new(recovered.into_inner()),
+        orders: RwLock::new(recovered.into_inner()),
         // The copies' queues, decoded blocks and blocks take from the same source as they grow,
         // as the pages and row versions do: no share is set aside for them.
         copies: super::columns_sql::Copies::new(source),
@@ -198,6 +207,28 @@ impl Storage {
     /// Snapshot of online redo lane-adaptation state and counters.
     pub fn adaptation_stats(&self) -> super::redo::AdaptationStats {
         self.db.adaptation_stats()
+    }
+
+    /// Redo log flushes and flushed record counts so far.
+    pub fn log_counters(&self) -> super::redo::Counters {
+        self.db.log_counters()
+    }
+
+    /// Newest published commit timestamp.
+    pub fn newest(&self) -> Ts {
+        self.db.newest()
+    }
+
+    /// Makes every commit through `ts` durable across all dirty redo lanes and advances the
+    /// durable snapshot watermark.
+    pub fn sync_through(&self, ts: Ts) -> Result<()> {
+        self.db.sync_through(ts)
+    }
+
+    /// Number of background checkpoints completed on this storage.
+    #[must_use]
+    pub fn background_checkpoints(&self) -> u64 {
+        self.db.background_checkpoints()
     }
 
     /// Current committed atomic database header metadata (`Op::Header`: `schema_cookie`,
@@ -449,35 +480,50 @@ impl Level {
     }
 }
 
+/// Per-connection mutable transaction, DDL, savepoint, and cached index-order state consolidated
+/// under one uncontended lock (`data-structures-first`), avoiding 8+ mutex acquisitions and
+/// per-transaction `Arc<Mutex<...>>` allocations on every autocommit statement.
+#[derive(Default)]
+struct SwitchState {
+    txn: Option<SharedTxn>,
+    /// Recycled empty `SharedTxn` shell (`Arc::strong_count == 1`) reused across consecutive
+    /// transactions with zero heap allocation.
+    spare_txn: Option<SharedTxn>,
+    statements: Vec<(Savepoint, Mark)>,
+    made: Vec<u64>,
+    dropped: Vec<u64>,
+    undone: Vec<u64>,
+    named: Vec<(String, Savepoint, Mark)>,
+    failed: Option<LimboError>,
+    level: Option<Level>,
+    header_at: Option<Ts>,
+    /// Connection-local cache of resolved index tree orders (`tree_id -> KeyOrder`). Tree IDs are
+    /// monotonic and never reused after drop, so resolved entries avoid the shared `Storage::orders`
+    /// lock on every steady-state cursor open.
+    local_orders: FxHashMap<u64, KeyOrder>,
+}
+
+impl SwitchState {
+    fn mark(&self) -> Mark {
+        Mark {
+            made: self.made.len(),
+            dropped: self.dropped.len(),
+        }
+    }
+
+    fn undo_to(&mut self, mark: Mark) {
+        let from = mark.made.min(self.made.len());
+        self.undone.extend(self.made.drain(from..));
+        self.dropped.truncate(mark.dropped);
+    }
+}
+
 /// One connection's side of the switch: the storage, and the transaction its cursors share.
 pub struct Switch {
     storage: Arc<Storage>,
     db: Arc<VDatabase>,
-    txn: Mutex<Option<SharedTxn>>,
-    /// The savepoints of the write statements under way in the transaction, newest last: one a
-    /// statement, so bounded by the statements nested in one another.
-    statements: Mutex<Vec<(Savepoint, Mark)>>,
-    /// Trees the transaction made, dropped if it rolls back, and trees it dropped, dropped once it
-    /// commits (making and dropping a tree is durable alone, decision 12): one a DDL statement.
-    made: Mutex<Vec<u64>>,
-    dropped: Mutex<Vec<u64>>,
-    /// Trees made by a statement or savepoint since rolled back: no schema row names them, so
-    /// they are dropped as the transaction ends, however it ends (G7 step 2: no orphan trees).
-    undone: Mutex<Vec<u64>>,
-    /// SQL's named savepoints (`SAVEPOINT name`), oldest first, beside the connection's frames.
-    named: Mutex<Vec<(String, Savepoint, Mark)>>,
+    state: Mutex<SwitchState>,
     d: Mutex<Descender>,
-    /// A rollback that failed where nothing could return its error (the pager's
-    /// `rollback_tx`, ending an aborted statement): the next transaction begun on this
-    /// connection is refused with it, once (G7 step 2, `AC-NS.2.1`: not only logged).
-    failed: Mutex<Option<LimboError>>,
-    /// The isolation of the transactions the connection begins ([`Switch::isolate`]), none to keep the
-    /// database's.
-    level: Mutex<Option<Level>>,
-    /// The storage's newest commit as the connection's pager last began a read
-    /// ([`Switch::pager_read_begins`], lane g7s2-19, `AC-NS.2.1`): the schema checks of the
-    /// transaction begun in that read are as old as it.
-    header_at: Mutex<Option<Ts>>,
     /// Warmed per-connection transaction scratch bundle (`TxnArena` + `CreditLease`) recycled
     /// across consecutive transactions to eliminate steady-state slab/lease reallocations.
     scratch: Mutex<Option<TxnScratch>>,
@@ -488,6 +534,10 @@ pub struct Switch {
     /// Highest commit timestamp made here while `durable` was false (`0` = owes nothing): what
     /// [`Switch::sync`] ensures is durable on `DETACH`, `close()`, or `Drop`.
     owes: AtomicU64,
+    /// Published timestamp observed by [`Switch::await_published`] when a pager schema cookie
+    /// changed (`0` = no pending schema reparse). Forces the next transaction to snapshot at
+    /// `visible` so `sqlite_schema` matches the newly read cookie even before `redo.sync` finishes.
+    reparse_at: AtomicU64,
 }
 
 /// How many trees the transaction had made and dropped when a savepoint was taken: rolling back
@@ -499,42 +549,16 @@ struct Mark {
 }
 
 impl Switch {
-    /// Where the transaction's DDL stands now.
-    fn mark(&self) -> Mark {
-        Mark {
-            made: self.made.lock().len(),
-            dropped: self.dropped.lock().len(),
-        }
-    }
-
-    /// Undoes the DDL after `mark`: the trees made since are kept to drop as the transaction ends
-    /// (a tree its rows were written to can't be dropped while the transaction is open), and the
-    /// drops asked since are forgotten, so a commit keeps those trees.
-    fn undo_to(&self, mark: Mark) {
-        let mut made = self.made.lock();
-        let from = mark.made.min(made.len());
-        let gone: Vec<u64> = made.drain(from..).collect();
-        self.undone.lock().extend(gone);
-        self.dropped.lock().truncate(mark.dropped);
-    }
-
     pub fn new(storage: Arc<Storage>) -> Self {
         Self {
             db: storage.db.clone(),
             storage,
-            txn: Mutex::new(None),
-            statements: Mutex::new(Vec::new()),
-            made: Mutex::new(Vec::new()),
-            dropped: Mutex::new(Vec::new()),
-            undone: Mutex::new(Vec::new()),
-            named: Mutex::new(Vec::new()),
+            state: Mutex::new(SwitchState::default()),
             d: Mutex::new(Descender::new()),
-            failed: Mutex::new(None),
-            level: Mutex::new(None),
-            header_at: Mutex::new(None),
             scratch: Mutex::new(None),
             durable: AtomicBool::new(true),
             owes: AtomicU64::new(0),
+            reparse_at: AtomicU64::new(0),
         }
     }
 
@@ -603,21 +627,36 @@ impl Switch {
     /// The level of the transactions this connection begins from now on, and of no transaction open
     /// (docs/design/postgres.md section 8).
     pub(crate) fn isolate(&self, level: Level) {
-        *self.level.lock() = Some(level);
+        self.state.lock().level = Some(level);
     }
 
-    /// A READ COMMITTED transaction's next statement's snapshot: every commit published now; any
-    /// other level keeps its own (docs/design/postgres.md section 8).
+    /// A READ COMMITTED transaction's next statement's snapshot: every durable commit published
+    /// now (or latest `visible` when `synchronous = OFF` or this connection owes unsynced writes);
+    /// any other level keeps its own (docs/design/postgres.md section 8).
     pub(crate) fn renew(&self) -> Result<()> {
-        if !self.level.lock().is_some_and(Level::statement_snapshots) {
-            return Ok(());
-        }
-        let Some(shared) = self.txn.lock().clone() else {
-            return Ok(());
+        let shared = {
+            let state = self.state.lock();
+            if !state.level.is_some_and(Level::statement_snapshots) {
+                return Ok(());
+            }
+            match state.txn.as_ref() {
+                Some(t) => t.clone(),
+                None => return Ok(()),
+            }
         };
+        let durable = self.durable.load(Ordering::Acquire);
+        let durable_ts = self.db.durable_published();
+        let reparse = if self.reparse_at.load(Ordering::Relaxed) != 0 {
+            self.reparse_at.swap(0, Ordering::AcqRel)
+        } else {
+            0
+        };
+        let needs_latest =
+            !durable || self.owes.load(Ordering::Acquire) > durable_ts || reparse > durable_ts;
         let mut guard = shared.lock();
         match guard.as_mut() {
-            Some(txn) => self.db.v.clock.renew(txn),
+            Some(txn) if needs_latest => self.db.v.clock.renew(txn),
+            Some(txn) => self.db.v.clock.renew_durable(txn),
             None => Ok(()),
         }
     }
@@ -625,7 +664,7 @@ impl Switch {
     /// The connection's open transaction is validated by the database's validation from here on
     /// ([`super::version::Txn::validate_fully`]).
     pub(crate) fn validate_fully(&self) {
-        let Some(shared) = self.txn.lock().clone() else {
+        let Some(shared) = self.state.lock().txn.clone() else {
             return;
         };
         let mut guard = shared.lock();
@@ -637,13 +676,17 @@ impl Switch {
     /// Whether the connection's transactions wait for a row another holds: an UPDATE of it then takes
     /// each row before it changes it ([`super::version::VTree::lock`]).
     pub(crate) fn locks_rows(&self) -> bool {
-        self.level.lock().is_some_and(|level| level.rules().waits)
+        self.state
+            .lock()
+            .level
+            .is_some_and(|level| level.rules().waits)
     }
 
     /// The connection's open transaction, as the waits name it.
     pub(crate) fn txn_id(&self) -> Option<u64> {
-        self.txn
+        self.state
             .lock()
+            .txn
             .as_ref()
             .and_then(|shared| shared.lock().as_ref().map(|txn| txn.id))
     }
@@ -678,7 +721,7 @@ impl Switch {
     /// unseen and its timestamp inside the limit. Kept until the next read begins: an older limit
     /// only refuses more.
     pub fn pager_read_begins(&self) {
-        *self.header_at.lock() = Some(self.db.v.clock.published());
+        self.state.lock().header_at = Some(self.db.v.clock.published());
     }
 
     /// Returns once every commit whose pager part a read of the header may have seen is
@@ -691,7 +734,8 @@ impl Switch {
     pub fn await_published(&self) {
         #[cfg(test)]
         self.told_publish_wait();
-        self.db.v.clock.at_publish(|_| ());
+        let published = self.db.v.clock.at_publish(|ts| ts);
+        self.reparse_at.fetch_max(published, Ordering::Release);
     }
 
     /// A test's pause of the next commit with the pager's part ([`Switch::commit_with`]), once
@@ -751,7 +795,7 @@ impl Switch {
     /// Keeps a rollback's failure that no caller could be given: the connection's next
     /// transaction is refused with it. A later failure kept before one is seen replaces it.
     pub(crate) fn rollback_failed(&self, error: LimboError) {
-        *self.failed.lock() = Some(error);
+        self.state.lock().failed = Some(error);
     }
 
     /// The storage the connection shares.
@@ -761,8 +805,9 @@ impl Switch {
 
     /// Whether the connection's open transaction has changed a row.
     pub(crate) fn wrote(&self) -> bool {
-        self.txn
+        self.state
             .lock()
+            .txn
             .as_ref()
             .is_some_and(|t| t.lock().as_ref().is_some_and(|t| t.wrote()))
     }
@@ -773,7 +818,7 @@ impl Switch {
     /// statements read the same snapshot; in autocommit none (the statement reads at a snapshot
     /// of its own).
     pub(crate) fn reading(&self, autocommit: bool) -> Result<Option<SharedTxn>> {
-        let open = self.txn.lock().clone();
+        let open = self.state.lock().txn.clone();
         match open {
             Some(txn) => Ok(Some(txn)),
             None if autocommit => Ok(None),
@@ -787,8 +832,9 @@ impl Switch {
     pub(crate) fn skipping_positions(&self) -> (super::version::Ts, super::version::Ts) {
         let newest = self.db.newest();
         let start = self
-            .txn
+            .state
             .lock()
+            .txn
             .as_ref()
             .and_then(|shared| shared.lock().as_ref().map(|txn| txn.start));
         (start.unwrap_or(newest), newest)
@@ -802,7 +848,7 @@ impl Switch {
     /// commit is published, so one that ended between is seen by its commit.
     pub(crate) fn skipping_build_missed(&self, root_page: i64) -> Result<Option<&'static str>> {
         let tree = tree_of(root_page)?;
-        let (start, own) = match self.txn.lock().as_ref() {
+        let (start, own) = match self.state.lock().txn.as_ref() {
             Some(shared) => match shared.lock().as_ref() {
                 Some(txn) => (Some(txn.start), txn.wrote_tree(tree)),
                 None => (None, false),
@@ -907,13 +953,13 @@ impl Switch {
         Ok(self.db.v.clock.waiting_on(tree_of(root_page)?))
     }
 
-    /// The connection's transaction, begun if none is open.
-    fn txn(&self) -> Result<SharedTxn> {
-        let mut slot = self.txn.lock();
-        if let Some(txn) = slot.as_ref() {
+    /// The connection's transaction, begun if none is open (reusing a spare `SharedTxn` shell
+    /// when available to avoid per-statement `Arc<Mutex<_>>` heap allocations).
+    fn txn_locked(&self, state: &mut SwitchState) -> Result<SharedTxn> {
+        if let Some(txn) = state.txn.as_ref() {
             return Ok(txn.clone());
         }
-        if let Some(error) = self.failed.lock().take() {
+        if let Some(error) = state.failed.take() {
             return Err(error);
         }
         let scratch = self
@@ -921,18 +967,42 @@ impl Switch {
             .lock()
             .take()
             .unwrap_or_else(|| TxnScratch::new(self.db.v.clock.budget()));
-        let mut began = self.db.begin_with_scratch(scratch)?;
-        if let Some(level) = *self.level.lock() {
+        let durable = self.durable.load(Ordering::Acquire);
+        let durable_ts = self.db.durable_published();
+        let reparse = if self.reparse_at.load(Ordering::Relaxed) != 0 {
+            self.reparse_at.swap(0, Ordering::AcqRel)
+        } else {
+            0
+        };
+        let needs_latest =
+            !durable || self.owes.load(Ordering::Acquire) > durable_ts || reparse > durable_ts;
+        let mut began = if needs_latest {
+            self.db.begin_with_scratch(scratch)?
+        } else {
+            self.db.begin_durable_with_scratch(scratch)?
+        };
+        if let Some(level) = state.level {
             began.isolate(level.rules());
         }
         // Its statements' schema checks are as old as the pager's read they ran in (lane
         // g7s2-19, `AC-NS.2.1`).
-        if let Some(at) = *self.header_at.lock() {
+        if let Some(at) = state.header_at {
             began.schema_seen_by(at);
         }
-        let txn = Arc::new(Mutex::new(Some(began)));
-        *slot = Some(txn.clone());
+        let txn = match state.spare_txn.take() {
+            Some(spare) if Arc::strong_count(&spare) == 1 => {
+                *spare.lock() = Some(began);
+                spare
+            }
+            _ => Arc::new(Mutex::new(Some(began))),
+        };
+        state.txn = Some(txn.clone());
         Ok(txn)
+    }
+
+    fn txn(&self) -> Result<SharedTxn> {
+        let mut state = self.state.lock();
+        self.txn_locked(&mut state)
     }
 
     /// A cursor on the tree at `root_page`, in the connection's transaction: keyed by rowid, or by
@@ -944,32 +1014,40 @@ impl Switch {
         pager: Arc<Pager>,
     ) -> Result<VersionedCursor> {
         let tree = tree_of(root_page)?;
-        let order = match index {
-            Some(info) => {
-                let slot = self.storage.orders.lock().get(&tree).cloned();
-                match slot {
-                    Some(slot) => match slot.get() {
-                        Some(order) => order.clone(),
-                        None => {
-                            // The tree's first cursor: its order recorded, durable, before a row
-                            // of it is written, then kept.
-                            self.db
-                                .order_tree(&mut self.d.lock(), tree, encode_order(&info)?)?;
-                            slot.get_or_init(|| KeyOrder::index(info)).clone()
-                        }
-                    },
-                    None => KeyOrder::index(info),
+        let (order, txn) = {
+            let mut state = self.state.lock();
+            let order = match index {
+                Some(info) => {
+                    if let Some(cached) = state.local_orders.get(&tree) {
+                        cached.clone()
+                    } else {
+                        let slot = self.storage.orders.read().get(&tree).cloned();
+                        let resolved = match slot {
+                            Some(slot) => match slot.get() {
+                                Some(order) => order.clone(),
+                                None => {
+                                    // The tree's first cursor: its order recorded, durable, before
+                                    // a row of it is written, then kept.
+                                    self.db.order_tree(
+                                        &mut self.d.lock(),
+                                        tree,
+                                        encode_order(&info)?,
+                                    )?;
+                                    slot.get_or_init(|| KeyOrder::index(info)).clone()
+                                }
+                            },
+                            None => KeyOrder::index(info),
+                        };
+                        state.local_orders.insert(tree, resolved.clone());
+                        resolved
+                    }
                 }
-            }
-            None => KeyOrder::rowid(),
+                None => KeyOrder::rowid(),
+            };
+            let txn = self.txn_locked(&mut state)?;
+            (order, txn)
         };
-        VersionedCursor::new(
-            self.db.clone(),
-            tree,
-            order,
-            Access::Write(self.txn()?),
-            pager,
-        )
+        VersionedCursor::new(self.db.clone(), tree, order, Access::Write(txn), pager)
     }
 
     /// Makes a tree: a table's, keyed by rowid, or an index's (or a WITHOUT ROWID table's), keyed
@@ -980,27 +1058,31 @@ impl Switch {
             self.db.make_tree(&mut d, KeyOrder::rowid().comparator())?
         } else {
             let slot = Arc::new(OnceLock::new());
-            let mut orders = self.storage.orders.lock();
+            let mut orders = self.storage.orders.write();
             let id = self.db.make_tree(&mut d, late(slot.clone()))?;
             orders.insert(id, slot);
             id
         };
-        self.made.lock().push(id);
+        self.state.lock().made.push(id);
         i64::try_from(id).map_err(|_| LimboError::IntegerOverflow)
     }
 
     /// Drops the tree at `root_page` (DROP TABLE, DROP INDEX) once the transaction commits, so a
     /// rollback keeps it.
     pub fn drop_tree(&self, root_page: i64) -> Result<()> {
-        self.dropped.lock().push(tree_of(root_page)?);
+        self.state.lock().dropped.push(tree_of(root_page)?);
         Ok(())
     }
 
     /// Drops `trees` now, each durable before the next.
     fn drop_now(&self, trees: Vec<u64>) -> Result<()> {
+        if trees.is_empty() {
+            return Ok(());
+        }
         for tree in trees {
             self.db.drop_tree(&mut self.d.lock(), tree)?;
-            self.storage.orders.lock().remove(&tree);
+            self.storage.orders.write().remove(&tree);
+            self.state.lock().local_orders.remove(&tree);
             self.storage.copies.forget(&self.db, tree);
         }
         Ok(())
@@ -1018,7 +1100,7 @@ impl Switch {
         let checked = (|| -> Result<()> {
             for &root in roots {
                 let tree = tree_of(root)?;
-                let slot = self.storage.orders.lock().get(&tree).cloned();
+                let slot = self.storage.orders.read().get(&tree).cloned();
                 let order = match slot.as_ref().and_then(|s| s.get()) {
                     Some(order) => order.clone(),
                     None => KeyOrder::rowid(),
@@ -1068,7 +1150,7 @@ impl Switch {
     /// Removes every row of the tree at `root_page` in the connection's transaction: how many.
     pub fn clear(&self, root_page: i64, pager: Arc<Pager>) -> Result<u64> {
         let tree = tree_of(root_page)?;
-        let slot = self.storage.orders.lock().get(&tree).cloned();
+        let slot = self.storage.orders.read().get(&tree).cloned();
         let order = match slot.as_ref().and_then(|s| s.get()) {
             Some(order) => order.clone(),
             // A table's tree, or an index's no cursor has opened: empty.
@@ -1087,56 +1169,58 @@ impl Switch {
     /// Opens a savepoint for a write statement in an explicit transaction (SQLite's statement
     /// journal), so the statement can be undone alone (`AC-NS.2.3`'s savepoints).
     pub fn begin_statement(&self) -> Result<()> {
-        let shared = self.txn()?;
+        let mut state = self.state.lock();
+        let shared = self.txn_locked(&mut state)?;
         let sp = shared
             .lock()
             .as_ref()
             .ok_or_else(|| LimboError::TxError("versioned storage: no transaction".into()))?
             .savepoint();
-        let mark = self.mark();
-        self.statements.lock().push((sp, mark));
+        let mark = state.mark();
+        state.statements.push((sp, mark));
         Ok(())
     }
 
     /// Opens SQL's savepoint `name` (`SAVEPOINT name`) in the connection's transaction.
     pub fn push_named(&self, name: &str) -> Result<()> {
-        let shared = self.txn()?;
+        let mut state = self.state.lock();
+        let shared = self.txn_locked(&mut state)?;
         let sp = shared
             .lock()
             .as_ref()
             .ok_or_else(|| LimboError::TxError("versioned storage: no transaction".into()))?
             .savepoint();
-        let mark = self.mark();
-        self.named.lock().push((name.to_string(), sp, mark));
+        let mark = state.mark();
+        state.named.push((name.to_string(), sp, mark));
         Ok(())
     }
 
     /// Releases the newest savepoint `name` and those opened after it (`RELEASE name`).
     pub fn release_named(&self, name: &str) {
-        let mut named = self.named.lock();
-        if let Some(i) = named.iter().rposition(|(n, _, _)| n == name) {
-            named.truncate(i);
+        let mut state = self.state.lock();
+        if let Some(i) = state.named.iter().rposition(|(n, _, _)| n == name) {
+            state.named.truncate(i);
         }
     }
 
     /// Rolls the transaction back to the newest savepoint `name` (`ROLLBACK TO name`), which
     /// stays open; those opened after it end.
     pub fn rollback_named(&self, name: &str) -> Result<()> {
-        let sp = {
-            let mut named = self.named.lock();
-            let Some(i) = named.iter().rposition(|(n, _, _)| n == name) else {
+        let (sp, shared) = {
+            let mut state = self.state.lock();
+            let Some(i) = state.named.iter().rposition(|(n, _, _)| n == name) else {
                 return Ok(());
             };
-            named.truncate(i.checked_add(1).ok_or(LimboError::IntegerOverflow)?);
-            match named.get(i) {
-                Some((_, sp, mark)) => {
-                    self.undo_to(*mark);
-                    *sp
-                }
-                None => return Ok(()),
-            }
+            state
+                .named
+                .truncate(i.checked_add(1).ok_or(LimboError::IntegerOverflow)?);
+            let Some((_, sp, mark)) = state.named.get(i).map(|(_, sp, m)| ((), *sp, *m)) else {
+                return Ok(());
+            };
+            state.undo_to(mark);
+            (sp, state.txn.clone())
         };
-        let Some(shared) = self.txn.lock().clone() else {
+        let Some(shared) = shared else {
             return Ok(());
         };
         let mut guard = shared.lock();
@@ -1149,14 +1233,18 @@ impl Switch {
     /// Ends the newest statement's savepoint: kept, or rolled back to (its changes undone, the
     /// transaction's earlier ones kept).
     pub fn end_statement(&self, rollback: bool) -> Result<()> {
-        let Some((sp, mark)) = self.statements.lock().pop() else {
-            return Ok(());
+        let (sp, shared) = {
+            let mut state = self.state.lock();
+            let Some((sp, mark)) = state.statements.pop() else {
+                return Ok(());
+            };
+            if !rollback {
+                return Ok(());
+            }
+            state.undo_to(mark);
+            (sp, state.txn.clone())
         };
-        if !rollback {
-            return Ok(());
-        }
-        self.undo_to(mark);
-        let Some(shared) = self.txn.lock().clone() else {
+        let Some(shared) = shared else {
             return Ok(());
         };
         let mut guard = shared.lock();
@@ -1199,18 +1287,30 @@ impl Switch {
     /// durable before it returns, as a commit is, unless [`Switch::set_durable`] made it not.
     fn end(&self, rollback: bool, with: Option<impl FnOnce() -> Result<()>>) -> Result<()> {
         let durable = self.durable.load(Ordering::Acquire);
-        self.statements.lock().clear();
-        self.named.lock().clear();
-        let made = std::mem::take(&mut *self.made.lock());
-        let dropped = std::mem::take(&mut *self.dropped.lock());
-        let mut gone = std::mem::take(&mut *self.undone.lock());
-        let shared = self.txn.lock().take();
-        let txn = shared.and_then(|s| s.lock().take());
+        let (made, dropped, mut gone, shared) = {
+            let mut state = self.state.lock();
+            state.statements.clear();
+            state.named.clear();
+            let made = std::mem::take(&mut state.made);
+            let dropped = std::mem::take(&mut state.dropped);
+            let gone = std::mem::take(&mut state.undone);
+            let shared = state.txn.take();
+            (made, dropped, gone, shared)
+        };
+        let txn = shared.as_ref().and_then(|s| s.lock().take());
+        if let Some(shared) = shared {
+            if Arc::strong_count(&shared) == 1 {
+                let mut state = self.state.lock();
+                if state.spare_txn.is_none() {
+                    state.spare_txn = Some(shared);
+                }
+            }
+        }
         let mut returned_scratch: Option<TxnScratch> = None;
         let ended = match txn {
             Some(txn) => {
-                let mut d = self.d.lock();
                 if rollback {
+                    let mut d = self.d.lock();
                     match self.db.abort_returning_scratch(txn, &mut d) {
                         Ok(scratch) => {
                             returned_scratch = scratch;
@@ -1224,19 +1324,21 @@ impl Switch {
                         None => self.db.end_unwritten_durable_if(txn, durable),
                     };
                     match unwritten {
-                        Ok((Some(txn), _)) => self
-                            .db
-                            .commit_with_routed_returning_scratch(txn, &mut d, durable, || {
-                                with.map_or(Ok(()), |with| with())
-                            })
-                            .map(|(ts, _, scratch)| {
-                                returned_scratch = scratch;
-                                if durable {
-                                    self.clear_owed_through(ts);
-                                } else {
-                                    self.owes.fetch_max(ts, Ordering::Release);
-                                }
-                            }),
+                        Ok((Some(txn), _)) => {
+                            let mut d = self.d.lock();
+                            self.db
+                                .commit_with_routed_returning_scratch(txn, &mut d, durable, || {
+                                    with.map_or(Ok(()), |with| with())
+                                })
+                                .map(|(ts, _, scratch)| {
+                                    returned_scratch = scratch;
+                                    if durable {
+                                        self.clear_owed_through(ts);
+                                    } else {
+                                        self.owes.fetch_max(ts, Ordering::Release);
+                                    }
+                                })
+                        }
                         Ok((None, scratch)) => {
                             returned_scratch = scratch;
                             if durable && self.owes.load(Ordering::Acquire) != 0 {
@@ -1888,5 +1990,82 @@ mod tests {
             ]
         );
         conn.close().unwrap();
+    }
+
+    /// AC-NS.2.1, T-T1.3.1: under `PRAGMA synchronous = FULL`, a read-only `SELECT` on a clean
+    /// connection (`owes == 0`) executes zero redo flushes even when a concurrent connection has
+    /// un-flushed commits in flight, never observes un-durable commits, and always sees every
+    /// prior acknowledged durable commit.
+    #[test]
+    fn p0_full_read_only_select_does_zero_flushes_and_never_sees_undurable_writes() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let writer = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let reader = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        writer
+            .execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+            .unwrap();
+        writer.execute("INSERT INTO t VALUES (1)").unwrap();
+
+        let switch_r = reader.versioned.as_ref().unwrap().clone();
+        let read_all = || {
+            reader
+                .prepare("SELECT x FROM t ORDER BY x")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()
+        };
+
+        // Durable row 1 is visible with zero flushes.
+        let before_r1 = switch_r.db.log_counters();
+        assert_eq!(read_all(), vec![vec![crate::Value::from_i64(1)]]);
+        assert_eq!(
+            switch_r.db.log_counters(),
+            before_r1,
+            "FULL read flushed when everything was already durable"
+        );
+
+        // Concurrent writer publishes an un-flushed commit (row 2) — simulating a concurrent
+        // writer whose F_FULLFSYNC is still in flight.
+        writer.execute("PRAGMA synchronous = OFF").unwrap();
+        writer.execute("INSERT INTO t VALUES (2)").unwrap();
+        assert!(switch_r.db.durable() < switch_r.db.v.clock.published());
+
+        // FULL reader with owes == 0 must do ZERO flushes and NEVER observe un-durable row 2.
+        let before_r2 = switch_r.db.log_counters();
+        let seen = read_all();
+        assert_eq!(
+            switch_r.db.log_counters(),
+            before_r2,
+            "FULL read-only SELECT stalled and flushed behind an un-durable writer"
+        );
+        assert_eq!(
+            seen,
+            vec![vec![crate::Value::from_i64(1)]],
+            "FULL read-only SELECT observed un-durable row 2"
+        );
+
+        // Once writer commits durably (row 3, syncing 2 and 3), FULL reader sees [1, 2, 3]
+        // immediately with zero flushes.
+        writer.execute("PRAGMA synchronous = FULL").unwrap();
+        writer.execute("INSERT INTO t VALUES (3)").unwrap();
+        let before_r3 = switch_r.db.log_counters();
+        assert_eq!(
+            read_all(),
+            vec![
+                vec![crate::Value::from_i64(1)],
+                vec![crate::Value::from_i64(2)],
+                vec![crate::Value::from_i64(3)],
+            ]
+        );
+        assert_eq!(
+            switch_r.db.log_counters(),
+            before_r3,
+            "FULL read flushed after prior durable commit"
+        );
     }
 }
