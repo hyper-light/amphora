@@ -26,8 +26,8 @@ use amphora_engine::storage::versioned::commit_envelope::{
 };
 use amphora_engine::storage::versioned::disk::Simulated;
 use amphora_engine::storage::versioned::log_overlay::{
-    DownstreamSink, EscrowBase, EscrowDelta, KeyPartitionedMaterializer, MaterializeTarget,
-    OverlayHit,
+    DownstreamSink, EscrowBase, EscrowDelta, KeyPartitionedMaterializer, LogTailOverlay,
+    MaterializeTarget, OverlayHit,
 };
 use amphora_engine::storage::versioned::resolver::{BatchVisibility, CommitBatchHeader};
 use amphora_engine::storage::versioned::virtual_log::{
@@ -689,4 +689,163 @@ fn hlc_stays_causal_across_transfer_corruption_fails_closed_and_seal_refuses() {
         pipe(a).loglet().append(b"follower", u64::MAX - 3),
         Err(LimboError::ReadOnly)
     ));
+}
+
+/// A target that keeps nothing: what is measured is the pipeline, not the trees.
+struct NoTrees;
+
+impl MaterializeTarget for NoTrees {
+    fn apply(&self, _: EnvelopeOp<'_>, _: u64) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+}
+
+/// `n`'s one-put ACE1 envelope: key `k{n}`, value `v`.
+fn one_put(pool: &mut EnvelopeSlabPool, n: u64) -> Vec<u8> {
+    let key = format!("k{n}").into_bytes();
+    let env = pool
+        .encode(
+            n,
+            n,
+            &[EnvelopeOp::Put {
+                tree: 1,
+                key: &key,
+                value: b"v",
+            }],
+        )
+        .unwrap();
+    let bytes = pool.slice(env).unwrap().as_bytes().to_vec();
+    pool.mark_commit_ts(env, n).unwrap();
+    pool.reclaim_through(n);
+    bytes
+}
+
+/// CC-3.4 (review v3 P2 #2): do fill a member's overlay with one commit, park a second writer's
+/// indexing for room, then materialize; expect the materializer to free room without waiting
+/// behind the parked writer, the writer's commit indexed and published `Committed`, and a read
+/// at its timestamp to see it.
+#[test]
+fn cc_3_4_a_parked_indexer_never_holds_back_the_materializer_that_frees_its_room() {
+    let live = live(Durability::Persisted, 9);
+    let leader = live.group.wait_leader(0, deadline()).unwrap();
+    let mut pool = EnvelopeSlabPool::new(1 << 12, 2).unwrap();
+    let (first, second) = (one_put(&mut pool, 1), one_put(&mut pool, 2));
+    let charge = LogTailOverlay::charge_for(&first).unwrap();
+    assert_eq!(charge, LogTailOverlay::charge_for(&second).unwrap());
+    let pipe = CommitPipeline::new(live.group.loglet(leader).unwrap(), charge);
+    let one = pipe
+        .replicate(&first, now_us(), deadline(), &CommitBatchHeader::new())
+        .unwrap();
+    assert!(one.indexed);
+    let batch = CommitBatchHeader::new();
+    let (writer, materialized) = std::thread::scope(|s| {
+        let w = s.spawn(|| pipe.replicate(&second, now_us(), deadline(), &batch));
+        applied_through(pipe.loglet(), 2);
+        // The writer holds the indexer and is parked for the room commit 1 holds.
+        while !matches!(
+            pipe.index_through(LogPos(2), Instant::now()),
+            Err(LimboError::Busy)
+        ) {
+            assert_eq!(pipe.indexed().unwrap(), LogPos(1));
+            std::thread::yield_now();
+        }
+        let mut materializer = KeyPartitionedMaterializer::new(1, LogPos(0)).unwrap();
+        let m = pipe.materialize(&mut materializer, &NoTrees, &[]);
+        (w.join().unwrap(), m)
+    });
+    assert_eq!(materialized.unwrap().unwrap().pos, LogPos(1));
+    let two = writer.unwrap();
+    assert_eq!((two.pos, two.indexed), (LogPos(2), true));
+    assert_eq!(batch.visibility(), BatchVisibility::Committed(two.hlc));
+    assert_eq!(
+        pipe.get_as_of(1, b"k2", two.hlc).unwrap(),
+        OverlayHit::Put(b"v".to_vec())
+    );
+}
+
+/// CC-3.3 (review v3 P2 #3): do commit 200 envelopes on a group whose members keep 4 KiB of
+/// records, the leader materializing and compacting each while its followers compact nothing;
+/// expect every commit to succeed, the followers to hold their apply instead of halting, and
+/// each to apply the whole log once it materializes and compacts.
+#[test]
+fn cc_3_3_a_followers_past_their_tail_budget_hold_apply_and_catch_up_never_halting() {
+    let align = Alignment::new(4096).unwrap();
+    let sector = Alignment::new(512).unwrap();
+    let devices: Vec<SimDevice> = (0..3)
+        .map(|i| SimDevice::new(align, sector, 700 + i, 2).unwrap())
+        .collect();
+    let files = devices.iter().map(|d| d.handle().unwrap()).collect();
+    let tail_bytes = 4096;
+    let group = RaftLogGroup::start(
+        files,
+        GroupSettings {
+            tail_bytes,
+            ..settings(Durability::Persisted)
+        },
+    )
+    .unwrap();
+    let leader = group.wait_leader(0, deadline()).unwrap();
+    let pipe = CommitPipeline::new(group.loglet(leader).unwrap(), 1 << 20);
+    let mut pool = EnvelopeSlabPool::new(1 << 16, 2).unwrap();
+    let mut materializer = KeyPartitionedMaterializer::new(1, LogPos(0)).unwrap();
+    let mut committed_bytes = 0u64;
+    for n in 1..=200u64 {
+        let bytes = one_put(&mut pool, n);
+        committed_bytes += bytes.len() as u64;
+        let c = pipe
+            .replicate(&bytes, now_us(), deadline(), &CommitBatchHeader::new())
+            .unwrap_or_else(|e| panic!("commit {n} failed: {e:?}"));
+        assert_eq!(c.pos, LogPos(n));
+        let done = pipe
+            .materialize(&mut materializer, &NoTrees, &[])
+            .unwrap()
+            .unwrap();
+        pipe.loglet().compact_through(done.pos).unwrap();
+    }
+    assert!(committed_bytes > 2 * tail_bytes);
+    let followers: Vec<u64> = (1..=3).filter(|id| *id != leader).collect();
+    for id in &followers {
+        let loglet = group.loglet(*id).unwrap();
+        assert!(
+            matches!(
+                loglet.wait_durable_past(LogPos(u64::MAX - 1), Instant::now()),
+                Err(LimboError::Busy)
+            ),
+            "follower {id} halted"
+        );
+        let kept: u64 = loglet
+            .read_durable(LogPos(0))
+            .unwrap()
+            .iter()
+            .map(|r| r.payload.len() as u64)
+            .sum();
+        assert!(
+            loglet.durable_pos() < LogPos(200) && kept < committed_bytes,
+            "follower {id} kept every record past its budget"
+        );
+    }
+    for id in followers {
+        let fpipe = CommitPipeline::new(group.loglet(id).unwrap(), 1 << 20);
+        let mut m = KeyPartitionedMaterializer::new(1, LogPos(0)).unwrap();
+        while m.applied() < LogPos(200) {
+            match fpipe.materialize(&mut m, &NoTrees, &[]).unwrap() {
+                Some(done) => fpipe.loglet().compact_through(done.pos).unwrap(),
+                None => {
+                    let at = fpipe.loglet().durable_pos();
+                    fpipe.loglet().wait_durable_past(at, deadline()).unwrap();
+                }
+            }
+        }
+        assert_eq!(fpipe.loglet().durable_pos(), LogPos(200), "follower {id}");
+    }
+    let n = 201;
+    let bytes = one_put(&mut pool, n);
+    assert_eq!(
+        pipe.replicate(&bytes, now_us(), deadline(), &CommitBatchHeader::new())
+            .unwrap()
+            .pos,
+        LogPos(n)
+    );
+    drop(group);
+    drop(devices);
 }

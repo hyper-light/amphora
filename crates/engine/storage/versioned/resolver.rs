@@ -293,18 +293,6 @@ impl CommitBatchHeader {
         Ok(())
     }
 
-    /// Blocks event-driven until this batch is either `Committed` or `Aborted`.
-    pub fn await_settled(&self) -> BatchVisibility {
-        loop {
-            let epoch = self.durable_bell.epoch();
-            let vis = self.visibility();
-            if vis != BatchVisibility::InFlight {
-                return vis;
-            }
-            let _ = self.durable_bell.wait_since(epoch);
-        }
-    }
-
     /// Blocks event-driven until this batch settles or `deadline` expires.
     pub fn await_settled_until(&self, deadline: Instant) -> Option<BatchVisibility> {
         loop {

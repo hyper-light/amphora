@@ -696,14 +696,39 @@ pub struct Materialized {
 /// Applies durable records on `workers` workers, each row's operations on the worker its hash
 /// picks and each header field's on the worker its field picks, in commit order. One owner
 /// drives it (`&mut self`), so batches never interleave.
+///
+/// A failed call is retried by handing again every record after
+/// [`KeyPartitionedMaterializer::applied`]: each worker resumes at the first operation it has not
+/// applied and each sink at the first record it has not received, so a retry applies no
+/// operation twice and delivers no record twice, and ends where a run with no failure ends.
 pub struct KeyPartitionedMaterializer {
-    workers: usize,
-    /// Every worker applied every record through here; the next batch starts right after.
+    /// Per worker, the next operation it applies: every operation of its bucket before it is
+    /// applied.
+    next: Vec<OpAt>,
+    /// Per sink, by its place in the `sinks` a call is handed, the last record it received.
+    delivered: Vec<LogPos>,
+    /// Every worker applied, and every sink received, every record through here; the next batch
+    /// starts right after.
     applied: LogPos,
 }
 
-/// A worker's operations: the record each came from and the operation.
-type Bucket<'a> = Vec<(usize, EnvelopeOp<'a>)>;
+/// An operation's place in the log: its record's position, then its index among the record's
+/// operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OpAt {
+    pos: u64,
+    op: usize,
+}
+
+impl OpAt {
+    fn first_of(pos: u64) -> Self {
+        Self { pos, op: 0 }
+    }
+}
+
+/// A worker's operations: the record each came from, its index among that record's operations,
+/// and the operation.
+type Bucket<'a> = Vec<(usize, usize, EnvelopeOp<'a>)>;
 
 impl KeyPartitionedMaterializer {
     /// `workers` from the caller's core budget (`MachineProfile::cores`), resuming after
@@ -714,10 +739,24 @@ impl KeyPartitionedMaterializer {
                 "materializer: needs a worker".into(),
             ));
         }
-        Ok(Self { workers, applied })
+        let first = OpAt::first_of(
+            applied
+                .0
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?,
+        );
+        let mut next = Vec::new();
+        next.try_reserve_exact(workers)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        next.resize(workers, first);
+        Ok(Self {
+            next,
+            delivered: Vec::new(),
+            applied,
+        })
     }
 
-    /// The last position every worker applied.
+    /// The last position every worker applied and every sink received.
     pub fn applied(&self) -> LogPos {
         self.applied
     }
@@ -730,15 +769,38 @@ impl KeyPartitionedMaterializer {
             | EnvelopeOp::EscrowAdd { tree, key, .. } => key_hash(*tree, key),
             EnvelopeOp::Header { field, .. } => key_hash(0, &field.to_le_bytes()),
         };
-        let workers = u64::try_from(self.workers).unwrap_or(u64::MAX);
+        let workers = u64::try_from(self.next.len()).unwrap_or(u64::MAX);
         usize::try_from(h.checked_rem(workers).unwrap_or(0)).unwrap_or(0)
     }
 
-    /// Applies `records` (durable ACE1 envelopes, in log order) to `target`, then moves the
-    /// materialized position over the longest prefix every worker applied: the overlay drops
-    /// those versions, the log may compact through them, and each sink receives them in order.
-    /// A record that does not decode is refused before anything is applied; a worker's failure
-    /// stops the prefix at the first record it failed on and is returned.
+    /// Tracks `sinks` sinks from [`KeyPartitionedMaterializer::applied`] when their number
+    /// changes; refused while a sink is behind or ahead of it, for the retry of a failed call
+    /// hands the sinks that call was handed.
+    fn track_sinks(&mut self, sinks: usize) -> Result<()> {
+        if self.delivered.len() == sinks {
+            return Ok(());
+        }
+        if self.delivered.iter().any(|d| *d != self.applied) {
+            return Err(LimboError::InvalidArgument(
+                "materializer: a retry must hand the sinks the failed call was handed".into(),
+            ));
+        }
+        self.delivered.clear();
+        self.delivered
+            .try_reserve_exact(sinks)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        self.delivered.resize(sinks, self.applied);
+        Ok(())
+    }
+
+    /// Applies `records` (durable ACE1 envelopes, in log order, the first right after
+    /// [`KeyPartitionedMaterializer::applied`]) to `target`, each worker from its own next
+    /// operation. The overlay then drops the longest prefix every worker applied, each sink
+    /// receives that prefix's records it has not, in order, and the materialized position and
+    /// the log's compaction fence move over what every worker applied and every sink received.
+    /// A record that does not decode is refused before anything is applied; the failure at the
+    /// earliest record, a worker's or a sink's, is returned, and what failed is handed again by
+    /// the next call.
     pub fn materialize(
         &mut self,
         records: &[LogRecord],
@@ -758,6 +820,13 @@ impl KeyPartitionedMaterializer {
                 )));
             }
         }
+        let Some(last) = records.last() else {
+            return Ok(Materialized {
+                pos: LogPos(0),
+                commit_ts: overlay.materialized_ts(),
+            });
+        };
+        self.track_sinks(sinks.len())?;
         let mut slices = Vec::new();
         slices
             .try_reserve_exact(records.len())
@@ -765,78 +834,130 @@ impl KeyPartitionedMaterializer {
         for record in records {
             slices.push(EnvelopeSlice::decode(&record.payload)?);
         }
-        let mut buckets: Vec<Bucket<'_>> = (0..self.workers).map(|_| Vec::new()).collect();
+        let mut buckets: Vec<Bucket<'_>> = (0..self.next.len()).map(|_| Vec::new()).collect();
         for (i, slice) in slices.iter().enumerate() {
-            for op in slice.ops() {
+            for (j, op) in slice.ops().enumerate() {
                 let op = op?;
                 let p = self.partition_of(&op);
                 buckets
                     .get_mut(p)
                     .ok_or(LimboError::IntegerOverflow)?
-                    .push((i, op));
+                    .push((i, j, op));
             }
         }
-        let apply = |bucket: &Bucket<'_>| -> Option<(usize, LimboError)> {
-            for (i, op) in bucket {
-                let ts = records.get(*i).map_or(0, |r| r.hlc_ts);
-                if let Err(e) = target.apply(*op, ts) {
-                    return Some((*i, e));
+        let end = OpAt::first_of(
+            last.pos
+                .0
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?,
+        );
+        let apply = |bucket: &Bucket<'_>, next: &mut OpAt| -> Result<()> {
+            for (i, j, op) in bucket {
+                let record = records.get(*i).ok_or(LimboError::IntegerOverflow)?;
+                let at = OpAt {
+                    pos: record.pos.0,
+                    op: *j,
+                };
+                if at < *next {
+                    continue;
                 }
+                *next = at;
+                target.apply(*op, record.hlc_ts)?;
+                *next = OpAt {
+                    pos: at.pos,
+                    op: j.checked_add(1).ok_or(LimboError::IntegerOverflow)?,
+                };
             }
-            None
+            *next = (*next).max(end);
+            Ok(())
         };
-        let failures: Vec<(usize, LimboError)> = std::thread::scope(|s| {
-            let mut rest = buckets.iter();
-            let first = rest.next();
+        let worker_failures: Vec<(usize, LimboError)> = std::thread::scope(|s| {
+            let mut lanes = buckets.iter().zip(self.next.iter_mut()).enumerate();
+            let first = lanes.next();
             let mut handles = Vec::new();
             let mut failures = Vec::new();
-            for bucket in rest {
-                match std::thread::Builder::new().spawn_scoped(s, move || apply(bucket)) {
-                    Ok(h) => handles.push(h),
+            for (w, (bucket, next)) in lanes {
+                match std::thread::Builder::new().spawn_scoped(s, move || apply(bucket, next)) {
+                    Ok(h) => handles.push((w, h)),
                     Err(e) => failures.push((
-                        0,
+                        w,
                         LimboError::InternalError(format!("materializer: spawn: {e}")),
                     )),
                 }
             }
-            failures.extend(first.and_then(apply));
-            for h in handles {
+            if let Some((w, (bucket, next))) = first {
+                if let Err(e) = apply(bucket, next) {
+                    failures.push((w, e));
+                }
+            }
+            for (w, h) in handles {
                 match h.join() {
-                    Ok(f) => failures.extend(f),
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => failures.push((w, e)),
                     Err(_) => failures.push((
-                        0,
+                        w,
                         LimboError::InternalError("materializer: a worker panicked".into()),
                     )),
                 }
             }
             failures
         });
-        let failed = failures.into_iter().min_by_key(|(i, _)| *i);
-        let prefix = failed.as_ref().map_or(records.len(), |(i, _)| *i);
-        let applied = records.get(..prefix).unwrap_or_default();
-        for record in applied {
-            for sink in sinks {
-                sink.deliver(record)?;
+        let mut failures: Vec<(u64, LimboError)> = worker_failures
+            .into_iter()
+            .map(|(w, e)| (self.next.get(w).map_or(0, |n| n.pos), e))
+            .collect();
+        let first_pos = self
+            .applied
+            .0
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let held = |pos: u64| -> Option<&LogRecord> {
+            records.get(usize::try_from(pos.checked_sub(first_pos)?).ok()?)
+        };
+        let trees_through = self
+            .next
+            .iter()
+            .map(|n| n.pos)
+            .min()
+            .unwrap_or(end.pos)
+            .checked_sub(1)
+            .ok_or(LimboError::IntegerOverflow)?
+            .min(last.pos.0);
+        if let Some(r) = held(trees_through) {
+            overlay.advance_materialized(r.hlc_ts)?;
+        }
+        for (sink, delivered) in sinks.iter().zip(self.delivered.iter_mut()) {
+            for record in records {
+                if record.pos.0 > trees_through {
+                    break;
+                }
+                if record.pos <= *delivered {
+                    continue;
+                }
+                if let Err(e) = sink.deliver(record) {
+                    failures.push((record.pos.0, e));
+                    break;
+                }
+                *delivered = record.pos;
             }
         }
-        let through = match applied.last() {
-            Some(r) => Materialized {
-                pos: r.pos,
-                commit_ts: r.hlc_ts,
-            },
-            None => Materialized {
-                pos: LogPos(0),
-                commit_ts: overlay.materialized_ts(),
-            },
-        };
-        if applied.last().is_some() {
-            self.applied = through.pos;
-            overlay.advance_materialized(through.commit_ts)?;
-            log.note_materialized(through.pos);
+        let through = self
+            .delivered
+            .iter()
+            .map(|d| d.0)
+            .min()
+            .unwrap_or(trees_through)
+            .min(trees_through);
+        if through > self.applied.0 {
+            self.applied = LogPos(through);
+            log.note_materialized(self.applied);
         }
-        match failed {
-            Some((_, e)) => Err(e),
-            None => Ok(through),
+        if let Some((_, e)) = failures.into_iter().min_by_key(|(pos, _)| *pos) {
+            return Err(e);
         }
+        Ok(Materialized {
+            pos: self.applied,
+            commit_ts: held(self.applied.0).map_or_else(|| overlay.materialized_ts(), |r| r.hlc_ts),
+        })
     }
 }

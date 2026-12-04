@@ -934,6 +934,373 @@ fn s3_4_2_c_fan_out_is_durable_ordered_and_stops_at_the_first_unapplied_commit()
     }
 }
 
+/// A target that refuses one operation once, the one on `key` at `commit_ts`, then applies every
+/// operation as `trees` does.
+struct FailsOnce<'t> {
+    trees: &'t Trees,
+    at: Mutex<Option<(Vec<u8>, u64)>>,
+}
+
+impl MaterializeTarget for FailsOnce<'_> {
+    fn apply(&self, op: EnvelopeOp<'_>, ts: u64) -> amphora_engine::Result<()> {
+        let key = match op {
+            EnvelopeOp::Put { key, .. }
+            | EnvelopeOp::Remove { key, .. }
+            | EnvelopeOp::EscrowAdd { key, .. } => key,
+            EnvelopeOp::Header { .. } => &[][..],
+        };
+        {
+            let mut at = self.at.lock().unwrap();
+            if at.as_ref().is_some_and(|(k, t)| k == key && *t == ts) {
+                *at = None;
+                return Err(LimboError::InternalError(
+                    "injected transient failure".into(),
+                ));
+            }
+        }
+        self.trees.apply(op, ts)
+    }
+}
+
+/// A feed that refuses the record at `at` once, then takes every record as [`Feed`] does.
+#[derive(Default)]
+struct FeedFailsOnce {
+    feed: Feed,
+    at: Mutex<Option<u64>>,
+}
+
+impl DownstreamSink for FeedFailsOnce {
+    fn deliver(&self, record: &LogRecord) -> amphora_engine::Result<()> {
+        {
+            let mut at = self.at.lock().unwrap();
+            if *at == Some(record.pos.0) {
+                *at = None;
+                return Err(LimboError::InternalError(
+                    "injected transient failure".into(),
+                ));
+            }
+        }
+        self.feed.deliver(record)
+    }
+}
+
+/// Two keys of tree 3 that `m` gives to different workers.
+fn keys_on_two_workers(m: &KeyPartitionedMaterializer) -> (Vec<u8>, Vec<u8>) {
+    let a = key(0);
+    let worker = |k: &[u8]| m.partition_of(&EnvelopeOp::Remove { tree: 3, key: k });
+    let b = (1..1000)
+        .map(key)
+        .find(|k| worker(k) != worker(&a))
+        .unwrap();
+    (a, b)
+}
+
+/// Durable records `1..=n` holding `envelopes`, each stamped with its position.
+fn records_of(envelopes: &[Vec<u8>]) -> Vec<LogRecord> {
+    envelopes
+        .iter()
+        .zip(1u64..)
+        .map(|(payload, n)| LogRecord {
+            pos: LogPos(n),
+            hlc_ts: n,
+            payload: payload.clone(),
+        })
+        .collect()
+}
+
+/// A tree-3 row's `i64` value.
+fn value(trees: &Trees, k: &[u8]) -> Option<i64> {
+    trees
+        .get(3, k)
+        .map(|v| i64::from_le_bytes(v.try_into().unwrap()))
+}
+
+/// S3.4.2 (review v3 P2 #1): do fail one worker's escrow add of a commit once, after another
+/// worker applied its own add of that commit, then retry with every record after `applied`;
+/// expect each add applied once: A and B both `0 + 1`, as a run with no failure leaves them.
+#[test]
+fn s3_4_2_e_a_retry_after_one_worker_fails_applies_no_escrow_add_twice() {
+    let mut m = KeyPartitionedMaterializer::new(2, LogPos(0)).unwrap();
+    let (a, b) = keys_on_two_workers(&m);
+    let zero = 0i64.to_le_bytes();
+    let add = |key| EnvelopeOp::EscrowAdd {
+        tree: 3,
+        key,
+        column: 0,
+        delta: 1,
+        min_bound: i64::MIN,
+    };
+    let records = records_of(&[
+        ace1(&[
+            EnvelopeOp::Put {
+                tree: 3,
+                key: &a,
+                value: &zero,
+            },
+            EnvelopeOp::Put {
+                tree: 3,
+                key: &b,
+                value: &zero,
+            },
+        ]),
+        ace1(&[add(&a), add(&b)]),
+    ]);
+    let trees = Trees::default();
+    let target = FailsOnce {
+        trees: &trees,
+        at: Mutex::new(Some((a.clone(), 2))),
+    };
+    let overlay = LogTailOverlay::new(1 << 20);
+    let log = QuorumMock::default();
+    assert!(matches!(
+        m.materialize(&records, &target, &[], &overlay, &log),
+        Err(LimboError::InternalError(_))
+    ));
+    assert_eq!(m.applied(), LogPos(1), "applied passed the failed commit");
+    assert_eq!(overlay.materialized_ts(), 1);
+    let done = m
+        .materialize(&records[1..], &target, &[], &overlay, &log)
+        .unwrap();
+    assert_eq!((done.pos, done.commit_ts), (LogPos(2), 2));
+    assert_eq!(
+        (value(&trees, &a), value(&trees, &b)),
+        (Some(1), Some(1)),
+        "an escrow add was applied twice or not at all"
+    );
+}
+
+/// S3.4.2 (review v3 P2 #1): do fail one worker at commit 2 once while another worker applies
+/// its puts of commits 2 and 3, then retry; expect the retry to finish through 3 with B at its
+/// newest put, never re-applying the older put under the newer one.
+#[test]
+fn s3_4_2_f_a_retry_resumes_each_worker_past_what_it_applied() {
+    let mut m = KeyPartitionedMaterializer::new(2, LogPos(0)).unwrap();
+    let (a, b) = keys_on_two_workers(&m);
+    let (zero, five, seven) = (0i64.to_le_bytes(), 5i64.to_le_bytes(), 7i64.to_le_bytes());
+    let put = |key, value| EnvelopeOp::Put {
+        tree: 3,
+        key,
+        value,
+    };
+    let records = records_of(&[
+        ace1(&[put(&a, &zero), put(&b, &zero)]),
+        ace1(&[
+            EnvelopeOp::EscrowAdd {
+                tree: 3,
+                key: &a,
+                column: 0,
+                delta: 1,
+                min_bound: i64::MIN,
+            },
+            put(&b, &five),
+        ]),
+        ace1(&[put(&b, &seven)]),
+    ]);
+    let trees = Trees::default();
+    let target = FailsOnce {
+        trees: &trees,
+        at: Mutex::new(Some((a.clone(), 2))),
+    };
+    let overlay = LogTailOverlay::new(1 << 20);
+    let log = QuorumMock::default();
+    assert!(m
+        .materialize(&records, &target, &[], &overlay, &log)
+        .is_err());
+    assert_eq!(m.applied(), LogPos(1));
+    let done = m
+        .materialize(&records[1..], &target, &[], &overlay, &log)
+        .unwrap();
+    assert_eq!(
+        done.pos,
+        LogPos(3),
+        "the retry did not get past the failure"
+    );
+    assert_eq!((value(&trees, &a), value(&trees, &b)), (Some(1), Some(7)));
+    assert_eq!(overlay.materialized_ts(), 3);
+}
+
+/// Six keys over seven commits: puts of 0, then escrow adds and puts on most keys in each.
+fn mixed_workload() -> Vec<Vec<u8>> {
+    let keys: Vec<Vec<u8>> = (0..6).map(key).collect();
+    let values: Vec<[u8; 8]> = (0..8i64).map(|v| (v * 100).to_le_bytes()).collect();
+    let mut out = vec![ace1(
+        &keys
+            .iter()
+            .map(|k| EnvelopeOp::Put {
+                tree: 3,
+                key: k,
+                value: &values[0],
+            })
+            .collect::<Vec<_>>(),
+    )];
+    for ts in 2..=7u64 {
+        let ops: Vec<EnvelopeOp<'_>> = keys
+            .iter()
+            .zip(0u64..)
+            .filter(|(_, i)| (i + ts) % 3 != 0)
+            .map(|(k, i)| {
+                if (i + ts) % 4 == 0 {
+                    EnvelopeOp::Put {
+                        tree: 3,
+                        key: k,
+                        value: &values[ts as usize],
+                    }
+                } else {
+                    EnvelopeOp::EscrowAdd {
+                        tree: 3,
+                        key: k,
+                        column: 0,
+                        delta: ts as i64,
+                        min_bound: i64::MIN,
+                    }
+                }
+            })
+            .collect();
+        out.push(ace1(&ops));
+    }
+    out
+}
+
+/// What a materializer left: the trees' rows and each sink's stream.
+type Outcome = (
+    BTreeMap<TreeKey, (u64, Vec<u8>)>,
+    Vec<(u64, u64)>,
+    Vec<(u64, u64)>,
+);
+
+/// Materializes `records` on 3 workers into fresh trees and two sinks, failing the operation on
+/// `op` once and sink `sink`'s record once, retrying every failed call with the records after
+/// `applied` as the materializer's owner does.
+fn materialize_with_one_failure(
+    records: &[LogRecord],
+    op: Option<(Vec<u8>, u64)>,
+    sink: Option<(usize, u64)>,
+) -> Outcome {
+    let mut m = KeyPartitionedMaterializer::new(3, LogPos(0)).unwrap();
+    let trees = Trees::default();
+    let injected_op = op.is_some();
+    let target = FailsOnce {
+        trees: &trees,
+        at: Mutex::new(op),
+    };
+    let feeds = [FeedFailsOnce::default(), FeedFailsOnce::default()];
+    if let Some((s, pos)) = sink {
+        *feeds[s].at.lock().unwrap() = Some(pos);
+    }
+    let overlay = LogTailOverlay::new(1 << 20);
+    let log = QuorumMock::default();
+    let mut failed = 0;
+    loop {
+        let from = m.applied().0 as usize;
+        match m.materialize(
+            &records[from..],
+            &target,
+            &[&feeds[0], &feeds[1]],
+            &overlay,
+            &log,
+        ) {
+            Ok(done) => {
+                assert_eq!(done.pos, records.last().unwrap().pos);
+                break;
+            }
+            Err(LimboError::InternalError(_)) => failed += 1,
+            Err(e) => panic!("{e:?}"),
+        }
+        assert!(failed <= 2, "a transient failure kept failing");
+    }
+    let op_fired = injected_op && target.at.lock().unwrap().is_none();
+    assert_eq!(
+        failed,
+        usize::from(op_fired) + usize::from(sink.is_some()),
+        "each injected failure fails exactly one call"
+    );
+    assert_eq!(overlay.materialized_ts(), records.last().unwrap().hlc_ts);
+    let rows = trees.rows.lock().unwrap().clone();
+    let [a, b] = feeds.map(|f| f.feed.0.into_inner().unwrap());
+    (rows, a, b)
+}
+
+/// S3.4.2 (review v3 P2 #1): do fail, once each, every operation of a seven-commit workload on
+/// three workers and every record each of two sinks receives, retrying with the records after
+/// `applied`; expect the trees, escrow sums included, and both sinks' streams to equal a run
+/// with no failure: no operation applied twice and no record delivered twice.
+#[test]
+fn s3_4_2_g_retries_after_any_worker_or_sink_failure_end_as_a_run_with_none() {
+    let records = records_of(&mixed_workload());
+    let clean = materialize_with_one_failure(&records, None, None);
+    let every: Vec<(u64, u64)> = records.iter().map(|r| (r.pos.0, r.hlc_ts)).collect();
+    assert_eq!((&clean.1, &clean.2), (&every, &every));
+    // By hand: key 0 is put to 0 at 1, gets +2 at 2, is put to 400 at 4, then gets +5 and +7.
+    assert_eq!(value_of(&clean.0, &key(0)), Some(412));
+    let mut cases = 0;
+    for ts in 1..=7u64 {
+        for k in (0..6).map(key) {
+            let got = materialize_with_one_failure(&records, Some((k.clone(), ts)), None);
+            assert_eq!(got, clean, "a failure on {k:?} at {ts} changed the outcome");
+            cases += 1;
+        }
+        for s in 0..2 {
+            let got = materialize_with_one_failure(&records, None, Some((s, ts)));
+            assert_eq!(got, clean, "sink {s} failing at {ts} changed the outcome");
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 7 * 8);
+}
+
+fn value_of(rows: &BTreeMap<TreeKey, (u64, Vec<u8>)>, k: &[u8]) -> Option<i64> {
+    rows.get(&(3, k.to_vec()))
+        .map(|(_, v)| i64::from_le_bytes(v.clone().try_into().unwrap()))
+}
+
+/// S3.4.2 (review v3 P2 #1): do fail one of two sinks once at commit 4; expect the trees and the
+/// overlay to hold every commit at once, `applied` to stop at 3 so the log keeps 4 on for that
+/// sink, and the retry to hand it 4 to 7 once each while the other sink receives nothing again.
+#[test]
+fn s3_4_2_h_a_sink_that_fails_once_receives_each_record_once_after_the_retry() {
+    let records = records_of(&mixed_workload());
+    let mut m = KeyPartitionedMaterializer::new(3, LogPos(0)).unwrap();
+    let trees = Trees::default();
+    let (flaky, steady) = (FeedFailsOnce::default(), Feed::default());
+    *flaky.at.lock().unwrap() = Some(4);
+    let overlay = LogTailOverlay::new(1 << 20);
+    let log = QuorumMock::default();
+    assert!(matches!(
+        m.materialize(&records, &trees, &[&flaky, &steady], &overlay, &log),
+        Err(LimboError::InternalError(_))
+    ));
+    assert_eq!(m.applied(), LogPos(3));
+    assert_eq!(overlay.materialized_ts(), 7, "the trees hold every commit");
+    let applied_rows = trees.rows.lock().unwrap().clone();
+    let positions = |f: &Feed| {
+        f.0.lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(positions(&flaky.feed), vec![1, 2, 3]);
+    assert_eq!(positions(&steady), (1..=7).collect::<Vec<_>>());
+    assert!(
+        matches!(
+            m.materialize(&records[3..], &trees, &[&flaky], &overlay, &log),
+            Err(LimboError::InvalidArgument(_))
+        ),
+        "a retry handing other sinks than the failed call was taken"
+    );
+    let done = m
+        .materialize(&records[3..], &trees, &[&flaky, &steady], &overlay, &log)
+        .unwrap();
+    assert_eq!(done.pos, LogPos(7));
+    assert_eq!(positions(&flaky.feed), (1..=7).collect::<Vec<_>>());
+    assert_eq!(positions(&steady), (1..=7).collect::<Vec<_>>());
+    assert_eq!(
+        *trees.rows.lock().unwrap(),
+        applied_rows,
+        "the retry applied an operation again"
+    );
+}
+
 /// A replicated loglet's stand-in behind the same seam: an entry is durable once appended.
 #[derive(Default)]
 struct QuorumMock {

@@ -175,7 +175,10 @@ struct TailState {
     refused: Option<(u64, u64)>,
     /// Applied entries the log keeps until compaction, in position order.
     records: VecDeque<LogRecord>,
-    /// Bytes of pending appends and kept records, bounded by the tail's budget.
+    /// Bytes of `records`: from the tail's budget on, the owner holds the member's apply
+    /// (`Replica::hold_apply`) until compaction frees room, the entries waiting in its raft log.
+    kept: u64,
+    /// Bytes of pending appends and kept records: an append past the tail's budget is refused.
     held: u64,
     durable: u64,
 }
@@ -249,12 +252,17 @@ impl Tail {
                 refused_event(self.id, pos, through);
             }
         }
+        // A committed entry is never refused: the owner holds apply once the kept records reach
+        // the budget, so they pass it by at most the entries one drive hands the machine.
         let kept = to_u64(payload.len()).map_err(|_| Fatal("raft loglet: entry size"))?;
         st.held = st
             .held
             .checked_add(kept)
-            .filter(|held| *held <= self.budget)
-            .ok_or(Fatal("raft loglet: kept records passed the tail budget"))?;
+            .ok_or(Fatal("raft loglet: entry size"))?;
+        st.kept = st
+            .kept
+            .checked_add(kept)
+            .ok_or(Fatal("raft loglet: entry size"))?;
         st.records.push_back(LogRecord {
             pos: LogPos(pos),
             hlc_ts: hlc,
@@ -302,6 +310,13 @@ impl Tail {
                     .and_then(|n| n.checked_add(to_u64(st.pending.len()).ok()?))
                     .ok_or(LimboError::IntegerOverflow)?;
             }
+            if st.phase == Phase::Sealing {
+                // The lead the seal was proposed under is gone. If its entry reached the group's
+                // log it still commits and seals every member; if not, the member is open again
+                // and seals anew once it leads.
+                st.phase = Phase::Open;
+                st.seal = None;
+            }
             st.lead = if st.refused.is_some() { None } else { ready };
             self.changed.notify_all();
         }
@@ -335,6 +350,12 @@ impl Tail {
         st.phase = Phase::Stopped;
         st.lead = None;
         self.changed.notify_all();
+    }
+
+    /// Whether the kept records reached the budget: the member applies nothing more until
+    /// compaction frees room.
+    fn keeps_full(&self) -> Result<bool> {
+        Ok(self.lock()?.kept >= self.budget)
     }
 }
 
@@ -419,7 +440,10 @@ pub struct GroupSettings {
     pub memory_bytes: usize,
     /// The largest message a member sends.
     pub message_bytes: usize,
-    /// Each member's bound on the appends it holds and the records it keeps until compaction.
+    /// Each member's bound on the appends it holds and the records it keeps until compaction: an
+    /// append past it is refused ([`LimboError::MemoryBudget`]), and a member whose kept records
+    /// reach it holds its apply until compaction frees room, the group's committed entries
+    /// waiting in its raft log, so the records it keeps pass it by at most one drive's entries.
     pub tail_bytes: u64,
     /// Each member's write-ahead log.
     pub log: hyper_log::Config,
@@ -542,6 +566,7 @@ impl RaftLogGroup {
                     seal: None,
                     refused: None,
                     records: VecDeque::new(),
+                    kept: 0,
                     held: 0,
                     durable: 0,
                 }),
@@ -833,6 +858,16 @@ fn drive_member<F: BlockFile + 'static>(
     waker: &Waker,
     inbox: &mut Vec<Message>,
 ) -> Result<bool> {
+    let full = m.tail.keeps_full()?;
+    if full != m.replica.apply_held() {
+        m.replica.hold_apply(full);
+        tracing::info!(
+            target: "amphora.replication.loglet",
+            event = if full { "apply.held" } else { "apply.resumed" },
+            member = m.id,
+            "raft loglet apply held until compaction frees its tail, or resumed"
+        );
+    }
     let ready = (m.replica.is_leader() && m.replica.applied().term == m.replica.term())
         .then(|| m.replica.term());
     let built = Instant::now();
@@ -1024,10 +1059,17 @@ impl VirtualLog for HyperRaftLoglet {
                 "raft loglet: compaction through {p} passes the materialized {fence}"
             )));
         }
+        let held_apply = st.kept >= self.tail.budget;
         while st.records.front().is_some_and(|r| r.pos.0 <= p) {
             if let Some(r) = st.records.pop_front() {
-                st.held = st.held.saturating_sub(to_u64(r.payload.len())?);
+                let freed = to_u64(r.payload.len())?;
+                st.held = st.held.saturating_sub(freed);
+                st.kept = st.kept.saturating_sub(freed);
             }
+        }
+        if held_apply && st.kept < self.tail.budget {
+            drop(st);
+            self.tail.bell.ring();
         }
         Ok(())
     }
@@ -1038,7 +1080,10 @@ impl VirtualLog for HyperRaftLoglet {
 
     /// Proposes the group's seal after this member's appends; only the member that leads seals.
     /// Waits until the group applied it; [`LimboError::ReadOnly`] if the member stops leading
-    /// first.
+    /// first, which a leader that cannot reach a quorum does within an election timeout
+    /// (`check_quorum`), its seal dropped so it seals anew once it leads again;
+    /// [`LimboError::Busy`] while its kept records hold its apply, the seal proposed and applied
+    /// once compaction frees room, so a call after compaction returns it.
     fn seal_for_reconfig(&self) -> Result<LogPos> {
         let mut st = self.tail.lock()?;
         match st.phase {
@@ -1055,11 +1100,14 @@ impl VirtualLog for HyperRaftLoglet {
         loop {
             match st.phase {
                 Phase::Sealed { at } => return Ok(LogPos(at)),
-                Phase::Stopped => return Err(LimboError::ReadOnly),
-                Phase::Sealing | Phase::Open => {}
+                Phase::Stopped | Phase::Open => return Err(LimboError::ReadOnly),
+                Phase::Sealing => {}
             }
             if st.lead.is_none() {
                 return Err(LimboError::ReadOnly);
+            }
+            if st.kept >= self.tail.budget {
+                return Err(LimboError::Busy);
             }
             st = self.tail.changed.wait(st).map_err(|_| poisoned())?;
         }
@@ -1089,11 +1137,15 @@ impl VirtualLog for HyperRaftLoglet {
     }
 }
 
-/// A commit the group made durable: its position and timestamp.
+/// A commit the group made durable: its position and timestamp, and whether this member's
+/// overlay indexed it before the writer's deadline. Unindexed, a read at `hlc` on this member
+/// may miss it until [`CommitPipeline::index_through`] reaches `pos`, which the next writer's
+/// commit or the next [`CommitPipeline::materialize`] that finds room does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Committed {
     pub pos: LogPos,
     pub hlc: u64,
+    pub indexed: bool,
 }
 
 /// A member's commit path: checked, stamped, replicated, indexed at commit, materialized later.
@@ -1106,7 +1158,30 @@ pub struct CommitPipeline {
     /// Held from a commit's timestamp to its append, so timestamps rise with positions.
     order: Mutex<()>,
     /// The last position indexed into the overlay; the materializer applies only through it.
-    indexed: Mutex<u64>,
+    /// Read without a lock, so an indexer parked for overlay room never holds back the
+    /// materializer that frees it.
+    indexed: AtomicU64,
+    /// Whether a caller is indexing: one at a time, in commit order; the others wait on
+    /// `indexer_done`, each until its own deadline.
+    indexing: Mutex<bool>,
+    indexer_done: Condvar,
+}
+
+/// The one caller indexing: lets the next in when dropped.
+struct IndexerClaim<'p> {
+    pipeline: &'p CommitPipeline,
+}
+
+impl Drop for IndexerClaim<'_> {
+    fn drop(&mut self) {
+        let mut indexing = self
+            .pipeline
+            .indexing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *indexing = false;
+        self.pipeline.indexer_done.notify_all();
+    }
 }
 
 impl CommitPipeline {
@@ -1117,7 +1192,9 @@ impl CommitPipeline {
             overlay: LogTailOverlay::new(overlay_budget),
             clock: HlcClock::new(),
             order: Mutex::new(()),
-            indexed: Mutex::new(0),
+            indexed: AtomicU64::new(0),
+            indexing: Mutex::new(false),
+            indexer_done: Condvar::new(),
         }
     }
 
@@ -1135,19 +1212,21 @@ impl CommitPipeline {
 
     /// The last position indexed into the overlay.
     pub fn indexed(&self) -> Result<LogPos> {
-        Ok(LogPos(*self.indexed.lock().map_err(|_| poisoned())?))
+        Ok(LogPos(self.indexed.load(Ordering::Acquire)))
     }
 
     /// Replicates one encoded commit and settles `batch`, the header its rows are published by
     /// (`docs/CONCURRENCY_DESIGN.md` Item 3.2): refused [`LimboError::Corrupt`] before anything
     /// is appended unless its XXH3-64 checks hold; stamped past every timestamp the member saw
     /// (Kulkarni's receive rule at `physical_us`); appended once; returned once the group made
-    /// it durable and this member indexed it, so the writer reads it back at once.
+    /// it durable, after this member indexed it so the writer reads it back at once, or with
+    /// [`Committed::indexed`] false when the overlay had no room for it by `deadline`.
     ///
-    /// `batch` turns `Committed` at the commit's timestamp once the group made it durable, after
-    /// this member indexed it; `Aborted` once it can never commit: refused before it was
-    /// appended, or its position taken by another leader's entry. A deadline passing or the
-    /// member stopping leaves it in flight: the group may still commit it.
+    /// `batch` turns `Committed` at the commit's timestamp once the group made it durable and
+    /// this member indexed it or `deadline` passed doing so; `Aborted` once it can never commit:
+    /// refused before it was appended, or its position taken by another leader's entry. A
+    /// deadline passing before the group made it durable, or the member stopping, leaves it in
+    /// flight: the group may still commit it.
     pub fn replicate(
         &self,
         envelope: &[u8],
@@ -1182,10 +1261,22 @@ impl CommitPipeline {
                 return Err(e);
             }
         };
-        let indexed = self.index_through(pos, deadline);
+        let indexed = match self.index_through(pos, deadline) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(
+                    target: "amphora.replication.pipeline",
+                    event = "commit.unindexed",
+                    member = self.loglet.id(),
+                    pos = pos.0,
+                    error = %e,
+                    "a durable commit was not indexed by its deadline"
+                );
+                false
+            }
+        };
         batch.publish_committed(hlc)?;
-        indexed?;
-        Ok(Committed { pos, hlc })
+        Ok(Committed { pos, hlc, indexed })
     }
 
     fn append_stamped(&self, envelope: &[u8], physical_us: u64) -> Result<(LogTicket, u64)> {
@@ -1201,26 +1292,28 @@ impl CommitPipeline {
     }
 
     /// Indexes every record the member applied and the overlay lacks, in commit order, until
-    /// `pos` is indexed; a record whose envelope fails its checks stops indexing there,
-    /// [`LimboError::Corrupt`], and nothing at or after it is indexed.
+    /// `pos` is indexed, parking for the member's apply and for overlay room until `deadline`
+    /// ([`LimboError::Busy`], [`LimboError::MemoryBudget`]); while another caller indexes, waits
+    /// for it until `deadline` ([`LimboError::Busy`]). A record whose envelope fails its checks
+    /// stops indexing there, [`LimboError::Corrupt`], and nothing at or after it is indexed.
     pub fn index_through(&self, pos: LogPos, deadline: Instant) -> Result<LogPos> {
-        let mut indexed = self.indexed.lock().map_err(|_| poisoned())?;
-        while *indexed < pos.0 {
-            if self.loglet.durable_pos().0 <= *indexed {
-                let after = LogPos(*indexed);
-                drop(indexed);
-                self.loglet.wait_durable_past(after, deadline)?;
-                indexed = self.indexed.lock().map_err(|_| poisoned())?;
+        let Some(_claim) = self.claim_indexer(pos, deadline)? else {
+            return self.indexed();
+        };
+        let mut done = self.indexed.load(Ordering::Acquire);
+        while done < pos.0 {
+            if self.loglet.durable_pos().0 <= done {
+                self.loglet.wait_durable_past(LogPos(done), deadline)?;
                 continue;
             }
-            let records = self.loglet.read_durable(LogPos(*indexed))?;
-            if records.first().map(|r| r.pos.0) != indexed.checked_add(1) {
+            let records = self.loglet.read_durable(LogPos(done))?;
+            if records.first().map(|r| r.pos.0) != done.checked_add(1) {
                 return Err(LimboError::InvalidArgument(format!(
                     "commit pipeline: the log no longer holds {} for the overlay",
-                    indexed.saturating_add(1)
+                    done.saturating_add(1)
                 )));
             }
-            for record in records {
+            for record in records.into_iter().take_while(|r| r.pos <= pos) {
                 let at = HlcTimestamp::from_raw(record.hlc_ts)?;
                 self.overlay.index_durable_waiting(
                     record.hlc_ts,
@@ -1228,10 +1321,35 @@ impl CommitPipeline {
                     deadline,
                 )?;
                 self.clock.observe(at.physical_us(), at)?;
-                *indexed = record.pos.0;
+                done = record.pos.0;
+                self.indexed.store(done, Ordering::Release);
             }
         }
-        Ok(LogPos(*indexed))
+        Ok(LogPos(done))
+    }
+
+    /// Becomes the one caller indexing, waiting for another until `deadline`; none once `pos`
+    /// is indexed.
+    fn claim_indexer(&self, pos: LogPos, deadline: Instant) -> Result<Option<IndexerClaim<'_>>> {
+        let mut indexing = self.indexing.lock().map_err(|_| poisoned())?;
+        loop {
+            if self.indexed.load(Ordering::Acquire) >= pos.0 {
+                return Ok(None);
+            }
+            if !*indexing {
+                *indexing = true;
+                return Ok(Some(IndexerClaim { pipeline: self }));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LimboError::Busy);
+            }
+            indexing = self
+                .indexer_done
+                .wait_timeout(indexing, left)
+                .map_err(|_| poisoned())?
+                .0;
+        }
     }
 
     /// The overlay's newest version of `key` at or before `snap_ts`.
@@ -1239,15 +1357,22 @@ impl CommitPipeline {
         self.overlay.get_as_of(tree, key, snap_ts)
     }
 
-    /// Hands every indexed record the materializer has not applied, in commit order and as the
-    /// log holds it, to `materializer`: the overlay drops what it applied and the loglet's
-    /// compaction fence rises over it. What it did not apply is handed again by the next call.
+    /// Indexes what the member applied and the overlay has room for now, unless another caller
+    /// is indexing, then hands every indexed record the materializer has not applied, in commit
+    /// order and as the log holds it, to `materializer`: the overlay drops what it applied and
+    /// the loglet's compaction fence rises over it. What it did not apply is handed again by the
+    /// next call.
     pub fn materialize(
         &self,
         materializer: &mut KeyPartitionedMaterializer,
         target: &dyn MaterializeTarget,
         sinks: &[&dyn DownstreamSink],
     ) -> Result<Option<Materialized>> {
+        match self.index_through(self.loglet.durable_pos(), Instant::now()) {
+            // Another caller is indexing, or the overlay is full until this call frees room.
+            Ok(_) | Err(LimboError::Busy) | Err(LimboError::MemoryBudget(_)) => {}
+            Err(e) => return Err(e),
+        }
         let through = self.indexed()?;
         let mut records = self.loglet.read_durable(materializer.applied())?;
         records.retain(|r| r.pos <= through);
@@ -1281,6 +1406,7 @@ mod tests {
                 seal: None,
                 refused: None,
                 records: VecDeque::new(),
+                kept: 0,
                 held: 0,
                 durable: 0,
             }),
@@ -1292,6 +1418,129 @@ mod tests {
                 cv: Condvar::new(),
             }),
         })
+    }
+
+    /// The group's committed entry at `pos` from member `proposer`, carrying `payload`.
+    fn commit_entry(tail: &Tail, pos: u64, proposer: u64, payload: &[u8]) {
+        let data = frame(KIND_ENTRY, pos, pos, payload).unwrap();
+        let context = proposer.to_le_bytes();
+        tail.commit(&EntryRef {
+            index: pos,
+            term: 1,
+            kind: EntryType::EntryNormal,
+            context: &context,
+            data: &data,
+        })
+        .unwrap();
+    }
+
+    /// Review v3 P2 #3 (CC-3.3): do apply committed entries past a member's tail budget, as a
+    /// follower whose materializer lags does; expect each applied, never a halt, the member
+    /// marked full so its owner holds its apply, and compaction lifting that and ringing the
+    /// owner.
+    #[test]
+    fn kept_records_past_the_budget_hold_apply_until_compaction_and_never_halt() {
+        let tail = leading_tail(2);
+        let budget = tail.budget;
+        let payload = vec![7u8; usize::try_from(budget / 4).unwrap()];
+        for pos in 1..=5u64 {
+            commit_entry(&tail, pos, 1, &payload);
+        }
+        let loglet = HyperRaftLoglet {
+            tail: Arc::clone(&tail),
+        };
+        assert_eq!(
+            loglet.durable_pos(),
+            LogPos(5),
+            "a committed entry was refused"
+        );
+        assert!(tail.keeps_full().unwrap());
+        assert_ne!(tail.lock().unwrap().phase, Phase::Stopped);
+        *tail.bell.rung.lock().unwrap() = false;
+        loglet.note_materialized(LogPos(2));
+        loglet.compact_through(LogPos(2)).unwrap();
+        assert!(!tail.keeps_full().unwrap());
+        assert!(
+            *tail.bell.rung.lock().unwrap(),
+            "the owner was not woken to lift the hold"
+        );
+        assert_eq!(loglet.read_durable(LogPos(0)).unwrap().len(), 3);
+    }
+
+    /// Review v3 (no-implicit-states): do seal on the member that leads, then lose the lead
+    /// before the seal's entry commits and lead again in a later term; expect the waiting seal
+    /// refused `ReadOnly`, the member open again, taking appends, and a new seal proposed.
+    #[test]
+    fn a_seal_whose_lead_was_lost_leaves_the_member_open_to_lead_and_seal_again() {
+        let tail = leading_tail(1);
+        let loglet = HyperRaftLoglet {
+            tail: Arc::clone(&tail),
+        };
+        let law = AdaptiveWaveLaw::new();
+        std::thread::scope(|s| {
+            let sealing = s.spawn(|| loglet.seal_for_reconfig());
+            while tail.lock().unwrap().phase != Phase::Sealing {
+                std::thread::yield_now();
+            }
+            let proposed = tail.proposals(Some(1), &law).unwrap();
+            assert_eq!(proposed.len(), 1, "the seal frame was not proposed");
+            tail.proposals(None, &law).unwrap();
+            assert!(matches!(sealing.join().unwrap(), Err(LimboError::ReadOnly)));
+        });
+        assert_eq!(tail.lock().unwrap().phase, Phase::Open);
+        tail.proposals(Some(2), &law).unwrap();
+        assert!(
+            loglet.leads().unwrap(),
+            "the re-elected member refuses appends"
+        );
+        loglet.append(&envelope(1), 10).unwrap();
+        std::thread::scope(|s| {
+            let sealing = s.spawn(|| loglet.seal_for_reconfig());
+            while tail.lock().unwrap().phase != Phase::Sealing {
+                std::thread::yield_now();
+            }
+            let proposed = tail.proposals(Some(2), &law).unwrap();
+            assert_eq!(
+                proposed.len(),
+                2,
+                "the append and a new seal were not proposed"
+            );
+            tail.stop();
+            assert!(matches!(sealing.join().unwrap(), Err(LimboError::ReadOnly)));
+        });
+    }
+
+    /// Review v3 (event-driven, every wait bounded): do seal on the member that leads while its
+    /// kept records fill its budget, so its owner holds its apply; expect `Busy` rather than a
+    /// wait only compaction could end, and after compaction a retried seal returning the seal's
+    /// position once the group applies it.
+    #[test]
+    fn a_seal_on_a_member_holding_its_apply_is_refused_busy_until_compaction() {
+        let tail = leading_tail(1);
+        let payload = vec![7u8; usize::try_from(tail.budget / 2).unwrap()];
+        commit_entry(&tail, 1, 2, &payload);
+        commit_entry(&tail, 2, 2, &payload);
+        let loglet = HyperRaftLoglet {
+            tail: Arc::clone(&tail),
+        };
+        assert!(matches!(loglet.seal_for_reconfig(), Err(LimboError::Busy)));
+        assert_eq!(tail.lock().unwrap().phase, Phase::Sealing);
+        loglet.note_materialized(LogPos(2));
+        loglet.compact_through(LogPos(2)).unwrap();
+        std::thread::scope(|s| {
+            let sealing = s.spawn(|| loglet.seal_for_reconfig());
+            let seal = frame(KIND_SEAL, 0, 2, &[]).unwrap();
+            let context = 1u64.to_le_bytes();
+            tail.commit(&EntryRef {
+                index: 3,
+                term: 1,
+                kind: EntryType::EntryNormal,
+                context: &context,
+                data: &seal,
+            })
+            .unwrap();
+            assert_eq!(sealing.join().unwrap().unwrap(), LogPos(2));
+        });
     }
 
     fn envelope(txn_id: u64) -> Vec<u8> {

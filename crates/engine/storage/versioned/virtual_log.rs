@@ -604,7 +604,9 @@ impl<'d> Loglet<'d> {
         }
     }
 
-    /// Waits until `want` is durable, leading a wave whenever one may start.
+    /// Waits until `want` is durable, leading a wave whenever one may start. With no deadline it
+    /// waits only while another flusher's wave is in flight, which that wave's write and sync
+    /// end, landing it or failing the loglet.
     fn wait_durable(&self, want: u64, deadline: Option<Instant>) -> Result<()> {
         if self.durable.load(Ordering::Acquire) >= want {
             return Ok(());
