@@ -29,7 +29,7 @@ use amphora_engine::storage::versioned::log_overlay::{
     DownstreamSink, KeyPartitionedMaterializer, MaterializeTarget, OverlayHit,
 };
 use amphora_engine::storage::versioned::virtual_log::{
-    LogPos, LogRecord, Loglet, VirtualLog, VirtualLogChain,
+    LogPos, LogRecord, LogTicket, Loglet, VirtualLog, VirtualLogChain,
 };
 use hyper_block::buf::Alignment;
 use hyper_block::sim::SimDevice;
@@ -337,8 +337,17 @@ fn overlay_serves_commits_while_apply_stalls_and_survives_failover() {
     ));
     let b = live.group.wait_leader(a, deadline()).unwrap();
     assert_ne!(a, b);
+    assert!(
+        live.group.undelivered() > 0,
+        "the election's messages to the killed member are counted, not dropped unseen"
+    );
     let next = &pipes[usize::try_from(b - 1).unwrap()];
     assert_eq!(next.loglet().durable_pos(), LogPos(200));
+    assert!(matches!(
+        next.loglet()
+            .await_durable(LogTicket::new(LogPos(10_000)), Instant::now()),
+        Err(LimboError::Busy)
+    ));
     assert_eq!(next.loglet().read_durable(LogPos(0)).unwrap(), before);
     assert!(matches!(
         next.loglet().compact_through(LogPos(200)),
