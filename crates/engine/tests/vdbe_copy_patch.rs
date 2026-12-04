@@ -13,10 +13,12 @@
 
 use amphora_engine::copy_patch::{
     run_tier0, stitch_into, stitched_len, AggState, AggValues, AggWhere, ArithOp, Batch, Cell,
-    CmpOp, ColumnType, CompiledKernel, Dialect, Executor, Isa, KernelError, KernelPlan, Op,
-    PlanError, Sum, Tier1Run, TierStats,
+    CmpOp, ColumnType, Dialect, Executor, Isa, KernelError, KernelPlan, Op, TierStats,
 };
+#[cfg(target_arch = "aarch64")]
+use amphora_engine::copy_patch::{CompiledKernel, PlanError, Sum, Tier1Run};
 use amphora_engine::jit_mem::{CodeArenaError, ExecPolicy};
+#[cfg(target_arch = "aarch64")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// S9.1.4's code budget: 4 MiB (design item 9.1).
@@ -91,8 +93,11 @@ fn fill(plan: &KernelPlan, rows: usize, rng: &mut Rng, tame: bool) -> Batch {
 type Outcome = Result<(Vec<Cell>, AggValues), KernelError>;
 
 /// An operation, its operands, and the SQLite then PostgreSQL result.
+#[cfg(target_arch = "aarch64")]
 type IntCase = (Op, Option<i64>, Option<i64>, Expected, Expected);
+#[cfg(target_arch = "aarch64")]
 type RealCase = (ArithOp, f64, f64, Expected, Expected);
+#[cfg(target_arch = "aarch64")]
 type Expected = Result<Cell, KernelError>;
 
 fn tier0(plan: &KernelPlan, batch: &Batch, dialect: Dialect) -> Outcome {
@@ -148,6 +153,7 @@ fn corpus() -> Vec<KernelPlan> {
 
 /// S9.1.1: every corpus plan, in both dialects, on edge-heavy and tame batches, gives Tier 1
 /// (with its deopts) exactly Tier 0's rows, NULLs, aggregates and errors.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_1_tier1_matches_tier0_on_the_expression_filter_and_aggregate_corpus() {
     let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
@@ -195,6 +201,7 @@ fn s9_1_1_tier1_matches_tier0_on_the_expression_filter_and_aggregate_corpus() {
 }
 
 /// S9.1.1: hand-computed dialect results, on both tiers.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_1_overflow_division_and_null_semantics_per_dialect() {
     let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
@@ -318,6 +325,7 @@ fn s9_1_1_overflow_division_and_null_semantics_per_dialect() {
 }
 
 /// S9.1.1: SQLite `sum()` raises "integer overflow"; PostgreSQL `sum(int8)` is an exact numeric.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_1_sum_overflow_errors_on_sqlite_and_widens_on_postgres() {
     let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
@@ -430,6 +438,7 @@ fn tier0_scan(plan: &KernelPlan, batches: &[Batch], dialect: Dialect) -> (Vec<Ce
 
 /// S9.1.2: a 500k-row scan starts on Tier 0, is promoted mid-scan once its interpreted time
 /// reaches the measured stitch time, and returns exactly Tier 0's rows and aggregates.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_2_a_long_scan_is_promoted_mid_scan_with_identical_output() {
     let plan = scan_plan();
@@ -480,6 +489,53 @@ fn s9_1_3_exec_denied_falls_back_to_tier0_with_identical_results() {
     );
 }
 
+/// S9.1.3: on targets without native stencil execution, `compile` and `measure_stitch` refuse with
+/// `Unsupported` while `Executor::run` and `Executor::run_scan` run on Tier 0 with bit-identical
+/// results.
+#[cfg(not(target_arch = "aarch64"))]
+#[test]
+fn s9_1_3_non_aarch64_refuses_tier1_compile_and_falls_back_to_tier0() {
+    assert_eq!(Isa::native(), None);
+    let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
+    let mut rng = Rng(0x5eed_0091);
+    for plan in corpus() {
+        assert_eq!(executor.compile(&plan), Err(CodeArenaError::Unsupported));
+        assert_eq!(
+            executor.measure_stitch(&plan),
+            Err(CodeArenaError::Unsupported)
+        );
+        for dialect in DIALECTS {
+            for (rows, tame) in [(0, true), (1, false), (64, true), (257, false)] {
+                let mut batch = fill(&plan, rows, &mut rng, tame);
+                let expected = tier0(&plan, &batch, dialect);
+                let mut agg = AggState::default();
+                let got = executor
+                    .run(&plan, None, &mut batch, dialect, &mut agg)
+                    .map(|out| (out, agg.finish(dialect)));
+                assert_eq!(got, expected, "{plan:?} {dialect:?} rows={rows}");
+            }
+        }
+    }
+    let scan = scan_plan();
+    assert_eq!(executor.compile(&scan), Err(CodeArenaError::Unsupported));
+    assert_eq!(
+        executor.measure_stitch(&scan),
+        Err(CodeArenaError::Unsupported)
+    );
+    for dialect in DIALECTS {
+        let mut batches = scan_batches(&scan, 20_000, 1024);
+        let expected = tier0_scan(&scan, &batches, dialect);
+        let outcome = executor.run_scan(&scan, &mut batches, dialect).unwrap();
+        assert_eq!(outcome.promoted_at, None, "{dialect:?}");
+        assert_eq!((outcome.column, outcome.agg), expected, "{dialect:?}");
+    }
+    let stats = executor.stats();
+    assert!(TierStats::get(&stats.tier0_fallbacks) > 0);
+    assert_eq!(TierStats::get(&stats.tier1_compiled), 0);
+    assert_eq!(TierStats::get(&stats.tier1_execs), 0);
+}
+
+#[cfg(target_arch = "aarch64")]
 fn plus_plan(k: i64) -> KernelPlan {
     KernelPlan::new(
         &[ColumnType::Int],
@@ -489,6 +545,7 @@ fn plus_plan(k: i64) -> KernelPlan {
     .unwrap()
 }
 
+#[cfg(target_arch = "aarch64")]
 fn plus_batch(plan: &KernelPlan) -> Batch {
     let mut batch = Batch::new(plan, 4).unwrap();
     for (row, v) in [Some(1), Some(2), None, Some(-5)].into_iter().enumerate() {
@@ -497,6 +554,7 @@ fn plus_batch(plan: &KernelPlan) -> Batch {
     batch
 }
 
+#[cfg(target_arch = "aarch64")]
 fn plus_expected(k: i64) -> Vec<Cell> {
     vec![
         Cell::Int(1 + k),
@@ -509,6 +567,7 @@ fn plus_expected(k: i64) -> Vec<Cell> {
 /// S9.1.4: 50,000 distinct plans through a 4 MiB arena while readers hold older kernels pinned:
 /// every plan returns its own patched immediate (no stale instruction cache), pinned kernels keep
 /// running exactly (no reuse under a running reader), and evicted tickets are refused as stale.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_4_fifty_thousand_plans_evict_under_pins_without_stale_code() {
     const PLANS: i64 = 50_000;
@@ -578,6 +637,7 @@ fn s9_1_4_fifty_thousand_plans_evict_under_pins_without_stale_code() {
 
 /// S9.1.4: a one-slot arena refuses a stitch with `AllSlotsPinned` while its kernel runs, and
 /// evicts it (refusing the old ticket as stale) once the pin is gone.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_4_a_pinned_slot_is_never_evicted_and_a_full_arena_refuses() {
     let slot_bytes = match Executor::new(1, ExecPolicy::Os).arena_error() {
@@ -824,6 +884,104 @@ fn s9_1_1_sqlite_compares_integers_with_reals_exactly() {
     assert_eq!(min_real(CmpOp::Gt, i64::MIN + 512), Cell::Int(1));
     assert_eq!(min_real(CmpOp::Eq, i64::MIN), Cell::Int(1));
     assert_eq!(min_real(CmpOp::Lt, i64::MIN), Cell::Int(0));
+
+    // `i64::MAX + 1` promotes to `+2^63` (`9223372036854775808.0`), which `i64::MAX as f64` rounds
+    // up to; exact comparison must still order `i64::MAX < +2^63`.
+    let max_real = |op: CmpOp, int: i64| {
+        sqlite_int_real(
+            vec![Op::IntArith(ArithOp::Add, 0, 1), Op::IntCmp(op, 3, 4)],
+            [i64::MAX, 1, 0, int],
+        )
+    };
+    assert_eq!(max_real(CmpOp::Lt, i64::MAX), Cell::Int(1));
+    assert_eq!(max_real(CmpOp::Eq, i64::MAX), Cell::Int(0));
+    assert_eq!(max_real(CmpOp::Gt, i64::MAX), Cell::Int(0));
+    assert_eq!(max_real(CmpOp::Le, i64::MAX), Cell::Int(1));
+    assert_eq!(max_real(CmpOp::Ge, i64::MAX), Cell::Int(0));
+    assert_eq!(max_real(CmpOp::Lt, i64::MAX - 512), Cell::Int(1));
+    assert_eq!(
+        sqlite_int_real(
+            vec![
+                Op::IntArith(ArithOp::Add, 0, 1),
+                Op::IntCmp(CmpOp::Gt, 4, 3)
+            ],
+            [i64::MAX, 1, 0, i64::MAX],
+        ),
+        Cell::Int(1),
+        "+2^63 > i64::MAX"
+    );
+    assert_eq!(
+        sqlite_int_real(
+            vec![
+                Op::IntArith(ArithOp::Add, 0, 1),
+                Op::IntCmp(CmpOp::Eq, 4, 3)
+            ],
+            [i64::MAX, 1, 0, i64::MAX],
+        ),
+        Cell::Int(0),
+        "+2^63 = i64::MAX"
+    );
+
+    // Squaring `+2^63` five times overflows `f64` to `+Inf` (slot 9); negating yields `-Inf`
+    // (slot 10); `+Inf + (-Inf)` yields NaN, which SQLite maps to `NULL` (slot 11).
+    let inf_nan_cmp = |cmp: Op, int: i64| {
+        sqlite_int_real(
+            vec![
+                Op::IntArith(ArithOp::Add, 0, 1),
+                Op::IntArith(ArithOp::Mul, 4, 4),
+                Op::IntArith(ArithOp::Mul, 5, 5),
+                Op::IntArith(ArithOp::Mul, 6, 6),
+                Op::IntArith(ArithOp::Mul, 7, 7),
+                Op::IntArith(ArithOp::Mul, 8, 8),
+                Op::Neg(9),
+                Op::IntArith(ArithOp::Add, 9, 10),
+                cmp,
+            ],
+            [i64::MAX, 1, 0, int],
+        )
+    };
+    assert_eq!(
+        inf_nan_cmp(Op::IntCmp(CmpOp::Lt, 3, 9), i64::MAX),
+        Cell::Int(1),
+        "i64::MAX < +Inf"
+    );
+    assert_eq!(
+        inf_nan_cmp(Op::IntCmp(CmpOp::Eq, 3, 9), i64::MAX),
+        Cell::Int(0),
+        "i64::MAX = +Inf"
+    );
+    assert_eq!(
+        inf_nan_cmp(Op::IntCmp(CmpOp::Gt, 9, 3), i64::MAX),
+        Cell::Int(1),
+        "+Inf > i64::MAX"
+    );
+    assert_eq!(
+        inf_nan_cmp(Op::IntCmp(CmpOp::Gt, 3, 10), i64::MIN),
+        Cell::Int(1),
+        "i64::MIN > -Inf"
+    );
+    assert_eq!(
+        inf_nan_cmp(Op::IntCmp(CmpOp::Eq, 3, 10), i64::MIN),
+        Cell::Int(0),
+        "i64::MIN = -Inf"
+    );
+    assert_eq!(
+        inf_nan_cmp(Op::IntCmp(CmpOp::Lt, 10, 3), i64::MIN),
+        Cell::Int(1),
+        "-Inf < i64::MIN"
+    );
+    for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Gt] {
+        assert_eq!(
+            inf_nan_cmp(Op::IntCmp(op, 3, 11), 0),
+            Cell::Null,
+            "0 {op:?} NaN (SQLite NULL)"
+        );
+        assert_eq!(
+            inf_nan_cmp(Op::IntCmp(op, 11, 3), 0),
+            Cell::Null,
+            "NaN {op:?} 0 (SQLite NULL)"
+        );
+    }
 }
 
 /// S9.1.1: SQLite `max()` over `-9223372036854775808.0` then `-9223372036854775807` is the
@@ -867,6 +1025,7 @@ fn s9_1_2_a_one_row_ad_hoc_scan_on_a_fresh_executor_never_stitches() {
 
 /// S9.1.1: a batch made for a plan with other slot types is refused on both tiers instead of
 /// reading an integer's bits as a real.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_1_a_batch_made_for_another_plan_is_refused_on_both_tiers() {
     let int_plan = KernelPlan::new(
@@ -914,6 +1073,7 @@ fn s9_1_1_a_batch_made_for_another_plan_is_refused_on_both_tiers() {
 
 /// S9.1.1: a kernel compiled for one plan, handed to `run` with another, is not run: `run`
 /// answers from Tier 0 and `PinnedKernel::run` refuses it.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_1_a_kernel_compiled_for_another_plan_is_never_run() {
     let ins = [ColumnType::Int, ColumnType::Int];
@@ -944,6 +1104,7 @@ fn s9_1_1_a_kernel_compiled_for_another_plan_is_never_run() {
 
 /// S9.1.4: a kernel compiled by one executor is refused as stale by another, whose arena may
 /// hold other code at the same slot and generation.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_4_a_kernel_from_another_executor_is_refused_as_stale() {
     let ins = [ColumnType::Int, ColumnType::Int];
@@ -973,6 +1134,7 @@ fn s9_1_4_a_kernel_from_another_executor_is_refused_as_stale() {
 /// other threads pin and run each freshly written kernel: every run returns its own patched
 /// immediate (the reader's instruction fetch sees the new bytes), or its ticket is refused as
 /// stale because the slot moved on.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn s9_1_4_readers_on_other_threads_run_freshly_recycled_slots_exactly() {
     const PAIRS: usize = 3;

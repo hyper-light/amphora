@@ -471,6 +471,16 @@ mod platform {
             unsafe {
                 std::arch::asm!("isb", options(nostack));
             }
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the slot holds a kernel `copy_patch` stitched from its verified SysV AMD64
+            // stencils (`x64.s`, taking `frame` in `rdi`), executable and cache-coherent since
+            // `write_slot`, and pinned against reuse by the caller's guard. The kernel reads and
+            // writes only `frame` and the `columns * rows` values and nulls the guard checked
+            // `frame` points to.
+            let kernel = unsafe {
+                std::mem::transmute::<*mut u8, unsafe extern "sysv64" fn(*mut KernelFrame)>(entry)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
             // SAFETY: the slot holds a kernel `copy_patch` stitched from its verified stencils for
             // this ISA, executable and cache-coherent since `write_slot`, and pinned against
             // reuse by the caller's guard. The kernel reads and writes only `frame` and the
@@ -528,7 +538,7 @@ mod platform {
         let field = |shift: u32| u32::try_from(ctr.checked_shr(shift).unwrap_or(0) & 0xf).ok();
         let dline = field(16).and_then(|log2_words| 4u64.checked_shl(log2_words));
         let iline = field(0).and_then(|log2_words| 4u64.checked_shl(log2_words));
-        let start = ptr as u64;
+        let start = u64::try_from(ptr.addr()).unwrap_or(0);
         let end = start.saturating_add(u64::try_from(len).unwrap_or(0));
         for (line, op) in [(dline, 0u8), (iline, 1u8)] {
             let Some(line) = line.filter(|&l| l > 0) else {
@@ -693,6 +703,13 @@ mod platform {
             unsafe {
                 std::arch::asm!("isb", options(nostack));
             }
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: see the Unix `call`; the slot holds verified, executable, pinned `x64.s`
+            // code assembled for the SysV AMD64 ABI (`frame` in `rdi`, not Windows x64 `rcx`).
+            let kernel = unsafe {
+                std::mem::transmute::<*mut u8, unsafe extern "sysv64" fn(*mut KernelFrame)>(entry)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
             // SAFETY: see the Unix `call`; the slot holds verified, executable, pinned code.
             let kernel = unsafe {
                 std::mem::transmute::<*mut u8, unsafe extern "C" fn(*mut KernelFrame)>(entry)

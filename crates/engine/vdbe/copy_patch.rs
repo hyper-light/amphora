@@ -1122,7 +1122,9 @@ pub enum PlanError {
 static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A validated plan: input types, operations and the slot type each writes. Its `id` names it to
-/// the kernel compiled from it, so no other plan runs that kernel.
+/// the kernel compiled from it, so no other plan runs that kernel. `PartialEq` compares `id`, so
+/// two calls to `KernelPlan::new` with the same operations are unequal; only a plan and its
+/// clones compare equal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelPlan {
     id: u64,
@@ -1392,7 +1394,14 @@ impl AggState {
     pub fn finish(&self, dialect: Dialect) -> AggValues {
         let sum = match (self.count, dialect, self.real) {
             (0, _, _) => Sum::Null,
-            (_, Dialect::Sqlite, Some((s, e))) => Sum::Real(s + e),
+            (_, Dialect::Sqlite, Some((s, e))) => {
+                let total = s + e;
+                if total.is_nan() {
+                    Sum::Null
+                } else {
+                    Sum::Real(total)
+                }
+            }
             (_, Dialect::Sqlite, None) => {
                 i64::try_from(self.int_sum).map_or(Sum::Numeric(self.int_sum), Sum::Int)
             }
@@ -2236,6 +2245,63 @@ mod tests {
         }
     }
 
+    /// SQLite `sum()` of `+Inf` and `-Inf` yields NaN internally and returns `NULL`
+    /// (`sqlite3VdbeMemSetDouble` turns NaN into NULL).
+    #[test]
+    fn sqlite_sum_of_opposing_infinities_is_null() {
+        for vals in [
+            vec![Cell::Real(f64::INFINITY), Cell::Real(f64::NEG_INFINITY)],
+            vec![Cell::Real(f64::NEG_INFINITY), Cell::Real(f64::INFINITY)],
+            vec![
+                Cell::Int(5),
+                Cell::Real(f64::INFINITY),
+                Cell::Real(f64::NEG_INFINITY),
+            ],
+        ] {
+            let mut agg = AggState::default();
+            for val in vals {
+                agg.add(Dialect::Sqlite, Cell::Int(1), val).unwrap();
+            }
+            let finished = agg.finish(Dialect::Sqlite);
+            assert_eq!(finished.sum, Sum::Null);
+            assert_eq!(finished.min, Cell::Real(f64::NEG_INFINITY));
+            assert_eq!(finished.max, Cell::Real(f64::INFINITY));
+        }
+    }
+
+    /// Exact `int_real_cmp` / `numeric_cmp` boundary cases: `i64::MAX` vs `+2^63`, `i64::MIN` vs
+    /// `-2^63`, `±Inf`, and `NaN` returning `None`.
+    #[test]
+    fn int_real_cmp_handles_i64_max_infinities_and_nan() {
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        assert_eq!(int_real_cmp(i64::MAX, TWO_POW_63), Some(Ordering::Less));
+        assert_eq!(
+            int_real_cmp(i64::MAX - 512, TWO_POW_63),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            numeric_cmp(Cell::Real(TWO_POW_63), Cell::Int(i64::MAX)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(int_real_cmp(i64::MIN, -TWO_POW_63), Some(Ordering::Equal));
+        assert_eq!(int_real_cmp(i64::MAX, f64::INFINITY), Some(Ordering::Less));
+        assert_eq!(
+            int_real_cmp(i64::MIN, f64::NEG_INFINITY),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            numeric_cmp(Cell::Real(f64::INFINITY), Cell::Int(i64::MAX)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            numeric_cmp(Cell::Real(f64::NEG_INFINITY), Cell::Int(i64::MIN)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(int_real_cmp(0, f64::NAN), None);
+        assert_eq!(int_real_cmp(i64::MAX, f64::NAN), None);
+        assert_eq!(numeric_cmp(Cell::Real(f64::NAN), Cell::Int(0)), None);
+    }
+
     fn executor_of(slots: usize) -> Executor {
         let slot_bytes = match Executor::new(1, ExecPolicy::Os).arena_error() {
             Some(CodeArenaError::BudgetTooSmall { slot_bytes, .. }) => slot_bytes,
@@ -2244,6 +2310,7 @@ mod tests {
         Executor::new(slots * slot_bytes, ExecPolicy::Os)
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn imm_kernel_runs(executor: &Executor, plan: &KernelPlan, kernel: &CompiledKernel) {
         let mut batch = Batch::new(plan, 2).unwrap();
         let out = executor
@@ -2275,19 +2342,37 @@ mod tests {
         );
     }
 
-    /// A stitch that panics mid-write gives its slot back: the next stitch into the one-slot
-    /// arena is installed and runs.
+    /// A stitch that panics mid-write gives its slot back: the next install into the one-slot
+    /// arena succeeds and can be pinned on every architecture (and runs on `aarch64`).
     #[test]
     fn a_panicking_stitch_leaves_its_slot_installable() {
         let executor = executor_of(1);
         panic_mid_stitch(&executor);
-        let plan = KernelPlan::new(&[ColumnType::Int], vec![Op::Imm(7)], None).unwrap();
-        let kernel = executor.compile(&plan).unwrap();
-        imm_kernel_runs(&executor, &plan, &kernel);
+        let arena = executor.arena.as_ref().unwrap();
+        let installed = arena
+            .install(4, 1, |slot| {
+                slot.copy_from_slice(&[0u8; 4]);
+                Ok(())
+            })
+            .unwrap();
+        assert!(installed.evicted);
+        let guard = arena.pin(installed.ticket).unwrap();
+        assert_eq!(
+            arena.install(4, 1, |_| Ok(())),
+            Err(CodeArenaError::AllSlotsPinned { slots: 1 })
+        );
+        drop(guard);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let plan = KernelPlan::new(&[ColumnType::Int], vec![Op::Imm(7)], None).unwrap();
+            let kernel = executor.compile(&plan).unwrap();
+            imm_kernel_runs(&executor, &plan, &kernel);
+        }
     }
 
     /// A stitch that panics mid-write gives the thread back its execute view of the arena: a
     /// kernel stitched before it runs on the same thread right after, with no stitch between.
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn a_panicking_stitch_restores_the_threads_execute_view() {
         let executor = executor_of(2);
