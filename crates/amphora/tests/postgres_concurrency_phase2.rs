@@ -429,6 +429,81 @@ fn s2_4_1_serializable_write_skew_refuses_one_doctor_40001() {
     assert_eq!(cell(&s[0].run(count)), "1");
 }
 
+/// S2.4.1 over seeded interleavings: four SERIALIZABLE doctors each begin, read how many are on
+/// call, take themselves off if they saw two or more, and commit, their steps interleaved in an
+/// order drawn from a fixed seed. Expect in every interleaving: a doctor still on call, exactly
+/// the committed doctors taken off, and `40001` the only refusal; and, across the rounds, some
+/// doctor taken off and some refused (so the check is not vacuous).
+#[test]
+fn s2_4_1_seeded_interleavings_keep_a_doctor_on_call() {
+    const DOCTORS: usize = 4;
+    const ROUNDS: usize = 24;
+    let count = "select count(*) from doctors where on_call = 1";
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let (mut taken_off, mut refusals) = (0, 0);
+    for round in 0..ROUNDS {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = sessions(&dir, i32::try_from(DOCTORS + 1).unwrap());
+        s[0].ok("create table doctors(doctor int not null, on_call int not null)");
+        s[0].ok("alter table doctors add primary key (doctor)");
+        for doctor in 1..=DOCTORS {
+            s[0].ok(&format!(
+                "insert into doctors(doctor, on_call) values ({doctor}, 1)"
+            ));
+        }
+        let mut step = [0u8; DOCTORS];
+        let mut saw = [0usize; DOCTORS];
+        let mut changed = [false; DOCTORS];
+        let mut refused = [false; DOCTORS];
+        let mut committed_off = 0;
+        while step.iter().any(|&n| n < 4) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let live: Vec<usize> = (0..DOCTORS).filter(|&d| step[d] < 4).collect();
+            let d = live[usize::try_from(seed % live.len() as u64).unwrap()];
+            let session = &mut s[d + 1];
+            let answered = match step[d] {
+                0 => session.run("begin isolation level serializable"),
+                1 => {
+                    let answered = session.run(count);
+                    if answered.sqlstates.is_empty() {
+                        saw[d] = cell(&answered).parse().unwrap();
+                    }
+                    answered
+                }
+                2 if saw[d] >= 2 => {
+                    changed[d] = true;
+                    session.run(&format!(
+                        "update doctors set on_call = 0 where doctor = {}",
+                        d + 1
+                    ))
+                }
+                2 => Answer::default(),
+                _ => {
+                    let answered = session.run("commit");
+                    if changed[d] && !refused[d] && answered.sqlstates.is_empty() {
+                        assert_eq!(answered.tags, ["COMMIT"], "round {round}");
+                        committed_off += 1;
+                    }
+                    answered
+                }
+            };
+            for state in &answered.sqlstates {
+                assert_eq!(state, "40001", "round {round}: doctor {}", d + 1);
+                refused[d] = true;
+            }
+            step[d] += 1;
+        }
+        let on_call: usize = cell(&s[0].ok(count)).parse().unwrap();
+        assert!(on_call >= 1, "round {round}: no doctor on call");
+        assert_eq!(on_call, DOCTORS - committed_off, "round {round}");
+        taken_off += committed_off;
+        refusals += refused.iter().filter(|&&r| r).count();
+    }
+    assert!(taken_off > 0 && refusals > 0, "{taken_off} {refusals}");
+}
+
 /// Commits the open transaction of `session`, expecting PostgreSQL's `COMMIT` and no refusal.
 fn commits(session: &mut Session) {
     let done = session.run("commit");
