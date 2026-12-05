@@ -1508,7 +1508,9 @@ impl Switch {
     /// `durable_visible` whenever no external undurable state or schema change exists. At `FULL`,
     /// reads settle their full snapshot start ([`Switch::settle_read_unlocked`]) while writes
     /// settle only externally owed commits ([`Switch::settle_snapshot`]) so concurrent group-commit
-    /// writers pipeline freely and settle via their own `F_FULLFSYNC` at commit.
+    /// writers pipeline freely: an autocommit write's own `F_FULLFSYNC` covers its snapshot before
+    /// it returns, and whatever a write shows before its commit is durable settles the snapshot
+    /// first ([`Switch::settle_open_snapshot`]).
     fn txn_locked(
         &self,
         state: &mut SwitchStateGuard<'_>,
@@ -1642,6 +1644,23 @@ impl Switch {
             Some(owed) => state.unlocked(|| self.settle_durable(owed)),
             None => Ok(()),
         }
+    }
+
+    /// Makes durable, at `FULL`, every commit the open transaction's snapshot holds (T-T1.3.1):
+    /// a write's snapshot begins at `visible` unsettled, so what the write shows before its own
+    /// commit is durable (a `RETURNING` row, the rows `changes()` counts in an explicit
+    /// transaction, a constraint's refusal) waits here first. A snapshot at or below
+    /// `durable_published` costs the state lock and one `Acquire` load.
+    pub(crate) fn settle_open_snapshot(&self) -> Result<()> {
+        if self.sync_mode() != SyncMode::Full {
+            return Ok(());
+        }
+        let start = self
+            .state
+            .lock()
+            .shared_txn()
+            .and_then(|txn| txn.lock().as_ref().map(|txn| txn.start));
+        start.map_or(Ok(()), |start| self.settle_read_ts(start))
     }
 
     /// Ensures a `FULL` read at `start` exposes no commit until it is durable on disk

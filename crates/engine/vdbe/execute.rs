@@ -5122,6 +5122,7 @@ pub fn halt(
                 program.connection.set_capture_data_changes_info(cdc_info);
             }
             if program.change_cnt_on {
+                program.settle_shown_snapshot()?;
                 program
                     .connection
                     .set_changes(state.n_change.load(Ordering::SeqCst));
@@ -5147,6 +5148,8 @@ pub fn halt(
             program.connection.set_capture_data_changes_info(cdc_info);
         }
         if program.change_cnt_on {
+            // Its count shows its snapshot before the transaction's commit is durable.
+            program.settle_shown_snapshot()?;
             program
                 .connection
                 .set_changes(state.n_change.load(Ordering::SeqCst));
@@ -7124,19 +7127,15 @@ pub enum OpProgramState {
     Running(Vec<RunningProgram>),
 }
 
+/// Its finished steps' rows were counted as each ended (`op_reset_count`); a step it was in the
+/// middle of counts none, as SQLite 3.54.1 drops an interrupted trigger frame's `nChange`.
 fn finish_subprogram(
     program: &Program,
-    caller: &ProgramState,
-    statement: &Statement,
     is_trigger: bool,
     subprogram_aborted: bool,
     saved_last_insert_rowid: Option<i64>,
     saved_changes_value: Option<i64>,
 ) {
-    // Its rows reach `total_changes()` with its caller's: when the statement that ran it ends and
-    // its transaction keeps them, never before a commit's verdict (AC-NS.2.1).
-    super::add_to_change_count(&caller.n_total_change, statement.n_total_change());
-
     // Only end trigger execution for normal completion. Error paths
     // already called end_trigger_execution() via abort() in the subprogram.
     if is_trigger && !subprogram_aborted {
@@ -7165,9 +7164,13 @@ pub fn op_reset_count(
         panic!("Expected Insn::ResetCount, got {insn:?}");
     }
 
-    // A trigger step's rows stay in `n_total_change` until the trigger ends (`finish_subprogram`).
+    // A trigger step's rows reach `total_changes()` as the step ends, so the trigger's later steps
+    // read the live count (SQLite 3.54.1 `OP_ResetCount`); a refused commit takes them back
+    // (`Program::commit_txn`).
     let nchange = state.n_change.swap(0, Ordering::SeqCst);
+    let ntotal_change = state.n_total_change.swap(0, Ordering::SeqCst);
     program.connection.set_changes(nchange);
+    program.connection.add_total_changes(ntotal_change);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -7312,8 +7315,6 @@ fn end_program<'a>(
     let aborted = end != ProgramEnd::Done;
     finish_subprogram(
         program,
-        caller,
-        &ended.statement,
         ended.is_trigger,
         aborted,
         ended.saved_last_insert_rowid,
@@ -7427,14 +7428,8 @@ pub(super) fn abort_active_subprogram(
     let mut result = Ok(());
     while let Some(mut ended) = running.pop() {
         let aborted = ended.statement.abort_subprogram(err);
-        let caller: &ProgramState = match running.last_mut() {
-            Some(caller) => caller.statement.subprogram_state(),
-            None => &*state,
-        };
         finish_subprogram(
             program,
-            caller,
-            &ended.statement,
             ended.is_trigger,
             true,
             ended.saved_last_insert_rowid,

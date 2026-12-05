@@ -5398,6 +5398,10 @@ impl Connection {
         self.total_changes.fetch_add(num_changes, Ordering::SeqCst);
     }
 
+    pub(crate) fn set_total_changes(&self, total_changes: i64) {
+        self.total_changes.store(total_changes, Ordering::SeqCst);
+    }
+
     pub fn set_changes(&self, num_changes: i64) {
         self.changes.store(num_changes, Ordering::SeqCst);
     }

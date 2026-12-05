@@ -2817,6 +2817,55 @@ fn t_t1_3_1_full_reads_settle_unacknowledged_peer_deferred_commits_across_all_en
         );
     }
 
+    // (c3) As (c2), after the reader's own OFF commit (ts1) and the peer's deferred one (ts2 >
+    // ts1): the explicit transaction's first read must begin past durable_published and see ts2,
+    // so the settle in Switch::reading(false) -> txn_locked(false) is what makes it durable.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let (_db, w_def, r, _other, storage) = setup_columnar(&live);
+        let copied = storage.copy_counts().copy;
+
+        r.execute("PRAGMA synchronous = OFF").unwrap();
+        r.execute("INSERT INTO side VALUES (1)").unwrap();
+        let ts_off = r.last_versioned_commit_ts();
+        r.execute("PRAGMA synchronous = FULL").unwrap();
+        w_def.set_versioned_deferred_sync(true);
+        w_def
+            .execute("INSERT INTO items VALUES (99999, 550)")
+            .unwrap();
+        let ts_def = w_def.last_versioned_commit_ts();
+        assert!(ts_def > ts_off);
+        assert!(
+            storage.durable_published() < ts_off,
+            "explicit-first-columnar-owed: non-vacuity: both commits start undurable"
+        );
+
+        r.execute("BEGIN").unwrap();
+        let seen = int_pairs(&r, AGG);
+        let durable_at_read = storage.durable_published();
+        assert!(
+            storage.copy_counts().copy > copied,
+            "explicit-first-columnar-owed: non-vacuity: column copy answered"
+        );
+        let after_cut = reopen_pairs(&live, &dir.path().join("cut"), false, AGG);
+        r.execute("ROLLBACK").unwrap();
+
+        assert_eq!(
+            seen,
+            [(3550, 3001)],
+            "explicit-first-columnar-owed: the read begins past its owed commit and sees the peer's"
+        );
+        assert!(
+            durable_at_read >= ts_def,
+            "explicit-first-columnar-owed: exposed commit {ts_def} before durable ({durable_at_read})"
+        );
+        assert_eq!(
+            after_cut, seen,
+            "explicit-first-columnar-owed: lost on power cut"
+        );
+    }
+
     // (d) Switch::renew() in READ COMMITTED renewing past durable_published onto an unacknowledged
     // peer Deferred commit without any OFF/catalog watermark.
     {
@@ -2877,6 +2926,392 @@ fn t_t1_3_1_full_reads_settle_unacknowledged_peer_deferred_commits_across_all_en
         assert_eq!(
             after_cut_at_renew, seen,
             "rc-renew: commit exposed by renew() lost on power cut"
+        );
+    }
+}
+
+/// The commit a `FULL` write statement showed, how durable the storage was when it showed it,
+/// and what a power cut right then kept.
+struct WriteShown {
+    committed: u64,
+    durable_at_show: u64,
+    after_cut: Vec<(i64, i64)>,
+}
+
+/// T-T1.3.1, AC-NS.2.1 (rev6 v1-agy `run_repro1_full_write_undurable.sh`): under
+/// `SyncMode::Full`, a write statement begins at `visible`, so its snapshot may hold another
+/// connection's commit not yet acknowledged, and it shows that snapshot before its own commit
+/// makes anything durable: a `RETURNING` row (in an explicit transaction, or an autocommit
+/// statement's first), the rows `changes()` counts in an explicit transaction, a `UNIQUE`
+/// refusal. Expect: what it shows is durable when it returns, and a power cut right after keeps it.
+#[test]
+fn t_t1_3_1_full_write_statements_show_only_durable_commits() {
+    const ITEMS: &str = "SELECT id, qty FROM items";
+    for case in [
+        "begin-update-returning",
+        "begin-delete-returning",
+        "begin-update-changes",
+        "autocommit-delete-returning-first-row",
+        "autocommit-insert-unique",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let cut = dir.path().join("cut");
+        std::fs::create_dir_all(&live).unwrap();
+        let db = open_dialect_db(&live.join("t.db"), false);
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        r.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)")
+            .unwrap();
+        let storage = r.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        w.set_versioned_deferred_sync(true);
+        w.execute("INSERT INTO items VALUES (55, 550)").unwrap();
+        let committed = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < committed,
+            "{case}: non-vacuity: the peer's commit starts undurable"
+        );
+        let run = match case {
+            "begin-update-returning" | "begin-delete-returning" => {
+                let (sql, want) = if case == "begin-update-returning" {
+                    (
+                        "UPDATE items SET qty = qty + 1 WHERE id = 55 RETURNING id, qty",
+                        (55, 551),
+                    )
+                } else {
+                    (
+                        "DELETE FROM items WHERE id = 55 RETURNING id, qty",
+                        (55, 550),
+                    )
+                };
+                r.execute("BEGIN").unwrap();
+                let mut stmt = r.prepare(sql).unwrap();
+                let seen = first_pair(&mut stmt);
+                let durable_at_show = storage.durable_published();
+                let after_cut = reopen_pairs(&live, &cut, false, ITEMS);
+                drop(stmt);
+                r.execute("ROLLBACK").unwrap();
+                assert_eq!(seen, [want], "{case}: the row it returned");
+                WriteShown {
+                    committed,
+                    durable_at_show,
+                    after_cut,
+                }
+            }
+            "begin-update-changes" => {
+                r.execute("BEGIN").unwrap();
+                r.execute("UPDATE items SET qty = 999 WHERE id = 55")
+                    .unwrap();
+                let durable_at_show = storage.durable_published();
+                let after_cut = reopen_pairs(&live, &cut, false, ITEMS);
+                assert_eq!(int_column(&r, "SELECT changes()"), [1], "{case}");
+                r.execute("ROLLBACK").unwrap();
+                WriteShown {
+                    committed,
+                    durable_at_show,
+                    after_cut,
+                }
+            }
+            "autocommit-delete-returning-first-row" => {
+                let mut stmt = r
+                    .prepare("DELETE FROM items WHERE id = 55 RETURNING id, qty")
+                    .unwrap();
+                let seen = first_pair(&mut stmt);
+                let durable_at_show = storage.durable_published();
+                let after_cut = reopen_pairs(&live, &cut, false, ITEMS);
+                stmt.reset().unwrap();
+                assert_eq!(seen, [(55, 550)], "{case}: the row it returned");
+                WriteShown {
+                    committed,
+                    durable_at_show,
+                    after_cut,
+                }
+            }
+            _ => {
+                let refused = r.execute("INSERT INTO items VALUES (55, 999)");
+                let durable_at_show = storage.durable_published();
+                let after_cut = reopen_pairs(&live, &cut, false, ITEMS);
+                assert!(
+                    matches!(refused, Err(LimboError::Constraint(_))),
+                    "{case}: the peer's row refuses the insert: {refused:?}"
+                );
+                WriteShown {
+                    committed,
+                    durable_at_show,
+                    after_cut,
+                }
+            }
+        };
+        assert!(
+            run.durable_at_show >= run.committed,
+            "{case}: showed commit {} before it was durable ({})",
+            run.committed,
+            run.durable_at_show
+        );
+        assert_eq!(
+            run.after_cut,
+            [(55, 550)],
+            "{case}: what it showed was lost on a power cut"
+        );
+    }
+}
+
+/// T-T1.3.1, AC-NS.2.1 (rev6 v1-agy `run_repro1_full_write_undurable.sh`, pure `FULL`): one
+/// `FULL` connection's autocommit insert, stepped with a waker, has published its commit and
+/// returned `IO` before its `F_FULLFSYNC`; another `FULL` connection inserts the same key. Expect:
+/// the `UNIQUE` refusal returns only once the commit it reveals is durable.
+#[test]
+fn t_t1_3_1_a_full_unique_refusal_waits_for_the_commit_it_reveals() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_dialect_db(&dir.path().join("t.db"), false);
+    let w = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let r = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    w.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)")
+        .unwrap();
+    let storage = w.versioned_storage().unwrap();
+    storage.sync_through(storage.newest()).unwrap();
+    let mut first = w.prepare("INSERT INTO items VALUES (55, 550)").unwrap();
+    let step = first.step_with_waker(Waker::noop()).unwrap();
+    assert!(
+        matches!(step, StepResult::IO),
+        "non-vacuity: the first insert waits for its F_FULLFSYNC: {step:?}"
+    );
+    let committed = w.last_versioned_commit_ts();
+    let refused = r.execute("INSERT INTO items VALUES (55, 999)");
+    let durable_at_refusal = storage.durable_published();
+    assert!(
+        matches!(refused, Err(LimboError::Constraint(_))),
+        "the published row refuses the second insert: {refused:?}"
+    );
+    assert!(
+        durable_at_refusal >= committed,
+        "the refusal revealed commit {committed} before it was durable ({durable_at_refusal})"
+    );
+    drive_to_end(&mut first, true).unwrap();
+}
+
+fn versioned_sqlite() -> (
+    tempfile::TempDir,
+    Arc<Database>,
+    Arc<amphora_engine::Connection>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_dialect_db(&dir.path().join("t.db"), false);
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    (dir, db, conn)
+}
+
+/// AC-NS.2.1 (rev6 v1-agy `run_repro2_trigger_total_changes_stale.sh`, v1-claude
+/// `run_repro_total_changes_aborted_trigger_rows.sh`): `total_changes()` counts a trigger step's
+/// rows when the step ends (SQLite 3.54.1 `OP_ResetCount`), so a trigger body reads the live count,
+/// a statement aborted after its triggers ran keeps their rows counted, and a trigger step a
+/// `FAIL` interrupted counts none. Expect: SQLite 3.54.1's counts on the same scripts (`sqlite3
+/// :memory:`, recorded in each case).
+#[test]
+fn ac_ns_2_1_total_changes_counts_trigger_steps_as_sqlite_does() {
+    // One trigger reading (changes(), total_changes()) after its own insert: SQLite audit
+    // [(1, 1), (1, 3)], then (2, 6).
+    {
+        let (_dir, _db, conn) = versioned_sqlite();
+        for sql in [
+            "CREATE TABLE a(x INTEGER)",
+            "CREATE TABLE b(x INTEGER)",
+            "CREATE TABLE audit(c INTEGER, tc INTEGER)",
+            "CREATE TRIGGER tr AFTER INSERT ON a BEGIN INSERT INTO b VALUES (NEW.x); \
+             INSERT INTO audit VALUES (changes(), total_changes()); END",
+            "INSERT INTO a VALUES (1), (2)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        assert_eq!(
+            int_pairs(&conn, "SELECT c, tc FROM audit ORDER BY rowid"),
+            [(1, 1), (1, 3)],
+            "single trigger: counts read inside the trigger"
+        );
+        assert_eq!(
+            int_pairs(&conn, "SELECT changes(), total_changes()"),
+            [(2, 6)],
+            "single trigger: counts after the statement"
+        );
+    }
+    // Nested triggers a -> tr1 -> b -> tr2 -> c: SQLite log [(2, 1, 1), (1, 1, 3)], then (1, 5).
+    {
+        let (_dir, _db, conn) = versioned_sqlite();
+        for sql in [
+            "CREATE TABLE a(x INTEGER PRIMARY KEY)",
+            "CREATE TABLE b(x INTEGER PRIMARY KEY)",
+            "CREATE TABLE c(x INTEGER PRIMARY KEY)",
+            "CREATE TABLE log(who INTEGER, ch INTEGER, tc INTEGER)",
+            "CREATE TRIGGER tr1 AFTER INSERT ON a BEGIN INSERT INTO b VALUES (NEW.x); \
+             INSERT INTO log VALUES (1, changes(), total_changes()); END",
+            "CREATE TRIGGER tr2 AFTER INSERT ON b BEGIN INSERT INTO c VALUES (NEW.x); \
+             INSERT INTO log VALUES (2, changes(), total_changes()); END",
+            "INSERT INTO a VALUES (1)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let log: Vec<(i64, i64, i64)> = conn
+            .prepare("SELECT who, ch, tc FROM log ORDER BY rowid")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_int().unwrap(),
+                    r[1].as_int().unwrap(),
+                    r[2].as_int().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            log,
+            [(2, 1, 1), (1, 1, 3)],
+            "nested triggers: counts read inside"
+        );
+        assert_eq!(
+            int_pairs(&conn, "SELECT changes(), total_changes()"),
+            [(1, 5)],
+            "nested triggers: counts after the statement"
+        );
+    }
+    // s8: an autocommit insert aborted by UNIQUE after its trigger logged two rows: SQLite (0, 4).
+    {
+        let (_dir, _db, conn) = versioned_sqlite();
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE log(x)",
+            "CREATE TRIGGER tl AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.id); END",
+            "INSERT INTO t VALUES (3)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let refused = conn.execute("INSERT INTO t VALUES (5),(6),(3),(7)");
+        assert!(
+            matches!(refused, Err(LimboError::Constraint(_))),
+            "s8: {refused:?}"
+        );
+        assert_eq!(
+            int_pairs(&conn, "SELECT changes(), total_changes()"),
+            [(0, 4)],
+            "s8: the aborted statement's trigger rows stay counted"
+        );
+        assert_eq!(int_column(&conn, "SELECT count(*) FROM log"), [1], "s8");
+    }
+    // s5: a trigger FAIL in autocommit (SQLite (3, 6)), then an explicit transaction's insert
+    // aborted by UNIQUE after its trigger logged two rows (SQLite (0, 8), and (0, 8) after COMMIT).
+    {
+        let (_dir, _db, conn) = versioned_sqlite();
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE log(x UNIQUE)",
+            "INSERT INTO log VALUES (3)",
+            "CREATE TRIGGER tl AFTER INSERT ON t BEGIN \
+             INSERT OR FAIL INTO log VALUES (new.id); END",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let failed = conn.execute("INSERT INTO t VALUES (1),(2),(3),(4)");
+        assert!(
+            matches!(failed, Err(LimboError::Constraint(_))),
+            "s5: {failed:?}"
+        );
+        assert_eq!(
+            int_pairs(&conn, "SELECT changes(), total_changes()"),
+            [(3, 6)],
+            "s5: a trigger FAIL keeps the rows before it"
+        );
+        conn.execute("BEGIN").unwrap();
+        let refused = conn.execute("INSERT INTO t VALUES (5),(6),(3),(7)");
+        assert!(
+            matches!(refused, Err(LimboError::Constraint(_))),
+            "s5: {refused:?}"
+        );
+        assert_eq!(
+            int_pairs(&conn, "SELECT changes(), total_changes()"),
+            [(0, 8)],
+            "s5: the aborted statement's trigger rows stay counted"
+        );
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(
+            int_pairs(&conn, "SELECT changes(), total_changes()"),
+            [(0, 8)],
+            "s5: after COMMIT"
+        );
+        assert_eq!(int_column(&conn, "SELECT count(*) FROM t"), [3], "s5");
+        assert_eq!(int_column(&conn, "SELECT count(*) FROM log"), [3], "s5");
+    }
+    // A nested trigger's RAISE(FAIL) on the third row: the interrupted step's rows are not
+    // counted. SQLite (3, 8), with three rows in each of a, b and c.
+    {
+        let (_dir, _db, conn) = versioned_sqlite();
+        for sql in [
+            "CREATE TABLE a(x INTEGER PRIMARY KEY)",
+            "CREATE TABLE b(x)",
+            "CREATE TABLE c(x)",
+            "CREATE TRIGGER ta AFTER INSERT ON a BEGIN INSERT INTO b VALUES (new.x); END",
+            "CREATE TRIGGER tb AFTER INSERT ON b BEGIN INSERT INTO c VALUES (new.x); \
+             SELECT RAISE(FAIL, 'stop') WHERE new.x = 3; END",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let failed = conn.execute("INSERT INTO a VALUES (1),(2),(3),(4)");
+        assert!(
+            matches!(failed, Err(LimboError::Raise(..))),
+            "raise-fail: {failed:?}"
+        );
+        assert_eq!(
+            int_pairs(&conn, "SELECT changes(), total_changes()"),
+            [(3, 8)],
+            "raise-fail: counts"
+        );
+        for table in ["a", "b", "c"] {
+            assert_eq!(
+                int_column(&conn, &format!("SELECT count(*) FROM {table}")),
+                [3],
+                "raise-fail: rows kept in {table}"
+            );
+        }
+    }
+    // An explicit transaction's INSERT OR FAIL whose trigger logged the row before the failing
+    // one: SQLite (1, 4), counted once.
+    {
+        let (_dir, _db, conn) = versioned_sqlite();
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE log(x)",
+            "CREATE TRIGGER tl AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.id); END",
+            "INSERT INTO t VALUES (9)",
+            "BEGIN",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let failed = conn.execute("INSERT OR FAIL INTO t VALUES (1),(9),(2)");
+        assert!(
+            matches!(failed, Err(LimboError::Constraint(_))),
+            "explicit-fail: {failed:?}"
+        );
+        assert_eq!(
+            int_pairs(&conn, "SELECT changes(), total_changes()"),
+            [(1, 4)],
+            "explicit-fail: counts"
+        );
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(
+            int_column(&conn, "SELECT count(*) FROM log"),
+            [2],
+            "explicit-fail"
         );
     }
 }

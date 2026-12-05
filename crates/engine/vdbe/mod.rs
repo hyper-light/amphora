@@ -1116,6 +1116,9 @@ pub struct ProgramState {
     has_stmt_transaction: bool,
     pub n_change: AtomicI64,
     pub n_total_change: AtomicI64,
+    /// The connection's `total_changes()` when this statement began: what a refused commit puts
+    /// it back to, its triggers' rows (counted as each of their steps ends) included (AC-NS.2.1).
+    total_changes_before: i64,
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
@@ -1544,6 +1547,7 @@ impl ProgramState {
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
+            total_changes_before: 0,
             explain_state: RwLock::new(ExplainState::default()),
             pending_fail_error: None,
             pending_fail_prepare_error: None,
@@ -3205,6 +3209,9 @@ impl Program {
         waker: Option<&Waker>,
     ) -> ProgramStep {
         state.async_commit_durability = waker.is_some();
+        if self.change_cnt_on && state.execution_state == ProgramExecutionState::Init {
+            state.total_changes_before = self.connection.total_changes();
+        }
         state.execution_state = ProgramExecutionState::Running;
         let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
         let vdbe_trace = self.connection.get_vdbe_trace();
@@ -3217,6 +3224,14 @@ impl Program {
         if state.rows_timed.is_some() {
             self.time_rows(state, entered, &result);
         }
+        // A write's `RETURNING` row shows its snapshot before its own commit is durable.
+        let result = match result {
+            ProgramStep::Row if self.change_cnt_on => match self.settle_shown_snapshot() {
+                Ok(()) => ProgramStep::Row,
+                Err(e) => ProgramStep::Error(Box::new(e)),
+            },
+            other => other,
+        };
         match &result {
             ProgramStep::Row => {}
             ProgramStep::Done => {
@@ -3798,6 +3813,43 @@ impl Program {
     /// which waits for it before returning `StepResult::Done`: pass it only from a step that ends
     /// with `Done`, never from one returning an error after it commits (`FAIL`).
     pub fn commit_txn(
+        &self,
+        pager: Arc<Pager>,
+        program_state: &mut ProgramState,
+        mv_store: Option<&Arc<MvStore>>,
+        rollback: bool,
+        async_durable: bool,
+    ) -> IOResultOr<()> {
+        let ended = self.end_txn(pager, program_state, mv_store, rollback, async_durable);
+        if ended.is_err() && !rollback {
+            self.uncount_refused(program_state);
+        }
+        ended
+    }
+
+    /// A statement whose commit was refused changed no row (AC-NS.2.1): `changes()` is 0 and
+    /// `total_changes()` is where it stood when the statement began, the rows its triggers' steps
+    /// counted as they ended taken back with it.
+    fn uncount_refused(&self, state: &ProgramState) {
+        if self.change_cnt_on {
+            self.connection
+                .set_total_changes(state.total_changes_before);
+            self.connection.set_changes(0);
+        }
+    }
+
+    /// What a write statement shows of its snapshot before its own commit is durable (a
+    /// `RETURNING` row, the rows `changes()` counts in an explicit transaction, a constraint's
+    /// refusal) is shown only once every commit in that snapshot is (T-T1.3.1,
+    /// [`Switch::settle_open_snapshot`]).
+    ///
+    /// [`Switch::settle_open_snapshot`]: crate::storage::versioned::switch::Switch::settle_open_snapshot
+    pub(crate) fn settle_shown_snapshot(&self) -> Result<()> {
+        self.connection
+            .each_versioned(|switch| switch.settle_open_snapshot())
+    }
+
+    fn end_txn(
         &self,
         pager: Arc<Pager>,
         program_state: &mut ProgramState,
@@ -4586,6 +4638,24 @@ impl Program {
                 // is rolling back the whole MVCC transaction.
             }
             let must_rollback_tx_if_needed = can_autocommit_now || changed_shared_mvcc_auto_txn;
+            // A constraint's refusal shows what the statement's snapshot holds: at `FULL` it is
+            // returned only once that snapshot is durable (T-T1.3.1).
+            if matches!(
+                err,
+                Some(
+                    LimboError::Constraint(_)
+                        | LimboError::ForeignKeyConstraint(_)
+                        | LimboError::Raise(..)
+                )
+            ) {
+                if let Err(e) = self.settle_shown_snapshot() {
+                    capture_abort_error(
+                        &mut abort_error,
+                        e,
+                        "Failed to make the refused statement's snapshot durable",
+                    );
+                }
+            }
             if err.is_some() && !pager.is_checkpointing() {
                 // For ON CONFLICT FAIL, do NOT rollback the statement savepoint —
                 // changes made before the error should persist.
@@ -4720,6 +4790,7 @@ impl Program {
                                     );
                                 }
                                 self.rollback_current_txn(pager);
+                                self.uncount_refused(state);
                                 0
                             } else if can_autocommit_now {
                                 // Autocommit FAIL: commit partial changes.
@@ -4781,6 +4852,7 @@ impl Program {
                                     // aborts the statement's transaction and keeps no row.
                                     execute::index_method_abort_statement_all(state);
                                     self.rollback_current_txn(pager);
+                                    self.uncount_refused(state);
                                     0
                                 }
                             } else {
@@ -4796,7 +4868,10 @@ impl Program {
                                             e,
                                             "Failed to register index-method transaction during FAIL abort",
                                         );
+                                        committable = false;
                                     }
+                                }
+                                if committable {
                                     if self.change_cnt_on {
                                         self.connection.add_total_changes(
                                             state.n_total_change.load(Ordering::SeqCst),
@@ -4804,6 +4879,7 @@ impl Program {
                                     }
                                     state.n_change.load(Ordering::SeqCst)
                                 } else {
+                                    execute::index_method_abort_statement_all(state);
                                     0
                                 }
                             }
