@@ -2710,6 +2710,21 @@ mod tests {
         assert_eq!(main.db.v.clock.writers_of(tree), 0);
     }
 
+    /// AC-NS.2.1: do: a connection in autocommit, with no transaction of its own begun, is
+    /// closed while its switch holds an open transaction that wrote a row of `t` (a nested or
+    /// cut-short statement's), the switch kept alive past the connection. Expect: the close
+    /// returns `Ok` having rolled that transaction back: `t` counted with one writer before,
+    /// none after, though the closed connection's drop rolls back nothing.
+    #[test]
+    fn a_connection_closed_with_its_switchs_transaction_open_rolls_it_back() {
+        let (conn, tree) = conn_with_t();
+        let main = conn.versioned.as_ref().unwrap().clone();
+        hold_a_write(&main, tree);
+        assert!(conn.get_auto_commit());
+        conn.close().unwrap();
+        assert_eq!(main.db.v.clock.writers_of(tree), 0);
+    }
+
     /// A connection on versioned storage with a table `t`, and `t`'s tree.
     fn conn_with_t() -> (Arc<crate::Connection>, u64) {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());

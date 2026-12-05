@@ -6232,13 +6232,17 @@ impl Clock {
         self.visible.store(next, Ordering::Release);
     }
 
-    fn set_aborted(&self, txn: &mut Txn) -> Result<()> {
+    /// Marks `txn` aborted. `holding`: rows it wrote still name it, so its status stays
+    /// resolvable until they go (`TxnStatusTable::abort_holding`).
+    fn set_aborted(&self, txn: &mut Txn, holding: bool) -> Result<()> {
         if txn.finalized {
             return Ok(());
         }
         let raw = txn.id ^ TX;
         if let Some(ref overflow) = txn.overflow {
             overflow.set_status(raw, STATUS_ABORTED)?;
+        } else if holding {
+            self.statuses.abort_holding(raw)?;
         } else {
             self.statuses.abort(raw)?;
         }
@@ -6280,7 +6284,7 @@ impl Clock {
         scratch_out: Option<&mut Option<TxnScratch>>,
     ) -> Result<()> {
         if !txn.finalized {
-            self.set_aborted(txn)?;
+            self.set_aborted(txn, !release_overflow)?;
         }
         if release_overflow {
             if let Some(overflow) = txn.overflow.take() {
@@ -9120,28 +9124,29 @@ impl VTree {
                 let mut heads = shard.write();
                 // `prior`: the committed version a dropped transaction's covers in the leaf,
                 // which the leaf takes back (`None` inside: that version is a delete).
-                let (newest, cell, prior) = match heads.get(key) {
+                // `mine`: the row is already this transaction's, written or locked by it before.
+                let (newest, cell, prior, mine) = match heads.get(key) {
                     Some(head) => match clock.resolve_head(head)? {
-                        Writer::Committed(ts) => (ts, cell, None),
+                        Writer::Committed(ts) => (ts, cell, None, false),
                         // A dropped transaction's version of a row that had none before: the
                         // row is as absent as if its cell were not there.
-                        Writer::Aborted if head.undo_head.is_none() => (0, None, None),
+                        Writer::Aborted if head.undo_head.is_none() => (0, None, None, false),
                         Writer::Aborted => {
                             let (prior_ts, _, prior_value) = self.undo_top(head.undo_head)?;
-                            (prior_ts, cell, Some(prior_value))
+                            (prior_ts, cell, Some(prior_value), false)
                         }
-                        Writer::Open(_) => (0, cell, None),
+                        Writer::Open(id) => (0, cell, None, id == txn.id),
                     },
                     None => match cell.and_then(|c| c.inline_writer) {
                         Some(w) => match clock.resolve(w)? {
-                            Writer::Committed(ts) => (ts, cell, None),
-                            Writer::Open(_) => (0, cell, None),
+                            Writer::Committed(ts) => (ts, cell, None, false),
+                            Writer::Open(id) => (0, cell, None, id == txn.id),
                             // An insert a transaction dropped without a pool left in place
                             // (`TxnStatusTable::abort_holding`): no snapshot ever saw it, so the
                             // row is as absent as if its cell were not there.
-                            Writer::Aborted => (0, None, None),
+                            Writer::Aborted => (0, None, None, false),
                         },
-                        None => (0, cell, None),
+                        None => (0, cell, None, false),
                     },
                 };
                 let Some(c) = cell else {
@@ -9180,7 +9185,7 @@ impl VTree {
                     Some(val) => Change::Put(Cow::Owned(val), flags),
                     None => Change::Mark(flags),
                 };
-                Ok((change, (newest, removed, true)))
+                Ok((change, (newest, removed, !mine)))
             })
         };
         let taken = match take(txn) {
@@ -9191,11 +9196,13 @@ impl VTree {
             taken => taken,
         };
         let (newest, removed, took) = taken?;
-        if newest <= seen {
-            return Ok(Locked::Held);
-        }
+        // Held or moved, the row taken is no change of the transaction's until it writes it:
+        // its commit puts the row back unwritten, and a rollback to a later savepoint resets it.
         if took {
             txn.locked.push((self.id, key.to_vec()));
+        }
+        if newest <= seen {
+            return Ok(Locked::Held);
         }
         Ok(Locked::Moved { removed })
     }
@@ -9744,7 +9751,17 @@ impl VTree {
                             clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                             return Err(txn.taken(None));
                         }
-                        _ => {}
+                        // A dropped transaction's version over a commit newer than the snapshot:
+                        // the row is that commit, which its undo record keeps.
+                        Writer::Aborted
+                            if self
+                                .undo_top_ts(head.undo_head)?
+                                .is_some_and(|ts| ts > txn.start) =>
+                        {
+                            clock.observe_hot_key_conflict(self.id, key, txn.started_at);
+                            return Err(txn.taken(None));
+                        }
+                        Writer::Open(_) | Writer::Committed(_) | Writer::Aborted => {}
                     }
                 } else if let Some(w) = cell.and_then(|c| c.inline_writer) {
                     match clock.resolve(w)? {
@@ -10299,11 +10316,11 @@ impl VTree {
             return Ok(false);
         }
         let mut detached = DetachedCharges::new(&clock.budget);
-        let res = (|| -> Result<()> {
+        let res = (|| -> Result<bool> {
             let shard = self.heads(key)?;
             let mut heads = shard.write();
             let Some(head) = heads.get_mut(key).filter(|h| owned(h)) else {
-                return Ok(());
+                return Ok(false);
             };
             let forget = if head.undo_head.is_none() {
                 true
@@ -10330,10 +10347,10 @@ impl VTree {
             let _ = shard
                 .open_writers
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-            Ok(())
+            Ok(true)
         })();
         drop(detached);
-        res.map(|()| true)
+        res
     }
 
     /// The undo record `handle` names: its commit timestamp, the record before it, and its value
@@ -13961,6 +13978,7 @@ impl Versioned {
     ) -> Result<Option<TxnScratch>> {
         txn.check_budget(&self.clock.budget)?;
         let mut iw_rem = txn.inline_writes.len();
+        let mut restored = Ok(());
         for (idx, (tree, key)) in txn.changed.iter().enumerate().rev() {
             let inline_loc = iw_rem
                 .checked_sub(1)
@@ -13971,7 +13989,7 @@ impl Versioned {
             }
             // Unpinned slot lookup keeps abort immune to `op_workers` exhaustion; a tree already
             // dropped and reclaimed has no heads left to restore.
-            if let Some(restored) = self.with_tree_slot_unpinned(*tree, |t| match inline_loc {
+            if let Some(Err(e)) = self.with_tree_slot_unpinned(*tree, |t| match inline_loc {
                 Some(loc) => t.restore_inline(
                     &self.pool,
                     d,
@@ -13982,11 +14000,34 @@ impl Versioned {
                 ),
                 None => t.restore(&self.pool, d, &self.clock, txn, key),
             }) {
-                restored?;
+                restored = Err(e);
+                break;
+            }
+        }
+        // A restore refused leaves rows naming `txn`, as a transaction dropped with no pool does:
+        // aborted, its status is held for them (`TxnStatusTable::abort_holding`) and its
+        // open-inline entries go, but it ends all the same: no longer a writer, its waiters woken.
+        let left = restored.is_err();
+        if left {
+            for loc in &txn.inline_writes {
+                if let Some((tree, key)) = txn.changed.get(loc.changed_idx) {
+                    if let Some(entry) = tree
+                        .checked_add(1)
+                        .and_then(|slot_id| self.trees.get_initialized_unpinned(slot_id))
+                    {
+                        entry.with_vtree(|t| {
+                            t.remove_open_inline(
+                                usize::try_from(loc.open_shard).unwrap_or(0),
+                                txn.id,
+                                key,
+                            );
+                        });
+                    }
+                }
             }
         }
         txn.inline_writes.clear();
-        self.clock.set_aborted(txn)?;
+        let aborted = self.clock.set_aborted(txn, left);
         let rowid_rewound = self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees);
         let mut scratch = None;
         let out = if matches!(recycle, ScratchRecycle::Extract) {
@@ -13994,7 +14035,10 @@ impl Versioned {
         } else {
             None
         };
-        self.clock.forget_with(txn, recycle, true, out)?;
+        let forgot = self.clock.forget_with(txn, recycle, !left, out);
+        restored?;
+        aborted?;
+        forgot?;
         rowid_rewound?;
         Ok(scratch)
     }
@@ -19200,11 +19244,15 @@ mod tests {
 
     /// Do: a reader whose snapshot holds `k = v0` asks for `k` checking for unsealed commits
     /// (an autocommit blind write's probe) after a later commit deleted `k` and another
-    /// transaction then put it again, that one still open and, second time, dropped. Expect:
-    /// told a newer commit exists (`NewerCommitted`) both times, never `v0` as found (AC-NS.2.1).
+    /// transaction then put it again, that one still open and, second time, dropped; the delete
+    /// kept as the new version's undo record, or moved first by collection to the graveyard.
+    /// Expect: told a newer commit exists (`NewerCommitted`) every time, never `v0` as found
+    /// (AC-NS.2.1).
     #[test]
     fn a_checked_read_under_another_writers_version_reports_the_newer_commit_beneath() {
-        for drop_writer in [false, true] {
+        for (drop_writer, evacuate_to_graveyard) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let v = db();
             let t = v.tree(0).unwrap();
             let mut d = Descender::new();
@@ -19216,6 +19264,14 @@ mod tests {
             let mut del = v.clock.begin().unwrap();
             t.remove(&v.pool, &mut d, &v.clock, &mut del, b"k").unwrap();
             v.commit(del, &mut d).unwrap();
+            if evacuate_to_graveyard {
+                v.collect(&mut d).unwrap();
+            }
+            assert_eq!(
+                t.graveyard_has_newer_delete(b"k", reader.snapshot().start),
+                evacuate_to_graveyard,
+                "drop_writer={drop_writer} evacuate_to_graveyard={evacuate_to_graveyard}"
+            );
             let mut open = v.clock.begin().unwrap();
             assert_eq!(
                 t.put(&v.pool, &mut d, &v.clock, &mut open, b"k", b"new")
@@ -19239,11 +19295,79 @@ mod tests {
                 t.get_into_checked(ctx, &mut d, b"k", &mut Vec::new())
                     .unwrap(),
                 GetIntoState::NewerCommitted,
-                "drop_writer={drop_writer}"
+                "drop_writer={drop_writer} evacuate_to_graveyard={evacuate_to_graveyard}"
             );
             if let Some(open) = open {
                 v.abort(open, &mut d).unwrap();
             }
         }
+    }
+
+    /// Do: a transaction whose snapshot began before `k`'s first commit removes `k` after
+    /// another transaction changed that commit (a put, or a remove) and was dropped without
+    /// commit or abort. Expect: refused as a write-write conflict (the commit beneath the dropped
+    /// writer's version is newer than its snapshot: first committer wins), never `Ok(None)` as
+    /// if no row had been committed there (AC-NS.2.1).
+    #[test]
+    fn a_remove_under_a_dropped_writers_version_of_a_newer_commit_is_refused() {
+        for remove in [false, true] {
+            let v = db();
+            let t = v.tree(0).unwrap();
+            let mut d = Descender::new();
+            let mut late = v.clock.begin().unwrap();
+            a_dropped_writer_over_a_committed_row(&v, &t, &mut d, remove);
+            assert!(
+                matches!(
+                    t.remove(&v.pool, &mut d, &v.clock, &mut late, b"k"),
+                    Err(LimboError::WriteWriteConflict)
+                ),
+                "remove={remove}"
+            );
+            v.abort(late, &mut d).unwrap();
+        }
+    }
+
+    /// Do: a READ COMMITTED transaction locks `k` (held: no commit since its statement saw
+    /// `v0`), takes a savepoint, puts `k = v1`, and rolls back to the savepoint. Expect: the
+    /// rollback succeeds, never refused as a row changed before the savepoint with no change of
+    /// it; `k` reads `v0` to the transaction, and to a reader after it commits (AC-NS.2.1,
+    /// T-PG.15.1).
+    #[test]
+    fn a_rollback_to_a_savepoint_after_a_held_lock_restores_the_locked_row() {
+        let v = db();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut first = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut first, b"k", b"v0")
+            .unwrap();
+        v.commit(first, &mut d).unwrap();
+        let mut locker = v.clock.begin().unwrap();
+        locker.isolate(Rules {
+            validation: Some(Validation::Snapshot),
+            waits: true,
+            follows: true,
+        });
+        let seen = locker.snapshot().start;
+        assert_eq!(
+            t.lock(&v.pool, &mut d, &v.clock, &mut locker, b"k", seen)
+                .unwrap(),
+            Locked::Held
+        );
+        let sp = locker.savepoint();
+        t.put(&v.pool, &mut d, &v.clock, &mut locker, b"k", b"v1")
+            .unwrap();
+        v.rollback_to(&mut locker, sp, &mut d).unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &locker.newest(), b"k")
+                .unwrap(),
+            Some(b"v0".to_vec())
+        );
+        v.commit(locker, &mut d).unwrap();
+        let reader = v.clock.begin().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &reader.snapshot(), b"k")
+                .unwrap(),
+            Some(b"v0".to_vec())
+        );
     }
 }
