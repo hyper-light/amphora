@@ -640,6 +640,432 @@ impl Drop for ExplicitCheckpointGuard {
     }
 }
 
+/// Lock-free connection-level metrics accumulator replacing `RwLock<ConnectionMetrics>`.
+///
+/// The hot fields touched by every point read/write sit at the front on a single cache line and
+/// use relaxed atomics; `record_statement` skips zero fields so point statements never touch the
+/// cold counters. `read()` materializes a `ConnectionMetrics` snapshot on cold inspection paths.
+#[derive(Debug, Default)]
+pub struct AtomicConnectionMetrics {
+    // Hot line: updated on every fast-path point lookup and statement completion.
+    total_statements: AtomicU64,
+    rows_read: AtomicU64,
+    rows_written: AtomicU64,
+    btree_seeks: AtomicU64,
+    btree_table_seeks: AtomicU64,
+    vm_steps: AtomicU64,
+    insn_executed: AtomicU64,
+    max_rows_read_per_statement: AtomicU64,
+    max_vm_steps_per_statement: AtomicU64,
+    search_count: AtomicI64,
+
+    // Cold statement counters.
+    reprepares: AtomicU64,
+    custom_plans: AtomicU64,
+    fullscan_steps: AtomicU64,
+    index_steps: AtomicU64,
+    sort_operations: AtomicU64,
+    filter_operations: AtomicU64,
+    star_filter_probes: AtomicU64,
+    star_filter_rejects: AtomicU64,
+    star_filter_bytes: AtomicU64,
+    star_filter_reorders: AtomicU64,
+    btree_index_seeks: AtomicU64,
+    btree_deferred_seeks: AtomicU64,
+    btree_next: AtomicU64,
+    btree_prev: AtomicU64,
+    sort_units_bits: AtomicU64,
+
+    // Cold hash-join counters.
+    hj_spill_bytes_written: AtomicU64,
+    hj_spill_chunks: AtomicU64,
+    hj_spill_max_chunks_per_partition: AtomicU64,
+    hj_spill_max_partition_bytes: AtomicU64,
+    hj_load_bytes_read: AtomicU64,
+    hj_probe_calls: AtomicU64,
+    hj_build_rows: AtomicU64,
+    hj_probe_spill_bytes_written: AtomicU64,
+    hj_probe_spill_chunks: AtomicU64,
+    hj_grace_partitions_processed: AtomicU64,
+    hj_grace_probe_rows_streamed: AtomicU64,
+    hj_grace_probe_rows_buffered: AtomicU64,
+    hj_grace_matches: AtomicU64,
+    hj_merge_steps: AtomicU64,
+    hj_merge_searches: AtomicU64,
+    hj_merge_tables_hashed: AtomicU64,
+}
+
+/// Zero-lock mutation view returned by [`AtomicConnectionMetrics::write`] for API compatibility.
+pub struct ConnectionMetricsWriter<'a>(&'a AtomicConnectionMetrics);
+
+impl ConnectionMetricsWriter<'_> {
+    #[inline]
+    pub fn record_statement(&mut self, metrics: &vdbe::metrics::StatementMetrics) {
+        self.0.record_statement(metrics);
+    }
+
+    #[inline]
+    pub fn record_fast_rowid_point(&mut self, found: bool) {
+        self.0.record_fast_rowid_point(found);
+    }
+
+    pub fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+impl AtomicConnectionMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a zero-lock write handle compatible with callers that previously used `.write()`.
+    #[inline]
+    pub fn write(&self) -> ConnectionMetricsWriter<'_> {
+        ConnectionMetricsWriter(self)
+    }
+
+    /// Snapshots all connection metrics into a [`ConnectionMetrics`] value without taking any lock.
+    pub fn read(&self) -> ConnectionMetrics {
+        ConnectionMetrics {
+            total_statements: self.total_statements.load(Ordering::Relaxed),
+            max_vm_steps_per_statement: self.max_vm_steps_per_statement.load(Ordering::Relaxed),
+            max_rows_read_per_statement: self.max_rows_read_per_statement.load(Ordering::Relaxed),
+            aggregate: vdbe::metrics::StatementMetrics {
+                rows_read: self.rows_read.load(Ordering::Relaxed),
+                rows_written: self.rows_written.load(Ordering::Relaxed),
+                vm_steps: self.vm_steps.load(Ordering::Relaxed),
+                insn_executed: self.insn_executed.load(Ordering::Relaxed),
+                reprepares: self.reprepares.load(Ordering::Relaxed),
+                custom_plans: self.custom_plans.load(Ordering::Relaxed),
+                fullscan_steps: self.fullscan_steps.load(Ordering::Relaxed),
+                index_steps: self.index_steps.load(Ordering::Relaxed),
+                sort_operations: self.sort_operations.load(Ordering::Relaxed),
+                filter_operations: self.filter_operations.load(Ordering::Relaxed),
+                star_filter_probes: self.star_filter_probes.load(Ordering::Relaxed),
+                star_filter_rejects: self.star_filter_rejects.load(Ordering::Relaxed),
+                star_filter_bytes: self.star_filter_bytes.load(Ordering::Relaxed),
+                star_filter_reorders: self.star_filter_reorders.load(Ordering::Relaxed),
+                btree_seeks: self.btree_seeks.load(Ordering::Relaxed),
+                btree_table_seeks: self.btree_table_seeks.load(Ordering::Relaxed),
+                btree_index_seeks: self.btree_index_seeks.load(Ordering::Relaxed),
+                btree_deferred_seeks: self.btree_deferred_seeks.load(Ordering::Relaxed),
+                btree_next: self.btree_next.load(Ordering::Relaxed),
+                btree_prev: self.btree_prev.load(Ordering::Relaxed),
+                search_count: self.search_count.load(Ordering::Relaxed),
+                hash_join: vdbe::metrics::HashJoinMetrics {
+                    spill_bytes_written: self.hj_spill_bytes_written.load(Ordering::Relaxed),
+                    spill_chunks: self.hj_spill_chunks.load(Ordering::Relaxed),
+                    spill_max_chunks_per_partition: self
+                        .hj_spill_max_chunks_per_partition
+                        .load(Ordering::Relaxed),
+                    spill_max_partition_bytes: self
+                        .hj_spill_max_partition_bytes
+                        .load(Ordering::Relaxed),
+                    load_bytes_read: self.hj_load_bytes_read.load(Ordering::Relaxed),
+                    probe_calls: self.hj_probe_calls.load(Ordering::Relaxed),
+                    build_rows: self.hj_build_rows.load(Ordering::Relaxed),
+                    probe_spill_bytes_written: self
+                        .hj_probe_spill_bytes_written
+                        .load(Ordering::Relaxed),
+                    probe_spill_chunks: self.hj_probe_spill_chunks.load(Ordering::Relaxed),
+                    grace_partitions_processed: self
+                        .hj_grace_partitions_processed
+                        .load(Ordering::Relaxed),
+                    grace_probe_rows_streamed: self
+                        .hj_grace_probe_rows_streamed
+                        .load(Ordering::Relaxed),
+                    grace_probe_rows_buffered: self
+                        .hj_grace_probe_rows_buffered
+                        .load(Ordering::Relaxed),
+                    grace_matches: self.hj_grace_matches.load(Ordering::Relaxed),
+                    merge_steps: self.hj_merge_steps.load(Ordering::Relaxed),
+                    merge_searches: self.hj_merge_searches.load(Ordering::Relaxed),
+                    merge_tables_hashed: self.hj_merge_tables_hashed.load(Ordering::Relaxed),
+                },
+                sort_units: f64::from_bits(self.sort_units_bits.load(Ordering::Relaxed)),
+            },
+        }
+    }
+
+    /// Records one completed fast-path rowid point lookup with zero locking.
+    #[inline]
+    pub fn record_fast_rowid_point(&self, found: bool) {
+        self.total_statements.fetch_add(1, Ordering::Relaxed);
+        self.btree_seeks.fetch_add(1, Ordering::Relaxed);
+        self.btree_table_seeks.fetch_add(1, Ordering::Relaxed);
+        if found {
+            self.rows_read.fetch_add(1, Ordering::Relaxed);
+            if self.max_rows_read_per_statement.load(Ordering::Relaxed) == 0 {
+                self.max_rows_read_per_statement
+                    .fetch_max(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Records one completed statement's metrics with zero locking, skipping zero counters.
+    #[inline]
+    pub fn record_statement(&self, m: &vdbe::metrics::StatementMetrics) {
+        self.total_statements.fetch_add(1, Ordering::Relaxed);
+        if m.rows_read != 0 {
+            self.rows_read.fetch_add(m.rows_read, Ordering::Relaxed);
+            if m.rows_read > self.max_rows_read_per_statement.load(Ordering::Relaxed) {
+                self.max_rows_read_per_statement
+                    .fetch_max(m.rows_read, Ordering::Relaxed);
+            }
+        }
+        if m.rows_written != 0 {
+            self.rows_written
+                .fetch_add(m.rows_written, Ordering::Relaxed);
+        }
+        if m.vm_steps != 0 {
+            self.vm_steps.fetch_add(m.vm_steps, Ordering::Relaxed);
+            if m.vm_steps > self.max_vm_steps_per_statement.load(Ordering::Relaxed) {
+                self.max_vm_steps_per_statement
+                    .fetch_max(m.vm_steps, Ordering::Relaxed);
+            }
+        }
+        if m.insn_executed != 0 {
+            self.insn_executed
+                .fetch_add(m.insn_executed, Ordering::Relaxed);
+        }
+        if m.btree_seeks != 0 {
+            self.btree_seeks.fetch_add(m.btree_seeks, Ordering::Relaxed);
+        }
+        if m.btree_table_seeks != 0 {
+            self.btree_table_seeks
+                .fetch_add(m.btree_table_seeks, Ordering::Relaxed);
+        }
+        if m.search_count != 0 {
+            self.search_count
+                .fetch_add(m.search_count, Ordering::Relaxed);
+        }
+        // Cold statement counters — skip when all zero.
+        let cold_nonzero = (m.reprepares
+            | m.custom_plans
+            | m.fullscan_steps
+            | m.index_steps
+            | m.sort_operations
+            | m.filter_operations
+            | m.star_filter_probes
+            | m.star_filter_rejects
+            | m.star_filter_bytes
+            | m.star_filter_reorders
+            | m.btree_index_seeks
+            | m.btree_deferred_seeks
+            | m.btree_next
+            | m.btree_prev)
+            != 0
+            || m.sort_units != 0.0;
+        if cold_nonzero {
+            self.record_cold_statement_fields(m);
+        }
+        let hj = &m.hash_join;
+        let hj_nonzero = (hj.spill_bytes_written
+            | hj.spill_chunks
+            | hj.spill_max_chunks_per_partition
+            | hj.spill_max_partition_bytes
+            | hj.load_bytes_read
+            | hj.probe_calls
+            | hj.build_rows
+            | hj.probe_spill_bytes_written
+            | hj.probe_spill_chunks
+            | hj.grace_partitions_processed
+            | hj.grace_probe_rows_streamed
+            | hj.grace_probe_rows_buffered
+            | hj.grace_matches
+            | hj.merge_steps
+            | hj.merge_searches
+            | hj.merge_tables_hashed)
+            != 0;
+        if hj_nonzero {
+            self.record_hash_join_fields(hj);
+        }
+    }
+
+    #[cold]
+    fn record_cold_statement_fields(&self, m: &vdbe::metrics::StatementMetrics) {
+        if m.reprepares != 0 {
+            self.reprepares.fetch_add(m.reprepares, Ordering::Relaxed);
+        }
+        if m.custom_plans != 0 {
+            self.custom_plans
+                .fetch_add(m.custom_plans, Ordering::Relaxed);
+        }
+        if m.fullscan_steps != 0 {
+            self.fullscan_steps
+                .fetch_add(m.fullscan_steps, Ordering::Relaxed);
+        }
+        if m.index_steps != 0 {
+            self.index_steps.fetch_add(m.index_steps, Ordering::Relaxed);
+        }
+        if m.sort_operations != 0 {
+            self.sort_operations
+                .fetch_add(m.sort_operations, Ordering::Relaxed);
+        }
+        if m.filter_operations != 0 {
+            self.filter_operations
+                .fetch_add(m.filter_operations, Ordering::Relaxed);
+        }
+        if m.star_filter_probes != 0 {
+            self.star_filter_probes
+                .fetch_add(m.star_filter_probes, Ordering::Relaxed);
+        }
+        if m.star_filter_rejects != 0 {
+            self.star_filter_rejects
+                .fetch_add(m.star_filter_rejects, Ordering::Relaxed);
+        }
+        if m.star_filter_bytes != 0 {
+            self.star_filter_bytes
+                .fetch_max(m.star_filter_bytes, Ordering::Relaxed);
+        }
+        if m.star_filter_reorders != 0 {
+            self.star_filter_reorders
+                .fetch_add(m.star_filter_reorders, Ordering::Relaxed);
+        }
+        if m.btree_index_seeks != 0 {
+            self.btree_index_seeks
+                .fetch_add(m.btree_index_seeks, Ordering::Relaxed);
+        }
+        if m.btree_deferred_seeks != 0 {
+            self.btree_deferred_seeks
+                .fetch_add(m.btree_deferred_seeks, Ordering::Relaxed);
+        }
+        if m.btree_next != 0 {
+            self.btree_next.fetch_add(m.btree_next, Ordering::Relaxed);
+        }
+        if m.btree_prev != 0 {
+            self.btree_prev.fetch_add(m.btree_prev, Ordering::Relaxed);
+        }
+        if m.sort_units != 0.0 {
+            let delta = m.sort_units;
+            let _ = self
+                .sort_units_bits
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+                    Some((f64::from_bits(bits) + delta).to_bits())
+                });
+        }
+    }
+
+    #[cold]
+    fn record_hash_join_fields(&self, hj: &vdbe::metrics::HashJoinMetrics) {
+        if hj.spill_bytes_written != 0 {
+            self.hj_spill_bytes_written
+                .fetch_add(hj.spill_bytes_written, Ordering::Relaxed);
+        }
+        if hj.spill_chunks != 0 {
+            self.hj_spill_chunks
+                .fetch_add(hj.spill_chunks, Ordering::Relaxed);
+        }
+        if hj.spill_max_chunks_per_partition != 0 {
+            self.hj_spill_max_chunks_per_partition
+                .fetch_max(hj.spill_max_chunks_per_partition, Ordering::Relaxed);
+        }
+        if hj.spill_max_partition_bytes != 0 {
+            self.hj_spill_max_partition_bytes
+                .fetch_max(hj.spill_max_partition_bytes, Ordering::Relaxed);
+        }
+        if hj.load_bytes_read != 0 {
+            self.hj_load_bytes_read
+                .fetch_add(hj.load_bytes_read, Ordering::Relaxed);
+        }
+        if hj.probe_calls != 0 {
+            self.hj_probe_calls
+                .fetch_add(hj.probe_calls, Ordering::Relaxed);
+        }
+        if hj.build_rows != 0 {
+            self.hj_build_rows
+                .fetch_add(hj.build_rows, Ordering::Relaxed);
+        }
+        if hj.probe_spill_bytes_written != 0 {
+            self.hj_probe_spill_bytes_written
+                .fetch_add(hj.probe_spill_bytes_written, Ordering::Relaxed);
+        }
+        if hj.probe_spill_chunks != 0 {
+            self.hj_probe_spill_chunks
+                .fetch_add(hj.probe_spill_chunks, Ordering::Relaxed);
+        }
+        if hj.grace_partitions_processed != 0 {
+            self.hj_grace_partitions_processed
+                .fetch_add(hj.grace_partitions_processed, Ordering::Relaxed);
+        }
+        if hj.grace_probe_rows_streamed != 0 {
+            self.hj_grace_probe_rows_streamed
+                .fetch_add(hj.grace_probe_rows_streamed, Ordering::Relaxed);
+        }
+        if hj.grace_probe_rows_buffered != 0 {
+            self.hj_grace_probe_rows_buffered
+                .fetch_add(hj.grace_probe_rows_buffered, Ordering::Relaxed);
+        }
+        if hj.grace_matches != 0 {
+            self.hj_grace_matches
+                .fetch_add(hj.grace_matches, Ordering::Relaxed);
+        }
+        if hj.merge_steps != 0 {
+            self.hj_merge_steps
+                .fetch_add(hj.merge_steps, Ordering::Relaxed);
+        }
+        if hj.merge_searches != 0 {
+            self.hj_merge_searches
+                .fetch_add(hj.merge_searches, Ordering::Relaxed);
+        }
+        if hj.merge_tables_hashed != 0 {
+            self.hj_merge_tables_hashed
+                .fetch_add(hj.merge_tables_hashed, Ordering::Relaxed);
+        }
+    }
+
+    pub fn reset(&self) {
+        self.total_statements.store(0, Ordering::Relaxed);
+        self.rows_read.store(0, Ordering::Relaxed);
+        self.rows_written.store(0, Ordering::Relaxed);
+        self.btree_seeks.store(0, Ordering::Relaxed);
+        self.btree_table_seeks.store(0, Ordering::Relaxed);
+        self.vm_steps.store(0, Ordering::Relaxed);
+        self.insn_executed.store(0, Ordering::Relaxed);
+        self.max_rows_read_per_statement.store(0, Ordering::Relaxed);
+        self.max_vm_steps_per_statement.store(0, Ordering::Relaxed);
+        self.search_count.store(0, Ordering::Relaxed);
+        self.reprepares.store(0, Ordering::Relaxed);
+        self.custom_plans.store(0, Ordering::Relaxed);
+        self.fullscan_steps.store(0, Ordering::Relaxed);
+        self.index_steps.store(0, Ordering::Relaxed);
+        self.sort_operations.store(0, Ordering::Relaxed);
+        self.filter_operations.store(0, Ordering::Relaxed);
+        self.star_filter_probes.store(0, Ordering::Relaxed);
+        self.star_filter_rejects.store(0, Ordering::Relaxed);
+        self.star_filter_bytes.store(0, Ordering::Relaxed);
+        self.star_filter_reorders.store(0, Ordering::Relaxed);
+        self.btree_index_seeks.store(0, Ordering::Relaxed);
+        self.btree_deferred_seeks.store(0, Ordering::Relaxed);
+        self.btree_next.store(0, Ordering::Relaxed);
+        self.btree_prev.store(0, Ordering::Relaxed);
+        self.sort_units_bits.store(0, Ordering::Relaxed);
+        self.hj_spill_bytes_written.store(0, Ordering::Relaxed);
+        self.hj_spill_chunks.store(0, Ordering::Relaxed);
+        self.hj_spill_max_chunks_per_partition
+            .store(0, Ordering::Relaxed);
+        self.hj_spill_max_partition_bytes
+            .store(0, Ordering::Relaxed);
+        self.hj_load_bytes_read.store(0, Ordering::Relaxed);
+        self.hj_probe_calls.store(0, Ordering::Relaxed);
+        self.hj_build_rows.store(0, Ordering::Relaxed);
+        self.hj_probe_spill_bytes_written
+            .store(0, Ordering::Relaxed);
+        self.hj_probe_spill_chunks.store(0, Ordering::Relaxed);
+        self.hj_grace_partitions_processed
+            .store(0, Ordering::Relaxed);
+        self.hj_grace_probe_rows_streamed
+            .store(0, Ordering::Relaxed);
+        self.hj_grace_probe_rows_buffered
+            .store(0, Ordering::Relaxed);
+        self.hj_grace_matches.store(0, Ordering::Relaxed);
+        self.hj_merge_steps.store(0, Ordering::Relaxed);
+        self.hj_merge_searches.store(0, Ordering::Relaxed);
+        self.hj_merge_tables_hashed.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, call
@@ -858,7 +1284,7 @@ pub struct Connection {
     /// one entry per view that was touched in the transaction.
     pub(crate) view_transaction_states: AllViewsTxState,
     /// Connection-level metrics aggregation
-    pub metrics: RwLock<ConnectionMetrics>,
+    pub metrics: AtomicConnectionMetrics,
     /// Greater than zero if connection executes a program within a program
     /// This is necessary in order for connection to not "finalize" transaction (commit/abort) when program ends
     /// (because parent program is still pending and it will handle "finalization" instead)

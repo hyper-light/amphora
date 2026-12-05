@@ -46,7 +46,6 @@ use crate::{
     },
     turso_assert, turso_assert_greater_than_or_equal,
     types::{self, IOCompletions},
-    vdbe::metrics::ConnectionMetrics,
     AtomicSyncMode, AtomicTempStore, AtomicTransactionState, Buffer, BufferPool, CipherMode,
     Completion, CompletionError, Connection, DatabaseStorage, Dialect, EncryptionKey, IOResult,
     InternalVirtualTable, LimboError, MemoryIO, MvStore, OpenFlags, PageCodec, PageCodecId,
@@ -3139,7 +3138,7 @@ impl Database {
             #[cfg(any(test, injected_yields))]
             yield_instance_id_counter: AtomicU64::new(1),
             view_transaction_states: AllViewsTxState::new(),
-            metrics: RwLock::new(ConnectionMetrics::new()),
+            metrics: crate::connection::AtomicConnectionMetrics::new(),
             nestedness: AtomicI32::new(0),
             compiling_triggers: RwLock::new(Vec::new()),
             executing_triggers: RwLock::new(Vec::new()),

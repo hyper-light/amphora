@@ -1373,9 +1373,11 @@ impl VersionedCursor {
                                 passed_prefix = true;
                                 break;
                             }
+                            let (flags, inline_writer, value) = super::page::leaf_cell(l.page, i)?;
                             let cell = super::blink::Cell {
-                                flags: super::page::flags(l.page, i)?,
-                                value: super::page::value(l.page, i)?,
+                                flags,
+                                inline_writer,
+                                value,
                             };
                             if vt.is_cell_visible(&db.v.clock, snap, cell_key, cell)? {
                                 rows.bytes.extend_from_slice(cell_key);
@@ -1691,9 +1693,11 @@ impl VersionedCursor {
                                 passed = true;
                                 break;
                             }
+                            let (flags, inline_writer, value) = super::page::leaf_cell(l.page, i)?;
                             let cell = super::blink::Cell {
-                                flags: super::page::flags(l.page, i)?,
-                                value: super::page::value(l.page, i)?,
+                                flags,
+                                inline_writer,
+                                value,
                             };
                             if vt.is_cell_visible(&db.v.clock, snap, cell_key, cell)? {
                                 rows.bytes.extend_from_slice(cell_key);

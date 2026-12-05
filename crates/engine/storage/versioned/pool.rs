@@ -596,6 +596,13 @@ impl<'a> DirectPageWrite<'a> {
         wl.read_u16_locked(at).map_err(DirectErr::ReadU16)
     }
 
+    /// Zero-`Drop`-glue `read_u64_le` for inner B-link search/inline-writer loops.
+    #[inline]
+    pub(super) fn read_u64_le_raw(&self, at: usize) -> std::result::Result<u64, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        wl.read_u64_le_locked(at).map_err(DirectErr::ReadU64)
+    }
+
     /// Zero-`Drop`-glue `read_u64_be` for inner B-link search loops.
     #[inline]
     pub(super) fn read_u64_be_raw(&self, at: usize) -> std::result::Result<u64, DirectErr> {
@@ -628,6 +635,57 @@ impl<'a> DirectPageWrite<'a> {
             .map_err(DirectErr::WriteRange)?;
         self.words_written = self.words_written.saturating_add(words);
         self.bytes_written = self.bytes_written.saturating_add(bytes.len());
+        Ok(words)
+    }
+
+    /// Zero-`Drop`-glue header `(count, content)` store into word 0.
+    #[inline]
+    pub(super) fn write_header_count_content_raw(
+        &mut self,
+        count: u16,
+        content: u16,
+    ) -> std::result::Result<usize, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        let words = wl
+            .write_header_count_content(count, content)
+            .map_err(DirectErr::WriteRange)?;
+        self.words_written = self.words_written.saturating_add(words);
+        self.bytes_written = self.bytes_written.saturating_add(4);
+        Ok(words)
+    }
+
+    /// Zero-`Drop`-glue little-endian `u64` store (1–2 words) for in-place inline-writer stamping.
+    #[inline]
+    pub(super) fn write_u64_le_raw(
+        &mut self,
+        offset: usize,
+        val: u64,
+    ) -> std::result::Result<usize, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        let words = wl
+            .write_u64_le(offset, val)
+            .map_err(DirectErr::WriteRange)?;
+        self.words_written = self.words_written.saturating_add(words);
+        self.bytes_written = self.bytes_written.saturating_add(8);
+        Ok(words)
+    }
+
+    /// Zero-`Drop`-glue in-place right shift of `shift_slots` 2-byte slots plus writing `new_slot`.
+    #[inline]
+    pub(super) fn shift_u16_slots_right_raw(
+        &mut self,
+        slot_pos: usize,
+        shift_slots: usize,
+        new_slot: u16,
+    ) -> std::result::Result<usize, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        let words = wl
+            .shift_u16_slots_right(slot_pos, shift_slots, new_slot)
+            .map_err(DirectErr::WriteRange)?;
+        self.words_written = self.words_written.saturating_add(words);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(shift_slots.saturating_add(1).saturating_mul(2));
         Ok(words)
     }
 

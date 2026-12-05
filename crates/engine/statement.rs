@@ -1049,7 +1049,7 @@ impl Statement {
                 self.state.metrics.btree_table_seeks =
                     self.state.metrics.btree_table_seeks.wrapping_add(1);
                 let conn = &self.program.connection;
-                conn.metrics.write().record_fast_rowid_point(false);
+                conn.metrics.record_fast_rowid_point(false);
                 self.release_active_root_if_counted();
                 Ok(Some(StepResult::Done))
             }
@@ -1073,7 +1073,7 @@ impl Statement {
                 self.state.execution_state = ProgramExecutionState::Done;
                 self.busy = false;
                 let conn = &self.program.connection;
-                conn.metrics.write().record_fast_rowid_point(true);
+                conn.metrics.record_fast_rowid_point(true);
                 self.release_active_root_if_counted();
                 return Ok(StepResult::Done);
             }
@@ -1287,7 +1287,7 @@ impl Statement {
     fn complete_statement_done(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         let connection = &self.program.connection;
         self.state
-            .with_metrics(|metrics| connection.metrics.write().record_statement(metrics));
+            .with_metrics(|metrics| connection.metrics.record_statement(metrics));
         self.busy = false;
         self.busy_handler_state = None;
         self.state.query_deadline = None;

@@ -606,6 +606,13 @@ impl WriteLatch<'_> {
         read_atomic_u16(&self.frame.words, at).ok_or(OutOfFrame { at, len: 2 })
     }
 
+    /// Reads a little-endian `u64` at `at` from the exclusively latched frame with 1–2 relaxed word
+    /// loads.
+    #[inline]
+    pub fn read_u64_le_locked(&self, at: usize) -> Result<u64, OutOfFrame> {
+        read_atomic_u64_le(&self.frame.words, at).ok_or(OutOfFrame { at, len: 8 })
+    }
+
     /// Reads a big-endian `u64` at `at` from the exclusively latched frame with 1–2 relaxed word
     /// loads.
     #[inline]
@@ -714,6 +721,206 @@ impl WriteLatch<'_> {
             words_written = words_written.checked_add(1).ok_or(refused)?;
         }
         Ok(words_written)
+    }
+
+    /// Writes a 2-byte-aligned little-endian `u16` directly in one `AtomicU64` word RMW.
+    #[inline]
+    pub fn write_u16_aligned(&self, byte_offset: usize, val: u16) -> Result<usize, OutOfFrame> {
+        let refused = OutOfFrame {
+            at: byte_offset,
+            len: 2,
+        };
+        let end = byte_offset.checked_add(2).ok_or(refused)?;
+        if (byte_offset & 1) != 0 || end > PAGE_SIZE {
+            return Err(refused);
+        }
+        let slot = self.frame.words.get(byte_offset >> 3).ok_or(refused)?;
+        let shift = (byte_offset & 7) << 3;
+        let mask = !(0xffffu64 << shift);
+        self.dirty.set(true);
+        let cur = slot.load(Ordering::Relaxed);
+        slot.store((cur & mask) | (u64::from(val) << shift), Ordering::Relaxed);
+        Ok(1)
+    }
+
+    /// Writes the page header `(count, content)` pair at bytes `2..6` inside word 0 in one word RMW.
+    #[inline]
+    pub fn write_header_count_content(
+        &self,
+        count: u16,
+        content: u16,
+    ) -> Result<usize, OutOfFrame> {
+        let slot0 = self
+            .frame
+            .words
+            .first()
+            .ok_or(OutOfFrame { at: 2, len: 4 })?;
+        self.dirty.set(true);
+        let cur = slot0.load(Ordering::Relaxed);
+        let next = (cur & !0x0000_ffff_ffff_0000u64)
+            | (u64::from(count) << 16)
+            | (u64::from(content) << 32);
+        slot0.store(next, Ordering::Relaxed);
+        Ok(1)
+    }
+
+    /// Writes a little-endian `u64` at `byte_offset` directly using 1–2 word stores without a
+    /// byte-range bounce loop.
+    #[inline]
+    pub fn write_u64_le(&self, byte_offset: usize, val: u64) -> Result<usize, OutOfFrame> {
+        let refused = OutOfFrame {
+            at: byte_offset,
+            len: 8,
+        };
+        let end = byte_offset.checked_add(8).ok_or(refused)?;
+        if end > PAGE_SIZE {
+            return Err(refused);
+        }
+        let w = byte_offset >> 3;
+        let rem = byte_offset & 7;
+        self.dirty.set(true);
+        if rem == 0 {
+            self.frame
+                .words
+                .get(w)
+                .ok_or(refused)?
+                .store(val, Ordering::Relaxed);
+            return Ok(1);
+        }
+        let shift = rem << 3;
+        let inv = 64usize.checked_sub(shift).ok_or(refused)?;
+        let lo_slot = self.frame.words.get(w).ok_or(refused)?;
+        let hi_slot = self
+            .frame
+            .words
+            .get(w.checked_add(1).ok_or(refused)?)
+            .ok_or(refused)?;
+        let lo_keep = 1u64
+            .checked_shl(u32::try_from(shift).map_err(|_| refused)?)
+            .ok_or(refused)?
+            .wrapping_sub(1);
+        let lo_cur = lo_slot.load(Ordering::Relaxed);
+        lo_slot.store((lo_cur & lo_keep) | (val << shift), Ordering::Relaxed);
+        let hi_cur = hi_slot.load(Ordering::Relaxed);
+        hi_slot.store((hi_cur & !lo_keep) | (val >> inv), Ordering::Relaxed);
+        Ok(2)
+    }
+
+    /// Shifts `shift_slots` consecutive 2-byte slots starting at 2-byte-aligned `slot_pos` right
+    /// by one slot (`+2` bytes) in place across `self.frame.words` and writes `new_slot` at
+    /// `slot_pos`, with zero scratch-buffer copy-out/copy-in.
+    #[inline]
+    pub fn shift_u16_slots_right(
+        &self,
+        slot_pos: usize,
+        shift_slots: usize,
+        new_slot: u16,
+    ) -> Result<usize, OutOfFrame> {
+        if shift_slots == 0 {
+            return self.write_u16_aligned(slot_pos, new_slot);
+        }
+        let total_slots = shift_slots.checked_add(1).ok_or(OutOfFrame {
+            at: slot_pos,
+            len: 2,
+        })?;
+        let total_bytes = total_slots.checked_mul(2).ok_or(OutOfFrame {
+            at: slot_pos,
+            len: 2,
+        })?;
+        let refused = OutOfFrame {
+            at: slot_pos,
+            len: total_bytes,
+        };
+        let dst_end = slot_pos.checked_add(total_bytes).ok_or(refused)?;
+        if (slot_pos & 1) != 0 || dst_end > PAGE_SIZE {
+            return Err(refused);
+        }
+        let start_w = slot_pos >> 3;
+        let end_w = dst_end.checked_sub(1).ok_or(refused)? >> 3;
+        self.dirty.set(true);
+        if start_w == end_w {
+            let lo_bit = (slot_pos & 7) << 3;
+            let end_bytes = dst_end.checked_sub(start_w << 3).ok_or(refused)?;
+            let hi_bit = end_bytes << 3;
+            let lo_mask = 1u64
+                .checked_shl(u32::try_from(lo_bit).map_err(|_| refused)?)
+                .ok_or(refused)?
+                .wrapping_sub(1);
+            let hi_mask = if hi_bit == 64 {
+                !0u64
+            } else {
+                1u64.checked_shl(u32::try_from(hi_bit).map_err(|_| refused)?)
+                    .ok_or(refused)?
+                    .wrapping_sub(1)
+            };
+            let span_mask = hi_mask & !lo_mask;
+            let src_hi_bit = hi_bit.checked_sub(16).ok_or(refused)?;
+            let src_hi_mask = 1u64
+                .checked_shl(u32::try_from(src_hi_bit).map_err(|_| refused)?)
+                .ok_or(refused)?
+                .wrapping_sub(1);
+            let src_mask = src_hi_mask & !lo_mask;
+            let slot = self.frame.words.get(start_w).ok_or(refused)?;
+            let cur = slot.load(Ordering::Relaxed);
+            let shifted = ((cur & src_mask) << 16) | (u64::from(new_slot) << lo_bit);
+            slot.store((cur & !span_mask) | shifted, Ordering::Relaxed);
+            return Ok(1);
+        }
+
+        let end_bytes = dst_end.checked_sub(end_w << 3).ok_or(refused)?;
+        let hi_bit = end_bytes << 3;
+        let dst_mask = if hi_bit == 64 {
+            !0u64
+        } else {
+            1u64.checked_shl(u32::try_from(hi_bit).map_err(|_| refused)?)
+                .ok_or(refused)?
+                .wrapping_sub(1)
+        };
+        let mut prev_w = end_w.checked_sub(1).ok_or(refused)?;
+        let end_slot = self.frame.words.get(end_w).ok_or(refused)?;
+        let end_cur = end_slot.load(Ordering::Relaxed);
+        let mut prev_val = self
+            .frame
+            .words
+            .get(prev_w)
+            .ok_or(refused)?
+            .load(Ordering::Relaxed);
+        let end_shifted = ((end_cur << 16) | (prev_val >> 48)) & dst_mask;
+        end_slot.store((end_cur & !dst_mask) | end_shifted, Ordering::Relaxed);
+
+        let mut cur_w = prev_w;
+        while cur_w > start_w {
+            prev_w = cur_w.checked_sub(1).ok_or(refused)?;
+            let next_prev = self
+                .frame
+                .words
+                .get(prev_w)
+                .ok_or(refused)?
+                .load(Ordering::Relaxed);
+            self.frame
+                .words
+                .get(cur_w)
+                .ok_or(refused)?
+                .store((prev_val << 16) | (next_prev >> 48), Ordering::Relaxed);
+            prev_val = next_prev;
+            cur_w = prev_w;
+        }
+
+        let lo_bit = (slot_pos & 7) << 3;
+        let keep_mask = 1u64
+            .checked_shl(u32::try_from(lo_bit).map_err(|_| refused)?)
+            .ok_or(refused)?
+            .wrapping_sub(1);
+        let start_shifted = ((prev_val & !keep_mask) << 16) | (u64::from(new_slot) << lo_bit);
+        self.frame
+            .words
+            .get(start_w)
+            .ok_or(refused)?
+            .store((prev_val & keep_mask) | start_shifted, Ordering::Relaxed);
+        end_w
+            .checked_sub(start_w)
+            .and_then(|d| d.checked_add(1))
+            .ok_or(refused)
     }
 
     /// Stores all `PAGE_SIZE` bytes of `bytes` as little-endian words.
@@ -2241,6 +2448,56 @@ mod tests {
             let pid = PageId::new(idx as u64 + 1).unwrap();
             let frame = slab.get(*id).unwrap();
             assert!(frame.begin_read(pid).is_ok());
+        }
+    }
+
+    #[test]
+    fn write_latch_word_ops_match_byte_oracle_across_all_alignments() {
+        let frame = OptimisticFrame::empty();
+        let mut oracle = [0u8; PAGE_SIZE];
+        for (i, b) in oracle.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(13) & 0xff) as u8;
+        }
+        {
+            let latch = frame.try_write_lock().expect("unlatched");
+            latch.write_byte_range(0, &oracle).unwrap();
+
+            // `write_header_count_content` at word 0 bytes 4..8.
+            latch.write_header_count_content(0x1234, 0x0fed).unwrap();
+            oracle[4..6].copy_from_slice(&0x1234u16.to_le_bytes());
+            oracle[6..8].copy_from_slice(&0x0fedu16.to_le_bytes());
+
+            // `write_u64_le` + `read_u64_le_locked` across all 8 byte alignments (0..=7).
+            for align in 0..8usize {
+                let off = 64 + align * 16 + align;
+                let val = 0x0123_4567_89ab_cdef_u64.rotate_left((align * 7) as u32);
+                latch.write_u64_le(off, val).unwrap();
+                oracle[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                assert_eq!(latch.read_u64_le_locked(off).unwrap(), val);
+            }
+
+            // `shift_u16_slots_right` across all 2-byte alignments (0, 2, 4, 6) and lengths 0..=40.
+            for base_align in [0usize, 2, 4, 6] {
+                for shift_slots in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40] {
+                    let slot_pos = 512 + base_align;
+                    let new_slot =
+                        (0xa000u16).wrapping_add((base_align * 100 + shift_slots) as u16);
+                    // Oracle shift right by 2 bytes then insert new_slot at slot_pos.
+                    let byte_len = shift_slots * 2;
+                    oracle.copy_within(slot_pos..slot_pos + byte_len, slot_pos + 2);
+                    oracle[slot_pos..slot_pos + 2].copy_from_slice(&new_slot.to_le_bytes());
+                    latch
+                        .shift_u16_slots_right(slot_pos, shift_slots, new_slot)
+                        .unwrap();
+
+                    let mut actual = [0u8; PAGE_SIZE];
+                    latch.read_full_locked(&mut actual);
+                    assert_eq!(
+                        actual, oracle,
+                        "mismatch at base_align={base_align}, shift_slots={shift_slots}"
+                    );
+                }
+            }
         }
     }
 }
