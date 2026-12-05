@@ -3561,6 +3561,9 @@ impl Database {
     /// counting the versioned rows walks every tree's head shards, so it runs only once the
     /// threshold is reached.
     pub(crate) fn wake_background_collect_if_due(&self) {
+        let Some(bg) = self.bg_checkpoint.get() else {
+            return;
+        };
         let c = &self.collection;
         if c.running.load(Ordering::Acquire) {
             return;
@@ -3570,9 +3573,7 @@ impl Database {
         if owed == 0 || owed < kept || self.v.versioned_rows() == 0 {
             return;
         }
-        if let Some(bg) = self.bg_checkpoint.get() {
-            bg.wake_collect();
-        }
+        bg.wake_collect();
     }
 
     fn collect_if_idle(&self, d: &mut Descender) {
