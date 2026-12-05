@@ -4379,7 +4379,7 @@ impl<'a> Parser<'a> {
 
         match tok.token_type {
             TK_ADD => {
-                // CONSTRAINT and FOREIGN are no fallback identifiers, so neither can begin a
+                // CONSTRAINT and FOREIGN are not fallback identifiers, so neither can begin a
                 // column definition: after ADD they begin a table constraint.
                 let body = match self.peek_no_eof()?.token_type {
                     TK_CONSTRAINT | TK_FOREIGN => {

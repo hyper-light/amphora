@@ -3,9 +3,10 @@
 //! writes exactly as the same key declared by CREATE TABLE is — on WAL, Pager MVCC and Versioned
 //! storage (T-PG.9.3: pgbench -i's step `f`).
 
+use amphora_engine::dialect::POSTGRES_TABLE_SQL_PREFIX;
 use amphora_engine::{
-    ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenOptions, PlatformIO,
-    SqliteDialect, Value, IO,
+    ConnectOpts, Connection, Database, DatabaseOpts, Dialect, LimboError, OpenOptions, PlatformIO,
+    PostgresDialect, SqliteDialect, Value, IO,
 };
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -19,16 +20,36 @@ enum Storage {
 
 const STORAGES: [Storage; 3] = [Storage::Wal, Storage::PagerMvcc, Storage::Versioned];
 
+/// The SQL a session speaks: the engine's own, or PostgreSQL's through its frontend.
+#[derive(Debug, Clone, Copy)]
+enum Frontend {
+    Sqlite,
+    Postgres,
+}
+
 struct TestDb {
     dir: TempDir,
     storage: Storage,
+    frontend: Frontend,
     open: Option<(Arc<Database>, Arc<Connection>)>,
 }
 
-fn connect(path: &str, storage: Storage, create: bool) -> (Arc<Database>, Arc<Connection>) {
+fn connect(
+    path: &str,
+    storage: Storage,
+    frontend: Frontend,
+    create: bool,
+) -> (Arc<Database>, Arc<Connection>) {
     let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
-    let opts = OpenOptions::new(Arc::new(SqliteDialect))
-        .db_opts(DatabaseOpts::new().with_without_rowid(true));
+    let dialect: Arc<dyn Dialect> = match frontend {
+        Frontend::Sqlite => Arc::new(SqliteDialect),
+        Frontend::Postgres => Arc::new(PostgresDialect::new()),
+    };
+    let opts = OpenOptions::new(dialect).db_opts(
+        DatabaseOpts::new()
+            .with_without_rowid(true)
+            .with_generated_columns(true),
+    );
     let db = Database::open(io, path, opts).unwrap();
     let connect_opts = match storage {
         Storage::Wal | Storage::PagerMvcc => ConnectOpts::new(),
@@ -53,12 +74,17 @@ fn connect(path: &str, storage: Storage, create: bool) -> (Arc<Database>, Arc<Co
 
 impl TestDb {
     fn new(storage: Storage) -> Self {
+        Self::speaking(storage, Frontend::Sqlite)
+    }
+
+    fn speaking(storage: Storage, frontend: Frontend) -> Self {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("fk.db");
-        let open = connect(path.to_str().unwrap(), storage, true);
+        let open = connect(path.to_str().unwrap(), storage, frontend, true);
         Self {
             dir,
             storage,
+            frontend,
             open: Some(open),
         }
     }
@@ -68,7 +94,12 @@ impl TestDb {
     fn reopen(&mut self) {
         self.open = None;
         let path = self.dir.path().join("fk.db");
-        self.open = Some(connect(path.to_str().unwrap(), self.storage, false));
+        self.open = Some(connect(
+            path.to_str().unwrap(),
+            self.storage,
+            self.frontend,
+            false,
+        ));
     }
 
     fn conn(&self) -> &Arc<Connection> {
@@ -453,5 +484,383 @@ fn an_added_key_acts_as_the_same_key_declared_by_create_table() {
                 "{storage:?} {action}"
             );
         }
+    }
+}
+
+/// The one TEXT value `rows` holds.
+fn only_text(rows: Vec<Vec<Value>>) -> String {
+    match rows.as_slice() {
+        [row] => match row.as_slice() {
+            [Value::Text(t)] => t.as_str().to_string(),
+            other => panic!("expected one TEXT value, got {other:?}"),
+        },
+        other => panic!("expected one row, got {other:?}"),
+    }
+}
+
+/// A stored PostgreSQL table row's header: its frontend marker and `/* pg_class.oid .. */`.
+fn pg_header(sql: &str) -> String {
+    let rest = sql
+        .strip_prefix(POSTGRES_TABLE_SQL_PREFIX)
+        .unwrap_or_else(|| panic!("not a PostgreSQL table row: {sql}"));
+    let (header, _) = rest
+        .split_once(" */ ")
+        .unwrap_or_else(|| panic!("no pg_class header: {sql}"));
+    format!("{POSTGRES_TABLE_SQL_PREFIX}{header} */ ")
+}
+
+/// Do: under the PostgreSQL frontend, add a named key to a child table that has a primary key, on
+/// WAL, Pager MVCC and Versioned storage. Expect: the ALTER succeeds; the child's stored row keeps
+/// its `pg_class` OID and `pk=pg` header unchanged, and keeps the key's name (`CONSTRAINT fk`);
+/// `pg_class` gives the same OID; all of it after reopen too; and a key one of whose rows has no
+/// parent is refused with the table's row unchanged. (T-PG.9.3; REV-PG-W3A-ENGINE-FK P0, P3)
+#[test]
+fn a_postgres_table_keeps_its_oid_layout_and_key_name_when_a_key_is_added() {
+    for storage in STORAGES {
+        let mut db = TestDb::speaking(storage, Frontend::Postgres);
+        db.ok("CREATE TABLE p (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE c (id INT PRIMARY KEY, pid INT)");
+        db.ok("CREATE TABLE orphans (id INT PRIMARY KEY, pid INT)");
+        db.ok("INSERT INTO p VALUES (1)");
+        db.ok("INSERT INTO c VALUES (10, 1), (11, NULL)");
+        db.ok("INSERT INTO orphans VALUES (20, 2)");
+        let before = only_text(db.table_sql("c"));
+        let header = pg_header(&before);
+        assert!(header.ends_with("; pk=pg */ "), "{storage:?}: {before}");
+        let oid = db.rows("SELECT oid FROM pg_class WHERE relname = 'c'");
+        let orphans_before = db.table_sql("orphans");
+
+        db.ok("ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES p(id)");
+        db.fk_violation(
+            "ALTER TABLE orphans ADD CONSTRAINT ofk FOREIGN KEY (pid) REFERENCES p(id)",
+        );
+        for pass in ["same session", "reopened"] {
+            let after = only_text(db.table_sql("c"));
+            assert_eq!(pg_header(&after), header, "{storage:?} {pass}: {after}");
+            assert!(
+                after.contains("CONSTRAINT fk FOREIGN KEY (pid) REFERENCES p (id)"),
+                "{storage:?} {pass}: {after}"
+            );
+            assert_eq!(
+                db.rows("SELECT oid FROM pg_class WHERE relname = 'c'"),
+                oid,
+                "{storage:?} {pass}"
+            );
+            assert_eq!(
+                db.table_sql("orphans"),
+                orphans_before,
+                "{storage:?} {pass}"
+            );
+            assert_eq!(
+                db.rows("SELECT id, pid FROM c ORDER BY id"),
+                vec![vec![int(10), int(1)], vec![int(11), Value::Null]],
+                "{storage:?} {pass}"
+            );
+            db.reopen();
+        }
+    }
+}
+
+/// Do: add a key on a VIRTUAL generated column to a table that holds rows. Expect: no panic; the
+/// column's computed value is what is checked: every row's value has a parent, so the key is added
+/// and then enforced on writes; a table whose computed value has no parent refuses the key.
+/// (T-PG.9.3; REV-PG-W3A-ENGINE-FK P1 #1)
+#[test]
+fn a_virtual_generated_key_column_is_checked_by_its_computed_value() {
+    let mut db = TestDb::new(Storage::Wal);
+    db.ok("CREATE TABLE p(id INTEGER PRIMARY KEY)");
+    db.ok("CREATE TABLE c(a INT, v INT AS (a + 1) VIRTUAL)");
+    db.ok("CREATE TABLE orphans(a INT, v INT AS (a + 1) VIRTUAL)");
+    db.ok("INSERT INTO p VALUES (2), (3)");
+    db.ok("INSERT INTO c(a) VALUES (1), (2), (NULL)");
+    db.ok("INSERT INTO orphans(a) VALUES (1), (5)");
+    db.ok("ALTER TABLE c ADD FOREIGN KEY (v) REFERENCES p(id)");
+    db.fk_violation("ALTER TABLE orphans ADD FOREIGN KEY (v) REFERENCES p(id)");
+    for pass in ["same session", "reopened"] {
+        assert_eq!(
+            db.keys("c"),
+            vec![key("p", "v", "id", "NO ACTION", "NO ACTION")],
+            "{pass}"
+        );
+        assert_eq!(db.keys("orphans"), Vec::<Vec<Value>>::new(), "{pass}");
+        db.fk_violation("INSERT INTO c(a) VALUES (9)");
+        db.ok("INSERT INTO c(a) VALUES (1)");
+        db.ok("DELETE FROM c WHERE a = 1 AND rowid > 3");
+        db.reopen();
+    }
+}
+
+/// The online DROP COLUMN's record (crates/amphora/src/database/online.rs): column `col` of table
+/// `tbl` is dropped and hidden.
+fn drop_online(db: &mut TestDb, table: &str, column: &str) {
+    db.ok("CREATE TABLE IF NOT EXISTS __amphora_dropped_columns (tbl TEXT NOT NULL, col TEXT NOT NULL, PRIMARY KEY (tbl, col))");
+    db.ok(&format!(
+        "INSERT INTO __amphora_dropped_columns(tbl, col) VALUES ('{table}', '{column}')"
+    ));
+    db.reopen();
+}
+
+/// Do: drop column `b` online, then add a key to the table; roll the ALTER back in a transaction
+/// and to a savepoint, then commit it; reread the schema as extension loading does. Expect: `*`
+/// never shows `b` again (in the session, after the extension reparse and after reopen), a
+/// rolled-back key is gone, and the committed key is listed. Pager MVCC's open path does not hide
+/// an online-dropped column at all, so it has no such column to keep hidden.
+/// (T-PG.9.3; REV-PG-W3A-ENGINE-FK P1 #2)
+#[test]
+fn an_online_dropped_column_stays_dropped_when_a_key_is_added() {
+    for storage in [Storage::Wal, Storage::Versioned] {
+        let mut db = TestDb::new(storage);
+        db.ok("CREATE TABLE p(id INTEGER PRIMARY KEY)");
+        db.ok("CREATE TABLE c(a INT, b INT, d INT)");
+        db.ok("INSERT INTO p VALUES (1)");
+        db.ok("INSERT INTO c VALUES (1, 7, 8)");
+        drop_online(&mut db, "c", "b");
+        let visible = vec![vec![int(1), int(8)]];
+        assert_eq!(db.rows("SELECT * FROM c"), visible, "{storage:?}");
+
+        db.ok("BEGIN");
+        db.ok("ALTER TABLE c ADD FOREIGN KEY (a) REFERENCES p(id)");
+        db.ok("ROLLBACK");
+        assert_eq!(
+            db.keys("c"),
+            Vec::<Vec<Value>>::new(),
+            "{storage:?} rollback"
+        );
+        assert_eq!(db.rows("SELECT * FROM c"), visible, "{storage:?} rollback");
+
+        db.ok("BEGIN");
+        db.ok("SAVEPOINT s");
+        db.ok("ALTER TABLE c ADD FOREIGN KEY (a) REFERENCES p(id)");
+        db.ok("ROLLBACK TO s");
+        db.ok("RELEASE s");
+        db.ok("COMMIT");
+        assert_eq!(
+            db.keys("c"),
+            Vec::<Vec<Value>>::new(),
+            "{storage:?} savepoint"
+        );
+
+        db.ok("ALTER TABLE c ADD FOREIGN KEY (a) REFERENCES p(id)");
+        let added = vec![key("p", "a", "id", "NO ACTION", "NO ACTION")];
+        assert_eq!(db.rows("SELECT * FROM c"), visible, "{storage:?} added");
+        assert_eq!(db.keys("c"), added, "{storage:?} added");
+        db.conn().reparse_schema_after_extension_load().unwrap();
+        assert_eq!(db.rows("SELECT * FROM c"), visible, "{storage:?} reparsed");
+        db.fk_violation("INSERT INTO c(a, d) VALUES (5, 0)");
+        db.reopen();
+        assert_eq!(db.rows("SELECT * FROM c"), visible, "{storage:?} reopened");
+        assert_eq!(db.keys("c"), added, "{storage:?} reopened");
+    }
+}
+
+/// Do: reference `p(a, b)` where the only unique index of `p` is `UNIQUE(a, a)`, and reference a
+/// key that names a column twice. Expect: both refused as a mismatch: no unique index has each of
+/// the key's columns once, so `b` would go unchecked. (T-PG.9.3; REV-PG-W3A-ENGINE-FK P1 #3)
+#[test]
+fn a_unique_index_naming_a_column_twice_is_no_key_for_two_columns() {
+    for storage in STORAGES {
+        let db = TestDb::new(storage);
+        db.ok("CREATE TABLE p(a INT, b INT)");
+        db.ok("CREATE UNIQUE INDEX u ON p(a, a)");
+        db.ok("INSERT INTO p VALUES (1, 10)");
+        db.ok("CREATE TABLE c(x INT, y INT)");
+        db.ok("INSERT INTO c VALUES (1, 999)");
+        let before = db.table_sql("c");
+        for sql in [
+            "ALTER TABLE c ADD FOREIGN KEY (x, y) REFERENCES p(a, b)",
+            "ALTER TABLE c ADD FOREIGN KEY (x, y) REFERENCES p(a, a)",
+        ] {
+            assert!(
+                matches!(db.err(sql), LimboError::ForeignKeyConstraint(m) if m.contains("mismatch")),
+                "{storage:?}: {sql}"
+            );
+        }
+        assert_eq!(db.table_sql("c"), before, "{storage:?}");
+        assert_eq!(db.keys("c"), Vec::<Vec<Value>>::new(), "{storage:?}");
+    }
+}
+
+/// Do: reference a parent key column named `oid`, `rowid` or `_rowid_` that the parent declares as
+/// a TEXT PRIMARY KEY, in a rowid table and a WITHOUT ROWID one. Expect: the declared column is the
+/// key: a child row `'abc'` whose parent exists is accepted, a child row `1` (the parent row's
+/// rowid, but no parent's key) refuses the key, and writes are checked by the column; a name the
+/// parent does not declare is a mismatch. Pager MVCC has no WITHOUT ROWID tables.
+/// (T-PG.9.3; REV-PG-W3A-ENGINE-FK P1 #4)
+#[test]
+fn a_parent_column_named_like_the_rowid_is_that_column() {
+    for storage in STORAGES {
+        let layouts: &[&str] = match storage {
+            Storage::PagerMvcc => &[""],
+            Storage::Wal | Storage::Versioned => &["", " WITHOUT ROWID"],
+        };
+        for name in ["oid", "rowid", "_rowid_"] {
+            for without_rowid in layouts {
+                let db = TestDb::new(storage);
+                let case = format!("{storage:?} {name}{without_rowid}");
+                db.ok(&format!(
+                    "CREATE TABLE p({name} TEXT PRIMARY KEY){without_rowid}"
+                ));
+                db.ok("CREATE TABLE c(k TEXT)");
+                db.ok("CREATE TABLE orphans(k)");
+                db.ok("INSERT INTO p VALUES ('abc')");
+                db.ok("INSERT INTO c VALUES ('abc')");
+                db.ok("INSERT INTO orphans VALUES (1)");
+                db.ok(&format!(
+                    "ALTER TABLE c ADD FOREIGN KEY (k) REFERENCES p({name})"
+                ));
+                db.fk_violation(&format!(
+                    "ALTER TABLE orphans ADD FOREIGN KEY (k) REFERENCES p({name})"
+                ));
+                assert_eq!(
+                    db.keys("c"),
+                    vec![key("p", "k", name, "NO ACTION", "NO ACTION")],
+                    "{case}"
+                );
+                db.fk_violation("INSERT INTO c VALUES ('1')");
+                db.ok("INSERT INTO c VALUES ('abc')");
+            }
+        }
+        let db = TestDb::new(storage);
+        db.ok("CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT)");
+        db.ok("CREATE TABLE c(k INT)");
+        assert!(
+            matches!(
+                db.err("ALTER TABLE c ADD FOREIGN KEY (k) REFERENCES p(rowid)"),
+                LimboError::ForeignKeyConstraint(m) if m.contains("mismatch")
+            ),
+            "{storage:?}"
+        );
+    }
+}
+
+/// Do: add a key to a table referencing itself, keys between quoted names with spaces and quotes,
+/// a key on a `COLLATE NOCASE` column's unique index, a key on a `DESC` unique index, and a key
+/// naming ON DELETE twice. Expect: each checks existing rows as writes would (a self reference by
+/// the row itself passes; `'ABC'` finds `'abc'` under NOCASE), persists across reopen, and the
+/// repeated action takes the last one, as SQLite does. (T-PG.9.3; REV-PG-W3A-ENGINE-FK P4)
+#[test]
+fn self_quoted_collated_descending_and_repeated_action_keys() {
+    for storage in STORAGES {
+        let mut db = TestDb::new(storage);
+        db.ok("CREATE TABLE tree(id INTEGER PRIMARY KEY, up INT)");
+        db.ok("INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 3)");
+        db.ok("ALTER TABLE tree ADD CONSTRAINT up_fk FOREIGN KEY (up) REFERENCES tree(id)");
+
+        db.ok(r#"CREATE TABLE "the ""p""" ("k e y" INTEGER PRIMARY KEY)"#);
+        db.ok(r#"CREATE TABLE "the c" ("p id" INT)"#);
+        db.ok(r#"INSERT INTO "the ""p""" VALUES (4)"#);
+        db.ok(r#"INSERT INTO "the c" VALUES (4)"#);
+        db.ok(r#"ALTER TABLE "the c" ADD CONSTRAINT "a ""k""" FOREIGN KEY ("p id") REFERENCES "the ""p"""("k e y")"#);
+
+        db.ok("CREATE TABLE names(n TEXT COLLATE NOCASE UNIQUE)");
+        db.ok("CREATE TABLE uses(n TEXT)");
+        db.ok("INSERT INTO names VALUES ('abc')");
+        db.ok("INSERT INTO uses VALUES ('ABC')");
+        db.ok("ALTER TABLE uses ADD FOREIGN KEY (n) REFERENCES names(n)");
+
+        db.ok("CREATE TABLE ranked(r INT)");
+        db.ok("CREATE UNIQUE INDEX ranked_desc ON ranked(r DESC)");
+        db.ok("CREATE TABLE picks(r INT)");
+        db.ok("INSERT INTO ranked VALUES (5), (6)");
+        db.ok("INSERT INTO picks VALUES (6)");
+        db.ok("ALTER TABLE picks ADD FOREIGN KEY (r) REFERENCES ranked(r) ON DELETE CASCADE ON DELETE RESTRICT");
+
+        for pass in ["same session", "reopened"] {
+            assert_eq!(
+                db.keys("tree"),
+                vec![key("tree", "up", "id", "NO ACTION", "NO ACTION")],
+                "{storage:?} {pass}"
+            );
+            assert_eq!(
+                db.keys("the c"),
+                vec![key("the \"p\"", "p id", "k e y", "NO ACTION", "NO ACTION")],
+                "{storage:?} {pass}"
+            );
+            assert_eq!(
+                db.keys("picks"),
+                vec![key("ranked", "r", "r", "NO ACTION", "RESTRICT")],
+                "{storage:?} {pass}"
+            );
+            db.fk_violation("INSERT INTO tree VALUES (4, 9)");
+            db.fk_violation(r#"INSERT INTO "the c" VALUES (5)"#);
+            db.fk_violation("INSERT INTO uses VALUES ('zzz')");
+            db.ok("INSERT INTO uses VALUES ('Abc')");
+            db.fk_violation("DELETE FROM ranked WHERE r = 6");
+            db.reopen();
+        }
+    }
+}
+
+/// Do: add a key inside a transaction and roll it back, add one after a savepoint and roll back to
+/// it, then add it and commit, on WAL, Pager MVCC and Versioned storage. Expect: a rolled-back key
+/// leaves the table's row and keys as before and is not enforced; the committed key is listed and
+/// enforced in the session and after reopen. (T-PG.9.3; REV-PG-W3A-ENGINE-FK P4)
+#[test]
+fn a_key_added_in_a_rolled_back_transaction_or_savepoint_is_gone() {
+    for storage in STORAGES {
+        let mut db = TestDb::new(storage);
+        db.ok("CREATE TABLE p(id INTEGER PRIMARY KEY)");
+        db.ok("CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT)");
+        db.ok("INSERT INTO p VALUES (1)");
+        db.ok("INSERT INTO c VALUES (1, 1)");
+        let before = db.table_sql("c");
+        let none = Vec::<Vec<Value>>::new();
+
+        db.ok("BEGIN");
+        db.ok("ALTER TABLE c ADD CONSTRAINT k FOREIGN KEY (pid) REFERENCES p(id)");
+        db.ok("ROLLBACK");
+        assert_eq!(db.table_sql("c"), before, "{storage:?} rollback");
+        assert_eq!(db.keys("c"), none, "{storage:?} rollback");
+        db.ok("INSERT INTO c VALUES (2, 9)");
+        db.ok("DELETE FROM c WHERE id = 2");
+
+        db.ok("BEGIN");
+        db.ok("SAVEPOINT s");
+        db.ok("ALTER TABLE c ADD CONSTRAINT k FOREIGN KEY (pid) REFERENCES p(id)");
+        db.ok("ROLLBACK TO s");
+        db.ok("RELEASE s");
+        db.ok("COMMIT");
+        assert_eq!(db.table_sql("c"), before, "{storage:?} savepoint");
+        assert_eq!(db.keys("c"), none, "{storage:?} savepoint");
+
+        db.ok("BEGIN");
+        db.ok("ALTER TABLE c ADD CONSTRAINT k FOREIGN KEY (pid) REFERENCES p(id)");
+        db.ok("COMMIT");
+        for pass in ["same session", "reopened"] {
+            assert_eq!(
+                db.keys("c"),
+                vec![key("p", "pid", "id", "NO ACTION", "NO ACTION")],
+                "{storage:?} {pass}"
+            );
+            db.fk_violation("INSERT INTO c VALUES (3, 9)");
+            db.reopen();
+        }
+    }
+}
+
+/// Do: name ON DELETE and ON UPDATE twice each in a column's REFERENCES (CREATE TABLE and ALTER
+/// TABLE ADD COLUMN) and in a table's FOREIGN KEY (ALTER TABLE ADD CONSTRAINT). Expect: every form
+/// takes the last of each, as SQLite's grammar (parse.y `refargs`) does. (T-PG.9.3;
+/// REV-PG-W3A-ENGINE-FK P3)
+#[test]
+fn every_references_clause_takes_its_last_action() {
+    let actions = "ON DELETE CASCADE ON DELETE RESTRICT ON UPDATE SET NULL ON UPDATE CASCADE";
+    let db = TestDb::new(Storage::Wal);
+    db.ok("CREATE TABLE p(id INTEGER PRIMARY KEY)");
+    db.ok(&format!("CREATE TABLE a(x INT REFERENCES p(id) {actions})"));
+    db.ok("CREATE TABLE b(y INT)");
+    db.ok(&format!(
+        "ALTER TABLE b ADD COLUMN x INT REFERENCES p(id) {actions}"
+    ));
+    db.ok("CREATE TABLE c(x INT)");
+    db.ok(&format!(
+        "ALTER TABLE c ADD FOREIGN KEY (x) REFERENCES p(id) {actions}"
+    ));
+    for table in ["a", "b", "c"] {
+        assert_eq!(
+            db.keys(table),
+            vec![key("p", "x", "id", "CASCADE", "RESTRICT")],
+            "{table}"
+        );
     }
 }

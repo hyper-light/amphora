@@ -11823,6 +11823,90 @@ fn parse_schema_sql_for_alter(
     dialect.parse(sql).map(|(cmd, _)| cmd)
 }
 
+/// The TEXT argument at `offset` of an ALTER TABLE function.
+fn alter_text_arg(state: &ProgramState, start_reg: usize, offset: usize) -> Result<String> {
+    match start_reg
+        .checked_add(offset)
+        .and_then(|at| state.registers.get(at))
+        .map(|reg| reg.get_value())
+    {
+        Some(Value::Text(text)) => Ok(text.as_str().to_string()),
+        other => Err(LimboError::InternalError(format!(
+            "ALTER TABLE function argument {offset} is not TEXT: {other:?}"
+        ))),
+    }
+}
+
+/// The database id argument at `offset` of an ALTER TABLE function.
+fn alter_database_arg(state: &ProgramState, start_reg: usize, offset: usize) -> Result<usize> {
+    match start_reg
+        .checked_add(offset)
+        .and_then(|at| state.registers.get(at))
+        .map(|reg| reg.get_value())
+    {
+        Some(Value::Numeric(Numeric::Integer(id))) => usize::try_from(*id).map_err(|_| {
+            LimboError::InternalError(format!("ALTER TABLE database id {id} out of range"))
+        }),
+        other => Err(LimboError::InternalError(format!(
+            "ALTER TABLE function argument {offset} is not a database id: {other:?}"
+        ))),
+    }
+}
+
+/// The constraint an `ALTER TABLE .. ADD CONSTRAINT` statement's text adds.
+fn added_table_constraint(alter_sql: &str) -> Result<ast::NamedTableConstraint> {
+    match Parser::new(alter_sql.as_bytes()).next_cmd()? {
+        Some(ast::Cmd::Stmt(ast::Stmt::AlterTable(ast::AlterTable {
+            body: ast::AlterTableBody::AddConstraint(added),
+            ..
+        }))) => Ok(added),
+        other => Err(LimboError::InternalError(format!(
+            "limbo_add_foreign_key takes ALTER TABLE ADD CONSTRAINT, not {other:?}"
+        ))),
+    }
+}
+
+/// A table's stored SQL with `added` appended to its table constraints, formatted by the dialect
+/// from the stored definition's own AST, so the constraint's name and what the dialect keeps
+/// beside the definition (PostgreSQL's `pg_class` OID and key layout) survive.
+fn table_sql_with_added_constraint(
+    dialect: &dyn crate::Dialect,
+    root_page: i64,
+    sql: &str,
+    added: ast::NamedTableConstraint,
+) -> Result<String> {
+    let Some(ast::Cmd::Stmt(ast::Stmt::CreateTable {
+        tbl_name,
+        temporary,
+        if_not_exists,
+        body:
+            ast::CreateTableBody::ColumnsAndConstraints {
+                columns,
+                mut constraints,
+                options,
+            },
+    })) = parse_schema_sql_for_alter(dialect, "table", root_page, sql)?
+    else {
+        return Err(LimboError::InternalError(
+            "ALTER TABLE ADD CONSTRAINT on a table not defined by its columns".to_string(),
+        ));
+    };
+    constraints.push(added);
+    dialect.format_rewritten_table_sql(
+        sql,
+        &ast::Stmt::CreateTable {
+            tbl_name,
+            temporary,
+            if_not_exists,
+            body: ast::CreateTableBody::ColumnsAndConstraints {
+                columns,
+                constraints,
+                options,
+            },
+        },
+    )
+}
+
 pub fn op_function(
     program: &Program,
     state: &mut ProgramState,
@@ -14062,6 +14146,39 @@ pub fn op_function(
                     };
 
                     (new_name, new_tbl_name, new_sql)
+                }
+                AlterTableFunc::AddForeignKey => {
+                    let table = normalize_ident(&alter_text_arg(state, *start_reg, 5)?);
+                    let new_sql = match sql {
+                        Value::Text(sql)
+                            if entry_type.as_str() == "table"
+                                && normalize_ident(&tbl_name) == table =>
+                        {
+                            let added =
+                                added_table_constraint(&alter_text_arg(state, *start_reg, 6)?)?;
+                            let database = alter_database_arg(state, *start_reg, 7)?;
+                            let dialect = program.connection.dialect();
+                            let rewritten = table_sql_with_added_constraint(
+                                dialect.as_ref(),
+                                *root_page,
+                                sql.as_str(),
+                                added,
+                            )?;
+                            // The held table takes the keys a reopen parses from the new row and
+                            // keeps everything else it holds (dropped and hidden columns).
+                            let keys = dialect
+                                .parse_table_sql(&rewritten, *root_page)?
+                                .foreign_keys;
+                            program
+                                .connection
+                                .with_database_schema_mut(database, |schema| {
+                                    schema.set_table_foreign_keys(&table, keys)
+                                })??;
+                            Some(rewritten)
+                        }
+                        _ => None,
+                    };
+                    (name, tbl_name, new_sql)
                 }
                 AlterTableFunc::AlterColumn | AlterTableFunc::RenameColumn => {
                     let table = {

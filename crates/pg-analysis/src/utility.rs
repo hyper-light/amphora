@@ -13,6 +13,9 @@ use crate::lower::quoted;
 use crate::reloptions;
 use crate::{Error, Session, sqlstate};
 
+/// `DropBehavior`'s `DROP_CASCADE` (src/include/nodes/parsenodes.h): `opt_drop_behavior`'s CASCADE.
+const DROP_CASCADE: i32 = 1;
+
 /// parsenodes.h's CONSTR_NOTNULL, CONSTR_PRIMARY and CONSTR_FOREIGN, AT_AddConstraint and
 /// OBJECT_TABLE, as the grammar numbers them.
 const NOT_NULL: i32 = 1;
@@ -96,7 +99,11 @@ pub fn utility(
             concurrent: false,
         } => drop_tables(tree, objects, session).map(Some),
         Node::DropStmt { .. } => Err(Error::unsupported("this DROP")),
-        Node::TruncateStmt { relations, .. } => truncate(tree, relations, session).map(Some),
+        Node::TruncateStmt {
+            relations,
+            behavior,
+            ..
+        } => truncate(tree, relations, *behavior, session).map(Some),
         Node::VacuumStmt {
             options,
             rels,
@@ -497,6 +504,25 @@ fn add_foreign_key(
     if constraint.skip_validation {
         return refuse("a NOT VALID foreign key");
     }
+    // The key as the lowering below states it: any other field set (one this lowering doesn't
+    // read, as INITIALLY DEFERRED without DEFERRABLE) is refused rather than dropped.
+    let plain = Constraint {
+        contype: FOREIGN,
+        conname: constraint.conname.clone(),
+        is_enforced: true,
+        initially_valid: true,
+        pktable: constraint.pktable,
+        fk_attrs: constraint.fk_attrs.clone(),
+        pk_attrs: constraint.pk_attrs.clone(),
+        fk_matchtype: MATCH_SIMPLE,
+        fk_upd_action: constraint.fk_upd_action,
+        fk_del_action: constraint.fk_del_action,
+        location: constraint.location,
+        ..Constraint::default()
+    };
+    if plain != *constraint {
+        return refuse("this foreign key");
+    }
     let parent_columns = session.relations.columns(parent);
     let mut child_names = Vec::with_capacity(referencing.len());
     let mut parent_names = Vec::with_capacity(referenced_keys.len());
@@ -661,9 +687,21 @@ fn drop_tables(tree: &Tree, objects: &[NodeId], session: &Session<'_>) -> Result
     })
 }
 
-/// `ExecuteTruncate` (tablecmds.c): every row of the tables deleted. RESTART IDENTITY and CASCADE change nothing
-/// here: no column has a sequence, and no key refers to a table.
-fn truncate(tree: &Tree, relations: &[NodeId], session: &Session<'_>) -> Result<Utility, Error> {
+/// `ExecuteTruncate` (tablecmds.c): every row of the tables deleted. RESTART IDENTITY changes nothing here: no column
+/// has a sequence. CASCADE is refused 0A000: it truncates the tables whose foreign keys reference these, and
+/// [`crate::Relations`] does not say which tables those are. Without CASCADE, 19 refuses 0A000 a table a key of a
+/// table outside the list references (`heap_truncate_check_FKs`); that check, which needs the same catalog, is not
+/// made here, and the rows go as a DELETE's do: where the session's engine checks keys, it refuses a DELETE that
+/// would leave a referencing row without its parent (23503).
+fn truncate(
+    tree: &Tree,
+    relations: &[NodeId],
+    behavior: i32,
+    session: &Session<'_>,
+) -> Result<Utility, Error> {
+    if behavior == DROP_CASCADE {
+        return Err(Error::unsupported("TRUNCATE ... CASCADE"));
+    }
     let mut sql = Vec::with_capacity(relations.len());
     let mut emptied: Vec<u32> = Vec::with_capacity(relations.len());
     for relation in relations {
@@ -1022,6 +1060,97 @@ mod tests {
             let refused = lowered(sql).map_err(|e| e.sqlstate);
             assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED), "{sql}");
         }
+    }
+
+    /// The statement `sql` parses to, under its RawStmt.
+    fn parsed_statement(sql: &str) -> (Tree, NodeId) {
+        let (tree, statements) = gram::parse(sql.as_bytes()).expect(sql);
+        let Node::RawStmt {
+            stmt: Some(stmt), ..
+        } = tree.get(statements[0]).unwrap()
+        else {
+            panic!("expected a statement: {sql}");
+        };
+        let stmt = *stmt;
+        (tree, stmt)
+    }
+
+    fn with_session<T>(f: impl FnOnce(&Session<'_>) -> T) -> T {
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |name| Public.namespace(name));
+        f(&Session {
+            path: &path,
+            relations: &Public,
+            time_zone: &zone,
+            now: None,
+        })
+    }
+
+    /// T-PG.9.3 (REV-PG-W3A-ENGINE-FK P2): do TRUNCATE with CASCADE (`DROP_CASCADE`, which the
+    /// grammar's port doesn't build yet), expect 0A000, since the tables whose keys reference these
+    /// are not known here to truncate with them; do it plain, expect each table's rows deleted once.
+    #[test]
+    fn t_pg_9_3_truncate_cascade_is_refused_0a000() {
+        let (tree, stmt) = parsed_statement("truncate table t, p, t");
+        let Node::TruncateStmt { relations, .. } = tree.get(stmt).unwrap() else {
+            panic!("expected TRUNCATE");
+        };
+        with_session(|session| {
+            let refused = truncate(&tree, relations, DROP_CASCADE, session).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED));
+            let lowered = truncate(&tree, relations, 0, session).unwrap();
+            assert_eq!(
+                lowered.sql,
+                vec![
+                    "DELETE FROM \"t\"".to_owned(),
+                    "DELETE FROM \"p\"".to_owned()
+                ]
+            );
+            assert_eq!(lowered.effect, Effect::Emptied(vec![16384, 16385]));
+        });
+        assert_eq!(
+            lowered("truncate table t, p, t").unwrap().unwrap().sql,
+            vec![
+                "DELETE FROM \"t\"".to_owned(),
+                "DELETE FROM \"p\"".to_owned()
+            ]
+        );
+    }
+
+    /// T-PG.9.3 (REV-PG-W3A-ENGINE-FK P2): do add a foreign key whose parse sets a field the
+    /// lowering doesn't read, expect 0A000 rather than a key lowered without it; the same key with
+    /// the field unset lowers.
+    #[test]
+    fn t_pg_9_3_a_foreign_key_field_the_lowering_doesnt_read_is_refused_0a000() {
+        let (tree, stmt) = parsed_statement("alter table t add foreign key (bid) references p");
+        let Node::AlterTableStmt { cmds, .. } = tree.get(stmt).unwrap() else {
+            panic!("expected ALTER TABLE");
+        };
+        let Node::AlterTableCmd { def: Some(def), .. } = tree.get(cmds[0]).unwrap() else {
+            panic!("expected one command");
+        };
+        let Node::Constraint(parsed) = tree.get(*def).unwrap() else {
+            panic!("expected a constraint");
+        };
+        with_session(|session| {
+            assert!(add_foreign_key(&tree, "t", 16384, parsed, session).is_ok());
+            let unread: [fn(&mut Constraint); 3] = [
+                |c| c.initdeferred = true,
+                |c| c.nulls_not_distinct = true,
+                |c| c.indexname = Some("i".to_owned()),
+            ];
+            for set in unread {
+                let mut constraint = (**parsed).clone();
+                set(&mut constraint);
+                let refused = add_foreign_key(&tree, "t", 16384, &constraint, session)
+                    .map_err(|e| e.sqlstate);
+                assert_eq!(
+                    refused,
+                    Err(sqlstate::FEATURE_NOT_SUPPORTED),
+                    "{constraint:?}"
+                );
+            }
+        });
     }
 
     /// T-PG.9.3: a system catalog, as the table altered (`RangeVarCallbackForAlterRelation`) or the

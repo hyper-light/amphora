@@ -1785,6 +1785,26 @@ impl Schema {
         Ok(())
     }
 
+    /// ALTER TABLE ADD CONSTRAINT: gives the held table `table` (normalized) the foreign keys its
+    /// rewritten row parses to, and keeps all else it holds as it is: a column's dropped, hidden
+    /// and NOT NULL state and the CHECKs [`Schema::set_dropped_columns`] left it.
+    pub fn set_table_foreign_keys(
+        &mut self,
+        table: &str,
+        keys: Vec<Arc<ForeignKey>>,
+    ) -> Result<()> {
+        let entry = self.tables.get_mut(table).ok_or_else(|| {
+            LimboError::InternalError(format!("table \"{table}\" being altered is not held"))
+        })?;
+        let Table::BTree(btree) = Arc::make_mut(entry) else {
+            return Err(LimboError::InternalError(format!(
+                "table \"{table}\" being altered is not a B-tree table"
+            )));
+        };
+        Arc::make_mut(btree).foreign_keys = keys;
+        Ok(())
+    }
+
     pub fn get_unowned_backing_btrees(
         &self,
         table_name: &str,
@@ -2522,15 +2542,6 @@ impl Schema {
                     table.propagate_domain_constraints(self)?;
                     let has_autoinc = table.has_autoincrement;
                     let tbl_name = table.name.clone();
-                    // ALTER TABLE ADD CONSTRAINT rewrites its table's row and reads it back: a
-                    // row for a table held at the same root is that table's new definition. A
-                    // row naming a held table at another root is still a conflict.
-                    if self
-                        .get_btree_table(&tbl_name)
-                        .is_some_and(|held| held.root_page == root_page)
-                    {
-                        self.tables.remove(&normalize_ident(&tbl_name));
-                    }
                     self.add_btree_table(Arc::new(table))?;
 
                     // Create the hidden sequence object owned by this
@@ -2857,19 +2868,19 @@ impl Schema {
             fk.parent_columns.clone()
         };
 
-        if parent_cols.len() != fk.child_columns.len() {
+        // A key names each parent column once: a repeated name could pair two key columns with one
+        // index column and leave another column of the key unchecked.
+        if parent_cols.len() != fk.child_columns.len()
+            || !names_are_distinct(parent_cols.iter().map(String::as_str))
+        {
             return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
         }
 
+        // A parent key column is a column the parent declares, even one named rowid, _rowid_ or
+        // oid; SQLite's sqlite3FkLocateIndex finds no key for a name the parent does not declare.
         let mut parent_pos: Vec<usize> = Vec::try_with_capacity_ext(parent_cols.len())?;
         for pc in parent_cols.iter() {
-            let pos = parent_tbl.get_column(pc).map(|(i, _)| i).or_else(|| {
-                ROWID_STRS
-                    .iter()
-                    .any(|r| pc.eq_ignore_ascii_case(r))
-                    .then_some(0)
-            });
-            let Some(p) = pos else {
+            let Some((p, _)) = parent_tbl.get_column(pc) else {
                 return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
             };
             parent_pos
@@ -2877,23 +2888,19 @@ impl Schema {
                 .expect("parent FK position vector was preallocated to parent_cols.len()");
         }
 
-        // A single-column parent key is the rowid when it names rowid/_rowid_/oid
-        // or points at an INTEGER PRIMARY KEY rowid alias.
-        let parent_uses_rowid = parent_cols.len() == 1 && {
-            let pc = parent_cols[0].as_str();
-            ROWID_STRS.iter().any(|r| pc.eq_ignore_ascii_case(r))
-                || parent_tbl.columns.iter().any(|col| {
-                    col.is_rowid_alias()
-                        && col
-                            .name
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(pc))
-                })
+        // A single-column parent key is the rowid when it is an INTEGER PRIMARY KEY rowid alias.
+        let parent_uses_rowid = match parent_cols.as_ref() {
+            [pc] => parent_tbl
+                .get_column(pc)
+                .is_some_and(|(_, column)| column.is_rowid_alias()),
+            _ => false,
         };
 
         let parent_unique_index = if parent_uses_rowid {
             None
         } else {
+            // The key's columns in any order (SQLite's sqlite3FkLocateIndex), each column of the
+            // key matched by exactly one column of the index.
             let mut found = self
                 .get_indices(&parent_tbl.name)
                 .find(|idx| {
@@ -2901,10 +2908,16 @@ impl Schema {
                         && idx.unique
                         && idx.where_clause.is_none()
                         && idx.columns.len() == parent_cols.len()
-                        // The key's columns in any order (SQLite's sqlite3FkLocateIndex).
-                        && idx.columns.iter().all(|ic| {
+                        && idx.columns.iter().enumerate().all(|(at, ic)| {
                             ic.expr.is_none()
-                                && parent_cols.iter().any(|pc| ic.name.eq_ignore_ascii_case(pc))
+                                && parent_cols
+                                    .iter()
+                                    .any(|pc| ic.name.eq_ignore_ascii_case(pc))
+                                && idx.columns.get(..at).is_some_and(|before| {
+                                    !before
+                                        .iter()
+                                        .any(|other| other.name.eq_ignore_ascii_case(&ic.name))
+                                })
                                 && parent_tbl.get_column(&ic.name).is_some_and(|(_, column)| {
                                     ic.collation.unwrap_or_default() == column.collation()
                                 })
@@ -2917,6 +2930,12 @@ impl Schema {
             if found.is_none()
                 && !parent_tbl.has_rowid
                 && parent_tbl.primary_key_columns.len() == parent_cols.len()
+                && names_are_distinct(
+                    parent_tbl
+                        .primary_key_columns
+                        .iter()
+                        .map(|(name, _)| name.as_str()),
+                )
                 && parent_tbl.primary_key_columns.iter().all(|(name, _)| {
                     parent_cols
                         .iter()
@@ -2945,7 +2964,6 @@ impl Schema {
             found
         };
 
-        fk.validate()?;
         Ok(ResolvedFkRef {
             child_table: Arc::clone(child),
             fk: Arc::clone(fk),
@@ -5580,6 +5598,7 @@ pub fn create_table_with_layout(
                                 on_delete: clause
                                     .args
                                     .iter()
+                                    .rev()
                                     .find_map(|arg| {
                                         if let ast::RefArg::OnDelete(act) = arg {
                                             Some(*act)
@@ -5591,6 +5610,7 @@ pub fn create_table_with_layout(
                                 on_update: clause
                                     .args
                                     .iter()
+                                    .rev()
                                     .find_map(|arg| {
                                         if let ast::RefArg::OnUpdate(act) = arg {
                                             Some(*act)
@@ -5901,6 +5921,16 @@ pub fn _build_pseudo_table(columns: &[ResultColumn]) -> PseudoCursorType {
     table
 }
 
+/// Whether no two of `names` are one identifier, compared as SQL compares identifiers.
+fn names_are_distinct<'a>(names: impl Clone + Iterator<Item = &'a str>) -> bool {
+    names.clone().enumerate().all(|(at, name)| {
+        !names
+            .clone()
+            .take(at)
+            .any(|other| other.eq_ignore_ascii_case(name))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ForeignKey {
     /// Columns in this table (child side). Never empty (validated at parse time).
@@ -5953,10 +5983,13 @@ impl ForeignKey {
                 parent_columns.len()
             );
         }
+        // A clause naming ON DELETE (or ON UPDATE) twice takes the last, as SQLite's grammar
+        // (parse.y `refargs`) overwrites the action with each one it reads.
         let action = |pick: fn(&ast::RefArg) -> Option<RefAct>| {
             clause
                 .args
                 .iter()
+                .rev()
                 .find_map(pick)
                 .unwrap_or(RefAct::NoAction)
         };
@@ -5978,20 +6011,6 @@ impl ForeignKey {
             }),
             decl_order,
         })
-    }
-
-    fn validate(&self) -> Result<()> {
-        if self
-            .parent_columns
-            .iter()
-            .any(|c| ROWID_STRS.iter().any(|&r| r.eq_ignore_ascii_case(c)))
-        {
-            return Err(crate::LimboError::ForeignKeyConstraint(format!(
-                "foreign key mismatch referencing \"{}\"",
-                self.parent_table
-            )));
-        }
-        Ok(())
     }
 }
 

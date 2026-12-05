@@ -23,8 +23,11 @@ use crate::{
         EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
     },
     translate::{
-        emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
-        expr::{translate_expr, walk_expr, walk_expr_mut, WalkControl},
+        emitter::{
+            emit_check_constraints, emit_columns_and_dependencies, gencol::compute_virtual_columns,
+            Resolver,
+        },
+        expr::{emit_table_column_for_dml, translate_expr, walk_expr, walk_expr_mut, WalkControl},
         fkeys::{
             build_index_affinity_string, emit_fk_restrict_halt, open_read_index, open_read_table,
         },
@@ -904,6 +907,32 @@ fn emit_add_foreign_key_validation(
     program.preassign_label_to_next_insn(row);
     let next = program.allocate_label();
     let key = program.alloc_registers(places.len());
+    // A VIRTUAL generated key column has no stored value: it is computed from the columns it
+    // depends on, as writes compute it (fkeys.rs `build_parent_key`).
+    let virtual_ctx = if fk.child_pos.iter().any(|column| {
+        child
+            .columns()
+            .get(*column)
+            .is_some_and(|c| c.is_virtual_generated())
+    }) {
+        let rowid_reg = program.alloc_register();
+        if child.has_rowid {
+            program.emit_insn(Insn::RowId {
+                cursor_id: child_cursor,
+                dest: rowid_reg,
+            });
+        }
+        Some(emit_columns_and_dependencies(
+            program,
+            child,
+            child_cursor,
+            rowid_reg,
+            fk.child_pos.iter().copied(),
+            resolver,
+        )?)
+    } else {
+        None
+    };
     for (at, place) in places.iter().enumerate() {
         let column = *fk.child_pos.get(*place).ok_or_else(|| {
             LimboError::InternalError("FK key place outside its child columns".to_string())
@@ -911,7 +940,19 @@ fn emit_add_foreign_key_validation(
         let reg = key
             .checked_add(at)
             .ok_or_else(|| LimboError::InternalError("FK key register overflow".to_string()))?;
-        program.emit_column_or_rowid(child_cursor, column, reg);
+        match (&virtual_ctx, child.columns().get(column)) {
+            (Some(ctx), Some(col)) if col.is_virtual_generated() => emit_table_column_for_dml(
+                program,
+                child_cursor,
+                ctx.clone(),
+                col,
+                column,
+                reg,
+                resolver,
+                child,
+            )?,
+            _ => program.emit_column_or_rowid(child_cursor, column, reg),
+        }
         program.emit_insn(Insn::IsNull {
             reg,
             target_pc: next,
@@ -964,6 +1005,88 @@ fn emit_add_foreign_key_validation(
         cursor_id: child_cursor,
     });
     Ok(())
+}
+
+/// Rewrites `table`'s `sqlite_schema` row with the key `added_sql` (an `ALTER TABLE .. ADD
+/// CONSTRAINT`) adds, through `limbo_add_foreign_key` (`op_function`), which also gives the held
+/// table the keys that row parses to. The stored definition is parsed and the constraint appended
+/// to its AST, as ALTER COLUMN and RENAME rewrite a row, so the constraint's name and what the
+/// dialect keeps beside the definition (PostgreSQL's `pg_class` OID and key layout) survive.
+/// Every other row is written back as read.
+fn emit_add_foreign_key_schema_rewrite(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    database_id: usize,
+    table: &str,
+    added_sql: &str,
+) -> Result<()> {
+    let overflow = || LimboError::InternalError("ALTER TABLE register overflow".to_string());
+    let database = i64::try_from(database_id)
+        .map_err(|_| LimboError::InternalError(format!("database id {database_id} too large")))?;
+    let sqlite_schema = resolver
+        .with_schema(database_id, |s| s.get_btree_table(SQLITE_TABLEID))
+        .ok_or_else(|| {
+            LimboError::ParseError("sqlite_schema table not found in schema".to_string())
+        })?;
+    let row_len = sqlite_schema.columns().len();
+    let row_len_u32 = u32::try_from(row_len).map_err(|_| overflow())?;
+    let arg_count = row_len.checked_add(3).ok_or_else(overflow)?;
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(sqlite_schema.clone()));
+    program.emit_insn(Insn::OpenWrite {
+        cursor_id,
+        root_page: RegisterOrLiteral::Literal(sqlite_schema.root_page),
+        db: database_id,
+    });
+    let uses_mvcc = database_uses_mvcc(connection, database_id);
+    program.cursor_loop(cursor_id, |program, rowid| -> Result<()> {
+        let args = program.alloc_registers(arg_count);
+        for column in 0..row_len {
+            let reg = args.checked_add(column).ok_or_else(overflow)?;
+            program.emit_column_or_rowid(cursor_id, column, reg);
+        }
+        let table_reg = args.checked_add(row_len).ok_or_else(overflow)?;
+        let added_reg = table_reg.checked_add(1).ok_or_else(overflow)?;
+        let database_reg = added_reg.checked_add(1).ok_or_else(overflow)?;
+        program.emit_string8(table.to_string(), table_reg);
+        program.emit_string8(added_sql.to_string(), added_reg);
+        program.emit_int(database, database_reg);
+        let out = program.alloc_registers(row_len);
+        program.emit_insn(Insn::Function {
+            constant_mask: 0,
+            start_reg: args,
+            dest: out,
+            func: crate::function::FuncCtx {
+                func: Func::AlterTable(AlterTableFunc::AddForeignKey),
+                arg_count,
+                collation: None,
+            },
+        });
+        let record = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: u32::try_from(out).map_err(|_| overflow())?,
+            count: row_len_u32,
+            dest_reg: u32::try_from(record).map_err(|_| overflow())?,
+            index_name: None,
+            affinity_str: None,
+        });
+        // MVCC ends the old version before the new one is written (UPDATE = DELETE + INSERT).
+        if uses_mvcc {
+            program.emit_insn(Insn::Delete {
+                cursor_id,
+                table_name: SQLITE_TABLEID.to_string(),
+                is_part_of_update: true,
+            });
+        }
+        program.emit_insn(Insn::Insert {
+            cursor: cursor_id,
+            key_reg: rowid,
+            record_reg: record,
+            flag: crate::vdbe::insn::InsertFlags(0),
+            table_name: table.to_string(),
+        });
+        Ok(())
+    })
 }
 
 pub fn translate_alter_table(
@@ -1525,6 +1648,7 @@ pub fn translate_alter_table(
                             on_delete: clause
                                 .args
                                 .iter()
+                                .rev()
                                 .find_map(|arg| {
                                     if let ast::RefArg::OnDelete(act) = arg {
                                         Some(*act)
@@ -1536,6 +1660,7 @@ pub fn translate_alter_table(
                             on_update: clause
                                 .args
                                 .iter()
+                                .rev()
                                 .find_map(|arg| {
                                     if let ast::RefArg::OnUpdate(act) = arg {
                                         Some(*act)
@@ -1751,30 +1876,6 @@ pub fn translate_alter_table(
             )?);
             let resolved =
                 resolver.with_schema(database_id, |s| s.resolve_fk_to_add(&fk, &original_btree))?;
-            btree.foreign_keys.push(fk);
-
-            let escaped = escape_sql_string_literal(
-                &connection
-                    .dialect()
-                    .format_altered_table_sql(btree.to_sql())?,
-            );
-            let escaped_table_name = escape_sql_string_literal(table_name);
-            let stmt = format!(
-                r#"
-                    UPDATE {qualified_schema_table}
-                    SET sql = '{escaped}'
-                    WHERE name = '{escaped_table_name}' COLLATE NOCASE AND type = 'table'
-                "#,
-            );
-            let mut parser = Parser::new(stmt.as_bytes());
-            let cmd = parser.next_cmd().map_err(|e| {
-                LimboError::ParseError(format!("failed to parse generated UPDATE statement: {e}"))
-            })?;
-            let Some(ast::Cmd::Stmt(ast::Stmt::Update(update))) = cmd else {
-                return Err(LimboError::ParseError(
-                    "generated UPDATE statement did not parse as expected".to_string(),
-                ));
-            };
 
             emit_add_foreign_key_validation(
                 program,
@@ -1788,30 +1889,29 @@ pub fn translate_alter_table(
                 .checked_add(1)
                 .and_then(|version| i32::try_from(version).ok())
                 .ok_or_else(|| LimboError::InternalError("schema version overflow".to_string()))?;
-            translate_update_for_schema_change(
-                update,
-                resolver,
-                program,
-                connection,
-                input,
-                |program| {
-                    program.emit_insn(Insn::SetCookie {
-                        db: database_id,
-                        cookie: Cookie::SchemaVersion,
-                        value: next_schema_version,
-                        p5: 0,
-                    });
-                    // The table's row, rewritten above, read back as the schema reads it on open:
-                    // the key the writes enforce from here on is the key the file keeps.
-                    program.emit_insn(Insn::ParseSchema {
-                        db: database_id,
-                        where_clause: Some(format!(
-                            "type = 'table' AND name = '{escaped_table_name}' COLLATE NOCASE"
-                        )),
-                        trigger_target_database_id: None,
-                    });
+            let added_sql = ast::Stmt::AlterTable(ast::AlterTable {
+                name: ast::QualifiedName {
+                    db_name: None,
+                    name: ast::Name::exact(table_name.to_string()),
+                    alias: None,
                 },
-            )?
+                body: ast::AlterTableBody::AddConstraint(added.clone()),
+            })
+            .to_string();
+            emit_add_foreign_key_schema_rewrite(
+                program,
+                resolver,
+                connection,
+                database_id,
+                table_name,
+                &added_sql,
+            )?;
+            program.emit_insn(Insn::SetCookie {
+                db: database_id,
+                cookie: Cookie::SchemaVersion,
+                value: next_schema_version,
+                p5: 0,
+            });
         }
         ast::AlterTableBody::RenameTo(renamed) => {
             let new_name: &str = &if connection.dialect().name() == "postgres" {
