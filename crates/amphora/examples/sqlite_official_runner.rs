@@ -10,8 +10,12 @@
 //! Keys come from the same SplitMix64 streams on both sides (seed `--seed`, thread `t` seeded
 //! `seed + t`). One JSON line on stdout.
 //!
+//! `--transport embedded` runs kvtest in-process on Amphora's engine itself (`amphora_engine`,
+//! `SqliteDialect`, `Versioned` storage, every update its own durable commit), as SQLite runs it.
+//!
 //! `cargo run --release -p amphora --example sqlite_official_runner -- --amphora-bin <amphora>
-//! --data <empty folder> --transport tcp|uds --suite kvtest|threadtest3|speedtest1 [--seed 20261204]
+//! --data <empty folder> --transport tcp|uds|embedded --suite kvtest|threadtest3|speedtest1
+//! [--seed 20261204]
 //! [--kv-count N --kv-blob-bytes N --kv-ops N] [--threads N --thread-ops N --thread-rows N]
 //! [--script <speedtest1 statements, NUL-separated>]`
 
@@ -21,8 +25,10 @@ pub mod wire;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use amphora_api::Value;
@@ -104,23 +110,222 @@ struct Kv {
     seed: u64,
 }
 
-fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<String> {
-    let payload: Vec<u8> = PAYLOAD_PATTERN
-        .iter()
-        .cycle()
-        .take(kv.blob_bytes)
-        .copied()
-        .collect();
-    let updated: Vec<u8> = payload.iter().rev().copied().collect();
-    let mut rng = SplitMix64::new(kv.seed);
-    let read_keys = (0..kv.ops)
-        .map(|_| rng.one_to(kv.count))
-        .collect::<anyhow::Result<Vec<i64>>>()?;
-    let updates = kv.ops.checked_div(4).unwrap_or(0).max(1);
-    let update_keys = (0..updates)
-        .map(|_| rng.one_to(kv.count))
-        .collect::<anyhow::Result<Vec<i64>>>()?;
+/// kvtest's blob, its updated (reversed) form, and its read and update keys, in draw order.
+struct KvPlan {
+    payload: Vec<u8>,
+    updated: Vec<u8>,
+    read_keys: Vec<i64>,
+    update_keys: Vec<i64>,
+}
 
+impl KvPlan {
+    fn new(kv: &Kv) -> anyhow::Result<Self> {
+        let payload: Vec<u8> = PAYLOAD_PATTERN
+            .iter()
+            .cycle()
+            .take(kv.blob_bytes)
+            .copied()
+            .collect();
+        let updated: Vec<u8> = payload.iter().rev().copied().collect();
+        let mut rng = SplitMix64::new(kv.seed);
+        let read_keys = (0..kv.ops)
+            .map(|_| rng.one_to(kv.count))
+            .collect::<anyhow::Result<Vec<i64>>>()?;
+        let updates = kv.ops.checked_div(4).unwrap_or(0).max(1);
+        let update_keys = (0..updates)
+            .map(|_| rng.one_to(kv.count))
+            .collect::<anyhow::Result<Vec<i64>>>()?;
+        Ok(Self {
+            payload,
+            updated,
+            read_keys,
+            update_keys,
+        })
+    }
+}
+
+/// One kvtest result line: the phases' times and the two digests.
+struct KvTimes {
+    load: Duration,
+    read: Duration,
+    update: Duration,
+}
+
+fn kv_json(
+    transport: &str,
+    kv: &Kv,
+    plan: &KvPlan,
+    times: &KvTimes,
+    reads: Sha256,
+    state: Sha256,
+) -> String {
+    format!(
+        "{{\"suite\":\"kvtest_equiv\",\"target\":\"amphora\",\"transport\":\"{transport}\",\
+         \"count\":{},\"blob_bytes\":{},\"read_ops\":{},\"durable_update_ops\":{},\
+         \"load_ms\":{:.3},\"rand_read_ms\":{:.3},\"rand_read_ops_per_sec\":{:.2},\
+         \"durable_upd_ms\":{:.3},\"durable_upd_ops_per_sec\":{:.2},\"read_digest\":\"{}\",\
+         \"final_digest\":\"{}\",\"errors\":0}}",
+        kv.count,
+        kv.blob_bytes,
+        plan.read_keys.len(),
+        plan.update_keys.len(),
+        ms(times.load),
+        ms(times.read),
+        per_second(plan.read_keys.len(), times.read),
+        ms(times.update),
+        per_second(plan.update_keys.len(), times.update),
+        hex(&reads.finalize()),
+        hex(&state.finalize()),
+    )
+}
+
+/// kvtest in-process on Amphora's own engine: `SqliteDialect` on `Versioned` storage, the load one
+/// transaction, each update its own committed transaction, everything bound as binary values.
+fn kvtest_embedded(data: &Path, kv: &Kv) -> anyhow::Result<String> {
+    use amphora_engine::{
+        ConnectOpts, Database, OpenOptions, PlatformIO, SqliteDialect, Value as Cell,
+    };
+    let plan = KvPlan::new(kv)?;
+    std::fs::create_dir_all(data).with_context(|| format!("creating {}", data.display()))?;
+    let path = data.join("kv.db");
+    let name = path
+        .to_str()
+        .ok_or_else(|| anyhow!("a database path that isn't UTF-8"))?;
+    let io = Arc::new(PlatformIO::new().map_err(|e| anyhow!("the engine's IO: {e}"))?);
+    let db = Database::open(io, name, OpenOptions::new(Arc::new(SqliteDialect)))
+        .map_err(|e| anyhow!("opening {name}: {e}"))?;
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .map_err(|e| anyhow!("connecting with versioned storage: {e}"))?;
+    let first = NonZeroUsize::MIN;
+    let second = first
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("the second parameter's index"))?;
+    let run = |sql: &str| conn.execute(sql).map_err(|e| anyhow!("{sql}: {e}"));
+    run("CREATE TABLE kv (k INTEGER PRIMARY KEY, v BLOB NOT NULL)")?;
+
+    let began = Instant::now();
+    run("BEGIN")?;
+    let mut insert = conn
+        .prepare("INSERT INTO kv (k, v) VALUES (?1, ?2)")
+        .map_err(|e| anyhow!("preparing the insert: {e}"))?;
+    let mut k = 1i64;
+    while k <= kv.count {
+        insert
+            .bind_at(first, Cell::from_i64(k))
+            .and_then(|()| {
+                Cell::from_slice(&plan.payload)
+                    .map_err(|e| amphora_engine::LimboError::InternalError(e.to_string()))
+            })
+            .and_then(|blob| insert.bind_at(second, blob))
+            .and_then(|()| insert.run_ignore_rows())
+            .and_then(|()| insert.reset())
+            .map_err(|e| anyhow!("inserting key {k}: {e}"))?;
+        k = k.saturating_add(1);
+    }
+    drop(insert);
+    run("COMMIT")?;
+    let load = began.elapsed();
+
+    let began = Instant::now();
+    let mut reads = Sha256::new();
+    let mut select = conn
+        .prepare("SELECT v FROM kv WHERE k = ?1")
+        .map_err(|e| anyhow!("preparing the read: {e}"))?;
+    for &k in &plan.read_keys {
+        select
+            .bind_at(first, Cell::from_i64(k))
+            .map_err(|e| anyhow!("binding key {k}: {e}"))?;
+        let rows = select
+            .run_collect_rows()
+            .map_err(|e| anyhow!("reading key {k}: {e}"))?;
+        select
+            .reset()
+            .map_err(|e| anyhow!("resetting the read: {e}"))?;
+        let [row] = rows.as_slice() else {
+            bail!("key {k}: {} rows", rows.len());
+        };
+        let blob = row
+            .first()
+            .and_then(Cell::to_blob)
+            .ok_or_else(|| anyhow!("key {k}: not a blob"))?;
+        ensure!(
+            blob.len() == kv.blob_bytes,
+            "key {k}: a {}-byte blob",
+            blob.len()
+        );
+        reads.update(blob);
+    }
+    drop(select);
+    let read = began.elapsed();
+
+    let began = Instant::now();
+    let mut update = conn
+        .prepare("UPDATE kv SET v = ?1 WHERE k = ?2")
+        .map_err(|e| anyhow!("preparing the update: {e}"))?;
+    for &k in &plan.update_keys {
+        run("BEGIN")?;
+        Cell::from_slice(&plan.updated)
+            .map_err(|e| amphora_engine::LimboError::InternalError(e.to_string()))
+            .and_then(|blob| update.bind_at(first, blob))
+            .and_then(|()| update.bind_at(second, Cell::from_i64(k)))
+            .and_then(|()| update.run_ignore_rows())
+            .map_err(|e| anyhow!("updating key {k}: {e}"))?;
+        ensure!(
+            update.n_change() == 1,
+            "the update of key {k} changed {} rows",
+            update.n_change()
+        );
+        update
+            .reset()
+            .map_err(|e| anyhow!("resetting the update: {e}"))?;
+        run("COMMIT")?;
+    }
+    drop(update);
+    let updated = began.elapsed();
+
+    let mut state = Sha256::new();
+    let mut all = conn
+        .prepare("SELECT k, v FROM kv ORDER BY k")
+        .map_err(|e| anyhow!("preparing the final read: {e}"))?;
+    let rows = all
+        .run_collect_rows()
+        .map_err(|e| anyhow!("reading the final state: {e}"))?;
+    ensure!(
+        i64::try_from(rows.len()).ok() == Some(kv.count),
+        "the final state holds {} rows of {}",
+        rows.len(),
+        kv.count
+    );
+    for row in &rows {
+        let key = row
+            .first()
+            .and_then(Cell::as_int)
+            .ok_or_else(|| anyhow!("a final row without an integer key"))?;
+        let blob = row
+            .get(1)
+            .and_then(Cell::to_blob)
+            .ok_or_else(|| anyhow!("key {key}: not a blob"))?;
+        state.update(key.to_le_bytes());
+        state.update(u64::try_from(blob.len())?.to_le_bytes());
+        state.update(blob);
+    }
+    Ok(kv_json(
+        "embedded",
+        kv,
+        &plan,
+        &KvTimes {
+            load,
+            read,
+            update: updated,
+        },
+        reads,
+        state,
+    ))
+}
+
+fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<String> {
+    let plan = KvPlan::new(kv)?;
     let mut client = server.connect(transport)?;
     client.write(vec![statement(
         "CREATE TABLE kv (k INTEGER PRIMARY KEY, v BLOB NOT NULL)",
@@ -137,7 +342,7 @@ fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<Stri
     while k <= kv.count {
         rows.push(statement(
             insert,
-            vec![Value::Integer(k), Value::Blob(payload.clone())],
+            vec![Value::Integer(k), Value::Blob(plan.payload.clone())],
         ));
         k = k.saturating_add(1);
     }
@@ -146,7 +351,7 @@ fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<Stri
 
     let began = Instant::now();
     let mut reads = Sha256::new();
-    for &k in &read_keys {
+    for &k in &plan.read_keys {
         let table = client.read(statement(
             "SELECT v FROM kv WHERE k = ?1",
             vec![Value::Integer(k)],
@@ -163,10 +368,10 @@ fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<Stri
     let read = began.elapsed();
 
     let began = Instant::now();
-    for &k in &update_keys {
+    for &k in &plan.update_keys {
         let tables = client.write(vec![statement(
             "UPDATE kv SET v = ?1 WHERE k = ?2",
-            vec![Value::Blob(updated.clone()), Value::Integer(k)],
+            vec![Value::Blob(plan.updated.clone()), Value::Integer(k)],
         )])?;
         ensure!(
             tables.first().is_some_and(|t| t.affected == 1),
@@ -206,24 +411,13 @@ fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<Stri
         "the final state holds {seen} rows of {}",
         kv.count
     );
-    Ok(format!(
-        "{{\"suite\":\"kvtest_equiv\",\"target\":\"amphora\",\"transport\":\"{}\",\"count\":{},\
-         \"blob_bytes\":{},\"read_ops\":{},\"durable_update_ops\":{},\"load_ms\":{:.3},\
-         \"rand_read_ms\":{:.3},\"rand_read_ops_per_sec\":{:.2},\"durable_upd_ms\":{:.3},\
-         \"durable_upd_ops_per_sec\":{:.2},\"read_digest\":\"{}\",\"final_digest\":\"{}\",\
-         \"errors\":0}}",
+    Ok(kv_json(
         transport.name(),
-        kv.count,
-        kv.blob_bytes,
-        read_keys.len(),
-        update_keys.len(),
-        ms(load),
-        ms(read),
-        per_second(read_keys.len(), read),
-        ms(update),
-        per_second(update_keys.len(), update),
-        hex(&reads.finalize()),
-        hex(&state.finalize()),
+        kv,
+        &plan,
+        &KvTimes { load, read, update },
+        reads,
+        state,
     ))
 }
 
@@ -488,19 +682,24 @@ fn run(args: &[String]) -> anyhow::Result<String> {
         "speedtest1" => Suite::Speedtest1(PathBuf::from(get("--script")?)),
         other => bail!("unknown suite {other:?}: expected kvtest, threadtest3 or speedtest1"),
     };
+    let kv = || -> anyhow::Result<Kv> {
+        Ok(Kv {
+            count: get("--kv-count")?.parse().context("--kv-count")?,
+            blob_bytes: get("--kv-blob-bytes")?.parse().context("--kv-blob-bytes")?,
+            ops: get("--kv-ops")?.parse().context("--kv-ops")?,
+            seed,
+        })
+    };
+    if get("--transport")? == "embedded" {
+        return match suite {
+            Suite::Kvtest => kvtest_embedded(Path::new(get("--data")?), &kv()?),
+            other => bail!("--transport embedded runs kvtest only; {other:?} runs over tcp or uds"),
+        };
+    }
     let transport = Transport::parse(get("--transport")?)?;
     let server = Server::start(Path::new(get("--amphora-bin")?), Path::new(get("--data")?))?;
     match suite {
-        Suite::Kvtest => kvtest(
-            &server,
-            transport,
-            &Kv {
-                count: get("--kv-count")?.parse().context("--kv-count")?,
-                blob_bytes: get("--kv-blob-bytes")?.parse().context("--kv-blob-bytes")?,
-                ops: get("--kv-ops")?.parse().context("--kv-ops")?,
-                seed,
-            },
-        ),
+        Suite::Kvtest => kvtest(&server, transport, &kv()?),
         Suite::Threadtest3 => threadtest3(
             &server,
             transport,
