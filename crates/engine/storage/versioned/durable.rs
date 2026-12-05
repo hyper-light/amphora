@@ -7979,4 +7979,52 @@ mod seal_settlement_tests {
             "has_unsettled_seal read false {misses} times with a seal pending or reserved"
         );
     }
+
+    /// T-T1.3.1 (v1-agy rung-4 trace): seal S reserved, a lane-0 commit C > S unflushed, then a
+    /// checkpoint switches the redo turn and has its copy refused for memory, leaving C alone in
+    /// the switched-from turn. Expect `sync_through(S)` to write S and return (not spin on a turn
+    /// holding nothing it may drain), and both rows recovered after a power cut once C is flushed.
+    #[test]
+    fn a_seal_flush_after_a_refused_checkpoint_switch_ends() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        {
+            let db = Arc::new(Database::open(disk.clone(), 2_000, 1, cmp).unwrap());
+            let mut d = Descender::new();
+            parallel_commit(&db, &mut d, b"par");
+            let (sealed_ts, _) = reserve_seal(&db);
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, b"later", b"2").unwrap();
+            let later = db.commit(t, &mut d, LaneId::zero(), false).unwrap();
+            assert!(
+                later > sealed_ts,
+                "non-vacuity: C is past the reserved seal"
+            );
+            db.v.pool.refuse_next_copy();
+            assert!(matches!(db.checkpoint(), Err(LimboError::MemoryBudget(_))));
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let flusher = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let _ = done_tx.send(flusher.sync_through(sealed_ts));
+            });
+            // Hang guard only: a livelocked flush never answers.
+            let synced = done_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("sync_through of the reserved seal never returned");
+            synced.unwrap();
+            assert!(db.v.clock.durable_published() >= sealed_ts);
+            assert!(!db.v.clock.has_unsettled_seal());
+            db.sync_through(later).unwrap();
+            disk.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(
+            got.get(b"par".as_slice()).map(Vec::as_slice),
+            Some(b"1".as_slice())
+        );
+        assert_eq!(
+            got.get(b"later".as_slice()).map(Vec::as_slice),
+            Some(b"2".as_slice())
+        );
+    }
 }

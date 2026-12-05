@@ -1099,6 +1099,13 @@ impl StripePending {
         }
     }
 
+    /// Whether turn `turn` holds a record at or below `ceiling` (`first_ts` is its oldest).
+    fn holds_through(&self, turn: usize, ceiling: u64) -> bool {
+        self.turns
+            .get(turn)
+            .is_some_and(|tb| !tb.index.is_empty() && tb.first_ts <= ceiling)
+    }
+
     fn earliest_undurable(&mut self, lane_durable: u64) -> u64 {
         let mut earliest = u64::MAX;
         for t in 0..2 {
@@ -2098,16 +2105,29 @@ impl Adaptive {
     }
 }
 
-/// Oldest non-empty pending turn on a lane (`other` switched-from turn first, then active `turn`).
-fn oldest_non_empty_turn(lane: &Lane, current_turn: usize) -> Option<usize> {
+/// The turn a flush through `ceiling` drains next on a lane, `None` when neither holds a record:
+/// the switched-from turn while it holds one at or below `ceiling`, else the active turn. A
+/// switched-from turn holding only later records (a checkpoint refused after its switch) is
+/// passed over, so a seal pass ends on the active turn instead of draining nothing forever.
+fn turn_to_flush(lane: &Lane, current_turn: usize, ceiling: u64) -> Option<usize> {
     let other = 1usize.saturating_sub(current_turn);
-    [other, current_turn].into_iter().find(|&t| {
-        lane.stripes.iter().any(|s| {
-            s.has_pending
-                .get(t)
-                .is_some_and(|f| f.load(Ordering::Acquire))
-        })
-    })
+    let flagged = |s: &AppendStripe, t: usize| {
+        s.has_pending
+            .get(t)
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    };
+    if !lane
+        .stripes
+        .iter()
+        .any(|s| flagged(s, other) || flagged(s, current_turn))
+    {
+        return None;
+    }
+    let other_due = lane
+        .stripes
+        .iter()
+        .any(|s| flagged(s, other) && s.pending.lock().holds_through(other, ceiling));
+    Some(if other_due { other } else { current_turn })
 }
 
 /// Per-lane on-disk offsets and reusable flush/merge buffers.
@@ -3198,7 +3218,24 @@ impl Redo {
                 return Ok(());
             }
             let current_turn = self.turn.load(Ordering::Acquire);
-            let Some(t) = oldest_non_empty_turn(lane, current_turn) else {
+            // Advance the in-flight fence to cover commits already published up to `batch_ceiling`,
+            // then strictly cap drained records at `safe_ceiling = batch_ceiling` so commits
+            // published concurrently while scanning stripes (`ts > batch_ceiling`) are NEVER
+            // written ahead of a peer commit still in flight (`T-T1.3.1`).
+            let batch_ceiling = if let Some((_, seal_ts)) = pending_seal {
+                self.appended.fetch_max(seal_ts, Ordering::AcqRel);
+                seal_ts
+            } else {
+                let published = self.appended.fetch_max(ts, Ordering::AcqRel).max(ts);
+                // Lane 0 carries the `Op::EpochSeal` fences, so a plain flush there stops at its
+                // own target: a seal reserved below later commits must reach disk before them.
+                if i == 0 {
+                    ts
+                } else {
+                    published
+                }
+            };
+            let Some(t) = turn_to_flush(lane, current_turn, batch_ceiling) else {
                 if let Some((from_ts, seal_ts)) = pending_seal.take() {
                     let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
                     let end = ends.offsets.get(current_turn).copied().unwrap_or(0);
@@ -3257,23 +3294,6 @@ impl Redo {
                 None
             };
 
-            // Advance the in-flight fence to cover commits already published up to `batch_ceiling`,
-            // then strictly cap drained records at `safe_ceiling = batch_ceiling` so commits
-            // published concurrently while scanning stripes (`ts > batch_ceiling`) are NEVER
-            // written ahead of a peer commit still in flight (`T-T1.3.1`).
-            let batch_ceiling = if let Some((_, seal_ts)) = pending_seal {
-                self.appended.fetch_max(seal_ts, Ordering::AcqRel);
-                seal_ts
-            } else {
-                let published = self.appended.fetch_max(ts, Ordering::AcqRel).max(ts);
-                // Lane 0 carries the `Op::EpochSeal` fences, so a plain flush there stops at its
-                // own target: a seal reserved below later commits must reach disk before them.
-                if i == 0 {
-                    ts
-                } else {
-                    published
-                }
-            };
             if let Err(e) = self.wait_in_flight_through(batch_ceiling) {
                 drop(ends);
                 drop(ticket);
@@ -3282,7 +3302,9 @@ impl Redo {
             let safe_ceiling = batch_ceiling;
             let other_t = 1usize.saturating_sub(t);
             let mut drained: SmallVec<[StripeTurn; 32]> = SmallVec::new();
-            let mut other_has_records = false;
+            // A record at or below the ceiling left in the other turn: nothing past it is durable
+            // after this pass, and no seal goes ahead of it.
+            let mut other_below_ceiling = false;
             let mut records = 0u64;
             let mut drained_last = 0u64;
             let mut total_bytes = 0usize;
@@ -3297,10 +3319,11 @@ impl Redo {
                     .has_pending
                     .get(other_t)
                     .is_some_and(|f| f.load(Ordering::Acquire));
-                if has_other {
-                    other_has_records = true;
-                }
                 if !has_t {
+                    if has_other && !other_below_ceiling {
+                        other_below_ceiling =
+                            stripe.pending.lock().holds_through(other_t, safe_ceiling);
+                    }
                     continue;
                 }
                 let mut spare = ends.reusable_stripes.pop().unwrap_or_else(StripeTurn::new);
@@ -3329,10 +3352,8 @@ impl Redo {
                         .turns
                         .get(other_t)
                         .filter(|ot| !ot.index.is_empty())
-                        .map_or(u64::MAX, |ot| {
-                            other_has_records = true;
-                            ot.first_ts
-                        });
+                        .map_or(u64::MAX, |ot| ot.first_ts);
+                    other_below_ceiling |= other_first <= safe_ceiling;
                     // Records just drained stay un-durable until `write_sync` returns, so a drain
                     // never raises `dirty_since_ts` past them: `durable()` and `is_clean_for` read
                     // it, and the post-write pass below lifts it once the bytes are on disk.
@@ -3359,14 +3380,14 @@ impl Redo {
                 }
             }
 
-            let mut through_t = if other_has_records {
+            let mut through_t = if other_below_ceiling {
                 drained_last.min(safe_ceiling)
             } else {
                 batch_ceiling.max(drained_last).min(safe_ceiling)
             };
 
             let mut seal_to_append: Option<(u64, u64)> = None;
-            if !other_has_records && t == current_turn {
+            if !other_below_ceiling && t == current_turn {
                 if let Some((from_ts, seal_ts)) = pending_seal.take() {
                     seal_to_append = Some((from_ts, seal_ts));
                     through_t = through_t.max(seal_ts);
