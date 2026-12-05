@@ -84,8 +84,12 @@ const fn body_max(class: Class) -> usize {
         Class::Control => larger(hyper_liveness::MAX_BYTES, VOTE_BYTES),
         Class::Query => larger(amphora_api::REQUEST_MAX, amphora_api::RESULT_MAX),
         Class::Replication => MESSAGE_BYTES,
-        // A snapshot or a repair moves as pieces of one command's pages each, in an image's
+        // P3: a snapshot or a repair moves as pieces of one command's pages each, in an image's
         // envelope (replication.rs `image_envelope`: what an image's encoding adds to its pages).
+        // A piece's Raft wire record adds its framing past that (replicated.rs `image_framing`,
+        // which grows with the group's members), not counted here: a record carrying it takes
+        // pages cut to the room its framing leaves (replicated.rs `image_within`), as the
+        // replicated owner cuts an image to its own wire bound.
         Class::Bulk => COMMAND_BYTES.saturating_add(image_envelope(COMMAND_BYTES)),
     }
 }
