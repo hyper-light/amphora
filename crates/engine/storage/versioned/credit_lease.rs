@@ -17,10 +17,10 @@
 //! to the exact byte at every instruction.
 
 use super::memory::{self, Source};
-use crate::Result;
 use crate::error::LimboError;
+use crate::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use crate::sync::Arc;
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use crate::Result;
 use std::fmt;
 
 /// CLRS §17.4 dynamic-table expansion target multiplier (`2× ewma_txn_bytes`).
@@ -1174,7 +1174,7 @@ impl Drop for CreditLease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::versioned::memory::{Capped, test_global_memory_lock};
+    use crate::storage::versioned::memory::{test_global_memory_lock, Capped};
 
     /// An upstream source that counts the takes it is asked for.
     struct Counted {
