@@ -2919,6 +2919,10 @@ pub(crate) mod vdbe_loop {
         ready_rows: VecDeque<Vec<Value>>,
         filter_scratch: Vec<EncodedCell>,
         eval_scratch: Vec<EncodedCell>,
+        /// Whether the cursor keeps each row it moves onto for its transaction's commit validation
+        /// (`Cursor::Dyn`: the versioned storage's and the MVCC store's cursors; a pager b-tree
+        /// cursor keeps none): a projection's batch then ends at the row it yields.
+        keeps_reads: bool,
         /// Tier-0 registers of the row a projection decides whether it yields.
         yield_regs: Vec<Cell>,
         pending_error: Option<LimboError>,
@@ -4952,13 +4956,11 @@ pub(crate) mod vdbe_loop {
         }
         let rewind_pc =
             usize::try_from(state.pc).map_err(|_| Box::new(LimboError::IntegerOverflow))?;
-        let is_eligible_cursor = matches!(
-            state.cursors.get(cursor_id),
-            Some(Some(Cursor::BTree(..) | Cursor::Dyn(..)))
-        );
-        if !is_eligible_cursor {
-            return Ok(None);
-        }
+        let keeps_reads = match state.cursors.get(cursor_id) {
+            Some(Some(Cursor::BTree(..))) => false,
+            Some(Some(Cursor::Dyn(..))) => true,
+            _ => return Ok(None),
+        };
 
         // Analyze once per prepared program; cached on `ProgramState` across `reset()`.
         let entry = state.jit_loops.entry(rewind_pc).or_insert_with(|| {
@@ -5027,6 +5029,7 @@ pub(crate) mod vdbe_loop {
             ready_rows: VecDeque::new(),
             filter_scratch: Vec::new(),
             eval_scratch: Vec::new(),
+            keeps_reads,
             yield_regs: Vec::new(),
             pending_error: None,
             pending_io: None,
@@ -5179,9 +5182,9 @@ pub(crate) mod vdbe_loop {
 
     /// Whether the projection yields row `row` of the batch being filled. The consumer of a
     /// yielded row may stop there (a portal's row count, `FOR UPDATE ... SKIP LOCKED`, a dropped
-    /// statement), and every row the cursor moves onto joins its transaction's validated reads
-    /// (SSI, `storage/versioned/cursor.rs`), so the batch ends at this row: the scan reads past it
-    /// only when the consumer steps again, as the interpreter does. Rows the predicate rejects are
+    /// statement), and every row a cursor that keeps its reads moves onto joins its transaction's
+    /// validated reads (SSI, `storage/versioned/cursor.rs`), so the batch ends at this row: the
+    /// scan reads past it only when the consumer steps again, as the interpreter does. Rows the predicate rejects are
     /// ones the interpreter reads past anyway. A predicate whose evaluation faults yields the row,
     /// for the interpreter raises the fault there.
     fn project_row_yields(
@@ -5290,12 +5293,13 @@ pub(crate) mod vdbe_loop {
 
         // Bound each pump call to at most one L1 batch (or one progress-handler interval's worth
         // of rows when a progress handler is installed) so `Program::normal_step` runs
-        // `periodic_checks` (interrupt, query timeout, progress handler) between batches. A
-        // projection's batch also ends at the first row it yields (`project_row_yields`).
+        // `periodic_checks` (interrupt, query timeout, progress handler) between batches. On a
+        // cursor that keeps its reads, a projection's batch also ends at the first row it yields
+        // (`project_row_yields`).
         let loop_insns = active.loop_plan.loop_insns();
         let project_pred = match &active.loop_plan.kind {
-            LoopKind::Project { pred_out_idx, .. } => Some(*pred_out_idx),
-            LoopKind::FusedAgg { .. } | LoopKind::ExprAgg { .. } => None,
+            LoopKind::Project { pred_out_idx, .. } if active.keeps_reads => Some(*pred_out_idx),
+            LoopKind::Project { .. } | LoopKind::FusedAgg { .. } | LoopKind::ExprAgg { .. } => None,
         };
         let progress_ops = program.connection.progress_ops();
         let step_rows = if progress_ops > 0 {
