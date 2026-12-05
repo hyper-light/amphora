@@ -371,19 +371,6 @@ impl Client {
     }
 }
 
-/// The SQLSTATE of the one ErrorResponse in `answer`.
-fn sqlstate(answer: &[(u8, Vec<u8>)]) -> Option<String> {
-    answer
-        .iter()
-        .find(|(tag, _)| *tag == b'E')
-        .and_then(|(_, body)| {
-            fields(body)
-                .into_iter()
-                .find(|(code, _)| *code == b'C')
-                .map(|(_, state)| state)
-        })
-}
-
 /// The fields of `answer`'s ErrorResponse, for a failed assertion's message.
 fn sqlstate_and_message(answer: &[(u8, Vec<u8>)]) -> Vec<Vec<(u8, String)>> {
     answer

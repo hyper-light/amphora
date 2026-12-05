@@ -870,7 +870,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 if let Err(error) = conn.flush(&mut out).await {
                     return map_tls_err(error);
                 }
-                input.drain(..start);
+                input.drain(..start.min(input.len()));
                 start = 0;
                 // The frame waited for is charged before it is held; a charge already that size
                 // (the next message's header, query after query) is kept rather than taken again.
@@ -922,7 +922,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                     }
                     out.clear();
                 }
-                input.drain(..start);
+                input.drain(..start.min(input.len()));
                 start = 0;
                 // Bytes read past an `SSLRequest` came before the handshake, unencrypted, and
                 // may be a man-in-the-middle's: PostgreSQL ends the connection
