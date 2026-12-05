@@ -814,10 +814,11 @@ impl File for UringFile {
         Ok(c)
     }
 
-    fn sync(&self, c: Completion, _sync_type: crate::io::FileSyncType) -> Result<Completion> {
-        trace!("sync()");
+    fn sync(&self, c: Completion, sync_type: crate::io::FileSyncType) -> Result<Completion> {
+        trace!("sync({sync_type:?})");
         let fd = io_uring::types::Fd(self.file.as_raw_fd());
         let sync = io_uring::opcode::Fsync::new(fd)
+            .flags(fsync_flags(sync_type))
             .build()
             .user_data(get_key(c.clone()));
         let mut state = self.state.lock();
@@ -911,10 +912,41 @@ impl Drop for UringFile {
     }
 }
 
+/// `IORING_OP_FSYNC`'s flags for `sync_type`, as `UnixFile::sync` maps it: `DataSync` is
+/// `fdatasync(2)` (`IORING_FSYNC_DATASYNC`), the rest a full `fsync(2)` (Linux has no
+/// `F_FULLFSYNC`).
+fn fsync_flags(sync_type: crate::io::FileSyncType) -> io_uring::types::FsyncFlags {
+    match sync_type {
+        crate::io::FileSyncType::DataSync => io_uring::types::FsyncFlags::DATASYNC,
+        crate::io::FileSyncType::Fsync | crate::io::FileSyncType::FullFsync => {
+            io_uring::types::FsyncFlags::empty()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::common;
+    use crate::io::FileSyncType;
+
+    /// Syncing a log written in place as `DataSync` asks the kernel for `fdatasync`, as the
+    /// portable `UnixFile` does, and the other kinds for a full `fsync`.
+    #[test]
+    fn data_sync_asks_io_uring_for_fdatasync() {
+        assert_eq!(
+            fsync_flags(FileSyncType::DataSync),
+            io_uring::types::FsyncFlags::DATASYNC
+        );
+        assert_eq!(
+            fsync_flags(FileSyncType::Fsync),
+            io_uring::types::FsyncFlags::empty()
+        );
+        assert_eq!(
+            fsync_flags(FileSyncType::FullFsync),
+            io_uring::types::FsyncFlags::empty()
+        );
+    }
 
     #[test]
     fn test_multiple_processes_cannot_open_file() {
