@@ -4327,14 +4327,25 @@ impl Clock {
         self.durable_bounded.store(true, Ordering::Release);
     }
 
-    /// Advances the durable published watermark up to `ts`, clamped to `visible` and below a
-    /// reserved `Op::EpochSeal` that is not yet durable (recovery stops at its gap until then).
+    /// Advances the durable published watermark up to `ts`, clamped to `visible` and to the base
+    /// of every parallel epoch whose `Op::EpochSeal` is not yet durable: the active epoch
+    /// (`epoch_base`), a sealed one awaiting its marker (`pending_seal_from`), and a reserved
+    /// marker not yet on disk (`seal_in_flight_from`). Recovery replays none of an epoch's commits
+    /// until its marker is on disk (`T-T1.3.1`).
+    ///
+    /// Read order mirrors the writers' order under `publish_gate.write()`: [`Clock::seal_locked`]
+    /// stores `pending_seal_from` before `visible`, and [`Clock::seal_for_durable_flush`] stores
+    /// `seal_in_flight_from` and `seal_in_flight` before `visible` and before clearing
+    /// `pending_seal_from`, so a `visible` read here is never newer than the clamps read after it.
     #[inline]
     pub fn advance_durable(&self, ts: Ts) {
         let mut clamped = ts.min(self.visible.load(Ordering::Acquire));
-        let unsettled = self.seal_in_flight.load(Ordering::Acquire);
-        if unsettled != 0 {
-            clamped = clamped.min(unsettled.saturating_sub(1));
+        if self.epoch_dirty.load(Ordering::Acquire) {
+            clamped = clamped.min(self.epoch_base.load(Ordering::Acquire));
+        }
+        clamped = clamped.min(self.pending_seal_from.load(Ordering::Acquire));
+        if self.seal_in_flight.load(Ordering::Acquire) != 0 {
+            clamped = clamped.min(self.seal_in_flight_from.load(Ordering::Acquire));
         }
         if self.durable_visible.load(Ordering::Acquire) < clamped {
             self.durable_visible.fetch_max(clamped, Ordering::Release);
@@ -5132,13 +5143,15 @@ impl Clock {
                 }
             }
             if max_ts > last {
+                // Before `visible`, so `advance_durable` never sees the epoch published without
+                // its pending seal.
+                self.pending_seal_from
+                    .fetch_min(prev_base, Ordering::AcqRel);
                 self.visible.store(max_ts, Ordering::Release);
                 self.epoch_base.store(max_ts, Ordering::Release);
                 if max_ts > self.parallel_max_ts.load(Ordering::Relaxed) {
                     self.parallel_max_ts.store(max_ts, Ordering::Release);
                 }
-                self.pending_seal_from
-                    .fetch_min(prev_base, Ordering::AcqRel);
                 last = max_ts;
             }
             self.epoch_dirty.store(false, Ordering::Release);
@@ -5161,6 +5174,17 @@ impl Clock {
     /// the last emitted seal (which stays reserved until [`Clock::settle_seal`]).
     /// Returns `(published_ts, None)` when no parallel epochs occurred since the previous seal.
     pub(crate) fn seal_for_durable_flush(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
+        self.seal_for_flush(true)
+    }
+
+    /// [`Clock::seal_for_durable_flush`] that never reserves a fresh seal: the one reserved and
+    /// not yet durable, else `(published_ts, None)`. Checked under `publish_gate.write()`, so a
+    /// reservation settling after the caller saw it never makes this reserve one.
+    pub(crate) fn reserved_seal_for_durable_flush(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
+        self.seal_for_flush(false)
+    }
+
+    fn seal_for_flush(&self, may_reserve: bool) -> Result<(Ts, Option<(Ts, Ts)>)> {
         if !self.has_unsettled_seal() {
             return Ok((self.visible.load(Ordering::Acquire), None));
         }
@@ -5172,7 +5196,7 @@ impl Clock {
             return Ok((reserved, Some((reserved_from, reserved))));
         }
         let from_ts = self.pending_seal_from.load(Ordering::Acquire);
-        if from_ts == u64::MAX {
+        if from_ts == u64::MAX || !may_reserve {
             return Ok((last, None));
         }
         let seal_ts = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
