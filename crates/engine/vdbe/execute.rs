@@ -16295,10 +16295,9 @@ pub fn op_not_exists(
             usize::try_from(target_pc.as_offset_int()),
         ) {
             if tgt_pc == cur_pc.saturating_add(2) {
-                let conflict_is_terminal = matches!(
-                    program.insns.get(cur_pc.saturating_add(1)),
-                    Some((Insn::Halt { .. } | Insn::Goto { .. }, _))
-                );
+                let conflict = program.insns.get(cur_pc.saturating_add(1));
+                let conflict_is_terminal =
+                    matches!(conflict, Some((Insn::Halt { .. } | Insn::Goto { .. }, _)));
                 if conflict_is_terminal {
                     if let (
                         Some((
@@ -16306,6 +16305,7 @@ pub fn op_not_exists(
                                 start_reg,
                                 count,
                                 dest_reg,
+                                affinity_str,
                                 ..
                             },
                             _,
@@ -16330,7 +16330,13 @@ pub fn op_not_exists(
                         let disjoint_dest = dest_usize != *rowid_reg
                             && (dest_usize < start_usize
                                 || dest_usize >= start_usize.saturating_add(count_usize));
+                        // MakeRecord applies column affinity to its source registers in place
+                        // before the key's absence is known, and a Goto conflict branch goes on
+                        // to read them.
+                        let sources_unchanged_on_conflict = affinity_str.is_none()
+                            || !matches!(conflict, Some((Insn::Goto { .. }, _)));
                         let eligible_insert = *ins_cur == *cursor
+                            && sources_unchanged_on_conflict
                             && *key_reg == *rowid_reg
                             && *record_reg == dest_usize
                             && disjoint_dest
@@ -16473,8 +16479,8 @@ pub fn op_offset_limit(
 // this cursor may be reused for next insert
 // Update: tablemoveto is used to travers on not exists, on insert depending on flags if nonseek it traverses again.
 // If not there might be some optimizations obviously.
-/// Rebinds a recycled [`VersionedCursor`] from `state.versioned_kept` or the connection's
-/// `Switch` spare-cursor pool in place when available.
+/// Rebinds the [`VersionedCursor`] this program kept for `cursor_id` in `state.versioned_kept`
+/// in place when available.
 fn try_reuse_versioned_cursor(
     state: &mut ProgramState,
     cursor_id: usize,

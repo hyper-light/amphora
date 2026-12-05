@@ -1325,6 +1325,7 @@ impl Statement {
         let target_ts = *commit_ts;
         if switch.db().durable_published() >= target_ts {
             switch.clear_owed_through(target_ts);
+            switch.db().wake_background_collect_if_due();
             self.durable_wait = DurableWaitState::None;
             return self.complete_statement_done(waker);
         }
@@ -1346,6 +1347,7 @@ impl Statement {
                 match switch.db().register_durable_waker(target_ts, waker) {
                     Ok(true) => {
                         switch.clear_owed_through(target_ts);
+                        switch.db().wake_background_collect_if_due();
                         self.durable_wait = DurableWaitState::None;
                         return self.complete_statement_done(Some(waker));
                     }

@@ -10447,11 +10447,6 @@ impl Versioned {
                                 drop(pub_shared);
                                 match append_res {
                                     Ok(()) => {
-                                        if !defer_visible
-                                            && self.clock.visible.load(Ordering::Acquire) < ts
-                                        {
-                                            let _ = self.clock.seal_if_dirty();
-                                        }
                                         parallel_done = Some((Ok(ts), Some(lane)));
                                     }
                                     Err(e) => {
