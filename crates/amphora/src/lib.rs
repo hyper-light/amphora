@@ -37,6 +37,7 @@
 
 pub mod audit;
 pub mod backup;
+pub mod chunk;
 #[cfg(feature = "server")]
 pub mod daemon;
 pub mod database;

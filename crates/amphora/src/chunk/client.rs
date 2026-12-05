@@ -1,0 +1,576 @@
+//! A segment's life through the mesh: staged (sealed, striped, each shard put on its node),
+//! published (its manifest swapped into Meta), read (each data shard checked against its digest,
+//! damaged and missing ones rebuilt from the fewest peers the codec needs, written back, then the
+//! segment opened under its MAC), repaired whole, and its superseded chunks collected.
+//!
+//! Segment keys live in hyper-seal's locked key region: its host locks it (`hyper_seal::lock_keys`)
+//! with a slot for the cell key and one for each [`stage`] or [`read`] in flight.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+use amphora_api::{Records, Rev};
+use amphora_erasure::{ShardDigests, ShardMask};
+use hyper_seal::keys::{KeyId, WrappingKey};
+use hyper_seal::stream::VersionKey;
+
+use super::manifest::{Codec, CodecKind, ManifestStore, Placement, SealedKey, SegmentManifest};
+use super::{ChunkError, ChunkKey, ChunkReply, ChunkRequest, ChunkTransport, SegmentId, StripeId};
+use crate::identity::rbac::ClusterOp;
+use crate::reshard::NodeId;
+
+/// The segment's key seals one message, its data shards, as segment 0 of version `generation`:
+/// the key is new for every attempt, so no nonce repeats under it.
+const SEALED_INDEX: u32 = 0;
+
+/// What a writer asks to store.
+pub struct SegmentWrite<'a> {
+    pub segment: SegmentId,
+    pub generation: u64,
+    pub payload: &'a [u8],
+    pub codec: CodecKind,
+    pub placement: Placement,
+}
+
+/// A stripe whose shards are on their nodes and whose manifest is not yet published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub manifest: SegmentManifest,
+}
+
+/// A published stripe and the Meta revision its manifest is at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    pub manifest: SegmentManifest,
+    pub rev: Rev,
+}
+
+/// A shard rebuilt but not written back, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unhealed {
+    pub shard: usize,
+    pub error: ChunkError,
+}
+
+/// A segment read: its bytes, what was rebuilt on the way and from which shards, and any rebuilt
+/// shard its node did not take back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOutcome {
+    pub payload: Vec<u8>,
+    pub rebuilt: ShardMask,
+    pub repair_inputs: ShardMask,
+    pub unhealed: Vec<Unhealed>,
+}
+
+/// A stripe repaired whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairOutcome {
+    pub rebuilt: ShardMask,
+    pub unhealed: Vec<Unhealed>,
+}
+
+/// What a collection removed, and the nodes it could not reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Collected {
+    pub deleted: usize,
+    pub unreachable: Vec<NodeId>,
+}
+
+/// Seals `write.payload` under a new key wrapped by `cell_key`, stripes it, and puts each shard on
+/// its node. A put that fails takes back the shards already put and returns its error; a take-back
+/// that fails leaves chunks [`collect`] removes.
+///
+/// # Errors
+/// [`ChunkError::Seal`], [`ChunkError::Erasure`], a node's refusal, or
+/// [`ChunkError::InsufficientDomains`] for a placement of another codec.
+pub fn stage<T: ChunkTransport>(
+    transport: &mut T,
+    cell_key: &WrappingKey,
+    write: SegmentWrite<'_>,
+) -> Result<Staged, ChunkError> {
+    let codec = write.codec.codec()?;
+    let total = write.codec.total_shards();
+    let data = write.codec.data_shards();
+    if write.placement.nodes().len() != total {
+        return Err(ChunkError::PlacementMismatch {
+            placed: write.placement.nodes().len(),
+            shards: total,
+        });
+    }
+    let shard_len = codec.shard_len(write.payload.len(), data)?;
+    let mut stripe = zeroed(total, shard_len)?;
+    let data_len = sized(data, shard_len)?;
+    let (sealed, _) = stripe
+        .split_at_mut_checked(data_len)
+        .ok_or(ChunkError::Overflow { what: "stripe" })?;
+    sealed
+        .get_mut(..write.payload.len())
+        .ok_or(ChunkError::Overflow {
+            what: "payload length",
+        })?
+        .copy_from_slice(write.payload);
+
+    let (secret, wrapped) = cell_key.make_child()?;
+    let key = VersionKey::new(&secret, write.segment.0)?;
+    let tag = key.seal(write.generation, SEALED_INDEX, true, sealed)?;
+
+    let mut shards: Vec<&mut [u8]> = stripe.chunks_exact_mut(shard_len).collect();
+    codec.encode(&mut shards)?;
+    let digests = ShardDigests::of(&shards.iter().map(|shard| &**shard).collect::<Vec<_>>());
+
+    let stripe_id = StripeId {
+        segment: write.segment,
+        generation: write.generation,
+        attempt: KeyId::random()?.0,
+    };
+    let manifest = SegmentManifest {
+        stripe: stripe_id,
+        codec: write.codec,
+        payload_len: u64::try_from(write.payload.len()).map_err(|_| ChunkError::Overflow {
+            what: "payload length",
+        })?,
+        shard_len: u64::try_from(shard_len).map_err(|_| ChunkError::Overflow {
+            what: "shard length",
+        })?,
+        digests: digests.as_slice().to_vec(),
+        placement: write.placement,
+        key: SealedKey {
+            record: wrapped.encode().to_vec(),
+            tag,
+        },
+    };
+
+    let mut put = Vec::new();
+    for (index, shard) in shards.iter().enumerate() {
+        let (node, key) = locate(&manifest, index)?;
+        let digest = *manifest
+            .digests
+            .get(index)
+            .ok_or(ChunkError::MalformedManifest {
+                why: "digest count",
+            })?;
+        let request = ChunkRequest::Put {
+            key,
+            bytes: shard.to_vec(),
+            digest,
+        };
+        match transport.call(node, request) {
+            Ok(ChunkReply::Stored) => put.push(index),
+            Ok(_) => {
+                take_back(transport, &manifest, &put);
+                return Err(ChunkError::UnexpectedReply {
+                    asked: ClusterOp::ChunkWrite,
+                });
+            }
+            Err(error) => {
+                take_back(transport, &manifest, &put);
+                return Err(error);
+            }
+        }
+    }
+    Ok(Staged { manifest })
+}
+
+/// Publishes a staged stripe if its segment's manifest is still at `read` (absent for `None`). The
+/// writer that loses the race takes its own shards back before returning.
+///
+/// # Errors
+/// [`ChunkError::ManifestRaced`] when another writer published first, or Meta's refusal.
+pub fn publish<T: ChunkTransport, R: Records + ?Sized>(
+    transport: &mut T,
+    meta: &ManifestStore<'_, R>,
+    staged: Staged,
+    read: Option<Rev>,
+    until: Instant,
+) -> Result<Published, ChunkError> {
+    match meta.publish(&staged.manifest, read, until) {
+        Ok(rev) => Ok(Published {
+            manifest: staged.manifest,
+            rev,
+        }),
+        Err(error) => {
+            let all: Vec<usize> = (0..staged.manifest.codec.total_shards()).collect();
+            take_back(transport, &staged.manifest, &all);
+            Err(error)
+        }
+    }
+}
+
+/// Reads segment `segment`: its data shards, each checked against the manifest's digest; any
+/// damaged or missing one rebuilt from the fewest peers its codec needs (an LRC's local group),
+/// checked again, and written back to its node; then the sealed bytes opened under their tag.
+///
+/// # Errors
+/// [`ChunkError::NoManifest`], [`ChunkError::Tampered`] when the MAC fails, the codec's refusal
+/// when too many shards are gone, or a node's refusal other than a lost or damaged shard.
+pub fn read<T: ChunkTransport, R: Records + ?Sized>(
+    transport: &mut T,
+    meta: &ManifestStore<'_, R>,
+    cell_key: &WrappingKey,
+    segment: SegmentId,
+    until: Instant,
+) -> Result<ReadOutcome, ChunkError> {
+    let (manifest, _) = meta
+        .load(segment, until)?
+        .ok_or(ChunkError::NoManifest { segment })?;
+    let want = ShardMask::from_indices(0..manifest.codec.data_shards())?;
+    let mut stripe = Gathered::new(&manifest)?;
+    let repair_inputs = stripe.gather(transport, want)?;
+    let unhealed = stripe.write_back(transport);
+
+    let shard_len = usize::try_from(manifest.shard_len).map_err(|_| ChunkError::Overflow {
+        what: "shard length",
+    })?;
+    let data_len = sized(manifest.codec.data_shards(), shard_len)?;
+    let sealed = stripe
+        .bytes
+        .get_mut(..data_len)
+        .ok_or(ChunkError::Overflow { what: "stripe" })?;
+    let secret = cell_key.unwrap(&manifest.key.wrapped()?)?;
+    let key = VersionKey::new(&secret, segment.0)?;
+    key.open(
+        manifest.stripe.generation,
+        SEALED_INDEX,
+        true,
+        sealed,
+        &manifest.key.tag,
+    )
+    .map_err(|_| ChunkError::Tampered { segment })?;
+    let payload_len = usize::try_from(manifest.payload_len).map_err(|_| ChunkError::Overflow {
+        what: "payload length",
+    })?;
+    let payload = sealed
+        .get(..payload_len)
+        .ok_or(ChunkError::MalformedManifest {
+            why: "payload past its shards",
+        })?
+        .to_vec();
+    Ok(ReadOutcome {
+        payload,
+        rebuilt: stripe.rebuilt,
+        repair_inputs,
+        unhealed,
+    })
+}
+
+/// Repairs segment `segment`'s whole stripe, parities included, without its key: every shard is
+/// checked against its digest, and those damaged or missing are rebuilt and written back.
+///
+/// # Errors
+/// [`ChunkError::NoManifest`], the codec's refusal when too many shards are gone, or a node's
+/// refusal other than a lost or damaged shard.
+pub fn repair<T: ChunkTransport, R: Records + ?Sized>(
+    transport: &mut T,
+    meta: &ManifestStore<'_, R>,
+    segment: SegmentId,
+    until: Instant,
+) -> Result<RepairOutcome, ChunkError> {
+    let (manifest, _) = meta
+        .load(segment, until)?
+        .ok_or(ChunkError::NoManifest { segment })?;
+    let want = ShardMask::from_indices(0..manifest.codec.total_shards())?;
+    let mut stripe = Gathered::new(&manifest)?;
+    stripe.gather(transport, want)?;
+    let unhealed = stripe.write_back(transport);
+    Ok(RepairOutcome {
+        rebuilt: stripe.rebuilt,
+        unhealed,
+    })
+}
+
+/// Removes, from each of `nodes`, every chunk of `segment` its published manifest has superseded:
+/// another stripe's, of its generation or an older one. A stripe of a newer generation is a
+/// writer's that has not published yet, and is left alone.
+///
+/// # Errors
+/// [`ChunkError::NoManifest`], or a node's refusal other than being unreachable.
+pub fn collect<T: ChunkTransport, R: Records + ?Sized>(
+    transport: &mut T,
+    meta: &ManifestStore<'_, R>,
+    segment: SegmentId,
+    nodes: &[NodeId],
+    until: Instant,
+) -> Result<Collected, ChunkError> {
+    let (manifest, _) = meta
+        .load(segment, until)?
+        .ok_or(ChunkError::NoManifest { segment })?;
+    let mut collected = Collected::default();
+    for node in nodes.iter().copied().collect::<BTreeSet<_>>() {
+        let keys = match transport.call(node, ChunkRequest::List { segment }) {
+            Ok(ChunkReply::Listed(keys)) => keys,
+            Ok(_) => {
+                return Err(ChunkError::UnexpectedReply {
+                    asked: ClusterOp::ChunkRead,
+                });
+            }
+            Err(ChunkError::Unreachable { .. }) => {
+                collected.unreachable.push(node);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for key in keys {
+            let superseded = key.stripe != manifest.stripe
+                && key.stripe.generation <= manifest.stripe.generation;
+            if !superseded {
+                continue;
+            }
+            match transport.call(node, ChunkRequest::Delete { key }) {
+                Ok(ChunkReply::Deleted { existed: true }) => {
+                    collected.deleted = collected.deleted.saturating_add(1);
+                }
+                Ok(ChunkReply::Deleted { existed: false }) => {}
+                Ok(_) => {
+                    return Err(ChunkError::UnexpectedReply {
+                        asked: ClusterOp::ChunkWrite,
+                    });
+                }
+                Err(ChunkError::Unreachable { .. }) => {
+                    collected.unreachable.push(node);
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(collected)
+}
+
+/// How a shard was found unusable, which says how to write its rebuilt bytes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loss {
+    /// Its node does not have it: put it again.
+    Missing,
+    /// Its node has other bytes than its digest's: heal them.
+    Damaged,
+    /// Its node did not answer: nothing to write back to.
+    Unreachable,
+}
+
+/// A stripe being read: its buffer, which shards it holds, which are lost and how.
+struct Gathered<'m> {
+    manifest: &'m SegmentManifest,
+    codec: Codec,
+    digests: ShardDigests,
+    shard_len: usize,
+    bytes: Vec<u8>,
+    held: ShardMask,
+    lost: BTreeMap<usize, Loss>,
+    rebuilt: ShardMask,
+}
+
+impl<'m> Gathered<'m> {
+    fn new(manifest: &'m SegmentManifest) -> Result<Self, ChunkError> {
+        let shard_len = usize::try_from(manifest.shard_len).map_err(|_| ChunkError::Overflow {
+            what: "shard length",
+        })?;
+        Ok(Self {
+            manifest,
+            codec: manifest.codec.codec()?,
+            digests: manifest.shard_digests(),
+            shard_len,
+            bytes: zeroed(manifest.codec.total_shards(), shard_len)?,
+            held: ShardMask::EMPTY,
+            lost: BTreeMap::new(),
+            rebuilt: ShardMask::EMPTY,
+        })
+    }
+
+    fn lost_mask(&self) -> Result<ShardMask, ChunkError> {
+        Ok(ShardMask::from_indices(self.lost.keys().copied())?)
+    }
+
+    /// Holds every shard of `want`, fetching them and, for those lost, the peers the codec's plan
+    /// reads; returns the shards rebuilds read. Each pass fetches at least one shard or rebuilds,
+    /// so it ends within a pass per shard.
+    fn gather<T: ChunkTransport>(
+        &mut self,
+        transport: &mut T,
+        want: ShardMask,
+    ) -> Result<ShardMask, ChunkError> {
+        let segment = self.manifest.stripe.segment;
+        for shard in want.iter() {
+            self.fetch(transport, shard)?;
+        }
+        let mut inputs = ShardMask::EMPTY;
+        for _ in 0..=self.manifest.codec.total_shards() {
+            let lost = self.lost_mask()?;
+            if want.iter().all(|shard| self.held.contains(shard)) {
+                return Ok(inputs);
+            }
+            let reads = match &self.codec {
+                Codec::Lrc(lrc) => lrc.plan(lost)?.reads(),
+                Codec::Clay(clay) => ShardMask::from_indices(
+                    (0..clay.total_shards()).filter(|shard| !lost.contains(*shard)),
+                )?,
+            };
+            let missing: Vec<usize> = reads
+                .iter()
+                .filter(|shard| !self.held.contains(*shard))
+                .collect();
+            if missing.is_empty() {
+                self.rebuild(lost)?;
+                inputs = inputs.union(reads);
+                continue;
+            }
+            for shard in missing {
+                self.fetch(transport, shard)?;
+            }
+        }
+        Err(ChunkError::RepairStalled { segment })
+    }
+
+    /// Fetches shard `shard` into the buffer if its node returns it intact; a missing, damaged or
+    /// unreachable shard is recorded lost, any other refusal returned.
+    fn fetch<T: ChunkTransport>(
+        &mut self,
+        transport: &mut T,
+        shard: usize,
+    ) -> Result<(), ChunkError> {
+        let (node, key) = locate(self.manifest, shard)?;
+        let loss = match transport.call(node, ChunkRequest::Get { key }) {
+            Ok(ChunkReply::Shard(bytes)) => {
+                if bytes.len() == self.shard_len && self.digests.verify(shard, &bytes).is_ok() {
+                    self.slot(shard)?.copy_from_slice(&bytes);
+                    self.held = self.held.with(shard)?;
+                    return Ok(());
+                }
+                Loss::Damaged
+            }
+            Ok(_) => {
+                return Err(ChunkError::UnexpectedReply {
+                    asked: ClusterOp::ChunkRead,
+                });
+            }
+            Err(ChunkError::Missing { .. }) => Loss::Missing,
+            Err(ChunkError::Corrupt { .. }) => Loss::Damaged,
+            Err(ChunkError::Unreachable { .. }) => Loss::Unreachable,
+            Err(error) => return Err(error),
+        };
+        self.lost.insert(shard, loss);
+        Ok(())
+    }
+
+    /// Rebuilds every lost shard from the held ones and checks each against its digest.
+    fn rebuild(&mut self, lost: ShardMask) -> Result<(), ChunkError> {
+        let mut shards: Vec<&mut [u8]> = self.bytes.chunks_exact_mut(self.shard_len).collect();
+        match &self.codec {
+            Codec::Lrc(lrc) => {
+                lrc.reconstruct(&mut shards, lost)?;
+            }
+            Codec::Clay(clay) => clay.reconstruct(&mut shards, lost)?,
+        }
+        for shard in lost.iter() {
+            let bytes = shards
+                .get(shard)
+                .ok_or(ChunkError::MalformedManifest { why: "shard index" })?;
+            self.digests.verify(shard, bytes)?;
+        }
+        self.held = self.held.union(lost);
+        self.rebuilt = self.rebuilt.union(lost);
+        Ok(())
+    }
+
+    /// Writes each rebuilt shard back to its node: a missing one put again, a damaged one healed.
+    /// What a node refuses is returned, never dropped.
+    fn write_back<T: ChunkTransport>(&mut self, transport: &mut T) -> Vec<Unhealed> {
+        let mut unhealed = Vec::new();
+        for shard in self.rebuilt.iter() {
+            if let Err(error) = self.write_one(transport, shard) {
+                unhealed.push(Unhealed { shard, error });
+            }
+        }
+        unhealed
+    }
+
+    fn write_one<T: ChunkTransport>(
+        &mut self,
+        transport: &mut T,
+        shard: usize,
+    ) -> Result<(), ChunkError> {
+        let (node, key) = locate(self.manifest, shard)?;
+        let digest = *self
+            .digests
+            .as_slice()
+            .get(shard)
+            .ok_or(ChunkError::MalformedManifest {
+                why: "digest count",
+            })?;
+        let bytes = self.slot(shard)?.to_vec();
+        let request = match self.lost.get(&shard) {
+            Some(Loss::Missing) => ChunkRequest::Put { key, bytes, digest },
+            Some(Loss::Damaged) => ChunkRequest::Heal { key, bytes, digest },
+            Some(Loss::Unreachable) | None => return Err(ChunkError::Unreachable { node }),
+        };
+        match transport.call(node, request)? {
+            ChunkReply::Stored | ChunkReply::Healed => Ok(()),
+            _ => Err(ChunkError::UnexpectedReply {
+                asked: ClusterOp::ChunkWrite,
+            }),
+        }
+    }
+
+    fn slot(&mut self, shard: usize) -> Result<&mut [u8], ChunkError> {
+        let start = sized(shard, self.shard_len)?;
+        let end = start
+            .checked_add(self.shard_len)
+            .ok_or(ChunkError::Overflow { what: "stripe" })?;
+        self.bytes
+            .get_mut(start..end)
+            .ok_or(ChunkError::MalformedManifest { why: "shard index" })
+    }
+}
+
+/// The node of shard `shard` and the key it is stored under.
+fn locate(manifest: &SegmentManifest, shard: usize) -> Result<(NodeId, ChunkKey), ChunkError> {
+    let node = manifest
+        .placement
+        .node(shard)
+        .ok_or(ChunkError::MalformedManifest {
+            why: "placement count",
+        })?;
+    let index = u8::try_from(shard).map_err(|_| ChunkError::Overflow {
+        what: "shard index",
+    })?;
+    Ok((
+        node,
+        ChunkKey {
+            stripe: manifest.stripe,
+            shard: index,
+        },
+    ))
+}
+
+/// Deletes the shards `shards` of a stripe that will not be published. A chunk a node refuses to
+/// delete is reported as an event and stays for [`collect`].
+fn take_back<T: ChunkTransport>(transport: &mut T, manifest: &SegmentManifest, shards: &[usize]) {
+    for &shard in shards {
+        let refused = locate(manifest, shard)
+            .and_then(|(node, key)| transport.call(node, ChunkRequest::Delete { key }));
+        if let Err(error) = refused {
+            tracing::warn!(
+                target: "amphora.chunk.take_back",
+                event = "take_back_refused",
+                shard,
+                %error,
+            );
+        }
+    }
+}
+
+fn sized(count: usize, shard_len: usize) -> Result<usize, ChunkError> {
+    count
+        .checked_mul(shard_len)
+        .ok_or(ChunkError::Overflow { what: "stripe" })
+}
+
+/// A zeroed stripe buffer; memory the allocator refuses is a typed refusal, never an abort.
+fn zeroed(count: usize, shard_len: usize) -> Result<Vec<u8>, ChunkError> {
+    let bytes = sized(count, shard_len)?;
+    let mut stripe = Vec::new();
+    stripe
+        .try_reserve_exact(bytes)
+        .map_err(|_| ChunkError::OutOfMemory { bytes })?;
+    stripe.resize(bytes, 0);
+    Ok(stripe)
+}
