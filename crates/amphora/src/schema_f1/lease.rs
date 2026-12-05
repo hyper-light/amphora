@@ -407,7 +407,7 @@ mod tests {
         SchemaLeaseCache::new(NonZeroUsize::new(slots).unwrap())
     }
 
-    /// AC-14.6 lease fence: a lease is valid strictly before its expiry and refused at it.
+    /// The lease fence: a lease is valid strictly before its expiry and refused at it.
     #[test]
     fn a_lease_is_refused_from_the_instant_latest_reaches_its_expiry() {
         let lease = SchemaLease {
@@ -441,6 +441,7 @@ mod tests {
             Err(SchemaRefusal::ClockDisrupted)
         );
         clock.set_disrupted(false);
+        clock.advance_ns(100);
         assert_eq!(lease.assert_valid_with_clock(&clock), Ok(()));
     }
 
@@ -507,6 +508,52 @@ mod tests {
                 table_id: FREE_SLOT
             })
         );
+    }
+
+    /// Readers racing a renewer on real threads never see a torn lease: every read is a pair
+    /// the renewer wrote (`expiry == 2 * version`), or a typed contention refusal.
+    #[test]
+    fn concurrent_readers_never_see_a_torn_lease() {
+        let leases = cache(1);
+        let renewals = 200_000u64;
+        let lease = |version: u64| SchemaLease {
+            table_id: 3,
+            version,
+            lease_expiry_hlc: version * 2,
+        };
+        leases.install(lease(1)).unwrap();
+        let (reads, contended) = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (mut reads, mut contended) = (0u64, 0u64);
+                        loop {
+                            match leases.lease(3) {
+                                Ok(l) => {
+                                    assert_eq!(l.lease_expiry_hlc, l.version * 2, "torn read");
+                                    reads += 1;
+                                    if l.version == renewals {
+                                        return (reads, contended);
+                                    }
+                                }
+                                Err(SchemaRefusal::LeaseContended { table_id: 3 }) => {
+                                    contended += 1;
+                                }
+                                Err(other) => panic!("{other:?}"),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for version in 2..=renewals {
+                assert_eq!(leases.install(lease(version)), Ok(LeaseInstall::Installed));
+            }
+            readers
+                .into_iter()
+                .map(|r| r.join().unwrap())
+                .fold((0, 0), |(a, b), (r, c)| (a + r, b + c))
+        });
+        assert!(reads >= 3, "{reads} reads, {contended} contended");
     }
 
     #[test]

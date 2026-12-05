@@ -76,8 +76,10 @@ pub enum InstallOutcome {
 
 /// The table and the element's storage, as backfill needs them.
 pub trait BackfillTarget {
-    /// Closes the table's timestamps at `at_least_hlc` or later and returns the snapshot: every
-    /// commit after this call is stamped above it.
+    /// Closes the table's timestamps at `at_least_hlc` or later and returns the snapshot `S`:
+    /// every commit after this call is stamped above `S`, and every commit stamped at or below
+    /// `S` is visible to [`BackfillTarget::scan_visible`] at `S` (in a cluster, the storage's
+    /// safe time has reached `S`).
     fn close_snapshot(&mut self, at_least_hlc: u64) -> Result<u64, SchemaRefusal>;
 
     /// Appends to `out` at most `limit` rows visible at `snapshot_hlc` after `resume`, in

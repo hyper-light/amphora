@@ -558,19 +558,16 @@ impl Sim {
                     self.stats.missing += 1;
                 }
             }
-            match schema.element(ELEMENT).map(|e| e.kind) {
-                Some(SchemaElementKind::UniqueIndex) => {
-                    let distinct: BTreeSet<u64> = live.iter().map(|(_, v)| *v).collect();
-                    if distinct.len() != live.len() {
-                        self.stats.violations += 1;
-                    }
-                }
+            let distinct: BTreeSet<u64> = live.iter().map(|(_, v)| *v).collect();
+            let broken = match schema.element(ELEMENT).map(|e| e.kind) {
+                Some(SchemaElementKind::UniqueIndex) => distinct.len() != live.len(),
                 Some(SchemaElementKind::CheckConstraint) => {
-                    if live.iter().any(|(_, v)| *v >= CHECK_LIMIT) {
-                        self.stats.violations += 1;
-                    }
+                    live.iter().any(|(_, v)| *v >= CHECK_LIMIT)
                 }
-                _ => {}
+                _ => false,
+            };
+            if broken {
+                self.stats.violations += 1;
             }
         }
     }
@@ -652,7 +649,7 @@ impl Sim {
 /// onto the public version and maintains the index.
 #[test]
 fn s14_6_1_a_partitioned_gateway_stops_at_its_lease_expiry_and_rejoins_after_healing() {
-    let mut sim = Sim::new(0x6_1, 3, 1, TERM / 4);
+    let mut sim = Sim::new(0x61, 3, 1, TERM / 4);
     sim.seed_rows(32);
     let b = 1;
     sim.gateways[b].partitioned = true;
@@ -799,7 +796,7 @@ fn chaos(seed: u64, cycles: u64, max_uncertainty: u64) -> Stats {
 /// missing entry, no broken constraint, no leak, never three versions in use.
 #[test]
 fn s14_6_2_ten_thousand_chaos_cycles_keep_index_and_table_equivalent() {
-    let stats = chaos(0x14_6_2, 10_000, TERM / 2);
+    let stats = chaos(0x1462, 10_000, TERM / 2);
     assert!(stats.publics >= 10, "{stats:?}");
     assert!(stats.absents >= 10, "{stats:?}");
     assert!(stats.committed >= 10_000, "{stats:?}");
@@ -1088,8 +1085,8 @@ fn s14_6_3_a_unique_violation_in_backfill_reverts_and_purges() {
     sim.assert_clean("unique violation");
 }
 
-/// AC-14.6 lease cost: the per-statement check, measured here only for the report (release
-/// builds; no timing is asserted).
+/// Item 14.6's lease-cost criterion: the per-statement check, measured here only for the report
+/// (release builds; no timing is asserted).
 #[test]
 fn lease_check_cost_report() {
     let iterations = 4_000_000u64;

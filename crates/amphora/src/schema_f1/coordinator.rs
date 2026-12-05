@@ -567,6 +567,16 @@ pub struct BackfillContext<'a, T: BackfillTarget + ?Sized> {
     pub scratch: &'a mut Vec<SnapshotRow>,
 }
 
+/// Where the coordinator's clock stands against the lease horizon of the version before the
+/// current one.
+enum LeaseWait {
+    /// `earliest` is past it: no node can still use that version.
+    Passed {
+        earliest_ns: u64,
+    },
+    Held(StepOutcome),
+}
+
 /// Drives schema jobs one step at a time; holds nothing but the store.
 pub struct SchemaCoordinator<'s, S: SchemaStore + ?Sized> {
     store: &'s S,
@@ -606,16 +616,18 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
             .revert_job(table_id, element_id, RevertReason::Cancelled)
     }
 
-    /// The lease wait: `Some` with the horizon while `now`'s `earliest` hasn't passed it.
-    fn leases_held<C: LeaseClock + ?Sized>(
+    /// The lease wait, on one clock reading.
+    fn lease_wait<C: LeaseClock + ?Sized>(
         clock: &C,
         schema: &TableSchema,
-    ) -> Result<Option<StepOutcome>, SchemaRefusal> {
+    ) -> Result<LeaseWait, SchemaRefusal> {
         let now = clock.reading()?;
         if now.earliest_ns > schema.prior_lease_horizon_hlc {
-            return Ok(None);
+            return Ok(LeaseWait::Passed {
+                earliest_ns: now.earliest_ns,
+            });
         }
-        Ok(Some(StepOutcome::WaitForLeases {
+        Ok(LeaseWait::Held(StepOutcome::WaitForLeases {
             earliest_after_hlc: schema.prior_lease_horizon_hlc,
         }))
     }
@@ -638,7 +650,7 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
             })?;
         match next_phase(job.goal, schema.state_of(element_id), job.cursor)? {
             SchemaJobPhase::Advance { from, to } => {
-                if let Some(wait) = Self::leases_held(clock, &schema)? {
+                if let LeaseWait::Held(wait) = Self::lease_wait(clock, &schema)? {
                     return Ok(wait);
                 }
                 let next = self.store.compare_and_advance(
@@ -655,11 +667,11 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
                 })
             }
             SchemaJobPhase::StartBackfill => {
-                if let Some(wait) = Self::leases_held(clock, &schema)? {
-                    return Ok(wait);
-                }
-                let earliest = clock.reading()?.earliest_ns;
-                let snapshot_hlc = backfill.target.close_snapshot(earliest)?;
+                let earliest_ns = match Self::lease_wait(clock, &schema)? {
+                    LeaseWait::Passed { earliest_ns } => earliest_ns,
+                    LeaseWait::Held(wait) => return Ok(wait),
+                };
+                let snapshot_hlc = backfill.target.close_snapshot(earliest_ns)?;
                 self.store.save_cursor(
                     table_id,
                     element_id,
@@ -707,7 +719,7 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
             }
             SchemaJobPhase::Finish(state) => {
                 let purged_entries = if state == SchemaElementState::Absent {
-                    if let Some(wait) = Self::leases_held(clock, &schema)? {
+                    if let LeaseWait::Held(wait) = Self::lease_wait(clock, &schema)? {
                         return Ok(wait);
                     }
                     backfill.target.purge()?
