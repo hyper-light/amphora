@@ -3499,12 +3499,21 @@ impl Program {
             .take()
             .expect("the caller checked the pending error");
         match execute::index_method_stage_statement_all(state) {
-            Ok(IOResult::Done(())) => {
-                if let Err(abort_err) = self.abort(pager, Some(&fail_error), state, true) {
-                    tracing::error!("Abort failed after preparing FAIL index methods: {abort_err}");
+            Ok(IOResult::Done(())) => match self.abort(pager, Some(&fail_error), state, true) {
+                Ok(()) => Some(ProgramStep::Error(fail_error.into())),
+                // The kept rows did not commit, so the FAIL error would report a commit that
+                // never happened: the commit's error is the statement's.
+                Err(abort_err) => {
+                    tracing::error!(
+                        target: "amphora.vdbe",
+                        event = "fail_commit_refused",
+                        %fail_error,
+                        %abort_err,
+                        "a FAIL statement's kept rows could not commit"
+                    );
+                    Some(ProgramStep::Error(abort_err.into()))
                 }
-                Some(ProgramStep::Error(fail_error.into()))
-            }
+            },
             Ok(IOResult::IO(io)) => {
                 state.pending_fail_prepare_error = Some(fail_error);
                 io.set_waker(waker);
@@ -4659,11 +4668,13 @@ impl Program {
                 // - FAIL: don't rollback anything - changes persist, transaction stays active
                 // - ABORT (default): rollback statement, rollback txn if autocommit
                 Some(LimboError::Constraint(_)) | Some(LimboError::Raise(_, _)) => {
-                    match error_action {
+                    // FAIL reports the rows it keeps; every other action keeps none.
+                    let last_change = match error_action {
                         Some(ResolveType::Rollback) if !state.contain_rollback_to_savepoint => {
                             self.rollback_current_txn(pager);
                             // All deferred FK violations are undone by the full rollback.
                             self.connection.clear_deferred_foreign_key_violations();
+                            0
                         }
                         Some(ResolveType::Fail) => {
                             // FAIL: Don't rollback the transaction.
@@ -4694,6 +4705,12 @@ impl Program {
                                         "vtab_commit_all failed during FAIL abort",
                                     );
                                 }
+                                // A plain FAIL constraint reaches here after halt() committed
+                                // and delivered it, leaving no transaction for this commit; a
+                                // trigger's FAIL (RAISE(FAIL), or an OR FAIL statement in its
+                                // body) reaches here with the transaction still open.
+                                let commits_here =
+                                    self.connection.get_tx_state() != TransactionState::None;
                                 let mut committed = false;
                                 loop {
                                     match self.commit_txn(
@@ -4727,31 +4744,30 @@ impl Program {
                                         }
                                     }
                                 }
-                                // Deliver the committed outcome exactly once.
-                                // For a plain constraint error with FAIL
-                                // resolution, halt() already committed and
-                                // delivered it before returning the error;
-                                // only the trigger RAISE(FAIL) shape reaches
-                                // the commit through this arm.
-                                let halt_already_delivered =
-                                    matches!(err, Some(LimboError::Constraint(_)));
-                                if committed && !halt_already_delivered {
-                                    execute::index_method_on_transaction_committed_all(
-                                        state,
-                                        &self.connection,
-                                    );
+                                if committed {
+                                    if commits_here {
+                                        execute::index_method_on_transaction_committed_all(
+                                            state,
+                                            &self.connection,
+                                        );
+                                    }
+                                    state.n_change.load(Ordering::SeqCst)
+                                } else {
+                                    // As halt()'s FAIL commit does when it fails: the error
+                                    // aborts the statement's transaction and keeps no row.
+                                    self.rollback_current_txn(pager);
+                                    0
                                 }
+                            } else {
+                                state.n_change.load(Ordering::SeqCst)
                             }
                         }
                         _ => {
                             if must_rollback_tx_if_needed {
                                 self.rollback_current_txn(pager);
                             }
+                            0
                         }
-                    }
-                    let last_change = match error_action {
-                        Some(ResolveType::Fail) => state.n_change.load(Ordering::SeqCst),
-                        _ => 0,
                     };
                     self.connection.set_changes(last_change);
                 }

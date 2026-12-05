@@ -1817,3 +1817,171 @@ fn t_t1_3_1_returning_statements_reset_or_dropped_in_their_durable_wait_are_dura
         }
     }
 }
+
+/// Steps `stmt` to its end, plainly or with a waker, returning its error if it fails.
+fn drive_to_end(stmt: &mut amphora_engine::Statement, with_waker: bool) -> Result<(), LimboError> {
+    if !with_waker {
+        return stmt.run_ignore_rows();
+    }
+    let sig = Arc::new(SignalWaker::default());
+    let waker = Waker::from(Arc::clone(&sig));
+    loop {
+        sig.reset();
+        match stmt.step_with_waker(&waker)? {
+            StepResult::IO => {
+                // Hang guard only: the flusher wakes the waker once durable.
+                assert!(sig.wait(Duration::from_secs(30)), "never woken");
+            }
+            StepResult::Row | StepResult::Yield => {}
+            StepResult::Done => return Ok(()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+/// A statement whose trigger fails with FAIL after it changed a row, and what another connection
+/// does while it runs so that the commit of the row FAIL keeps is refused.
+struct RefusedFailCase {
+    name: &'static str,
+    setup: &'static [&'static str],
+    /// Read by the other connection in a transaction begun before the statement runs.
+    reader: Option<&'static str>,
+    /// Run by the other connection once the statement has run `at_tick` instructions.
+    interfere: &'static [&'static str],
+    at_tick: usize,
+    sql: &'static str,
+    refusal: fn(&LimboError) -> bool,
+    check: &'static str,
+    /// The rows `check` returns once `follow_up` committed after the refused statement.
+    after_follow_up: &'static [(i64, i64)],
+    follow_up: &'static str,
+}
+
+/// T-T1.3.1, AC-NS.2.1 (rev4-v2-agy `run_repro_trigger_fail_swallows_commit_error.sh`): a statement
+/// whose trigger fails with FAIL (`RAISE(FAIL)`, or an `INSERT OR FAIL` in its body) after the
+/// statement inserted a row, while another connection's schema change (or, under SSI, its write
+/// skew) refuses the commit of the row FAIL keeps; stepped plainly and with a waker. Expect: the
+/// statement returns the refusal (`SchemaConflict`, `SerializationFailure`), not the trigger's
+/// error, `changes()` is 0, no row of it is kept, and the connection's next statement commits.
+#[test]
+fn t_t1_3_1_a_trigger_fail_whose_commit_is_refused_returns_the_refusal() {
+    let cases = [
+        RefusedFailCase {
+            name: "trigger-raise-fail-schema-conflict",
+            setup: &[
+                "CREATE TABLE t1(id INTEGER PRIMARY KEY, v INTEGER)",
+                "CREATE TRIGGER tr BEFORE INSERT ON t1 WHEN NEW.id = 2 \
+                     BEGIN SELECT RAISE(FAIL, 'boom'); END",
+            ],
+            reader: None,
+            interfere: &["CREATE TABLE unrelated(x INTEGER)"],
+            at_tick: 30,
+            sql: "INSERT INTO t1 VALUES (1, 10), (2, 20)",
+            refusal: |e| matches!(e, LimboError::SchemaConflict),
+            check: "SELECT id, v FROM t1 ORDER BY id",
+            follow_up: "INSERT INTO t1 VALUES (3, 30)",
+            after_follow_up: &[(3, 30)],
+        },
+        RefusedFailCase {
+            name: "trigger-insert-or-fail-schema-conflict",
+            setup: &[
+                "CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER)",
+                "CREATE TABLE c(id INTEGER PRIMARY KEY, v INTEGER)",
+                "INSERT INTO c VALUES (2, 99)",
+                "CREATE TRIGGER tr AFTER INSERT ON p \
+                     BEGIN INSERT OR FAIL INTO c VALUES (NEW.id, NEW.v); END",
+            ],
+            reader: None,
+            interfere: &["CREATE TABLE unrelated(x INTEGER)"],
+            at_tick: 30,
+            sql: "INSERT INTO p VALUES (1, 10), (2, 20)",
+            refusal: |e| matches!(e, LimboError::SchemaConflict),
+            check: "SELECT id, v FROM p ORDER BY id",
+            follow_up: "INSERT INTO p VALUES (3, 30)",
+            after_follow_up: &[(3, 30)],
+        },
+        RefusedFailCase {
+            name: "trigger-raise-fail-ssi-write-skew",
+            setup: &[
+                "CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER)",
+                "CREATE TABLE b(id INTEGER PRIMARY KEY, v INTEGER)",
+                "INSERT INTO a VALUES (1, 10)",
+                "INSERT INTO b VALUES (1, 10)",
+                "CREATE TRIGGER tr BEFORE INSERT ON b WHEN NEW.id = 2 \
+                     BEGIN SELECT RAISE(FAIL, 'boom'); END",
+            ],
+            reader: Some("SELECT v FROM b WHERE id = 1"),
+            interfere: &["UPDATE a SET v = 999 WHERE id = 1", "COMMIT"],
+            at_tick: 25,
+            sql: "INSERT INTO b SELECT 100, v FROM a UNION ALL SELECT 2, 20",
+            refusal: |e| matches!(e, LimboError::SerializationFailure),
+            check: "SELECT id, v FROM b ORDER BY id",
+            follow_up: "INSERT INTO b VALUES (3, 30)",
+            after_follow_up: &[(1, 10), (3, 30)],
+        },
+    ];
+    for with_waker in [false, true] {
+        for case in &cases {
+            let name = format!("{} with_waker={with_waker}", case.name);
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_dialect_db(&dir.path().join("t.db"), false);
+            let conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let other = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            for each in case.setup {
+                conn.execute(*each).unwrap();
+            }
+            let storage = conn.versioned_storage().unwrap();
+            storage.sync_through(storage.newest()).unwrap();
+            let before = int_pairs(&other, case.check);
+            if let Some(reader) = case.reader {
+                other.execute("BEGIN").unwrap();
+                other.prepare(reader).unwrap().run_collect_rows().unwrap();
+            }
+
+            let fired = Arc::new(AtomicBool::new(false));
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let (fired_in, ticks_in, other_in) =
+                (Arc::clone(&fired), Arc::clone(&ticks), Arc::clone(&other));
+            let (interfere, at_tick) = (case.interfere, case.at_tick);
+            conn.set_progress_handler(
+                1,
+                Some(Box::new(move || {
+                    let n = ticks_in.fetch_add(1, Ordering::SeqCst);
+                    if n >= at_tick && !fired_in.swap(true, Ordering::SeqCst) {
+                        for each in interfere {
+                            other_in.execute(*each).unwrap();
+                        }
+                    }
+                    false
+                })),
+            );
+            let mut stmt = conn.prepare(case.sql).unwrap();
+            let res = drive_to_end(&mut stmt, with_waker);
+            drop(stmt);
+            conn.set_progress_handler(0, None);
+
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "{name}: non-vacuity: the other connection ran inside the statement"
+            );
+            let err = res.expect_err(&name);
+            assert!((case.refusal)(&err), "{name}: returned {err:?}");
+            assert_eq!(conn.changes(), 0, "{name}: changes() counts a row not kept");
+            assert_eq!(
+                int_pairs(&other, case.check),
+                before,
+                "{name}: a row was kept"
+            );
+            conn.execute(case.follow_up).unwrap();
+            assert_eq!(
+                int_pairs(&other, case.check),
+                case.after_follow_up,
+                "{name}: the connection's next statement"
+            );
+        }
+    }
+}
