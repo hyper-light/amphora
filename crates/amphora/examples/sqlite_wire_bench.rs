@@ -743,10 +743,18 @@ pub fn init(client: &mut Client, scale: Scale) -> anyhow::Result<()> {
     )
 }
 
+/// The integer at `row`, `column`; an aggregate's `NULL` (a `SUM` of no rows) as 0.
 fn integer(table: &Table, row: usize, column: usize) -> anyhow::Result<i64> {
     match table.rows.get(row).and_then(|r| r.get(column)) {
-        Some(Value::Integer(v)) => Ok(*v),
         Some(Value::Null) => Ok(0),
+        _ => non_null_integer(table, row, column),
+    }
+}
+
+/// The integer at `row`, `column` of a `NOT NULL` column (a key, a balance): `NULL` is an error.
+fn non_null_integer(table: &Table, row: usize, column: usize) -> anyhow::Result<i64> {
+    match table.rows.get(row).and_then(|r| r.get(column)) {
+        Some(Value::Integer(v)) => Ok(*v),
         other => bail!("expected an integer at row {row} column {column}, got {other:?}"),
     }
 }
@@ -837,7 +845,7 @@ pub fn keyset(
         ))?;
         for row in 0..table.rows.len() {
             ensure!(seen < rows_max, "{sql}: more than {rows_max} rows");
-            let key = integer(&table, row, 0)?;
+            let key = non_null_integer(&table, row, 0)?;
             ensure!(
                 seen == 0 || key > after,
                 "key {key} after {after}: the keys must rise"
@@ -869,7 +877,10 @@ fn balances(
         rows_per_answer(columns, 0)?,
         rows_max,
         |table, row| {
-            out.insert(integer(table, row, 0)?, integer(table, row, 1)?);
+            out.insert(
+                non_null_integer(table, row, 0)?,
+                non_null_integer(table, row, 1)?,
+            );
             Ok(())
         },
     )?;
@@ -1212,7 +1223,7 @@ fn settle(
                 "account {aid}: {} rows",
                 table.rows.len()
             );
-            integer(table, 0, 0)
+            non_null_integer(table, 0, 0)
         }
         Workload::SimpleUpdate => {
             affected_one(&tables, 0, "the account update")?;
@@ -1228,7 +1239,7 @@ fn settle(
             let read = tables
                 .get(1)
                 .ok_or_else(|| anyhow!("no balance read in the answer"))?;
-            let balance = integer(read, 0, 0)?;
+            let balance = non_null_integer(read, 0, 0)?;
             credit(&mut ledger.accounts, aid, delta)?;
             credit(&mut ledger.tellers, tid, delta)?;
             credit(&mut ledger.branches, bid, delta)?;
@@ -1305,6 +1316,19 @@ fn client_loop(mut client: Client, spec: RunSpec, index: usize) -> ClientOutcome
         };
         let nanos = u64::try_from(sent.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut failed = false;
+        if answers.len() != drawn.len() {
+            // Answers can't be matched to their requests: the exchange failed, as above.
+            out.errors = out.errors.saturating_add(want);
+            if spec.workload != Workload::SelectOnly {
+                out.ledger.uncertain = out.ledger.uncertain.saturating_add(want);
+            }
+            out.first_error = Some(format!(
+                "{} answers to {} requests",
+                answers.len(),
+                drawn.len()
+            ));
+            break;
+        }
         for (answer, op) in answers.into_iter().zip(drawn.iter().copied()) {
             match settle(spec.workload, op, answer, &mut out.ledger) {
                 Ok(balance) => {

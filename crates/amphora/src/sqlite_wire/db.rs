@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
@@ -100,9 +102,10 @@ impl Drop for SqliteVersionedDb {
 
 /// Wakes a database's sessions as the commits their answers wait on become durable: one thread
 /// waits on the engine's group-commit flusher ([`Storage::wait_durable`], a condition variable the
-/// flusher signals) for the oldest commit asked, then wakes every session whose commit it covers.
-/// Each session asks for at most one commit at a time (its waker's entry is replaced), so the
-/// list holds at most one entry a connection: bounded by the daemon's connection ceiling.
+/// flusher signals) for the oldest commit asked, then wakes every waiter whose commit it covers.
+/// The list holds one entry a live [`Durable`] that has waited, removed when it settles or drops
+/// (timed out, cancelled): a connection awaits one at a time, so the list is bounded by the
+/// daemon's connection ceiling.
 pub(crate) struct Durability {
     storage: Arc<Storage>,
     waiting: Mutex<Waiting>,
@@ -111,14 +114,75 @@ pub(crate) struct Durability {
 
 #[derive(Default)]
 struct Waiting {
-    wakers: Vec<(u64, Waker)>,
+    wakers: Vec<Waiter>,
+    /// The id the next waiter listed takes: unique while 2^64 waiters haven't been listed.
+    next: u64,
     closing: bool,
 }
 
+/// A [`Durable`] listed: its id, the commit it waits on, and the waker of the task awaiting it.
+struct Waiter {
+    id: u64,
+    ts: u64,
+    waker: Waker,
+}
+
+/// Ready once commit `ts` is durable; [`Refusal::UnknownOutcome`] once a flush failed, the
+/// commits it held neither durable nor undone. Its entry in the watcher's list goes when it is
+/// ready or dropped, whichever comes first.
+pub(crate) struct Durable<'d> {
+    durability: &'d Durability,
+    ts: u64,
+    id: Option<u64>,
+}
+
+impl Future for Durable<'_> {
+    type Output = Result<(), Refusal>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let polled = this.durability.poll(this.ts, &mut this.id, cx);
+        if polled.is_ready()
+            && let Some(id) = this.id.take()
+        {
+            this.durability.forget(id);
+        }
+        polled
+    }
+}
+
+impl Drop for Durable<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.durability.forget(id);
+        }
+    }
+}
+
 impl Durability {
-    /// Ready once commit `ts` is durable; [`Refusal::UnknownOutcome`] once a flush failed, the
-    /// commits it held neither durable nor undone; else the task is woken when it is.
-    pub(crate) fn poll(&self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), Refusal>> {
+    /// Commit `ts` settled: [`Durable`].
+    pub(crate) fn durable(&self, ts: u64) -> Durable<'_> {
+        Durable {
+            durability: self,
+            ts,
+            id: None,
+        }
+    }
+
+    /// Has the engine's flusher start making the commits so far durable now, rather than when its
+    /// group fills or another waiter asks.
+    pub(crate) fn kick(&self) {
+        self.storage.kick_durable_flusher();
+    }
+
+    /// Ready once commit `ts` is settled; else the waiter `id` is listed (listing it first) with
+    /// the task's waker, woken when it is.
+    fn poll(
+        &self,
+        ts: u64,
+        id: &mut Option<u64>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Refusal>> {
         if let Some(ready) = self.settled(ts) {
             return Poll::Ready(ready);
         }
@@ -130,29 +194,31 @@ impl Durability {
         if waiting.closing {
             return Poll::Ready(Err(Refusal::Unavailable("the database is closing".into())));
         }
-        // The earliest commit a task asked for is kept: waking it early only has it ask again,
-        // while waking it late would hold an answer that may go.
-        match waiting
-            .wakers
-            .iter_mut()
-            .find(|(_, waker)| waker.will_wake(cx.waker()))
-        {
-            Some(entry) => entry.0 = entry.0.min(ts),
-            None => waiting.wakers.push((ts, cx.waker().clone())),
+        let listed = id.and_then(|id| waiting.wakers.iter_mut().find(|w| w.id == id));
+        match listed {
+            Some(waiter) => waiter.waker.clone_from(cx.waker()),
+            None => {
+                let new = waiting.next;
+                waiting.next = new.wrapping_add(1);
+                waiting.wakers.push(Waiter {
+                    id: new,
+                    ts,
+                    waker: cx.waker().clone(),
+                });
+                *id = Some(new);
+            }
         }
         drop(waiting);
         self.asked.notify_one();
-        // A flush that ended before the entry was listed woke no one for it, and leaves the
-        // entry for no one: it goes.
-        let Some(ready) = self.settled(ts) else {
-            return Poll::Pending;
-        };
+        // A flush that ended before the entry was listed woke no one for it: look again.
+        self.settled(ts).map_or(Poll::Pending, Poll::Ready)
+    }
+
+    /// Waiter `id`'s entry gone from the list.
+    fn forget(&self, id: u64) {
         if let Ok(mut waiting) = self.waiting.lock() {
-            waiting
-                .wakers
-                .retain(|(asked, waker)| !(*asked <= ts && waker.will_wake(cx.waker())));
+            waiting.wakers.retain(|waiter| waiter.id != id);
         }
-        Poll::Ready(ready)
     }
 
     /// Whether commit `ts` is settled: durable, or a flush failed.
@@ -175,10 +241,13 @@ impl Durability {
                 };
                 loop {
                     if waiting.closing {
-                        waiting.wakers.drain(..).for_each(|(_, waker)| waker.wake());
+                        waiting
+                            .wakers
+                            .drain(..)
+                            .for_each(|waiter| waiter.waker.wake());
                         return;
                     }
-                    if let Some(oldest) = waiting.wakers.iter().map(|(ts, _)| *ts).min() {
+                    if let Some(oldest) = waiting.wakers.iter().map(|waiter| waiter.ts).min() {
                         break oldest;
                     }
                     waiting = match self.asked.wait(waiting) {
@@ -192,10 +261,10 @@ impl Durability {
             let Ok(mut waiting) = self.waiting.lock() else {
                 return;
             };
-            waiting.wakers.retain(|(ts, waker)| {
-                let settled = flushed.is_err() || *ts <= durable;
+            waiting.wakers.retain(|waiter| {
+                let settled = flushed.is_err() || waiter.ts <= durable;
                 if settled {
-                    waker.wake_by_ref();
+                    waiter.waker.wake_by_ref();
                 }
                 !settled
             });
@@ -212,4 +281,55 @@ impl Durability {
 
 fn unavailable(error: &LimboError) -> Refusal {
     Refusal::Unavailable(format!("SQLite database: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Commits once when dropped, on success or unwind: the watcher, waiting on the storage's next
+    /// commit, then ends, so the database's drop can join it.
+    struct CommitsOnDrop<'d>(&'d SqliteVersionedDb);
+
+    impl Drop for CommitsOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Ok(conn) = self.0.connect() {
+                let _ = conn.execute("CREATE TABLE t (x INTEGER)");
+            }
+        }
+    }
+
+    /// V1 P2 #8 (T-T1.3.1): 100 waits on a commit not yet made (the storage's next), each polled
+    /// once, so listed, then dropped, as a request deadline drops one. Expect each listed alone
+    /// while it waits and the watcher's list empty after: a wait that times out or is cancelled
+    /// leaves no entry. The 60 s receive only guards against a watcher that never lets go.
+    #[test]
+    fn dropped_waits_leave_no_entry_in_the_watchers_list() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+            let (budget, _guard) = crate::memory::tests::budget(&fed);
+            let db = SqliteVersionedDb::open(&dir.path().join("t.db"), budget).unwrap();
+            let _commits = CommitsOnDrop(&db);
+            let durability = db.durability();
+            let next = durability.storage.newest() + 1;
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut pending = true;
+            let mut most = 0;
+            for _ in 0..100 {
+                let mut wait = std::pin::pin!(durability.durable(next));
+                pending &= wait.as_mut().poll(&mut cx).is_pending();
+                most = most.max(durability.waiting.lock().unwrap().wakers.len());
+            }
+            let left = durability.waiting.lock().unwrap().wakers.len();
+            done.send((pending, most, left)).unwrap();
+        });
+        let (pending, most, left) = finished
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the waits were never polled");
+        assert!(pending, "a commit not yet made is not durable");
+        assert_eq!(most, 1, "each wait listed alone while it waits");
+        assert_eq!(left, 0, "no entry left once every wait is dropped");
+    }
 }

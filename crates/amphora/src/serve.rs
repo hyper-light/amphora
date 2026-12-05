@@ -1646,6 +1646,12 @@ impl Shared {
     ) -> anyhow::Result<Frames> {
         let streams = agreed.is_some_and(|version| version >= 2);
         let request = match request {
+            SqlRequest::Hello { .. } if agreed.is_some() => {
+                return Ok(Frames::one(refused_frame(amphora_api::invalid(
+                    "SQL request",
+                    "Hello asked twice: versions agreed",
+                ))?));
+            }
             SqlRequest::Hello { .. } => request,
             _ if agreed.is_none() => request,
             request if agreed.is_some_and(|v| v < request.version()) => {

@@ -833,3 +833,125 @@ fn a_pipelined_read_behind_a_write_is_answered_only_once_the_write_is_durable() 
         }
     }
 }
+
+/// `requests` as `Q` frames behind the local socket's `Q` tag, as a client sends them.
+#[cfg(unix)]
+fn local_frames(requests: &[SqlRequest]) -> Vec<u8> {
+    let mut bytes = vec![b'Q'];
+    for request in requests {
+        let payload = postcard::to_allocvec(request).unwrap();
+        bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&payload);
+    }
+    bytes
+}
+
+/// Every answer frame `raw` receives until the server ends the connection (or the guard expires).
+#[cfg(unix)]
+fn answers_until_closed(raw: &mut std::os::unix::net::UnixStream) -> Vec<SqlAnswer> {
+    use std::io::Read as _;
+    let mut answers = Vec::new();
+    loop {
+        let mut head = [0u8; 4];
+        if raw.read_exact(&mut head).is_err() {
+            return answers;
+        }
+        let mut payload = vec![0u8; u32::from_le_bytes(head) as usize];
+        raw.read_exact(&mut payload).unwrap();
+        answers.push(postcard::from_bytes::<SqlAnswer>(&payload).unwrap());
+    }
+}
+
+/// V1 P2 #9 / V2 P1 #6 (T-T1.3.1): with the daemon's one session taken, a second local
+/// connection sends only a frame's 4-byte length naming `REQUEST_MAX` bytes and nothing more.
+/// Expect its admission refused (`Full`) at once, the server reading no frame that size; the 30 s
+/// receive only guards the test against a server waiting on 32 MiB that never come.
+#[cfg(unix)]
+#[test]
+fn a_refused_connection_is_answered_without_reading_a_whole_request_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    spec.cores = Some(1);
+    spec.session_budget_override = Some(1);
+    let daemon = Daemon::start_versioned(spec).unwrap();
+    let _taken = tcp(&daemon);
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut bytes = local_frames(&[]);
+    bytes.extend_from_slice(
+        &u32::try_from(amphora_api::REQUEST_MAX)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    raw.write_all(&bytes).unwrap();
+    let answers = answers_until_closed(&mut raw);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SqlAnswer::Refused(Refusal::Full { .. })]
+        ),
+        "{answers:?}"
+    );
+}
+
+/// V1 P3 (T-T1.3.1): one pipeline of a Hello, a read, then a frame's length past `REQUEST_MAX`.
+/// Expect the Hello and the read answered, in order, then the bad frame refused `TooLarge`, before
+/// the connection ends: answers already made are never dropped with the connection.
+#[cfg(unix)]
+#[test]
+fn answers_before_a_frame_past_the_request_bound_leave_before_the_connection_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut bytes = local_frames(&[
+        SqlRequest::Hello {
+            oldest: 1,
+            newest: 4,
+        },
+        SqlRequest::Read(st("SELECT 7", vec![])),
+    ]);
+    bytes.extend_from_slice(
+        &u32::try_from(amphora_api::REQUEST_MAX + 1)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    raw.write_all(&bytes).unwrap();
+    let mut answers = answers_until_closed(&mut raw).into_iter();
+    assert!(matches!(answers.next(), Some(SqlAnswer::Agreed(4))));
+    assert_eq!(
+        table_of(answers.next().unwrap()).rows,
+        [[Value::Integer(7)]]
+    );
+    assert!(matches!(
+        answers.next(),
+        Some(SqlAnswer::Refused(Refusal::TooLarge { .. }))
+    ));
+    assert!(answers.next().is_none());
+}
+
+/// P3 (protocol 4, T-T1.3.1): a second Hello on a connection that agreed version 4 and prepared a
+/// statement. Expect it refused `Invalid`, and the connection still on version 4: its prepared
+/// statement still runs.
+#[test]
+fn a_second_hello_is_refused_and_the_agreed_version_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut conn = tcp(&daemon);
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    let (id, _) = pipe.prepare("SELECT 5").unwrap();
+    let again = pipe
+        .ask(&SqlRequest::Hello {
+            oldest: 1,
+            newest: 1,
+        })
+        .unwrap();
+    assert!(
+        matches!(again, SqlAnswer::Refused(Refusal::Invalid { .. })),
+        "{again:?}"
+    );
+    assert_eq!(
+        pipe.exec_read(id, vec![]).unwrap().rows,
+        [[Value::Integer(5)]]
+    );
+}

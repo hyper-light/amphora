@@ -10,7 +10,7 @@ use amphora_engine::storage::versioned::switch::Storage;
 use amphora_engine::{Connection, LimboError, Statement, StepResult};
 
 use super::SqliteVersionedDb;
-use super::db::Durability;
+use super::db::{Durability, Durable};
 use super::frames::{FrameWriter, TableFrame};
 use crate::memory::{Budget, Charge, Use};
 use crate::serve::Table;
@@ -239,8 +239,14 @@ impl Session {
 
     /// Ready once commit `ts` is durable; [`Refusal::UnknownOutcome`] once a flush failed, the
     /// commits it held neither durable nor undone.
-    pub(crate) fn poll_durable(&self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), Refusal>> {
-        self.durability.poll(ts, cx)
+    pub(crate) fn durable_through(&self, ts: u64) -> Durable<'_> {
+        self.durability.durable(ts)
+    }
+
+    /// Has the storage's flusher start making this session's commits durable now: an answer
+    /// waits on one.
+    pub(crate) fn kick_flusher(&self) {
+        self.durability.kick();
     }
 
     /// `sql` validated and compiled for the client to run by id: the id and its columns' names.
@@ -895,7 +901,7 @@ mod tests {
         .unwrap();
         assert_eq!(tables[0].affected, 1);
         let fence = session.fence(mark).expect("a commit's answer waits on it");
-        block_on(std::future::poll_fn(|cx| session.poll_durable(fence, cx))).unwrap();
+        block_on(session.durable_through(fence)).unwrap();
         assert!(session.durable() >= fence);
 
         let tables = block_on(session.write(

@@ -1390,11 +1390,14 @@ async fn read_crlf_line(
     }
 }
 
+/// `statements`' tables, their rows together held to the API's result bound (`RESULT_MAX`, as
+/// `crate::sql::row_bytes` counts them): past it, refused `TooLarge`.
 fn run_native_sql_tables(
     conn: &crate::sql::Connection<'_>,
     statements: Vec<Statement>,
 ) -> anyhow::Result<Vec<Table>> {
     let mut out = Vec::with_capacity(statements.len());
+    let mut answered = 0usize;
     for (idx, stmt) in statements.into_iter().enumerate() {
         let map_err = |e: crate::sql::Error| -> anyhow::Error {
             match e {
@@ -1409,6 +1412,10 @@ fn run_native_sql_tables(
         let mut prepared = conn.prepare(&stmt.sql).map_err(map_err)?;
         prepared
             .each(stmt.params, |vals| {
+                answered =
+                    answered.saturating_add(crate::sql::row_bytes(&vals).unwrap_or(usize::MAX));
+                amphora_api::bound("a SQL answer", answered, amphora_api::RESULT_MAX)
+                    .map_err(crate::sql::Error::Refusal)?;
                 rows.push(vals);
                 Ok(true)
             })
@@ -1458,6 +1465,14 @@ impl SqlEngine {
         }
     }
 
+    /// The first answer held on a commit's durability: the flush starts now, while the requests
+    /// behind it run, rather than once the connection waits on it.
+    fn first_held(&self) {
+        if let Self::Sqlite(Ok(session)) = self {
+            session.kick_flusher();
+        }
+    }
+
     /// The newest commit durable: every answer fenced on one at or below it may be sent.
     fn durable(&self) -> u64 {
         match self {
@@ -1469,9 +1484,7 @@ impl SqlEngine {
     /// Ready once commit `ts` is durable, or with the refusal its answers get instead.
     async fn durable_through(&self, ts: u64) -> Result<(), Refusal> {
         match self {
-            Self::Sqlite(Ok(session)) => {
-                std::future::poll_fn(|cx| session.poll_durable(ts, cx)).await
-            }
+            Self::Sqlite(Ok(session)) => session.durable_through(ts).await,
             Self::Records(_) | Self::Sqlite(Err(_)) => Ok(()),
         }
     }
@@ -1633,7 +1646,12 @@ async fn run_native_q_loop(
     refused_admission: Option<Refused>,
 ) -> anyhow::Result<()> {
     let mut agreed: Option<u32> = None;
-    let mut reader = FrameReader::new(amphora_api::REQUEST_MAX);
+    // A connection refused admission reads no more than the Hello it is refused in answer to.
+    let frame_max = match refused_admission {
+        Some(_) => hello_bound()?,
+        None => amphora_api::REQUEST_MAX,
+    };
+    let mut reader = FrameReader::new(frame_max, Arc::clone(&ctx.budget));
     let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
     let mut engine = SqlEngine::for_connection(ctx);
     let mut ended = false;
@@ -1644,9 +1662,24 @@ async fn run_native_q_loop(
     loop {
         let mut drained = false;
         while !writer.full() {
-            let range = match reader.next()? {
-                Next::Frame(range) => range,
-                Next::More => {
+            if ended {
+                drained = true;
+                break;
+            }
+            let range = match reader.next() {
+                Ok(Next::Frame(range)) => range,
+                Ok(Next::More) => {
+                    drained = true;
+                    break;
+                }
+                Err(refusal) => {
+                    // Nothing past a frame refused can be read: it is answered behind every
+                    // answer before it, and the connection ends once they have all left.
+                    let refusal = refused_admission.clone().map_or(refusal, Refusal::from);
+                    let at = writer.len();
+                    writer.push(&SqlAnswer::Refused(refusal))?;
+                    writer.answered(at, None);
+                    ended = true;
                     drained = true;
                     break;
                 }
@@ -1670,7 +1703,11 @@ async fn run_native_q_loop(
                 reader.payload(range),
             )
             .await?;
-            writer.answered(at, engine.fence(mark));
+            let fence = engine.fence(mark);
+            if fence.is_some() && writer.waiting_on().is_none() {
+                engine.first_held();
+            }
+            writer.answered(at, fence);
         }
         let ready = writer.ready(engine.durable());
         if ready > 0 {
@@ -1696,15 +1733,39 @@ async fn run_native_q_loop(
         if ended {
             return Ok(());
         }
-        let room = reader.room();
+        // Inside a frame the request deadline bounds each read, so a client can't hold a frame's
+        // buffer by sending it slowly; between frames a connection may idle.
+        let partial = reader.holds_partial();
+        let room = match reader.room() {
+            Ok(room) => room,
+            Err(refusal) => {
+                writer.push(&SqlAnswer::Refused(refusal))?;
+                return send(stream, ctx, writer.bytes()).await;
+            }
+        };
         let room_len = room.len();
-        let read = stream.read(room).await?;
+        let read = if partial {
+            with_deadline(ctx.deadline, stream.read(room))
+                .await
+                .ok_or_else(|| anyhow!("reading a request: past the request deadline"))??
+        } else {
+            stream.read(room).await?
+        };
         reader.filled(room_len, read);
         if read == 0 {
             ensure!(!reader.holds_partial(), "connection ended inside frame");
             ended = true;
         }
     }
+}
+
+/// The most bytes a `Hello` takes as a frame's payload: postcard's varints at their widest.
+fn hello_bound() -> anyhow::Result<usize> {
+    Ok(postcard::to_allocvec(&SqlRequest::Hello {
+        oldest: u32::MAX,
+        newest: u32::MAX,
+    })?
+    .len())
 }
 
 /// `bytes` written whole on `stream` within the request deadline: a client that stops reading its
@@ -1733,7 +1794,12 @@ async fn answer_frame(
         }
     };
     let (request, version) = match (request, *agreed) {
-        (SqlRequest::Hello { oldest, newest }, _) => {
+        (SqlRequest::Hello { .. }, Some(_)) => {
+            let refusal = amphora_api::invalid("SQL request", "Hello asked twice: versions agreed");
+            writer.push(&SqlAnswer::Refused(refusal))?;
+            return Ok(());
+        }
+        (SqlRequest::Hello { oldest, newest }, None) => {
             let both = newest.min(SQL_VERSION);
             if both < oldest.max(SQL_VERSION_MIN) {
                 let refusal = amphora_api::invalid(
@@ -1762,16 +1828,22 @@ async fn answer_frame(
     };
     match request {
         SqlRequest::Prepare { sql } => {
-            let answer = match engine.prepare(ctx, sql).await {
-                Ok((id, columns)) => SqlAnswer::Prepared { id, columns },
-                Err(refusal) => SqlAnswer::Refused(refusal),
+            let answer = match ctx.lifecycle.enter_in_flight() {
+                Err(refused) => SqlAnswer::Refused(Refusal::from(refused)),
+                Ok(_guard) => match engine.prepare(ctx, sql).await {
+                    Ok((id, columns)) => SqlAnswer::Prepared { id, columns },
+                    Err(refusal) => SqlAnswer::Refused(refusal),
+                },
             };
             writer.push(&answer)?;
         }
         SqlRequest::ClosePrepared { id } => {
-            let answer = match engine.close(id) {
-                Ok(()) => SqlAnswer::Closed,
-                Err(refusal) => SqlAnswer::Refused(refusal),
+            let answer = match ctx.lifecycle.enter_in_flight() {
+                Err(refused) => SqlAnswer::Refused(Refusal::from(refused)),
+                Ok(_guard) => match engine.close(id) {
+                    Ok(()) => SqlAnswer::Closed,
+                    Err(refusal) => SqlAnswer::Refused(refusal),
+                },
             };
             writer.push(&answer)?;
         }
@@ -3097,8 +3169,12 @@ impl LocalOwnerClient {
     }
 
     /// Sends a one-line control command (`status`, `reload`, `exec ...`, `count ...`) over a
-    /// dedicated `C` local connection.
-    pub fn ask_control(path: &Path, command_line: &str) -> anyhow::Result<String> {
+    /// dedicated `C` local connection, answered within `deadline`.
+    pub fn ask_control(
+        path: &Path,
+        command_line: &str,
+        deadline: Duration,
+    ) -> anyhow::Result<String> {
         ensure!(
             !command_line.contains(['\n', '\r']),
             "control request is one line"
@@ -3110,7 +3186,7 @@ impl LocalOwnerClient {
         let mut line = command_line.to_owned();
         line.push('\n');
         runtime
-            .block_on(async move {
+            .block_on(with_deadline(deadline, async move {
                 let stream = LocalStream::connect(&target)
                     .await
                     .map_err(|e| anyhow!("connecting to local owner {}: {e}", target.display()))?;
@@ -3133,8 +3209,9 @@ impl LocalOwnerClient {
                         .trim_start()
                         .to_owned(),
                 )
-            })
+            }))
             .map_err(|e| anyhow!("local control runtime error: {e}"))?
+            .unwrap_or_else(|| Err(anyhow!("the local owner answered past the deadline")))
     }
 
     fn request(&mut self, req: &SqlRequest) -> anyhow::Result<Vec<Table>> {
@@ -3231,6 +3308,12 @@ async fn read_local_answer(
                 }
             }
             SqlAnswer::Tables(mut answered) => {
+                ensure!(
+                    early.len() <= answered.len(),
+                    "rows for {} statements, answered {}",
+                    early.len(),
+                    answered.len()
+                );
                 for (table, mut ahead) in answered.iter_mut().zip(early) {
                     ahead.append(&mut table.rows);
                     table.rows = ahead;
@@ -4022,8 +4105,7 @@ impl Embedded {
                 };
                 let tables = answered.map_err(|e| anyhow!("{e:?}"))?;
                 if let Some(ts) = session.fence(mark) {
-                    block_on(std::future::poll_fn(|cx| session.poll_durable(ts, cx)))
-                        .map_err(|e| anyhow!("{e:?}"))?;
+                    block_on(session.durable_through(ts)).map_err(|e| anyhow!("{e:?}"))?;
                 }
                 Ok(tables)
             }
@@ -5309,7 +5391,8 @@ fn cli_status(rest: &[String]) -> anyhow::Result<String> {
         None
     };
     if let Some(sock_path) = sock {
-        let answer = LocalOwnerClient::ask_control(&sock_path, "status")?;
+        let deadline = ServerSpec::local(target_path.to_path_buf()).deadline;
+        let answer = LocalOwnerClient::ask_control(&sock_path, "status", deadline)?;
         return Ok(format!("{answer}\n"));
     }
     if target_path.is_file() {
