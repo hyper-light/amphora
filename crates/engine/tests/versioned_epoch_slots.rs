@@ -391,6 +391,12 @@ fn s1_1_1_steam_open_starts_never_prunes_a_version_a_pinned_snapshot_reads() {
             let (workers, visible, store, start) = (&workers, &visible, &store, &start);
             let (readers_done, reads_checked) = (&readers_done, &reads_checked);
             scope.spawn(move || {
+                struct DoneOnDrop<'a>(&'a AtomicUsize);
+                impl Drop for DoneOnDrop<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
                 let check = |snap: u64| {
                     for key in 0..KEY_COUNT {
                         let want = newest_at(key, snap);
@@ -404,6 +410,7 @@ fn s1_1_1_steam_open_starts_never_prunes_a_version_a_pinned_snapshot_reads() {
                 };
                 let mut lease = workers.acquire().unwrap();
                 start.wait();
+                let _done = DoneOnDrop(readers_done);
                 for step in 0..PINS_PER_READER {
                     match (r + step) % 3 {
                         0 => {
@@ -428,7 +435,6 @@ fn s1_1_1_steam_open_starts_never_prunes_a_version_a_pinned_snapshot_reads() {
                         }
                     }
                 }
-                readers_done.fetch_add(1, Ordering::AcqRel);
             });
         }
     });
@@ -1687,4 +1693,54 @@ fn w3_seams_retire_completed_advancing_protects_active_guards_and_dekker_pin_pre
     let _ = aba_table.reclaim(wm.min_active_epoch);
     assert_eq!(aba_table.active_slabs(), 0);
     assert_eq!(aba_table.retired_slabs(), 0);
+}
+
+/// AC-T1.3.6 (rev6-v2 Blocker 3): as many threads as a `WorkerTable` has slots, each holding at
+/// most one lease at a time, churn `acquire` leases, then `pin_txn_snapshot` leases. At every
+/// instant at least one slot is free to the thread asking, so expect zero `Busy`; with every slot
+/// held by another lease, expect `Busy`.
+#[test]
+fn rev6_exact_capacity_churn_never_refuses_a_free_slot() {
+    const CAP: usize = 4;
+    const ITERS: usize = 200_000;
+    let workers = WorkerTable::new(CAP).unwrap();
+    let visible = AtomicU64::new(1);
+    for pin_txn in [false, true] {
+        let busy = AtomicUsize::new(0);
+        let start = Barrier::new(CAP);
+        thread::scope(|scope| {
+            for _ in 0..CAP {
+                let (workers, visible, busy, start) = (&workers, &visible, &busy, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..ITERS {
+                        let got = if pin_txn {
+                            workers
+                                .pin_txn_snapshot(visible)
+                                .map(|(slot, _)| workers.release_txn_slot(slot))
+                        } else {
+                            workers.acquire().map(drop)
+                        };
+                        match got {
+                            Ok(()) => {}
+                            Err(LimboError::Busy) => {
+                                busy.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => panic!("unexpected error: {e:?}"),
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            busy.load(Ordering::Relaxed),
+            0,
+            "a free slot was refused (pin_txn={pin_txn})"
+        );
+    }
+
+    let held: Vec<_> = (0..CAP).map(|_| workers.acquire().unwrap()).collect();
+    assert!(matches!(workers.acquire(), Err(LimboError::Busy)));
+    drop(held);
+    assert!(workers.acquire().is_ok());
 }

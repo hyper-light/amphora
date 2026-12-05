@@ -17,7 +17,7 @@ use amphora_engine::storage::versioned::memory::{
 };
 use amphora_engine::storage::versioned::pool::Pool;
 use amphora_engine::storage::versioned::version::{
-    hot_key_hash, Budget as VersionBudget, Clock, TxnScratch, Validation, Versioned,
+    hot_key_hash, Budget as VersionBudget, Clock, Txn, TxnScratch, Validation, Versioned,
 };
 use amphora_engine::{
     BudgetFull, ConnectOpts, Database, LimboError, MemoryIO, Result, SqliteDialect, IO,
@@ -2086,4 +2086,109 @@ fn p2_scratch_contracts_read_set_capacity_after_small_transactions() {
         0,
         "TxnScratch held {freed} B of heap but its drop released only {released} B of charge"
     );
+}
+
+/// CLAUDE.md rule 2 (v2-ring-pool-gate Blocker 3): both cold (first-ever on thread) and warm
+/// exclusive sections on `Clock::at_publish` must perform zero heap allocations and retain zero
+/// uncharged TLS bytes, even under a zero-byte `Capped` memory source.
+#[test]
+fn p2_clock_at_publish_allocates_and_retains_zero_heap_cold_and_warm() {
+    let source = Arc::new(Capped::new(0));
+    let clock = Clock::within(VersionBudget::shared(source.clone()));
+    let cold_allocs = allocations_in(|| {
+        let _ = clock.at_publish(|ts| ts);
+    });
+    let warm_allocs = allocations_in(|| {
+        let _ = clock.at_publish(|ts| ts);
+    });
+    assert_eq!(
+        cold_allocs, 0,
+        "first exclusive Clock::at_publish section must allocate 0 bytes on heap"
+    );
+    assert_eq!(
+        warm_allocs, 0,
+        "warm exclusive Clock::at_publish section must allocate 0 bytes on heap"
+    );
+    assert_eq!(source.held(), 0);
+}
+
+/// Slabs `Clock`'s status ring holds on this host, as `version.rs`'s `status_max_slabs` sizes it.
+fn status_max_slabs_host() -> usize {
+    let profile = amphora_engine::storage::MachineProfile::current().ok();
+    let cores = profile.as_ref().map_or_else(
+        || std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+        |p| p.cores,
+    );
+    let page = 4096;
+    let l2_pages = profile
+        .as_ref()
+        .and_then(|p| p.l2_bytes)
+        .map_or(0, |l2| l2.get() / page);
+    l2_pages
+        .max(cores * 32)
+        .min(page)
+        .next_power_of_two()
+        .max(page / 128)
+}
+
+/// Holds an open transaction on every status slab, so `clock`'s next `begin` takes its overflow
+/// map.
+fn pin_status_slabs(clock: &Clock) -> Vec<Txn> {
+    (0..status_max_slabs_host())
+        .map(|_| {
+            let pin = clock.begin().unwrap();
+            drop(
+                clock
+                    .begin_with_scratch(TxnScratch::new(clock.budget()))
+                    .unwrap(),
+            );
+            pin
+        })
+        .collect()
+}
+
+/// CLAUDE.md rule 2 and 3 (`AC-T1.2.1`, p0-w4-rev6 Blocker 2): with every status slab pinned under
+/// a zero-byte budget, begin one more transaction; expect the overflow map's typed refusal and
+/// nothing held from the source, never an uncharged allocation.
+#[test]
+fn p2_overflow_states_refuse_a_transaction_the_budget_cannot_hold() {
+    let source = Arc::new(Capped::new(0));
+    let clock = Clock::within(VersionBudget::shared(source.clone()));
+    let pins = pin_status_slabs(&clock);
+    let refused = clock.begin().err();
+    assert!(
+        matches!(refused, Some(LimboError::MemoryBudget(_))),
+        "an overflow transaction under a zero-byte budget must be refused with MemoryBudget, got {refused:?}"
+    );
+    assert_eq!(source.held(), 0);
+    drop(pins);
+    drop(clock);
+    assert_eq!(source.held(), 0);
+}
+
+/// CLAUDE.md rule 2 and the CLRS §17.4 contraction (`AC-T1.2.1`, p0-w4-rev6 Blocker 2): open 512
+/// overflow transactions, then end them; expect the budget charged while they are open and back
+/// to exactly what it held before once they end, and to nothing once the clock drops.
+#[test]
+fn p2_overflow_states_charge_open_transactions_and_give_it_all_back() {
+    let source = Arc::new(Capped::new(64 << 20));
+    let clock = Clock::within(VersionBudget::shared(source.clone()));
+    let pins = pin_status_slabs(&clock);
+    let used = || clock.budget().credit_budget().live_used();
+    let before = used();
+    let open: Vec<Txn> = (0..512).map(|_| clock.begin().unwrap()).collect();
+    let during = used();
+    assert!(
+        during >= before + 512 * 16,
+        "512 open overflow transactions must charge at least their 16-byte entries: {before} B before, {during} B open"
+    );
+    drop(open);
+    assert_eq!(
+        used(),
+        before,
+        "ended overflow transactions must give back every byte they charged"
+    );
+    drop(pins);
+    drop(clock);
+    assert_eq!(source.held(), 0);
 }

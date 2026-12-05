@@ -325,10 +325,20 @@ impl EvictionShard {
     }
 }
 
-/// Largest power-of-two shard count `<= max_shards` keeping at least one hardware slab segment of
-/// frames per shard (`no-shared-writes`, `no-picked-constants`).
-fn eviction_shard_count(frames: usize, slab_align: usize, max_shards: usize) -> usize {
-    let min_frames_per_shard = slab_align.checked_div(PAGE_SIZE).unwrap_or(1).max(1);
+/// One shard ring's eviction decision ([`Pool::evict_from_shard`]).
+enum ShardEviction<'a> {
+    /// A clean frame claimed under its exclusive latch (`None` if the claim was lost).
+    Clean(Option<Latched<'a>>),
+    /// The shard-local index of a dirty frame that must go to the spill file before it is taken.
+    Dirty(u32),
+    /// Nothing resident, or every frame pinned.
+    None,
+}
+
+/// Largest power-of-two shard count `<= max_shards` keeping at least `min_shard_bytes` of frames
+/// per shard (`no-shared-writes`, `no-picked-constants`).
+fn eviction_shard_count(frames: usize, min_shard_bytes: usize, max_shards: usize) -> usize {
+    let min_frames_per_shard = min_shard_bytes.checked_div(PAGE_SIZE).unwrap_or(1).max(1);
     let raw = frames
         .checked_div(min_frames_per_shard)
         .unwrap_or(1)
@@ -341,6 +351,31 @@ fn eviction_shard_count(frames: usize, slab_align: usize, max_shards: usize) -> 
 
 /// Cache-line-isolated copy-on-update snapshot shard for [`Pool::kept`].
 type KeptShard = CachePadded<Mutex<HashMap<u64, Box<[u8]>>>>;
+
+/// Derives eviction shard count from `frames` and hardware topology: shards only when the machine
+/// reports a cache size (`l2_bytes` or `l1d_bytes`) or a large-page slab (`> os_page_bytes`) that
+/// establishes a minimum per-shard working set; otherwise keeps one global SIEVE ring so tiny
+/// pools are never fragmented into 1-frame shards (`no-picked-constants`).
+fn eviction_shard_count_for_profile(
+    frames: usize,
+    profile: Option<MachineProfile>,
+    effective_align: usize,
+    max_shards: usize,
+) -> usize {
+    let min_shard_bytes = profile.and_then(|p| {
+        if let Some(cache) = p.l2_bytes.or(p.l1d_bytes) {
+            Some(cache.get().max(effective_align))
+        } else if p.large_page_bytes.is_some() && effective_align > p.os_page_bytes {
+            Some(effective_align)
+        } else {
+            None
+        }
+    });
+    match min_shard_bytes {
+        Some(bytes) => eviction_shard_count(frames, bytes, max_shards),
+        None => 1,
+    }
+}
 
 /// The frames, the slots, and the next page number to hand out.
 pub struct Pool {
@@ -1122,23 +1157,36 @@ impl Pool {
             .collect();
         // A machine whose profile can't be read aligns slabs to the page: the alignment every
         // frame needs whatever the machine, so the pool still works, without its huge-page slabs.
-        let slab_align = MachineProfile::current()
-            .map(|profile| profile.slab_align_bytes())
-            .unwrap_or(PAGE_SIZE);
-        let effective_align = match &source {
-            Some(src) => {
-                let room_bytes = src.room().unwrap_or(u64::MAX);
-                let room_usize = usize::try_from(room_bytes).unwrap_or(usize::MAX);
-                slab_align.min(room_usize).max(PAGE_SIZE)
-            }
-            None => slab_align,
+        let profile = MachineProfile::current().ok();
+        let slab_align = profile.map_or(PAGE_SIZE, |profile| profile.slab_align_bytes());
+        let (effective_align, shard_frames) = match &source {
+            Some(src) => match src.room() {
+                Ok(room_bytes) => {
+                    let room_usize = usize::try_from(room_bytes).unwrap_or(usize::MAX);
+                    let align = slab_align.min(room_usize).max(PAGE_SIZE);
+                    let frame_bytes = state_bytes().saturating_add(page_bytes()).max(1);
+                    let approx_frames =
+                        usize::try_from(room_bytes.checked_div(frame_bytes).unwrap_or(1))
+                            .unwrap_or(usize::MAX)
+                            .clamp(1, frames);
+                    (align, approx_frames)
+                }
+                Err(_) => (slab_align, 1),
+            },
+            None => (slab_align, frames),
         };
         let slab_cap = u32::try_from(frames).unwrap_or(u32::MAX);
         let stripes = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
             .next_power_of_two();
+        // A thread evicts from its own shard first ([`Pool::evict_ring`]), so a shard must hold a
+        // working set worth sweeping: at least the reported L2 (else L1d) cache size (or a
+        // large-page slab when cache sizes are absent), and never less than `effective_align`.
+        // Pools under two such shards, or on machines reporting neither cache sizes nor large
+        // pages, keep one global ring.
+        let shard_count =
+            eviction_shard_count_for_profile(shard_frames, profile, effective_align, stripes);
         let pool_shards = contention_shard_count();
-        let shard_count = eviction_shard_count(frames, effective_align, pool_shards);
         let eviction_shards: Box<[EvictionShard]> = (0..shard_count)
             .map(|_| EvictionShard::new(EvictionPolicy::Sieve))
             .collect();
@@ -2691,55 +2739,93 @@ impl Pool {
         } else {
             thread_stripe_index(shard_count)
         };
+        // Each shard's ring names a dirty victim only when it holds no clean one, so every shard
+        // is asked for a clean frame before any dirty one goes to the spill file, as one ring
+        // over every frame would; the first dirty frame named is the one spilled.
+        let mut first_kick: Option<(usize, u32)> = None;
+        for off in 0..shard_count {
+            let shard_idx = start_shard.wrapping_add(off) & self.eviction_mask;
+            match self.evict_from_shard(shard_idx)? {
+                ShardEviction::Clean(picked) => return Ok(picked),
+                ShardEviction::Dirty(kicked) => {
+                    first_kick.get_or_insert((shard_idx, kicked));
+                }
+                ShardEviction::None => {}
+            }
+        }
+        let Some((kick_shard, kicked)) = first_kick else {
+            return Ok(None);
+        };
+        if let Some(spilled) = self.spill_kicked(kick_shard, kicked)? {
+            return Ok(Some(spilled));
+        }
         let max_kicks = self.frames_made().max(1);
         for off in 0..shard_count {
             let shard_idx = start_shard.wrapping_add(off) & self.eviction_mask;
-            let Some(shard) = self.eviction_shards.get(shard_idx) else {
-                continue;
-            };
             for _ in 0..max_kicks {
-                let kicked = {
-                    let mut ring = shard.ring.lock();
-                    if ring.resident() == 0 {
-                        break;
-                    }
-                    shard.locks.fetch_add(1, Ordering::Relaxed);
-                    let mut view = PoolFrameView::new(self, ring.frame_count(), shard_idx);
-                    match ring.evict_with(&mut view) {
-                        Ok(EvictDecision::Evict { .. }) => {
-                            let picked = view.claimed.take();
-                            drop(ring);
-                            return Ok(picked);
+                match self.evict_from_shard(shard_idx)? {
+                    ShardEviction::Clean(picked) => return Ok(picked),
+                    ShardEviction::Dirty(kicked) => {
+                        if let Some(spilled) = self.spill_kicked(shard_idx, kicked)? {
+                            return Ok(Some(spilled));
                         }
-                        Ok(EvictDecision::KickDirtyWriteback { frame_idx }) => frame_idx,
-                        Err(LimboError::Busy) => break,
-                        Err(err) => return Err(err),
                     }
-                };
-                let i = usize::try_from(kicked)
-                    .ok()
-                    .and_then(|l| l.checked_shl(self.eviction_shift))
-                    .and_then(|g| g.checked_add(shard_idx))
-                    .ok_or(LimboError::IntegerOverflow)?;
-                let Some(fr) = self.frame_loaded(i) else {
-                    continue;
-                };
-                let Some(g) = fr.page.try_write() else {
-                    continue;
-                };
-                if g.is_none() || fr.tag.load(Ordering::Acquire) == 0 {
-                    continue;
+                    ShardEviction::None => break,
                 }
-                self.spill_frame(fr, &g)?;
-                {
-                    let mut ring = shard.ring.lock();
-                    shard.locks.fetch_add(1, Ordering::Relaxed);
-                    let _ = ring.remove_kicked(kicked)?;
-                }
-                return Ok(Some((i, g)));
             }
         }
         Ok(None)
+    }
+
+    /// One `EvictionRing` decision in shard `shard_idx`.
+    fn evict_from_shard(&self, shard_idx: usize) -> Result<ShardEviction<'_>> {
+        let Some(shard) = self.eviction_shards.get(shard_idx) else {
+            return Ok(ShardEviction::None);
+        };
+        let mut ring = shard.ring.lock();
+        if ring.resident() == 0 {
+            return Ok(ShardEviction::None);
+        }
+        shard.locks.fetch_add(1, Ordering::Relaxed);
+        let mut view = PoolFrameView::new(self, ring.frame_count(), shard_idx);
+        match ring.evict_with(&mut view) {
+            Ok(EvictDecision::Evict { .. }) => Ok(ShardEviction::Clean(view.claimed.take())),
+            Ok(EvictDecision::KickDirtyWriteback { frame_idx }) => {
+                Ok(ShardEviction::Dirty(frame_idx))
+            }
+            Err(LimboError::Busy) => Ok(ShardEviction::None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Spills shard `shard_idx`'s kicked dirty frame `kicked` and takes it, under its exclusive
+    /// latch; `None` when it can no longer be had (latched, emptied or released meanwhile).
+    fn spill_kicked(&self, shard_idx: usize, kicked: u32) -> Result<Option<Latched<'_>>> {
+        let shard = self
+            .eviction_shards
+            .get(shard_idx)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let i = usize::try_from(kicked)
+            .ok()
+            .and_then(|l| l.checked_shl(self.eviction_shift))
+            .and_then(|g| g.checked_add(shard_idx))
+            .ok_or(LimboError::IntegerOverflow)?;
+        let Some(fr) = self.frame_loaded(i) else {
+            return Ok(None);
+        };
+        let Some(g) = fr.page.try_write() else {
+            return Ok(None);
+        };
+        if g.is_none() || fr.tag.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        self.spill_frame(fr, &g)?;
+        {
+            let mut ring = shard.ring.lock();
+            shard.locks.fetch_add(1, Ordering::Relaxed);
+            let _ = ring.remove_kicked(kicked)?;
+        }
+        Ok(Some((i, g)))
     }
 
     /// A frame to load into, under its exclusive latch, plus whether it has already been unlinked
@@ -4850,5 +4936,117 @@ mod tests {
             u64::from_le_bytes(read_back[16..24].try_into().unwrap()),
             0xdead_beef_cafe_babeu64
         );
+    }
+
+    /// `AC-NS.2.1`. Do: size eviction shards for pools of 8 frames up to a million at a 4 MiB
+    /// per-shard minimum (1,024 frames), then open an 8-frame pool, fill it with pages 1 to 8,
+    /// read 2 to 8 again and read page 9. Expect: 1 shard below 2,048 frames, 2 at 2,048, all 32
+    /// at a million; the 8-frame pool keeps one ring, so page 9 takes page 1's frame, the one page
+    /// not read since it came in, whichever thread reads.
+    #[test]
+    fn small_pools_keep_one_eviction_ring_and_large_pools_shard_per_l2() {
+        let four_mib = 4 << 20;
+        assert_eq!(eviction_shard_count(8, four_mib, 32), 1);
+        assert_eq!(eviction_shard_count(2_047, four_mib, 32), 1);
+        assert_eq!(eviction_shard_count(2_048, four_mib, 32), 2);
+        assert_eq!(eviction_shard_count(1 << 20, four_mib, 32), 32);
+        assert_eq!(eviction_shard_count(1 << 20, four_mib, 1), 1);
+
+        let pool = Pool::backed(8, data_disk(9), 9).unwrap();
+        pool.set_read_ahead(false);
+        assert_eq!(pool.eviction_shards.len(), 1);
+        for p in 1..=8 {
+            let _ = pool.read(p).unwrap();
+        }
+        for p in 2..=8 {
+            let _ = pool.read(p).unwrap();
+        }
+        let _ = pool.read(9).unwrap();
+        assert_eq!(pool.version(1).unwrap(), u64::MAX);
+        for p in 2..=9 {
+            assert_ne!(pool.version(p).unwrap(), u64::MAX, "page {p}");
+        }
+    }
+
+    /// `AC-NS.2.1` (v2-ring-pool-gate Blockers 4 & 5). Do: size shards for an 8-frame
+    /// `Room::Shared` pool and for synthetic `MachineProfile`s missing `l2_bytes`/`l1d_bytes`
+    /// (with and without `large_page_bytes`). Expect: an 8-frame `Room::Shared` pool keeps one
+    /// global ring and evicts cold page 1 regardless of thread; missing cache info without large
+    /// pages defaults to 1 shard (never fragmenting tiny pools), while large-page slabs and
+    /// cache-reported profiles still shard large pools cleanly.
+    #[test]
+    fn shared_small_pool_and_missing_cache_profile_keep_one_eviction_ring() {
+        use crate::storage::machine_profile::DurabilityKind;
+        use std::num::NonZeroUsize;
+
+        // Missing profile or missing cache sizes with no large-page floor keep one global ring.
+        assert_eq!(eviction_shard_count_for_profile(8, None, PAGE_SIZE, 32), 1);
+        assert_eq!(
+            eviction_shard_count_for_profile(1 << 20, None, PAGE_SIZE, 32),
+            1
+        );
+        let no_cache = MachineProfile {
+            cores: 16,
+            os_page_bytes: 16_384,
+            memory_limit_bytes: 64 << 30,
+            l1d_bytes: None,
+            l2_bytes: None,
+            large_page_bytes: None,
+            durability_kind: DurabilityKind::MacOsFullFsync,
+        };
+        assert_eq!(
+            eviction_shard_count_for_profile(8, Some(no_cache), 16_384, 32),
+            1
+        );
+        assert_eq!(
+            eviction_shard_count_for_profile(1 << 20, Some(no_cache), 16_384, 32),
+            1
+        );
+
+        // Large-page floor (`effective_align > os_page_bytes`) still keeps small pools at 1 and
+        // shards large pools.
+        let with_large = MachineProfile {
+            large_page_bytes: NonZeroUsize::new(2 << 20),
+            ..no_cache
+        };
+        assert_eq!(
+            eviction_shard_count_for_profile(8, Some(with_large), 2 << 20, 32),
+            1
+        );
+        assert_eq!(
+            eviction_shard_count_for_profile(1 << 20, Some(with_large), 2 << 20, 32),
+            32
+        );
+
+        // `Room::Shared` sized for 8 resident frames derives its shard frame budget from
+        // `src.room()` instead of `SLOT_FRAMES`, keeping 1 global SIEVE ring.
+        let probe_src = Arc::new(super::super::memory::Capped::new(1 << 20));
+        let probe = Pool::backed_in(Room::Shared(probe_src.clone()), data_disk(9), 9).unwrap();
+        probe.set_read_ahead(false);
+        let pins: Vec<_> = (1..=8).map(|p| probe.read(p).unwrap()).collect();
+        let exact_8_bytes = probe_src.held();
+        drop(pins);
+        drop(probe);
+
+        let shared_src = Arc::new(super::super::memory::Capped::new(exact_8_bytes));
+        let shared = Pool::backed_in(Room::Shared(shared_src), data_disk(9), 9).unwrap();
+        shared.set_read_ahead(false);
+        assert_eq!(shared.eviction_shards.len(), 1);
+        {
+            let mut held = Vec::with_capacity(8);
+            for p in 2..=8 {
+                held.push(shared.read(p).unwrap());
+            }
+            held.push(shared.read(1).unwrap());
+            assert_eq!(held.len(), 8);
+        }
+        for p in 2..=8 {
+            let _ = shared.read(p).unwrap();
+        }
+        let _ = shared.read(9).unwrap();
+        assert_eq!(shared.version(1).unwrap(), u64::MAX);
+        for p in 2..=9 {
+            assert_ne!(shared.version(p).unwrap(), u64::MAX, "shared page {p}");
+        }
     }
 }

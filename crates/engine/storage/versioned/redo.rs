@@ -1157,6 +1157,13 @@ impl StripePending {
         }
     }
 
+    /// Whether turn `turn` holds a record at or below `ceiling` (`first_ts` is its oldest).
+    fn holds_through(&self, turn: usize, ceiling: u64) -> bool {
+        self.turns
+            .get(turn)
+            .is_some_and(|tb| !tb.index.is_empty() && tb.first_ts <= ceiling)
+    }
+
     fn earliest_undurable(&mut self, lane_durable: u64) -> u64 {
         let mut earliest = u64::MAX;
         for t in 0..2 {
@@ -1221,11 +1228,6 @@ struct InFlightSlot(AtomicU64);
 
 /// Number of fixed cache-line-padded in-flight slots, matching `CommitCombiner`'s 64-bit mask.
 const IN_FLIGHT_SLOTS: usize = u64::BITS as usize;
-
-/// Per-stripe byte batch threshold before folding stripe-local logged bytes into `Redo::logged`
-/// (`16 * PAGE_SIZE` = 64 KiB, keeping `Redo::logged_fast()` cache-line writes infrequent while
-/// exact [`Redo::logged`] sums all stripes' unreported bytes).
-const LOGGED_FOLD_BYTES: u64 = (PAGE_SIZE as u64).saturating_mul(16);
 
 /// What the log's flushes have done: their count and the records they carried. Records over
 /// flushes is the group size, which no constant sets: each flush carries what arrived while the
@@ -2176,18 +2178,24 @@ impl Adaptive {
     }
 }
 
-/// Oldest non-empty pending turn on a lane (`other` switched-from turn first, then active `turn`).
-fn oldest_non_empty_turn(lane: &Lane, current_turn: usize) -> Option<usize> {
+/// The turn a flush through `ceiling` drains next on a lane, `None` when neither holds a record:
+/// the switched-from turn while it holds one at or below `ceiling`, else the active turn. A
+/// switched-from turn holding only later records (a checkpoint refused after its switch) is
+/// passed over, so a seal pass ends on the active turn instead of draining nothing forever.
+fn turn_to_flush(lane: &Lane, current_turn: usize, ceiling: u64) -> Option<usize> {
     let other = 1usize.saturating_sub(current_turn);
-    [other, current_turn].into_iter().find(|&t| {
-        lane.stripes.iter().any(|s| {
-            s.buckets.iter().any(|b| {
-                b.has_pending
-                    .get(t)
-                    .is_some_and(|f| f.load(Ordering::Acquire))
-            })
-        })
-    })
+    let flagged = |b: &ParityBucket, t: usize| {
+        b.has_pending
+            .get(t)
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    };
+    let buckets = || lane.stripes.iter().flat_map(|s| s.buckets.iter());
+    if !buckets().any(|b| flagged(b, other) || flagged(b, current_turn)) {
+        return None;
+    }
+    let other_due =
+        buckets().any(|b| flagged(b, other) && b.pending.lock().holds_through(other, ceiling));
+    Some(if other_due { other } else { current_turn })
 }
 
 /// Per-lane on-disk offsets and reusable flush/merge buffers.
@@ -2200,6 +2208,9 @@ struct LaneEnds {
     /// Pool of pre-allocated empty [`StripeTurn`] buffers swapped back into stripes on drain so
     /// parallel stripe appends stay zero-reallocation after warmup.
     reusable_stripes: Vec<StripeTurn>,
+    /// Highest `Op::EpochSeal` timestamp this lane has written: a seal at or below it is already on
+    /// disk, so a second flush carrying the same reservation writes nothing more for it.
+    sealed_through: u64,
 }
 
 /// A 128-byte-aligned redo lane with cache-line-sharded append stripes (preventing false sharing
@@ -2458,6 +2469,10 @@ pub struct Redo {
     /// a checkpoint last cut the turn ([`Redo::cut`]), with what they held as the log was
     /// recovered ([`Redo::logged`]).
     logged: [CachePadded<AtomicU64>; 2],
+    /// Bucket-local logged bytes each stripe parity bucket holds back before folding them into
+    /// `logged`: the checkpoint threshold split across every bucket ([`Redo::bound_logged_lag`]), so
+    /// [`Redo::logged_fast`] trails the exact count by at most one threshold.
+    fold_bytes: CachePadded<AtomicU64>,
     /// A flush failed, of the log or a checkpoint: what it held may be lost, so nothing more is
     /// logged or made durable (as the store's flusher, store.md decision 9).
     failed: CachePadded<AtomicBool>,
@@ -2534,6 +2549,7 @@ impl Redo {
                             scratch: Vec::new(),
                             merge_entries: Vec::new(),
                             reusable_stripes: Vec::with_capacity(stripe_count),
+                            sealed_through: 0,
                         }),
                         durable: AtomicU64::new(redo_durable),
                     }
@@ -2550,6 +2566,7 @@ impl Redo {
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
             logged: logged.map(|v| CachePadded(AtomicU64::new(v))),
+            fold_bytes: CachePadded(AtomicU64::new(1)),
             failed: CachePadded(AtomicBool::new(false)),
             in_flight,
             in_flight_overflow: parking_lot::Mutex::new(SmallVec::new()),
@@ -2990,7 +3007,7 @@ impl Redo {
             }
             if let Some(unrep) = bucket.unreported_logged.get(turn) {
                 let next = unrep.load(Ordering::Relaxed).saturating_add(n);
-                if next >= LOGGED_FOLD_BYTES {
+                if next >= self.fold_bytes.load(Ordering::Relaxed) {
                     unrep.store(0, Ordering::Release);
                     next
                 } else {
@@ -3336,11 +3353,32 @@ impl Redo {
             }
             let mut ends = lane.ends.lock();
             self.usable()?;
+            if pending_seal.is_some_and(|(_, seal_ts)| seal_ts <= ends.sealed_through) {
+                pending_seal = None;
+            }
             if pending_seal.is_none() && self.is_clean_for(lane, ts) {
                 return Ok(());
             }
             let current_turn = self.turn.load(Ordering::Acquire);
-            let Some(t) = oldest_non_empty_turn(lane, current_turn) else {
+            // Advance the in-flight fence to cover commits already published up to `batch_ceiling`,
+            // then strictly cap drained records at `safe_ceiling = batch_ceiling` so commits
+            // published concurrently while scanning stripes (`ts > batch_ceiling`) are NEVER
+            // written ahead of a peer commit still in flight (`T-T1.3.1`).
+            let batch_ceiling = if let Some((_, seal_ts)) = pending_seal {
+                self.appended.fetch_max(seal_ts, Ordering::AcqRel);
+                seal_ts
+            } else {
+                let published = self.appended.fetch_max(ts, Ordering::AcqRel).max(ts);
+                // Lane 0 carries the `Op::EpochSeal` fences, so a plain flush there stops at its
+                // own target: a seal reserved below later commits must reach disk before them.
+                // A strict-cap caller stops at its own target on every lane.
+                if i == 0 || strict_cap {
+                    ts
+                } else {
+                    published
+                }
+            };
+            let Some(t) = turn_to_flush(lane, current_turn, batch_ceiling) else {
                 if let Some((from_ts, seal_ts)) = pending_seal.take() {
                     let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
                     let end = ends.offsets.get(current_turn).copied().unwrap_or(0);
@@ -3367,6 +3405,7 @@ impl Redo {
                     if let Some(e) = ends.offsets.get_mut(current_turn) {
                         *e = next_end;
                     }
+                    ends.sealed_through = ends.sealed_through.max(seal_ts);
                     if let Some(logged) = self.logged.get(current_turn) {
                         logged.fetch_add(n, Ordering::AcqRel);
                     }
@@ -3400,19 +3439,6 @@ impl Redo {
                 None
             };
 
-            // Advance the in-flight fence to cover commits already published up to `batch_ceiling`,
-            // then strictly cap drained records at `safe_ceiling = batch_ceiling` so commits
-            // published concurrently while scanning stripes (`ts > batch_ceiling`) are NEVER
-            // written ahead of a peer commit still in flight (`T-T1.3.1`).
-            let batch_ceiling = if let Some((_, seal_ts)) = pending_seal {
-                self.appended.fetch_max(seal_ts, Ordering::AcqRel);
-                seal_ts
-            } else if strict_cap {
-                self.appended.fetch_max(ts, Ordering::AcqRel);
-                ts
-            } else {
-                self.appended.fetch_max(ts, Ordering::AcqRel).max(ts)
-            };
             if let Err(e) = self.wait_in_flight_through(batch_ceiling) {
                 drop(ends);
                 drop(ticket);
@@ -3421,7 +3447,9 @@ impl Redo {
             let safe_ceiling = batch_ceiling;
             let other_t = 1usize.saturating_sub(t);
             let mut drained: SmallVec<[StripeTurn; 64]> = SmallVec::new();
-            let mut other_has_records = false;
+            // A record at or below the ceiling left in the other turn: nothing past it is durable
+            // after this pass, and no seal goes ahead of it.
+            let mut other_below_ceiling = false;
             let mut records = 0u64;
             let mut drained_last = 0u64;
             let mut total_bytes = 0usize;
@@ -3437,18 +3465,25 @@ impl Redo {
                     let Some(bucket) = stripe.buckets.get(parity) else {
                         continue;
                     };
-                    let has_other = bucket
-                        .has_pending
-                        .get(other_t)
-                        .is_some_and(|f| f.load(Ordering::Acquire));
-                    if has_other {
-                        other_has_records = true;
+                    // Every record a bucket holds, in either turn, is at or past its
+                    // `dirty_since_ts`: past the ceiling, it holds nothing this pass drains or
+                    // must keep ahead of a seal.
+                    if bucket.dirty_since_ts.load(Ordering::Acquire) > safe_ceiling {
+                        continue;
                     }
                     let has_t = bucket
                         .has_pending
                         .get(t)
                         .is_some_and(|f| f.load(Ordering::Acquire));
-                    if !has_t || bucket.dirty_since_ts.load(Ordering::Acquire) > safe_ceiling {
+                    let has_other = bucket
+                        .has_pending
+                        .get(other_t)
+                        .is_some_and(|f| f.load(Ordering::Acquire));
+                    if !has_t {
+                        if has_other && !other_below_ceiling {
+                            other_below_ceiling =
+                                bucket.pending.lock().holds_through(other_t, safe_ceiling);
+                        }
                         continue;
                     }
                     let mut spare = ends.reusable_stripes.pop().unwrap_or_else(StripeTurn::new);
@@ -3477,12 +3512,17 @@ impl Redo {
                             .turns
                             .get(other_t)
                             .filter(|ot| !ot.index.is_empty())
-                            .map_or(u64::MAX, |ot| {
-                                other_has_records = true;
-                                ot.first_ts
-                            });
-                        let next_dirty = rem_t_first.min(other_first);
-                        bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
+                            .map_or(u64::MAX, |ot| ot.first_ts);
+                        other_below_ceiling |= other_first <= safe_ceiling;
+                        // Records just drained stay un-durable until the write returns, so a drain
+                        // never raises `dirty_since_ts` past them: `durable()` and `is_clean_for`
+                        // read it, and the post-write pass below lifts it once the bytes are on
+                        // disk.
+                        if !took {
+                            bucket
+                                .dirty_since_ts
+                                .store(rem_t_first.min(other_first), Ordering::Release);
+                        }
                         took
                     };
                     if taken_any {
@@ -3502,14 +3542,14 @@ impl Redo {
                 }
             }
 
-            let mut through_t = if other_has_records {
+            let mut through_t = if other_below_ceiling {
                 drained_last.min(safe_ceiling)
             } else {
                 batch_ceiling.max(drained_last).min(safe_ceiling)
             };
 
             let mut seal_to_append: Option<(u64, u64)> = None;
-            if !other_has_records && t == current_turn {
+            if !other_below_ceiling && t == current_turn {
                 if let Some((from_ts, seal_ts)) = pending_seal.take() {
                     seal_to_append = Some((from_ts, seal_ts));
                     through_t = through_t.max(seal_ts);
@@ -3564,6 +3604,9 @@ impl Redo {
                     }
                     if let Some(e) = ends.offsets.get_mut(t) {
                         *e = next_end;
+                    }
+                    if let Some((_, seal_ts)) = seal_to_append {
+                        ends.sealed_through = ends.sealed_through.max(seal_ts);
                     }
                     if seal_len > 0 {
                         if let Some(logged) = self.logged.get(t) {
@@ -3696,6 +3739,9 @@ impl Redo {
                     if let Some(e) = ends.offsets.get_mut(t) {
                         *e = next_end;
                     }
+                    if let Some((_, seal_ts)) = seal_to_append {
+                        ends.sealed_through = ends.sealed_through.max(seal_ts);
+                    }
                 }
                 if ends.scratch.capacity() > write_len.saturating_mul(4) {
                     ends.scratch = Vec::new();
@@ -3745,8 +3791,24 @@ impl Redo {
         self.held(0).saturating_add(self.held(1))
     }
 
-    /// Fast O(1) folded byte count for commit-path `checkpoint_when_due` checks (within at most
-    /// `stripes * PAGE_SIZE` of exact [`Redo::logged`]).
+    /// Splits `checkpoint_threshold` redo bytes across every append stripe's parity buckets as the
+    /// bytes each holds back before folding them into [`Redo::logged_fast`], which then trails the exact
+    /// [`Redo::logged`] by less than one threshold: a due checkpoint is seen by twice it at most.
+    pub(crate) fn bound_logged_lag(&self, checkpoint_threshold: u64) {
+        // Each parity bucket of a stripe holds back its own bytes.
+        let buckets = self
+            .lanes
+            .iter()
+            .flat_map(|lane| lane.stripes.iter())
+            .map(|stripe| stripe.buckets.len())
+            .sum::<usize>()
+            .max(1);
+        let per_bucket = checkpoint_threshold / u64::try_from(buckets).unwrap_or(u64::MAX);
+        self.fold_bytes.store(per_bucket.max(1), Ordering::Relaxed);
+    }
+
+    /// Fast O(1) folded byte count for commit-path `checkpoint_when_due` checks (less than one
+    /// checkpoint threshold below exact [`Redo::logged`], [`Redo::bound_logged_lag`]).
     #[inline]
     pub(crate) fn logged_fast(&self) -> u64 {
         self.logged
@@ -4098,19 +4160,23 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
 
     let mut newest = t;
     let mut idx = 0usize;
-    let mut seal_idx = 0usize;
+    // `newest` only grows, so a seal whose `from_ts` it has reached stays reachable: one cursor
+    // over seals by `from_ts` admits each seal once, and the furthest admitted seal is the bridge.
+    let mut admitted = 0usize;
+    let mut furthest_seal = t;
     loop {
         let mut progressed = false;
-        // 1. Advance across all complete EpochSeals bridging `newest` in one O(n) monotonic pass.
-        while let Some(&(from_ts, seal_ts)) = seals.get(seal_idx) {
+        // 1. Advance across every complete EpochSeal bridging `newest`.
+        while let Some(&(from_ts, seal_ts)) = seals.get(admitted) {
             if from_ts > newest {
                 break;
             }
-            seal_idx = seal_idx.saturating_add(1);
-            if seal_ts > newest {
-                newest = seal_ts;
-                progressed = true;
-            }
+            furthest_seal = furthest_seal.max(seal_ts);
+            admitted = admitted.saturating_add(1);
+        }
+        if furthest_seal > newest {
+            newest = furthest_seal;
+            progressed = true;
         }
         // Check duplicate timestamps within the newly bridged prefix `(prev..=newest]`.
         while let Some(&(ts, _)) = after.get(idx) {

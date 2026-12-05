@@ -54,7 +54,7 @@ use super::cursor::{key_rowid, rowid_key};
 use super::durable::Database as VDatabase;
 use super::memory::{self, Source};
 use super::page::PAGE_SIZE;
-use super::switch::{tree_of, Switch};
+use super::switch::{tree_of, Reading, Switch};
 use super::version::{Snapshot, Ts, Txn};
 use crate::error::LimboError;
 use crate::numeric::Numeric;
@@ -1073,9 +1073,9 @@ pub(crate) fn aggregate(
     };
     let q = query(data, statement_memory)?;
     // At the transaction's own snapshot (lane colcopy-10, AC-CB.4.7); in autocommit with none
-    // open, at one of the statement's own.
+    // open, at one of the statement's own, taken as its first cursor's would be (T-T1.3.1).
     let answered = match switch.reading(connection.get_auto_commit())? {
-        Some(shared) => {
+        Reading::Txn(shared) => {
             let snap = shared
                 .lock()
                 .as_ref()
@@ -1092,11 +1092,14 @@ pub(crate) fn aggregate(
             }
             answered
         }
-        None => {
-            let snap = db.snapshot()?;
-            let answered = read(copies, db, &copy, &snap, tree, data, &q, connection);
-            db.close_snapshot(snap);
-            answered
+        Reading::Own(own) => {
+            let answered = read(copies, db, &copy, &own.snap, tree, data, &q, connection);
+            let closed = switch.close_reading(own);
+            // Only an answer the copy gave was read at the snapshot its close may refuse.
+            match answered {
+                Ok(Handed::Copy(copied)) => closed.map(|()| Handed::Copy(copied)),
+                other => other,
+            }
         }
     };
     // The copy's upkeep runs once the statement's own snapshot is closed, so that snapshot pins

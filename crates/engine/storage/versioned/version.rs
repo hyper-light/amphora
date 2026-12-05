@@ -63,7 +63,7 @@ use crate::error::LimboError;
 use crate::sync::atomic::{
     self, AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
-use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use crate::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use crate::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -225,11 +225,334 @@ const STATUS_SLAB_LEN: usize = page::PAGE_SIZE / size_of::<AtomicU64>();
 /// Status slab ring count derived from one database page of 128-byte cache-line slab headers.
 const STATUS_MAX_SLABS: usize = page::PAGE_SIZE / 128;
 
+/// Buckets hashbrown's `capacity_to_buckets` (`src/raw/mod.rs`, the table behind `std`'s
+/// `HashMap`) gives a table that must hold `cap` entries.
+fn swiss_buckets(cap: usize) -> Option<usize> {
+    match cap {
+        0 => Some(0),
+        1..=3 => Some(4),
+        4..=7 => Some(8),
+        _ => cap
+            .checked_mul(8)?
+            .checked_div(7)?
+            .checked_next_power_of_two(),
+    }
+}
+
+/// Entries a table of `buckets` holds before it grows (hashbrown's `bucket_mask_to_capacity`).
+fn swiss_capacity(buckets: usize) -> usize {
+    if buckets < 8 {
+        buckets.saturating_sub(1)
+    } else {
+        buckets
+            .checked_div(8)
+            .map_or(0, |eighth| buckets.saturating_sub(eighth))
+    }
+}
+
+/// Bytes hashbrown allocates for `buckets` `(u64, u64)` slots: the slots, one control byte each and
+/// one trailing control group (`Group::WIDTH`, at most the 128-bit SSE2 group).
+fn swiss_bytes(buckets: usize) -> Option<u64> {
+    if buckets == 0 {
+        return Some(0);
+    }
+    let slot = size_of::<(u64, u64)>().checked_add(1)?;
+    let bytes = buckets.checked_mul(slot)?.checked_add(size_of::<u128>())?;
+    u64::try_from(bytes).ok()
+}
+
+fn deque_bytes(cap: usize) -> Option<u64> {
+    u64::try_from(cap.checked_mul(size_of::<(u64, u64)>())?).ok()
+}
+
+const OVERFLOW_WHAT: &str = "overflow transaction statuses";
+
+struct OverflowInner {
+    states: FxHashMap<u64, u64>,
+    retired: VecDeque<(u64, u64)>,
+    /// Buckets in `states`' allocation: `capacity()` reports only its free room, which tombstones
+    /// left by removals lower below the allocation's.
+    buckets: usize,
+    /// Bytes charged to the budget: what `states` and `retired` hold, at least.
+    charged: u64,
+}
+
+impl OverflowInner {
+    fn held(&self) -> Result<u64> {
+        swiss_bytes(self.buckets)
+            .zip(deque_bytes(self.retired.capacity()))
+            .and_then(|(table, deque)| table.checked_add(deque))
+            .ok_or(LimboError::IntegerOverflow)
+    }
+
+    /// Brings `charged` to what the allocations hold now, giving back any surplus.
+    fn settle(&mut self, budget: &HierarchicalBudget) -> Result<()> {
+        let held = self.held()?;
+        match self.charged.checked_sub(held) {
+            Some(0) => {}
+            Some(surplus) => budget.give(surplus),
+            None => {
+                let deficit = held
+                    .checked_sub(self.charged)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                budget.take(OVERFLOW_WHAT, deficit)?;
+            }
+        }
+        self.charged = held;
+        Ok(())
+    }
+
+    /// Makes room for one more entry in `states` and for every entry in `retired`, so neither an
+    /// insert nor a later retirement allocates; the larger allocations are charged before they are
+    /// made, and a refusal leaves both as they were.
+    fn reserve_one(&mut self, budget: &HierarchicalBudget) -> Result<()> {
+        let len = self
+            .states
+            .len()
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let full = swiss_capacity(self.buckets);
+        let buckets = if self.states.capacity() >= len {
+            self.buckets
+        } else {
+            full.checked_add(1)
+                .and_then(|grown| swiss_buckets(len.max(grown)))
+                .ok_or(LimboError::IntegerOverflow)?
+        };
+        let deque_cap = self.retired.capacity();
+        let deque = if deque_cap >= len {
+            deque_cap
+        } else {
+            deque_cap
+                .checked_mul(2)
+                .map(|doubled| doubled.max(len))
+                .ok_or(LimboError::IntegerOverflow)?
+        };
+        let want = swiss_bytes(buckets)
+            .zip(deque_bytes(deque))
+            .and_then(|(table, deque)| table.checked_add(deque))
+            .ok_or(LimboError::IntegerOverflow)?;
+        if let Some(grow) = want.checked_sub(self.charged).filter(|&grow| grow > 0) {
+            budget.take(OVERFLOW_WHAT, grow)?;
+            self.charged = want;
+        }
+        let reserved = self.states.try_reserve(1).is_ok()
+            && self
+                .retired
+                .try_reserve_exact(deque.saturating_sub(self.retired.len()))
+                .is_ok();
+        if self.states.capacity() > full {
+            self.buckets =
+                swiss_buckets(self.states.capacity()).ok_or(LimboError::IntegerOverflow)?;
+        }
+        self.settle(budget)?;
+        if reserved {
+            Ok(())
+        } else {
+            Err(LimboError::OutOfMemory)
+        }
+    }
+
+    /// CLRS §17.4 contraction: once the live entries fill a quarter of an allocation or less, it
+    /// shrinks to twice them (to nothing when none are left). The new allocation is charged before
+    /// the copy into it; a refusal keeps the larger, already charged one.
+    fn contract(&mut self, budget: &HierarchicalBudget) -> Result<()> {
+        let live = self.states.len();
+        let (Some(target), Some(quarter)) = (live.checked_mul(2), live.checked_mul(4)) else {
+            return Err(LimboError::IntegerOverflow);
+        };
+        if quarter <= swiss_capacity(self.buckets) {
+            let buckets = swiss_buckets(target).ok_or(LimboError::IntegerOverflow)?;
+            if buckets < self.buckets && self.charge_copy(budget, swiss_bytes(buckets))? {
+                self.states.shrink_to(target);
+                self.buckets = buckets;
+                self.settle(budget)?;
+            }
+        }
+        let deque_cap = self.retired.capacity();
+        if quarter <= deque_cap
+            && target < deque_cap
+            && self.charge_copy(budget, deque_bytes(target))?
+        {
+            self.retired.shrink_to(target);
+            self.settle(budget)?;
+        }
+        Ok(())
+    }
+
+    /// Charges `bytes` for an allocation a shrink copies into; `false` when the budget refuses.
+    fn charge_copy(&mut self, budget: &HierarchicalBudget, bytes: Option<u64>) -> Result<bool> {
+        let bytes = bytes.ok_or(LimboError::IntegerOverflow)?;
+        let charged = self
+            .charged
+            .checked_add(bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if bytes > 0 && budget.take(OVERFLOW_WHAT, bytes).is_err() {
+            return Ok(false);
+        }
+        self.charged = charged;
+        Ok(true)
+    }
+}
+
 /// Cold overflow transaction status map shared by `Clock` and any [`Txn`] begun while the bounded
-/// [`TxnStatusTable`] ring is full, so premature `Txn::drop` can clean up unfinalized entries.
+/// [`TxnStatusTable`] ring is full. Removed entries are retired behind `op_workers` reclamation
+/// epochs so concurrent readers holding an [`EpochGuard`] never lose a status mid-resolution.
+///
+/// Bounded by the clock's budget (`CLAUDE.md` §2): every byte `states` and `retired` allocate is
+/// charged to it before the allocation, and [`OverflowStates::insert_open`] refuses a transaction
+/// the budget has no room for with its typed error. An open entry reserves its own retirement
+/// slot, so ending a transaction never allocates. Drained retirements contract both allocations
+/// (CLRS §17.4) and give their bytes back; an empty map holds and charges nothing.
 struct OverflowStates {
+    /// Exact count of entries currently resolvable in `inner.states` (live + retired awaiting
+    /// epoch drain).
     count: AtomicUsize,
-    states: Mutex<FxHashMap<u64, u64>>,
+    /// Number of retired entries queued in `inner.retired`, letting reclaim skip the lock in O(1)
+    /// when empty.
+    retired_count: AtomicUsize,
+    op_workers: Arc<WorkerTable>,
+    budget: Arc<HierarchicalBudget>,
+    inner: Mutex<OverflowInner>,
+}
+
+impl Drop for OverflowStates {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock();
+        inner.states = FxHashMap::default();
+        inner.retired = VecDeque::new();
+        let charged = std::mem::take(&mut inner.charged);
+        drop(inner);
+        self.budget.give(charged);
+    }
+}
+
+impl OverflowStates {
+    fn new(op_workers: Arc<WorkerTable>, budget: Arc<HierarchicalBudget>) -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            retired_count: AtomicUsize::new(0),
+            op_workers,
+            budget,
+            inner: Mutex::new(OverflowInner {
+                states: FxHashMap::default(),
+                retired: VecDeque::new(),
+                buckets: 0,
+                charged: 0,
+            }),
+        }
+    }
+
+    /// Opens `raw`, first reusing the room of retirements every operation guard has passed.
+    fn insert_open(&self, raw: u64) -> Result<()> {
+        let min_active_epoch = self.op_workers.min_active_epoch();
+        let mut inner = self.inner.lock();
+        self.drain(&mut inner, min_active_epoch)?;
+        if inner.states.contains_key(&raw) {
+            return Err(LimboError::InternalError(
+                "versioned storage: overflow transaction opened twice".into(),
+            ));
+        }
+        inner.reserve_one(&self.budget)?;
+        inner.states.insert(raw, STATUS_OPEN);
+        self.count.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Records `word` for `raw`, which [`OverflowStates::insert_open`] opened; in place, so it
+    /// never allocates.
+    fn set_status(&self, raw: u64, word: u64) -> Result<()> {
+        let mut inner = self.inner.lock();
+        let status = inner.states.get_mut(&raw).ok_or_else(|| {
+            LimboError::InternalError(
+                "versioned storage: status of an overflow transaction never opened".into(),
+            )
+        })?;
+        *status = word;
+        Ok(())
+    }
+
+    fn get(&self, raw: u64) -> Option<u64> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.inner.lock().states.get(&raw).copied()
+    }
+
+    /// Retires `raw` behind an `op_workers` epoch advance after `stamp_writer` / `set_aborted` and
+    /// immediately drains retired entries whose epoch every active [`EpochGuard`] has passed.
+    fn retire_and_reclaim(&self, raw: u64) {
+        atomic::fence(Ordering::SeqCst);
+        let Ok(new_epoch) = self.op_workers.advance_epoch() else {
+            return;
+        };
+        let retire_epoch = new_epoch.saturating_sub(1);
+        {
+            let mut inner = self.inner.lock();
+            if !inner.states.contains_key(&raw) || inner.retired.len() >= inner.retired.capacity() {
+                return;
+            }
+            let ordered_epoch = inner
+                .retired
+                .back()
+                .map_or(retire_epoch, |&(last, _)| retire_epoch.max(last));
+            inner.retired.push_back((ordered_epoch, raw));
+            self.retired_count.fetch_add(1, Ordering::AcqRel);
+        }
+        self.reclaim(self.op_workers.min_active_epoch());
+    }
+
+    /// Marks an unfinalized overflow transaction aborted on premature `Txn::drop`, then
+    /// epoch-retires it so concurrent readers resolve `Writer::Aborted` cleanly.
+    fn abort_and_retire(&self, raw: u64) {
+        if self.set_status(raw, STATUS_ABORTED).is_ok() {
+            self.retire_and_reclaim(raw);
+        }
+    }
+
+    /// Forgets `raw` at once: no row ever named it, so no reader can be resolving it.
+    fn forget_unnamed(&self, raw: u64) {
+        let mut inner = self.inner.lock();
+        if inner.states.remove(&raw).is_some() {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            let _ = inner.contract(&self.budget);
+        }
+    }
+
+    /// Removes retired entries whose retirement epoch is strictly below `min_active_epoch`.
+    fn reclaim(&self, min_active_epoch: u64) {
+        if self.retired_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        let _ = self.drain(&mut inner, min_active_epoch);
+    }
+
+    /// Drains retired entries `min_active_epoch` has passed, then contracts what they held.
+    fn drain(&self, inner: &mut OverflowInner, min_active_epoch: u64) -> Result<()> {
+        let mut drained = 0usize;
+        let mut removed = 0usize;
+        while let Some(&(retire_epoch, raw)) = inner.retired.front() {
+            if min_active_epoch <= retire_epoch {
+                break;
+            }
+            inner.retired.pop_front();
+            drained = drained.saturating_add(1);
+            if inner.states.remove(&raw).is_some() {
+                removed = removed.saturating_add(1);
+            }
+        }
+        if drained > 0 {
+            self.retired_count.fetch_sub(drained, Ordering::AcqRel);
+        }
+        if removed > 0 {
+            self.count.fetch_sub(removed, Ordering::AcqRel);
+        }
+        if drained > 0 {
+            inner.contract(&self.budget)?;
+        }
+        Ok(())
+    }
 }
 
 /// Cache-line-isolated wrapper avoiding false sharing across 128-byte Apple Silicon L1/L2 cache
@@ -312,10 +635,11 @@ pub struct Clock {
     /// Earliest `epoch_base` of a sealed or active parallel epoch whose `Op::EpochSeal` has not
     /// yet been emitted into redo (`u64::MAX` when no parallel epoch seal is pending).
     pending_seal_from: CachePadded<AtomicU64>,
-    /// Highest `Op::EpochSeal` timestamp reserved by `seal_for_durable_flush` (`0` until the first
-    /// seal); keeps `has_pending_seal()` true until `durable_visible` reaches it so concurrent
-    /// `SyncInline` / `flush_durable_through` callers serialize behind the in-flight seal write.
-    max_reserved_seal_ts: CachePadded<AtomicU64>,
+    /// `seal_ts` of the one reserved `Op::EpochSeal` not yet durable (`0` when none): no new seal
+    /// is reserved and `durable_visible` never reaches it until [`Clock::settle_seal`].
+    seal_in_flight: CachePadded<AtomicU64>,
+    /// `from_ts` of the reserved seal; written with `seal_in_flight` under `publish_gate.write()`.
+    seal_in_flight_from: AtomicU64,
     /// True once at least one parallel commit has been stamped in the active parallel epoch and
     /// has not yet been folded into `visible`.
     epoch_dirty: CachePadded<AtomicBool>,
@@ -330,8 +654,8 @@ pub struct Clock {
     next_tx: CachePadded<AtomicU64>,
     /// Lock-free direct-indexed transaction status ring (`epoch_slots::TxnStatusTable`).
     statuses: Arc<TxnStatusTable>,
-    /// Cold overflow status map touched only when open transactions pin all `STATUS_MAX_SLABS`
-    /// ring slabs simultaneously.
+    /// Cold overflow status map touched only when open transactions pin all
+    /// [`status_max_slabs`] ring slabs simultaneously.
     overflow: OnceLock<Arc<OverflowStates>>,
     /// Lock-free 128B cache-line-isolated worker table pinning long-lived snapshots & transactions.
     snap_workers: Arc<WorkerTable>,
@@ -450,46 +774,74 @@ pub(super) fn thread_stripe_index(shards: usize) -> usize {
     }
 }
 
-/// Cache-line-sharded reader-writer gate (`no-shared-writes`): readers (page mutators and
-/// committing writers) lock only their thread's local L1-resident shard with zero cross-core
-/// atomic bouncing; exclusive writers (checkpoints and DDL) lock every shard in ascending order.
+/// Cache-line-sharded reader-writer gate (`no-shared-writes`): in steady state readers lock only
+/// their thread's local L1-resident shard with zero cross-core atomic bouncing; exclusive writers
+/// serialize on `exclusive`, raise `exclusive_active` with a `SeqCst` Dekker fence, and drain each
+/// shard in place with zero heap allocations, zero `Arc`s, zero TLS, and zero recursion
+/// (`CLAUDE.md §11`, `CLAUDE.md §12`).
 pub(super) struct ShardedGate {
+    exclusive_active: CachePadded<AtomicBool>,
+    exclusive: CachePadded<RwLock<()>>,
     shards: Box<[CachePadded<RwLock<()>>]>,
 }
 
 pub(super) struct ShardedGateReadGuard<'a> {
-    _guard: Option<crate::sync::RwLockReadGuard<'a, ()>>,
+    _guard: RwLockReadGuard<'a, ()>,
 }
 
 pub(super) struct ShardedGateWriteGuard<'a> {
-    _guards: Vec<crate::sync::RwLockWriteGuard<'a, ()>>,
+    gate: &'a ShardedGate,
+    _exclusive: RwLockWriteGuard<'a, ()>,
+}
+
+impl Drop for ShardedGateWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.exclusive_active.store(false, Ordering::Release);
+    }
 }
 
 impl ShardedGate {
     pub(super) fn new() -> Self {
-        let shards: Box<[CachePadded<RwLock<()>>]> = (0..contention_shard_count())
+        let shards = (0..contention_shard_count())
             .map(|_| CachePadded(RwLock::new(())))
             .collect();
-        Self { shards }
+        Self {
+            exclusive_active: CachePadded(AtomicBool::new(false)),
+            exclusive: CachePadded(RwLock::new(())),
+            shards,
+        }
     }
 
     #[inline]
     pub(super) fn read(&self) -> ShardedGateReadGuard<'_> {
-        let idx = thread_stripe_index(self.shards.len());
-        let guard = self
-            .shards
-            .get(idx)
-            .or_else(|| self.shards.first())
-            .map(|s| s.read());
-        ShardedGateReadGuard { _guard: guard }
+        if !self.exclusive_active.load(Ordering::Acquire) {
+            let idx = thread_stripe_index(self.shards.len());
+            if let Some(shard) = self.shards.get(idx).or_else(|| self.shards.first()) {
+                let guard = shard.read();
+                atomic::fence(Ordering::SeqCst);
+                if !self.exclusive_active.load(Ordering::Acquire) {
+                    return ShardedGateReadGuard { _guard: guard };
+                }
+                drop(guard);
+            }
+        }
+        ShardedGateReadGuard {
+            _guard: self.exclusive.read(),
+        }
     }
 
     pub(super) fn write(&self) -> ShardedGateWriteGuard<'_> {
-        let mut guards = Vec::with_capacity(self.shards.len());
-        for s in &self.shards {
-            guards.push(s.write());
+        let exclusive_guard = self.exclusive.write();
+        let guard = ShardedGateWriteGuard {
+            gate: self,
+            _exclusive: exclusive_guard,
+        };
+        self.exclusive_active.store(true, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        for shard in &self.shards {
+            drop(shard.write());
         }
-        ShardedGateWriteGuard { _guards: guards }
+        guard
     }
 }
 
@@ -1928,7 +2280,7 @@ impl TxnScratch {
             ewma_locked_len: 0,
             ewma_reads_len: 0,
             rowid_table: None,
-            commit_waiter: Some(Arc::new(CommitWaiter::new())),
+            commit_waiter: None,
         }
     }
 
@@ -2053,6 +2405,11 @@ pub struct Txn {
     /// Monotonic per-transaction counter bumped on every mutation (`put`, `remove`, `rollback_to`)
     /// or snapshot shift (`renew`, `follow`) so cursors can detect self-writes in O(1).
     mutation_seq: u64,
+    /// Its snapshot was pinned at `visible` without sealing the active parallel epoch (an
+    /// autocommit blind write's, [`Clock::begin_with_scratch_unsealed`]): only such a snapshot
+    /// may move forward before its first read or write ([`Txn::takes_unsealed_renewal`]); any
+    /// other is fixed for the transaction's life, as REPEATABLE READ and SERIALIZABLE require.
+    seal_deferred: bool,
     /// The newest commit the schema its statements were checked against can hold (lane
     /// g7s2-19, `AC-NS.2.1`): its start, or earlier, the newest commit published before its
     /// connection's pager began the read whose header its schema checks read
@@ -2068,7 +2425,7 @@ pub struct Txn {
     tx_end: u64,
     finalized: bool,
     slot_released: bool,
-    /// `Some` only for the cold overflow path when all `STATUS_MAX_SLABS` slabs are pinned;
+    /// `Some` only for the cold overflow path when all [`status_max_slabs`] slabs are pinned;
     /// `None` in steady state (zero `Arc` cloning or dropping).
     overflow: Option<Arc<OverflowStates>>,
     changed: Vec<(u64, Vec<u8>)>,
@@ -2862,11 +3219,6 @@ const SLOT_PARKED: u8 = 3;
 /// `overflow`).
 const COMBINER_SLOTS: usize = u64::BITS as usize;
 
-/// Bounded user-space spin iterations on the thread's own private L1 cache line (`slot.state`)
-/// before falling back to `Condvar` park (`COMBINER_SLOTS * u32::BITS` = 2048 iterations,
-/// covering one full 64-slot publish micro-batch without stalling oversubscribed threads).
-const COMBINER_SPIN_LIMIT: usize = COMBINER_SLOTS * (u32::BITS as usize);
-
 #[inline]
 fn pack_lane_turn(lane: LaneId, turn: usize) -> u64 {
     let lane_u64 = u64::try_from(lane.index()).unwrap_or(0);
@@ -2911,7 +3263,9 @@ impl CommitWaiter {
 
     fn wait(&self, versioned: &Versioned) -> WaiterOutcome {
         loop {
-            for _ in 0..COMBINER_SPIN_LIMIT {
+            let deadline = versioned.combiner.spin_deadline();
+            let mut spin = 0usize;
+            loop {
                 if self.state.load(Ordering::Acquire) == SLOT_DONE {
                     if let Some(out) = self.outcome.lock().take() {
                         self.state.store(SLOT_IDLE, Ordering::Release);
@@ -2933,7 +3287,11 @@ impl CommitWaiter {
                         }
                     }
                 }
+                if (spin & 63) == 63 && CommitCombiner::spin_expired(deadline) {
+                    break;
+                }
                 std::hint::spin_loop();
+                spin = spin.wrapping_add(1);
             }
             let mut guard = self.outcome.lock();
             if let Some(out) = guard.take() {
@@ -3133,6 +3491,8 @@ struct CommitCombiner {
     cached_redo: OnceLock<Arc<Redo>>,
     overflow_nonempty: AtomicBool,
     overflow: parking_lot::Mutex<Vec<FastPublishReq>>,
+    /// Wall time of the newest combine pass, in nanoseconds.
+    pass_nanos: CachePadded<AtomicU64>,
 }
 
 impl Default for CommitCombiner {
@@ -3149,11 +3509,25 @@ impl Default for CommitCombiner {
             cached_redo: OnceLock::new(),
             overflow_nonempty: AtomicBool::new(false),
             overflow: parking_lot::Mutex::new(Vec::new()),
+            pass_nanos: CachePadded(AtomicU64::new(0)),
         }
     }
 }
 
 impl CommitCombiner {
+    /// When a committer submitting now stops spinning on its own slot's cache line and parks: a
+    /// slot submitted just after a pass took the pending word waits out that pass and then the one
+    /// that takes it, so it spins for two passes as long as the newest one measured (`None`: park
+    /// at once).
+    fn spin_deadline(&self) -> Option<Instant> {
+        let pass = std::time::Duration::from_nanos(self.pass_nanos.load(Ordering::Relaxed));
+        Instant::now().checked_add(pass.checked_mul(2)?)
+    }
+
+    fn spin_expired(deadline: Option<Instant>) -> bool {
+        deadline.is_none_or(|at| Instant::now() >= at)
+    }
+
     #[inline]
     fn try_claim_slot(&self) -> Option<usize> {
         static NEXT_COMBINER_SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -3263,11 +3637,6 @@ struct Committed {
 
 impl Txn {
     #[inline]
-    pub(super) fn redo_len(&self) -> usize {
-        self.redo.len()
-    }
-
-    #[inline]
     pub(super) fn has_buffered_writes(&self) -> bool {
         self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
     }
@@ -3284,6 +3653,13 @@ impl Txn {
     #[inline]
     pub(crate) fn reads_empty(&self) -> bool {
         self.reads.is_empty() && !self.reads.lost
+    }
+
+    /// Whether its snapshot may still move up to commits sealed since it began: it deferred the
+    /// seal at begin and has neither read nor written since (`AC-NS.2.1`).
+    #[inline]
+    pub(crate) fn takes_unsealed_renewal(&self) -> bool {
+        self.seal_deferred && !self.wrote() && self.reads_empty()
     }
 
     /// Whether it has changed a row of tree `tree`, in place or buffered in its arena (G7 step 2,
@@ -4387,8 +4763,16 @@ impl Drop for Txn {
         if !self.finalized {
             let raw = self.id ^ TX;
             if let Some(overflow) = self.overflow.take() {
-                if overflow.states.lock().remove(&raw).is_some() {
-                    overflow.count.fetch_sub(1, Ordering::AcqRel);
+                // A row this transaction wrote still names `raw` until collection stamps it, so
+                // the id stays resolvable (as `Writer::Aborted`) rather than retired, as
+                // `Versioned::commit` keeps it when stamping is cut short. One that never wrote
+                // was never named by a row, so no reader can be resolving it.
+                if self.changed.is_empty() && self.mutation_seq == 0 {
+                    overflow.forget_unnamed(raw);
+                } else if self.changed.is_empty() {
+                    overflow.abort_and_retire(raw);
+                } else {
+                    let _ = overflow.set_status(raw, STATUS_ABORTED);
                 }
             } else if let Some(ref statuses) = self.statuses {
                 let _ = statuses.abort(raw);
@@ -4500,7 +4884,8 @@ impl Clock {
             par_lane_shift,
             epoch_base: CachePadded(AtomicU64::new(0)),
             pending_seal_from: CachePadded(AtomicU64::new(u64::MAX)),
-            max_reserved_seal_ts: CachePadded(AtomicU64::new(0)),
+            seal_in_flight: CachePadded(AtomicU64::new(0)),
+            seal_in_flight_from: AtomicU64::new(0),
             epoch_dirty: CachePadded(AtomicBool::new(false)),
             parallel_max_ts: CachePadded(AtomicU64::new(0)),
             any_parallel: CachePadded(AtomicBool::new(false)),
@@ -4534,12 +4919,30 @@ impl Clock {
         &self.budget
     }
 
-    /// Reclaims completed status slabs whose retirement epoch has been passed by all active
-    /// operation guards (`op_workers`), never stalling behind long-lived SQL snapshots.
+    /// Reclaims completed status slabs and retired overflow entries whose retirement epoch has
+    /// been passed by all active operation guards (`op_workers`), never stalling behind
+    /// long-lived SQL snapshots.
     fn try_reclaim_status_slabs(&self) {
         let _ = self.statuses.retire_completed_advancing(&self.op_workers);
         let wm = self.op_workers.gc_snapshot(&self.visible);
         let _ = self.statuses.reclaim(wm.min_active_epoch);
+        if let Some(overflow) = self.overflow.get() {
+            overflow.reclaim(wm.min_active_epoch);
+        }
+    }
+
+    /// Advances `next_tx` past the end of `n`'s slab after a `Busy` spill to `OverflowStates`, so
+    /// subsequent callers move to the next generation instead of pulling further IDs from the
+    /// poisoned slab.
+    #[inline]
+    fn advance_next_tx_past_slab(&self, n: u64, slab_len_u64: u64) {
+        if let Some(slab_end) = n
+            .checked_div(slab_len_u64)
+            .and_then(|s| s.checked_add(1))
+            .and_then(|s| s.checked_mul(slab_len_u64))
+        {
+            self.next_tx.fetch_max(slab_end, Ordering::AcqRel);
+        }
     }
 
     /// The newest commit published now (lane g7s2-19, `AC-NS.2.1`). A commit's work under the
@@ -4557,10 +4960,26 @@ impl Clock {
         self.durable_bounded.store(true, Ordering::Release);
     }
 
-    /// Advances the durable published watermark up to `ts` (clamped to `visible`).
+    /// Advances the durable published watermark up to `ts`, clamped to `visible` and to the base
+    /// of every parallel epoch whose `Op::EpochSeal` is not yet durable: the active epoch
+    /// (`epoch_base`), a sealed one awaiting its marker (`pending_seal_from`), and a reserved
+    /// marker not yet on disk (`seal_in_flight_from`). Recovery replays none of an epoch's commits
+    /// until its marker is on disk (`T-T1.3.1`).
+    ///
+    /// Read order mirrors the writers' order under `publish_gate.write()`: [`Clock::seal_locked`]
+    /// stores `pending_seal_from` before `visible`, and [`Clock::seal_for_durable_flush`] stores
+    /// `seal_in_flight_from` and `seal_in_flight` before `visible` and before clearing
+    /// `pending_seal_from`, so a `visible` read here is never newer than the clamps read after it.
     #[inline]
     pub fn advance_durable(&self, ts: Ts) {
-        let clamped = ts.min(self.visible.load(Ordering::Acquire));
+        let mut clamped = ts.min(self.visible.load(Ordering::Acquire));
+        if self.epoch_dirty.load(Ordering::Acquire) {
+            clamped = clamped.min(self.epoch_base.load(Ordering::Acquire));
+        }
+        clamped = clamped.min(self.pending_seal_from.load(Ordering::Acquire));
+        if self.seal_in_flight.load(Ordering::Acquire) != 0 {
+            clamped = clamped.min(self.seal_in_flight_from.load(Ordering::Acquire));
+        }
         if self.durable_visible.load(Ordering::Acquire) < clamped {
             self.durable_visible.fetch_max(clamped, Ordering::Release);
         }
@@ -4767,13 +5186,22 @@ impl Clock {
     /// [`TxnScratch`] (`TxnArena` + `CreditLease`) with zero upfront heap allocations.
     pub fn begin_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
         let _ = self.seal_if_dirty();
-        self.begin_with_scratch_unsealed(scratch)
+        self.begin_with_scratch_at_visible(scratch)
     }
 
     /// Like [`Clock::begin_with_scratch`], without sealing the active parallel write epoch first:
-    /// used strictly for autocommit write statements (`Switch::txn_locked`), which seal and renew
-    /// lazily if they scan or encounter a key committed in the active unsealed epoch.
+    /// used strictly for autocommit blind writes (`switch::Opening::AutocommitBlindWrite`), whose
+    /// one probe seals and renews lazily if it meets a key committed past its snapshot. The
+    /// renewal is owed whatever the epoch looks like now: another thread may seal it between this
+    /// snapshot and the probe.
     pub(crate) fn begin_with_scratch_unsealed(&self, scratch: TxnScratch) -> Result<Txn> {
+        let mut txn = self.begin_with_scratch_at_visible(scratch)?;
+        txn.seal_deferred = true;
+        Ok(txn)
+    }
+
+    /// A transaction on a snapshot pinned at `visible` as it stands, reusing `scratch`.
+    fn begin_with_scratch_at_visible(&self, scratch: TxnScratch) -> Result<Txn> {
         if !scratch
             .budget
             .as_ref()
@@ -4889,13 +5317,14 @@ impl Clock {
             self.snap_workers.release_txn_slot(snap_slot);
             return Err(LimboError::IntegerOverflow);
         }
-        let overflow = match self.statuses.begin(n) {
+        let overflow = match self.statuses.begin_advancing(n) {
             Ok(()) => None,
             Err(LimboError::Busy) => {
                 self.try_reclaim_status_slabs();
-                match self.statuses.begin(n) {
+                match self.statuses.begin_advancing_or_skip(n) {
                     Ok(()) => None,
                     Err(LimboError::Busy) => {
+                        self.advance_next_tx_past_slab(n, slab_len_u64);
                         if tx_next < tx_end {
                             if reused_from_slab {
                                 self.statuses.abandon_unused(n, tx_end);
@@ -4904,13 +5333,15 @@ impl Clock {
                             tx_end = 0;
                         }
                         let overflow = Arc::clone(self.overflow.get_or_init(|| {
-                            Arc::new(OverflowStates {
-                                count: AtomicUsize::new(0),
-                                states: Mutex::new(FxHashMap::default()),
-                            })
+                            Arc::new(OverflowStates::new(
+                                Arc::clone(&self.op_workers),
+                                Arc::clone(self.budget.credit_budget()),
+                            ))
                         }));
-                        overflow.states.lock().insert(n, STATUS_OPEN);
-                        overflow.count.fetch_add(1, Ordering::AcqRel);
+                        if let Err(e) = overflow.insert_open(n) {
+                            self.snap_workers.release_txn_slot(snap_slot);
+                            return Err(e);
+                        }
                         Some(overflow)
                     }
                     Err(e) => {
@@ -4948,6 +5379,7 @@ impl Clock {
         txn.id = TX | n;
         txn.start = start;
         txn.max_seen = start;
+        txn.seal_deferred = !durable_only && skip_seal;
         txn.mutation_seq = 0;
         txn.schema_seen = start;
         txn.snap_slot = snap_slot;
@@ -5044,16 +5476,14 @@ impl Clock {
             self.snap_workers.release_txn_slot(snap_slot);
             return Err(LimboError::IntegerOverflow);
         }
-        let overflow = match self.statuses.begin(n) {
+        let overflow = match self.statuses.begin_advancing(n) {
             Ok(()) => None,
             Err(LimboError::Busy) => {
                 self.try_reclaim_status_slabs();
-                match self.statuses.begin(n) {
+                match self.statuses.begin_advancing_or_skip(n) {
                     Ok(()) => None,
                     Err(LimboError::Busy) => {
-                        // Never leave a partially-leased slab in `TxnScratch` after `Busy`, or
-                        // later slots would activate the slab with `finalized_count < slab_len`
-                        // and permanently zombie the ring slot.
+                        self.advance_next_tx_past_slab(n, slab_len_u64);
                         if tx_next < tx_end {
                             if reused_from_scratch.is_some() {
                                 self.statuses.abandon_unused(n, tx_end);
@@ -5062,13 +5492,15 @@ impl Clock {
                             tx_end = 0;
                         }
                         let overflow = Arc::clone(self.overflow.get_or_init(|| {
-                            Arc::new(OverflowStates {
-                                count: AtomicUsize::new(0),
-                                states: Mutex::new(FxHashMap::default()),
-                            })
+                            Arc::new(OverflowStates::new(
+                                Arc::clone(&self.op_workers),
+                                Arc::clone(self.budget.credit_budget()),
+                            ))
                         }));
-                        overflow.states.lock().insert(n, STATUS_OPEN);
-                        overflow.count.fetch_add(1, Ordering::AcqRel);
+                        if let Err(e) = overflow.insert_open(n) {
+                            self.snap_workers.release_txn_slot(snap_slot);
+                            return Err(e);
+                        }
                         Some(overflow)
                     }
                     Err(e) => {
@@ -5202,6 +5634,7 @@ impl Clock {
             id,
             start,
             max_seen: start,
+            seal_deferred: false,
             mutation_seq: 0,
             schema_seen: start,
             snap_slot,
@@ -5260,6 +5693,7 @@ impl Clock {
         let start = self
             .snap_workers
             .renew_txn_snapshot(txn.snap_slot, &self.visible)?;
+        txn.seal_deferred = false;
         txn.reading = None;
         txn.start = start;
         txn.max_seen = txn.max_seen.max(start);
@@ -5300,14 +5734,37 @@ impl Clock {
         self.epoch_dirty.load(Ordering::Acquire)
     }
 
-    /// Whether an `Op::EpochSeal` marker is pending emission or still in flight below
-    /// `durable_visible` for at least one parallel epoch.
+    /// Whether an `Op::EpochSeal` marker is pending emission for at least one parallel epoch.
     #[inline]
     pub(crate) fn has_pending_seal(&self) -> bool {
-        let durable = self.durable_visible.load(Ordering::Acquire);
         self.epoch_dirty.load(Ordering::Acquire)
             || self.pending_seal_from.load(Ordering::Acquire) != u64::MAX
-            || self.max_reserved_seal_ts.0.load(Ordering::Acquire) > durable
+    }
+
+    /// Whether a seal is pending emission or reserved and not yet durable: while true, no commit
+    /// past the parallel epoch may be acknowledged durable without the seal on disk first.
+    ///
+    /// Reads in the reverse of the writers' store order, as [`Clock::advance_durable`] does:
+    /// [`Clock::seal_locked`] stores `pending_seal_from` before clearing `epoch_dirty`, and
+    /// [`Clock::seal_for_durable_flush`] stores `seal_in_flight` before clearing
+    /// `pending_seal_from`, so a cleared flag read here makes the store before it visible and a
+    /// seal moving from pending to reserved is never missed by both reads.
+    #[inline]
+    pub(crate) fn has_unsettled_seal(&self) -> bool {
+        self.has_pending_seal() || self.has_reserved_seal()
+    }
+
+    /// Whether a seal is reserved and not yet durable.
+    #[inline]
+    pub(crate) fn has_reserved_seal(&self) -> bool {
+        self.seal_in_flight.load(Ordering::Acquire) != 0
+    }
+
+    /// Marks the reserved seal `seal_ts` durable, letting `durable_visible` pass it.
+    pub(crate) fn settle_seal(&self, seal_ts: Ts) {
+        let _ =
+            self.seal_in_flight
+                .compare_exchange(seal_ts, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Highest commit timestamp published on the parallel path (valid under
@@ -5329,11 +5786,11 @@ impl Clock {
         })?;
         let base = self.epoch_base.load(Ordering::Acquire);
         let seq = lane.local_seq.fetch_add(1, Ordering::Relaxed);
-        if seq.leading_zeros() < self.par_lane_shift {
-            return Err(LimboError::IntegerOverflow);
-        }
-        let shifted = seq
-            .checked_shl(self.par_lane_shift)
+        // `checked_shl` only refuses shifts of 64 or more; a sequence whose high bits the shift
+        // would drop is refused too.
+        let shifted = (seq.leading_zeros() >= self.par_lane_shift)
+            .then(|| seq.checked_shl(self.par_lane_shift))
+            .flatten()
             .ok_or(LimboError::IntegerOverflow)?;
         let lane_u64 = u64::try_from(lane_idx).map_err(|_| LimboError::IntegerOverflow)?;
         let ts = base
@@ -5368,13 +5825,15 @@ impl Clock {
                 }
             }
             if max_ts > last {
+                // Before `visible`, so `advance_durable` never sees the epoch published without
+                // its pending seal.
+                self.pending_seal_from
+                    .fetch_min(prev_base, Ordering::AcqRel);
                 self.visible.store(max_ts, Ordering::Release);
                 self.epoch_base.store(max_ts, Ordering::Release);
                 if max_ts > self.parallel_max_ts.load(Ordering::Relaxed) {
                     self.parallel_max_ts.store(max_ts, Ordering::Release);
                 }
-                self.pending_seal_from
-                    .fetch_min(prev_base, Ordering::AcqRel);
                 last = max_ts;
             }
             self.epoch_dirty.store(false, Ordering::Release);
@@ -5392,43 +5851,59 @@ impl Clock {
         self.seal_locked(&guard)
     }
 
-    /// Seals any active or pending parallel epoch and reserves one `Op::EpochSeal` timestamp
-    /// `(from_ts, seal_ts)` covering every parallel commit since the last emitted seal, invoking
-    /// `on_seal` while still holding `publish_gate.write()` whenever a seal is emitted so the
-    /// caller can atomically flip redo double-buffer parity before post-seal writers resume
-    /// (`no-shared-writes`, `T-T1.3.1`).
-    pub(crate) fn seal_for_durable_flush_with(
+    /// The `Op::EpochSeal` `(from_ts, seal_ts)` a durable flush must write next: the one already
+    /// reserved and not yet durable, else a fresh reservation covering every parallel commit since
+    /// the last emitted seal (which stays reserved until [`Clock::settle_seal`]).
+    /// Returns `(published_ts, None)` when no parallel epochs occurred since the previous seal.
+    /// `on_reserve` runs once per fresh reservation, still under `publish_gate.write()`, so the
+    /// caller flips the redo epoch parity before any post-seal writer resumes (`no-shared-writes`,
+    /// `T-T1.3.1`).
+    pub(crate) fn seal_for_durable_flush(
         &self,
-        on_seal: impl FnOnce(),
+        on_reserve: impl FnOnce(),
     ) -> Result<(Ts, Option<(Ts, Ts)>)> {
-        if !self.epoch_dirty.load(Ordering::Acquire)
-            && self.pending_seal_from.load(Ordering::Acquire) == u64::MAX
-        {
+        self.seal_for_flush(true, on_reserve)
+    }
+
+    /// [`Clock::seal_for_durable_flush`] that never reserves a fresh seal: the one reserved and
+    /// not yet durable, else `(published_ts, None)`. Checked under `publish_gate.write()`, so a
+    /// reservation settling after the caller saw it never makes this reserve one.
+    pub(crate) fn reserved_seal_for_durable_flush(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
+        self.seal_for_flush(false, || {})
+    }
+
+    fn seal_for_flush(
+        &self,
+        may_reserve: bool,
+        on_reserve: impl FnOnce(),
+    ) -> Result<(Ts, Option<(Ts, Ts)>)> {
+        if !self.has_unsettled_seal() {
             return Ok((self.visible.load(Ordering::Acquire), None));
         }
         let guard = self.publish_gate.write();
         let last = self.seal_locked(&guard);
+        let reserved = self.seal_in_flight.load(Ordering::Acquire);
+        if reserved != 0 {
+            let reserved_from = self.seal_in_flight_from.load(Ordering::Acquire);
+            return Ok((reserved, Some((reserved_from, reserved))));
+        }
         let from_ts = self.pending_seal_from.load(Ordering::Acquire);
-        if from_ts == u64::MAX {
+        if from_ts == u64::MAX || !may_reserve {
             return Ok((last, None));
         }
         let seal_ts = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         if seal_ts >= TX || seal_ts >= STATUS_PENDING_BIT {
             return Err(LimboError::IntegerOverflow);
         }
-        // Record `max_reserved_seal_ts` strictly BEFORE clearing `pending_seal_from` so
-        // `has_pending_seal()` stays true across the entire window until `durable_visible`
-        // reaches `seal_ts` after `Op::EpochSeal` is fsynced (`T-T1.3.1`).
-        self.max_reserved_seal_ts
-            .0
-            .fetch_max(seal_ts, Ordering::Release);
-        self.pending_seal_from.store(u64::MAX, Ordering::Release);
+        self.seal_in_flight_from.store(from_ts, Ordering::Release);
+        self.seal_in_flight.store(seal_ts, Ordering::Release);
         self.visible.store(seal_ts, Ordering::Release);
         self.epoch_base.store(seal_ts, Ordering::Release);
         if seal_ts > self.parallel_max_ts.load(Ordering::Relaxed) {
             self.parallel_max_ts.store(seal_ts, Ordering::Release);
         }
-        on_seal();
+        self.pending_seal_from.store(u64::MAX, Ordering::Release);
+        on_reserve();
         Ok((seal_ts, Some((from_ts, seal_ts))))
     }
 
@@ -5473,10 +5948,10 @@ impl Clock {
         match self.statuses.resolve(raw) {
             TxnStatus::Open => true,
             TxnStatus::Committed(_) | TxnStatus::Aborted => false,
-            TxnStatus::Unknown => self.overflow.get().is_some_and(|overflow| {
-                overflow.count.load(Ordering::Acquire) > 0
-                    && overflow.states.lock().get(&raw).copied() == Some(STATUS_OPEN)
-            }),
+            TxnStatus::Unknown => self
+                .overflow
+                .get()
+                .is_some_and(|overflow| overflow.get(raw) == Some(STATUS_OPEN)),
         }
     }
 
@@ -5557,14 +6032,12 @@ impl Clock {
             TxnStatus::Aborted => Ok(Writer::Aborted),
             TxnStatus::Unknown => {
                 if let Some(overflow) = self.overflow.get() {
-                    if overflow.count.load(Ordering::Acquire) > 0 {
-                        if let Some(word) = overflow.states.lock().get(&raw).copied() {
-                            return Ok(match word {
-                                STATUS_OPEN => Writer::Open(writer),
-                                STATUS_ABORTED => Writer::Aborted,
-                                ts => Writer::Committed(ts),
-                            });
-                        }
+                    if let Some(word) = overflow.get(raw) {
+                        return Ok(match word {
+                            STATUS_OPEN => Writer::Open(writer),
+                            STATUS_ABORTED => Writer::Aborted,
+                            ts => Writer::Committed(ts),
+                        });
                     }
                 }
                 Err(LimboError::InternalError(format!(
@@ -5574,6 +6047,29 @@ impl Clock {
         }
     }
 
+    /// Resolves `head`'s writer safely against concurrent shared-lock `stamp_writer` and
+    /// epoch-reclaimed status-slab / `OverflowStates` removal: fast-paths already-stamped
+    /// timestamps (`< TX`) with one `Acquire` load, and otherwise pins an `op_workers` reclamation
+    /// epoch BEFORE re-reading `head.writer_id()` so neither status slabs nor overflow entries can
+    /// be reclaimed while resolving an unstamped transaction ID.
+    #[inline]
+    fn resolve_head(&self, head: &Head) -> Result<Writer> {
+        let writer = head.writer_id();
+        if writer < TX {
+            return Ok(Writer::Committed(writer));
+        }
+        let guard = self.op_workers.enter_reclaim_epoch()?;
+        let writer = head.writer_id();
+        if writer < TX {
+            return Ok(Writer::Committed(writer));
+        }
+        self.resolve_pinned(writer, &guard)
+    }
+
+    /// Resolves the writer word of an `INLINE_WRITER` cell. Stamping the cell and rolling it back
+    /// both take the leaf's write latch and come before the writer's status is retired, so a word
+    /// read under the leaf's latch always resolves; a word read optimistically under the leaf's
+    /// seqlock can name a status retired since, which is refused here as an unknown writer.
     fn resolve(&self, writer: u64) -> Result<Writer> {
         if writer < TX {
             return Ok(Writer::Committed(writer));
@@ -5592,7 +6088,7 @@ impl Clock {
     ) -> Result<()> {
         let raw = txn_id ^ TX;
         if let Some(overflow) = overflow {
-            overflow.states.lock().insert(raw, ts);
+            overflow.set_status(raw, ts)?;
         } else {
             self.statuses.commit_pending(raw, ts)?;
         }
@@ -5648,7 +6144,7 @@ impl Clock {
         }
         let raw = txn.id ^ TX;
         if let Some(ref overflow) = txn.overflow {
-            overflow.states.lock().insert(raw, STATUS_ABORTED);
+            overflow.set_status(raw, STATUS_ABORTED)?;
         } else {
             self.statuses.abort(raw)?;
         }
@@ -5694,10 +6190,7 @@ impl Clock {
         }
         if release_overflow {
             if let Some(overflow) = txn.overflow.take() {
-                let raw = txn.id ^ TX;
-                if overflow.states.lock().remove(&raw).is_some() {
-                    overflow.count.fetch_sub(1, Ordering::AcqRel);
-                }
+                overflow.retire_and_reclaim(txn.id ^ TX);
             }
         }
         if !txn.slot_released {
@@ -6052,10 +6545,15 @@ impl Head {
 }
 
 /// The bytes a head under a key of `key_len` bytes holds, with no older versions: its map entry
-/// and any spilled key bytes past [`ReadKey`]'s 24-byte inline storage.
+/// and, for a key longer than [`ReadKey`]'s inline storage, the whole key, which
+/// `ReadKey::from_slice` then moves to an exact-length heap allocation.
 fn head_entry_bytes(key_len: usize) -> usize {
-    let spill = key_len.saturating_sub(24);
-    size_of::<(ReadKey, Head)>().saturating_add(spill)
+    let heap = if key_len > ReadKey::new().inline_size() {
+        key_len
+    } else {
+        0
+    };
+    size_of::<(ReadKey, Head)>().saturating_add(heap)
 }
 
 /// Per-tree segmented undo slab bank paired with per-lane OS-parked write locks (acquired via
@@ -7276,7 +7774,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer_id())? {
+        let cell_seen = match clock.resolve_head(head)? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -7328,7 +7826,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer_id())? {
+        let cell_seen = match clock.resolve_head(head)? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -7387,7 +7885,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer_id())? {
+        let cell_seen = match clock.resolve_head(head)? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -7452,7 +7950,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer_id())? {
+        let cell_seen = match clock.resolve_head(head)? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -7687,7 +8185,7 @@ impl VTree {
                             "versioned storage: a versioned cell with no versions beside it".into(),
                         ));
                     };
-                    let cell_seen = match clock.resolve(head.writer_id())? {
+                    let cell_seen = match clock.resolve_head(head)? {
                         Writer::Open(id) => snap.own == Some(id),
                         Writer::Committed(ts) => ts <= snap.start,
                         Writer::Aborted => false,
@@ -7749,9 +8247,9 @@ impl VTree {
     }
 
     /// Like [`VTree::get_into`], optionally reporting [`GetIntoState::NewerCommitted`] when
-    /// `ctx.check_unsealed` is true, an unsealed parallel commit epoch is active, and the probed
-    /// key carries a committed head newer than `ctx.snap.start` so autocommit writes can seal &
-    /// renew lazily for exact read-your-writes semantics without penalizing disjoint inserts.
+    /// `ctx.check_unsealed` is true and the probed key carries a committed head newer than
+    /// `ctx.snap.start` (sealed or not by now), so autocommit writes can seal & renew lazily for
+    /// exact read-your-writes semantics without penalizing disjoint inserts.
     #[inline]
     pub(crate) fn get_into_checked(
         &self,
@@ -7861,9 +8359,8 @@ impl VTree {
                         ));
                     };
                     if check_unsealed
-                        && clock.has_unsealed_epoch()
                         && matches!(
-                            clock.resolve(head.writer_id())?,
+                            clock.resolve_head(head)?,
                             Writer::Committed(ts) if ts > snap.start
                         )
                     {
@@ -8103,7 +8600,7 @@ impl VTree {
         let before_len = heads.len();
         heads.retain(|k, h| {
             if !h.removed && h.undo_head.is_none() {
-                if let Ok(Writer::Committed(ts)) = clock.resolve(h.writer_id()) {
+                if let Ok(Writer::Committed(ts)) = clock.resolve_head(h) {
                     if ts <= lwm {
                         pruned_bytes = pruned_bytes
                             .saturating_add(u64::try_from(head_entry_bytes(k.len())).unwrap_or(0));
@@ -8221,7 +8718,7 @@ impl VTree {
         clock.writes_to(txn, self.id)?;
         let lane_hint = txn.snap_slot;
         match heads.get_mut(key) {
-            Some(head) => match clock.resolve(head.writer_id())? {
+            Some(head) => match clock.resolve_head(head)? {
                 Writer::Open(id) if id == txn.id => {
                     if let Some(r) = next_removed {
                         head.removed = r;
@@ -8319,31 +8816,32 @@ impl VTree {
                 } else {
                     let need = head_bytes.saturating_sub(pruned_bytes);
                     let cb = clock.budget.credit_budget();
-                    let charge_res = if let Some(lease) = txn.credit_lease.as_mut() {
-                        if before.is_none() || promoting_own_inline || lease.available() >= need {
+                    let reserved = match txn.credit_lease.as_mut() {
+                        Some(lease)
+                            if before.is_none()
+                                || promoting_own_inline
+                                || lease.available() >= need =>
+                        {
                             lease.reserve("a row's version", need)
-                        } else {
-                            cb.take("a row's version", need)
                         }
-                    } else {
-                        cb.take("a row's version", need)
+                        _ => cb.take("a row's version", need),
                     };
-                    if let Err(e) = charge_res {
+                    if let Err(e) = reserved {
+                        // The pruned heads' credit is the transaction's from the prune on; with
+                        // the rest refused, none of it is held for the head never made.
                         if pruned_bytes > 0 {
                             txn.release_credit(pruned_bytes);
                         }
                         return Err(e);
                     }
                 }
-                txn.head_bytes_charged = txn.head_bytes_charged.saturating_add(head_bytes);
+                // The head's bytes are charged to `txn` only once the head is in place below.
                 let noted_key = if promoting_own_inline {
                     None
                 } else {
                     match txn.prepare_changed_push(key) {
                         Ok(k) => Some(k),
                         Err(e) => {
-                            txn.head_bytes_charged =
-                                txn.head_bytes_charged.saturating_sub(head_bytes);
                             txn.release_credit(head_bytes);
                             return Err(e);
                         }
@@ -8368,8 +8866,6 @@ impl VTree {
                                 if let Some(nk) = noted_key {
                                     txn.undo_prepared_changed_push(nk);
                                 }
-                                txn.head_bytes_charged =
-                                    txn.head_bytes_charged.saturating_sub(head_bytes);
                                 txn.release_credit(head_bytes);
                                 return Err(e);
                             }
@@ -8396,6 +8892,7 @@ impl VTree {
                         removed,
                     },
                 );
+                txn.head_bytes_charged = txn.head_bytes_charged.saturating_add(head_bytes);
                 shard.len.store(heads.len(), Ordering::Release);
                 self.mark_has_heads();
                 shard.open_writers.fetch_add(1, Ordering::Release);
@@ -8429,7 +8926,7 @@ impl VTree {
                 let shard = self.heads(key)?;
                 let mut heads = shard.write();
                 let newest = match heads.get(key) {
-                    Some(head) => match clock.resolve(head.writer_id())? {
+                    Some(head) => match clock.resolve_head(head)? {
                         Writer::Committed(ts) => ts,
                         Writer::Open(_) | Writer::Aborted => 0,
                     },
@@ -8929,9 +9426,7 @@ impl VTree {
                                 clock.advance_gc_floor(lwm);
                                 heads.retain(|k, h| {
                                     if !h.removed && h.undo_head.is_none() {
-                                        if let Ok(Writer::Committed(ts)) =
-                                            clock.resolve(h.writer_id())
-                                        {
+                                        if let Ok(Writer::Committed(ts)) = clock.resolve_head(h) {
                                             if ts <= lwm {
                                                 pruned = pruned.saturating_add(
                                                     u64::try_from(head_entry_bytes(k.len()))
@@ -9054,7 +9549,7 @@ impl VTree {
                 // Nothing to remove, unless the cell (inline or head) or graveyard holds another's
                 // newer change.
                 if let Some(head) = heads.get(key) {
-                    match clock.resolve(head.writer_id())? {
+                    match clock.resolve_head(head)? {
                         Writer::Open(id) if id != txn.id => {
                             clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                             return Err(txn.taken(Some(id)));
@@ -9195,7 +9690,7 @@ impl VTree {
                 if track_covered {
                     covered.insert(key.to_vec());
                 }
-                if matches!(clock.resolve(head.writer_id())?, Writer::Committed(w) if w <= ts) {
+                if matches!(clock.resolve_head(head)?, Writer::Committed(w) if w <= ts) {
                     continue;
                 }
                 let then = if head.undo_head.is_some() {
@@ -10958,7 +11453,12 @@ impl Versioned {
             combiner: &self.combiner,
             held: true,
         };
-        let mut passes = 0u32;
+        // One drain sweeps the pending-slot word once: it hands the combiner role off when a slot it
+        // already served this drain submits again (every committer then waiting has been served)
+        // or it has served a full word of requests, unless a committer is parked on it.
+        let mut served_slots = 0u64;
+        let mut served = 0usize;
+        let mut swept = false;
         loop {
             let mut mask = self.combiner.pending_mask.swap(0, Ordering::SeqCst);
             let mut overflow_jobs: Vec<FastPublishReq> =
@@ -10977,7 +11477,7 @@ impl Versioned {
                 // Dekker fence: `combiner_active = false` (SeqCst) happened-before reading
                 // `pending_mask` / `overflow_nonempty` (SeqCst).
                 if self.combiner.has_pending_work()
-                    && (passes < 8 || self.combiner.parked_count.load(Ordering::SeqCst) > 0)
+                    && (!swept || self.combiner.parked_count.load(Ordering::SeqCst) > 0)
                     && self
                         .combiner
                         .combiner_active
@@ -10989,6 +11489,12 @@ impl Versioned {
                 }
                 return;
             }
+            swept = swept || mask & served_slots != 0;
+            served_slots |= mask;
+            served = served
+                .saturating_add(usize::try_from(mask.count_ones()).unwrap_or(COMBINER_SLOTS))
+                .saturating_add(overflow_jobs.len());
+            swept = swept || served >= COMBINER_SLOTS;
 
             let mut slot_indices = [0u8; COMBINER_SLOTS];
             let mut slot_count = 0usize;
@@ -11015,9 +11521,13 @@ impl Versioned {
             };
             let cached_redo = self.combiner.cached_redo.get();
 
+            // Timed from when the pass holds the publish locks, so a wait for them (a checkpoint's)
+            // never stretches how long committers spin.
+            let pass_start;
             let batch_freed = {
                 let (_pub_guard, last) = self.clock.lock_publish_exclusive();
                 let mut recent = self.recent.write();
+                pass_start = Instant::now();
                 let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
                     self.clock.parallel_max_ts()
                 } else {
@@ -11134,9 +11644,12 @@ impl Versioned {
                     waiter.deliver(WaiterOutcome { result: res });
                 }
             }
-            passes = passes.saturating_add(1);
+            self.combiner.pass_nanos.store(
+                u64::try_from(pass_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
             let done_combining = !parked_slots.is_empty()
-                || (passes >= 8 && self.combiner.parked_count.load(Ordering::Acquire) == 0);
+                || (swept && self.combiner.parked_count.load(Ordering::Acquire) == 0);
             if done_combining {
                 active_guard.release();
                 for idx in parked_slots {
@@ -11179,24 +11692,31 @@ impl Versioned {
             }
         };
         loop {
-            for spin in 0..COMBINER_SPIN_LIMIT {
+            let deadline = self.combiner.spin_deadline();
+            let mut spin = 0usize;
+            loop {
                 if slot.state.load(Ordering::Acquire) == SLOT_DONE {
                     return read_done(slot);
                 }
-                if (spin & 63) == 63
-                    && !self.combiner.combiner_active.load(Ordering::Acquire)
-                    && self
-                        .combiner
-                        .combiner_active
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
-                    self.drain_combiner_slots();
-                    if slot.state.load(Ordering::Acquire) == SLOT_DONE {
-                        return read_done(slot);
+                if (spin & 63) == 63 {
+                    if !self.combiner.combiner_active.load(Ordering::Acquire)
+                        && self
+                            .combiner
+                            .combiner_active
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        self.drain_combiner_slots();
+                        if slot.state.load(Ordering::Acquire) == SLOT_DONE {
+                            return read_done(slot);
+                        }
+                    }
+                    if CommitCombiner::spin_expired(deadline) {
+                        break;
                     }
                 }
                 std::hint::spin_loop();
+                spin = spin.wrapping_add(1);
             }
 
             let mut guard = slot.park_lock.lock();
@@ -11302,40 +11822,29 @@ impl Versioned {
             // writer (FWW already verified `newest <= txn.start`) nor an outgoing `rw`-edge with a
             // later concurrent writer (FWW rejects any later concurrent write to `k`). Pruning
             // subsumed point reads off-lock eliminates redundant `recent` scans and enables
-            // lock-free parallel commit sequencing.
+            // lock-free parallel commit sequencing. Both lists are in access order and a statement
+            // writes a key after it reads it, so one pass over each settles it in O(reads +
+            // writes): a read not met in that order is kept, never pruned wrongly.
             if !txn.changed.is_empty()
                 && !reads.lost
                 && reads.spans.is_empty()
                 && !reads.points.is_empty()
             {
-                if let ([(rt, rk)], [(wt, wk)]) = (reads.points.as_slice(), txn.changed.as_slice())
-                {
-                    if rt == wt && rk.as_slice() == wk.as_slice() {
-                        reads.clear();
-                        if read_bytes > 0 {
-                            txn.release_credit(read_bytes);
-                            read_bytes = 0;
+                let mut writes = txn.changed.iter().peekable();
+                let all_subsumed = reads.points.iter().all(|(rt, rk)| {
+                    while let Some((wt, wk)) = writes.peek() {
+                        if wt == rt && wk.as_slice() == rk.as_slice() {
+                            return true;
                         }
+                        writes.next();
                     }
-                } else if reads.points.len() <= 8 {
-                    let mut all_subsumed = true;
-                    for (rt, rk) in &reads.points {
-                        let rk_bytes = rk.as_slice();
-                        if !txn
-                            .changed
-                            .iter()
-                            .any(|(wt, wk)| wt == rt && wk.as_slice() == rk_bytes)
-                        {
-                            all_subsumed = false;
-                            break;
-                        }
-                    }
-                    if all_subsumed {
-                        reads.clear();
-                        if read_bytes > 0 {
-                            txn.release_credit(read_bytes);
-                            read_bytes = 0;
-                        }
+                    false
+                });
+                if all_subsumed {
+                    reads.clear();
+                    if read_bytes > 0 {
+                        txn.release_credit(read_bytes);
+                        read_bytes = 0;
                     }
                 }
             }
@@ -11427,10 +11936,10 @@ impl Versioned {
                         }
                         let turn = redo.current_turn();
                         let parity = redo.current_parity();
-                        if !self.clock.epoch_dirty.load(Ordering::Relaxed) {
+                        if !self.clock.epoch_dirty.load(Ordering::Acquire) {
                             self.clock.epoch_dirty.store(true, Ordering::Release);
                         }
-                        if !self.clock.any_parallel.load(Ordering::Relaxed) {
+                        if !self.clock.any_parallel.load(Ordering::Acquire) {
                             self.clock.any_parallel.store(true, Ordering::Release);
                         }
                         let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
@@ -11551,13 +12060,20 @@ impl Versioned {
                     }
                 }
                 let pub_shared = self.clock.publish_gate.read();
+                // Everything that can fail runs before the redo append, which can't be taken back:
+                // a rowid noted here for a commit then refused leaves only a gap in the rowids
+                // allocated next, never a rowid allocated twice.
                 let pre_check: Result<()> = (|| {
                     if self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen {
                         return Err(LimboError::SchemaConflict);
                     }
                     redo.usable()?;
                     for tr in &txn.rowid_trees {
-                        self.with_tree_or_dropped_unpinned(tr.tree_id, |_| {})?;
+                        self.with_tree_or_dropped_unpinned(tr.tree_id, |t| {
+                            if let Some(max_touched) = tr.max_touched {
+                                t.note_committed_rowid_on_shard(tr.shard, max_touched);
+                            }
+                        })?;
                     }
                     Ok(())
                 })();
@@ -11579,10 +12095,10 @@ impl Versioned {
                             Ok(()) => {
                                 let turn = redo.current_turn();
                                 let parity = redo.current_parity();
-                                if !self.clock.epoch_dirty.load(Ordering::Relaxed) {
+                                if !self.clock.epoch_dirty.load(Ordering::Acquire) {
                                     self.clock.epoch_dirty.store(true, Ordering::Release);
                                 }
-                                if !self.clock.any_parallel.load(Ordering::Relaxed) {
+                                if !self.clock.any_parallel.load(Ordering::Acquire) {
                                     self.clock.any_parallel.store(true, Ordering::Release);
                                 }
                                 let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
@@ -11595,29 +12111,9 @@ impl Versioned {
                                     .and_then(|ready| {
                                         redo.push_framed_parallel_parity(ready, turn, parity)
                                     });
-                                if append_res.is_ok() {
-                                    for tr in &txn.rowid_trees {
-                                        if let Some(max_touched) = tr.max_touched {
-                                            let _ = self.with_tree_or_dropped_unpinned(
-                                                tr.tree_id,
-                                                |t| {
-                                                    t.note_committed_rowid_on_shard(
-                                                        tr.shard,
-                                                        max_touched,
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
                                 drop(pub_shared);
                                 match append_res {
                                     Ok(()) => {
-                                        if !defer_visible
-                                            && self.clock.visible.load(Ordering::Acquire) < ts
-                                        {
-                                            let _ = self.clock.seal_if_dirty();
-                                        }
                                         parallel_done = Some((Ok(ts), Some(lane)));
                                     }
                                     Err(e) => {
@@ -13511,7 +14007,7 @@ impl Versioned {
                     let mut heads = shard.write();
                     let mut ripe_live_keys: SmallVec<[ReadKey; 32]> = SmallVec::new();
                     for (key, head) in heads.iter() {
-                        if let Writer::Committed(ts) = self.clock.resolve(head.writer_id())? {
+                        if let Writer::Committed(ts) = self.clock.resolve_head(head)? {
                             if ts <= lwm {
                                 if head.removed {
                                     ripe_tombstones.push(key.clone());
@@ -13560,7 +14056,7 @@ impl Versioned {
                         let mut heads = shard.write();
                         let ripe = match heads.get(key_bytes) {
                             Some(head) => {
-                                matches!(self.clock.resolve(head.writer_id())?, Writer::Committed(ts) if ts <= lwm)
+                                matches!(self.clock.resolve_head(head)?, Writer::Committed(ts) if ts <= lwm)
                             }
                             None => false,
                         };
@@ -13607,7 +14103,7 @@ impl Versioned {
                         let Some(head) = heads.get(key_bytes) else {
                             return Ok((Change::Keep, false));
                         };
-                        let Writer::Committed(ts) = self.clock.resolve(head.writer_id())? else {
+                        let Writer::Committed(ts) = self.clock.resolve_head(head)? else {
                             return Ok((Change::Keep, false));
                         };
                         if ts <= lwm {
@@ -13650,7 +14146,7 @@ impl Versioned {
                         if head.undo_head.is_none() {
                             continue;
                         }
-                        let cell_ts = match self.clock.resolve(head.writer_id())? {
+                        let cell_ts = match self.clock.resolve_head(head)? {
                             Writer::Committed(ts) => Some(ts),
                             Writer::Open(_) | Writer::Aborted => None,
                         };
@@ -13997,6 +14493,77 @@ mod tests {
 
     fn db() -> Versioned {
         Versioned::new(20_000, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap()
+    }
+
+    /// AC-NS.2.1, CLAUDE.md §2 (from rev2-v2-agy `take-inline-prune-budget-leak`): a head shard
+    /// full of ripe committed heads, a budget nearly spent, and a put of a large new key into that
+    /// shard: its inline prune frees the ripe heads' credit, then the rest of the new head's
+    /// credit is refused. Expect: the put refused with `MemoryBudget`, and once every
+    /// transaction has ended and versions are collected, the budget holds what it held at the
+    /// start (no credit kept for the head never made).
+    #[test]
+    fn a_refused_put_after_an_inline_prune_keeps_no_credit() {
+        let v = Versioned::new(64, 2, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Snapshot)
+            .with_budget(16 * 1024);
+        let tree0 = v.tree(0).unwrap();
+        let tree1 = v.tree(1).unwrap();
+        let mut d = Descender::new();
+        let baseline = v.budget_held();
+        let warm = {
+            let mut t = v
+                .clock
+                .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                .unwrap();
+            tree1
+                .put(&v.pool, &mut d, &v.clock, &mut t, &[b'w'; 800], b"v")
+                .unwrap();
+            v.abort_returning_scratch(t, &mut d).unwrap().unwrap()
+        };
+        for last in 0u8..3 {
+            let mut t = v.clock.begin().unwrap();
+            tree0
+                .put(&v.pool, &mut d, &v.clock, &mut t, &[0, last], b"v")
+                .unwrap();
+            v.commit(t, &mut d).unwrap();
+        }
+        let shards = 4096;
+        let bucket = shard_of_len(&[0, 0], shards);
+        let mut big = vec![b'X'; 800];
+        let nonce = (0u64..1_000_000)
+            .find(|n| {
+                big[..8].copy_from_slice(&n.to_be_bytes());
+                shard_of_len(&big, shards) == bucket
+            })
+            .expect("an 800-byte key in the ripe heads' shard");
+        big[..8].copy_from_slice(&nonce.to_be_bytes());
+        let mut filler = v.clock.begin().unwrap();
+        for f in 0..500u64 {
+            let mut fk = vec![b'f'; 64];
+            fk[..8].copy_from_slice(&f.to_be_bytes());
+            if tree1
+                .put(&v.pool, &mut d, &v.clock, &mut filler, &fk, b"v")
+                .is_err()
+            {
+                break;
+            }
+        }
+        let mut probe = v.clock.begin_with_scratch(warm).unwrap();
+        let refused = tree0.put(&v.pool, &mut d, &v.clock, &mut probe, &big, b"v");
+        assert!(
+            matches!(refused, Err(LimboError::MemoryBudget(_))),
+            "{refused:?}"
+        );
+        v.abort(probe, &mut d).unwrap();
+        v.abort(filler, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        assert_eq!(v.versioned_rows(), 0);
+        assert_eq!(
+            v.budget_held(),
+            baseline,
+            "credit kept after every transaction ended"
+        );
     }
 
     /// S1.5.4 (v1-gemini P1 #5b): buffer a header with OID 100, take a savepoint, buffer one with
@@ -17494,10 +18061,12 @@ mod tests {
         );
     }
 
+    /// T-T1.3.1: a reserved `Op::EpochSeal` stays unsettled, holding `durable_visible` below its
+    /// epoch, until it is written and settled.
     #[test]
-    fn has_pending_seal_remains_true_while_reserved_seal_is_in_flight() {
+    fn a_reserved_seal_stays_unsettled_until_settled() {
         let clock = Clock::new(1 << 20);
-        assert!(!clock.has_pending_seal());
+        assert!(!clock.has_unsettled_seal());
         // Simulate a parallel epoch commit marking `epoch_dirty`.
         {
             let _shared = clock.publish_gate.read();
@@ -17505,16 +18074,322 @@ mod tests {
             assert!(ts >= 2);
             clock.epoch_dirty.store(true, Ordering::Release);
         }
-        assert!(clock.has_pending_seal());
+        assert!(clock.has_unsettled_seal());
         // Reserve the `Op::EpochSeal` timestamp (before disk write/fsync finishes).
-        let (seal_ts, seal) = clock.seal_for_durable_flush_with(|| {}).unwrap();
+        let mut flipped = 0;
+        let (seal_ts, seal) = clock.seal_for_durable_flush(|| flipped += 1).unwrap();
         assert_eq!(seal, Some((0, seal_ts)));
+        assert_eq!(flipped, 1, "a fresh reservation runs its callback once");
         assert!(
-            clock.has_pending_seal(),
-            "has_pending_seal must remain true until durable_visible reaches reserved seal_ts"
+            clock.has_unsettled_seal(),
+            "a reserved seal stays unsettled until it is settled"
         );
-        // Once durable_visible catches up after fsync, has_pending_seal clears cleanly.
         clock.advance_durable(seal_ts);
-        assert!(!clock.has_pending_seal());
+        assert!(
+            clock.durable_published() < seal_ts,
+            "durable_visible never passes an unsettled seal's epoch"
+        );
+        // Asking again returns the same reservation without running the callback.
+        assert_eq!(
+            clock.seal_for_durable_flush(|| flipped += 1).unwrap(),
+            (seal_ts, Some((0, seal_ts)))
+        );
+        assert_eq!(flipped, 1);
+        clock.settle_seal(seal_ts);
+        assert!(!clock.has_unsettled_seal());
+        clock.advance_durable(seal_ts);
+        assert_eq!(clock.durable_published(), seal_ts);
+    }
+
+    /// AC-T1.3.6 (rev6-v2 Blocker 1): an overflow transaction that wrote a row and is dropped
+    /// unfinished leaves that row's head naming its id. Expect the id to keep resolving as
+    /// aborted after reclaim, and the key to keep reading its committed value, rather than
+    /// failing with an id the clock no longer knows.
+    #[test]
+    fn a_dropped_overflow_writer_leaves_its_rows_readable() {
+        let v = Versioned::new(512, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Snapshot);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        {
+            let mut init = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut init, b"k", b"v0")
+                .unwrap();
+            v.commit(init, &mut d).unwrap();
+        }
+        let max_slabs = status_max_slabs();
+        let mut pins = Vec::with_capacity(max_slabs);
+        for _ in 0..max_slabs {
+            pins.push(v.clock.begin().unwrap());
+            let rest = v
+                .clock
+                .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                .unwrap();
+            drop(rest);
+        }
+
+        let mut ov = v.clock.begin().unwrap();
+        assert!(ov.overflow.is_some());
+        let ov_id = ov.id;
+        t.put(&v.pool, &mut d, &v.clock, &mut ov, b"k", b"dropped")
+            .unwrap();
+        drop(ov);
+        v.clock.try_reclaim_status_slabs();
+        assert_eq!(v.clock.resolve(ov_id).unwrap(), Writer::Aborted);
+
+        let snap = v.clock.snapshot().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap, b"k").unwrap(),
+            Some(b"v0".to_vec())
+        );
+        v.clock.close(snap.start);
+        drop(pins);
+        v.clock.try_reclaim_status_slabs();
+
+        let snap = v.clock.snapshot().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap, b"k").unwrap(),
+            Some(b"v0".to_vec())
+        );
+        v.clock.close(snap.start);
+    }
+
+    /// AC-T1.3.6 (v2-ring-pool-gate Blocker 1): force transactions into `OverflowStates` by
+    /// pinning every status ring slab, hold an `op_workers` reclamation guard while committing and
+    /// forgetting an overflow transaction, and also race concurrent overflow commits against
+    /// readers. Expect the retired overflow entry to stay resolvable until the guard drops, then
+    /// drain to zero on reclaim, and concurrent readers to see zero `InternalError`s.
+    #[test]
+    fn overflow_states_epoch_retire_keeps_concurrent_readers_resolvable_and_drains() {
+        let v = Arc::new(
+            Versioned::new(512, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+                .unwrap()
+                .with_validation(Validation::Snapshot),
+        );
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        {
+            let mut init = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut init, b"k", b"v0")
+                .unwrap();
+            v.commit(init, &mut d).unwrap();
+        }
+
+        // Pin one open transaction in every ring slab so every subsequent transaction spills to
+        // `OverflowStates`.
+        let max_slabs = status_max_slabs();
+        let mut pins = Vec::with_capacity(max_slabs);
+        for _ in 0..max_slabs {
+            pins.push(v.clock.begin().unwrap());
+            let rest = v
+                .clock
+                .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                .unwrap();
+            drop(rest);
+        }
+
+        // 1. Deterministic epoch-pinning oracle: an active `op_workers` EpochGuard keeps a
+        //    forgotten stamped overflow entry resolvable until the guard drops and reclaim runs.
+        let op_guard = v.clock.op_workers.enter_reclaim_epoch().unwrap();
+        let mut ov = v.clock.begin().unwrap();
+        assert!(ov.overflow.is_some());
+        let ov_id = ov.id;
+        let ts = v.clock.commit(&ov, |_, _| Ok(())).unwrap();
+        ov.finalized = true;
+        let _ = v.clock.forget(&mut ov, false, true).unwrap();
+        drop(ov);
+        assert_eq!(
+            v.clock.resolve_pinned(ov_id, &op_guard).unwrap(),
+            Writer::Committed(ts),
+            "retired overflow status must remain resolvable while an older EpochGuard is active"
+        );
+        drop(op_guard);
+        v.clock.try_reclaim_status_slabs();
+        assert!(
+            v.clock.resolve(ov_id).is_err(),
+            "retired overflow status must drain once every older EpochGuard has exited"
+        );
+        assert_eq!(
+            v.clock
+                .overflow
+                .get()
+                .unwrap()
+                .count
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // 2. Concurrent overflow commits + concurrent readers on the same hot key `b"k"`.
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let v = Arc::clone(&v);
+            let t = t.clone();
+            let stop = Arc::clone(&stop);
+            let reads = Arc::clone(&reads);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                let mut rd = Descender::new();
+                start.wait();
+                while !stop.load(Ordering::Acquire) {
+                    let snap = v.clock.snapshot().unwrap();
+                    let val = t.get(&v.pool, &mut rd, &v.clock, &snap, b"k").unwrap();
+                    assert!(val.is_some());
+                    v.clock.close(snap.start);
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        start.wait();
+        for i in 0..512u64 {
+            let mut w = v.clock.begin().unwrap();
+            assert!(w.overflow.is_some());
+            t.put(&v.pool, &mut d, &v.clock, &mut w, b"k", &i.to_le_bytes())
+                .unwrap();
+            v.commit(w, &mut d).unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(reads.load(Ordering::Acquire) > 0);
+        v.clock.try_reclaim_status_slabs();
+        assert_eq!(
+            v.clock
+                .overflow
+                .get()
+                .unwrap()
+                .count
+                .load(Ordering::Acquire),
+            0
+        );
+
+        for pin in pins {
+            v.abort(pin, &mut d).unwrap();
+        }
+    }
+
+    /// AC-T1.3.6 (v2-ring-pool-gate Blocker 2): trigger a `Busy` spill from single-ID
+    /// `Clock::begin()` across every ring slot, release and collect all pins, then run
+    /// `begin_with_scratch()` and verify zero slabs are zombied (`occupied_slabs() == 0` after
+    /// `collect()`, and subsequent `Clock::begin()` calls stay in `TxnStatusTable`, never
+    /// spilling to `OverflowStates`).
+    #[test]
+    fn clock_begin_transient_busy_spills_never_zombie_status_slabs() {
+        let v = Versioned::new(256, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Snapshot);
+        let mut d = Descender::new();
+        let max_slabs = status_max_slabs();
+        let batch = (max_slabs / 2).clamp(1, 512);
+        let mut done = 0usize;
+        while done < max_slabs {
+            let n = (max_slabs - done).min(batch);
+            let mut pins = Vec::with_capacity(n);
+            for _ in 0..n {
+                pins.push(v.clock.begin().unwrap());
+                let rest = v
+                    .clock
+                    .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                    .unwrap();
+                drop(rest);
+            }
+            for _ in 0..(max_slabs - n) {
+                let filler = v
+                    .clock
+                    .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                    .unwrap();
+                drop(filler);
+            }
+            for pin in pins {
+                let spill = v.clock.begin().unwrap();
+                drop(pin);
+                let _ = v.collect(&mut d).unwrap();
+                let next = v
+                    .clock
+                    .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                    .unwrap();
+                drop(next);
+                drop(spill);
+            }
+            done += n;
+        }
+        for _ in 0..4 {
+            let _ = v.collect(&mut d).unwrap();
+        }
+        assert_eq!(
+            v.clock.statuses.occupied_slabs(),
+            0,
+            "every status slab must reclaim cleanly with zero permanent zombies"
+        );
+        let fresh: Vec<_> = (0..STATUS_SLAB_LEN)
+            .map(|_| v.clock.begin().unwrap())
+            .collect();
+        assert!(
+            fresh.iter().all(|txn| txn.overflow.is_none()),
+            "post-recovery begins must use the reclaimed status ring rather than OverflowStates"
+        );
+        drop(fresh);
+        let _ = v.collect(&mut d).unwrap();
+        assert_eq!(v.clock.statuses.occupied_slabs(), 0);
+    }
+
+    /// AC-NS.2.1 (v2-ring-pool-gate Blocker 3): verify `ShardedGate` enforces strict mutual
+    /// exclusion between concurrent `read()` holders across threads and exclusive `write()`
+    /// sections with zero races.
+    #[test]
+    fn sharded_gate_enforces_reader_writer_mutual_exclusion() {
+        let gate = Arc::new(ShardedGate::new());
+        let active_readers = Arc::new(AtomicUsize::new(0));
+        let active_writers = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let gate = Arc::clone(&gate);
+            let active_readers = Arc::clone(&active_readers);
+            let active_writers = Arc::clone(&active_writers);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..1_000 {
+                    let _r = gate.read();
+                    active_readers.fetch_add(1, Ordering::AcqRel);
+                    assert_eq!(
+                        active_writers.load(Ordering::Acquire),
+                        0,
+                        "reader entered while exclusive writer was active"
+                    );
+                    active_readers.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let gate = Arc::clone(&gate);
+            let active_readers = Arc::clone(&active_readers);
+            let active_writers = Arc::clone(&active_writers);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..400 {
+                    let _w = gate.write();
+                    let prev_w = active_writers.fetch_add(1, Ordering::AcqRel);
+                    assert_eq!(prev_w, 0, "two exclusive writers overlapped");
+                    assert_eq!(
+                        active_readers.load(Ordering::Acquire),
+                        0,
+                        "exclusive writer entered while readers were active"
+                    );
+                    active_writers.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(active_readers.load(Ordering::Acquire), 0);
+        assert_eq!(active_writers.load(Ordering::Acquire), 0);
     }
 }

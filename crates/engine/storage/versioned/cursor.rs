@@ -806,21 +806,26 @@ impl VersionedCursor {
         Ok(self.db.v.pool.version(self.rows.leaf)? == self.rows.version)
     }
 
-    /// Seals any active unsealed parallel epoch and renews a fresh autocommit write transaction's
-    /// snapshot (zero writes and zero reads so far) so read-your-writes on scans or duplicate keys
-    /// sees immediately prior unsealed commits (`AC-NS.2.1`).
+    /// Seals any active unsealed parallel epoch and renews the snapshot of an autocommit write
+    /// transaction that deferred its seal at begin and has neither read nor written since, so
+    /// read-your-writes on scans or duplicate keys sees immediately prior unsealed commits; any
+    /// other transaction's snapshot stays where it began (`AC-NS.2.1`).
     fn ensure_unsealed_visible_if_fresh(&mut self) -> Result<bool> {
         let Some(ref shared) = self.txn else {
             return Ok(false);
         };
-        if !self.db.v.clock.has_unsealed_epoch() {
+        // Nothing to renew to: no commit is unsealed and none was sealed past the snapshot. The
+        // epoch is read first: a seal stores `visible` before it clears `epoch_dirty`, so a seal
+        // between the snapshot and here shows as `published() > start`.
+        let clock = &self.db.v.clock;
+        if !clock.has_unsealed_epoch() && clock.published() <= self.snap.start {
             return Ok(false);
         }
         let mut guard = shared.lock();
         let Some(txn) = guard.as_mut() else {
             return Ok(false);
         };
-        if txn.wrote() || !txn.reads_empty() {
+        if !txn.takes_unsealed_renewal() {
             return Ok(false);
         }
         self.db.v.clock.renew(txn)?;
@@ -964,6 +969,7 @@ impl VersionedCursor {
     /// The largest rowid of the table's rows, read as a reading cursor reads it: the transaction keeps
     /// no read of it, so no insert past it refuses its commit (`Dialect::next_rowid`).
     pub(crate) fn largest_rowid(&mut self) -> Result<Option<i64>> {
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
         let txn = self.txn.take();
         let rowid = match self.last_before(&Point::Last) {
             Ok(true) => self.rowid_now(),
@@ -981,6 +987,7 @@ impl VersionedCursor {
     /// uncommitted writes) without recording an SSI tail span, so `RowidAllocator` lazy seeding
     /// never populates `committed_max` with an uncommitted rowid.
     fn largest_committed_rowid(&mut self) -> Result<Option<i64>> {
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
         let txn = self.txn.take();
         let saved_snap = self.snap;
         self.snap = saved_snap.committed_only();

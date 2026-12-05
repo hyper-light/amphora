@@ -1430,9 +1430,9 @@ pub fn op_open_read(
     if *db == crate::MAIN_DB_ID {
         if let Some(switch) = program.connection.main_versioned() {
             let for_write = !program.is_readonly();
-            let autocommit = program.connection.get_auto_commit();
+            let opening = program.opening();
             if try_reuse_versioned_cursor(
-                state, *cursor_id, switch, *root_page, for_write, autocommit,
+                state, *cursor_id, switch, *root_page, for_write, opening,
             )? {
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
@@ -1444,7 +1444,7 @@ pub fn op_open_read(
                 *root_page,
                 &pager,
                 for_write,
-                autocommit,
+                opening,
             )? {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;
@@ -1453,10 +1453,8 @@ pub fn op_open_read(
         }
     } else if let Some(switch) = program.connection.versioned_for(*db) {
         let for_write = !program.is_readonly();
-        let autocommit = program.connection.get_auto_commit();
-        if try_reuse_versioned_cursor(
-            state, *cursor_id, &switch, *root_page, for_write, autocommit,
-        )? {
+        let opening = program.opening();
+        if try_reuse_versioned_cursor(state, *cursor_id, &switch, *root_page, for_write, opening)? {
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
@@ -1467,7 +1465,7 @@ pub fn op_open_read(
             *root_page,
             &pager,
             for_write,
-            autocommit,
+            opening,
         )? {
             replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
             state.pc += 1;
@@ -4875,7 +4873,7 @@ pub fn halt(
     // If pending_fail_error is set, we were in the middle of committing partial changes
     // for FAIL mode and need to continue the commit, then return the stored error.
     if let Some(pending_error) = state.pending_fail_error.take() {
-        match program.commit_txn(pager.clone(), state, mv_store.as_ref(), false)? {
+        match program.commit_txn(pager.clone(), state, mv_store.as_ref(), false, false)? {
             IOResult::Done(_) => {
                 index_method_on_transaction_committed_all(state, &program.connection);
                 return Err(pending_error.into());
@@ -4989,8 +4987,8 @@ pub fn halt(
             return_if_io!(state, index_method_stage_statement_all(state));
             state.end_statement(&program.connection, pager, EndStatement::ReleaseSavepoint)?;
 
-            // Commit the transaction with partial changes
-            match program.commit_txn(pager.clone(), state, mv_store.as_ref(), false)? {
+            // Commit the transaction with partial changes, durable before the error returns.
+            match program.commit_txn(pager.clone(), state, mv_store.as_ref(), false, false)? {
                 IOResult::Done(_) => {
                     index_method_on_transaction_committed_all(state, &program.connection);
                     return Err(error.into());
@@ -5080,7 +5078,14 @@ pub fn halt(
             // `sqlite_sequence` is already in sync, so the commit does
             // not invoke a sequence flush — keeping op_halt within the
             // vdbe async contract.
-            let result = program.commit_txn(pager.clone(), state, mv_store.as_ref(), false);
+            let async_durable = state.async_commit_durability;
+            let result = program.commit_txn(
+                pager.clone(),
+                state,
+                mv_store.as_ref(),
+                false,
+                async_durable,
+            );
             let result = state.done_or_suspend(result);
             // Apply deferred CDC state and reset CDC txn ID after successful commit
             if matches!(result, Ok(InsnFunctionStepResult::Done)) {
@@ -5125,6 +5130,7 @@ pub fn halt(
                 program.connection.set_capture_data_changes_info(cdc_info);
             }
             if program.change_cnt_on {
+                program.settle_shown_snapshot()?;
                 program
                     .connection
                     .set_changes(state.n_change.load(Ordering::SeqCst));
@@ -5150,6 +5156,8 @@ pub fn halt(
             program.connection.set_capture_data_changes_info(cdc_info);
         }
         if program.change_cnt_on {
+            // Its count shows its snapshot before the transaction's commit is durable.
+            program.settle_shown_snapshot()?;
             program
                 .connection
                 .set_changes(state.n_change.load(Ordering::SeqCst));
@@ -6508,7 +6516,14 @@ pub fn op_auto_commit(
     // (CommittingAttached), MVCC commits (CommittingMvcc), and attached
     // MVCC commits (CommittingAttachedMvcc) that yielded on IO and need re-entry.
     if !matches!(state.commit_state, CommitState::Ready) {
-        let res = program.commit_txn(pager.clone(), state, mv_store.as_ref(), *rollback);
+        let async_durable = state.async_commit_durability;
+        let res = program.commit_txn(
+            pager.clone(),
+            state,
+            mv_store.as_ref(),
+            *rollback,
+            async_durable,
+        );
         let res = state.done_or_suspend(res);
         // Only clear after a final, successful non-rollback COMMIT.
         if fk_on
@@ -6658,7 +6673,14 @@ pub fn op_auto_commit(
     // an IO yield would then fail `valid_transition` with a torn-down
     // transaction.
 
-    let res = match program.commit_txn(pager.clone(), state, mv_store.as_ref(), *rollback)? {
+    let async_durable = state.async_commit_durability;
+    let res = match program.commit_txn(
+        pager.clone(),
+        state,
+        mv_store.as_ref(),
+        *rollback,
+        async_durable,
+    )? {
         IOResult::Done(_) => InsnFunctionStepResult::Done,
         IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
     };
@@ -7113,19 +7135,15 @@ pub enum OpProgramState {
     Running(Vec<RunningProgram>),
 }
 
+/// Its finished steps' rows were counted as each ended (`op_reset_count`); a step it was in the
+/// middle of counts none, as SQLite 3.54.1 drops an interrupted trigger frame's `nChange`.
 fn finish_subprogram(
     program: &Program,
-    statement: &Statement,
     is_trigger: bool,
     subprogram_aborted: bool,
     saved_last_insert_rowid: Option<i64>,
     saved_changes_value: Option<i64>,
 ) {
-    let pending_changes = statement.n_total_change();
-    if pending_changes != 0 {
-        program.connection.add_total_changes(pending_changes);
-    }
-
     // Only end trigger execution for normal completion. Error paths
     // already called end_trigger_execution() via abort() in the subprogram.
     if is_trigger && !subprogram_aborted {
@@ -7154,6 +7172,9 @@ pub fn op_reset_count(
         panic!("Expected Insn::ResetCount, got {insn:?}");
     }
 
+    // A trigger step's rows reach `total_changes()` as the step ends, so the trigger's later steps
+    // read the live count (SQLite 3.54.1 `OP_ResetCount`); a refused commit takes them back
+    // (`Program::commit_txn`).
     let nchange = state.n_change.swap(0, Ordering::SeqCst);
     let ntotal_change = state.n_total_change.swap(0, Ordering::SeqCst);
     program.connection.set_changes(nchange);
@@ -7302,7 +7323,6 @@ fn end_program<'a>(
     let aborted = end != ProgramEnd::Done;
     finish_subprogram(
         program,
-        &ended.statement,
         ended.is_trigger,
         aborted,
         ended.saved_last_insert_rowid,
@@ -7418,7 +7438,6 @@ pub(super) fn abort_active_subprogram(
         let aborted = ended.statement.abort_subprogram(err);
         finish_subprogram(
             program,
-            &ended.statement,
             ended.is_trigger,
             true,
             ended.saved_last_insert_rowid,
@@ -14852,6 +14871,28 @@ fn program_has_dependent_views(
     has_dependent_views
 }
 
+/// How a row inserted into a table ends, the same for `op_insert` and `NotExists`'s fused insert:
+/// the row's `rowid` (when its table has one) becomes the connection's last unless `flag` skips
+/// it, and the change counts are recorded as `flag` asks.
+#[inline]
+fn record_inserted_row(
+    program: &Program,
+    state: &mut ProgramState,
+    flag: &InsertFlags,
+    rowid: Option<i64>,
+) {
+    if let Some(rowid) = rowid.filter(|_| !flag.has(InsertFlags::SKIP_LAST_ROWID)) {
+        program.connection.update_last_rowid(rowid);
+    }
+    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
+        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
+            state.record_total_change();
+        } else {
+            state.record_statement_change();
+        }
+    }
+}
+
 pub fn op_insert(
     program: &Program,
     state: &mut ProgramState,
@@ -15120,28 +15161,15 @@ pub fn op_insert(
                     let cursor = cursor.as_btree_mut();
                     cursor.has_rowid()
                 };
-                if has_rowid {
-                    if !flag.has(InsertFlags::SKIP_LAST_ROWID) {
-                        let rowid = match &state.registers[*key_reg].get_value() {
-                            Value::Numeric(Numeric::Integer(i)) => *i,
-                            _ => unreachable!("expected integer key"),
-                        };
-                        program.connection.update_last_rowid(rowid);
+                let rowid = if has_rowid {
+                    match &state.registers[*key_reg].get_value() {
+                        Value::Numeric(Numeric::Integer(i)) => Some(*i),
+                        _ => unreachable!("expected integer key"),
                     }
-                    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                            state.record_total_change();
-                        } else {
-                            state.record_statement_change();
-                        }
-                    }
-                } else if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                    if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                        state.record_total_change();
-                    } else {
-                        state.record_statement_change();
-                    }
-                }
+                } else {
+                    None
+                };
+                record_inserted_row(program, state, flag, rowid);
                 if state.active_op_state.insert().has_dependent_views {
                     if !has_rowid {
                         return Err(LimboError::ParseError(
@@ -16296,10 +16324,9 @@ pub fn op_not_exists(
             usize::try_from(target_pc.as_offset_int()),
         ) {
             if tgt_pc == cur_pc.saturating_add(2) {
-                let conflict_is_terminal = matches!(
-                    program.insns.get(cur_pc.saturating_add(1)),
-                    Some((Insn::Halt { .. } | Insn::Goto { .. }, _))
-                );
+                let conflict = program.insns.get(cur_pc.saturating_add(1));
+                let conflict_is_terminal =
+                    matches!(conflict, Some((Insn::Halt { .. } | Insn::Goto { .. }, _)));
                 if conflict_is_terminal {
                     if let (
                         Some((
@@ -16307,6 +16334,7 @@ pub fn op_not_exists(
                                 start_reg,
                                 count,
                                 dest_reg,
+                                affinity_str,
                                 ..
                             },
                             _,
@@ -16331,7 +16359,13 @@ pub fn op_not_exists(
                         let disjoint_dest = dest_usize != *rowid_reg
                             && (dest_usize < start_usize
                                 || dest_usize >= start_usize.saturating_add(count_usize));
+                        // MakeRecord applies column affinity to its source registers in place
+                        // before the key's absence is known, and a Goto conflict branch goes on
+                        // to read them.
+                        let sources_unchanged_on_conflict = affinity_str.is_none()
+                            || !matches!(conflict, Some((Insn::Goto { .. }, _)));
                         let eligible_insert = *ins_cur == *cursor
+                            && sources_unchanged_on_conflict
                             && *key_reg == *rowid_reg
                             && *record_reg == dest_usize
                             && disjoint_dest
@@ -16361,7 +16395,12 @@ pub fn op_not_exists(
                                 if is_versioned_table {
                                     let skip_installs = program.connection.db.skipping.installs();
                                     let saved_pc = state.pc;
-                                    let _ = op_make_record(program, state, make_rec_insn, pager)?;
+                                    let made =
+                                        op_make_record(program, state, make_rec_insn, pager)?;
+                                    if !matches!(made, InsnFunctionStepResult::Step) {
+                                        state.pc = saved_pc;
+                                        return Ok(made);
+                                    }
                                     let inserted = if let Some(Register::Record(rec)) =
                                         state.registers.get(*record_reg)
                                     {
@@ -16389,14 +16428,7 @@ pub fn op_not_exists(
                                             skip_installs,
                                         );
                                         state.record_rows_written(1);
-                                        program.connection.update_last_rowid(rowid);
-                                        if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                                            if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                                                state.record_total_change();
-                                            } else {
-                                                state.record_statement_change();
-                                            }
-                                        }
+                                        record_inserted_row(program, state, flag, Some(rowid));
                                         state.pc = target_pc.as_offset_int().saturating_add(2);
                                         return Ok(InsnFunctionStepResult::Step);
                                     }
@@ -16471,15 +16503,15 @@ pub fn op_offset_limit(
 // this cursor may be reused for next insert
 // Update: tablemoveto is used to travers on not exists, on insert depending on flags if nonseek it traverses again.
 // If not there might be some optimizations obviously.
-/// Rebinds a recycled [`VersionedCursor`] from `state.versioned_kept` or the connection's
-/// `Switch` spare-cursor pool in place when available.
+/// Rebinds the [`VersionedCursor`] this program kept for `cursor_id` in `state.versioned_kept`
+/// in place when available.
 fn try_reuse_versioned_cursor(
     state: &mut ProgramState,
     cursor_id: usize,
     switch: &crate::storage::versioned::switch::Switch,
     root_page: i64,
     for_write: bool,
-    autocommit: bool,
+    opening: crate::storage::versioned::switch::Opening,
 ) -> Result<bool> {
     if let Some(mut kept) = state
         .versioned_kept
@@ -16490,7 +16522,7 @@ fn try_reuse_versioned_cursor(
             if let Some(vcursor) = (cursor.as_mut() as &mut dyn Any)
                 .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>(
             ) {
-                switch.try_rebind_cursor(vcursor, root_page, for_write, autocommit)?
+                switch.try_rebind_cursor(vcursor, root_page, for_write, opening)?
             } else {
                 false
             }
@@ -16514,7 +16546,7 @@ fn versioned_cursor(
     root_page: i64,
     pager: &Arc<Pager>,
     for_write: bool,
-    autocommit: bool,
+    opening: crate::storage::versioned::switch::Opening,
 ) -> Result<Option<Cursor>> {
     let index = match cursor_type {
         CursorType::BTreeTable(table) if table.has_rowid => None,
@@ -16531,7 +16563,7 @@ fn versioned_cursor(
         _ => return Ok(None),
     };
     let cursor = switch
-        .cursor_with_access(root_page, index, pager.clone(), for_write, autocommit)?
+        .cursor_with_access(root_page, index, pager.clone(), for_write, opening)?
         .watched_by(conn);
     Ok(Some(Cursor::new_btree_dyn(Box::new(cursor))))
 }
@@ -16634,10 +16666,9 @@ pub fn op_open_write(
         // By database, as in `op_open_read`.
         if *db == crate::MAIN_DB_ID {
             if let Some(switch) = program.connection.main_versioned() {
-                let autocommit = program.connection.get_auto_commit();
-                if try_reuse_versioned_cursor(
-                    state, *cursor_id, switch, root_page, true, autocommit,
-                )? {
+                let opening = program.opening();
+                if try_reuse_versioned_cursor(state, *cursor_id, switch, root_page, true, opening)?
+                {
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
                 }
@@ -16648,7 +16679,7 @@ pub fn op_open_write(
                     root_page,
                     &pager,
                     true,
-                    autocommit,
+                    opening,
                 )? {
                     replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                     state.pc += 1;
@@ -16656,9 +16687,8 @@ pub fn op_open_write(
                 }
             }
         } else if let Some(switch) = program.connection.versioned_for(*db) {
-            let autocommit = program.connection.get_auto_commit();
-            if try_reuse_versioned_cursor(state, *cursor_id, &switch, root_page, true, autocommit)?
-            {
+            let opening = program.opening();
+            if try_reuse_versioned_cursor(state, *cursor_id, &switch, root_page, true, opening)? {
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
             }
@@ -16669,7 +16699,7 @@ pub fn op_open_write(
                 root_page,
                 &pager,
                 true,
-                autocommit,
+                opening,
             )? {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;

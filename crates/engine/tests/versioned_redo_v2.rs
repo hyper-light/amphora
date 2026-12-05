@@ -2737,3 +2737,231 @@ fn t_t1_3_1_epoch_member_six_cut_points_and_multilane_recovery() {
         );
     }
 }
+
+/// A disk whose first redo `write_sync` waits, inside the call and before the device sees the
+/// bytes, until the test releases it.
+struct HeldRedoWrite {
+    disk: Simulated,
+    entered: std::sync::mpsc::SyncSender<()>,
+    released: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl HeldRedoWrite {
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+impl Disk for HeldRedoWrite {
+    fn lanes(&self) -> usize {
+        self.disk.lanes()
+    }
+    fn read_at(&self, f: File, off: u64, b: &mut [u8]) -> amphora_engine::Result<usize> {
+        self.disk.read_at(f, off, b)
+    }
+    fn write_at(&self, f: File, off: u64, b: &[u8]) -> amphora_engine::Result<()> {
+        self.disk.write_at(f, off, b)
+    }
+    fn sync(&self, f: File) -> amphora_engine::Result<()> {
+        self.disk.sync(f)
+    }
+    fn len(&self, f: File) -> amphora_engine::Result<u64> {
+        self.disk.len(f)
+    }
+    fn truncate(&self, f: File, n: u64) -> amphora_engine::Result<()> {
+        self.disk.truncate(f, n)
+    }
+    fn write_sync(&self, f: File, off: u64, b: &[u8]) -> amphora_engine::Result<()> {
+        if matches!(f, File::Redo { .. }) {
+            let mut released = self.released.lock().unwrap();
+            if !*released {
+                self.entered.send(()).unwrap();
+                while !*released {
+                    released = self.cv.wait(released).unwrap();
+                }
+            }
+        }
+        self.disk.write_sync(f, off, b)
+    }
+}
+
+/// T-T1.3.1: a commit whose redo `write_sync` has begun but not returned is not durable: neither
+/// `durable()` nor a concurrent `sync_through` reports it so while the bytes are not on disk.
+#[test]
+fn a_redo_write_still_under_way_is_not_reported_durable() {
+    let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+    let disk = Arc::new(HeldRedoWrite {
+        disk: Simulated::new(7, 1).unwrap(),
+        entered: entered_tx,
+        released: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
+    let db = Arc::new(Database::open(disk.clone(), 256, 1, cmp).unwrap());
+    let mut d = Descender::new();
+    let mut txn = db.begin().unwrap();
+    db.put(&mut d, &mut txn, 0, b"one", b"value").unwrap();
+    let ts = db.commit(txn, &mut d, db.lane(), false).unwrap();
+    assert!(db.durable() < ts, "the commit is buffered, not yet durable");
+    let first = {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || db.sync_through(ts))
+    };
+    entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    assert!(
+        db.durable() < ts,
+        "durable() counted a write still under way"
+    );
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let second = {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || {
+            let r = db.sync_through(ts);
+            done_tx.send(()).unwrap();
+            r
+        })
+    };
+    assert!(
+        done.recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "a concurrent sync_through returned while the covering write was still under way"
+    );
+    let image = Database::open(disk.clone(), 256, 1, cmp).unwrap();
+    let snap = image.snapshot().unwrap();
+    assert_eq!(image.get(&mut d, &snap, 0, b"one").unwrap(), None);
+    image.close_snapshot(snap);
+    disk.release();
+    first.join().unwrap().unwrap();
+    second.join().unwrap().unwrap();
+    assert!(db.durable() >= ts);
+    let reopened = Database::open(disk, 256, 1, cmp).unwrap();
+    let snap = reopened.snapshot().unwrap();
+    assert_eq!(
+        reopened.get(&mut d, &snap, 0, b"one").unwrap().as_deref(),
+        Some(b"value".as_slice())
+    );
+}
+
+fn seal_record(from_ts: u64, seal_ts: u64) -> Vec<u8> {
+    redo::encode(seal_ts, &[Op::EpochSeal { from_ts }]).unwrap()
+}
+
+fn put_record(ts: u64) -> Vec<u8> {
+    redo::encode(
+        ts,
+        &[Op::Put {
+            tree: 0,
+            key: ts.to_be_bytes().to_vec(),
+            value: b"v".to_vec(),
+        }],
+    )
+    .unwrap()
+}
+
+/// T-T1.3.1: recovery replays 10^5 alternating legacy commits and sealed parallel epochs
+/// (legacy `b`, parallel `b + 2` on base `b`, seal `b + 3` from `b`) to the last one, in order.
+#[test]
+fn merge_replays_a_hundred_thousand_alternating_sealed_epochs() {
+    const GROUPS: u64 = 100_000;
+    let disk = Simulated::new(9, 1).unwrap();
+    let mut lane = Vec::new();
+    let mut b = 1u64;
+    for _ in 0..GROUPS {
+        lane.extend_from_slice(&put_record(b));
+        lane.extend_from_slice(&put_record(b + 2));
+        lane.extend_from_slice(&seal_record(b, b + 3));
+        b += 4;
+    }
+    disk.write_sync(File::Redo { lane: 0, turn: 0 }, 0, &lane)
+        .unwrap();
+    let replay = redo::merge(redo::read(&disk).unwrap(), 1, 0).unwrap();
+    assert_eq!(replay.newest, 4 * GROUPS);
+    assert_eq!(replay.records.len(), usize::try_from(2 * GROUPS).unwrap());
+    assert!(replay.records.windows(2).all(|w| w[0].ts < w[1].ts));
+}
+
+/// T-T1.3.1: a seal is a bridge from any point at or past its `from_ts`, even one reached only
+/// through a later seal: (5 -> 30) crosses a gap that (10 -> 20) cannot reach from 5.
+#[test]
+fn merge_bridges_through_a_seal_reached_only_after_another() {
+    let disk = Simulated::new(9, 1).unwrap();
+    let mut lane = Vec::new();
+    for ts in 1..=5 {
+        lane.extend_from_slice(&put_record(ts));
+    }
+    lane.extend_from_slice(&put_record(7));
+    lane.extend_from_slice(&put_record(12));
+    lane.extend_from_slice(&seal_record(10, 20));
+    lane.extend_from_slice(&put_record(25));
+    lane.extend_from_slice(&seal_record(5, 30));
+    lane.extend_from_slice(&put_record(31));
+    lane.extend_from_slice(&put_record(33));
+    disk.write_sync(File::Redo { lane: 0, turn: 0 }, 0, &lane)
+        .unwrap();
+    let replay = redo::merge(redo::read(&disk).unwrap(), 1, 0).unwrap();
+    assert_eq!(replay.newest, 31, "stops at the unsealed gap before 33");
+    let replayed: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
+    assert_eq!(replayed, [1, 2, 3, 4, 5, 7, 12, 25, 31]);
+}
+
+/// T-T1.3.1 (recovery replay budget): commits that are logged but not yet flushed still make a
+/// checkpoint due once the redo log a recovery would replay passes twice the data file's size.
+#[test]
+fn unflushed_commits_past_the_redo_budget_run_a_checkpoint() {
+    let disk = Arc::new(Simulated::new(41, 1).unwrap());
+    let db = Database::open(disk.clone(), 256, 1, cmp).unwrap();
+    let initial_data = disk.len(File::Data).unwrap();
+    let lane = db.lane();
+    let mut d = Descender::new();
+    for i in 0u64..400 {
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"key", &i.to_be_bytes())
+            .unwrap();
+        db.commit(txn, &mut d, lane, false).unwrap();
+    }
+    let checkpoint = db.checkpoint_durable();
+    db.sync().unwrap();
+    assert!(
+        checkpoint > 0,
+        "no checkpoint ran though the redo log grew past the data file ({initial_data} bytes)"
+    );
+}
+
+/// The version budget charged for one committed row under a key of `width` bytes, a snapshot
+/// pinning its head.
+fn head_charge(width: usize) -> u64 {
+    let v = Versioned::new(64, 1, |_| cmp())
+        .unwrap()
+        .with_validation(Validation::Snapshot);
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+    let pin = v.clock.snapshot().unwrap();
+    let key = [7u8; 64];
+    let before = v.budget_held();
+    let mut tx = v.clock.begin().unwrap();
+    t.put(&v.pool, &mut d, &v.clock, &mut tx, &key[..width], b"x")
+        .unwrap();
+    v.commit(tx, &mut d).unwrap();
+    let charged = v.budget_held() - before;
+    assert_eq!(v.versioned_rows(), 1);
+    v.clock.close(pin.start);
+    charged
+}
+
+/// CLAUDE.md §2 (memory charged to budgets): a head key one byte past the 24 bytes a head keeps
+/// inline moves all of its bytes to the heap, so the budget grows by the whole key, not one byte.
+#[test]
+fn a_head_key_spilled_past_inline_storage_is_charged_in_full() {
+    let inline = head_charge(24);
+    assert_eq!(head_charge(24), inline, "charges are deterministic");
+    assert!(head_charge(25) - inline >= 25);
+    assert!(head_charge(64) - inline >= 64);
+    assert_eq!(
+        head_charge(23),
+        inline,
+        "inline keys cost the map entry only"
+    );
+}

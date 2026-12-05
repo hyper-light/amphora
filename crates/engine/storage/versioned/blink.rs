@@ -128,7 +128,9 @@ struct FastInnerPage {
 }
 
 enum BoundedStep {
-    MoveRight(Option<u64>),
+    /// The target is at or past this page's high key: follow the B-link right, where that high
+    /// key is the sibling's exact low fence.
+    MoveRight { next: Option<u64>, low_be: u64 },
     Child {
         child: u64,
         level: u8,
@@ -262,7 +264,10 @@ impl FastInnerPage {
     ) -> std::result::Result<BoundedStep, ReadRefused> {
         if let Some(high) = self.high {
             if target_be >= high {
-                return Ok(BoundedStep::MoveRight(self.right));
+                return Ok(BoundedStep::MoveRight {
+                    next: self.right,
+                    low_be: high,
+                });
             }
         }
         let n = self.sep_keys.len();
@@ -2346,9 +2351,9 @@ impl Tree {
                 }
                 .map_err(|_| corrupt_page("inner route past its separators"))?;
                 match step {
-                    BoundedStep::MoveRight(next) => {
+                    BoundedStep::MoveRight { next, low_be } => {
                         page = step_right(pool, &mut moves, page, next)?;
-                        cur_low = None;
+                        cur_low = Some(low_be);
                     }
                     BoundedStep::Child {
                         child,
@@ -2449,9 +2454,9 @@ impl Tree {
                 }
                 .map_err(|_| corrupt_page("inner route past its separators"))?;
                 match step {
-                    BoundedStep::MoveRight(next) => {
+                    BoundedStep::MoveRight { next, low_be } => {
                         page = step_right(pool, &mut moves, page, next)?;
-                        cur_low = None;
+                        cur_low = Some(low_be);
                     }
                     BoundedStep::Child {
                         child,
@@ -5242,6 +5247,73 @@ mod tests {
             page::right(&parent_img).unwrap(),
             None,
             "cached parent inner page must advance past inner splits instead of staying stale"
+        );
+    }
+
+    /// AC-NS.2.1: a descender that followed an inner page's right link before the split reached the
+    /// root keeps the sibling's true low fence for the leaf it caches, so reusing it for a key
+    /// below that fence still finds the existing row (a fresh descender is the oracle).
+    #[test]
+    fn a_reused_descender_finds_keys_below_a_leaf_reached_by_an_inner_right_link() {
+        let pool = Arc::new(Pool::new(2048));
+        let tree = Arc::new(Tree::create(&pool, Box::new(|a, b| a.cmp(b))).unwrap());
+        tree.mark_byte_order();
+        let value = [37u8; 900];
+        let mut d = Descender::new();
+        let mut id = 1u64;
+        let full = (page::PAGE_SIZE - 24) / (2 + 8 + 8 + 2);
+        let parent = loop {
+            tree.put(&pool, &mut d, &id.to_be_bytes(), &value).unwrap();
+            id += 1;
+            assert!(id < 8000, "the tree never grew a full rightmost inner page");
+            let root = pool.read(tree.root()).unwrap();
+            if page::level(&root).unwrap() != 2 {
+                continue;
+            }
+            let p = page::child(&root, page::count(&root).unwrap() - 1).unwrap();
+            let inner = pool.read(p).unwrap();
+            if page::count(&inner).unwrap() == full {
+                break p;
+            }
+        };
+        // A shared root latch lets the writer split the inner page and link its sibling while
+        // posting the separator to the root waits.
+        let root_latch = pool.read(tree.root()).unwrap();
+        let writer = {
+            let (tree, pool) = (Arc::clone(&tree), Arc::clone(&pool));
+            std::thread::spawn(move || {
+                let mut d = Descender::new();
+                for i in id..id + 8 {
+                    tree.put(&pool, &mut d, &i.to_be_bytes(), &value).unwrap();
+                }
+            })
+        };
+        let pivot = loop {
+            let inner = pool.read(parent).unwrap();
+            if let Some(high) = page::high(&inner).unwrap() {
+                break u64::from_be_bytes(high.try_into().unwrap());
+            }
+            drop(inner);
+            assert!(!writer.is_finished(), "the writer split nothing");
+            std::thread::yield_now();
+        };
+        let mut warm = Descender::new();
+        assert_eq!(
+            tree.get(&pool, &mut warm, &pivot.to_be_bytes())
+                .unwrap()
+                .as_deref(),
+            Some(value.as_slice())
+        );
+        drop(root_latch);
+        writer.join().unwrap();
+        let fresh = tree
+            .get(&pool, &mut Descender::new(), &1u64.to_be_bytes())
+            .unwrap();
+        assert_eq!(fresh.as_deref(), Some(value.as_slice()));
+        assert_eq!(
+            tree.get(&pool, &mut warm, &1u64.to_be_bytes()).unwrap(),
+            fresh,
+            "a reused descender lost an existing row"
         );
     }
 }

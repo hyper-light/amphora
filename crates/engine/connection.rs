@@ -5119,9 +5119,10 @@ impl Connection {
             && self.next_attached_mv_tx().is_none()
     }
 
-    /// Returns `true` when `Program::abort()` for an already-completed (`Done`/`Init`) statement
-    /// with clean `ProgramState` is provably a no-op (zero open transactions, WAL locks,
-    /// versioned state, attached pagers, or virtual-table transactions).
+    /// Whether `Program::abort()` for an already-completed (`Done`/`Init`) statement with clean
+    /// `ProgramState` may be skipped: always inside an explicit transaction, which its own
+    /// `COMMIT` or `ROLLBACK` settles; otherwise only with zero open transactions, WAL locks,
+    /// versioned state, attached pagers, or virtual-table transactions.
     #[inline]
     pub(crate) fn is_clean_idle_for_fast_reset(&self, pager: &Pager) -> bool {
         if !self.get_auto_commit() {
@@ -5835,6 +5836,10 @@ impl Connection {
 
     pub(crate) fn add_total_changes(&self, num_changes: i64) {
         self.total_changes.fetch_add(num_changes, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_total_changes(&self, total_changes: i64) {
+        self.total_changes.store(total_changes, Ordering::SeqCst);
     }
 
     pub fn set_changes(&self, num_changes: i64) {

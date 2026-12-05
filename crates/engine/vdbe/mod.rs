@@ -1120,6 +1120,13 @@ pub struct ProgramState {
     has_stmt_transaction: bool,
     pub n_change: AtomicI64,
     pub n_total_change: AtomicI64,
+    /// The connection's `total_changes()` when this statement began: what a refused commit puts
+    /// it back to, its triggers' rows (counted as each of their steps ends) included (AC-NS.2.1).
+    total_changes_before: i64,
+    /// Whether this statement's first `RETURNING` row made durable the snapshot its rows show
+    /// ([`Program::settle_shown_snapshot`]); the rest show that same snapshot, or one a READ
+    /// COMMITTED renewal settled as it began, so they skip the wait (T-T1.3.1).
+    full_row_settled: bool,
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
@@ -1140,8 +1147,9 @@ pub struct ProgramState {
     pub(crate) jit_loops: HashMap<usize, copy_patch::vdbe_loop::VdbeJitLoopState>,
     /// Active streaming copy-and-patch JIT scan state (cleared on completion, bailout, or reset).
     pub(crate) jit_active: Option<Box<copy_patch::vdbe_loop::ActiveVdbeJitScan>>,
-    /// True during a `step_with_waker` invocation so `Program::commit_txn` yields durability
-    /// back to `Statement` (`StepResult::IO` -> `StepResult::Done`) instead of blocking.
+    /// True during a `step_with_waker` invocation, so a commit the step ends with `Done` may
+    /// yield its durability back to `Statement` (`StepResult::IO` -> `StepResult::Done`) instead
+    /// of blocking (the `async_durable` [`Program::commit_txn`] is passed).
     pub(crate) async_commit_durability: bool,
     /// Committed versioned transaction awaiting built-in group-commit `F_FULLFSYNC` before
     /// `Statement` may acknowledge `StepResult::Done`.
@@ -1548,6 +1556,8 @@ impl ProgramState {
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
+            total_changes_before: 0,
+            full_row_settled: false,
             explain_state: RwLock::new(ExplainState::default()),
             pending_fail_error: None,
             pending_fail_prepare_error: None,
@@ -2763,10 +2773,52 @@ pub(crate) fn reads_pager_directly(insns: &[(Insn, usize)]) -> bool {
     })
 }
 
+/// Whether `insns` write blind: the only read of a row already there is one `NotExists` probe of
+/// the key written (`Opening::AutocommitBlindWrite`). Every other instruction is one that reads no
+/// row, runs no loop, and calls out to no function or subprogram that could; any instruction not
+/// named here makes the program reading, which costs at most a seal at its begin.
+pub(crate) fn writes_blind(insns: &[(Insn, usize)]) -> bool {
+    let mut probed = false;
+    insns.iter().all(|(insn, _)| match insn {
+        Insn::NotExists { .. } => !std::mem::replace(&mut probed, true),
+        Insn::Init { .. }
+        | Insn::Transaction { .. }
+        | Insn::Goto { .. }
+        | Insn::Halt { .. }
+        | Insn::HaltIfNull { .. }
+        | Insn::Noop
+        | Insn::Integer { .. }
+        | Insn::Int64 { .. }
+        | Insn::Real { .. }
+        | Insn::String8 { .. }
+        | Insn::Blob { .. }
+        | Insn::Null { .. }
+        | Insn::Variable { .. }
+        | Insn::Copy { .. }
+        | Insn::Affinity { .. }
+        | Insn::TypeCheck { .. }
+        | Insn::MustBeInt { .. }
+        | Insn::SoftNull { .. }
+        | Insn::RealAffinity { .. }
+        | Insn::Cast { .. }
+        | Insn::NotNull { .. }
+        | Insn::IsNull { .. }
+        | Insn::MakeRecord { .. }
+        | Insn::OpenWrite { .. }
+        | Insn::NewRowid { .. }
+        | Insn::Insert { .. }
+        | Insn::IdxInsert { .. }
+        | Insn::Close { .. } => true,
+        _ => false,
+    })
+}
+
 #[derive(Clone)]
 pub struct Program {
     pub(crate) prepared: Arc<PreparedProgram>,
     pub connection: Arc<Connection>,
+    /// [`writes_blind`] of the program's instructions, decided once as it is bound.
+    writes_blind: bool,
 }
 
 /// Captures connection settings at statement preparation time for cache invalidation.
@@ -2809,10 +2861,7 @@ impl PrepareContext {
 
 impl PreparedProgram {
     pub fn bind(self: Arc<Self>, connection: Arc<Connection>) -> Program {
-        Program {
-            prepared: self,
-            connection,
-        }
+        Program::from_prepared(self, connection)
     }
 
     pub fn is_compatible_with(&self, connection: &Connection) -> bool {
@@ -2832,15 +2881,30 @@ impl Program {
     }
 
     pub fn from_prepared(prepared: Arc<PreparedProgram>, connection: Arc<Connection>) -> Self {
+        let writes_blind = !prepared.is_readonly() && writes_blind(&prepared.insns);
         Self {
             prepared,
             connection,
+            writes_blind,
         }
     }
 
     #[inline]
     pub fn is_readonly(&self) -> bool {
         self.prepared().is_readonly()
+    }
+
+    /// How the program stands to the transaction its first versioned cursor begins.
+    #[inline]
+    pub(crate) fn opening(&self) -> crate::storage::versioned::switch::Opening {
+        use crate::storage::versioned::switch::Opening;
+        if !self.connection.get_auto_commit() {
+            Opening::InTransaction
+        } else if self.writes_blind {
+            Opening::AutocommitBlindWrite
+        } else {
+            Opening::Autocommit
+        }
     }
 }
 
@@ -3166,6 +3230,10 @@ impl Program {
         waker: Option<&Waker>,
     ) -> ProgramStep {
         state.async_commit_durability = waker.is_some();
+        if self.change_cnt_on && state.execution_state == ProgramExecutionState::Init {
+            state.total_changes_before = self.connection.total_changes();
+            state.full_row_settled = false;
+        }
         state.execution_state = ProgramExecutionState::Running;
         let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
         let vdbe_trace = self.connection.get_vdbe_trace();
@@ -3178,6 +3246,19 @@ impl Program {
         if state.rows_timed.is_some() {
             self.time_rows(state, entered, &result);
         }
+        // A write's `RETURNING` row shows its snapshot before its own commit is durable.
+        let result = match result {
+            ProgramStep::Row if self.change_cnt_on && !state.full_row_settled => {
+                match self.settle_shown_snapshot() {
+                    Ok(()) => {
+                        state.full_row_settled = true;
+                        ProgramStep::Row
+                    }
+                    Err(e) => ProgramStep::Error(Box::new(e)),
+                }
+            }
+            other => other,
+        };
         match &result {
             ProgramStep::Row => {}
             ProgramStep::Done => {
@@ -3460,12 +3541,21 @@ impl Program {
             .take()
             .expect("the caller checked the pending error");
         match execute::index_method_stage_statement_all(state) {
-            Ok(IOResult::Done(())) => {
-                if let Err(abort_err) = self.abort(pager, Some(&fail_error), state, true) {
-                    tracing::error!("Abort failed after preparing FAIL index methods: {abort_err}");
+            Ok(IOResult::Done(())) => match self.abort(pager, Some(&fail_error), state, true) {
+                Ok(()) => Some(ProgramStep::Error(fail_error.into())),
+                // The kept rows did not commit, so the FAIL error would report a commit that
+                // never happened: the commit's error is the statement's.
+                Err(abort_err) => {
+                    tracing::error!(
+                        target: "amphora.vdbe",
+                        event = "fail_commit_refused",
+                        %fail_error,
+                        %abort_err,
+                        "a FAIL statement's kept rows could not commit"
+                    );
+                    Some(ProgramStep::Error(abort_err.into()))
                 }
-                Some(ProgramStep::Error(fail_error.into()))
-            }
+            },
             Ok(IOResult::IO(io)) => {
                 state.pending_fail_prepare_error = Some(fail_error);
                 io.set_waker(waker);
@@ -3745,12 +3835,54 @@ impl Program {
         }
     }
 
+    /// Commits (or rolls back) the connection's transaction. With `async_durable`, a versioned
+    /// commit hands its durability wait to the `Statement` (`ProgramState::pending_durable`),
+    /// which waits for it before returning `StepResult::Done`: pass it only from a step that ends
+    /// with `Done`, never from one returning an error after it commits (`FAIL`).
     pub fn commit_txn(
         &self,
         pager: Arc<Pager>,
         program_state: &mut ProgramState,
         mv_store: Option<&Arc<MvStore>>,
         rollback: bool,
+        async_durable: bool,
+    ) -> IOResultOr<()> {
+        let ended = self.end_txn(pager, program_state, mv_store, rollback, async_durable);
+        if ended.is_err() && !rollback {
+            self.uncount_refused(program_state);
+        }
+        ended
+    }
+
+    /// A statement whose commit was refused changed no row (AC-NS.2.1): `changes()` is 0 and
+    /// `total_changes()` is where it stood when the statement began, the rows its triggers' steps
+    /// counted as they ended taken back with it.
+    fn uncount_refused(&self, state: &ProgramState) {
+        if self.change_cnt_on {
+            self.connection
+                .set_total_changes(state.total_changes_before);
+            self.connection.set_changes(0);
+        }
+    }
+
+    /// What a write statement shows of its snapshot before its own commit is durable (a
+    /// `RETURNING` row, the rows `changes()` counts in an explicit transaction, a constraint's
+    /// refusal) is shown only once every commit in that snapshot is (T-T1.3.1,
+    /// [`Switch::settle_open_snapshot`]).
+    ///
+    /// [`Switch::settle_open_snapshot`]: crate::storage::versioned::switch::Switch::settle_open_snapshot
+    pub(crate) fn settle_shown_snapshot(&self) -> Result<()> {
+        self.connection
+            .each_versioned(|switch| switch.settle_open_snapshot())
+    }
+
+    fn end_txn(
+        &self,
+        pager: Arc<Pager>,
+        program_state: &mut ProgramState,
+        mv_store: Option<&Arc<MvStore>>,
+        rollback: bool,
+        async_durable: bool,
     ) -> IOResultOr<()> {
         if !rollback {
             turso_assert!(
@@ -3821,12 +3953,6 @@ impl Program {
             self.commit_txn_wal(pager, program_state, rollback)
         }?;
         if !res.is_io() {
-            if self.change_cnt_on {
-                self.connection
-                    .set_changes(program_state.n_change.load(Ordering::SeqCst));
-                self.connection
-                    .add_total_changes(program_state.n_total_change.load(Ordering::SeqCst));
-            }
             let transaction_finished = self.connection.auto_commit.load(Ordering::SeqCst)
                 && self.connection.get_tx_state() == TransactionState::None;
             if transaction_finished {
@@ -3835,7 +3961,7 @@ impl Program {
                 // database, MVCC commit finishes immediately and durability is handed off to
                 // `Statement` (`StepResult::IO` -> `StepResult::Done` post-`F_FULLFSYNC`).
                 let ended = if !rollback
-                    && program_state.async_commit_durability
+                    && async_durable
                     && !self.connection.has_non_main_pagers.load(Ordering::Acquire)
                 {
                     if let Some(main) = self.connection.versioned.as_ref() {
@@ -3882,6 +4008,13 @@ impl Program {
                         self.connection.commit_temp_schema();
                     }
                 }
+            }
+            // Counted once the storage's verdict is in: a refused commit changed no row.
+            if self.change_cnt_on {
+                self.connection
+                    .set_changes(program_state.n_change.load(Ordering::SeqCst));
+                self.connection
+                    .add_total_changes(program_state.n_total_change.load(Ordering::SeqCst));
             }
         }
         Ok(res)
@@ -4532,6 +4665,24 @@ impl Program {
                 // is rolling back the whole MVCC transaction.
             }
             let must_rollback_tx_if_needed = can_autocommit_now || changed_shared_mvcc_auto_txn;
+            // A constraint's refusal shows what the statement's snapshot holds: at `FULL` it is
+            // returned only once that snapshot is durable (T-T1.3.1).
+            if matches!(
+                err,
+                Some(
+                    LimboError::Constraint(_)
+                        | LimboError::ForeignKeyConstraint(_)
+                        | LimboError::Raise(..)
+                )
+            ) {
+                if let Err(e) = self.settle_shown_snapshot() {
+                    capture_abort_error(
+                        &mut abort_error,
+                        e,
+                        "Failed to make the refused statement's snapshot durable",
+                    );
+                }
+            }
             if err.is_some() && !pager.is_checkpointing() {
                 // For ON CONFLICT FAIL, do NOT rollback the statement savepoint —
                 // changes made before the error should persist.
@@ -4586,7 +4737,11 @@ impl Program {
                 // Schema updated errors do not cause a rollback; the statement will be reprepared and retried,
                 // and the caller is expected to handle transaction cleanup explicitly if needed.
                 Some(LimboError::SchemaUpdated) => {}
-                Some(LimboError::WriteWriteConflict | LimboError::SchemaConflict) => {
+                Some(
+                    LimboError::WriteWriteConflict
+                    | LimboError::SchemaConflict
+                    | LimboError::SerializationFailure,
+                ) => {
                     // These MVCC errors mean the current transaction cannot
                     // commit. Roll it back even if this statement opened a
                     // statement savepoint, as DDL does.
@@ -4615,15 +4770,18 @@ impl Program {
                 // - FAIL: don't rollback anything - changes persist, transaction stays active
                 // - ABORT (default): rollback statement, rollback txn if autocommit
                 Some(LimboError::Constraint(_)) | Some(LimboError::Raise(_, _)) => {
-                    match error_action {
+                    // FAIL reports the rows it keeps; every other action keeps none.
+                    let last_change = match error_action {
                         Some(ResolveType::Rollback) if !state.contain_rollback_to_savepoint => {
                             self.rollback_current_txn(pager);
                             // All deferred FK violations are undone by the full rollback.
                             self.connection.clear_deferred_foreign_key_violations();
+                            0
                         }
                         Some(ResolveType::Fail) => {
                             // FAIL: Don't rollback the transaction.
                             // Changes made before the error persist.
+                            let mut committable = true;
                             if let Err(end_stmt_err) = state.end_statement(
                                 &self.connection,
                                 pager,
@@ -4634,8 +4792,34 @@ impl Program {
                                     end_stmt_err,
                                     "Failed to release statement savepoint during abort",
                                 );
+                                committable = false;
                             }
-                            if can_autocommit_now {
+                            if committable && can_autocommit_now {
+                                if let Err(e) = execute::vtab_commit_all(&self.connection) {
+                                    capture_abort_error(
+                                        &mut abort_error,
+                                        e,
+                                        "vtab_commit_all failed during FAIL abort",
+                                    );
+                                    committable = false;
+                                }
+                            }
+                            if can_autocommit_now && !committable {
+                                // The statement's savepoint could not be released or its virtual
+                                // tables committed: its transaction is not committed, and keeps
+                                // no row, as an ABORT keeps none.
+                                execute::index_method_abort_statement_all(state);
+                                if let Err(e) = execute::vtab_rollback_all(&self.connection) {
+                                    capture_abort_error(
+                                        &mut abort_error,
+                                        e,
+                                        "vtab_rollback_all failed during FAIL abort",
+                                    );
+                                }
+                                self.rollback_current_txn(pager);
+                                self.uncount_refused(state);
+                                0
+                            } else if can_autocommit_now {
                                 // Autocommit FAIL: commit partial changes.
                                 // This matches halt()'s FAIL+autocommit path.
                                 // Index-method writes were already staged by
@@ -4643,19 +4827,19 @@ impl Program {
                                 // (the resumable path) before abort() ran, so
                                 // there is nothing left to stage here.
                                 let mv_store = self.connection.mv_store();
-                                if let Err(e) = execute::vtab_commit_all(&self.connection) {
-                                    capture_abort_error(
-                                        &mut abort_error,
-                                        e,
-                                        "vtab_commit_all failed during FAIL abort",
-                                    );
-                                }
+                                // A plain FAIL constraint reaches here after halt() committed
+                                // and delivered it, leaving no transaction for this commit; a
+                                // trigger's FAIL (RAISE(FAIL), or an OR FAIL statement in its
+                                // body) reaches here with the transaction still open.
+                                let commits_here =
+                                    self.connection.get_tx_state() != TransactionState::None;
                                 let mut committed = false;
                                 loop {
                                     match self.commit_txn(
                                         pager.clone(),
                                         state,
                                         mv_store.as_ref(),
+                                        false,
                                         false,
                                     ) {
                                         Ok(IOResult::Done(_)) => {
@@ -4682,19 +4866,48 @@ impl Program {
                                         }
                                     }
                                 }
-                                // Deliver the committed outcome exactly once.
-                                // For a plain constraint error with FAIL
-                                // resolution, halt() already committed and
-                                // delivered it before returning the error;
-                                // only the trigger RAISE(FAIL) shape reaches
-                                // the commit through this arm.
-                                let halt_already_delivered =
-                                    matches!(err, Some(LimboError::Constraint(_)));
-                                if committed && !halt_already_delivered {
-                                    execute::index_method_on_transaction_committed_all(
+                                if committed {
+                                    if commits_here {
+                                        execute::index_method_on_transaction_committed_all(
+                                            state,
+                                            &self.connection,
+                                        );
+                                    }
+                                    state.n_change.load(Ordering::SeqCst)
+                                } else {
+                                    // As halt()'s FAIL commit does when it fails: the error
+                                    // aborts the statement's transaction and keeps no row.
+                                    execute::index_method_abort_statement_all(state);
+                                    self.rollback_current_txn(pager);
+                                    self.uncount_refused(state);
+                                    0
+                                }
+                            } else {
+                                // As halt() does for a statement that does not end its
+                                // transaction: the transaction delivers the rows kept at its end.
+                                if committable {
+                                    if let Err(e) = execute::index_method_register_transaction_all(
                                         state,
                                         &self.connection,
-                                    );
+                                    ) {
+                                        capture_abort_error(
+                                            &mut abort_error,
+                                            e,
+                                            "Failed to register index-method transaction during FAIL abort",
+                                        );
+                                        committable = false;
+                                    }
+                                }
+                                if committable {
+                                    if self.change_cnt_on {
+                                        self.connection.add_total_changes(
+                                            state.n_total_change.load(Ordering::SeqCst),
+                                        );
+                                    }
+                                    state.n_change.load(Ordering::SeqCst)
+                                } else {
+                                    execute::index_method_abort_statement_all(state);
+                                    0
                                 }
                             }
                         }
@@ -4702,11 +4915,8 @@ impl Program {
                             if must_rollback_tx_if_needed {
                                 self.rollback_current_txn(pager);
                             }
+                            0
                         }
-                    }
-                    let last_change = match error_action {
-                        Some(ResolveType::Fail) => state.n_change.load(Ordering::SeqCst),
-                        _ => 0,
                     };
                     self.connection.set_changes(last_change);
                 }

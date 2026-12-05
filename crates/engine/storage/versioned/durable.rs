@@ -174,6 +174,12 @@ fn journal_file(seq: u64) -> File {
 }
 
 /// The bytes `pages` pages take in the data file.
+/// The redo bytes that make a checkpoint due after one left `checkpointed` data bytes: as many as
+/// the data file held, a page at least ([`Database::checkpoint_when_due`]).
+fn checkpoint_threshold(checkpointed: u64) -> u64 {
+    checkpointed.max(u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX))
+}
+
 fn data_bytes(pages: u64) -> Result<u64> {
     to_u64(PAGE_SIZE)?
         .checked_mul(pages)
@@ -512,6 +518,11 @@ impl Journal {
     }
 }
 
+/// Stack scratch for one parallel commit's compressed redo: LZ4's worst-case output for the
+/// largest cell a page holds (`page::MAX_CELL`), so a point commit whose row fits a page
+/// compresses without a lock or the credit budget.
+const INLINE_LZ4_BYTES: usize = lz4_flex::block::get_maximum_output_size(super::page::MAX_CELL);
+
 /// Backing budget for off-lock `MAGIC_V2` LZ4 compression scratch buffers
 /// (`docs/design/engine.md §16.1`).
 enum ScratchBudget {
@@ -670,15 +681,21 @@ impl Lz4ScratchInner {
         self.release(buf_charged.saturating_add(table_credit));
     }
 
-    /// Lock-free, allocation-free stack-buffer LZ4 probe for small single-row redo payloads
-    /// (`raw.len() <= 256`): skips LZ4 below one hardware cache line (where zeroing LZ4's 8 KiB
-    /// hash table dominates) and emits bit-for-bit identical `FLAG_LZ4` / `FLAG_RAW` frames
-    /// without acquiring `self.cached` or touching the global credit budget. Borrows caller stack
-    /// scratch lazily so `< 128 B` payloads pay zero stack zero-fill and zero enum `memmove`.
-    fn prepare_frame_fast_inline<'b>(
+    /// The parallel commit path's frame for a redo of any size, in the `FLAG_LZ4` / `FLAG_RAW`
+    /// format [`Self::prepare_frame`] writes. LZ4 is skipped below one hardware cache line, where
+    /// zeroing its 8 KiB hash table dominates. A payload whose LZ4 worst case fits `stack`
+    /// compresses there without `self.cached`; a larger one compresses into budgeted heap scratch
+    /// that `heap` holds until the commit has appended it. Either way LZ4's hash table, which
+    /// `lz4_flex` allocates on every call, is charged to the budget while it lives, and a budget
+    /// without room for it gets `FLAG_RAW`. `stack` is filled lazily, so a payload below a cache
+    /// line pays no zero-fill.
+    fn prepare_frame_fast<'b, 'g: 'b>(
+        &'g self,
         raw: &[u8],
         op_count: u32,
-        buf_slot: &'b mut Option<[u8; 300]>,
+        local_budget: &Budget,
+        stack: &'b mut Option<[u8; INLINE_LZ4_BYTES]>,
+        heap: &'b mut Option<Lz4ScratchGuard<'g>>,
     ) -> Result<(PreparedFrame, FastRedoPayload<'b>)> {
         let min_lz4_bytes = core::mem::size_of::<super::version::CachePadded<u8>>();
         if raw.len() < min_lz4_bytes || op_count == 0 {
@@ -687,31 +704,43 @@ impl Lz4ScratchInner {
                 FastRedoPayload::Raw,
             ));
         }
-        // LZ4 worst-case bound for 256B input is `256 + 256/255 + 16 = 273 <= 300`.
-        let stack_buf = buf_slot.insert([0u8; 300]);
         let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
-        let Some(dst) = stack_buf.get_mut(..max_out) else {
-            return Ok((
+        if max_out > INLINE_LZ4_BYTES {
+            let (frame, compressed) = self.prepare_frame(raw, op_count, local_budget)?;
+            return Ok(match compressed {
+                Some(guard) => (frame, FastRedoPayload::Slice(heap.insert(guard).as_slice())),
+                None => (frame, FastRedoPayload::Raw),
+            });
+        }
+        let raw_frame = || -> Result<(PreparedFrame, FastRedoPayload<'b>)> {
+            Ok((
                 PreparedFrame::prepare_raw(raw, op_count)?,
                 FastRedoPayload::Raw,
-            ));
+            ))
         };
-        match lz4_flex::block::compress_into(raw, dst) {
+        let Ok(table) = u64::try_from(redo::lz4_table_bytes(raw.len())) else {
+            return raw_frame();
+        };
+        if !self.try_reserve(table, local_budget) {
+            return raw_frame();
+        }
+        let stack_buf = stack.insert([0u8; INLINE_LZ4_BYTES]);
+        let Some(dst) = stack_buf.get_mut(..max_out) else {
+            self.release(table);
+            return raw_frame();
+        };
+        let compressed = lz4_flex::block::compress_into(raw, dst);
+        self.release(table);
+        match compressed {
             Ok(n) if n > 0 && n < raw.len() => {
                 if let Some(comp) = dst.get(..n) {
                     if let Ok(frame) = PreparedFrame::prepare_lz4(raw.len(), comp, op_count) {
                         return Ok((frame, FastRedoPayload::Slice(comp)));
                     }
                 }
-                Ok((
-                    PreparedFrame::prepare_raw(raw, op_count)?,
-                    FastRedoPayload::Raw,
-                ))
+                raw_frame()
             }
-            _ => Ok((
-                PreparedFrame::prepare_raw(raw, op_count)?,
-                FastRedoPayload::Raw,
-            )),
+            _ => raw_frame(),
         }
     }
 
@@ -957,13 +986,25 @@ struct FlusherWork {
 /// Wakers are registered in cache-line-isolated shards deduplicated via [`Waker::will_wake`], so
 /// 25,000+ concurrent in-flight statements sharing worker-thread wakers incur zero per-tx
 /// allocations, zero `Waker::clone` refcount churn, and O(active threads) wakes per `F_FULLFSYNC`.
+/// The built-in group-commit flusher's counters ([`Database::durable_flusher_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DurableFlusherStats {
+    /// Durable flushes the flusher ran.
+    pub flushes: u64,
+    /// Microseconds those flushes took, in all.
+    pub flush_us: u64,
+    /// Commit records the redo log made durable while those flushes ran.
+    pub commits_flushed: u64,
+}
+
 struct DurableFlusher {
     waker_shards: Box<[WakerShard]>,
     flush_epoch: AtomicU64,
     flushes: AtomicU64,
     flush_us: AtomicU64,
+    commits_flushed: AtomicU64,
     has_error: AtomicBool,
-    error: parking_lot::Mutex<Option<String>>,
+    error: parking_lot::Mutex<Option<LimboError>>,
     sleeping: AtomicBool,
     sync_waiters: AtomicUsize,
     work: parking_lot::Mutex<FlusherWork>,
@@ -981,6 +1022,7 @@ impl DurableFlusher {
             flush_epoch: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
             flush_us: AtomicU64::new(0),
+            commits_flushed: AtomicU64::new(0),
             has_error: AtomicBool::new(false),
             error: parking_lot::Mutex::new(None),
             sleeping: AtomicBool::new(false),
@@ -997,13 +1039,14 @@ impl DurableFlusher {
             .spawn(move || {
                 worker_flusher.run_loop(&weak_db);
             }) {
-            Ok(handle) => {
-                *flusher.handle.lock() = Some(handle);
-            }
-            Err(e) => {
-                flusher.record_error(&LimboError::InternalError(format!(
-                    "versioned storage: failed to spawn amphora-vflush: {e}"
-                )));
+            Ok(handle) => *flusher.handle.lock() = Some(handle),
+            // With no flusher thread nothing would ever wake a waiter: every wait is refused with
+            // the spawn failure instead.
+            Err(error) => {
+                flusher.record_error(&LimboError::from(crate::error::CompletionError::IOError(
+                    error.kind(),
+                    "versioned storage: starting the durable flusher thread",
+                )))
             }
         }
         flusher
@@ -1026,7 +1069,7 @@ impl DurableFlusher {
         {
             let mut slot = self.error.lock();
             if slot.is_none() {
-                *slot = Some(err.to_string());
+                *slot = Some(err.clone());
             }
         }
         self.has_error.store(true, Ordering::Release);
@@ -1037,12 +1080,9 @@ impl DurableFlusher {
             return Ok(());
         }
         redo.usable()?;
-        let msg = self
-            .error
-            .lock()
-            .clone()
-            .unwrap_or_else(|| "versioned storage: durable flush failed".to_owned());
-        Err(LimboError::InternalError(msg))
+        Err(self.error.lock().clone().unwrap_or_else(|| {
+            LimboError::InternalError("versioned storage: durable flush failed".to_owned())
+        }))
     }
 
     fn any_wakers_pending(&self) -> bool {
@@ -1169,12 +1209,15 @@ impl DurableFlusher {
             let errored = self.has_error.load(Ordering::Acquire);
             let target = db.v.clock.published();
             let durable = db.v.clock.durable_published();
-            if !errored && (db.v.clock.has_pending_seal() || target > durable) {
+            if !errored && (db.v.clock.has_unsettled_seal() || target > durable) {
                 let t0 = Instant::now();
+                let records_before = db.redo.counters().records;
                 let res = db.flush_durable_through(target);
                 let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let records = db.redo.counters().records.saturating_sub(records_before);
                 self.flushes.fetch_add(1, Ordering::Relaxed);
                 self.flush_us.fetch_add(us, Ordering::Relaxed);
+                self.commits_flushed.fetch_add(records, Ordering::Relaxed);
                 if let Err(ref e) = res {
                     self.record_error(e);
                 }
@@ -1196,7 +1239,7 @@ impl DurableFlusher {
                     self.sleeping.store(true, Ordering::SeqCst);
                     atomic::fence(Ordering::SeqCst);
                     let more_work = !self.has_error.load(Ordering::Acquire)
-                        && (db.v.clock.has_pending_seal()
+                        && (db.v.clock.has_unsettled_seal()
                             || db.v.clock.published() > db.v.clock.durable_published()
                             || self.any_wakers_pending()
                             || self.sync_waiters.load(Ordering::SeqCst) > 0);
@@ -1569,6 +1612,7 @@ impl Database {
         // ([`Redo::switch`]).
         let turn = usize::from(!stamp.seq.is_multiple_of(2));
         let redo = Arc::new(Redo::new(replay.ends, turn, stamp.ts, replay.newest)?);
+        redo.bound_logged_lag(checkpoint_threshold(data_bytes(stamp.allocated)?));
         let lz4_scratch = Lz4ScratchInner::new(
             v.pool.source().map(|_| v.clock.budget().credit_source()),
             redo.lane_count(),
@@ -1714,6 +1758,7 @@ impl Database {
         v.pool.settle(epoch, allocated)?;
         v.clock.enable_durable_snapshots(0);
         let redo = Arc::new(Redo::new(ends, 0, 0, 0)?);
+        redo.bound_logged_lag(checkpoint_threshold(data_bytes(allocated)?));
         let lz4_scratch = Lz4ScratchInner::new(
             v.pool.source().map(|_| v.clock.budget().credit_source()),
             redo.lane_count(),
@@ -1823,6 +1868,7 @@ impl Database {
         let payload = compressed
             .as_ref()
             .map_or(ops_stream.as_slice(), Lz4ScratchGuard::as_slice);
+        self.settle_seals_gate_held()?;
         let txn = self.v.clock.begin()?;
         let mut lane = self.redo.route_lane(0);
         let ts = self.v.commit_logged(
@@ -1894,8 +1940,7 @@ impl Database {
         if next_oid <= cur_oid {
             let oid_ts = self.header_oid_ts.load(Ordering::Acquire);
             if oid_ts > 0 && self.redo.durable() < oid_ts {
-                self.redo.sync_all_arc(&self.disk, oid_ts)?;
-                self.v.clock.advance_durable(oid_ts);
+                self.flush_durable_through(oid_ts)?;
             }
             return Ok(self.committed_pg_next_oid.load(Ordering::Acquire));
         }
@@ -2749,14 +2794,14 @@ impl Database {
                 && !txn_has_header
                 && oid_floor <= self.committed_pg_next_oid.load(Ordering::Acquire)
                 && !self.has_columns.load(Ordering::Acquire)
-                && !txn.has_buffered_writes()
-                && txn.redo_len() <= 256;
+                && !txn.has_buffered_writes();
             if fast_eligible {
                 let defer_visible = matches!(
                     opts.durability,
                     CommitDurability::GroupFlusher | CommitDurability::Deferred
                 );
-                let mut lz4_buf: Option<[u8; 300]> = None;
+                let mut lz4_stack: Option<[u8; INLINE_LZ4_BYTES]> = None;
+                let mut lz4_heap: Option<Lz4ScratchGuard<'_>> = None;
                 let (ts, lane) = self.v.commit_logged_fast_in_place(
                     txn,
                     d,
@@ -2769,10 +2814,12 @@ impl Database {
                     &self.redo,
                     |redo| {
                         changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
-                        Lz4ScratchInner::prepare_frame_fast_inline(
+                        self.lz4_scratch.prepare_frame_fast(
                             redo.as_bytes(),
                             redo.op_count(),
-                            &mut lz4_buf,
+                            self.v.clock.budget(),
+                            &mut lz4_stack,
+                            &mut lz4_heap,
                         )
                     },
                 )?;
@@ -2910,11 +2957,12 @@ impl Database {
         };
         match opts.durability {
             CommitDurability::SyncInline => {
-                if self.v.clock.has_pending_seal() {
-                    let _ = self.flush_durable_through(ts)?;
-                } else {
+                if !self.v.clock.has_unsettled_seal() {
                     self.redo.sync_arc(&self.disk, chosen_lane, ts)?;
                     self.v.clock.advance_durable(ts);
+                }
+                if self.v.clock.durable_published() < ts {
+                    let _ = self.flush_durable_through(ts)?;
                 }
                 self.owe(changes, d);
             }
@@ -2922,7 +2970,7 @@ impl Database {
                 self.record_owed_only(changes);
             }
             CommitDurability::Unflushed => {
-                if !self.v.clock.has_pending_seal() && self.redo.durable() >= ts {
+                if !self.v.clock.has_unsettled_seal() && self.redo.durable() >= ts {
                     self.v.clock.advance_durable(ts);
                 } else {
                     self.v.clock.record_unflushed_external(ts);
@@ -2991,15 +3039,16 @@ impl Database {
         self.durable_flusher().kick_if_sleeping();
     }
 
-    /// Built-in group-commit flusher counters: `(flushes, total_flush_microseconds)`.
+    /// The built-in group-commit flusher's counters; all zero before it starts.
     #[must_use]
-    pub fn durable_flusher_stats(&self) -> (u64, u64) {
-        self.durable_flusher.get().map_or((0, 0), |f| {
-            (
-                f.flushes.load(Ordering::Relaxed),
-                f.flush_us.load(Ordering::Relaxed),
-            )
-        })
+    pub fn durable_flusher_stats(&self) -> DurableFlusherStats {
+        self.durable_flusher
+            .get()
+            .map_or_else(DurableFlusherStats::default, |f| DurableFlusherStats {
+                flushes: f.flushes.load(Ordering::Relaxed),
+                flush_us: f.flush_us.load(Ordering::Relaxed),
+                commits_flushed: f.commits_flushed.load(Ordering::Relaxed),
+            })
     }
 
     /// Starts the dedicated event-driven background checkpointer for this database so commits
@@ -3104,8 +3153,7 @@ impl Database {
 
     #[inline]
     fn checkpoint_threshold(&self) -> u64 {
-        let at_least = u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX);
-        self.checkpointed.load(Ordering::Acquire).max(at_least)
+        checkpoint_threshold(self.checkpointed.load(Ordering::Acquire))
     }
 
     #[inline]
@@ -3307,8 +3355,7 @@ impl Database {
         } else {
             self.v.clock.published()
         };
-        self.redo.sync_all_arc(&self.disk, target)?;
-        self.v.clock.advance_durable(target);
+        self.flush_durable_through(target)?;
         Ok(None)
     }
 
@@ -3348,8 +3395,7 @@ impl Database {
                 seen_ts
             };
             if target > self.v.clock.durable_published() {
-                self.redo.sync_all_arc(&self.disk, target)?;
-                self.v.clock.advance_durable(target);
+                self.flush_durable_through(target)?;
             }
         }
         Ok((None, scratch))
@@ -3504,20 +3550,23 @@ impl Database {
     }
 
     /// Wakes the background checkpointer thread to collect ripe versions once owed changes reach
-    /// the amortized threshold after durability completes.
+    /// the amortized threshold after durability completes. The atomic counters are read first:
+    /// counting the versioned rows walks every tree's head shards, so it runs only once the
+    /// threshold is reached.
     pub(crate) fn wake_background_collect_if_due(&self) {
+        let Some(bg) = self.bg_checkpoint.get() else {
+            return;
+        };
         let c = &self.collection;
-        if self.v.versioned_rows() == 0 || c.running.load(Ordering::Acquire) {
+        if c.running.load(Ordering::Acquire) {
             return;
         }
         let owed = c.peek_all_owed();
         let kept = c.kept.load(Ordering::Acquire);
-        if owed == 0 || owed < kept {
+        if owed == 0 || owed < kept || self.v.versioned_rows() == 0 {
             return;
         }
-        if let Some(bg) = self.bg_checkpoint.get() {
-            bg.wake_collect();
-        }
+        bg.wake_collect();
     }
 
     fn collect_if_idle(&self, d: &mut Descender) {
@@ -3540,7 +3589,7 @@ impl Database {
         match self.collect(d) {
             Ok(collected) => {
                 if collected == 0
-                    && (self.v.clock.has_pending_seal()
+                    && (self.v.clock.has_unsettled_seal()
                         || self.v.clock.durable_published() < self.v.clock.published())
                 {
                     // All remaining heads sit above `durable_visible`; keep `owed` and avoid
@@ -3574,26 +3623,100 @@ impl Database {
     /// active or pending parallel commit epoch with an [`Op::EpochSeal`] fence (`T-T1.3.1`), and
     /// advances `Clock::durable_visible`.
     fn flush_durable_through(&self, requested_ts: Ts) -> Result<Ts> {
-        if !self.v.clock.has_pending_seal() {
+        if !self.v.clock.has_unsettled_seal() {
             if requested_ts > self.v.clock.durable_published() {
                 self.redo.sync_all_arc(&self.disk, requested_ts)?;
                 self.v.clock.advance_durable(requested_ts);
             }
-            return Ok(requested_ts.max(self.v.clock.durable_published()));
+            // A seal another flush reserved after the check clamps `advance_durable`; that seal
+            // is settled below rather than the commit acknowledged ahead of it.
+            let durable = self.v.clock.durable_published();
+            if durable >= requested_ts {
+                return Ok(durable);
+            }
         }
-        let _seal_guard = self.seal_flush_lock.lock();
-        // Hold `gate.read()` strictly across `seal_for_durable_flush()` (nanoseconds, never across
-        // disk I/O) so `EpochSeal` timestamp allocation never races `checkpoint_as`'s exclusive
-        // `gate.write()` pause.
-        let (sealed_ts, seal) = {
-            let _gate_shared = self.gate.read();
-            self.v.clock.seal_for_durable_flush_with(|| {
-                let _ = self.redo.flip_epoch_parity();
-            })?
-        };
-        let target = sealed_ts.max(requested_ts);
-        if seal.is_some() || target > self.v.clock.durable_published() {
-            self.redo.sync_all_arc_with_seal(&self.disk, target, seal)?;
+        // Each pass makes one seal durable: first a seal another flush reserved and has not yet
+        // written (written here, never waited on: lane 0 keeps whichever copy lands first), then
+        // at most one fresh reservation, whose `seal_ts` passes every commit published so far.
+        // A fresh seal is reserved only under `seal_flush_lock`: a pass that saw a reservation
+        // and skipped the lock asks only for that reservation, rechecked under
+        // `publish_gate.write()`, and comes back for the lock if it settled meanwhile.
+        let mut target = requested_ts;
+        while self.v.clock.has_unsettled_seal() {
+            let seal_guard =
+                (!self.v.clock.has_reserved_seal()).then(|| self.seal_flush_lock.lock());
+            // Hold `gate.read()` strictly across the reservation (nanoseconds, never across disk
+            // I/O) so `EpochSeal` timestamp allocation never races `checkpoint_as`'s exclusive
+            // `gate.write()` pause.
+            let (sealed_ts, seal) = {
+                let _gate_shared = self.gate.read();
+                if seal_guard.is_some() {
+                    self.reserve_seal()?
+                } else {
+                    self.v.clock.reserved_seal_for_durable_flush()?
+                }
+            };
+            target = target.max(sealed_ts);
+            let Some((from_ts, seal_ts)) = seal else {
+                if seal_guard.is_none() {
+                    continue;
+                }
+                break;
+            };
+            self.write_seal(from_ts, seal_ts)?;
+            if seal_ts > requested_ts {
+                break;
+            }
+        }
+        self.sync_after_seals(target)
+    }
+
+    /// Makes every pending or reserved `Op::EpochSeal` durable for a caller already holding
+    /// `gate.write()`, so a timestamp it allocates next lands on lane 0 behind them. No other
+    /// thread can commit or reserve a seal meanwhile (both hold `gate.read()`), so this takes
+    /// neither `seal_flush_lock` (ordered before `gate`) nor `gate.read()`, and ends after at
+    /// most two seals: one another flush reserved before the gate was taken (written here too;
+    /// lane 0 keeps whichever copy lands first), then one fresh.
+    fn settle_seals_gate_held(&self) -> Result<()> {
+        if !self.v.clock.has_unsettled_seal() {
+            return Ok(());
+        }
+        let mut target = self.v.clock.published();
+        while self.v.clock.has_unsettled_seal() {
+            let (sealed_ts, seal) = self.reserve_seal()?;
+            target = target.max(sealed_ts);
+            let Some((from_ts, seal_ts)) = seal else {
+                break;
+            };
+            self.write_seal(from_ts, seal_ts)?;
+        }
+        self.sync_after_seals(target).map(drop)
+    }
+
+    /// [`Clock::seal_for_durable_flush`], flipping the redo epoch parity with each fresh
+    /// reservation while `publish_gate.write()` still holds every parallel writer out, so the
+    /// sealed epoch's records stay in the parity the flusher drains and post-seal records go to
+    /// the other one (`no-shared-writes`, `T-T1.3.1`).
+    fn reserve_seal(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
+        self.v.clock.seal_for_durable_flush(|| {
+            let _ = self.redo.flip_epoch_parity();
+        })
+    }
+
+    /// Writes the reserved `Op::EpochSeal` `(from_ts, seal_ts)` behind every commit it seals and
+    /// marks it durable.
+    fn write_seal(&self, from_ts: Ts, seal_ts: Ts) -> Result<()> {
+        self.redo
+            .sync_all_arc_with_seal(&self.disk, seal_ts, Some((from_ts, seal_ts)))?;
+        self.v.clock.settle_seal(seal_ts);
+        Ok(())
+    }
+
+    /// Syncs every lane through `target` once its seals are durable and advances
+    /// `durable_visible` to it.
+    fn sync_after_seals(&self, target: Ts) -> Result<Ts> {
+        if target > self.v.clock.durable_published() {
+            self.redo.sync_all_arc(&self.disk, target)?;
             self.v.clock.advance_durable(target);
         }
         Ok(target)
@@ -3724,8 +3847,10 @@ impl Database {
             // Commits up to T are in the file now; the redo file switched from holds no others.
             self.redo.cut(&*self.disk, from, stamp.ts)?;
             self.v.clock.advance_durable(stamp.ts);
-            self.checkpointed
-                .store(data_bytes(stamp.allocated)?, Ordering::Release);
+            let checkpointed = data_bytes(stamp.allocated)?;
+            self.checkpointed.store(checkpointed, Ordering::Release);
+            self.redo
+                .bound_logged_lag(checkpoint_threshold(checkpointed));
             self.settled_catalog.store(catalog, Ordering::Release);
             self.settled_header_epoch
                 .store(header_ep, Ordering::Release);
@@ -7347,5 +7472,565 @@ mod tests {
                 "after concurrent workload finishes, lone rollback must still rewind cleanly"
             );
         }
+    }
+}
+
+/// A reserved `Op::EpochSeal` is unsettled until it is on disk: no commit past it is acknowledged
+/// durable, and no flush writes lane 0 past it, before the seal itself (`T-T1.3.1`). Each test
+/// reserves the seal the way the group flusher does and stops there, as a flusher still inside
+/// its `write_sync` would, then cuts power.
+#[cfg(test)]
+mod seal_settlement_tests {
+    use super::*;
+    use crate::storage::versioned::disk::Simulated;
+    use std::collections::BTreeMap;
+
+    fn cmp() -> Comparator {
+        Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+    }
+
+    fn rows(db: &Database) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut d = Descender::new();
+        let snap = db.snapshot().unwrap();
+        let all = db.scan(&mut d, &snap, 0, None, usize::MAX).unwrap();
+        db.close_snapshot(snap);
+        all.into_iter().collect()
+    }
+
+    /// A group-flusher commit on the parallel epoch path, leaving `epoch_base + 1` empty in the log.
+    fn parallel_commit(db: &Database, d: &mut Descender, key: &[u8]) -> Ts {
+        let mut p = db.begin().unwrap();
+        db.put(d, &mut p, 0, key, b"1").unwrap();
+        let (ts, _, _) = db
+            .commit_opt_with_routed_returning_scratch(
+                p,
+                d,
+                CommitDurability::GroupFlusher,
+                None::<fn() -> Result<()>>,
+            )
+            .unwrap();
+        assert!(
+            db.v.clock.has_unsealed_epoch(),
+            "parallel epoch path not taken"
+        );
+        ts
+    }
+
+    fn reserve_seal(db: &Database) -> (Ts, (Ts, Ts)) {
+        let (sealed_ts, seal) = {
+            let _gate_shared = db.gate.read();
+            db.reserve_seal().unwrap()
+        };
+        (
+            sealed_ts,
+            seal.expect("the flusher holds an unwritten seal"),
+        )
+    }
+
+    fn non_zero_lane(db: &Database) -> LaneId {
+        (0..64)
+            .map(|_| db.lane())
+            .find(|l| *l != LaneId::zero())
+            .expect("a non-zero lane")
+    }
+
+    /// T-T1.3.1: a `SyncInline` commit acknowledged while another flush holds a reserved, unwritten
+    /// seal survives a power cut: the commit writes the seal itself instead of skipping it.
+    #[test]
+    fn sync_inline_ack_during_reserved_seal_survives_power_cut() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let acked_ts;
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            parallel_commit(&db, &mut d, b"par");
+            let seal_guard = db.seal_flush_lock.lock();
+            let (sealed_ts, _) = reserve_seal(&db);
+            assert!(db.v.clock.has_reserved_seal());
+            let lane = non_zero_lane(&db);
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, b"acked", b"durable").unwrap();
+            acked_ts = db.commit(t, &mut d, lane, true).unwrap();
+            assert!(acked_ts > sealed_ts);
+            assert!(db.v.clock.durable_published() >= acked_ts);
+            disk.power_cut().unwrap();
+            drop(seal_guard);
+            std::mem::forget(db);
+        }
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(
+            got.get(b"acked".as_slice()).map(Vec::as_slice),
+            Some(b"durable".as_slice()),
+            "acknowledged SyncInline commit {acked_ts} lost behind an unwritten seal"
+        );
+        assert_eq!(
+            got.get(b"par".as_slice()).map(Vec::as_slice),
+            Some(b"1".as_slice())
+        );
+    }
+
+    /// T-T1.3.1, T-NS.2.4: a point commit takes the parallel epoch path whatever its row's size (a
+    /// row LZ4 compresses on the stack, one it compresses in heap scratch, one it can't compress),
+    /// and the row is recovered intact after a power cut and again after a clean reopen.
+    #[test]
+    fn point_commits_of_any_row_size_take_the_parallel_path_and_recover() {
+        let noise = |len: usize| -> Vec<u8> {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x.to_le_bytes()[0]
+                })
+                .collect()
+        };
+        let cases: [(&[u8], Vec<u8>); 3] = [
+            (b"stack", noise(600)),
+            (b"heap-lz4", b"amphora ".repeat(512)),
+            (b"heap-raw", noise(4096)),
+        ];
+        for (key, value) in cases {
+            let disk = Arc::new(Simulated::new(5, 2).unwrap());
+            {
+                let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+                let mut d = Descender::new();
+                let mut p = db.begin().unwrap();
+                db.put(&mut d, &mut p, 0, key, &value).unwrap();
+                db.commit_opt_with_routed_returning_scratch(
+                    p,
+                    &mut d,
+                    CommitDurability::GroupFlusher,
+                    None::<fn() -> Result<()>>,
+                )
+                .unwrap();
+                assert!(
+                    db.v.clock.has_unsealed_epoch(),
+                    "a {}-byte row left the parallel epoch path",
+                    value.len()
+                );
+                let lane = non_zero_lane(&db);
+                let mut t = db.begin().unwrap();
+                db.put(&mut d, &mut t, 0, b"sync", b"1").unwrap();
+                db.commit(t, &mut d, lane, true).unwrap();
+                disk.power_cut().unwrap();
+                std::mem::forget(db);
+            }
+            for open in ["after the power cut", "after a clean reopen"] {
+                let got = rows(&Database::open(disk.clone(), 2_000, 1, cmp).unwrap());
+                assert_eq!(
+                    got.get(key).map(Vec::as_slice),
+                    Some(value.as_slice()),
+                    "{}-byte row lost {open}",
+                    value.len()
+                );
+            }
+        }
+    }
+
+    /// T-T1.3.1: `sync_through` past a parallel commit whose seal another flush reserved returns only
+    /// once that seal is durable, so the commit survives a power cut.
+    #[test]
+    fn sync_through_during_reserved_seal_survives_power_cut() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let pts;
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            pts = parallel_commit(&db, &mut d, b"par");
+            let seal_guard = db.seal_flush_lock.lock();
+            let _ = reserve_seal(&db);
+            db.sync_through(pts).unwrap();
+            assert!(db.v.clock.durable_published() >= pts);
+            assert!(!db.v.clock.has_unsettled_seal());
+            disk.power_cut().unwrap();
+            drop(seal_guard);
+            std::mem::forget(db);
+        }
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(
+            got.get(b"par".as_slice()).map(Vec::as_slice),
+            Some(b"1".as_slice()),
+            "commit {pts} reported durable by sync_through was lost"
+        );
+    }
+
+    /// T-T1.3.1 control: the flush that reserved the seal finishes writing it before the cut; a
+    /// later `SyncInline` commit and the sealed parallel commit both survive.
+    #[test]
+    fn sync_inline_ack_after_written_seal_survives_power_cut() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            parallel_commit(&db, &mut d, b"par");
+            {
+                let _seal_guard = db.seal_flush_lock.lock();
+                let (sealed_ts, seal) = reserve_seal(&db);
+                db.redo
+                    .sync_all_arc_with_seal(&db.disk, sealed_ts, Some(seal))
+                    .unwrap();
+                db.v.clock.settle_seal(sealed_ts);
+                db.v.clock.advance_durable(sealed_ts);
+                assert_eq!(db.v.clock.durable_published(), sealed_ts);
+            }
+            let lane = non_zero_lane(&db);
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, b"acked", b"durable").unwrap();
+            let _ = db.commit(t, &mut d, lane, true).unwrap();
+            disk.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(
+            got.get(b"acked".as_slice()).map(Vec::as_slice),
+            Some(b"durable".as_slice())
+        );
+        assert_eq!(
+            got.get(b"par".as_slice()).map(Vec::as_slice),
+            Some(b"1".as_slice())
+        );
+    }
+
+    /// T-T1.3.1: `durable_visible` never passes a reserved seal before it is written, and a commit
+    /// on lane 0 after the reservation reaches disk only behind the seal, so the log reopens with
+    /// every row (a lane holding the seal after a later commit is refused as corrupt).
+    #[test]
+    fn lane_zero_commit_after_reserved_seal_lands_behind_it() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            parallel_commit(&db, &mut d, b"par");
+            let (sealed_ts, (from_ts, _)) = reserve_seal(&db);
+            db.v.clock.advance_durable(sealed_ts);
+            assert!(db.v.clock.durable_published() <= from_ts);
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, b"later", b"2").unwrap();
+            let later = db.commit(t, &mut d, LaneId::zero(), true).unwrap();
+            assert!(later > sealed_ts);
+            assert!(db.v.clock.durable_published() >= later);
+            disk.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(
+            got.get(b"later".as_slice()).map(Vec::as_slice),
+            Some(b"2".as_slice())
+        );
+        assert_eq!(
+            got.get(b"par".as_slice()).map(Vec::as_slice),
+            Some(b"1".as_slice())
+        );
+    }
+
+    /// Reopens after a power cut: the parallel commit `pts` is recovered, since the durable
+    /// finish that ran before the cut claimed it (`claimed >= pts`).
+    fn assert_durable_finish_kept(disk: Arc<Simulated>, pts: Ts, claimed: Ts, what: &str) {
+        assert!(
+            claimed >= pts,
+            "{what}: the durable finish of a reader that saw {pts} returned at {claimed}"
+        );
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(
+            got.get(b"par".as_slice()).map(Vec::as_slice),
+            Some(b"1".as_slice()),
+            "{what}: commit {pts} counted durable (durable_published={claimed}) was lost"
+        );
+    }
+
+    /// T-T1.3.1: a read-only transaction that began after a parallel commit (sealing its epoch
+    /// into `visible`, the seal only pending) ends with its durable finish: the seal is written
+    /// before the finish returns, so what the reader saw survives a power cut.
+    #[test]
+    fn reader_durable_finish_with_pending_seal_writes_it() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let (pts, claimed);
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            pts = parallel_commit(&db, &mut d, b"par");
+            let reader = db.begin().unwrap();
+            assert!(db.v.clock.has_pending_seal(), "seal pending, not written");
+            assert!(db.end_unwritten(reader).unwrap().is_none());
+            claimed = db.durable_published();
+            disk.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+        assert_durable_finish_kept(disk, pts, claimed, "pending-seal reader finish");
+    }
+
+    /// T-T1.3.1: the group flusher reserved the seal and is inside its write (modeled by holding
+    /// `seal_flush_lock` after the reservation); a reader's durable finish meanwhile writes the
+    /// reserved seal itself rather than claim the epoch durable without it.
+    #[test]
+    fn reader_durable_finish_with_reserved_seal_writes_it() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let (pts, claimed);
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            pts = parallel_commit(&db, &mut d, b"par");
+            let seal_guard = db.seal_flush_lock.lock();
+            let _ = reserve_seal(&db);
+            assert!(
+                db.v.clock.has_reserved_seal(),
+                "the flusher holds an unwritten seal"
+            );
+            let reader = db.begin().unwrap();
+            assert!(db.end_unwritten(reader).unwrap().is_none());
+            claimed = db.durable_published();
+            disk.power_cut().unwrap();
+            drop(seal_guard);
+            std::mem::forget(db);
+        }
+        assert_durable_finish_kept(disk, pts, claimed, "reserved-seal reader finish");
+    }
+
+    /// T-T1.3.1 control: the same parallel commit, then a `sync_through` before the cut.
+    #[test]
+    fn control_sync_through_writes_the_seal() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let (pts, claimed);
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            pts = parallel_commit(&db, &mut d, b"par");
+            db.sync_through(pts).unwrap();
+            claimed = db.durable_published();
+            disk.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+        assert_durable_finish_kept(disk, pts, claimed, "control sync_through");
+    }
+
+    /// T-T1.3.1: with seal S reserved and unwritten, a commit C > S lands on lane 0's stripe and a
+    /// reader's durable finish flushes through C; the flusher then writes S as
+    /// `flush_durable_through` does after its reservation. Lane 0 must hold S before C, so the
+    /// log reopens with both rows (a lane holding S after C is refused as corrupt).
+    #[test]
+    fn reader_finish_keeps_a_later_lane0_commit_behind_a_reserved_seal() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            parallel_commit(&db, &mut d, b"par");
+            let seal_guard = db.seal_flush_lock.lock();
+            let (sealed_ts, seal) = reserve_seal(&db);
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, b"later", b"2").unwrap();
+            let later = db.commit(t, &mut d, LaneId::zero(), false).unwrap();
+            assert!(
+                later > sealed_ts,
+                "non-vacuity: C is past the reserved seal"
+            );
+            let reader = db.begin().unwrap();
+            assert!(db.end_unwritten(reader).unwrap().is_none());
+            db.redo
+                .sync_all_arc_with_seal(&db.disk, sealed_ts, Some(seal))
+                .unwrap();
+            db.v.clock.settle_seal(sealed_ts);
+            db.v.clock.advance_durable(sealed_ts);
+            drop(seal_guard);
+            std::mem::forget(db);
+        }
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(
+            got.get(b"par".as_slice()).map(Vec::as_slice),
+            Some(b"1".as_slice())
+        );
+        assert_eq!(
+            got.get(b"later".as_slice()).map(Vec::as_slice),
+            Some(b"2".as_slice())
+        );
+    }
+
+    /// T-T1.3.1: the SQL reader finish (`end_unwritten_durable_if(txn, true)`, what `switch.rs`
+    /// runs under `SyncMode::Full`) on a snapshot covering a parallel commit whose seal is pending.
+    #[test]
+    fn sql_reader_finish_end_unwritten_durable_if_writes_the_pending_seal() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let (pts, claimed);
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            pts = parallel_commit(&db, &mut d, b"par");
+            let reader = db.begin().unwrap();
+            assert!(
+                reader.max_seen_ts() >= pts,
+                "non-vacuity: the snapshot covers the commit"
+            );
+            assert!(
+                db.v.clock.has_unsettled_seal(),
+                "non-vacuity: seal not on disk"
+            );
+            let (left, _) = db.end_unwritten_durable_if(reader, true).unwrap();
+            assert!(left.is_none());
+            claimed = db.durable_published();
+            disk.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+        assert_durable_finish_kept(disk, pts, claimed, "end_unwritten_durable_if reader finish");
+    }
+
+    /// T-T1.3.1: a tree made (`log_alone`, durable before it returns) after a parallel commit
+    /// whose seal is pending writes the seal first: the log reopens, the tree and the parallel
+    /// commit both recovered.
+    #[test]
+    fn log_alone_after_a_pending_seal_writes_it_first() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let (pts, claimed, tree);
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            pts = parallel_commit(&db, &mut d, b"par");
+            assert!(
+                db.v.clock.has_unsettled_seal(),
+                "non-vacuity: seal not on disk"
+            );
+            tree = db.make_tree(&mut d, cmp()).unwrap();
+            claimed = db.durable_published();
+            disk.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+        let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        db.put(&mut d, &mut t, tree, b"k", b"v")
+            .expect("the tree made before the cut is recovered");
+        db.abort(t, &mut d).unwrap();
+        drop(db);
+        assert_durable_finish_kept(disk, pts, claimed, "log_alone after a pending seal");
+    }
+
+    /// T-T1.3.1 (rev3-v2-agy `repro_p0_has_unsettled_seal_race.sh`): one thread makes a parallel
+    /// commit, seals it pending and reserves its marker while another reads `has_unsettled_seal`
+    /// without pause from the commit on. The marker is written only after the reader stops, so
+    /// expect every read between the commit and the reservation to be `true`: a `false` while the
+    /// seal moves from pending to reserved lets `flush_durable_through` acknowledge the epoch with
+    /// no marker on disk.
+    #[test]
+    fn a_seal_moving_from_pending_to_reserved_never_reads_as_settled() {
+        const CYCLES: usize = 2_000;
+        /// Tells the reader the writer has ended, so a writer's failure ends the reader too.
+        struct Ended<'a>(&'a AtomicBool);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let db = Database::open(Arc::new(Simulated::new(5, 2).unwrap()), 2_000, 1, cmp).unwrap();
+        let (committed, seen, reserved, checked) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        let ended = AtomicBool::new(false);
+        let misses = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut misses = 0usize;
+                for cycle in 1..=CYCLES {
+                    while committed.load(Ordering::Acquire) < cycle {
+                        if ended.load(Ordering::Acquire) {
+                            return misses;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    seen.store(cycle, Ordering::Release);
+                    while reserved.load(Ordering::Acquire) < cycle {
+                        if ended.load(Ordering::Acquire) {
+                            return misses;
+                        }
+                        if !db.v.clock.has_unsettled_seal() {
+                            misses += 1;
+                        }
+                    }
+                    checked.store(cycle, Ordering::Release);
+                }
+                misses
+            });
+            {
+                let _ended = Ended(&ended);
+                let mut d = Descender::new();
+                for cycle in 1..=CYCLES {
+                    // A checkpoint this commit makes due may seal its epoch pending already.
+                    let mut p = db.begin().unwrap();
+                    db.put(&mut d, &mut p, 0, &cycle.to_le_bytes(), b"1")
+                        .unwrap();
+                    db.commit_opt_with_routed_returning_scratch(
+                        p,
+                        &mut d,
+                        CommitDurability::GroupFlusher,
+                        None::<fn() -> Result<()>>,
+                    )
+                    .unwrap();
+                    committed.store(cycle, Ordering::Release);
+                    while seen.load(Ordering::Acquire) < cycle {
+                        std::hint::spin_loop();
+                    }
+                    let _ = db.v.clock.seal_if_dirty();
+                    let (_, (from_ts, seal_ts)) = reserve_seal(&db);
+                    reserved.store(cycle, Ordering::Release);
+                    while checked.load(Ordering::Acquire) < cycle {
+                        std::hint::spin_loop();
+                    }
+                    db.write_seal(from_ts, seal_ts).unwrap();
+                }
+            }
+            reader.join().unwrap()
+        });
+        assert_eq!(
+            misses, 0,
+            "has_unsettled_seal read false {misses} times with a seal pending or reserved"
+        );
+    }
+
+    /// T-T1.3.1 (v1-agy rung-4 trace): seal S reserved, a lane-0 commit C > S unflushed, then a
+    /// checkpoint switches the redo turn and has its copy refused for memory, leaving C alone in
+    /// the switched-from turn. Expect `sync_through(S)` to write S and return (not spin on a turn
+    /// holding nothing it may drain), and both rows recovered after a power cut once C is flushed.
+    #[test]
+    fn a_seal_flush_after_a_refused_checkpoint_switch_ends() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        {
+            let db = Arc::new(Database::open(disk.clone(), 2_000, 1, cmp).unwrap());
+            let mut d = Descender::new();
+            parallel_commit(&db, &mut d, b"par");
+            let (sealed_ts, _) = reserve_seal(&db);
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, b"later", b"2").unwrap();
+            let later = db.commit(t, &mut d, LaneId::zero(), false).unwrap();
+            assert!(
+                later > sealed_ts,
+                "non-vacuity: C is past the reserved seal"
+            );
+            db.v.pool.refuse_next_copy();
+            assert!(matches!(db.checkpoint(), Err(LimboError::MemoryBudget(_))));
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let flusher = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let _ = done_tx.send(flusher.sync_through(sealed_ts));
+            });
+            // Hang guard only: a livelocked flush never answers.
+            let synced = done_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("sync_through of the reserved seal never returned");
+            synced.unwrap();
+            assert!(db.v.clock.durable_published() >= sealed_ts);
+            assert!(!db.v.clock.has_unsettled_seal());
+            db.sync_through(later).unwrap();
+            disk.power_cut().unwrap();
+            std::mem::forget(db);
+        }
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(
+            got.get(b"par".as_slice()).map(Vec::as_slice),
+            Some(b"1".as_slice())
+        );
+        assert_eq!(
+            got.get(b"later".as_slice()).map(Vec::as_slice),
+            Some(b"2".as_slice())
+        );
     }
 }

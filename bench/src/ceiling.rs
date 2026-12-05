@@ -14,7 +14,9 @@
 //!    VDBE + `Versioned::commit_logged_inner` + `DurableFlusher` (`F_FULLFSYNC`) pipeline,
 //!    acknowledging every row strictly post-`F_FULLFSYNC` (`durable_published >= commit_ts`) and
 //!    verifying exact row count AND full FNV-1a row/value checksum after closing and reopening
-//!    from disk (`T-T1.3.1`).
+//!    from disk (`T-T1.3.1`). Each connection runs in deferred-sync mode (a statement returns at
+//!    its commit; the worker acknowledges the row once it is durable), reported as
+//!    `"sync_mode": "deferred_sync_pipelined"`, not the default `FULL` statement-waits mode.
 //!
 //! usage: amphora-bench --ceiling [--mode reads|writes|point-writes|both] [--threads N] [--rows N]
 //!        [--batch N] [--seconds N] [--dir path]
@@ -26,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
+use amphora_engine::storage::versioned::durable::DurableFlusherStats;
 use amphora_engine::{
     ConnectOpts, Database, DatabaseOpts, IO, LimboError, OpenOptions, PlatformIO, SqliteDialect,
     Statement, StepResult, Value,
@@ -395,7 +398,7 @@ fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("sync schema: {e}"))?;
     drop(setup);
 
-    let (flushes_before, _) = storage.durable_flusher_stats();
+    let flushes_before = storage.durable_flusher_stats().flushes;
     let redo_before = storage.log_counters();
 
     let stop = Arc::new(Stop::default());
@@ -492,7 +495,7 @@ fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
     }
     let elapsed = began.elapsed().as_secs_f64();
 
-    let (flushes_after, _) = storage.durable_flusher_stats();
+    let flushes_after = storage.durable_flusher_stats().flushes;
     let flush_count = flushes_after.saturating_sub(flushes_before);
     let redo_after = storage.log_counters();
     let redo_flushes = redo_after.flushes.saturating_sub(redo_before.flushes);
@@ -570,6 +573,23 @@ struct PendingAck {
     submit_ns: u64,
 }
 
+/// How many acknowledgements a writer may hold while their commits wait to be durable: the
+/// commits one durable flush covers, as the flusher measured them so far
+/// (`commits_flushed / flushes`, at least one before any flush ends), twice over: a commit
+/// published while a flush is under way waits for the next, so a writer's undurable commits span
+/// at most the flush in flight and the group gathering behind it. The whole group, not a
+/// writer's share of it: a share is about the writer's own window, so a window sized by it could
+/// never grow past its first value. A stalled flusher measures no new group, so the window stops
+/// growing and the writer waits instead of queueing.
+fn ack_window(stats: DurableFlusherStats) -> usize {
+    let group = stats
+        .commits_flushed
+        .checked_div(stats.flushes)
+        .unwrap_or(1)
+        .max(1);
+    usize::try_from(group.saturating_mul(2)).unwrap_or(usize::MAX)
+}
+
 fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
     let dir = opts.dir.join("point_writes");
     let _ = std::fs::remove_dir_all(&dir);
@@ -600,7 +620,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("sync schema: {e}"))?;
     drop(setup);
 
-    let (flushes_before, _) = storage.durable_flusher_stats();
+    let flushes_before = storage.durable_flusher_stats().flushes;
     let redo_before = storage.log_counters();
 
     let stop = Arc::new(Stop::default());
@@ -652,6 +672,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
             let mut local_checksum = 0u64;
             let mut local_max_pending = 0u64;
             let mut pending: VecDeque<PendingAck> = VecDeque::new();
+            let mut window = ack_window(storage.durable_flusher_stats());
             let mut hist = Hist::new();
             let sample_mask = 63u64;
             let mut submitted_count = 0u64;
@@ -684,7 +705,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
             };
 
             barrier.wait();
-            while !stop.stopped() {
+            'run: while !stop.stopped() {
                 let id = base.saturating_add(seq);
                 seq = seq.saturating_add(1);
                 let submit_ns = if (submitted_count & sample_mask) == 0 {
@@ -707,6 +728,11 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
                             | LimboError::BusySnapshot,
                         ) => {
                             total_retries.fetch_add(1, Ordering::Relaxed);
+                            // Retries end with the run: a write still refused when it stops was
+                            // never acknowledged, so it is neither counted nor checked.
+                            if stop.stopped() {
+                                break 'run;
+                            }
                         }
                         Err(e) => {
                             anyhow::bail!("point write error on worker {tid}: {e}");
@@ -723,7 +749,22 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
                 if qlen > local_max_pending {
                     local_max_pending = qlen;
                 }
-                if pending.len() == 1 || (submitted_count & sample_mask) == 0 {
+                if pending.len() >= window {
+                    window = ack_window(storage.durable_flusher_stats());
+                }
+                if let Some(oldest) = pending.front().filter(|_| pending.len() >= window) {
+                    let oldest = oldest.commit_ts;
+                    storage.kick_durable_flusher();
+                    storage
+                        .wait_durable(oldest)
+                        .map_err(|e| anyhow::anyhow!("wait_durable({oldest}): {e}"))?;
+                    drain_durable(
+                        &mut pending,
+                        &mut local_rows,
+                        &mut local_checksum,
+                        &mut hist,
+                    )?;
+                } else if pending.len() == 1 || (submitted_count & sample_mask) == 0 {
                     storage.kick_durable_flusher();
                     drain_durable(
                         &mut pending,
@@ -787,7 +828,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
         crate::write_profile(prefix, guard)?;
     }
 
-    let (flushes_after, _) = storage.durable_flusher_stats();
+    let flushes_after = storage.durable_flusher_stats().flushes;
     let flush_count = flushes_after.saturating_sub(flushes_before);
     let redo_after = storage.log_counters();
     let redo_flushes = redo_after.flushes.saturating_sub(redo_before.flushes);
@@ -797,7 +838,8 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
     drop(storage);
     drop(db);
 
-    // Reopen from disk to prove 100% F_FULLFSYNC durability + exact FNV-1a row/value checksum.
+    // Reopen after the clean close above: every acknowledged row is back with its exact FNV-1a
+    // row/value checksum. A clean close flushes, so this checks acknowledgements, not power cuts.
     let reopen_db = Database::open(
         io.clone(),
         name,
@@ -858,6 +900,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
     }
     let out = serde_json::json!({
         "benchmark": "ceiling_point_writes",
+        "sync_mode": "deferred_sync_pipelined",
         "threads": opts.threads,
         "peak_pending_per_thread": max_pending_per_thread.load(Ordering::Relaxed),
         "batch": 1,
@@ -890,5 +933,31 @@ pub fn main() -> anyhow::Result<()> {
             run_point_reads(&opts)?;
             run_durable_writes(&opts)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T-T1.3.1 (rev2-v3-codex `flusher_window.rs`): twelve flushes of one commit each, 81,921 us
+    /// in all, give a window of two acknowledgements (the flush in flight and the one gathering),
+    /// never one sized by the flushes' microseconds; flushes of ten commits give twenty; before
+    /// any flush, two.
+    #[test]
+    fn the_ack_window_is_twice_the_measured_flush_group() {
+        let twelve_single = DurableFlusherStats {
+            flushes: 12,
+            flush_us: 81_921,
+            commits_flushed: 12,
+        };
+        assert_eq!(ack_window(twelve_single), 2);
+        let groups_of_ten = DurableFlusherStats {
+            flushes: 3,
+            flush_us: 1,
+            commits_flushed: 30,
+        };
+        assert_eq!(ack_window(groups_of_ten), 20);
+        assert_eq!(ack_window(DurableFlusherStats::default()), 2);
     }
 }
