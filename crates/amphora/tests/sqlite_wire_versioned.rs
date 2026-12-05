@@ -1,0 +1,327 @@
+//! SQLITE-W2: a standalone `amphora start` serves `state.db` on the versioned engine, each `Q`
+//! connection a session on its shard (T-T1.3.1 for every acknowledged write surviving a kill;
+//! AC-NS.2.1 for the versioned storage). Each test drives a real server and real connections.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
+
+#[path = "../examples/sqlite_wire_bench.rs"]
+pub mod wire;
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use amphora::daemon::{ClusterMode, Daemon, LocalEndpoint, PgTlsMode, ServerSpec};
+use amphora::serve::{Keys, SqlClient};
+use amphora_api::{Refusal, Statement, Value};
+use wire::{Client, Server, Transport};
+
+const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef-sqlite-w2-secret";
+
+fn amphora_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_amphora"))
+}
+
+fn st(sql: &str, params: Vec<Value>) -> Statement {
+    Statement {
+        sql: sql.to_owned(),
+        params,
+    }
+}
+
+fn spec(dir: &Path) -> ServerSpec {
+    ServerSpec {
+        data_dir: dir.to_path_buf(),
+        pg_listen: None,
+        native_listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        local_owner: Some(LocalEndpoint {
+            path: dir.join("amphora.sock"),
+        }),
+        metrics_listen: None,
+        cluster: ClusterMode::SingleVoterLocal,
+        tls: None,
+        pg_tls_mode: PgTlsMode::Require,
+        pg_roles: None,
+        session_budget_override: None,
+        cluster_secret: Some(SECRET.to_vec()),
+        deadline: Duration::from_secs(10),
+        cores: Some(4),
+        install_signals: false,
+    }
+}
+
+fn tcp(daemon: &Daemon<std::sync::Arc<amphora::sqlite_wire::SqliteVersionedDb>>) -> SqlClient {
+    SqlClient::connect(
+        &daemon.native_addr().unwrap().to_string(),
+        &Keys::plain(SECRET.to_vec()),
+        Duration::from_secs(10),
+    )
+    .unwrap()
+}
+
+/// T-T1.3.1: 8 TCP and 8 local-socket clients of a real `amphora start` each insert 25 rows of
+/// their own and read each back while the others write; then the server is killed (`SIGKILL` on
+/// Unix) and restarted. Expect every acknowledged row, with exactly its value, before and after the
+/// kill, and no row that was not acknowledged.
+#[test]
+fn sixteen_tcp_and_uds_clients_keep_every_acknowledged_write_across_a_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = Server::start(&amphora_bin(), &data).unwrap();
+    let mut setup = server.connect(Transport::Tcp).unwrap();
+    setup
+        .write(vec![st(
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, client INTEGER NOT NULL, v TEXT NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    assert!(
+        data.join("state.db-versioned").is_dir(),
+        "a fresh standalone state.db is on the versioned storage"
+    );
+
+    const CLIENTS: i64 = 16;
+    const ROWS: i64 = 25;
+    let acknowledged: BTreeMap<i64, String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                let transport = if client % 2 == 0 {
+                    Transport::Tcp
+                } else {
+                    Transport::Uds
+                };
+                let server = &server;
+                scope.spawn(move || {
+                    let mut conn: Client = server.connect(transport).unwrap();
+                    let mut mine = BTreeMap::new();
+                    for row in 0..ROWS {
+                        let id = client * ROWS + row + 1;
+                        let v = format!("c{client}-r{row}");
+                        let tables = conn
+                            .write(vec![st(
+                                "INSERT INTO ledger (id, client, v) VALUES (?1, ?2, ?3)",
+                                vec![
+                                    Value::Integer(id),
+                                    Value::Integer(client),
+                                    Value::Text(v.clone()),
+                                ],
+                            )])
+                            .unwrap();
+                        assert_eq!(tables[0].affected, 1);
+                        let seen = conn
+                            .read(st(
+                                "SELECT v FROM ledger WHERE id = ?1",
+                                vec![Value::Integer(id)],
+                            ))
+                            .unwrap();
+                        assert_eq!(seen.rows, vec![vec![Value::Text(v.clone())]]);
+                        mine.insert(id, v);
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert_eq!(acknowledged.len(), usize::try_from(CLIENTS * ROWS).unwrap());
+
+    let check = |client: &mut Client| {
+        let table = client
+            .read(st("SELECT id, v FROM ledger ORDER BY id", vec![]))
+            .unwrap();
+        let held: BTreeMap<i64, String> = table
+            .rows
+            .iter()
+            .map(|row| match &row[..] {
+                [Value::Integer(id), Value::Text(v)] => (*id, v.clone()),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            held, acknowledged,
+            "the database holds exactly the acknowledged rows"
+        );
+    };
+    check(&mut setup);
+    drop(setup);
+    let server = server.kill_and_restart().unwrap();
+    let mut after = server.connect(Transport::Uds).unwrap();
+    check(&mut after);
+}
+
+/// A session keeps `SELECT *` compiled across requests; an `ALTER TABLE ... ADD COLUMN` from the
+/// same connection and from another one between two runs of it. Expect each run's columns and rows
+/// to be the schema's at that run, never the compiled shape of an earlier one.
+#[test]
+fn a_kept_select_answers_with_the_schema_after_each_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut a = tcp(&daemon);
+    let mut b = tcp(&daemon);
+    a.write(vec![
+        st("CREATE TABLE t (x INTEGER)", vec![]),
+        st("INSERT INTO t VALUES (1)", vec![]),
+    ])
+    .unwrap();
+    let first = a.read(st("SELECT * FROM t", vec![])).unwrap();
+    assert_eq!(first.columns, vec!["x".to_owned()]);
+    assert_eq!(first.rows, vec![vec![Value::Integer(1)]]);
+
+    a.write(vec![st(
+        "ALTER TABLE t ADD COLUMN y INTEGER DEFAULT 7",
+        vec![],
+    )])
+    .unwrap();
+    let second = a.read(st("SELECT * FROM t", vec![])).unwrap();
+    assert_eq!(second.columns, vec!["x".to_owned(), "y".to_owned()]);
+    assert_eq!(
+        second.rows,
+        vec![vec![Value::Integer(1), Value::Integer(7)]]
+    );
+
+    b.write(vec![st(
+        "ALTER TABLE t ADD COLUMN z TEXT DEFAULT 'z'",
+        vec![],
+    )])
+    .unwrap();
+    let third = a.read(st("SELECT * FROM t", vec![])).unwrap();
+    assert_eq!(
+        third.columns,
+        vec!["x".to_owned(), "y".to_owned(), "z".to_owned()]
+    );
+    assert_eq!(
+        third.rows,
+        vec![vec![
+            Value::Integer(1),
+            Value::Integer(7),
+            Value::Text("z".into())
+        ]]
+    );
+}
+
+fn refused(result: anyhow::Result<impl std::fmt::Debug>) -> Refusal {
+    let error = result.expect_err("the statement is refused");
+    error
+        .downcast_ref::<Refusal>()
+        .cloned()
+        .unwrap_or_else(|| panic!("not a typed refusal: {error:#}"))
+}
+
+/// The wire's SQL boundary (`sql::validate`): `VACUUM`, `ATTACH`, `PRAGMA`, and bare
+/// `BEGIN`/`COMMIT`/`ROLLBACK`, read or written. Expect each refused `Invalid`, the connection
+/// going on, and a refused multi-statement write leaving none of its statements written.
+#[test]
+fn connection_control_stays_refused_typed_and_a_refused_write_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut c = tcp(&daemon);
+    c.write(vec![st("CREATE TABLE t (x INTEGER PRIMARY KEY)", vec![])])
+        .unwrap();
+    for sql in [
+        "VACUUM",
+        "ATTACH DATABASE 'other.db' AS other",
+        "PRAGMA journal_mode = DELETE",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+    ] {
+        assert!(
+            matches!(refused(c.read(st(sql, vec![]))), Refusal::Invalid { .. }),
+            "read {sql}"
+        );
+        assert!(
+            matches!(
+                refused(c.write(vec![st(sql, vec![])])),
+                Refusal::Invalid { .. }
+            ),
+            "write {sql}"
+        );
+    }
+    assert!(matches!(
+        refused(c.write(vec![
+            st("INSERT INTO t VALUES (1)", vec![]),
+            st("VACUUM", vec![]),
+        ])),
+        Refusal::Invalid { .. }
+    ));
+    assert!(matches!(
+        refused(c.write(vec![
+            st("INSERT INTO t VALUES (2)", vec![]),
+            st("INSERT INTO t VALUES (2)", vec![]),
+        ])),
+        Refusal::Invalid { .. }
+    ));
+    let count = c.read(st("SELECT count(*) FROM t", vec![])).unwrap();
+    assert_eq!(count.rows, vec![vec![Value::Integer(0)]]);
+}
+
+/// B1: `amphora sql FILE` reading statements from stdin. A `TEMP` table lives only as long as the
+/// connection that made it, so expect the temp table made on one line to be read on a later one
+/// (one database opened for the whole command), and the persistent rows to be there on a later
+/// command.
+#[test]
+fn cli_sql_runs_every_stdin_line_on_one_opened_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cli.db");
+    let mut child = Command::new(amphora_bin())
+        .args(["sql", db.to_str().unwrap(), "--dialect", "sqlite"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"CREATE TABLE kept (x INTEGER);\n\
+              INSERT INTO kept VALUES (41);\n\
+              CREATE TEMP TABLE scratch (y INTEGER);\n\
+              INSERT INTO scratch VALUES (5);\n\
+              SELECT y + 1000 FROM scratch;\n",
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("1005"), "{stdout}");
+
+    let again = Command::new(amphora_bin())
+        .args([
+            "sql",
+            db.to_str().unwrap(),
+            "--dialect",
+            "sqlite",
+            "SELECT x + 1000 FROM kept",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        again.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert!(String::from_utf8(again.stdout).unwrap().contains("1041"));
+}

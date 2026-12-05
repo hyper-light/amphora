@@ -16,7 +16,7 @@ fn failed(e: impl std::fmt::Display) -> Error {
     Error::Database(format!("{e:#}"))
 }
 
-fn native(value: Value) -> Result<Native> {
+pub(crate) fn native(value: Value) -> Result<Native> {
     Ok(match value {
         Value::Null => Native::Null,
         Value::Integer(n) => Native::from_i64(n),
@@ -25,7 +25,7 @@ fn native(value: Value) -> Result<Native> {
         Value::Blob(bytes) => Native::from_slice(&bytes).map_err(failed)?,
     })
 }
-fn owned(value: &Native) -> Value {
+pub(crate) fn owned(value: &Native) -> Value {
     match value {
         Native::Null => Value::Null,
         Native::Numeric(Numeric::Integer(n)) => Value::Integer(*n),
@@ -114,7 +114,7 @@ fn parses(sql: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn validate(sql: &str, batch: bool) -> Result<()> {
+pub(crate) fn validate(sql: &str, batch: bool) -> Result<()> {
     #[cfg(test)]
     {
         *PARSED

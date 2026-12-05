@@ -83,6 +83,7 @@ use crate::serve::{
     SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer,
     SqlRequest, TAG, Table, TlsFiles, per_peer_bound, to_peer,
 };
+use crate::sqlite_wire::{FrameReader, FrameWriter, Next, Session, SqliteVersionedDb};
 
 const TARGET: &str = "amphora.daemon";
 
@@ -113,6 +114,12 @@ pub enum DaemonStartError {
         "refusing to bind PostgreSQL listener on non-loopback address {addr} without --roles credentials"
     )]
     NonLoopbackPostgresWithoutRoles { addr: SocketAddr },
+    /// [`Daemon::start_versioned`] asked for a node that is not [`ClusterMode::SingleVoterLocal`]:
+    /// a replicated group's state is the store's, and its SQL runs on the group's writer.
+    #[error(
+        "the versioned SQLite engine serves a standalone node only; a replicated node serves its group's store"
+    )]
+    VersionedRequiresStandalone,
 }
 
 /// Default PG role name for zero-config loopback `amphora start`.
@@ -1122,8 +1129,26 @@ impl DaemonLock {
 // Unified native `Q`/`C`/`R`/`H` + local owner async handlers
 // -----------------------------------------------------------------------------
 
+/// What a daemon's native `Q`/`C` and local owner socket serve `<data_dir>/state.db` on.
+enum DaemonStorage {
+    /// The store's [`Database`]: records, its SQL on the group's writer, and Raft replication.
+    Records(Arc<Database>),
+    /// A standalone node's [`SqliteVersionedDb`]: each `Q` connection a [`Session`] on the shard
+    /// that accepted it, with no writer thread, reader pool or worker hop between them.
+    Sqlite(Arc<SqliteVersionedDb>),
+}
+
+impl DaemonStorage {
+    fn replica(&self) -> Option<ReplicaHandle> {
+        match self {
+            Self::Records(db) => db.replica(),
+            Self::Sqlite(_) => None,
+        }
+    }
+}
+
 struct DaemonContext {
-    db: Arc<Database>,
+    storage: DaemonStorage,
     pg_runtime: Option<PgRuntime>,
     pool: Arc<DbExecutorPool>,
     gate: Arc<SessionGate>,
@@ -1364,6 +1389,58 @@ fn run_native_sql_tables(
     Ok(out)
 }
 
+/// The engine a `Q` connection's requests run on.
+enum SqlEngine {
+    Records,
+    /// The connection's own session, or why it could not be opened (sent for every request).
+    Sqlite(Result<Session, Refusal>),
+}
+
+impl SqlEngine {
+    fn for_connection(ctx: &DaemonContext) -> Self {
+        match &ctx.storage {
+            DaemonStorage::Records(_) => Self::Records,
+            DaemonStorage::Sqlite(db) => Self::Sqlite(Session::new(db, Arc::clone(&ctx.budget))),
+        }
+    }
+
+    async fn answer(
+        &mut self,
+        ctx: &Arc<DaemonContext>,
+        is_write: bool,
+        statements: Vec<Statement>,
+    ) -> Result<Vec<Table>, Refusal> {
+        match self {
+            Self::Records => execute_native_async(ctx, is_write, statements).await,
+            Self::Sqlite(Err(refusal)) => Err(refusal.clone()),
+            Self::Sqlite(Ok(session)) => {
+                let _guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
+                let until = Instant::now()
+                    .checked_add(ctx.deadline)
+                    .unwrap_or_else(Instant::now);
+                let answered = if is_write {
+                    with_deadline(ctx.deadline, session.write(statements, until)).await
+                } else {
+                    let mut statements = statements.into_iter();
+                    match (statements.next(), statements.next()) {
+                        (Some(statement), None) => {
+                            with_deadline(ctx.deadline, async {
+                                session.read(statement).await.map(|table| vec![table])
+                            })
+                            .await
+                        }
+                        _ => Some(Err(amphora_api::invalid(
+                            "SQL read",
+                            "a read is one statement",
+                        ))),
+                    }
+                };
+                answered.unwrap_or(Err(Refusal::Timeout))
+            }
+        }
+    }
+}
+
 async fn run_native_q_loop(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
@@ -1371,24 +1448,36 @@ async fn run_native_q_loop(
     refused_admission: Option<Refused>,
 ) -> anyhow::Result<()> {
     let mut agreed: Option<u32> = None;
-    while let Some(bytes) = read_u32_frame(stream, amphora_api::REQUEST_MAX).await? {
-        if let Some(refused) = &refused_admission {
-            let answer =
-                postcard::to_allocvec(&SqlAnswer::Refused(Refusal::from(refused.clone())))?;
-            write_u32_frame(stream, &answer).await?;
-            return Ok(());
-        }
-        let request = match postcard::from_bytes::<SqlRequest>(&bytes) {
-            Ok(req) => req,
-            Err(err) => {
-                let refusal = amphora_api::invalid("SQL request", &err.to_string());
-                let frame = postcard::to_allocvec(&SqlAnswer::Refused(refusal))?;
-                write_u32_frame(stream, &frame).await?;
+    let mut reader = FrameReader::new(amphora_api::REQUEST_MAX);
+    let mut writer = FrameWriter::new();
+    let mut engine = SqlEngine::for_connection(ctx);
+    loop {
+        let range = match reader.next()? {
+            Next::Frame(range) => range,
+            Next::More => {
+                let room = reader.room();
+                let room_len = room.len();
+                let read = stream.read(room).await?;
+                reader.filled(room_len, read);
+                if read == 0 {
+                    ensure!(!reader.holds_partial(), "connection ended inside frame");
+                    return Ok(());
+                }
                 continue;
             }
         };
-        let answer_frames: Vec<Vec<u8>> = match request {
-            SqlRequest::Hello { oldest, newest } => {
+        writer.clear();
+        if let Some(refused) = &refused_admission {
+            writer.push(&SqlAnswer::Refused(Refusal::from(refused.clone())))?;
+            stream.write_all(writer.bytes()).await?;
+            return Ok(());
+        }
+        match postcard::from_bytes::<SqlRequest>(reader.payload(range)) {
+            Err(err) => {
+                let refusal = amphora_api::invalid("SQL request", &err.to_string());
+                writer.push(&SqlAnswer::Refused(refusal))?;
+            }
+            Ok(SqlRequest::Hello { oldest, newest }) => {
                 let both = newest.min(SQL_VERSION);
                 if both < oldest.max(SQL_VERSION_MIN) {
                     let refusal = amphora_api::invalid(
@@ -1397,36 +1486,33 @@ async fn run_native_q_loop(
                             "client speaks {oldest}..={newest}, server speaks {SQL_VERSION_MIN}..={SQL_VERSION}"
                         ),
                     );
-                    vec![postcard::to_allocvec(&SqlAnswer::Refused(refusal))?]
+                    writer.push(&SqlAnswer::Refused(refusal))?;
                 } else {
                     agreed = Some(both);
-                    vec![postcard::to_allocvec(&SqlAnswer::Agreed(both))?]
+                    writer.push(&SqlAnswer::Agreed(both))?;
                 }
             }
-            _ if agreed.is_none() => {
+            Ok(_) if agreed.is_none() => {
                 let refusal = amphora_api::invalid("SQL request", "asked before Hello");
-                vec![postcard::to_allocvec(&SqlAnswer::Refused(refusal))?]
+                writer.push(&SqlAnswer::Refused(refusal))?;
             }
-            SqlRequest::Write(statements) => {
+            Ok(SqlRequest::Write(statements)) => {
                 let started = Instant::now();
-                let res = execute_native_async(ctx, true, statements).await;
+                let res = engine.answer(ctx, true, statements).await;
                 ctx.metrics
                     .query_finished(protocol, res.is_ok(), started.elapsed());
-                encode_sql_answer(res, agreed.unwrap_or(SQL_VERSION))?
+                encode_sql_answer(&mut writer, res, agreed.unwrap_or(SQL_VERSION))?;
             }
-            SqlRequest::Read(statement) => {
+            Ok(SqlRequest::Read(statement)) => {
                 let started = Instant::now();
-                let res = execute_native_async(ctx, false, vec![statement]).await;
+                let res = engine.answer(ctx, false, vec![statement]).await;
                 ctx.metrics
                     .query_finished(protocol, res.is_ok(), started.elapsed());
-                encode_sql_answer(res, agreed.unwrap_or(SQL_VERSION))?
+                encode_sql_answer(&mut writer, res, agreed.unwrap_or(SQL_VERSION))?;
             }
-        };
-        for frame in answer_frames {
-            write_u32_frame(stream, &frame).await?;
         }
+        stream.write_all(writer.bytes()).await?;
     }
-    Ok(())
 }
 
 async fn execute_native_async(
@@ -1434,8 +1520,13 @@ async fn execute_native_async(
     is_write: bool,
     statements: Vec<Statement>,
 ) -> Result<Vec<Table>, Refusal> {
+    let DaemonStorage::Records(db) = &ctx.storage else {
+        return Err(Refusal::Unavailable(
+            "this daemon's SQL runs on its connections' sessions".to_owned(),
+        ));
+    };
     let guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
-    let db = Arc::clone(&ctx.db);
+    let db = Arc::clone(db);
     let deadline = ctx.deadline;
     let rx = ctx
         .pool
@@ -1461,59 +1552,69 @@ async fn execute_native_async(
     }
 }
 
+/// Encodes one answer's frames into `writer`, moving the tables in (never copying them). An
+/// answer past the API's result bound goes, for protocol 2 and later, as `Rows` frames of at most
+/// half that bound each, then its tables without their rows.
 fn encode_sql_answer(
+    writer: &mut FrameWriter,
     res: Result<Vec<Table>, Refusal>,
     version: u32,
-) -> anyhow::Result<Vec<Vec<u8>>> {
-    match res {
-        Ok(mut tables) => {
-            let whole = postcard::to_allocvec(&SqlAnswer::Tables(tables.clone()))?;
-            if whole.len() <= amphora_api::RESULT_MAX || version < 2 {
-                if whole.len() > amphora_api::RESULT_MAX {
-                    let refusal = Refusal::TooLarge {
-                        what: "a SQL answer".to_owned(),
-                        size: whole.len(),
-                        limit: amphora_api::RESULT_MAX,
-                    };
-                    return Ok(vec![postcard::to_allocvec(&SqlAnswer::Refused(refusal))?]);
-                }
-                return Ok(vec![whole]);
-            }
-            // Stream oversized answers in bounded `SqlAnswer::Rows` chunks for protocol >= 2.
-            let mut frames = Vec::new();
-            for (stmt_idx, table) in tables.iter_mut().enumerate() {
-                let all_rows = std::mem::take(&mut table.rows);
-                let mut batch = Vec::new();
-                for row in all_rows {
-                    batch.push(row);
-                    let probe = postcard::to_allocvec(&SqlAnswer::Rows {
-                        statement: u32::try_from(stmt_idx).unwrap_or(u32::MAX),
-                        rows: batch.clone(),
-                    })?;
-                    if probe.len() >= amphora_api::RESULT_MAX.checked_div(2).unwrap_or(1) {
-                        frames.push(probe);
-                        batch.clear();
-                    }
-                }
-                if !batch.is_empty() {
-                    frames.push(postcard::to_allocvec(&SqlAnswer::Rows {
-                        statement: u32::try_from(stmt_idx).unwrap_or(u32::MAX),
-                        rows: batch,
-                    })?);
-                }
-            }
-            frames.push(postcard::to_allocvec(&SqlAnswer::Tables(tables))?);
-            Ok(frames)
-        }
+) -> anyhow::Result<()> {
+    let tables = match res {
+        Ok(tables) => tables,
         Err(refusal) => {
             let adapted = if version >= SQL_VERSION_SERIALIZATION {
                 refusal
             } else {
                 refusal.without_serialization()
             };
-            Ok(vec![postcard::to_allocvec(&SqlAnswer::Refused(adapted))?])
+            writer.push(&SqlAnswer::Refused(adapted))?;
+            return Ok(());
+        }
+    };
+    let at = writer.len();
+    let answer = SqlAnswer::Tables(tables);
+    let size = writer.push(&answer)?;
+    if size <= amphora_api::RESULT_MAX {
+        return Ok(());
+    }
+    writer.truncate(at);
+    if version < 2 {
+        writer.push(&SqlAnswer::Refused(Refusal::TooLarge {
+            what: "a SQL answer".to_owned(),
+            size,
+            limit: amphora_api::RESULT_MAX,
+        }))?;
+        return Ok(());
+    }
+    let SqlAnswer::Tables(mut tables) = answer else {
+        bail!("an answer of tables encoded as another answer");
+    };
+    let chunk = amphora_api::RESULT_MAX.checked_div(2).unwrap_or(1);
+    for (stmt_idx, table) in tables.iter_mut().enumerate() {
+        let statement = u32::try_from(stmt_idx)?;
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        for row in std::mem::take(&mut table.rows) {
+            bytes = bytes.saturating_add(crate::sql::row_bytes(&row).unwrap_or(usize::MAX));
+            batch.push(row);
+            if bytes >= chunk {
+                writer.push(&SqlAnswer::Rows {
+                    statement,
+                    rows: std::mem::take(&mut batch),
+                })?;
+                bytes = 0;
+            }
+        }
+        if !batch.is_empty() {
+            writer.push(&SqlAnswer::Rows {
+                statement,
+                rows: batch,
+            })?;
         }
     }
+    writer.push(&SqlAnswer::Tables(tables))?;
+    Ok(())
 }
 
 fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<String> {
@@ -1525,7 +1626,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         "status" => {
             let ready = ctx.lifecycle.is_ready();
             let state = ctx.lifecycle.state().as_str();
-            if let Some(replica) = ctx.db.replica() {
+            if let Some(replica) = ctx.storage.replica() {
                 let s = replica.status().map_err(|e| anyhow!("{e:?}"))?;
                 let voters = s
                     .voters
@@ -1560,23 +1661,33 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         "exec" => {
             let _guard = ctx.lifecycle.enter_in_flight()?;
             let sql = rest.to_owned();
-            ctx.db
-                .call(until, AnswerMax::fixed(), move |c| {
-                    c.execute_batch(&sql)?;
-                    Ok(())
-                })
-                .map_err(|e| anyhow!("refused write: {e:?}"))?;
+            match &ctx.storage {
+                DaemonStorage::Records(db) => db
+                    .call(until, AnswerMax::fixed(), move |c| {
+                        c.execute_batch(&sql)?;
+                        Ok(())
+                    })
+                    .map_err(|e| anyhow!("refused write: {e:?}"))?,
+                DaemonStorage::Sqlite(db) => {
+                    crate::sql::validate(&sql, true).map_err(|e| anyhow!("refused write: {e}"))?;
+                    db.connect()?
+                        .execute(&sql)
+                        .map_err(|e| anyhow!("refused write: {e}"))?;
+                }
+            }
             Ok(String::new())
         }
         "count" => {
             let _guard = ctx.lifecycle.enter_in_flight()?;
             let sql = rest.to_owned();
-            let n = ctx
-                .db
-                .query(until, AnswerMax::fixed(), move |c| {
-                    Ok(c.query_row(&sql, [], |r| r.get::<_, i64>(0usize))?)
-                })
-                .map_err(|e| anyhow!("refused read: {e:?}"))?;
+            let n = match &ctx.storage {
+                DaemonStorage::Records(db) => db
+                    .query(until, AnswerMax::fixed(), move |c| {
+                        Ok(c.query_row(&sql, [], |r| r.get::<_, i64>(0usize))?)
+                    })
+                    .map_err(|e| anyhow!("refused read: {e:?}"))?,
+                DaemonStorage::Sqlite(db) => count_on(db, &sql)?,
+            };
             Ok(n.to_string())
         }
         "reload" => match ctx.reload_tls() {
@@ -1591,7 +1702,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         },
         "leader" => {
             let wait_ms: u64 = rest.trim().parse().context("leader WAIT_MS")?;
-            if let Some(replica) = ctx.db.replica() {
+            if let Some(replica) = ctx.storage.replica() {
                 let wait_until = Instant::now()
                     .checked_add(Duration::from_millis(wait_ms))
                     .unwrap_or_else(Instant::now);
@@ -1606,7 +1717,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         }
         "member" => {
             let replica = ctx
-                .db
+                .storage
                 .replica()
                 .ok_or_else(|| anyhow!("member changes require replicated mode"))?;
             let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -1633,6 +1744,41 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         }
         other => bail!("unknown request {other:?} (status, exec, count, reload, leader, member)"),
     }
+}
+
+/// The first column of `sql`'s first row, as an integer: the `count` request on a
+/// [`SqliteVersionedDb`], run on a connection of its own.
+fn count_on(db: &SqliteVersionedDb, sql: &str) -> anyhow::Result<i64> {
+    crate::sql::validate(sql, false).map_err(|e| anyhow!("refused read: {e}"))?;
+    let conn = db.connect()?;
+    let mut statement = conn
+        .prepare(sql)
+        .map_err(|e| anyhow!("refused read: {e}"))?;
+    let mut first = None;
+    loop {
+        match statement.step().map_err(|e| anyhow!("refused read: {e}"))? {
+            amphora_engine::StepResult::Row => {
+                if first.is_none() {
+                    first = statement.row().and_then(|row| {
+                        row.get_values()
+                            .next()
+                            .and_then(amphora_engine::Value::as_int)
+                    });
+                }
+            }
+            amphora_engine::StepResult::Done => break,
+            amphora_engine::StepResult::IO
+            | amphora_engine::StepResult::Yield
+            | amphora_engine::StepResult::Sleep { .. } => statement
+                .get_pager()
+                .io
+                .step()
+                .map_err(|e| anyhow!("refused read: {e}"))?,
+            amphora_engine::StepResult::Busy => bail!("refused read: database is busy"),
+            amphora_engine::StepResult::Interrupt => bail!("refused read: interrupted"),
+        }
+    }
+    first.ok_or_else(|| anyhow!("refused read: the query returned no integer"))
 }
 
 async fn run_control_loop(
@@ -1692,7 +1838,7 @@ async fn run_peer_records_loop(
         "records from {from}, not a configured peer"
     );
     let replica = ctx
-        .db
+        .storage
         .replica()
         .ok_or_else(|| anyhow!("no replica configured"))?;
     loop {
@@ -1906,7 +2052,11 @@ impl Future for ReplicaDrainReady<'_> {
 /// Running unified thread-per-core Amphora daemon hosting PG wire (over `<data_dir>/postgres.db`
 /// via the real PostgreSQL 19 [`Executor`]), native `Q`/`C`/`R`/`H`, local `AF_UNIX` owner socket
 /// (over `<data_dir>/state.db`), and `/metrics` on one shared `hyper-rt` multi-shard runtime.
-pub struct Daemon {
+///
+/// `S` is the handle to what `state.db` is open on: the store's [`Database`] ([`Daemon::start`]), or
+/// a standalone node's [`SqliteVersionedDb`] ([`Daemon::start_versioned`]).
+pub struct Daemon<S = Arc<Database>> {
+    storage: S,
     ctx: Arc<DaemonContext>,
     pg_serving: Option<Serving>,
     native_serving: Option<Serving>,
@@ -1921,9 +2071,154 @@ pub struct Daemon {
     _daemon_lock: DaemonLock,
 }
 
+/// What a daemon opened `state.db` on, and the node it is.
+struct Opened<S> {
+    handle: S,
+    storage: DaemonStorage,
+    node_id: u64,
+    peer_ids: Vec<u64>,
+    peer_addrs: BTreeMap<u64, String>,
+    peer_members: Vec<Member>,
+}
+
+/// Opens `state.db` on the store's [`Database`]: replicated, or a single local voter.
+fn open_records(spec: &ServerSpec, until: Instant) -> anyhow::Result<Opened<Arc<Database>>> {
+    let state_db = spec.data_dir.join("state.db");
+    let raft_log = spec.data_dir.join("raft.log");
+    let (db, node_id, peer_ids, peer_addrs, peer_members) = match &spec.cluster {
+        ClusterMode::SingleVoterLocal => {
+            let db = if raft_log.exists() {
+                let replica_cfg = ReplicaConfig {
+                    node_id: 1,
+                    voters: vec![1],
+                    learners: Vec::new(),
+                    bootstrap: None,
+                };
+                let opened = Database::open_replicated_with_policy(
+                    &state_db,
+                    &raft_log,
+                    replica_cfg,
+                    Durability::Persisted,
+                    QuorumPolicy::default(),
+                    until,
+                )
+                .map_err(|e| anyhow!("opening local replica: {e:?}"))?;
+                if let Some(handle) = opened.replica() {
+                    let _ = handle.wait_leader(0, until);
+                }
+                opened
+            } else {
+                Database::open(&state_db, until)
+                    .map_err(|e| anyhow!("opening database {}: {e:?}", state_db.display()))?
+            };
+            (db, 1u64, vec![1u64], BTreeMap::new(), Vec::new())
+        }
+        ClusterMode::Replicated {
+            node_id,
+            voters,
+            peers,
+            durability,
+            quorum_guard,
+            ..
+        } => {
+            let learners = if voters.contains(node_id) {
+                Vec::new()
+            } else {
+                vec![*node_id]
+            };
+            let replica_cfg = ReplicaConfig {
+                node_id: *node_id,
+                voters: voters.clone(),
+                learners,
+                bootstrap: None,
+            };
+            let policy = if *quorum_guard {
+                QuorumPolicy::strict()
+            } else {
+                QuorumPolicy::default()
+            };
+            let db = Database::open_replicated_with_policy(
+                &state_db,
+                &raft_log,
+                replica_cfg,
+                durability.clone(),
+                policy,
+                until,
+            )
+            .map_err(|e| anyhow!("opening replicated node {node_id}: {e:?}"))?;
+            let peer_ids: Vec<u64> = peers.iter().map(|m| m.node).collect();
+            let peer_addrs: BTreeMap<u64, String> =
+                peers.iter().map(|m| (m.node, m.addr.clone())).collect();
+            (db, *node_id, peer_ids, peer_addrs, peers.clone())
+        }
+    };
+    let db = Arc::new(db);
+    Ok(Opened {
+        storage: DaemonStorage::Records(Arc::clone(&db)),
+        handle: db,
+        node_id,
+        peer_ids,
+        peer_addrs,
+        peer_members,
+    })
+}
+
+/// Opens a standalone node's `state.db` on the versioned engine in the SQLite dialect.
+fn open_sqlite(
+    spec: &ServerSpec,
+    _until: Instant,
+) -> anyhow::Result<Opened<Arc<SqliteVersionedDb>>> {
+    ensure!(
+        matches!(spec.cluster, ClusterMode::SingleVoterLocal),
+        DaemonStartError::VersionedRequiresStandalone
+    );
+    let state_db = spec.data_dir.join("state.db");
+    let db = Arc::new(
+        SqliteVersionedDb::open(&state_db, crate::memory::process())
+            .with_context(|| format!("opening database {}", state_db.display()))?,
+    );
+    Ok(Opened {
+        storage: DaemonStorage::Sqlite(Arc::clone(&db)),
+        handle: db,
+        node_id: 1,
+        peer_ids: vec![1],
+        peer_addrs: BTreeMap::new(),
+        peer_members: Vec::new(),
+    })
+}
+
 impl Daemon {
-    /// Starts all enabled protocol listeners over one shared `hyper-rt` multi-shard runtime.
+    /// Starts all enabled protocol listeners over one shared `hyper-rt` multi-shard runtime, with
+    /// `state.db` on the store's [`Database`].
     pub fn start(spec: ServerSpec) -> anyhow::Result<Self> {
+        Self::launch(spec, open_records)
+    }
+
+    #[must_use]
+    pub fn database(&self) -> &Arc<Database> {
+        &self.storage
+    }
+}
+
+impl Daemon<Arc<SqliteVersionedDb>> {
+    /// Starts a standalone node ([`ClusterMode::SingleVoterLocal`] with no Raft log) whose
+    /// `state.db` is on the versioned engine: no store writer, reader pool or worker hop, each `Q`
+    /// connection a session on the shard that accepted it.
+    pub fn start_versioned(spec: ServerSpec) -> anyhow::Result<Self> {
+        Self::launch(spec, open_sqlite)
+    }
+
+    #[must_use]
+    pub fn sqlite(&self) -> &Arc<SqliteVersionedDb> {
+        &self.storage
+    }
+}
+
+impl<S> Daemon<S> {
+    fn launch(
+        spec: ServerSpec,
+        open: impl FnOnce(&ServerSpec, Instant) -> anyhow::Result<Opened<S>>,
+    ) -> anyhow::Result<Self> {
         if matches!(spec.cluster, ClusterMode::Replicated { .. }) && spec.pg_listen.is_some() {
             return Err(DaemonStartError::ReplicatedPostgresUnsupported.into());
         }
@@ -1941,76 +2236,14 @@ impl Daemon {
         let until = Instant::now()
             .checked_add(spec.deadline.max(STARTUP_OPEN_BUDGET))
             .unwrap_or_else(Instant::now);
-        let state_db = spec.data_dir.join("state.db");
-        let raft_log = spec.data_dir.join("raft.log");
-
-        let (db, node_id, peer_ids, peer_addrs, peer_members) = match &spec.cluster {
-            ClusterMode::SingleVoterLocal => {
-                let db = if raft_log.exists() {
-                    let replica_cfg = ReplicaConfig {
-                        node_id: 1,
-                        voters: vec![1],
-                        learners: Vec::new(),
-                        bootstrap: None,
-                    };
-                    let opened = Database::open_replicated_with_policy(
-                        &state_db,
-                        &raft_log,
-                        replica_cfg,
-                        Durability::Persisted,
-                        QuorumPolicy::default(),
-                        until,
-                    )
-                    .map_err(|e| anyhow!("opening local replica: {e:?}"))?;
-                    if let Some(handle) = opened.replica() {
-                        let _ = handle.wait_leader(0, until);
-                    }
-                    opened
-                } else {
-                    Database::open(&state_db, until)
-                        .map_err(|e| anyhow!("opening database {}: {e:?}", state_db.display()))?
-                };
-                (db, 1u64, vec![1u64], BTreeMap::new(), Vec::new())
-            }
-            ClusterMode::Replicated {
-                node_id,
-                voters,
-                peers,
-                durability,
-                quorum_guard,
-                ..
-            } => {
-                let learners = if voters.contains(node_id) {
-                    Vec::new()
-                } else {
-                    vec![*node_id]
-                };
-                let replica_cfg = ReplicaConfig {
-                    node_id: *node_id,
-                    voters: voters.clone(),
-                    learners,
-                    bootstrap: None,
-                };
-                let policy = if *quorum_guard {
-                    QuorumPolicy::strict()
-                } else {
-                    QuorumPolicy::default()
-                };
-                let db = Database::open_replicated_with_policy(
-                    &state_db,
-                    &raft_log,
-                    replica_cfg,
-                    durability.clone(),
-                    policy,
-                    until,
-                )
-                .map_err(|e| anyhow!("opening replicated node {node_id}: {e:?}"))?;
-                let peer_ids: Vec<u64> = peers.iter().map(|m| m.node).collect();
-                let peer_addrs: BTreeMap<u64, String> =
-                    peers.iter().map(|m| (m.node, m.addr.clone())).collect();
-                (db, *node_id, peer_ids, peer_addrs, peers.clone())
-            }
-        };
+        let Opened {
+            handle,
+            storage,
+            node_id,
+            peer_ids,
+            peer_addrs,
+            peer_members,
+        } = open(&spec, until)?;
 
         let secret = match spec.cluster_secret {
             Some(s) => {
@@ -2118,7 +2351,7 @@ impl Daemon {
         let mut mock_nonce = [0u8; 32];
         getrandom::fill(&mut mock_nonce).map_err(|e| anyhow!("mock nonce: {e}"))?;
         let ctx = Arc::new(DaemonContext {
-            db: Arc::new(db),
+            storage,
             pg_runtime,
             pool,
             gate,
@@ -2200,7 +2433,7 @@ impl Daemon {
                     lifecycle: Arc::clone(&ctx.lifecycle),
                     metrics: Arc::clone(&ctx.metrics),
                     budget: Arc::clone(&ctx.budget),
-                    replica: ctx.db.replica(),
+                    replica: ctx.storage.replica(),
                 });
                 let metrics_deadline = ctx.deadline;
                 let serving = hyper_rt::tcp::serve(
@@ -2274,7 +2507,7 @@ impl Daemon {
         // `OutgoingBound` (zero picked `OUTGOING_MESSAGES = 4096`) and `ReplicaHandle::listen`.
         let mut peer_queues = Vec::new();
         let mut peer_threads = Vec::new();
-        let relay_stop = if let Some(replica) = ctx.db.replica()
+        let relay_stop = if let Some(replica) = ctx.storage.replica()
             && peer_members.iter().any(|m| m.node != node_id)
         {
             let mut routes: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
@@ -2364,6 +2597,7 @@ impl Daemon {
         ctx.lifecycle.mark_ready();
 
         Ok(Self {
+            storage: handle,
             ctx,
             pg_serving,
             native_serving,
@@ -2414,11 +2648,6 @@ impl Daemon {
     }
 
     #[must_use]
-    pub fn database(&self) -> &Arc<Database> {
-        &self.ctx.db
-    }
-
-    #[must_use]
     pub fn lifecycle(&self) -> &Arc<Lifecycle> {
         &self.ctx.lifecycle
     }
@@ -2456,7 +2685,7 @@ impl Daemon {
         let drain_until = Instant::now()
             .checked_add(self.ctx.deadline)
             .unwrap_or_else(Instant::now);
-        let replica = self.ctx.db.replica();
+        let replica = self.ctx.storage.replica();
         let report = graceful_shutdown(&self.ctx.lifecycle, replica.as_ref(), drain_until);
         self.teardown();
         Ok(report)
@@ -2487,7 +2716,7 @@ impl Daemon {
     }
 }
 
-impl Drop for Daemon {
+impl<S> Drop for Daemon<S> {
     fn drop(&mut self) {
         self.teardown();
     }
@@ -2830,7 +3059,25 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         };
     }
 
-    let daemon = Daemon::start(spec)?;
+    if matches!(spec.cluster, ClusterMode::SingleVoterLocal) && !holds_store_state(&data_dir) {
+        serve_until_stopping(Daemon::start_versioned(spec)?, ready)
+    } else {
+        serve_until_stopping(Daemon::start(spec)?, ready)
+    }
+}
+
+/// Whether `data_dir` holds state only the store reads: a Raft log, or a `state.db` written by the
+/// store (one with no versioned storage beside it). A data directory without either is a standalone
+/// node's, served on the versioned engine.
+#[cfg(feature = "cli")]
+fn holds_store_state(data_dir: &Path) -> bool {
+    let state_db = data_dir.join("state.db");
+    let versioned = PathBuf::from(format!("{}-versioned", state_db.display()));
+    data_dir.join("raft.log").exists() || (state_db.exists() && !versioned.is_dir())
+}
+
+#[cfg(feature = "cli")]
+fn serve_until_stopping<S>(daemon: Daemon<S>, ready: impl FnOnce(&str)) -> anyhow::Result<String> {
     let mut parts = Vec::new();
     if let Some(pg) = daemon.pg_addr() {
         parts.push(format!("pg={pg}"));
@@ -3231,7 +3478,8 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
         return Ok(String::new());
     }
 
-    let run_one = |sql: &str| -> anyhow::Result<String> {
+    let mut embedded: Option<Embedded> = None;
+    let mut run_one = |sql: &str| -> anyhow::Result<String> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return Ok(String::new());
@@ -3297,27 +3545,14 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
             return Ok(text);
         }
 
-        // 3. Embedded SQLite library mode (0 daemon threads!).
-        let db_path = if target_path.is_dir() {
-            target_path.join("state.db")
-        } else {
-            target_path.to_path_buf()
+        // 3. Embedded library mode (0 daemon threads), opened once for every statement read.
+        let mut engine = match embedded.take() {
+            Some(engine) => engine,
+            None => Embedded::open(target, until)?,
         };
-        let db = if target == ":memory:" {
-            Database::in_memory(until).map_err(|e| anyhow!("{e:?}"))?
-        } else {
-            Database::open(&db_path, until)
-                .map_err(|e| anyhow!("opening {}: {e:?}", db_path.display()))?
-        };
-        let tables = if all_read {
-            db.query_local(until, move |c| run_native_sql_tables(c, stmts))
-                .map_err(|e| anyhow!("{e:?}"))?
-        } else {
-            db.call(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
-                run_native_sql_tables(c, stmts)
-            })
-            .map_err(|e| anyhow!("{e:?}"))?
-        };
+        let tables = engine.run(stmts, all_read, until);
+        embedded = Some(engine);
+        let tables = tables?;
         let mut text = String::new();
         for t in &tables {
             text.push_str(&format_table_text(t));
@@ -3357,6 +3592,93 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
         stdout.flush()?;
     }
     Ok(String::new())
+}
+
+/// `amphora sql`'s embedded database, open for the whole command: the store's [`Database`] for a
+/// file the store wrote (or `:memory:`), else the versioned engine.
+#[cfg(feature = "cli")]
+enum Embedded {
+    Records(Database),
+    Sqlite(Session),
+}
+
+#[cfg(feature = "cli")]
+impl Embedded {
+    fn open(target: &str, until: Instant) -> anyhow::Result<Self> {
+        if target == ":memory:" {
+            return Ok(Self::Records(
+                Database::in_memory(until).map_err(|e| anyhow!("{e:?}"))?,
+            ));
+        }
+        let target_path = Path::new(target);
+        let db_path = if target_path.is_dir() {
+            target_path.join("state.db")
+        } else {
+            target_path.to_path_buf()
+        };
+        let versioned = PathBuf::from(format!("{}-versioned", db_path.display()));
+        if db_path.exists() && !versioned.is_dir() {
+            return Ok(Self::Records(
+                Database::open(&db_path, until)
+                    .map_err(|e| anyhow!("opening {}: {e:?}", db_path.display()))?,
+            ));
+        }
+        let db = SqliteVersionedDb::open(&db_path, crate::memory::process())
+            .with_context(|| format!("opening {}", db_path.display()))?;
+        let session = Session::new(&db, crate::memory::process())?;
+        Ok(Self::Sqlite(session))
+    }
+
+    fn run(
+        &mut self,
+        stmts: Vec<Statement>,
+        all_read: bool,
+        until: Instant,
+    ) -> anyhow::Result<Vec<Table>> {
+        match self {
+            Self::Records(db) if all_read => db
+                .query_local(until, move |c| run_native_sql_tables(c, stmts))
+                .map_err(|e| anyhow!("{e:?}")),
+            Self::Records(db) => db
+                .call(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
+                    run_native_sql_tables(c, stmts)
+                })
+                .map_err(|e| anyhow!("{e:?}")),
+            Self::Sqlite(session) => {
+                let mut stmts = stmts.into_iter();
+                let answered = match (all_read, stmts.next(), stmts.next()) {
+                    (true, Some(statement), None) => {
+                        block_on(session.read(statement)).map(|table| vec![table])
+                    }
+                    (_, first, second) => block_on(session.write(
+                        first.into_iter().chain(second).chain(stmts).collect(),
+                        until,
+                    )),
+                };
+                answered.map_err(|e| anyhow!("{e:?}"))
+            }
+        }
+    }
+}
+
+/// Runs `future` on this thread, parked between polls until its waker is called.
+#[cfg(feature = "cli")]
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        std::thread::park();
+    }
 }
 
 #[cfg(feature = "cli")]
