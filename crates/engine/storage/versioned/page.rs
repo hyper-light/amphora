@@ -872,6 +872,16 @@ struct Moved<'a> {
 /// cell past half the cells' bytes. Each half then holds at most half the bytes plus one cell and
 /// one bound, which [`MAX_CELL`] (a quarter page with its slot) keeps within a page; a split by
 /// count leaves no room once cells near [`MAX_CELL`] gather on one side.
+/// Split behavior controls for [`split_with_lwm`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SplitOpts {
+    /// Strip committed `INLINE_WRITER` metadata (`writer <= ts`) back to plain cells during split.
+    pub strip_le_ts: Option<u64>,
+    /// True when consecutive inserts landed immediately adjacent on this leaf, indicating a
+    /// partitioned sequential append whose trapped trailing keys should be ejected onto `right`.
+    pub sequential_at_ins: bool,
+}
+
 pub fn split(
     p: &mut [u8],
     right: &mut [u8],
@@ -879,26 +889,26 @@ pub fn split(
     new: (&[u8], Tail, Flags),
     cmp: Compare,
 ) -> Result<Vec<u8>> {
-    split_with_lwm(p, right, right_no, new, cmp, None)
+    split_with_lwm(p, right, right_no, new, cmp, SplitOpts::default())
 }
 
-/// [`split`], stripping any committed `INLINE_WRITER` cell `<= lwm` back into a plain unversioned
-/// cell while building the two halves.
+/// [`split`], applying [`SplitOpts`] (LWM inline-writer stripping and partitioned-sequential
+/// right-edge leaf split) while building the two halves.
 pub fn split_with_lwm(
     p: &mut [u8],
     right: &mut [u8],
     right_no: u64,
     new: (&[u8], Tail, Flags),
     cmp: Compare,
-    strip_le_ts: Option<u64>,
+    opts: SplitOpts,
 ) -> Result<Vec<u8>> {
     if p.len() == PAGE_SIZE {
         let mut stack_image = [0u8; PAGE_SIZE];
         stack_image.copy_from_slice(p);
-        split_from_image(&stack_image, p, right, right_no, new, cmp, strip_le_ts)
+        split_from_image(&stack_image, p, right, right_no, new, cmp, opts)
     } else {
         let heap_image = p.to_vec();
-        split_from_image(&heap_image, p, right, right_no, new, cmp, strip_le_ts)
+        split_from_image(&heap_image, p, right, right_no, new, cmp, opts)
     }
     .map_err(PageErr::into_limbo)
 }
@@ -910,8 +920,9 @@ fn split_from_image(
     right_no: u64,
     new: (&[u8], Tail, Flags),
     cmp: Compare,
-    strip_le_ts: Option<u64>,
+    opts: SplitOpts,
 ) -> PageResult<Vec<u8>> {
+    let strip_le_ts = opts.strip_le_ts;
     let kind = kind_raw(image)?;
     let n = count_raw(image)?;
     // Inline stack buffer holds up to 128 cells (typical 4 KiB leaf holds ~60-90 cells).
@@ -976,25 +987,32 @@ fn split_from_image(
         .filter(|&l| l >= 1)
         .ok_or(PageErr::Corrupt("a split of fewer than two cells"))?;
     let mut mid_opt: Option<usize> = None;
-    if kind == Kind::Leaf && at >= last.saturating_sub(1) {
-        // Right-edge sequential leaf split (`at == last`) and partitioned-key sequential append
-        // directly before a trailing next-partition sentinel (`at == last - 1`): keep existing
-        // cells packed on the left page and eject the rightmost cell onto `right`, backing off
-        // only when `left + separator` or `right + old_high` exceeds `PAGE_SIZE` (`AC-NS.2.4`).
+    let right_edge_split =
+        kind == Kind::Leaf && (at >= last.saturating_sub(1) || (opts.sequential_at_ins && at > 0));
+    if right_edge_split {
+        // Right-edge sequential leaf split (`at == last`) or partitioned-sequential append
+        // (`at < last` with consecutive inserts at `at - 1`, `at`): split immediately after the
+        // appended run (`cand = at + 1`, or `last` at the true edge) so trapped higher-partition
+        // keys move onto `right` in one split (`AC-NS.2.4`), adjusting only if either half plus
+        // its bound key exceeds `PAGE_SIZE`.
         let usable = PAGE_SIZE.saturating_sub(HEADER);
         let old_high_bytes = match high_raw(image)? {
             Some(h) => cell_len(h, Tail::Bound)?,
             None => 0,
         };
-        let last_sz = cells.get(last).map_or(0, |c| c.size);
-        let mut left_bytes = total.saturating_sub(last_sz);
-        let mut right_bytes = last_sz;
-        let mut cand = last;
-        while cand >= 1 {
-            let sep_bytes = match cells.get(cand) {
-                Some(c) => cell_len(c.key, Tail::Bound)?,
-                None => break,
-            };
+        let initial_cand = if at == last {
+            last
+        } else {
+            at.saturating_add(1).min(last)
+        };
+        let mut left_bytes = 0usize;
+        for c in cells.get(..initial_cand).unwrap_or_default() {
+            left_bytes = left_bytes.checked_add(c.size).ok_or(PageErr::Overflow)?;
+        }
+        let mut right_bytes = total.saturating_sub(left_bytes);
+        let mut cand = initial_cand;
+        while let Some(c) = cells.get(cand) {
+            let sep_bytes = cell_len(c.key, Tail::Bound)?;
             let left_need = left_bytes.checked_add(sep_bytes).ok_or(PageErr::Overflow)?;
             let right_need = right_bytes
                 .checked_add(old_high_bytes)
@@ -1003,10 +1021,25 @@ fn split_from_image(
                 mid_opt = Some(cand);
                 break;
             }
-            cand = cand.saturating_sub(1);
-            if let Some(moved) = cells.get(cand) {
-                left_bytes = left_bytes.saturating_sub(moved.size);
-                right_bytes = right_bytes.saturating_add(moved.size);
+            if left_need > usable {
+                if cand <= 1 {
+                    break;
+                }
+                cand = cand.saturating_sub(1);
+                if let Some(moved) = cells.get(cand) {
+                    left_bytes = left_bytes.saturating_sub(moved.size);
+                    right_bytes = right_bytes.saturating_add(moved.size);
+                }
+            } else {
+                // `right_need > usable`: advance `cand` right so `right` fits.
+                if cand >= last {
+                    break;
+                }
+                if let Some(moved) = cells.get(cand) {
+                    left_bytes = left_bytes.saturating_add(moved.size);
+                    right_bytes = right_bytes.saturating_sub(moved.size);
+                }
+                cand = cand.saturating_add(1);
             }
         }
     }
@@ -1568,7 +1601,10 @@ mod tests {
                 Flags::inline_live(),
             ),
             cmp,
-            Some(50),
+            SplitOpts {
+                strip_le_ts: Some(50),
+                sequential_at_ins: false,
+            },
         )
         .unwrap();
         for side in [&q, &r] {
@@ -1586,5 +1622,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn partitioned_sequential_split_ejects_trapped_trailing_keys_in_one_split() {
+        let cmp: Compare = &|a, b| a.cmp(b);
+        // Fill a leaf with partition-A keys (`1..=a_cnt`) followed by 8 trapped partition-B keys
+        // (`1_000_000_001..=1_000_000_008`) so inserting `a_cnt + 1` overflows the page.
+        let val = [7u8; 40];
+        let mut p = leaf();
+        let trapped = 8u64;
+        for b in 1..=trapped {
+            let k = (1_000_000_000u64 + b).to_be_bytes();
+            assert!(insert(&mut p, (b - 1) as usize, &k, Tail::Value(&val)).unwrap());
+        }
+        let mut a_cnt = 0u64;
+        loop {
+            let next_a = a_cnt + 1;
+            let k = next_a.to_be_bytes();
+            if !insert(&mut p, a_cnt as usize, &k, Tail::Value(&val)).unwrap() {
+                break;
+            }
+            a_cnt = next_a;
+        }
+        assert!(a_cnt >= 30);
+
+        let mut p_seq = p.clone();
+        let mut r_seq = vec![0u8; PAGE_SIZE];
+        let new_k = (a_cnt + 1).to_be_bytes();
+        let sep_seq = split_with_lwm(
+            &mut p_seq,
+            &mut r_seq,
+            9,
+            (&new_k, Tail::Value(&val), Flags::default()),
+            cmp,
+            SplitOpts {
+                strip_le_ts: None,
+                sequential_at_ins: true,
+            },
+        )
+        .unwrap();
+        // Sequential partitioned split ejects all 8 trapped partition-B keys onto `r_seq`,
+        // keeping all partition-A keys on `p_seq` with `high_key == 1_000_000_001`.
+        assert_eq!(sep_seq, 1_000_000_001u64.to_be_bytes());
+        assert_eq!(count(&p_seq).unwrap(), (a_cnt + 1) as usize);
+        assert_eq!(count(&r_seq).unwrap(), trapped as usize);
+        assert_eq!(
+            high(&p_seq).unwrap(),
+            Some(&1_000_000_001u64.to_be_bytes()[..])
+        );
+
+        // Non-sequential (`sequential_at_ins = false`) preserves balanced 50/50 split.
+        let mut p_bal = p;
+        let mut r_bal = vec![0u8; PAGE_SIZE];
+        let sep_bal = split_with_lwm(
+            &mut p_bal,
+            &mut r_bal,
+            9,
+            (&new_k, Tail::Value(&val), Flags::default()),
+            cmp,
+            SplitOpts {
+                strip_le_ts: None,
+                sequential_at_ins: false,
+            },
+        )
+        .unwrap();
+        assert_ne!(sep_bal, 1_000_000_001u64.to_be_bytes());
+        assert!(count(&r_bal).unwrap() > trapped as usize);
     }
 }

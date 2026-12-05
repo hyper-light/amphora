@@ -1582,7 +1582,7 @@ fn inline_mvcc_edge6_and_7_checkpoint_corrections_and_reopen_visibility() {
 
     // Reopen again and verify post-reopen point lookup, update, and delete on surviving inline rows.
     let reopen = Database::open(
-        io.clone(),
+        io,
         &name,
         OpenOptions::new(Arc::new(SqliteDialect))
             .db_opts(DatabaseOpts::new().with_without_rowid(true)),

@@ -714,6 +714,19 @@ impl ConnectionMetricsWriter<'_> {
     }
 }
 
+/// Read-only snapshot guard returned by [`AtomicConnectionMetrics::read`], dereferencing to
+/// [`ConnectionMetrics`] identically to the prior `RwLockReadGuard` API with zero locking.
+pub struct ConnectionMetricsSnapshot(ConnectionMetrics);
+
+impl std::ops::Deref for ConnectionMetricsSnapshot {
+    type Target = ConnectionMetrics;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl AtomicConnectionMetrics {
     pub fn new() -> Self {
         Self::default()
@@ -725,9 +738,9 @@ impl AtomicConnectionMetrics {
         ConnectionMetricsWriter(self)
     }
 
-    /// Snapshots all connection metrics into a [`ConnectionMetrics`] value without taking any lock.
-    pub fn read(&self) -> ConnectionMetrics {
-        ConnectionMetrics {
+    /// Snapshots all connection metrics into a [`ConnectionMetricsSnapshot`] without taking any lock.
+    pub fn read(&self) -> ConnectionMetricsSnapshot {
+        ConnectionMetricsSnapshot(ConnectionMetrics {
             total_statements: self.total_statements.load(Ordering::Relaxed),
             max_vm_steps_per_statement: self.max_vm_steps_per_statement.load(Ordering::Relaxed),
             max_rows_read_per_statement: self.max_rows_read_per_statement.load(Ordering::Relaxed),
@@ -785,7 +798,7 @@ impl AtomicConnectionMetrics {
                 },
                 sort_units: f64::from_bits(self.sort_units_bits.load(Ordering::Relaxed)),
             },
-        }
+        })
     }
 
     /// Records one completed fast-path rowid point lookup with zero locking.

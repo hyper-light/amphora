@@ -682,12 +682,15 @@ impl WriteLatch<'_> {
         if head_rem != 0 {
             let take = (8usize.checked_sub(head_rem).ok_or(refused)?).min(len);
             let slot = self.frame.words.get(pos >> 3).ok_or(refused)?;
-            let mut le = slot.load(Ordering::Relaxed).to_le_bytes();
-            let dst = le
-                .get_mut(head_rem..head_rem.checked_add(take).ok_or(refused)?)
-                .ok_or(refused)?;
-            dst.copy_from_slice(bytes.get(..take).ok_or(refused)?);
-            slot.store(u64::from_le_bytes(le), Ordering::Relaxed);
+            let mut val = 0u64;
+            let mut mask = 0u64;
+            for (k, &b) in bytes.get(..take).ok_or(refused)?.iter().enumerate() {
+                let shift = head_rem.checked_add(k).ok_or(refused)? << 3;
+                val |= u64::from(b) << shift;
+                mask |= 0xffu64 << shift;
+            }
+            let cur = slot.load(Ordering::Relaxed);
+            slot.store((cur & !mask) | val, Ordering::Relaxed);
             pos = pos.checked_add(take).ok_or(refused)?;
             read = take;
             words_written = words_written.checked_add(1).ok_or(refused)?;
@@ -713,11 +716,13 @@ impl WriteLatch<'_> {
         let tail = len.checked_sub(read).ok_or(refused)?;
         if tail > 0 {
             let slot = self.frame.words.get(pos >> 3).ok_or(refused)?;
-            let mut le = slot.load(Ordering::Relaxed).to_le_bytes();
-            le.get_mut(..tail)
-                .ok_or(refused)?
-                .copy_from_slice(bytes.get(read..len).ok_or(refused)?);
-            slot.store(u64::from_le_bytes(le), Ordering::Relaxed);
+            let mut val = 0u64;
+            for (k, &b) in bytes.get(read..len).ok_or(refused)?.iter().enumerate() {
+                val |= u64::from(b) << (k << 3);
+            }
+            let keep_mask = !0u64 << (tail << 3);
+            let cur = slot.load(Ordering::Relaxed);
+            slot.store((cur & keep_mask) | val, Ordering::Relaxed);
             words_written = words_written.checked_add(1).ok_or(refused)?;
         }
         Ok(words_written)
@@ -2462,10 +2467,10 @@ mod tests {
             let latch = frame.try_write_lock().expect("unlatched");
             latch.write_byte_range(0, &oracle).unwrap();
 
-            // `write_header_count_content` at word 0 bytes 4..8.
+            // `write_header_count_content` at word 0 bytes 2..6.
             latch.write_header_count_content(0x1234, 0x0fed).unwrap();
-            oracle[4..6].copy_from_slice(&0x1234u16.to_le_bytes());
-            oracle[6..8].copy_from_slice(&0x0fedu16.to_le_bytes());
+            oracle[2..4].copy_from_slice(&0x1234u16.to_le_bytes());
+            oracle[4..6].copy_from_slice(&0x0fedu16.to_le_bytes());
 
             // `write_u64_le` + `read_u64_le_locked` across all 8 byte alignments (0..=7).
             for align in 0..8usize {
@@ -2495,6 +2500,26 @@ mod tests {
                     assert_eq!(
                         actual, oracle,
                         "mismatch at base_align={base_align}, shift_slots={shift_slots}"
+                    );
+                }
+            }
+
+            // `write_byte_range` bit-packed head/body/tail across all 8 alignments and lengths 0..=33.
+            let mut src = [0u8; 33];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(53).wrapping_add(7) & 0xff) as u8;
+            }
+            for align in 0..8usize {
+                for len in 0..=33usize {
+                    let off = 1024 + align * 48 + align;
+                    let slice = &src[..len];
+                    latch.write_byte_range(off, slice).unwrap();
+                    oracle[off..off + len].copy_from_slice(slice);
+                    let mut actual = [0u8; PAGE_SIZE];
+                    latch.read_full_locked(&mut actual);
+                    assert_eq!(
+                        actual, oracle,
+                        "write_byte_range mismatch at align={align}, len={len}"
                     );
                 }
             }

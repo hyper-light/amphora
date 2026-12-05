@@ -16,8 +16,8 @@
 use super::coro_sched::{
     Cancelled, CoreCoroScheduler, CoroProbeBackend, FailedIo, Frame, Inspected, ProbeTicket,
 };
-use super::page::{self, Compare, Kind, Tail};
-use super::pool::{DirectErr, DirectPageWrite, Pool};
+use super::page::{self, Compare, Kind, SplitOpts, Tail};
+use super::pool::{DirectErr, DirectPageWrite, Pool, PoolFrameHint};
 use super::seqlock_pool::{FrameId, ReadRefused, ReadSnapshot};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,6 +60,14 @@ static NEXT_TREE_UID: AtomicU64 = AtomicU64::new(1);
 
 fn next_tree_uid() -> u64 {
     NEXT_TREE_UID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Location hints for O(1) commit stamping via [`Tree::stamp_inline_writer`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InlineStampHint {
+    pub leaf: u64,
+    pub frame: Option<PoolFrameHint>,
+    pub writer_off: u16,
 }
 
 /// A B-link tree in a pool: its root, which a split of the root replaces under the root's latch
@@ -482,11 +490,23 @@ impl Default for ScratchBufs {
 
 /// The copies of inner pages one reader or writer descends through, by page, each under the
 /// frame version it was copied at.
-#[derive(Default)]
 pub struct Descender {
     copies: FxHashMap<u64, (u64, Vec<u8>)>,
     fast_inner: Option<Box<FastInnerCache>>,
     scratch: ScratchBufs,
+    /// Last leaf written by this descender: `(tree_uid, leaf_page, frame_hint, last_ins_idx)`.
+    last_write_leaf: (u64, u64, Option<PoolFrameHint>, u16),
+}
+
+impl Default for Descender {
+    fn default() -> Self {
+        Self {
+            copies: FxHashMap::default(),
+            fast_inner: None,
+            scratch: ScratchBufs::default(),
+            last_write_leaf: (0, 0, None, u16::MAX),
+        }
+    }
 }
 
 impl Descender {
@@ -1484,51 +1504,27 @@ fn direct_u16(w: &DirectPageWrite<'_>, at: usize) -> DirectResult<u16> {
     Ok(w.read_u16_raw(at)?)
 }
 
+#[inline]
 fn direct_header(w: &DirectPageWrite<'_>) -> DirectResult<PageHeader> {
-    let mut raw = [0u8; PAGE_HEADER];
-    w.read_at_raw(0..PAGE_HEADER, &mut raw)?;
-    let kind = *raw.first().ok_or(DirectPageErr::Corrupt("empty header"))?;
-    let level = *raw.get(1).ok_or(DirectPageErr::Corrupt("empty header"))?;
-    let count = usize::from(u16::from_le_bytes(
-        raw.get(2..4)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header count"))?,
-    ));
+    let w0 = w.read_u64_le_raw(0)?;
+    let w1 = w.read_u64_le_raw(8)?;
+    let w2 = w.read_u64_le_raw(16)?;
+    let kind = u8::try_from(w0 & 0xff).unwrap_or(0);
+    let level = u8::try_from((w0 >> 8) & 0xff).unwrap_or(0);
+    let count = usize::try_from((w0 >> 16) & 0xffff).unwrap_or(usize::MAX);
     if count > PAGE_MAX_SLOTS {
         return Err(DirectPageErr::Corrupt("slot count past page"));
     }
-    let content = usize::from(u16::from_le_bytes(
-        raw.get(4..6)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header content"))?,
-    ));
-    let high_off = usize::from(u16::from_le_bytes(
-        raw.get(6..8)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header high"))?,
-    ));
-    let right_raw = u64::from_le_bytes(
-        raw.get(8..16)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header right"))?,
-    );
-    let first = u64::from_le_bytes(
-        raw.get(16..24)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header first"))?,
-    );
+    let content = usize::try_from((w0 >> 32) & 0xffff).unwrap_or(0);
+    let high_off = usize::try_from((w0 >> 48) & 0xffff).unwrap_or(0);
     Ok(PageHeader {
         kind,
         level,
         count,
         content,
         high_off,
-        right: if right_raw == 0 {
-            None
-        } else {
-            Some(right_raw)
-        },
-        first,
+        right: if w1 == 0 { None } else { Some(w1) },
+        first: w2,
     })
 }
 
@@ -3096,13 +3092,14 @@ impl Tree {
         f: impl FnOnce(Option<Cell<'_>>) -> Result<(Change<'v>, R)>,
     ) -> Result<R> {
         self.modify_with_lwm(pool, d, key, || None, f)
-            .map(|(out, _, _)| out)
+            .map(|(out, _, _, _)| out)
     }
 
-    /// [`Tree::modify`], additionally returning `(out, final_leaf, writer_off_hint)` where
-    /// `writer_off_hint` is the non-zero byte offset of the 8-byte `INLINE_WRITER` field when an
-    /// inline cell was placed directly without materialization/splitting (enabling O(1) commit
-    /// stamping without re-searching the leaf), and lazily querying `strip_lwm()` only when
+    /// [`Tree::modify`], additionally returning `(out, final_leaf, writer_off_hint, frame_hint)`
+    /// where `writer_off_hint` is the non-zero byte offset of the 8-byte `INLINE_WRITER` field
+    /// when an inline cell was placed directly without materialization/splitting (enabling O(1)
+    /// commit stamping without re-searching the leaf), `frame_hint` caches the pool frame index so
+    /// commit stamping bypasses page-table lookups, and `strip_lwm()` is queried lazily only when
     /// compaction/splitting materializes the page.
     pub fn modify_with_lwm<'v, R>(
         &self,
@@ -3111,23 +3108,31 @@ impl Tree {
         key: &[u8],
         strip_lwm: impl FnOnce() -> Option<u64>,
         f: impl FnOnce(Option<Cell<'_>>) -> Result<(Change<'v>, R)>,
-    ) -> Result<(R, u64, u16)> {
+    ) -> Result<(R, u64, u16, Option<PoolFrameHint>)> {
         let byte_order = self.is_byte_order();
         let cmp = self.compare();
         let (mut leaf, path) = self.descend(pool, d, key)?;
+        let (cached_hint, prev_ins_idx) =
+            if d.last_write_leaf.0 == self.uid && d.last_write_leaf.1 == leaf {
+                (d.last_write_leaf.2, d.last_write_leaf.3)
+            } else {
+                (None, u16::MAX)
+            };
         let mut moves = 0u64;
-        let (out, split, grew, final_leaf, writer_off_hint) = {
+        let (out, split, grew, final_leaf, writer_off_hint, final_frame_hint, new_ins_idx) = {
             let (key_buf, val_buf) = d.scratch_mut();
-            let (mut w, hdr) = loop {
-                let w = pool.write_direct(leaf)?;
+            let mut cur_hint = cached_hint;
+            let (mut w, hdr, leaf_frame_hint) = loop {
+                let (w, resolved_hint) = pool.write_direct_hinted(leaf, cur_hint)?;
                 let hdr = direct_header(&w).map_err(DirectPageErr::into_limbo)?;
                 if direct_beyond(&w, &hdr, key, byte_order, cmp, key_buf)
                     .map_err(DirectPageErr::into_limbo)?
                 {
                     leaf = step_right(pool, &mut moves, leaf, hdr.right)?;
+                    cur_hint = None;
                     continue;
                 }
-                break (w, hdr);
+                break (w, hdr, resolved_hint);
             };
             let found = direct_search_leaf(
                 &w,
@@ -3154,6 +3159,7 @@ impl Tree {
             };
             let (change, out) = f(cell)?;
             let mut writer_off_hint: u16 = 0;
+            let mut new_ins_idx: u16 = u16::MAX;
             // A split root makes the new root before its latch goes (the module's note).
             let (split, grew) = match (change, found) {
                 (Change::Keep, _) => (None, false),
@@ -3236,7 +3242,10 @@ impl Tree {
                             &mut full,
                             leaf,
                             (key, Tail::Value(&value), flags),
-                            lwm,
+                            SplitOpts {
+                                strip_le_ts: lwm,
+                                sequential_at_ins: false,
+                            },
                         ) {
                             Ok(split) => {
                                 let grew = self.grow(pool, &split)?;
@@ -3265,6 +3274,9 @@ impl Tree {
                     }
                 }
                 (Change::Put(value, flags), Err(ins_idx)) => {
+                    let seq_ins = moves == 0
+                        && prev_ins_idx != u16::MAX
+                        && ins_idx == usize::from(prev_ins_idx).saturating_add(1);
                     if direct_insert_leaf(
                         &mut w,
                         DirectLeafInsert {
@@ -3280,6 +3292,7 @@ impl Tree {
                     .map_err(DirectPageErr::into_limbo)?
                     .is_some()
                     {
+                        new_ins_idx = u16::try_from(ins_idx).unwrap_or(u16::MAX);
                         (None, false)
                     } else {
                         let lwm = strip_lwm();
@@ -3292,6 +3305,7 @@ impl Tree {
                             flags,
                             lwm,
                         )? {
+                            new_ins_idx = u16::try_from(ins_idx).unwrap_or(u16::MAX);
                             (None, false)
                         } else {
                             let split = self.split_and_insert_with_lwm(
@@ -3299,7 +3313,10 @@ impl Tree {
                                 &mut full,
                                 leaf,
                                 (key, Tail::Value(&value), flags),
-                                lwm,
+                                SplitOpts {
+                                    strip_le_ts: lwm,
+                                    sequential_at_ins: seq_ins,
+                                },
                             )?;
                             let grew = self.grow(pool, &split)?;
                             (Some(split), grew)
@@ -3348,7 +3365,10 @@ impl Tree {
                             &mut full,
                             leaf,
                             (key, tail, flags),
-                            lwm,
+                            SplitOpts {
+                                strip_le_ts: lwm,
+                                sequential_at_ins: false,
+                            },
                         ) {
                             Ok(split) => {
                                 let grew = self.grow(pool, &split)?;
@@ -3377,6 +3397,9 @@ impl Tree {
                     }
                 }
                 (Change::PutInline(value, writer), Err(ins_idx)) => {
+                    let seq_ins = moves == 0
+                        && prev_ins_idx != u16::MAX
+                        && ins_idx == usize::from(prev_ins_idx).saturating_add(1);
                     let flags = page::Flags::inline_live();
                     if let Some(woff) = direct_insert_leaf(
                         &mut w,
@@ -3393,6 +3416,7 @@ impl Tree {
                     .map_err(DirectPageErr::into_limbo)?
                     {
                         writer_off_hint = woff;
+                        new_ins_idx = u16::try_from(ins_idx).unwrap_or(u16::MAX);
                         (None, false)
                     } else {
                         let lwm = strip_lwm();
@@ -3403,6 +3427,7 @@ impl Tree {
                         let mut full = w.materialize();
                         if page::insert_flagged_with_lwm(&mut full, ins_idx, key, tail, flags, lwm)?
                         {
+                            new_ins_idx = u16::try_from(ins_idx).unwrap_or(u16::MAX);
                             (None, false)
                         } else {
                             let split = self.split_and_insert_with_lwm(
@@ -3410,7 +3435,10 @@ impl Tree {
                                 &mut full,
                                 leaf,
                                 (key, tail, flags),
-                                lwm,
+                                SplitOpts {
+                                    strip_le_ts: lwm,
+                                    sequential_at_ins: seq_ins,
+                                },
                             )?;
                             let grew = self.grow(pool, &split)?;
                             (Some(split), grew)
@@ -3418,12 +3446,21 @@ impl Tree {
                     }
                 }
             };
-            let final_leaf = match &split {
-                Some(s) if cmp(key, &s.separator) != Order::Less => s.right,
-                _ => leaf,
+            let (final_leaf, final_frame_hint) = match &split {
+                Some(s) if cmp(key, &s.separator) != Order::Less => (s.right, s.right_hint),
+                _ => (leaf, leaf_frame_hint),
             };
-            (out, split, grew, final_leaf, writer_off_hint)
+            (
+                out,
+                split,
+                grew,
+                final_leaf,
+                writer_off_hint,
+                final_frame_hint,
+                new_ins_idx,
+            )
         };
+        d.last_write_leaf = (self.uid, final_leaf, final_frame_hint, new_ins_idx);
         #[cfg(test)]
         if grew {
             self.pause_after_root_split();
@@ -3461,87 +3498,98 @@ impl Tree {
                 );
             }
         }
-        Ok((out, final_leaf, writer_off_hint))
+        Ok((out, final_leaf, writer_off_hint, final_frame_hint))
     }
 
     /// Stamps `commit_ts` into an `INLINE_WRITER` leaf cell matching `expected_writer` in place,
-    /// checking `writer_off_hint` in O(1) directly on `leaf_hint` first (zero leaf search on
-    /// steady-state commits) and falling back cleanly to `direct_search_leaf` / B-link right hops
-    /// if a concurrent compaction or split moved the cell.
+    /// probing `hint` (`leaf`, `frame`, `writer_off`) in O(1) directly on the leaf first (zero
+    /// page-table probe and zero leaf search on steady-state commits) and falling back cleanly to
+    /// `direct_search_leaf` / B-link right hops if a concurrent compaction or split moved the cell.
     pub fn stamp_inline_writer(
         &self,
         pool: &Pool,
         d: &mut Descender,
-        leaf_hint: u64,
-        writer_off_hint: u16,
+        hint: InlineStampHint,
         key: &[u8],
         expected_writer: u64,
         commit_ts: u64,
     ) -> Result<()> {
         let byte_order = self.is_byte_order();
         let cmp = self.compare();
-        let mut leaf = if leaf_hint != 0 {
-            leaf_hint
+        let (mut leaf, mut cur_hint) = if hint.leaf != 0 {
+            (hint.leaf, hint.frame)
         } else {
-            self.descend(pool, d, key)?.0
+            (self.descend(pool, d, key)?.0, None)
         };
-        let mut try_fast_off = writer_off_hint;
+        let mut try_fast_off = hint.writer_off;
         let mut moves = 0u64;
         loop {
-            let mut w = pool.write_direct(leaf)?;
-            let hdr = direct_header(&w).map_err(DirectPageErr::into_limbo)?;
-            if hdr.kind != KIND_LEAF || hdr.level != 0 {
-                drop(w);
-                try_fast_off = 0;
-                leaf = self.descend(pool, d, key)?.0;
-                continue;
-            }
+            let (mut w, _) = pool.write_direct_hinted(leaf, cur_hint)?;
             let (key_buf, val_buf) = d.scratch_mut();
             if try_fast_off != 0 {
                 let woff = usize::from(try_fast_off);
                 try_fast_off = 0;
-                if let Some(cell_off) = woff.checked_sub(key.len()).and_then(|n| n.checked_sub(2)) {
-                    if cell_off >= hdr.content
-                        && woff
-                            .checked_add(page::INLINE_WRITER_BYTES)
-                            .is_some_and(|end| end <= page::PAGE_SIZE)
+                // Read word 0 only (`kind`, `level`, `content`) on the O(1) direct-stamp fast path.
+                let w0 = w.read_u64_le_raw(0).map_err(DirectErr::into_limbo)?;
+                let kind = u8::try_from(w0 & 0xff).unwrap_or(0);
+                let level = u8::try_from((w0 >> 8) & 0xff).unwrap_or(0);
+                let content = usize::try_from((w0 >> 32) & 0xffff).unwrap_or(0);
+                if kind == KIND_LEAF && level == 0 {
+                    if let Some(cell_off) =
+                        woff.checked_sub(key.len()).and_then(|n| n.checked_sub(2))
                     {
-                        let k_hdr = direct_u16(&w, cell_off).map_err(DirectPageErr::into_limbo)?;
-                        let hdr_ok = (k_hdr & page::INLINE_WRITER) != 0
-                            && usize::from(k_hdr & KEY_LEN_MASK) == key.len();
-                        let key_ok = hdr_ok
-                            && match <[u8; 8]>::try_from(key) {
-                                Ok(arr) => {
-                                    w.read_u64_be_raw(cell_off.saturating_add(2))
-                                        .map_err(DirectErr::into_limbo)?
-                                        == u64::from_be_bytes(arr)
-                                }
-                                Err(_) => {
-                                    if let Some(dst) = key_buf.get_mut(..key.len()) {
-                                        w.read_at_raw(cell_off.saturating_add(2)..woff, dst)
-                                            .map_err(DirectErr::into_limbo)?;
-                                        dst == key
-                                    } else {
-                                        false
-                                    }
-                                }
-                            };
-                        if key_ok
-                            && w.read_u64_le_raw(woff).map_err(DirectErr::into_limbo)?
-                                == expected_writer
+                        if cell_off >= content
+                            && woff
+                                .checked_add(page::INLINE_WRITER_BYTES)
+                                .is_some_and(|end| end <= page::PAGE_SIZE)
                         {
-                            w.write_u64_le_raw(woff, commit_ts)
-                                .map_err(DirectErr::into_limbo)?;
-                            return Ok(());
+                            let k_hdr =
+                                direct_u16(&w, cell_off).map_err(DirectPageErr::into_limbo)?;
+                            let hdr_ok = (k_hdr & page::INLINE_WRITER) != 0
+                                && usize::from(k_hdr & KEY_LEN_MASK) == key.len();
+                            let key_ok = hdr_ok
+                                && match <[u8; 8]>::try_from(key) {
+                                    Ok(arr) => {
+                                        w.read_u64_be_raw(cell_off.saturating_add(2))
+                                            .map_err(DirectErr::into_limbo)?
+                                            == u64::from_be_bytes(arr)
+                                    }
+                                    Err(_) => {
+                                        if let Some(dst) = key_buf.get_mut(..key.len()) {
+                                            w.read_at_raw(cell_off.saturating_add(2)..woff, dst)
+                                                .map_err(DirectErr::into_limbo)?;
+                                            dst == key
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                };
+                            if key_ok
+                                && w.read_u64_le_raw(woff).map_err(DirectErr::into_limbo)?
+                                    == expected_writer
+                            {
+                                w.write_u64_le_raw(woff, commit_ts)
+                                    .map_err(DirectErr::into_limbo)?;
+                                return Ok(());
+                            }
                         }
                     }
                 }
+            }
+            let hdr = direct_header(&w).map_err(DirectPageErr::into_limbo)?;
+            if hdr.kind != KIND_LEAF || hdr.level != 0 {
+                drop(w);
+                try_fast_off = 0;
+                cur_hint = None;
+                leaf = self.descend(pool, d, key)?.0;
+                continue;
             }
             if direct_beyond(&w, &hdr, key, byte_order, cmp, key_buf)
                 .map_err(DirectPageErr::into_limbo)?
             {
                 let right = hdr.right;
                 drop(w);
+                cur_hint = None;
                 leaf = step_right(pool, &mut moves, leaf, right)?;
                 continue;
             }
@@ -3584,8 +3632,13 @@ impl Tree {
             return Ok(());
         }
         if keys.len() == 1 || leaf_hint == 0 {
+            let hint = InlineStampHint {
+                leaf: leaf_hint,
+                frame: None,
+                writer_off: 0,
+            };
             for &key in keys {
-                self.stamp_inline_writer(pool, d, leaf_hint, 0, key, expected_writer, commit_ts)?;
+                self.stamp_inline_writer(pool, d, hint, key, expected_writer, commit_ts)?;
             }
             return Ok(());
         }
@@ -3629,8 +3682,13 @@ impl Tree {
             }
         }
         if let Some(start) = spilled_start {
+            let hint = InlineStampHint {
+                leaf: leaf_hint,
+                frame: None,
+                writer_off: 0,
+            };
             for &key in keys.get(start..).unwrap_or(&[]) {
-                self.stamp_inline_writer(pool, d, leaf_hint, 0, key, expected_writer, commit_ts)?;
+                self.stamp_inline_writer(pool, d, hint, key, expected_writer, commit_ts)?;
             }
         }
         Ok(())
@@ -3761,25 +3819,27 @@ impl Tree {
     }
 
     /// Splits the full, latched `w` (page `no`) into it and a new page, inserts `new`'s cell into
-    /// whichever half covers it (stripping committed `INLINE_WRITER` cells `<= strip_le_ts`), and
-    /// returns the separator and the new page for the parent.
+    /// whichever half covers it (applying [`SplitOpts`]), and returns the separator and the new
+    /// page for the parent.
     fn split_and_insert_with_lwm(
         &self,
         pool: &Pool,
         w: &mut [u8],
         no: u64,
         new: (&[u8], Tail<'_>, page::Flags),
-        strip_le_ts: Option<u64>,
+        opts: SplitOpts,
     ) -> Result<Split> {
         let cmp = self.compare();
         let level = page::level(w)?;
         let root = self.reserve_root(pool, no, level)?;
         let right_no = pool.allocate()?;
-        let mut right = pool.write(right_no)?;
-        let separator = page::split_with_lwm(w, &mut right, right_no, new, cmp, strip_le_ts)?;
+        let (dw, right_hint) = pool.write_direct_hinted(right_no, None)?;
+        let mut right = dw.materialize();
+        let separator = page::split_with_lwm(w, &mut right, right_no, new, cmp, opts)?;
         Ok(Split {
             left: no,
             right: right_no,
+            right_hint,
             separator,
             level,
             root,
@@ -3902,6 +3962,7 @@ impl Tree {
         Ok(Split {
             left: no,
             right: right_no,
+            right_hint: None,
             separator,
             level,
             root,
@@ -4714,6 +4775,7 @@ fn free_slots(
 struct Split {
     left: u64,
     right: u64,
+    right_hint: Option<PoolFrameHint>,
     separator: Vec<u8>,
     level: u8,
     /// The page taken to become the new root when `left` was the root ([`Tree::reserve_root`]).

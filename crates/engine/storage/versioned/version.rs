@@ -42,7 +42,7 @@
 //! readers, writers, rollbacks, cleanups, collections and validations never wait on each other in
 //! a cycle.
 
-use super::blink::{Cell, Change, Descender, LeafBatchOutcome, Tree};
+use super::blink::{Cell, Change, Descender, InlineStampHint, LeafBatchOutcome, Tree};
 use super::credit_lease::{CreditLease, HierarchicalBudget};
 use super::epoch_slots::{
     EpochGuard, TreeSlotState, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED,
@@ -52,7 +52,7 @@ use super::escrow_bamboo::{EscrowReservation, EscrowSlot, EscrowSlotId, EscrowTa
 use super::hdcc_caracal::{HotKeyController, HotKeySketch};
 use super::memory::{self, ReclaimGuard, Source};
 use super::page::{self, Flags};
-use super::pool::Pool;
+use super::pool::{Pool, PoolFrameHint};
 use super::redo::{self, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{BufferedLookup, HeaderMetadata, SavepointMark, TxnArena, WriteKind};
 use super::undo_slab::{
@@ -2174,6 +2174,7 @@ struct InlineWriteLoc {
     changed_idx: usize,
     leaf_page: u64,
     open_shard: u32,
+    frame_hint: Option<PoolFrameHint>,
     writer_off: u16,
 }
 
@@ -3911,6 +3912,96 @@ impl Txn {
             && self.credit_lease.is_some()
             && self.budget.is_some()
         {
+            // Steady-state single-key `KeepInPlace` fast recycle (100% identical budget charges
+            // and EWMA updates): bypasses `std::mem::take`/`drain`/`CreditPayer` churn when
+            // `changed` holds 1 key, `key_pool` has spare capacity, auxiliary sets are empty, and
+            // all capacities remain within the CLRS §17.4 4× EWMA contraction bound.
+            if matches!(recycle, ScratchRecycle::KeepInPlace)
+                && self.changed.len() == 1
+                && self.key_pool.len() < self.key_pool.capacity()
+                && self.head_bytes_charged == 0
+                && self.read_bytes == 0
+                && self.reads.is_empty()
+                && self.reads.used == 0
+                && self.reads.points.capacity() == 0
+                && self.reads.spans.capacity() == 0
+                && self.trees.is_empty()
+                && self.trees.capacity() == 0
+                && self.locked.is_empty()
+                && self.locked.capacity() == 0
+                && !self.inline_writes.spilled()
+                && self
+                    .arena
+                    .as_ref()
+                    .is_some_and(|a| a.writes().is_empty() && a.charged_bytes() == 0)
+            {
+                let used_redo = u64::try_from(self.redo.len()).unwrap_or(u64::MAX);
+                let max_key_len = self
+                    .changed
+                    .first()
+                    .map_or(0u64, |(_, k)| u64::try_from(k.len()).unwrap_or(u64::MAX));
+                let k_cap = self.changed.first().map_or(0u64, |(_, k)| {
+                    u64::try_from(k.capacity()).unwrap_or(u64::MAX)
+                });
+                let mut ewma_redo = self.ewma_redo_bytes;
+                let mut ewma_changed = self.ewma_changed_len;
+                let mut ewma_key = self.ewma_key_bytes;
+                let mut ewma_trees = self.ewma_trees_len;
+                let mut ewma_reads = self.ewma_reads_len;
+                update_scratch_ewma(&mut ewma_redo, used_redo);
+                update_scratch_ewma(&mut ewma_changed, 1);
+                if max_key_len > 0 {
+                    update_scratch_ewma(&mut ewma_key, max_key_len);
+                }
+                update_scratch_ewma(&mut ewma_trees, 0);
+                update_scratch_ewma(&mut ewma_reads, 0);
+                let redo_high = ewma_redo.saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
+                let changed_high = ewma_changed.saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
+                let key_high = ewma_key.saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
+                let next_pool_len = self.key_pool.len().saturating_add(usize::from(k_cap > 0));
+                let keys_within_bound = key_high == 0
+                    || (k_cap <= key_high
+                        && self
+                            .key_pool
+                            .iter()
+                            .all(|k| u64::try_from(k.capacity()).unwrap_or(0) <= key_high));
+                if u64::try_from(self.redo.capacity()).unwrap_or(u64::MAX) <= redo_high
+                    && u64::try_from(self.changed.capacity()).unwrap_or(u64::MAX) <= changed_high
+                    && u64::try_from(next_pool_len).unwrap_or(u64::MAX) <= changed_high
+                    && u64::try_from(self.key_pool.capacity()).unwrap_or(u64::MAX) <= changed_high
+                    && keys_within_bound
+                {
+                    let commit_footprint = self
+                        .charged
+                        .saturating_add(self.key_pool_cap_charged)
+                        .saturating_add(self.key_pool_keys_charged);
+                    if let Some((_, mut k)) = self.changed.pop() {
+                        if k_cap > 0 {
+                            self.charged = self.charged.saturating_sub(k_cap);
+                            k.clear();
+                            self.key_pool.push(k);
+                            self.key_pool_keys_charged =
+                                self.key_pool_keys_charged.saturating_add(k_cap);
+                        }
+                    }
+                    self.inline_writes.clear();
+                    self.redo.bytes.clear();
+                    self.redo.op_count = 0;
+                    self.ewma_redo_bytes = ewma_redo;
+                    self.ewma_changed_len = ewma_changed;
+                    self.ewma_key_bytes = ewma_key;
+                    self.ewma_trees_len = ewma_trees;
+                    self.ewma_reads_len = ewma_reads;
+                    if let Some(lease) = self.credit_lease.as_mut() {
+                        if commit_footprint > 0 {
+                            lease.record_txn_footprint(commit_footprint);
+                        }
+                        lease.park();
+                    }
+                    self.charged = self.redo.charged.saturating_add(self.changed_cap_charged);
+                    return;
+                }
+            }
             let used_redo = u64::try_from(self.redo.len()).unwrap_or(u64::MAX);
             let used_changed = u64::try_from(self.changed.len()).unwrap_or(u64::MAX);
             let max_key_len = self.changed.iter().fold(0u64, |m, (_, k)| {
@@ -8474,6 +8565,7 @@ impl VTree {
                         changed_idx,
                         leaf_page: 0,
                         open_shard: u32::try_from(open_shard).unwrap_or(0),
+                        frame_hint: None,
                         writer_off: 0,
                     }) {
                         self.remove_open_inline(open_shard, txn.id, key);
@@ -8503,18 +8595,19 @@ impl VTree {
             },
         );
         match res {
-            Ok((true, final_leaf, writer_off)) => {
+            Ok((true, final_leaf, writer_off, frame_hint)) => {
                 if let Some((changed_idx, _)) = inline_added {
                     if let Some(loc) = txn.inline_writes.last_mut() {
                         if loc.changed_idx == changed_idx {
                             loc.leaf_page = final_leaf;
+                            loc.frame_hint = frame_hint;
                             loc.writer_off = writer_off;
                         }
                     }
                 }
                 Ok(true)
             }
-            Ok((false, _, _)) => {
+            Ok((false, _, _, _)) => {
                 if grew {
                     let cb = clock.budget.credit_budget();
                     let mut payer = CreditPayer {
@@ -8587,7 +8680,6 @@ impl VTree {
             txn.redo
                 .prepare_grow(op_len, &mut payer, &mut txn.charged)?
         };
-        let mut inline_added: Option<(usize, usize)> = None;
         let mut updated_own_inline = false;
         let res = self.tree.modify_with_lwm(
             pool,
@@ -8599,41 +8691,6 @@ impl VTree {
                 Some(lwm)
             },
             |cell| {
-                // Unified inline fresh-insert path (identical to `put_if_absent`).
-                if fits_inline && cell.is_none() && !self.has_head_for_key(key)? {
-                    if self.graveyard_has_newer_delete(key, txn.start) {
-                        clock.observe_hot_key_conflict(self.id, key, txn.started_at);
-                        return Err(txn.taken(None));
-                    }
-                    clock.writes_to(txn, self.id)?;
-                    let noted_key = txn.prepare_changed_push(key)?;
-                    let changed_idx = txn.changed.len();
-                    let open_shard = match self.record_open_inline(txn.id, key) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            txn.undo_prepared_changed_push(noted_key);
-                            return Err(e);
-                        }
-                    };
-                    if let Err(e) = txn.push_inline_write(InlineWriteLoc {
-                        changed_idx,
-                        leaf_page: 0,
-                        open_shard: u32::try_from(open_shard).unwrap_or(0),
-                        writer_off: 0,
-                    }) {
-                        self.remove_open_inline(open_shard, txn.id, key);
-                        txn.undo_prepared_changed_push(noted_key);
-                        return Err(e);
-                    }
-                    txn.changed.push((self.id, noted_key));
-                    inline_added = Some((changed_idx, open_shard));
-                    txn.redo.push_put_unchecked_cap(self.id, key, value)?;
-                    txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
-                    return Ok((
-                        Change::PutInline(Cow::Borrowed(value), txn.id),
-                        map_before(None),
-                    ));
-                }
                 // Same transaction updating its own open inline insert: keep inline with zero
                 // `HeadShard` allocation whenever the updated value still fits inline.
                 if fits_inline {
@@ -8669,15 +8726,8 @@ impl VTree {
             },
         );
         match res {
-            Ok((out, final_leaf, writer_off)) => {
-                if let Some((changed_idx, _)) = inline_added {
-                    if let Some(loc) = txn.inline_writes.last_mut() {
-                        if loc.changed_idx == changed_idx {
-                            loc.leaf_page = final_leaf;
-                            loc.writer_off = writer_off;
-                        }
-                    }
-                } else if updated_own_inline {
+            Ok((out, final_leaf, writer_off, frame_hint)) => {
+                if updated_own_inline {
                     for loc in txn.inline_writes.iter_mut().rev() {
                         if txn
                             .changed
@@ -8685,6 +8735,7 @@ impl VTree {
                             .is_some_and(|(t, k)| *t == self.id && k.as_slice() == key)
                         {
                             loc.leaf_page = final_leaf;
+                            loc.frame_hint = frame_hint;
                             loc.writer_off = writer_off;
                             break;
                         }
@@ -8693,23 +8744,7 @@ impl VTree {
                 Ok(out)
             }
             Err(e) => {
-                if let Some((changed_idx, open_shard)) = inline_added {
-                    self.remove_open_inline(open_shard, txn.id, key);
-                    if txn
-                        .inline_writes
-                        .last()
-                        .is_some_and(|loc| loc.changed_idx == changed_idx)
-                    {
-                        txn.inline_writes.pop();
-                    }
-                    if txn.changed.len() > changed_idx {
-                        if let Some((_, nk)) = txn.changed.pop() {
-                            txn.undo_prepared_changed_push(nk);
-                        }
-                    }
-                    txn.redo.bytes.truncate(old_len);
-                    txn.redo.op_count = old_op_count;
-                } else if updated_own_inline {
+                if updated_own_inline {
                     txn.redo.bytes.truncate(old_len);
                     txn.redo.op_count = old_op_count;
                 }
@@ -8863,6 +8898,7 @@ impl VTree {
                             changed_idx,
                             leaf_page,
                             open_shard: u32::try_from(open_shard).unwrap_or(0),
+                            frame_hint: None,
                             writer_off: 0,
                         }) {
                             self.remove_open_inline(open_shard, txn.id, key);
@@ -9468,8 +9504,7 @@ impl VTree {
         leaf_page: u64,
         open_shard: usize,
     ) -> Result<()> {
-        let _ = self
-            .tree
+        self.tree
             .remove_inline_writer(pool, d, leaf_page, key, txn.id)?;
         self.remove_open_inline(open_shard, txn.id, key);
         Ok(())
@@ -11426,8 +11461,11 @@ impl Versioned {
                                     let res = vtree.tree.stamp_inline_writer(
                                         &self.pool,
                                         d,
-                                        loc.leaf_page,
-                                        loc.writer_off,
+                                        InlineStampHint {
+                                            leaf: loc.leaf_page,
+                                            frame: loc.frame_hint,
+                                            writer_off: loc.writer_off,
+                                        },
                                         key.as_slice(),
                                         txn.id,
                                         ts,
@@ -12037,8 +12075,11 @@ impl Versioned {
                                     let res = t.tree.stamp_inline_writer(
                                         &self.pool,
                                         d,
-                                        loc.leaf_page,
-                                        loc.writer_off,
+                                        InlineStampHint {
+                                            leaf: loc.leaf_page,
+                                            frame: loc.frame_hint,
+                                            writer_off: loc.writer_off,
+                                        },
                                         key.as_slice(),
                                         txn.id,
                                         ts,
@@ -12273,6 +12314,7 @@ impl Versioned {
                             changed_idx: new_idx,
                             leaf_page: loc.leaf_page,
                             open_shard: loc.open_shard,
+                            frame_hint: loc.frame_hint,
                             writer_off: loc.writer_off,
                         };
                     }
