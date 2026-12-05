@@ -8,7 +8,7 @@
 
 use super::memory;
 use super::resolver::EventBell;
-use crate::error::LimboError;
+use crate::error::{CompletionError, LimboError};
 use crate::storage::machine_profile::MachineProfile;
 use crate::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::sync::{Arc, OnceLock};
@@ -135,6 +135,19 @@ pub enum FaultStage {
     CompletionDelivery,
 }
 
+impl FaultStage {
+    /// The stage, as the operation an injected fault failed.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Submission => "an injected submission fault",
+            Self::WriteBeforeSync => "an injected write-before-sync fault",
+            Self::SyncBarrier => "an injected sync-barrier fault",
+            Self::CompletionDelivery => "an injected completion-delivery fault",
+        }
+    }
+}
+
 /// Typed, zero-allocation I/O ring error carried in [`IoCompletion`] and submission results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IoRingError {
@@ -189,7 +202,23 @@ impl From<IoRingError> for LimboError {
             | IoRingError::InvalidBank { .. }
             | IoRingError::SliceOutOfBounds { .. }
             | IoRingError::InvalidAlignment { .. } => Self::InvalidArgument(err.to_string()),
-            _ => Self::InternalError(err.to_string()),
+            // The device's or the OS's failure, typed as one (`Redo::poison` keeps it as
+            // `Failure::Disk`).
+            IoRingError::Os { op, code } => Self::CompletionError(CompletionError::IOError(
+                std::io::Error::from_raw_os_error(code).kind(),
+                op,
+            )),
+            IoRingError::WriteZero => Self::CompletionError(CompletionError::ShortWrite),
+            IoRingError::FaultInjected { stage } => Self::CompletionError(
+                CompletionError::IOError(std::io::ErrorKind::Other, stage.name()),
+            ),
+            IoRingError::BackendLost { reason } => Self::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::BrokenPipe,
+                reason,
+            )),
+            IoRingError::QueueFull { .. } | IoRingError::RegistryFull { .. } => {
+                Self::InternalError(err.to_string())
+            }
         }
     }
 }
@@ -3024,16 +3053,14 @@ mod macos_kqueue {
             assert_eq!(first.expect("drained completion must not be dropped"), 1);
             assert_eq!(out[0], done_op);
 
-            let expected_err = IoRingError::Os {
-                op: "kevent",
-                code: libc::EBADF,
-            }
-            .to_string();
+            let ebadf = std::io::Error::from_raw_os_error(libc::EBADF).kind();
             let second = backend.flush_and_wait(1, &mut out);
             assert!(
                 matches!(
                     second,
-                    Err(LimboError::InternalError(ref msg)) if msg == &expected_err
+                    Err(LimboError::CompletionError(
+                        crate::error::CompletionError::IOError(kind, "kevent")
+                    )) if kind == ebadf
                 ),
                 "expected kevent EBADF once no completions remain, got {second:?}"
             );

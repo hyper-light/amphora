@@ -8369,4 +8369,35 @@ mod seal_settlement_tests {
             "the poisoned redo log was reported usable: {got:?}"
         );
     }
+
+    /// PG-W2 58030 (T-T1.3.1): the disk's sync barrier fails under a durable commit. Expect: the
+    /// commit, the redo log after it, and `durable_wait_error` each refuse with the disk's typed
+    /// I/O failure (`CompletionError`), not an untyped internal error.
+    #[test]
+    fn a_failed_sync_is_the_disks_io_error_everywhere() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        disk.inject_fault_after(
+            0,
+            crate::storage::versioned::io_ring::FaultStage::SyncBarrier,
+        );
+        let mut t = db.begin().unwrap();
+        db.put(&mut d, &mut t, 0, b"k", b"v").unwrap();
+        let committed = db.commit(t, &mut d, db.lane(), true);
+        assert!(
+            matches!(committed, Err(LimboError::CompletionError(_))),
+            "{committed:?}"
+        );
+        let usable = db.redo.usable();
+        assert!(
+            matches!(usable, Err(LimboError::CompletionError(_))),
+            "{usable:?}"
+        );
+        let waited = db.durable_wait_error();
+        assert!(
+            matches!(waited, Err(LimboError::CompletionError(_))),
+            "{waited:?}"
+        );
+    }
 }

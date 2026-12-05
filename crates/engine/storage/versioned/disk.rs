@@ -162,8 +162,9 @@ pub trait Disk: Send + Sync {
     }
 }
 
-fn io(what: &str, e: std::io::Error) -> LimboError {
-    LimboError::InternalError(format!("versioned storage: {what}: {e}"))
+/// The disk's own failure, typed as one (`Redo::poison` keeps it as `Failure::Disk`).
+fn io(what: &'static str, e: std::io::Error) -> LimboError {
+    crate::error::io_error(e, what)
 }
 
 /// Minimum power-of-two ring depth for one synchronous linked write+sync submission plus one spare
@@ -561,7 +562,7 @@ impl DirAnchor {
             match fs::openat(&self.dir_fd, name, flags, mode) {
                 Ok(fd) => break fd,
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => return Err(io(name, e.into())),
+                Err(e) => return Err(io("an open", e.into())),
             }
         };
         Ok(std::fs::File::from(fd))
