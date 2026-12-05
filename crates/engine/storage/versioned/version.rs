@@ -10262,39 +10262,29 @@ impl Versioned {
         // (FWW already verified `newest <= txn.start`) nor an outgoing `rw`-edge with a later
         // concurrent writer (FWW rejects any later concurrent write to `k`). Pruning subsumed
         // point reads off-lock eliminates redundant `recent` scans and enables lock-free parallel
-        // commit sequencing.
+        // commit sequencing. Both lists are in access order and a statement writes a key after it
+        // reads it, so one pass over each settles it in O(reads + writes): a read not met in that
+        // order is kept, never pruned wrongly.
         if !txn.changed.is_empty()
             && !reads.lost
             && reads.spans.is_empty()
             && !reads.points.is_empty()
         {
-            if let ([(rt, rk)], [(wt, wk)]) = (reads.points.as_slice(), txn.changed.as_slice()) {
-                if rt == wt && rk.as_slice() == wk.as_slice() {
-                    reads.clear();
-                    if read_bytes > 0 {
-                        txn.release_credit(read_bytes);
-                        read_bytes = 0;
+            let mut writes = txn.changed.iter().peekable();
+            let all_subsumed = reads.points.iter().all(|(rt, rk)| {
+                while let Some((wt, wk)) = writes.peek() {
+                    if wt == rt && wk.as_slice() == rk.as_slice() {
+                        return true;
                     }
+                    writes.next();
                 }
-            } else if reads.points.len() <= 8 {
-                let mut all_subsumed = true;
-                for (rt, rk) in &reads.points {
-                    let rk_bytes = rk.as_slice();
-                    if !txn
-                        .changed
-                        .iter()
-                        .any(|(wt, wk)| wt == rt && wk.as_slice() == rk_bytes)
-                    {
-                        all_subsumed = false;
-                        break;
-                    }
-                }
-                if all_subsumed {
-                    reads.clear();
-                    if read_bytes > 0 {
-                        txn.release_credit(read_bytes);
-                        read_bytes = 0;
-                    }
+                false
+            });
+            if all_subsumed {
+                reads.clear();
+                if read_bytes > 0 {
+                    txn.release_credit(read_bytes);
+                    read_bytes = 0;
                 }
             }
         }
@@ -10339,13 +10329,20 @@ impl Versioned {
             }) = remaining_target.take()
             {
                 let pub_shared = self.clock.publish_gate.read();
+                // Everything that can fail runs before the redo append, which can't be taken back:
+                // a rowid noted here for a commit then refused leaves only a gap in the rowids
+                // allocated next, never a rowid allocated twice.
                 let pre_check: Result<()> = (|| {
                     if self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen {
                         return Err(LimboError::SchemaConflict);
                     }
                     redo.usable()?;
                     for tr in &txn.rowid_trees {
-                        self.with_tree_or_dropped_unpinned(tr.tree_id, |_| {})?;
+                        self.with_tree_or_dropped_unpinned(tr.tree_id, |t| {
+                            if let Some(max_touched) = tr.max_touched {
+                                t.note_committed_rowid_on_shard(tr.shard, max_touched);
+                            }
+                        })?;
                     }
                     Ok(())
                 })();
@@ -10380,21 +10377,6 @@ impl Versioned {
                                 let append_res = redo
                                     .ready_framed(lane, ts, &frame, slice)
                                     .and_then(|ready| redo.push_framed_parallel(ready, turn));
-                                if append_res.is_ok() {
-                                    for tr in &txn.rowid_trees {
-                                        if let Some(max_touched) = tr.max_touched {
-                                            let _ = self.with_tree_or_dropped_unpinned(
-                                                tr.tree_id,
-                                                |t| {
-                                                    t.note_committed_rowid_on_shard(
-                                                        tr.shard,
-                                                        max_touched,
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
                                 drop(pub_shared);
                                 match append_res {
                                     Ok(()) => {
