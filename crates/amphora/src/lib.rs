@@ -49,6 +49,7 @@ pub mod memory;
 pub mod meter;
 #[cfg(feature = "server")]
 pub mod metrics_http;
+pub mod placement;
 pub mod postgres;
 pub mod regions;
 pub mod replication;
