@@ -1463,6 +1463,22 @@ impl Executor {
         })
     }
 
+    /// `bytes` for a portal of `prepared`: the spare its last portal left when it is exactly that
+    /// size, else a new charge (`53200` when there is no room), the spare given back first.
+    pub(super) fn portal_charge(
+        &self,
+        prepared: &Prepared,
+        bytes: usize,
+    ) -> Result<Option<Charge>, PgError> {
+        if let Some(spare) = prepared.take_spare() {
+            if u64::try_from(bytes).is_ok_and(|bytes| bytes == spare.bytes()) {
+                return Ok(Some(spare));
+            }
+            drop(spare);
+        }
+        self.charge(bytes)
+    }
+
     /// What analysis asks of the session; `now` is its transaction's start.
     pub(super) fn analysis(&self, now: Option<i64>) -> amphora_pg_analysis::Session<'_> {
         amphora_pg_analysis::Session {
@@ -2461,7 +2477,9 @@ impl Executor {
         self.fused = None;
         self.block = Block::None;
         self.queried = false;
-        self.portals.clear();
+        for (_, portal) in std::mem::take(&mut self.portals) {
+            portal.spare();
+        }
         self.fresh.clear();
         self.abandon();
         self.read_only = false;
@@ -4922,6 +4940,70 @@ mod tests {
             executor.catalog_reads() > looked,
             "a changed schema's relations are read again"
         );
+    }
+
+    /// Readings that count how often the budget reads them: once at every ask (AC-MB.1.1).
+    struct Counted(Arc<std::sync::atomic::AtomicU64>);
+
+    impl crate::memory::Readings for Counted {
+        fn read(&self) -> crate::memory::Reading {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::memory::Reading {
+                limit: Some(1 << 30),
+                resident: None,
+            }
+        }
+    }
+
+    /// Wall S2 (`pg_wire_100x_roofline.md`; AC-MB.1.1, every ask reads the limit again): a portal
+    /// the size of the last one dropped is held on that one's charge, without asking. Do: Bind,
+    /// Execute and Sync one prepared SELECT four times. Expect: each answers its row, and the last
+    /// three ask the budget nothing.
+    #[test]
+    fn a_portal_the_size_of_the_last_holds_its_charge_without_asking() {
+        use super::super::session::Statements;
+        let (_dir, conn) = test_conn();
+        let asks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let budget = Budget::new(Box::new(Counted(Arc::clone(&asks))));
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let mut executor =
+            Executor::new(conn, "ada", zone, Box::new(system_clock)).charged_to(budget);
+        let mut out = Vec::new();
+        for sql in [
+            "CREATE TABLE t (a int4, b int4)",
+            "INSERT INTO t (a, b) VALUES (1, 10)",
+        ] {
+            executor.simple_query(sql, &mut out).unwrap();
+            assert_eq!(sqlstates(&out), Vec::<String>::new(), "{sql}");
+            out.clear();
+        }
+        let parse = b"s\0SELECT b FROM t WHERE a = $1\0\0\0";
+        executor
+            .extended(Message::read(b'P', parse).unwrap(), &mut out)
+            .unwrap();
+        executor.sync(&mut out).unwrap();
+        out.clear();
+        let mut bind = b"\0s\0\0\0\0\x01".to_vec();
+        bind.extend_from_slice(&1i32.to_be_bytes());
+        bind.extend_from_slice(b"1\0\0");
+        let execute = b"\0\0\0\0\0";
+        let mut asked = Vec::new();
+        for _ in 0..4 {
+            let before = asks.load(std::sync::atomic::Ordering::Relaxed);
+            executor
+                .extended(Message::read(b'B', &bind).unwrap(), &mut out)
+                .unwrap();
+            executor
+                .extended(Message::read(b'E', execute).unwrap(), &mut out)
+                .unwrap();
+            executor.sync(&mut out).unwrap();
+            assert_eq!(sqlstates(&out), Vec::<String>::new());
+            assert_eq!(first_columns(&out), vec![Some("10".to_owned())]);
+            out.clear();
+            asked.push(asks.load(std::sync::atomic::Ordering::Relaxed) - before);
+        }
+        assert!(asked[0] > 0, "the first portal asks the budget");
+        assert_eq!(&asked[1..], &[0, 0, 0], "asks per query: {asked:?}");
     }
 
     /// Item 2.2 (`docs/CONCURRENCY_DESIGN.md`): a row lock's refusals and the engine's write
