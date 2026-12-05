@@ -455,21 +455,47 @@ pub(super) fn thread_stripe_index(shards: usize) -> usize {
 /// committing writers) lock only their thread's local L1-resident shard with zero cross-core
 /// atomic bouncing; exclusive writers (checkpoints and DDL) lock every shard in ascending order.
 pub(super) struct ShardedGate {
-    shards: Box<[CachePadded<RwLock<()>>]>,
+    /// Each shard's lock alone on its cache line (its `CachePadded` payload aligns it), shared with
+    /// the exclusive guards that hold it.
+    shards: Box<[std::sync::Arc<parking_lot::RwLock<CachePadded<()>>>]>,
+}
+
+type GateShardWriteGuard =
+    parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, CachePadded<()>>;
+
+thread_local! {
+    /// The emptied guard buffers of this thread's ended exclusive sections, each with room for a
+    /// gate's every shard, so a section (each custom-logged commit takes one) allocates nothing
+    /// once its thread has held one. At most as many as the thread ever held at once.
+    static SPARE_GATE_GUARDS: std::cell::RefCell<Vec<Vec<GateShardWriteGuard>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(super) struct ShardedGateReadGuard<'a> {
-    _guard: Option<crate::sync::RwLockReadGuard<'a, ()>>,
+    _guard: Option<parking_lot::RwLockReadGuard<'a, CachePadded<()>>>,
 }
 
 pub(super) struct ShardedGateWriteGuard<'a> {
-    _guards: Vec<crate::sync::RwLockWriteGuard<'a, ()>>,
+    held: Vec<GateShardWriteGuard>,
+    _gate: std::marker::PhantomData<&'a ShardedGate>,
+}
+
+impl Drop for ShardedGateWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.held.clear();
+        let emptied = std::mem::take(&mut self.held);
+        let _ = SPARE_GATE_GUARDS.try_with(|spare| {
+            if let Ok(mut spare) = spare.try_borrow_mut() {
+                spare.push(emptied);
+            }
+        });
+    }
 }
 
 impl ShardedGate {
     pub(super) fn new() -> Self {
-        let shards: Box<[CachePadded<RwLock<()>>]> = (0..contention_shard_count())
-            .map(|_| CachePadded(RwLock::new(())))
+        let shards = (0..contention_shard_count())
+            .map(|_| std::sync::Arc::new(parking_lot::RwLock::new(CachePadded(()))))
             .collect();
         Self { shards }
     }
@@ -486,11 +512,24 @@ impl ShardedGate {
     }
 
     pub(super) fn write(&self) -> ShardedGateWriteGuard<'_> {
-        let mut guards = Vec::with_capacity(self.shards.len());
+        let mut held = SPARE_GATE_GUARDS
+            .try_with(|spare| {
+                spare
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut spare| spare.pop())
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        held.reserve(self.shards.len());
         for s in &self.shards {
-            guards.push(s.write());
+            held.push(s.write_arc());
         }
-        ShardedGateWriteGuard { _guards: guards }
+        ShardedGateWriteGuard {
+            held,
+            _gate: std::marker::PhantomData,
+        }
     }
 }
 
@@ -1929,7 +1968,7 @@ impl TxnScratch {
             ewma_locked_len: 0,
             ewma_reads_len: 0,
             rowid_table: None,
-            commit_waiter: Some(Arc::new(CommitWaiter::new())),
+            commit_waiter: None,
         }
     }
 
