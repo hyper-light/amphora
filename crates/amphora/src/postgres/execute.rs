@@ -17,8 +17,8 @@ use amphora_engine::storage::versioned::memory::Source;
 use amphora_engine::storage::versioned::switch::Level;
 use amphora_engine::storage::versioned::txn_policy::TxnPolicy;
 use amphora_engine::{
-    BulkInsertOpts, ConnectOpts, Connection, FkCheckMode, LimboError, PlatformIO, PostgresDialect,
-    Statement, StepResult, Value,
+    BulkInsertOpts, CompletionError, ConnectOpts, Connection, FkCheckMode, LimboError, PlatformIO,
+    PostgresDialect, Statement, StepResult, Value,
 };
 use amphora_pg_analysis::datetime::TimeZone;
 use amphora_pg_analysis::lower::RowLock;
@@ -4637,8 +4637,28 @@ pub(super) fn engine(error: LimboError) -> PgError {
             SqlState::new("40001"),
             "could not serialize access due to concurrent update",
         ),
+        LimboError::CompletionError(ref failed) if device_failed(failed) => {
+            PgError::error(SqlState::IO_ERROR, failed.to_string())
+        }
         error => PgError::error(SqlState::INTERNAL_ERROR, error.to_string()),
     }
+}
+
+/// A read, write or sync the storage device failed or cut short, which PostgreSQL 19 refuses
+/// 58030 (`io_error`: `errcode_for_file_access` on `EIO`, src/backend/utils/error/elog.c).
+fn device_failed(failed: &CompletionError) -> bool {
+    #[cfg(target_family = "unix")]
+    if matches!(failed, CompletionError::RustixIOError(_)) {
+        return true;
+    }
+    matches!(
+        failed,
+        CompletionError::IOError(..)
+            | CompletionError::UringIOError(_)
+            | CompletionError::ShortWrite
+            | CompletionError::ShortRead { .. }
+            | CompletionError::ShortReadWalFrame { .. }
+    )
 }
 
 /// A constraint the engine refused: a key's is 19's of the table's `<table>_pkey` (its only index), and a NOT NULL's is

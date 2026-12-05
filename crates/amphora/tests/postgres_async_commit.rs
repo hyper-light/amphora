@@ -37,7 +37,7 @@ use amphora::postgres::execute::{Committer, Database};
 use amphora::postgres::listener::{Listener, StoredRoles};
 use amphora::postgres::scram;
 use amphora::postgres::wire;
-use amphora_engine::{Connection, LimboError};
+use amphora_engine::{CompletionError, Connection, LimboError};
 use hmac::{Hmac, Mac};
 use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
 use hyper_rt::tcp::{Ipv4Addr, TcpListener};
@@ -929,6 +929,58 @@ fn extended_sync_multi_statement_simple_query_and_commit_errors() {
     assert_eq!(ans[1], (b'Z', b"I".to_vec()));
     let check = client.query("SELECT v FROM items WHERE id = 5");
     assert_eq!(data_row_single_text(&check[1].1), "55");
+    server.stop();
+}
+
+/// A commit whose durable flush fails with an I/O error is refused 58030 (`io_error`, which
+/// PostgreSQL 19's `errcode_for_file_access` gives `EIO`), never acknowledged, and its rows are
+/// absent: an explicit `COMMIT`, and an autocommit `INSERT` pipelined in one write ahead of a
+/// query that then runs. Requirement citation: `AC-T1.1.1` (no update dropped, none acknowledged
+/// that is not durable).
+#[test]
+fn a_commit_whose_flush_fails_with_an_io_error_is_refused_58030_and_never_acknowledged() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir
+        .path()
+        .join("flush_fails.db")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let gate = CommitGate::new();
+    let server = ServerHandle::start(db_path, u64::MAX, 8, Some(gate.committer(8)));
+    let mut client = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    client.log_in();
+    client.query("CREATE TABLE items(id int NOT NULL, v int)");
+    let flush_failed =
+        || LimboError::CompletionError(CompletionError::IOError(std::io::ErrorKind::Other, "sync"));
+
+    assert_eq!(client.query("BEGIN")[0], (b'C', b"BEGIN\0".to_vec()));
+    assert_eq!(
+        client.query("INSERT INTO items(id, v) VALUES (1, 10)")[0],
+        (b'C', b"INSERT 0 1\0".to_vec())
+    );
+    gate.fail_next(flush_failed);
+    let ans = client.query("COMMIT");
+    assert_eq!(ans.len(), 2, "{ans:?}");
+    assert_eq!(ans[0].0, b'E');
+    assert_eq!(sqlstate(&ans[0].1), "58030");
+    assert_eq!(ans[1], (b'Z', b"I".to_vec()));
+
+    gate.fail_next(flush_failed);
+    let mut pipelined = extended_stmt("INSERT INTO items(id, v) VALUES ($1, $2)", &["2", "20"]);
+    pipelined.extend(frontend(b'S', b""));
+    pipelined.extend(frontend(b'Q', b"SELECT count(*) FROM items\0"));
+    client.send(&pipelined);
+    let ans = client.read_until_ready();
+    assert_eq!(ans.len(), 5, "{ans:?}");
+    assert_eq!(ans[0].0, b'1');
+    assert_eq!(ans[1].0, b'2');
+    assert_eq!(ans[2], (b'C', b"INSERT 0 1\0".to_vec()));
+    assert_eq!(ans[3].0, b'E');
+    assert_eq!(sqlstate(&ans[3].1), "58030");
+    assert_eq!(ans[4], (b'Z', b"I".to_vec()));
+    let after = client.read_until_ready();
+    assert_eq!(data_row_single_text(&after[1].1), "0", "{after:?}");
     server.stop();
 }
 
