@@ -98,6 +98,7 @@ hyper-durable = { path = "vendor/hyper-raft/crates/hyper-durable" }
 hyper-raft = { path = "vendor/hyper-raft/crates/hyper-raft" }
 hyper-rt = { path = "vendor/hyper-raft/crates/hyper-rt" }
 hyper-log = { path = "vendor/hyper-raft/crates/hyper-log" }
+hyper-seal = { path = "vendor/hyper-raft/crates/hyper-seal" }
 hyper-block = { path = "vendor/hyper-raft/crates/hyper-block" }
 hyper-timing = { path = "vendor/hyper-raft/crates/hyper-timing" }
 hyper-tls = { path = "vendor/hyper-raft/crates/hyper-tls" }
