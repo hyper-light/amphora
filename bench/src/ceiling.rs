@@ -14,7 +14,9 @@
 //!    VDBE + `Versioned::commit_logged_inner` + `DurableFlusher` (`F_FULLFSYNC`) pipeline,
 //!    acknowledging every row strictly post-`F_FULLFSYNC` (`durable_published >= commit_ts`) and
 //!    verifying exact row count AND full FNV-1a row/value checksum after closing and reopening
-//!    from disk (`T-T1.3.1`).
+//!    from disk (`T-T1.3.1`). Each connection runs in deferred-sync mode (a statement returns at
+//!    its commit; the worker acknowledges the row once it is durable), reported as
+//!    `"sync_mode": "deferred_sync_pipelined"`, not the default `FULL` statement-waits mode.
 //!
 //! usage: amphora-bench --ceiling [--mode reads|writes|point-writes|both] [--threads N] [--rows N]
 //!        [--batch N] [--seconds N] [--dir path]
@@ -684,7 +686,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
             };
 
             barrier.wait();
-            while !stop.stopped() {
+            'run: while !stop.stopped() {
                 let id = base.saturating_add(seq);
                 seq = seq.saturating_add(1);
                 let submit_ns = if (submitted_count & sample_mask) == 0 {
@@ -707,6 +709,11 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
                             | LimboError::BusySnapshot,
                         ) => {
                             total_retries.fetch_add(1, Ordering::Relaxed);
+                            // Retries end with the run: a write still refused when it stops was
+                            // never acknowledged, so it is neither counted nor checked.
+                            if stop.stopped() {
+                                break 'run;
+                            }
                         }
                         Err(e) => {
                             anyhow::bail!("point write error on worker {tid}: {e}");
@@ -797,7 +804,8 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
     drop(storage);
     drop(db);
 
-    // Reopen from disk to prove 100% F_FULLFSYNC durability + exact FNV-1a row/value checksum.
+    // Reopen after the clean close above: every acknowledged row is back with its exact FNV-1a
+    // row/value checksum. A clean close flushes, so this checks acknowledgements, not power cuts.
     let reopen_db = Database::open(
         io.clone(),
         name,
@@ -858,6 +866,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
     }
     let out = serde_json::json!({
         "benchmark": "ceiling_point_writes",
+        "sync_mode": "deferred_sync_pipelined",
         "threads": opts.threads,
         "peak_pending_per_thread": max_pending_per_thread.load(Ordering::Relaxed),
         "batch": 1,
