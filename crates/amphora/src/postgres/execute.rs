@@ -4,6 +4,7 @@
 //! CommandComplete, under 19's transaction rules. The extended protocol's messages (unit 10) are
 //! [`super::portal`]'s.
 
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZero;
 use std::rc::{Rc, Weak as RcWeak};
@@ -12,6 +13,7 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 
 use amphora_engine::dialect::postgres::{from_engine, to_engine};
+use amphora_engine::schema::Schema;
 use amphora_engine::storage::versioned::memory::Source;
 use amphora_engine::storage::versioned::switch::Level;
 use amphora_engine::storage::versioned::txn_policy::TxnPolicy;
@@ -155,10 +157,33 @@ impl Database {
 /// schema through `pg_class` and `pg_attribute` (section 9).
 struct Catalog {
     conn: Option<Arc<Connection>>,
+    /// What the session's lookups are charged to: none bounds them by the schema's size alone.
+    budget: Option<Arc<Budget>>,
+    answers: RefCell<Answers>,
+    /// The catalog queries run, for [`Executor::catalog_reads`].
+    reads: Cell<u64>,
+}
+
+/// What the catalog answered of one schema of the connection's (`RelationCacheInvalidate`'s
+/// relcache, src/backend/utils/cache/relcache.c): each answer is a function of the schema alone,
+/// since `pg_class` and `pg_attribute` are the built-in rows and the schema's tables. A schema is
+/// never changed in place while a `Weak` to it is held (`Schema::try_make_mut` copies it, as
+/// `Arc::get_mut` refuses), and the `Weak` keeps a later schema from taking its address, so the
+/// answers hold exactly while the connection's schema is the one they were given of.
+#[derive(Default)]
+struct Answers {
+    schema: Weak<Schema>,
+    namespaces: BTreeMap<String, Option<u32>>,
+    relations: BTreeMap<u32, BTreeMap<String, Option<u32>>>,
+    names: BTreeMap<u32, Option<(u32, String)>>,
+    namespace_names: BTreeMap<u32, Option<String>>,
+    columns: BTreeMap<u32, Vec<Column>>,
+    _held: Vec<Charge>,
 }
 
 impl Catalog {
     fn rows(&self, sql: &str, binds: &[Value]) -> Option<Vec<Vec<Value>>> {
+        self.reads.set(self.reads.get().saturating_add(1));
         let mut statement = self.conn.as_ref()?.prepare(sql).ok()?;
         for (at, value) in binds.iter().enumerate() {
             statement
@@ -168,9 +193,44 @@ impl Catalog {
         statement.run_collect_rows().ok()
     }
 
-    fn first(&self, sql: &str, binds: &[Value]) -> Option<Vec<Value>> {
-        self.rows(sql, binds)?.into_iter().next()
+    /// The answers given of the connection's schema as it is now, emptied first when it has
+    /// changed since: none while the connection has gone or another lookup holds them.
+    fn answers(&self) -> Option<RefMut<'_, Answers>> {
+        let conn = self.conn.as_ref()?;
+        conn.maybe_update_schema();
+        let schema = conn.current_schema();
+        let mut answers = self.answers.try_borrow_mut().ok()?;
+        if !std::ptr::eq(answers.schema.as_ptr(), Arc::as_ptr(&schema)) {
+            *answers = Answers {
+                schema: Arc::downgrade(&schema),
+                ..Answers::default()
+            };
+        }
+        Some(answers)
     }
+
+    /// Keeps an answer read of schema `of`, `bytes` of the session's, when `of` is still the
+    /// connection's and the budget has room: an answer it has no room for is read again when asked.
+    fn keep(&self, of: &Weak<Schema>, bytes: usize, keep: impl FnOnce(&mut Answers)) {
+        let Some(mut answers) = self.answers() else {
+            return;
+        };
+        if !answers.schema.ptr_eq(of) {
+            return;
+        }
+        if let Some(budget) = &self.budget {
+            match budget.take(Use::Sessions, u64::try_from(bytes).unwrap_or(u64::MAX)) {
+                Ok(charge) => answers._held.push(charge),
+                Err(_) => return,
+            }
+        }
+        keep(&mut answers);
+    }
+}
+
+/// A kept answer's bytes: its entry and the text it holds.
+fn kept_bytes<T>(text: usize) -> usize {
+    std::mem::size_of::<T>().saturating_add(text)
 }
 
 fn oid_of(value: Option<&Value>) -> Option<u32> {
@@ -193,11 +253,23 @@ fn int(value: u32) -> Value {
 
 impl Relations for Catalog {
     fn namespace(&self, name: &str) -> Option<u32> {
-        let found = self.first(
+        let of = match self.answers() {
+            Some(answers) => match answers.namespaces.get(name) {
+                Some(found) => return *found,
+                None => Weak::clone(&answers.schema),
+            },
+            None => Weak::new(),
+        };
+        let rows = self.rows(
             "SELECT oid FROM pg_namespace WHERE nspname = ?1",
             &[Value::build_text(name.to_owned())],
         )?;
-        oid_of(found.first())
+        let found = rows.first().and_then(|row| oid_of(row.first()));
+        let bytes = kept_bytes::<(String, Option<u32>)>(name.len());
+        self.keep(&of, bytes, |answers| {
+            answers.namespaces.insert(name.to_owned(), found);
+        });
+        found
     }
 
     fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
@@ -206,30 +278,82 @@ impl Relations for Catalog {
         {
             return Some(catalog.oid);
         }
-        let found = self.first(
+        let of = match self.answers() {
+            Some(answers) => {
+                match answers
+                    .relations
+                    .get(&namespace)
+                    .and_then(|named| named.get(name))
+                {
+                    Some(found) => return *found,
+                    None => Weak::clone(&answers.schema),
+                }
+            }
+            None => Weak::new(),
+        };
+        let rows = self.rows(
             "SELECT oid FROM pg_class WHERE relname = ?1 AND relnamespace = ?2",
             &[Value::build_text(name.to_owned()), int(namespace)],
         )?;
-        oid_of(found.first())
+        let found = rows.first().and_then(|row| oid_of(row.first()));
+        let bytes = kept_bytes::<(u32, String, Option<u32>)>(name.len());
+        self.keep(&of, bytes, |answers| {
+            answers
+                .relations
+                .entry(namespace)
+                .or_default()
+                .insert(name.to_owned(), found);
+        });
+        found
     }
 
     fn name(&self, oid: u32) -> Option<(u32, String)> {
         if let Some(catalog) = catalog_by_oid(oid) {
             return Some((PG_CATALOG_NAMESPACE, catalog.name.to_owned()));
         }
-        let found = self.first(
+        let of = match self.answers() {
+            Some(answers) => match answers.names.get(&oid) {
+                Some(found) => return found.clone(),
+                None => Weak::clone(&answers.schema),
+            },
+            None => Weak::new(),
+        };
+        let rows = self.rows(
             "SELECT relnamespace, relname FROM pg_class WHERE oid = ?1",
             &[int(oid)],
         )?;
-        Some((oid_of(found.first())?, text_of(found.get(1))?))
+        let found = rows
+            .first()
+            .and_then(|row| Some((oid_of(row.first())?, text_of(row.get(1))?)));
+        let text = found.as_ref().map_or(0, |(_, name)| name.len());
+        self.keep(
+            &of,
+            kept_bytes::<(u32, Option<(u32, String)>)>(text),
+            |answers| {
+                answers.names.insert(oid, found.clone());
+            },
+        );
+        found
     }
 
     fn namespace_name(&self, oid: u32) -> Option<String> {
-        let found = self.first(
+        let of = match self.answers() {
+            Some(answers) => match answers.namespace_names.get(&oid) {
+                Some(found) => return found.clone(),
+                None => Weak::clone(&answers.schema),
+            },
+            None => Weak::new(),
+        };
+        let rows = self.rows(
             "SELECT nspname FROM pg_namespace WHERE oid = ?1",
             &[int(oid)],
         )?;
-        text_of(found.first())
+        let found = rows.first().and_then(|row| text_of(row.first()));
+        let text = found.as_ref().map_or(0, String::len);
+        self.keep(&of, kept_bytes::<(u32, Option<String>)>(text), |answers| {
+            answers.namespace_names.insert(oid, found.clone());
+        });
+        found
     }
 
     fn columns(&self, oid: u32) -> Vec<Column> {
@@ -242,12 +366,46 @@ impl Relations for Catalog {
             };
             return catalog.columns.iter().map(column).collect();
         }
-        let rows = self
-            .rows(
-                "SELECT attname, atttypid, atttypmod, attnotnull FROM pg_attribute WHERE attrelid = ?1 AND attnum > 0 AND attisdropped = 0 ORDER BY attnum",
-                &[int(oid)],
-            )
-            .unwrap_or_default();
+        let of = match self.answers() {
+            Some(answers) => match answers.columns.get(&oid) {
+                Some(found) => return found.clone(),
+                None => Weak::clone(&answers.schema),
+            },
+            None => Weak::new(),
+        };
+        let Some(rows) = self.rows(
+            "SELECT attname, atttypid, atttypmod, attnotnull FROM pg_attribute WHERE attrelid = ?1 AND attnum > 0 AND attisdropped = 0 ORDER BY attnum",
+            &[int(oid)],
+        ) else {
+            return Vec::new();
+        };
+        let columns = Self::read_columns(rows);
+        let bytes = columns
+            .iter()
+            .map(|column| kept_bytes::<Column>(column.name.len()))
+            .fold(kept_bytes::<(u32, Vec<Column>)>(0), usize::saturating_add);
+        self.keep(&of, bytes, |answers| {
+            answers.columns.insert(oid, columns.clone());
+        });
+        columns
+    }
+
+    fn primary_key(&self, relation: u32) -> Vec<usize> {
+        self.read_primary_key(relation)
+    }
+
+    fn index(&self, relation: u32, name: &str) -> bool {
+        self.read_index(relation, name)
+    }
+}
+
+impl Catalog {
+    fn first(&self, sql: &str, binds: &[Value]) -> Option<Vec<Value>> {
+        self.rows(sql, binds)?.into_iter().next()
+    }
+
+    /// `pg_attribute`'s rows of a relation as its columns.
+    fn read_columns(rows: Vec<Vec<Value>>) -> Vec<Column> {
         let mut columns = Vec::with_capacity(rows.len());
         for row in rows {
             let typmod = match row.get(2) {
@@ -268,7 +426,7 @@ impl Relations for Catalog {
         columns
     }
 
-    fn primary_key(&self, relation: u32) -> Vec<usize> {
+    fn read_primary_key(&self, relation: u32) -> Vec<usize> {
         if let Some(catalog) = catalog_by_oid(relation) {
             return catalog.key.to_vec();
         }
@@ -296,7 +454,7 @@ impl Relations for Catalog {
             .collect()
     }
 
-    fn index(&self, relation: u32, name: &str) -> bool {
+    fn read_index(&self, relation: u32, name: &str) -> bool {
         let Some((_, table)) = self.name(relation) else {
             return false;
         };
@@ -1161,6 +1319,9 @@ impl Executor {
     ) -> Self {
         let catalog = Catalog {
             conn: Some(Arc::clone(&conn)),
+            budget: None,
+            answers: RefCell::default(),
+            reads: Cell::new(0),
         };
         let path = SearchPath::new(&["$user", "public"], role, None, |name| {
             catalog.namespace(name)
@@ -1241,6 +1402,7 @@ impl Executor {
         self.copying = None;
         self.committing = None;
         self.coalesce_cache = CoalesceSessionCache::default();
+        self.catalog.answers = RefCell::default();
         self.catalog.conn = None;
         self.conn = None;
     }
@@ -1248,8 +1410,16 @@ impl Executor {
     /// The executor whose prepared statements and portals are charged to `budget`, as its session is.
     #[must_use]
     pub fn charged_to(mut self, budget: Arc<Budget>) -> Self {
+        self.catalog.budget = Some(Arc::clone(&budget));
         self.budget = Some(budget);
         self
+    }
+
+    /// The catalog queries this session's analysis has run: one per relation, column list and
+    /// schema it looked up first since the schema last changed.
+    #[must_use]
+    pub fn catalog_reads(&self) -> u64 {
+        self.catalog.reads.get()
     }
 
     /// Attaches a bounded off-thread commit pool so durable commits do not block the event loop.
@@ -4655,6 +4825,103 @@ mod tests {
             "finished worker handles must be reaped rather than growing unbounded"
         );
         drop(committer);
+    }
+
+    /// The tags and bodies of the backend messages in `out`.
+    fn messages(out: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at + 5 <= out.len() {
+            let tag = out[at];
+            let len = usize::try_from(i32::from_be_bytes(out[at + 1..at + 5].try_into().unwrap()))
+                .unwrap();
+            found.push((tag, out[at + 5..at + 1 + len].to_vec()));
+            at += 1 + len;
+        }
+        found
+    }
+
+    /// The text of each DataRow's first column in `out`.
+    fn first_columns(out: &[u8]) -> Vec<Option<String>> {
+        messages(out)
+            .into_iter()
+            .filter(|(tag, _)| *tag == b'D')
+            .map(|(_, body)| {
+                let len = i32::from_be_bytes(body[2..6].try_into().unwrap());
+                (len >= 0).then(|| {
+                    String::from_utf8(body[6..6 + usize::try_from(len).unwrap()].to_vec()).unwrap()
+                })
+            })
+            .collect()
+    }
+
+    /// The SQLSTATE of each ErrorResponse in `out`.
+    fn sqlstates(out: &[u8]) -> Vec<String> {
+        messages(out)
+            .into_iter()
+            .filter(|(tag, _)| *tag == b'E')
+            .filter_map(|(_, body)| {
+                body.split(|b| *b == 0)
+                    .find_map(|field| field.strip_prefix(b"C"))
+                    .map(|code| String::from_utf8(code.to_vec()).unwrap())
+            })
+            .collect()
+    }
+
+    /// Wall S1 (`pg_wire_100x_roofline.md`; `relcache.c`'s relcache, invalidated by DDL): a
+    /// session's analysis reads each relation's catalog rows once per schema. Do: run one SELECT
+    /// four times. Expect: the last three read no catalog and answer the row. Do: SELECT from a
+    /// table not made yet, twice. Expect: `42P01` both times, the second reading no catalog. Do:
+    /// CREATE that table, fill it, SELECT it. Expect: its row, the catalog read again.
+    #[test]
+    fn catalog_answers_hold_until_the_schema_changes() {
+        use super::super::session::Statements;
+        let (_dir, conn) = test_conn();
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let mut executor = Executor::new(conn, "ada", zone, Box::new(system_clock));
+        let mut out = Vec::new();
+        let mut run = |executor: &mut Executor, sql: &str| {
+            out.clear();
+            executor.simple_query(sql, &mut out).unwrap();
+            (first_columns(&out), sqlstates(&out))
+        };
+        for sql in [
+            "CREATE TABLE t (a int4, b int4)",
+            "INSERT INTO t (a, b) VALUES (1, 10)",
+        ] {
+            assert_eq!(run(&mut executor, sql).1, Vec::<String>::new(), "{sql}");
+        }
+        let first = run(&mut executor, "SELECT b FROM t WHERE a = 1");
+        assert_eq!(first, (vec![Some("10".to_owned())], Vec::new()));
+        let warm = executor.catalog_reads();
+        assert!(warm > 0, "the first lookups read the catalog");
+        for _ in 0..3 {
+            let again = run(&mut executor, "SELECT b FROM t WHERE a = 1");
+            assert_eq!(again, (vec![Some("10".to_owned())], Vec::new()));
+        }
+        assert_eq!(
+            executor.catalog_reads(),
+            warm,
+            "a query run again reads no catalog"
+        );
+
+        let missing = run(&mut executor, "SELECT x FROM u");
+        assert_eq!(missing.1, vec!["42P01".to_owned()]);
+        let looked = executor.catalog_reads();
+        assert!(looked > warm, "a relation not looked up yet is read");
+        let again = run(&mut executor, "SELECT x FROM u");
+        assert_eq!(again.1, vec!["42P01".to_owned()]);
+        assert_eq!(executor.catalog_reads(), looked, "its absence is kept too");
+
+        for sql in ["CREATE TABLE u (x int4)", "INSERT INTO u (x) VALUES (7)"] {
+            assert_eq!(run(&mut executor, sql).1, Vec::<String>::new(), "{sql}");
+        }
+        let made = run(&mut executor, "SELECT x FROM u");
+        assert_eq!(made, (vec![Some("7".to_owned())], Vec::new()));
+        assert!(
+            executor.catalog_reads() > looked,
+            "a changed schema's relations are read again"
+        );
     }
 
     /// Item 2.2 (`docs/CONCURRENCY_DESIGN.md`): a row lock's refusals and the engine's write
