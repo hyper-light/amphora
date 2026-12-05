@@ -16358,7 +16358,12 @@ pub fn op_not_exists(
                                 if is_versioned_table {
                                     let skip_installs = program.connection.db.skipping.installs();
                                     let saved_pc = state.pc;
-                                    let _ = op_make_record(program, state, make_rec_insn, pager)?;
+                                    let made =
+                                        op_make_record(program, state, make_rec_insn, pager)?;
+                                    if !matches!(made, InsnFunctionStepResult::Step) {
+                                        state.pc = saved_pc;
+                                        return Ok(made);
+                                    }
                                     let inserted = if let Some(Register::Record(rec)) =
                                         state.registers.get(*record_reg)
                                     {
