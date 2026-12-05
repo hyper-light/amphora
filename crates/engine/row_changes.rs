@@ -70,7 +70,9 @@ impl ShardedCounter {
         let mask = self.shards.len().saturating_sub(1);
         let idx = stripe & mask;
         if let Some(slot) = self.shards.get(idx).or_else(|| self.shards.first()) {
-            slot.0.fetch_add(delta, Ordering::Release);
+            // Acquire pairs with [`ShardedCounter::store`]'s release of the zeroed stripe: an add
+            // landing after a reset sees the reset's `dirty_mask` and sets its bit again.
+            slot.0.fetch_add(delta, Ordering::AcqRel);
             if self.shards.len() <= u64::BITS as usize {
                 let bit = 1u64.wrapping_shl(u32::try_from(idx).unwrap_or(0));
                 if (self.dirty_mask.0.load(Ordering::Relaxed) & bit) == 0 {
@@ -100,16 +102,19 @@ impl ShardedCounter {
             .fold(0i64, |acc, s| acc.saturating_add(s.0.load(ordering)))
     }
 
-    /// Resets the counter to `val` (used by `ANALYZE` and adaptive replan recalibration).
+    /// Resets the counter to `val` (used by `ANALYZE` and adaptive replan recalibration) with
+    /// `ordering` at least `Release`. The mask goes first: an add racing the reset either lands
+    /// before its stripe is zeroed (and is reset away) or after, when it sees this mask and marks
+    /// its stripe dirty, so no add survives in a stripe [`ShardedCounter::load`] skips.
     pub(crate) fn store(&self, val: i64, ordering: Ordering) {
+        let mask = if val == 0 { 0u64 } else { 1u64 };
+        self.dirty_mask.0.store(mask, Ordering::SeqCst);
         if let Some(first) = self.shards.first() {
             first.0.store(val, ordering);
         }
         for slot in self.shards.iter().skip(1) {
             slot.0.store(0, ordering);
         }
-        let mask = if val == 0 { 0u64 } else { 1u64 };
-        self.dirty_mask.0.store(mask, ordering);
     }
 }
 
