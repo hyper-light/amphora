@@ -4,9 +4,12 @@
 //! Each worker holds a lifetime-bound [`CreditLease`] pinned to a dedicated 128-byte-aligned
 //! [`CreditSlot`] inside [`HierarchicalBudget`]. Steady-state [`CreditLease::reserve`] and
 //! [`CreditLease::release`] run with zero global atomics and zero locks against the lease's private
-//! `available` balance. Refill quanta (`2× ewma_txn_bytes`) and amortized contraction
-//! (`> 4× ewma_txn_bytes` back to `2× ewma_txn_bytes`, CLRS §17.4) adapt dynamically from
-//! observed per-transaction footprints via RFC 6298 §2.3 EWMA (`α = 1/8`).
+//! `available` balance. Refill quanta (`2×` the lease's quantum) and amortized contraction
+//! (`> 4×` the quantum back to `2×`, CLRS §17.4) adapt dynamically from observed
+//! per-transaction footprints via RFC 6298 §2.3 EWMA (`α = 1/8`). The quantum is the larger of
+//! that EWMA and the transaction's own last refill, so one transaction outgrowing every footprint
+//! seen before doubles its refills (CLRS §17.4 table doubling) and refills `O(log N)` times for
+//! `N` bytes, not once per reservation.
 //!
 //! Under global headroom pressure, callers lock-free reclaim parked unused credit from idle
 //! workers via partial compare-exchange on `CreditSlot::idle_available` before refusing with
@@ -14,10 +17,10 @@
 //! to the exact byte at every instruction.
 
 use super::memory::{self, Source};
-use crate::error::LimboError;
-use crate::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
-use crate::sync::Arc;
 use crate::Result;
+use crate::error::LimboError;
+use crate::sync::Arc;
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::fmt;
 
 /// CLRS §17.4 dynamic-table expansion target multiplier (`2× ewma_txn_bytes`).
@@ -233,6 +236,7 @@ impl HierarchicalBudget {
             slot_idx,
             state: LeaseState::Active { available: 0 },
             ewma_txn_bytes: 0,
+            txn_refill: 0,
             global_cas_ops: 0,
             reclaim_cas_ops: 0,
             global_return_ops: 0,
@@ -249,6 +253,7 @@ impl HierarchicalBudget {
             slot_idx,
             state: LeaseState::Active { available: 0 },
             ewma_txn_bytes: 0,
+            txn_refill: 0,
             global_cas_ops: 0,
             reclaim_cas_ops: 0,
             global_return_ops: 0,
@@ -850,6 +855,8 @@ pub struct CreditLease<'a> {
     slot_idx: usize,
     state: LeaseState,
     ewma_txn_bytes: u64,
+    /// The credit the running transaction's last refill granted; zero between transactions.
+    txn_refill: u64,
     global_cas_ops: u64,
     reclaim_cas_ops: u64,
     global_return_ops: u64,
@@ -862,6 +869,7 @@ impl fmt::Debug for CreditLease<'_> {
             .field("slot_idx", &self.slot_idx)
             .field("state", &self.state)
             .field("ewma_txn_bytes", &self.ewma_txn_bytes)
+            .field("txn_refill", &self.txn_refill)
             .field("global_cas_ops", &self.global_cas_ops)
             .field("reclaim_cas_ops", &self.reclaim_cas_ops)
             .field("global_return_ops", &self.global_return_ops)
@@ -928,7 +936,7 @@ impl CreditLease<'_> {
         let Some(deficit) = bytes.checked_sub(avail_before) else {
             return Err(LimboError::IntegerOverflow);
         };
-        let target = deficit.max(self.ewma_txn_bytes.saturating_mul(TARGET_MULTIPLIER));
+        let target = deficit.max(self.quantum().saturating_mul(TARGET_MULTIPLIER));
         let mut counters = AcquireCounters::default();
         let res = self.budget().acquire_credit(
             what,
@@ -946,6 +954,7 @@ impl CreditLease<'_> {
             .reclaimed_bytes
             .saturating_add(counters.reclaimed_bytes);
         let granted = res?;
+        self.txn_refill = granted;
         let new_available = granted.saturating_sub(deficit);
         self.state = LeaseState::Active {
             available: new_available,
@@ -954,11 +963,18 @@ impl CreditLease<'_> {
         Ok(())
     }
 
+    /// The refill and contraction unit: the learned footprint, or the running transaction's last
+    /// refill once it has outgrown that.
+    #[inline]
+    fn quantum(&self) -> u64 {
+        self.ewma_txn_bytes.max(self.txn_refill)
+    }
+
     /// Returns `bytes` of released memory to this lease.
     ///
-    /// While active within `<= 4× ewma_txn_bytes` (and without parked process-budget waiters),
-    /// executes zero global atomics. Past `4× ewma_txn_bytes`, contracts excess credit down to
-    /// `2× ewma_txn_bytes` (CLRS §17.4). While parked, returns directly to `global_used`.
+    /// While active within `<= 4×` the quantum (and without parked process-budget waiters),
+    /// executes zero global atomics. Past `4×` the quantum, contracts excess credit down to
+    /// `2×` it (CLRS §17.4). While parked, returns directly to `global_used`.
     #[inline]
     pub fn release(&mut self, bytes: u64) {
         if bytes == 0 {
@@ -986,9 +1002,11 @@ impl CreditLease<'_> {
         }
     }
 
-    /// Updates the learned transaction footprint EWMA (RFC 6298 §2.3, `α = 1/8`) and contracts
-    /// excess local credit if the updated `4×` ceiling fell below cached `available`.
+    /// Ends the transaction's refill doubling, updates the learned transaction footprint EWMA
+    /// (RFC 6298 §2.3, `α = 1/8`), and contracts excess local credit if the updated `4×` ceiling
+    /// fell below cached `available`.
     pub fn record_txn_footprint(&mut self, bytes: u64) {
+        self.txn_refill = 0;
         if bytes == 0 {
             return;
         }
@@ -1017,6 +1035,7 @@ impl CreditLease<'_> {
     /// Parks this worker between transactions, exposing unused local credit in `slot.idle_available`
     /// for lock-free peer reclamation under budget pressure. Idempotent if already parked.
     pub fn park(&mut self) {
+        self.txn_refill = 0;
         let avail = match self.state {
             LeaseState::Active { available } => available,
             LeaseState::Idle => return,
@@ -1109,12 +1128,11 @@ impl CreditLease<'_> {
 
     #[inline]
     fn maybe_contract(&mut self) {
+        let quantum = self.quantum();
         if let LeaseState::Active { available } = &mut self.state {
-            let high_water = self
-                .ewma_txn_bytes
-                .saturating_mul(CONTRACTION_HIGH_WATER_MULTIPLIER);
+            let high_water = quantum.saturating_mul(CONTRACTION_HIGH_WATER_MULTIPLIER);
             if high_water > 0 && *available > high_water {
-                let target = self.ewma_txn_bytes.saturating_mul(TARGET_MULTIPLIER);
+                let target = quantum.saturating_mul(TARGET_MULTIPLIER);
                 let give_back = available.saturating_sub(target);
                 *available = target;
                 self.publish_local_available(target);
@@ -1150,5 +1168,142 @@ impl Drop for CreditLease<'_> {
         } else if local_avail > 0 {
             self.budget().return_global(local_avail);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::versioned::memory::{Capped, test_global_memory_lock};
+
+    /// An upstream source that counts the takes it is asked for.
+    struct Counted {
+        inner: Capped,
+        takes: AtomicU64,
+    }
+
+    impl Counted {
+        fn new(limit: u64) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Capped::new(limit),
+                takes: AtomicU64::new(0),
+            })
+        }
+
+        fn takes(&self) -> u64 {
+            self.takes.load(Ordering::Acquire)
+        }
+    }
+
+    impl Source for Counted {
+        fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+            self.takes.fetch_add(1, Ordering::AcqRel);
+            self.inner.take(what, bytes)
+        }
+
+        fn give(&self, bytes: u64) {
+            self.inner.give(bytes);
+        }
+
+        fn room(&self) -> Result<u64> {
+            self.inner.room()
+        }
+    }
+
+    const HEAD: u64 = 56;
+    const ROWS: u64 = 100_000;
+
+    /// AC-NS.2.1 (docs/CONCURRENCY_DESIGN.md Phase 1 Item 1.2): one transaction on a fresh lease
+    /// reserves a 56-byte version head 100,000 times, as a 100,000-row index build does. Expect:
+    /// every reservation granted, the upstream asked at most `log2(total) + 2` times because each
+    /// refill doubles the last, and every byte back upstream once the transaction ends and the
+    /// lease and budget drop.
+    #[test]
+    fn one_transactions_refills_double_so_n_reservations_ask_upstream_log_n_times() {
+        let _serial = test_global_memory_lock();
+        let total = HEAD * ROWS;
+        let upstream = Counted::new(total * 4);
+        {
+            let source: Arc<dyn Source> = upstream.clone();
+            let budget = HierarchicalBudget::with_source(source, 1);
+            let mut lease = budget.acquire_lease().unwrap();
+            for _ in 0..ROWS {
+                lease.reserve("a row's version", HEAD).unwrap();
+            }
+            let log2_total = u64::from(u64::BITS - total.leading_zeros());
+            assert!(
+                upstream.takes() <= log2_total + 1,
+                "{} upstream takes for {ROWS} reservations; doubling refills take at most {}",
+                upstream.takes(),
+                log2_total + 1
+            );
+            lease.release(total);
+            lease.record_txn_footprint(total);
+        }
+        assert_eq!(upstream.inner.held(), 0);
+    }
+
+    /// AC-NS.2.1: reservations of one head at a time against a 1 MiB upstream until refused.
+    /// Expect: refused only once less than one head's bytes are left (a doubled refill the room
+    /// can't hold falls back to the exact deficit), never more held upstream than its limit.
+    #[test]
+    fn doubled_refills_never_refuse_a_reservation_the_room_still_holds() {
+        let _serial = test_global_memory_lock();
+        let limit = 1u64 << 20;
+        let upstream = Counted::new(limit);
+        let source: Arc<dyn Source> = upstream.clone();
+        let budget = HierarchicalBudget::with_source(source, 1);
+        let mut lease = budget.acquire_lease().unwrap();
+        let mut reserved = 0u64;
+        while lease.reserve("a row's version", HEAD).is_ok() {
+            reserved += HEAD;
+            assert!(upstream.inner.held() <= limit);
+        }
+        assert!(
+            limit - reserved < HEAD,
+            "refused with {} bytes left",
+            limit - reserved
+        );
+        assert!(matches!(
+            lease.reserve("a row's version", HEAD),
+            Err(LimboError::MemoryBudget(_))
+        ));
+    }
+
+    /// AC-NS.2.1: a transaction whose refills doubled ends. Expect: the credit past twice the
+    /// learned footprint goes back upstream at its end, and the next transaction's first refill
+    /// starts from the learned footprint again rather than the last doubled refill.
+    #[test]
+    fn a_transactions_end_returns_its_doubled_credit_and_resets_the_doubling() {
+        let _serial = test_global_memory_lock();
+        let total = HEAD * ROWS;
+        let upstream = Counted::new(total * 4);
+        let source: Arc<dyn Source> = upstream.clone();
+        let budget = HierarchicalBudget::with_source(source, 1);
+        let mut lease = budget.acquire_lease().unwrap();
+        lease.record_txn_footprint(HEAD);
+        for _ in 0..ROWS {
+            lease.reserve("a row's version", HEAD).unwrap();
+        }
+        lease.release(total);
+        lease.record_txn_footprint(HEAD);
+        assert!(
+            lease.available() <= HEAD * 4,
+            "{} bytes kept after the transaction ended",
+            lease.available()
+        );
+        assert!(
+            upstream.inner.held() <= HEAD * 8,
+            "{} bytes held upstream after the transaction ended",
+            upstream.inner.held()
+        );
+        lease
+            .reserve("a row's version", lease.available() + 1)
+            .unwrap();
+        assert!(
+            upstream.inner.held() <= HEAD * 8,
+            "the next transaction's first refill held {} bytes upstream",
+            upstream.inner.held()
+        );
     }
 }
