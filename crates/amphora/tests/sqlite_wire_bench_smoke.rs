@@ -1,7 +1,8 @@
 //! The real-connection SQLite wire benchmark's harness (SQLITE-W1; T-T1.3.1), run against a real
 //! `amphora start`: all three pgbench workloads over TCP and the local socket complete with no
 //! error, every acknowledged write is in the database while the server runs and again after it is
-//! killed and restarted, and the harness's check reports a write the database lost.
+//! killed and restarted, and the harness's check reports a write or a row the database lost. Its
+//! pages fit the server's answer bound, and its parsers refuse what they can't read.
 #![cfg_attr(
     test,
     allow(
@@ -19,6 +20,8 @@ pub mod wire;
 
 use std::path::{Path, PathBuf};
 
+use amphora::database::AnswerBytes as _;
+use amphora::serve::Table;
 use amphora_api::Value;
 use wire::{
     Client, Config, Mismatch, RunSpec, Scale, Server, Stop, Transport, Workload, statement,
@@ -137,7 +140,10 @@ fn the_check_reports_an_acknowledged_update_the_database_lost() {
     .unwrap();
     assert_eq!(result.errors, 0, "{:?}", result.first_error);
     assert_eq!(result.ledger.acked_writes, 20);
-    assert_eq!(wire::verify(&mut admin, &result.ledger).unwrap(), vec![]);
+    assert_eq!(
+        wire::verify(&mut admin, &result.ledger, scale).unwrap(),
+        vec![]
+    );
 
     let (&aid, &sum) = result
         .ledger
@@ -152,7 +158,7 @@ fn the_check_reports_an_acknowledged_update_the_database_lost() {
         )])
         .unwrap();
     assert_eq!(
-        wire::verify(&mut admin, &result.ledger).unwrap(),
+        wire::verify(&mut admin, &result.ledger, scale).unwrap(),
         vec![Mismatch::Account {
             id: aid,
             expected: sum,
@@ -182,7 +188,10 @@ fn the_check_reports_an_acknowledged_history_row_the_database_lost() {
     .unwrap();
     assert_eq!(result.errors, 0, "{:?}", result.first_error);
     assert_eq!(result.ledger.history_rows, 10);
-    assert_eq!(wire::verify(&mut admin, &result.ledger).unwrap(), vec![]);
+    assert_eq!(
+        wire::verify(&mut admin, &result.ledger, scale).unwrap(),
+        vec![]
+    );
 
     let first = one_integer(
         &mut admin,
@@ -195,12 +204,205 @@ fn the_check_reports_an_acknowledged_history_row_the_database_lost() {
         )])
         .unwrap();
     assert_eq!(
-        wire::verify(&mut admin, &result.ledger).unwrap(),
+        wire::verify(&mut admin, &result.ledger, scale).unwrap(),
         vec![Mismatch::History {
             expected_rows: 10,
             found_rows: 9,
             expected_delta: result.ledger.history_delta,
             found_delta: result.ledger.history_delta - first,
         }]
+    );
+}
+
+/// SQLITE-W1's verify counts rows: do `simple_update`, then delete one untouched account behind
+/// the ledger's back; expect the check, clean before, to report the accounts table one row short of
+/// the scale, and nothing else.
+#[test]
+fn the_check_reports_a_loaded_row_the_database_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut admin, scale) = loaded(&dir.path().join("data"));
+    let result = wire::run_one(
+        &server,
+        RunSpec {
+            workload: Workload::SimpleUpdate,
+            transport: Transport::Uds,
+            clients: 1,
+            stop: Stop::Ops(5),
+            scale,
+            seed: 11,
+        },
+    )
+    .unwrap();
+    assert_eq!(result.errors, 0, "{:?}", result.first_error);
+    assert_eq!(
+        wire::verify(&mut admin, &result.ledger, scale).unwrap(),
+        vec![]
+    );
+
+    let untouched = (1..=scale.accounts)
+        .find(|aid| !result.ledger.accounts.contains_key(aid))
+        .unwrap();
+    admin
+        .write(vec![statement(
+            "DELETE FROM pgbench_accounts WHERE aid = ?1",
+            vec![Value::Integer(untouched)],
+        )])
+        .unwrap();
+    assert_eq!(
+        wire::verify(&mut admin, &result.ledger, scale).unwrap(),
+        vec![Mismatch::Rows {
+            table: "pgbench_accounts",
+            expected: wire::ACCOUNTS_PER_BRANCH,
+            found: wire::ACCOUNTS_PER_BRANCH - 1,
+        }]
+    );
+}
+
+/// SQLITE-W1's keyset pages read every row once, in key order, across pages: do a read of ten
+/// rows three at a time over the real wire; expect keys 1 to 10 once each, in order. Expect a
+/// table of more rows than its budget refused, not read without end.
+#[test]
+fn keyset_pages_read_every_row_once_and_refuse_past_their_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(&amphora_bin(), &dir.path().join("data")).unwrap();
+    let mut c = server.connect(Transport::Tcp).unwrap();
+    c.write(vec![statement(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+        Vec::new(),
+    )])
+    .unwrap();
+    c.write(
+        (1..=10)
+            .map(|id| {
+                statement(
+                    "INSERT INTO t VALUES (?1, ?2)",
+                    vec![Value::Integer(id), Value::Integer(id * 7)],
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    let sql = "SELECT id, v FROM t WHERE id > ?1 ORDER BY id LIMIT ?2";
+    let mut seen = Vec::new();
+    let read = wire::keyset(&mut c, sql, 3, 10, |table, row| {
+        let [Value::Integer(id), Value::Integer(v)] = &table.rows[row][..] else {
+            panic!("{:?}", table.rows[row]);
+        };
+        seen.push((*id, *v));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read, 10);
+    assert_eq!(seen, (1..=10).map(|id| (id, id * 7)).collect::<Vec<_>>());
+
+    assert!(wire::keyset(&mut c, sql, 3, 5, |_, _| Ok(())).is_err());
+    assert!(wire::keyset(&mut c, sql, 0, 10, |_, _| Ok(())).is_err());
+}
+
+/// SQLITE-W1's pages fit the server's answer bound (the kvtest refusal at 8,112 rows of 4 KiB):
+/// for a page of `rows_per_answer` rows of kvtest's 4 KiB blobs, of pgbench's integer pairs and of
+/// one-byte blobs, build the answer with its list of rows at twice their count (`Vec`'s doubling)
+/// and expect the server's own count of it within `RESULT_MAX`, and one more row's blob not to
+/// fit beside it.
+#[test]
+fn a_page_of_rows_fits_the_servers_answer_bound() {
+    for (columns, payload) in [
+        (["k", "v"], 4096usize),
+        (["aid", "abalance"], 0),
+        (["k", "v"], 1),
+    ] {
+        let page = usize::try_from(wire::rows_per_answer(&columns, payload).unwrap()).unwrap();
+        let row = || {
+            if payload == 0 {
+                vec![Value::Integer(i64::MAX), Value::Integer(i64::MIN)]
+            } else {
+                vec![Value::Integer(i64::MAX), Value::Blob(vec![7; payload])]
+            }
+        };
+        let mut rows = Vec::with_capacity(page * 2);
+        rows.extend((0..page).map(|_| row()));
+        let table = Table {
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            rows,
+            affected: 0,
+            last_insert_rowid: 0,
+        };
+        let bytes = table.answer_bytes();
+        assert!(
+            bytes <= amphora_api::RESULT_MAX,
+            "{columns:?} {payload}: {bytes}"
+        );
+        let per_row =
+            4 * std::mem::size_of::<Value>() + 2 * std::mem::size_of::<Vec<Value>>() + payload;
+        assert!(
+            bytes + per_row > amphora_api::RESULT_MAX - per_row,
+            "{columns:?} {payload}: a page of {page} leaves more than a row's room ({bytes})"
+        );
+    }
+    assert_eq!(
+        wire::rows_per_answer(&["k", "v"], 4096).unwrap(),
+        7854,
+        "33,554,432 bytes less the table's own, over 4,096 + 4 x 32 + 2 x 24 a row"
+    );
+    assert!(wire::rows_per_answer(&["v"], amphora_api::RESULT_MAX).is_err());
+}
+
+/// The server's resident set is read from its metrics, and only from a well-formed answer: expect
+/// the unlabelled gauge's value from a `200` answer, and a refusal for a missing, repeated,
+/// labelled-only, negative or non-numeric gauge, a gauge whose name only starts the line, a
+/// non-`200` answer and an answer with no end to its head.
+#[test]
+fn the_resident_gauge_is_read_only_from_a_well_formed_metrics_answer() {
+    let name = "amphora_daemon_memory_resident_bytes";
+    let ok = |body: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let read = |answer: &str| wire::ok_body(answer).and_then(|body| wire::gauge(body, name));
+    assert_eq!(
+        read(&ok("# TYPE amphora_daemon_memory_resident_bytes gauge\namphora_daemon_memory_resident_bytes 123456\n")).unwrap(),
+        123456
+    );
+    for bad in [
+        ok("amphora_daemon_memory_held_bytes{use=\"queues\"} 5\n"),
+        ok("amphora_daemon_memory_resident_bytes 1\namphora_daemon_memory_resident_bytes 2\n"),
+        ok("amphora_daemon_memory_resident_bytes{x=\"y\"} 5\n"),
+        ok("amphora_daemon_memory_resident_bytes -5\n"),
+        ok("amphora_daemon_memory_resident_bytes 1e9\n"),
+        ok("amphora_daemon_memory_resident_bytes_total 7\n"),
+        "HTTP/1.1 404 Not Found\r\n\r\namphora_daemon_memory_resident_bytes 9\n".to_owned(),
+        "HTTP/1.1 200 OK\r\namphora_daemon_memory_resident_bytes 9\n".to_owned(),
+    ] {
+        assert!(read(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// speedtest1's errors go out as JSON strings (RFC 8259 section 7): expect quotes, backslashes and
+/// control characters escaped, and every other character, multi-byte ones too, as it is.
+#[test]
+fn json_strings_escape_quotes_backslashes_and_control_characters() {
+    assert_eq!(wire::json_string(""), "\"\"");
+    assert_eq!(
+        wire::json_string("no such table: \"a\\b\"\n\t\u{0}\u{1f} é"),
+        "\"no such table: \\\"a\\\\b\\\"\\u000a\\u0009\\u0000\\u001f é\""
+    );
+}
+
+/// A run stops after work it can count: expect `--ops 0` and `--duration-s 0` refused.
+#[test]
+fn a_run_of_no_operations_or_no_time_is_refused() {
+    let args = |stop: &[&str]| {
+        let mut a = vec!["--amphora-bin", "a", "--data", "d"];
+        a.extend_from_slice(stop);
+        a.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert!(wire::parse_args(&args(&["--ops", "0"])).is_err());
+    assert!(wire::parse_args(&args(&["--duration-s", "0"])).is_err());
+    assert!(wire::parse_args(&args(&["--duration-s", "-1"])).is_err());
+    assert_eq!(
+        wire::parse_args(&args(&["--ops", "1"])).unwrap().stop,
+        Stop::Ops(1)
     );
 }

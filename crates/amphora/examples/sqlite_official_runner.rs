@@ -5,7 +5,10 @@
 //! `external-bench/sqlite_official/workload_runner.py` computes them on SQLite, so the two compare:
 //! - kvtest: `read_digest`, SHA-256 over every blob read, in read order; `final_digest`, SHA-256
 //!   over each row by key, its key as 8 little-endian bytes, its blob's length as 8, then the blob.
-//! - threadtest3: `post_count` and `post_sum`, `COUNT(*)` and `SUM(val)` once every thread ends.
+//! - threadtest3: `post_count` and `post_sum`, `COUNT(*)` and `SUM(val)` once every thread ends,
+//!   and `state_digest`, SHA-256 over each row by `id`, its `id` and `val` as 8 little-endian bytes
+//!   each (each `val` is its start plus the writers' draws of its `id`, whatever their order).
+//! - speedtest1: `failed_statements`, the index (from 0) of each statement that failed.
 //!
 //! Keys come from the same SplitMix64 streams on both sides (seed `--seed`, thread `t` seeded
 //! `seed + t`). One JSON line on stdout.
@@ -31,10 +34,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use amphora_api::Value;
+use amphora_api::{Refusal, Statement, Value};
 use anyhow::{Context as _, anyhow, bail, ensure};
 use sha2::{Digest as _, Sha256};
-use wire::{Client, Server, SplitMix64, Transport, statement};
+use wire::{
+    Client, Server, SplitMix64, Transport, json_string, keyset, rows_per_answer, statement,
+};
 
 /// kvtest's blob: this pattern repeated to its length (workload_runner.py's `payload_unit`).
 const PAYLOAD_PATTERN: &[u8] = b"kv-payload-0123456789abcdef-";
@@ -62,27 +67,54 @@ fn per_second(count: usize, span: Duration) -> f64 {
     if secs > 0.0 { count as f64 / secs } else { 0.0 }
 }
 
-/// The most statements of `statement_bound` encoded bytes one `Write` may carry: `TX_MAX`
-/// statements, and no more bytes than the wire's request bound.
-fn per_write(statement_bound: usize) -> usize {
-    amphora_api::TX_MAX
-        .min(
-            amphora_api::REQUEST_MAX
-                .checked_div(statement_bound.max(1))
-                .unwrap_or(1),
-        )
-        .max(1)
+/// The bytes `s` adds to a `Write` request at most, as postcard encodes it: its SQL with its
+/// length, its parameters' count, and each parameter's tag and payload with its length (each
+/// length, tag and integer a varint of at most `VARINT_MAX` bytes; a real 8).
+fn encoded_bound(s: &Statement) -> usize {
+    s.params.iter().fold(
+        s.sql.len().saturating_add(VARINT_MAX.saturating_mul(2)),
+        |bytes, value| {
+            let payload = match value {
+                Value::Text(text) => text.len(),
+                Value::Blob(blob) => blob.len(),
+                Value::Null | Value::Integer(_) | Value::Real(_) => 0,
+            };
+            bytes
+                .saturating_add(payload)
+                .saturating_add(VARINT_MAX.saturating_mul(2))
+        },
+    )
 }
 
-/// Runs `statements` in writes of at most `per_write`, each write one transaction.
-fn write_all(
-    client: &mut Client,
-    statements: Vec<amphora_api::Statement>,
-    per_write: usize,
-) -> anyhow::Result<()> {
-    let mut rest = statements.into_iter().peekable();
-    while rest.peek().is_some() {
-        let chunk: Vec<_> = rest.by_ref().take(per_write).collect();
+/// `items` cut in order into writes of at most `TX_MAX` statements whose request (its tag and
+/// count, then each statement's [`encoded_bound`]) stays within `REQUEST_MAX` bytes. A statement
+/// past that bound on its own goes alone, for the client to refuse.
+fn chunks<T>(items: Vec<T>, statement_of: impl Fn(&T) -> &Statement) -> Vec<Vec<T>> {
+    let envelope = VARINT_MAX.saturating_mul(2);
+    let mut out = Vec::new();
+    let mut chunk = Vec::new();
+    let mut bytes = envelope;
+    for item in items {
+        let size = encoded_bound(statement_of(&item));
+        if !chunk.is_empty()
+            && (chunk.len() >= amphora_api::TX_MAX
+                || bytes.saturating_add(size) > amphora_api::REQUEST_MAX)
+        {
+            out.push(std::mem::take(&mut chunk));
+            bytes = envelope;
+        }
+        bytes = bytes.saturating_add(size);
+        chunk.push(item);
+    }
+    if !chunk.is_empty() {
+        out.push(chunk);
+    }
+    out
+}
+
+/// Runs `statements` in the writes [`chunks`] cuts, each write one transaction.
+fn write_all(client: &mut Client, statements: Vec<Statement>) -> anyhow::Result<()> {
+    for chunk in chunks(statements, |s| s) {
         client.write(chunk)?;
     }
     Ok(())
@@ -285,31 +317,36 @@ fn kvtest_embedded(data: &Path, kv: &Kv) -> anyhow::Result<String> {
     let updated = began.elapsed();
 
     let mut state = Sha256::new();
+    let mut seen = 0i64;
     let mut all = conn
         .prepare("SELECT k, v FROM kv ORDER BY k")
         .map_err(|e| anyhow!("preparing the final read: {e}"))?;
-    let rows = all
-        .run_collect_rows()
-        .map_err(|e| anyhow!("reading the final state: {e}"))?;
+    let refuse = |why: String| amphora_engine::LimboError::InternalError(why);
+    all.run_with_row_callback(|row| {
+        let mut values = row.get_values();
+        let key = values
+            .next()
+            .and_then(Cell::as_int)
+            .ok_or_else(|| refuse("a final row without an integer key".to_owned()))?;
+        let blob = values
+            .next()
+            .and_then(Cell::to_blob)
+            .ok_or_else(|| refuse(format!("key {key}: not a blob")))?;
+        let len = u64::try_from(blob.len()).map_err(|e| refuse(e.to_string()))?;
+        state.update(key.to_le_bytes());
+        state.update(len.to_le_bytes());
+        state.update(blob);
+        seen = seen
+            .checked_add(1)
+            .ok_or_else(|| refuse("rows past i64".to_owned()))?;
+        Ok(())
+    })
+    .map_err(|e| anyhow!("reading the final state: {e}"))?;
     ensure!(
-        i64::try_from(rows.len()).ok() == Some(kv.count),
-        "the final state holds {} rows of {}",
-        rows.len(),
+        seen == kv.count,
+        "the final state holds {seen} rows of {}",
         kv.count
     );
-    for row in &rows {
-        let key = row
-            .first()
-            .and_then(Cell::as_int)
-            .ok_or_else(|| anyhow!("a final row without an integer key"))?;
-        let blob = row
-            .get(1)
-            .and_then(Cell::to_blob)
-            .ok_or_else(|| anyhow!("key {key}: not a blob"))?;
-        state.update(key.to_le_bytes());
-        state.update(u64::try_from(blob.len())?.to_le_bytes());
-        state.update(blob);
-    }
     Ok(kv_json(
         "embedded",
         kv,
@@ -332,10 +369,6 @@ fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<Stri
         Vec::new(),
     )])?;
     let insert = "INSERT INTO kv (k, v) VALUES (?1, ?2)";
-    let bound = insert
-        .len()
-        .saturating_add(kv.blob_bytes)
-        .saturating_add(VARINT_MAX.saturating_mul(6));
     let began = Instant::now();
     let mut rows = Vec::new();
     let mut k = 1i64;
@@ -346,7 +379,7 @@ fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<Stri
         ));
         k = k.saturating_add(1);
     }
-    write_all(&mut client, rows, per_write(bound))?;
+    write_all(&mut client, rows)?;
     let load = began.elapsed();
 
     let began = Instant::now();
@@ -380,32 +413,20 @@ fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<Stri
     }
     let update = began.elapsed();
 
-    // The final state read back a page at a time, a page as many rows as fit an answer.
-    let page = i64::try_from(
-        amphora_api::RESULT_MAX
-            .checked_div(kv.blob_bytes.saturating_add(VARINT_MAX.saturating_mul(4)))
-            .unwrap_or(1)
-            .max(1),
-    )
-    .context("a page's rows")?;
     let mut state = Sha256::new();
-    let mut from = 1i64;
-    let mut seen = 0i64;
-    while from <= kv.count {
-        let to = from.saturating_add(page.saturating_sub(1));
-        let table = client.read(statement(
-            "SELECT k, v FROM kv WHERE k BETWEEN ?1 AND ?2 ORDER BY k",
-            vec![Value::Integer(from), Value::Integer(to)],
-        ))?;
-        for row in 0..table.rows.len() {
-            let blob = blob_at(&table, row, 1)?;
-            state.update(int_at(&table, row, 0)?.to_le_bytes());
+    let seen = keyset(
+        &mut client,
+        "SELECT k, v FROM kv WHERE k > ?1 ORDER BY k LIMIT ?2",
+        rows_per_answer(&["k", "v"], kv.blob_bytes)?,
+        kv.count,
+        |table, row| {
+            let blob = blob_at(table, row, 1)?;
+            state.update(int_at(table, row, 0)?.to_le_bytes());
             state.update(u64::try_from(blob.len())?.to_le_bytes());
             state.update(blob);
-            seen = seen.saturating_add(1);
-        }
-        from = to.saturating_add(1);
-    }
+            Ok(())
+        },
+    )?;
     ensure!(
         seen == kv.count,
         "the final state holds {seen} rows of {}",
@@ -428,10 +449,11 @@ struct Tt3 {
     seed: u64,
 }
 
-#[derive(Default)]
+/// One thread's operations, and when its work loop ended (before its connection closes).
 struct Tt3Thread {
     reads: u64,
     writes: u64,
+    finished: Instant,
 }
 
 fn tt3_thread(mut client: Client, tid: usize, tt3: &Tt3) -> anyhow::Result<Tt3Thread> {
@@ -440,7 +462,11 @@ fn tt3_thread(mut client: Client, tid: usize, tt3: &Tt3) -> anyhow::Result<Tt3Th
             .wrapping_add(u64::try_from(tid).context("thread index")?),
     );
     let writer = tid.checked_rem(4) == Some(0);
-    let mut done = Tt3Thread::default();
+    let mut done = Tt3Thread {
+        reads: 0,
+        writes: 0,
+        finished: Instant::now(),
+    };
     for op in 0..tt3.ops {
         let key = rng.one_to(tt3.rows)?;
         if writer {
@@ -470,6 +496,7 @@ fn tt3_thread(mut client: Client, tid: usize, tt3: &Tt3) -> anyhow::Result<Tt3Th
             done.reads = done.reads.saturating_add(1);
         }
     }
+    done.finished = Instant::now();
     Ok(done)
 }
 
@@ -497,30 +524,43 @@ fn threadtest3(server: &Server, transport: Transport, tt3: &Tt3) -> anyhow::Resu
         ));
         i = i.saturating_add(1);
     }
-    let bound = insert.len().saturating_add(VARINT_MAX.saturating_mul(12));
-    write_all(&mut admin, rows, per_write(bound))?;
+    write_all(&mut admin, rows)?;
 
     let (began, outcomes) = wire::gated(server, transport, tt3.threads, |tid, client| {
         tt3_thread(client, tid, tt3)
     })?;
-    let elapsed = began.elapsed();
     let mut reads = 0u64;
     let mut writes = 0u64;
+    let mut last = began;
     for outcome in outcomes {
         let done = outcome?;
         reads = reads.saturating_add(done.reads);
         writes = writes.saturating_add(done.writes);
+        last = last.max(done.finished);
     }
+    let elapsed = last.saturating_duration_since(began);
     let post = admin.read(statement(
         "SELECT COUNT(*), SUM(val) FROM t_main",
         Vec::new(),
     ))?;
+    let mut state = Sha256::new();
+    keyset(
+        &mut admin,
+        "SELECT id, val FROM t_main WHERE id > ?1 ORDER BY id LIMIT ?2",
+        rows_per_answer(&["id", "val"], 0)?,
+        int_at(&post, 0, 0)?,
+        |table, row| {
+            state.update(int_at(table, row, 0)?.to_le_bytes());
+            state.update(int_at(table, row, 1)?.to_le_bytes());
+            Ok(())
+        },
+    )?;
     let ops = usize::try_from(reads.saturating_add(writes)).context("op count")?;
     Ok(format!(
         "{{\"suite\":\"threadtest3_equiv\",\"target\":\"amphora\",\"transport\":\"{}\",\
          \"threads\":{},\"ops_per_thread\":{},\"initial_rows\":{},\"reads\":{reads},\
          \"writes\":{writes},\"retries\":0,\"elapsed_s\":{:.4},\"ops_per_sec\":{:.2},\
-         \"post_count\":{},\"post_sum\":{},\"errors\":0}}",
+         \"post_count\":{},\"post_sum\":{},\"state_digest\":\"{}\",\"errors\":0}}",
         transport.name(),
         tt3.threads,
         tt3.ops,
@@ -529,6 +569,7 @@ fn threadtest3(server: &Server, transport: Transport, tt3: &Tt3) -> anyhow::Resu
         per_second(ops, elapsed),
         int_at(&post, 0, 0)?,
         int_at(&post, 0, 1)?,
+        hex(&state.finalize()),
     ))
 }
 
@@ -547,10 +588,102 @@ fn reads_only(sql: &str) -> bool {
     }
 }
 
-/// speedtest1's SQL replayed in order: a `BEGIN`..`COMMIT` group as one `Write` (split where it
-/// passes `TX_MAX` statements, each split counted), any other statement a `Read` or a one-statement
-/// `Write`. A statement or group refused is counted under its error; the replay goes on, as
-/// SQLite's shell does.
+/// What a speedtest1 statement does to its transaction, by its first word: `ROLLBACK TO` names a
+/// savepoint, not the transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Begin,
+    Commit,
+    Rollback,
+    Statement,
+}
+
+fn control(sql: &str) -> Control {
+    let mut words = sql
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|t| !t.is_empty());
+    match words.next().map(str::to_ascii_uppercase).as_deref() {
+        Some("BEGIN") => Control::Begin,
+        Some("COMMIT" | "END") => Control::Commit,
+        Some("ROLLBACK") if !words.any(|w| w.eq_ignore_ascii_case("TO")) => Control::Rollback,
+        _ => Control::Statement,
+    }
+}
+
+/// What became of a speedtest1 replay's statements, each counted once: `ok`, `rolled_back` (run in
+/// a transaction its script rolled back, so never sent), or failed beside its index and why.
+#[derive(Default)]
+struct Replay {
+    ok: usize,
+    rolled_back: usize,
+    splits: usize,
+    failed: Vec<(usize, String)>,
+}
+
+/// Whether `why` says the statement was refused, so it changed nothing: a refusal the member
+/// answered (a write commits only once its answer is held, serve.rs) or the client made before
+/// sending; not one whose outcome is unknown, nor a failed connection.
+fn refused(why: &anyhow::Error) -> bool {
+    why.downcast_ref::<Refusal>()
+        .is_some_and(|r| !matches!(r, Refusal::UnknownOutcome))
+}
+
+/// The statement of a write's refusal, when the member refused one statement: `statement N`,
+/// counted from 0 in the write (serve.rs, `tables`).
+fn refused_statement(why: &anyhow::Error) -> Option<usize> {
+    match why.downcast_ref::<Refusal>()? {
+        Refusal::Invalid { what, .. } => what.strip_prefix("statement ")?.parse().ok(),
+        _ => None,
+    }
+}
+
+/// A transaction's statements (each beside its index in the script) run as SQLite runs them: in
+/// order, a statement that fails leaving the others to commit. They go in the writes [`chunks`]
+/// cuts, each one transaction; a write refused for one of its statements goes again without it,
+/// that statement failed, and a lone statement refused is failed. Any other failure ends the
+/// replay, the write's outcome unknown.
+fn replay_writes(
+    client: &mut Client,
+    body: Vec<(usize, Statement)>,
+    out: &mut Replay,
+) -> anyhow::Result<()> {
+    let parts = chunks(body, |(_, s)| s);
+    out.splits = out.splits.saturating_add(parts.len().saturating_sub(1));
+    for mut chunk in parts {
+        // Each round commits the chunk or takes one statement out of it.
+        for _ in 0..=chunk.len() {
+            if chunk.is_empty() {
+                break;
+            }
+            match client.write(chunk.iter().map(|(_, s)| s.clone()).collect()) {
+                Ok(_) => {
+                    out.ok = out.ok.saturating_add(chunk.len());
+                    chunk.clear();
+                }
+                Err(why) => {
+                    let at = if chunk.len() == 1 && refused(&why) {
+                        Some(0)
+                    } else {
+                        refused_statement(&why)
+                    };
+                    let Some(at) = at.filter(|&at| at < chunk.len()) else {
+                        return Err(why.context("a speedtest1 write whose outcome is unknown"));
+                    };
+                    let (index, _) = chunk.remove(at);
+                    out.failed.push((index, format!("{why:#}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// speedtest1's statements replayed in order with SQLite's transaction rules: a `BEGIN` opens a
+/// transaction its `COMMIT` (or `END`) runs ([`replay_writes`]) and its `ROLLBACK` drops unsent;
+/// a `BEGIN` inside one, or a `COMMIT` or `ROLLBACK` outside one, fails with SQLite's own error;
+/// a transaction the script never closes fails whole. Any other statement outside a transaction is
+/// a `Read` or a one-statement `Write`. A refused statement is failed and the replay goes on, as
+/// SQLite's shell does; a failure whose outcome is unknown ends it.
 fn speedtest1(server: &Server, transport: Transport, script: &Path) -> anyhow::Result<String> {
     let text =
         std::fs::read_to_string(script).with_context(|| format!("reading {}", script.display()))?;
@@ -560,70 +693,95 @@ fn speedtest1(server: &Server, transport: Transport, script: &Path) -> anyhow::R
         .filter(|s| !s.is_empty())
         .collect();
     let mut client = server.connect(transport)?;
-    let mut ok = 0usize;
-    let mut failed = 0usize;
-    let mut splits = 0usize;
-    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
-    let mut group: Option<Vec<amphora_api::Statement>> = None;
+    let mut out = Replay::default();
+    let mut group: Option<Vec<(usize, Statement)>> = None;
     let began = Instant::now();
-    let mut note = |why: anyhow::Error, count: usize, failed: &mut usize| {
-        *failed = failed.saturating_add(count);
-        let entry = errors.entry(format!("{why:#}")).or_insert(0);
-        *entry = entry.saturating_add(count);
-    };
-    for sql in statements {
-        let keyword = sql
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .find(|t| !t.is_empty())
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        match (keyword.as_str(), group.as_mut()) {
-            ("BEGIN", None) => group = Some(Vec::new()),
-            ("COMMIT" | "END", Some(_)) => {
-                let body = group.take().unwrap_or_default();
-                let count = body.len();
-                if count > amphora_api::TX_MAX {
-                    splits = splits.saturating_add(
-                        count
-                            .saturating_sub(1)
-                            .checked_div(amphora_api::TX_MAX)
-                            .unwrap_or(0),
-                    );
-                }
-                match write_all(&mut client, body, amphora_api::TX_MAX) {
-                    Ok(()) => ok = ok.saturating_add(count),
-                    Err(why) => note(why, count, &mut failed),
-                }
+    for (index, sql) in statements.iter().copied().enumerate() {
+        match (control(sql), group.as_mut()) {
+            (Control::Begin, Some(_)) => out.failed.push((
+                index,
+                "cannot start a transaction within a transaction".to_owned(),
+            )),
+            (Control::Begin, None) => {
+                group = Some(Vec::new());
+                out.ok = out.ok.saturating_add(1);
             }
-            (_, Some(body)) => body.push(statement(sql, Vec::new())),
-            (_, None) => {
+            (Control::Commit, Some(_)) => {
+                replay_writes(&mut client, group.take().unwrap_or_default(), &mut out)?;
+                out.ok = out.ok.saturating_add(1);
+            }
+            (Control::Rollback, Some(_)) => {
+                let dropped = group.take().map_or(0, |body| body.len());
+                out.rolled_back = out.rolled_back.saturating_add(dropped);
+                out.ok = out.ok.saturating_add(1);
+            }
+            (Control::Commit, None) => out
+                .failed
+                .push((index, "cannot commit - no transaction is active".to_owned())),
+            (Control::Rollback, None) => out.failed.push((
+                index,
+                "cannot rollback - no transaction is active".to_owned(),
+            )),
+            (Control::Statement, Some(body)) => body.push((index, statement(sql, Vec::new()))),
+            (Control::Statement, None) => {
                 let outcome = if reads_only(sql) {
                     client.read(statement(sql, Vec::new())).map(|_| ())
                 } else {
                     client.write(vec![statement(sql, Vec::new())]).map(|_| ())
                 };
                 match outcome {
-                    Ok(()) => ok = ok.saturating_add(1),
-                    Err(why) => note(why, 1, &mut failed),
+                    Ok(()) => out.ok = out.ok.saturating_add(1),
+                    Err(why) if refused(&why) => out.failed.push((index, format!("{why:#}"))),
+                    Err(why) => {
+                        return Err(why.context(format!(
+                            "speedtest1 statement {index}, whose outcome is unknown"
+                        )));
+                    }
                 }
             }
         }
     }
+    for (index, _) in group.take().unwrap_or_default() {
+        out.failed.push((
+            index,
+            "the script ended inside a transaction it never committed".to_owned(),
+        ));
+    }
     let elapsed = began.elapsed();
+    out.failed.sort_unstable_by_key(|(index, _)| *index);
+    let mut errors: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, why) in &out.failed {
+        let count = errors.entry(why.as_str()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
     let mut kinds = String::new();
     for (why, count) in &errors {
         let _ = write!(
             kinds,
-            "{}{{\"count\":{count},\"error\":{:?}}}",
+            "{}{{\"count\":{count},\"error\":{}}}",
             if kinds.is_empty() { "" } else { "," },
-            why.replace('"', "'")
+            json_string(why)
+        );
+    }
+    let mut failed = String::new();
+    for (index, _) in &out.failed {
+        let _ = write!(
+            failed,
+            "{}{index}",
+            if failed.is_empty() { "" } else { "," }
         );
     }
     Ok(format!(
         "{{\"suite\":\"speedtest1_sql_replay\",\"target\":\"amphora\",\"transport\":\"{}\",\
-         \"statements_ok\":{ok},\"statements_failed\":{failed},\"split_transactions\":{splits},\
-         \"total_ms\":{:.3},\"errors\":[{kinds}]}}",
+         \"statements\":{},\"statements_ok\":{},\"statements_failed\":{},\
+         \"statements_rolled_back\":{},\"split_transactions\":{},\"total_ms\":{:.3},\
+         \"failed_statements\":[{failed}],\"errors\":[{kinds}]}}",
         transport.name(),
+        statements.len(),
+        out.ok,
+        out.failed.len(),
+        out.rolled_back,
+        out.splits,
         ms(elapsed),
     ))
 }

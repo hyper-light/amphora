@@ -3,7 +3,8 @@
 //! ([`SqlClient`]) or the local socket ([`LocalOwnerClient`]), against a spawned `amphora start`.
 //! Every acknowledged write enters a ledger. After the runs the ledger is checked against the
 //! database; then the server is killed (`SIGKILL` on Unix), restarted on its files and checked
-//! again: no acknowledged write may be lost (T-T1.3.1).
+//! again: no acknowledged write may be lost (T-T1.3.1). The server's resident set is read from its
+//! own metrics endpoint (`--metrics`), the same way on every platform it runs on.
 //!
 //! One JSON line per run and per check on stdout; a Markdown table on stderr.
 //!
@@ -13,13 +14,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead as _, BufReader, Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use amphora::daemon::{LocalOwnerClient, ServerSpec};
+use amphora::database::AnswerBytes as _;
 use amphora::serve::{Keys, SqlClient, Table};
 use amphora_api::{Statement, Value};
 use anyhow::{Context as _, anyhow, bail, ensure};
@@ -145,6 +147,17 @@ pub struct SplitMix64(u64);
 impl SplitMix64 {
     pub fn new(seed: u64) -> Self {
         Self(seed)
+    }
+
+    /// Stream `index`'s seed among a run's streams seeded `seed`: the stream's `index`-th output
+    /// (from 0), mixed, never its raw state, so no stream is another shifted by a few draws.
+    pub fn seed_of(seed: u64, index: usize) -> u64 {
+        let mut streams = Self::new(seed);
+        let mut out = streams.next_u64();
+        for _ in 0..index {
+            out = streams.next_u64();
+        }
+        out
     }
 
     pub fn next_u64(&mut self) -> u64 {
@@ -344,18 +357,90 @@ pub enum Mismatch {
         expected_delta: i64,
         found_delta: i64,
     },
+    #[error("{table}: {found} rows, the scale loads {expected}")]
+    Rows {
+        table: &'static str,
+        expected: i64,
+        found: i64,
+    },
+}
+
+/// How long a starting server may take to say it is serving: the daemon's own bound on opening and
+/// recovering its database at startup (`STARTUP_OPEN_BUDGET`, daemon.rs: 20 times the slowest open
+/// measured, 5,856 ms over 200 runs at host loads 19 to 39), or its request deadline when longer.
+const READY_BUDGET: Duration = Duration::from_secs(120);
+
+/// A spawned child process, killed and waited for when dropped, so no error path leaves it running.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    /// Kills the child and waits for it to end.
+    fn kill(&mut self) -> anyhow::Result<()> {
+        if let Some(mut child) = self.0.take() {
+            child.kill().context("killing the server")?;
+            child.wait().context("waiting for the killed server")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 /// A spawned `amphora start`, killed when dropped. Started with the PostgreSQL listener off, the
-/// native `Q` listener on an ephemeral loopback port, and the local socket in its data folder.
+/// native `Q` listener and the metrics endpoint on ephemeral loopback ports, and the local socket
+/// in its data folder.
 pub struct Server {
-    child: Child,
+    child: ChildGuard,
     bin: PathBuf,
     data: PathBuf,
     native: SocketAddr,
+    metrics: SocketAddr,
     local: PathBuf,
     keys: Keys,
     deadline: Duration,
+}
+
+/// The value of the unlabelled gauge `name` in a Prometheus text exposition (version 0.0.4:
+/// `name value` on its own line), an unsigned integer.
+pub fn gauge(exposition: &str, name: &str) -> anyhow::Result<u64> {
+    let mut found = None;
+    for line in exposition.lines() {
+        let Some(value) = line
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix(' '))
+        else {
+            continue;
+        };
+        ensure!(found.is_none(), "{name} appears twice");
+        found = Some(
+            value
+                .trim()
+                .parse::<u64>()
+                .with_context(|| format!("{name}'s value {value:?}"))?,
+        );
+    }
+    found.ok_or_else(|| anyhow!("no {name} in the server's metrics"))
+}
+
+/// The body of an HTTP/1.1 `200 OK` answer (RFC 9112 section 6: the head ends at the first empty
+/// line).
+pub fn ok_body(answer: &str) -> anyhow::Result<&str> {
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow!("an HTTP answer without the end of its head"))?;
+    let status = head.lines().next().unwrap_or("");
+    ensure!(
+        status.split_whitespace().nth(1) == Some("200"),
+        "the metrics endpoint answered {status:?}"
+    );
+    Ok(body)
 }
 
 /// The server's stderr, copied to `log` line by line; its `amphora: serving ..` line also sent to
@@ -384,20 +469,31 @@ impl Server {
         // The client waits on a request as long as the server's own default deadline does.
         let deadline = ServerSpec::local(data.to_path_buf()).deadline;
         let local = data.join("amphora.sock");
-        let mut child = Command::new(bin)
-            .arg("start")
-            .arg("--data")
-            .arg(data)
-            .args(["--pg", "off", "--listen", "127.0.0.1:0", "--local"])
-            .arg(&local)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("spawning {} start", bin.display()))?;
+        let mut child = ChildGuard(Some(
+            Command::new(bin)
+                .arg("start")
+                .arg("--data")
+                .arg(data)
+                .args([
+                    "--pg",
+                    "off",
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--metrics",
+                    "127.0.0.1:0",
+                    "--local",
+                ])
+                .arg(&local)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .with_context(|| format!("spawning {} start", bin.display()))?,
+        ));
         let stderr = child
-            .stderr
-            .take()
+            .0
+            .as_mut()
+            .and_then(|c| c.stderr.take())
             .ok_or_else(|| anyhow!("the server's stderr was not piped"))?;
         let log = data.join("server.log");
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -406,27 +502,24 @@ impl Server {
             .name("amphora-stderr".to_owned())
             .spawn(move || copy_stderr(stderr, &log_for_copy, &ready_tx))
             .context("spawning the server's stderr copier")?;
-        let line = match ready_rx.recv_timeout(deadline) {
-            Ok(line) => line,
-            Err(why) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!(
+        let line = ready_rx
+            .recv_timeout(deadline.max(READY_BUDGET))
+            .map_err(|why| {
+                anyhow!(
                     "the server never said it was serving ({why}); its log: {}",
                     log.display()
-                );
-            }
-        };
-        let mut native = None;
+                )
+            })?;
+        let (mut native, mut metrics) = (None, None);
         for field in line.split_whitespace() {
             if let Some(addr) = field.strip_prefix("native=") {
                 native = Some(addr.parse::<SocketAddr>().context("the native address")?);
+            } else if let Some(addr) = field.strip_prefix("metrics=") {
+                metrics = Some(addr.parse::<SocketAddr>().context("the metrics address")?);
             }
         }
-        let Some(native) = native else {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("the server's ready line names no native listener: {line}");
+        let (Some(native), Some(metrics)) = (native, metrics) else {
+            bail!("the server's ready line names no native listener or metrics endpoint: {line}");
         };
         let mut secret =
             std::fs::read(data.join("secret")).context("reading the server's cluster secret")?;
@@ -438,14 +531,11 @@ impl Server {
             bin: bin.to_path_buf(),
             data: data.to_path_buf(),
             native,
+            metrics,
             local,
             keys: Keys::plain(secret),
             deadline,
         })
-    }
-
-    pub fn pid(&self) -> u32 {
-        self.child.id()
     }
 
     pub fn connect(&self, transport: Transport) -> anyhow::Result<Client> {
@@ -459,41 +549,35 @@ impl Server {
         }
     }
 
-    /// The server's resident set, as `ps` reads it (in KiB on macOS and Linux).
+    /// The server's resident set in bytes as it reports it, `amphora_daemon_memory_resident_bytes`
+    /// (metrics_http.rs), from one `GET /metrics`: an answer of at most the API's result bound,
+    /// each step within the server's request deadline.
     pub fn rss_bytes(&self) -> anyhow::Result<u64> {
-        if cfg!(windows) {
-            bail!("reading the server's resident set needs ps, which Windows lacks");
-        }
-        let out = Command::new("ps")
-            .args(["-o", "rss=", "-p"])
-            .arg(self.pid().to_string())
-            .output()
-            .context("running ps")?;
-        ensure!(out.status.success(), "ps -o rss= failed: {}", out.status);
-        let kib: u64 = String::from_utf8(out.stdout)
-            .context("ps output")?
-            .trim()
-            .parse()
-            .context("ps rss")?;
-        kib.checked_mul(1024)
-            .ok_or_else(|| anyhow!("an RSS past u64 bytes"))
+        let mut stream = TcpStream::connect_timeout(&self.metrics, self.deadline)
+            .context("connecting to the server's metrics endpoint")?;
+        stream.set_read_timeout(Some(self.deadline))?;
+        stream.set_write_timeout(Some(self.deadline))?;
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        let mut answer = Vec::new();
+        stream
+            .take(u64::try_from(amphora_api::RESULT_MAX)?.saturating_add(1))
+            .read_to_end(&mut answer)
+            .context("reading the server's metrics")?;
+        ensure!(
+            answer.len() <= amphora_api::RESULT_MAX,
+            "a metrics answer past {} bytes",
+            amphora_api::RESULT_MAX
+        );
+        let answer = String::from_utf8(answer).context("the server's metrics")?;
+        gauge(ok_body(&answer)?, "amphora_daemon_memory_resident_bytes")
     }
 
     /// Kills the server without warning (`SIGKILL` on Unix), waits for it to end, and starts it
     /// again on the same files: what was acknowledged before the kill must still be there.
     pub fn kill_and_restart(mut self) -> anyhow::Result<Self> {
-        self.child.kill().context("killing the server")?;
-        self.child.wait().context("waiting for the killed server")?;
-        let (bin, data) = (self.bin.clone(), self.data.clone());
-        drop(self);
-        Self::start(&bin, &data)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill()?;
+        Self::start(&self.bin, &self.data)
     }
 }
 
@@ -630,13 +714,121 @@ fn integer(table: &Table, row: usize, column: usize) -> anyhow::Result<i64> {
     }
 }
 
-fn balances(client: &mut Client, sql: &str) -> anyhow::Result<BTreeMap<i64, i64>> {
-    let table = client.read(statement(sql, Vec::new()))?;
-    let mut out = BTreeMap::new();
-    for row in 0..table.rows.len() {
-        out.insert(integer(&table, row, 0)?, integer(&table, row, 1)?);
+/// The most rows of `columns` named columns, each row holding `payload` bytes of text and blobs,
+/// that one read's answer holds within the API's result bound as the server counts an answer
+/// (`Table::answer_bytes`, serve.rs): the table and its column names once, then for each row its
+/// values twice inline (the row's slots and each value's own size), its payload, and its slot in
+/// the answer's list of rows, which `Vec`'s doubling may leave at twice the rows it holds.
+pub fn rows_per_answer(columns: &[&str], payload: usize) -> anyhow::Result<i64> {
+    let table = Table {
+        columns: columns.iter().map(|name| (*name).to_owned()).collect(),
+        rows: Vec::new(),
+        affected: 0,
+        last_insert_rowid: 0,
+    };
+    let per_row = std::mem::size_of::<Value>()
+        .checked_mul(columns.len())
+        .and_then(|values| values.checked_mul(2))
+        .and_then(|values| values.checked_add(payload))
+        .and_then(|row| row.checked_add(std::mem::size_of::<Vec<Value>>().checked_mul(2)?))
+        .ok_or_else(|| anyhow!("a row's answer bytes past usize"))?;
+    let room = amphora_api::RESULT_MAX
+        .checked_sub(table.answer_bytes())
+        .ok_or_else(|| anyhow!("column names past the result bound"))?;
+    let rows = room.checked_div(per_row).unwrap_or(0);
+    ensure!(
+        rows >= 1,
+        "a row of {payload} payload bytes passes the result bound"
+    );
+    i64::try_from(rows).context("rows an answer")
+}
+
+/// Reads `sql`'s rows a page of `page` at a time, in order of an integer key in column 0: `sql`
+/// takes the last key read as `?1` and the page's size as `?2`, and is written
+/// `... WHERE key > ?1 ... ORDER BY key LIMIT ?2`. `each` sees every row once. At most `rows_max`
+/// rows are read, a key that doesn't rise is refused, and the rows read are counted.
+pub fn keyset(
+    client: &mut Client,
+    sql: &str,
+    page: i64,
+    rows_max: i64,
+    mut each: impl FnMut(&Table, usize) -> anyhow::Result<()>,
+) -> anyhow::Result<i64> {
+    ensure!(page >= 1, "a page holds at least one row, got {page}");
+    let pages = rows_max
+        .checked_div(page)
+        .and_then(|p| p.checked_add(1))
+        .ok_or_else(|| anyhow!("page count past i64"))?;
+    let mut after = i64::MIN;
+    let mut seen = 0i64;
+    for _ in 0..pages {
+        let table = client.read(statement(
+            sql,
+            vec![Value::Integer(after), Value::Integer(page)],
+        ))?;
+        for row in 0..table.rows.len() {
+            let key = integer(&table, row, 0)?;
+            ensure!(
+                seen == 0 || key > after,
+                "key {key} after {after}: the keys must rise"
+            );
+            each(&table, row)?;
+            after = key;
+            seen = seen
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("rows past i64"))?;
+        }
+        if i64::try_from(table.rows.len()).is_ok_and(|n| n < page) {
+            return Ok(seen);
+        }
     }
+    bail!("{sql}: more than {rows_max} rows")
+}
+
+/// Each id's balance where it isn't 0, a page an answer, of a table of at most `rows_max` rows.
+fn balances(
+    client: &mut Client,
+    sql: &str,
+    columns: &[&str],
+    rows_max: i64,
+) -> anyhow::Result<BTreeMap<i64, i64>> {
+    let mut out = BTreeMap::new();
+    keyset(
+        client,
+        sql,
+        rows_per_answer(columns, 0)?,
+        rows_max,
+        |table, row| {
+            out.insert(integer(table, row, 0)?, integer(table, row, 1)?);
+            Ok(())
+        },
+    )?;
     Ok(out)
+}
+
+/// `table`'s rows, checked against the `expected` the scale loaded.
+fn count_rows(
+    client: &mut Client,
+    table: &'static str,
+    expected: i64,
+    out: &mut Vec<Mismatch>,
+) -> anyhow::Result<i64> {
+    let found = integer(
+        &client.read(statement(
+            &format!("SELECT COUNT(*) FROM {table}"),
+            Vec::new(),
+        ))?,
+        0,
+        0,
+    )?;
+    if found != expected {
+        out.push(Mismatch::Rows {
+            table,
+            expected,
+            found,
+        });
+    }
+    Ok(found)
 }
 
 fn compare(
@@ -662,13 +854,17 @@ fn compare(
     }
 }
 
-/// Every way the database disagrees with `ledger`; empty when every acknowledged write is there
-/// and nothing else moved a balance.
-pub fn verify(client: &mut Client, ledger: &Ledger) -> anyhow::Result<Vec<Mismatch>> {
+/// Every way the database disagrees with `ledger` and with `scale`'s rows; empty when every
+/// acknowledged write is there, nothing else moved a balance, and every loaded row is there.
+pub fn verify(client: &mut Client, ledger: &Ledger, scale: Scale) -> anyhow::Result<Vec<Mismatch>> {
     let mut out = Vec::new();
+    let rows = count_rows(client, "pgbench_accounts", scale.accounts, &mut out)?;
     let accounts = balances(
         client,
-        "SELECT aid, abalance FROM pgbench_accounts WHERE abalance <> 0 ORDER BY aid",
+        "SELECT aid, abalance FROM pgbench_accounts WHERE aid > ?1 AND abalance <> 0 \
+         ORDER BY aid LIMIT ?2",
+        &["aid", "abalance"],
+        rows,
     )?;
     compare(
         &ledger.accounts,
@@ -680,9 +876,13 @@ pub fn verify(client: &mut Client, ledger: &Ledger) -> anyhow::Result<Vec<Mismat
         },
         &mut out,
     );
+    let rows = count_rows(client, "pgbench_tellers", scale.tellers, &mut out)?;
     let tellers = balances(
         client,
-        "SELECT tid, tbalance FROM pgbench_tellers WHERE tbalance <> 0 ORDER BY tid",
+        "SELECT tid, tbalance FROM pgbench_tellers WHERE tid > ?1 AND tbalance <> 0 \
+         ORDER BY tid LIMIT ?2",
+        &["tid", "tbalance"],
+        rows,
     )?;
     compare(
         &ledger.tellers,
@@ -694,9 +894,13 @@ pub fn verify(client: &mut Client, ledger: &Ledger) -> anyhow::Result<Vec<Mismat
         },
         &mut out,
     );
+    let rows = count_rows(client, "pgbench_branches", scale.branches, &mut out)?;
     let branches = balances(
         client,
-        "SELECT bid, bbalance FROM pgbench_branches WHERE bbalance <> 0 ORDER BY bid",
+        "SELECT bid, bbalance FROM pgbench_branches WHERE bid > ?1 AND bbalance <> 0 \
+         ORDER BY bid LIMIT ?2",
+        &["bid", "bbalance"],
+        rows,
     )?;
     compare(
         &ledger.branches,
@@ -889,8 +1093,7 @@ fn operate(
 
 /// One client's operations until `spec.stop`.
 fn client_loop(mut client: Client, spec: RunSpec, index: usize) -> ClientOutcome {
-    let index = u64::try_from(index).unwrap_or(u64::MAX);
-    let mut rng = SplitMix64::new(spec.seed ^ index.wrapping_mul(0xA24B_AED4_963E_E407));
+    let mut rng = SplitMix64::new(SplitMix64::seed_of(spec.seed, index));
     let mut out = ClientOutcome::new();
     let began = Instant::now();
     let end = match spec.stop {
@@ -1115,9 +1318,15 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
     let stop = match (flags.get("--duration-s"), flags.get("--ops")) {
         (Some(secs), None) => {
             let secs: f64 = secs.parse().context("--duration-s")?;
-            Stop::For(Duration::try_from_secs_f64(secs).context("--duration-s")?)
+            let span = Duration::try_from_secs_f64(secs).context("--duration-s")?;
+            ensure!(!span.is_zero(), "--duration-s is above 0, got {secs}");
+            Stop::For(span)
         }
-        (None, Some(ops)) => Stop::Ops(ops.parse().context("--ops")?),
+        (None, Some(ops)) => {
+            let ops: u64 = ops.parse().context("--ops")?;
+            ensure!(ops >= 1, "--ops is at least 1, got {ops}");
+            Stop::Ops(ops)
+        }
         _ => bail!("give exactly one of --duration-s and --ops"),
     };
     let clients = list(
@@ -1185,6 +1394,23 @@ fn stop_text(stop: Stop) -> String {
         Stop::For(span) => format!("{}s", span.as_secs_f64()),
         Stop::Ops(n) => format!("{n} ops/client"),
     }
+}
+
+/// `text` as a JSON string (RFC 8259 section 7): quoted, with `"` and `\` escaped, and every
+/// control character U+0000 to U+001F as `\uXXXX`.
+pub fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().saturating_add(2));
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn run_json(r: &RunResult) -> String {
@@ -1290,10 +1516,7 @@ pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
                         clients,
                         stop: config.stop,
                         scale: config.scale,
-                        seed: config.seed
-                            ^ u64::try_from(runs.len())
-                                .unwrap_or(u64::MAX)
-                                .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                        seed: SplitMix64::seed_of(config.seed, runs.len()),
                     },
                 )?;
                 ledger.merge(&result.ledger)?;
@@ -1302,10 +1525,10 @@ pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
             }
         }
     }
-    let live = verify(&mut server.connect(admin_transport)?, &ledger)?;
+    let live = verify(&mut server.connect(admin_transport)?, &ledger, config.scale)?;
     writeln!(jsonl, "{}", verify_json("live", &ledger, &live))?;
     let server = server.kill_and_restart()?;
-    let after_restart = verify(&mut server.connect(admin_transport)?, &ledger)?;
+    let after_restart = verify(&mut server.connect(admin_transport)?, &ledger, config.scale)?;
     writeln!(
         jsonl,
         "{}",
