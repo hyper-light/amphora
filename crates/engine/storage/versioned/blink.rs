@@ -1712,15 +1712,16 @@ impl Tree {
 
     /// Lock-free seqlock-coupled cell lookup for both unversioned and versioned cells (0 `RwLock`
     /// latches, 0 4 KiB leaf copies on the hot path). For versioned or absent cells, runs `f`
-    /// optimistically (`optimistic == true`) and re-validates `pool.version(leaf) == ver` before
-    /// returning; if the leaf mutated concurrently or `f` returns `Ok(None)`, falls back cleanly
-    /// to the leaf's shared latch (`optimistic == false`).
+    /// optimistically (`optimistic == true`); `f` returns `Ok(Some((res, needs_revalidate)))` and
+    /// skips the post-callback `pool.version(leaf)` lookup when `!needs_revalidate` (e.g.
+    /// unversioned cell or proven-clean zero-head tree), falling back cleanly to the leaf's shared
+    /// latch (`optimistic == false`) if the leaf mutated concurrently or `f` returns `Ok(None)`.
     pub fn read_cell<R>(
         &self,
         pool: &Pool,
         d: &mut Descender,
         key: &[u8],
-        mut f: impl FnMut(Option<Cell<'_>>, bool) -> Result<Option<R>>,
+        mut f: impl FnMut(Option<Cell<'_>>, bool) -> Result<Option<(R, bool)>>,
     ) -> Result<R> {
         let byte_order = self.is_byte_order();
         let target_u64 = if byte_order {
@@ -1757,8 +1758,8 @@ impl Tree {
                         continue;
                     }
                     LeafProbe::Absent => {
-                        if let Some(res) = f(None, true)? {
-                            if pool.version(leaf)? == ver {
+                        if let Some((res, needs_revalidate)) = f(None, true)? {
+                            if !needs_revalidate || pool.version(leaf)? == ver {
                                 return Ok(res);
                             }
                         }
@@ -1767,8 +1768,9 @@ impl Tree {
                         let value = val_buf.get(..val_len).ok_or_else(|| {
                             LimboError::Corrupt("versioned page: cell value past scratch".into())
                         })?;
-                        if let Some(res) = f(Some(Cell { flags, value }), true)? {
-                            if !flags.versioned || pool.version(leaf)? == ver {
+                        if let Some((res, needs_revalidate)) = f(Some(Cell { flags, value }), true)?
+                        {
+                            if !flags.versioned || !needs_revalidate || pool.version(leaf)? == ver {
                                 return Ok(res);
                             }
                         }
@@ -1787,7 +1789,7 @@ impl Tree {
                 }),
                 Err(_) => None,
             };
-            return f(cell, false)?.ok_or_else(|| {
+            return f(cell, false)?.map(|(res, _)| res).ok_or_else(|| {
                 LimboError::InternalError(
                     "versioned storage: latched cell callback requested retry".into(),
                 )

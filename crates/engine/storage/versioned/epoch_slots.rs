@@ -54,6 +54,44 @@ fn publish_stable(pin: &AtomicU64, visible: &AtomicU64, first: u64) -> Option<u6
     }
 }
 
+/// Wait-free 1-pass snapshot publisher under high commit rates: when `visible` advances during the
+/// Dekker fence and no Steam compaction (`steam_epoch`) overlapped, publishing `ts1` once is
+/// already sound for every `gc_snapshot` watermark (scans before the first fence saw `vis <= ts1`,
+/// scans after saw `pin >= ts0 <= ts1`, and future Steam compactions see `pin == ts1`). Falls back
+/// to [`publish_stable`] whenever a Steam compaction overlaps.
+#[inline]
+fn publish_snapshot(
+    pin: &AtomicU64,
+    visible: &AtomicU64,
+    steam_epoch: &AtomicU64,
+    first: u64,
+) -> Option<u64> {
+    let ep0 = steam_epoch.load(Ordering::Acquire);
+    pin.store(first, Ordering::Release);
+    atomic::fence(Ordering::SeqCst);
+    let ts1 = visible.load(Ordering::Acquire);
+    if ts1 == TS_UNPINNED {
+        return None;
+    }
+    if ts1 == first {
+        return Some(first);
+    }
+    pin.store(ts1, Ordering::Release);
+    atomic::fence(Ordering::SeqCst);
+    let ep1 = steam_epoch.load(Ordering::Acquire);
+    if (ep0 & 1) == 0 && ep1 == ep0 {
+        return Some(ts1);
+    }
+    publish_stable(pin, visible, ts1)
+}
+
+/// Power-of-two cache-line shard count derived from host hardware parallelism.
+fn worker_shard_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .next_power_of_two()
+}
+
 /// Sentinel stored in [`WorkerSlot`] timestamp fields when no snapshot is pinned.
 /// Valid snapshot timestamps lie strictly in `0..TS_UNPINNED`.
 pub const TS_UNPINNED: u64 = u64::MAX;
@@ -264,13 +302,29 @@ pub struct GcWatermark {
 /// Uses power-of-two doubling segments (`buckets`) so [`WorkerTable::new`] keeps a single fixed
 /// segment while [`WorkerTable::new_segmented`] starts at hardware parallelism and grows lazily
 /// without moving existing slots or taking any lock.
+/// RAII guard marking an active Steam interval compaction window (`steam_epoch` odd while held)
+/// so concurrent snapshot pins fall back to exact [`publish_stable`] convergence only during
+/// compaction.
+pub(super) struct SteamEpochGuard<'a> {
+    epoch: &'a AtomicU64,
+}
+
+impl Drop for SteamEpochGuard<'_> {
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 pub struct WorkerTable {
     global_epoch: PaddedAtomicU64,
     acquire_hint: PaddedAtomicUsize,
-    /// Number of currently pinned transaction slots (`is_txn == true`), isolated on its own
-    /// cache line so read-only SSI `oldest_txn_ts` checks exit in O(1) when zero transactions
-    /// are open without scanning cross-core `WorkerSlot` lines.
-    open_txn_count: PaddedAtomicUsize,
+    /// Cache-line-sharded count of currently pinned transaction slots (`is_txn == true`), indexed
+    /// by `slot_index & open_txn_mask` so concurrent `begin`/`forget` never bounce one shared line
+    /// while read-only SSI `oldest_txn_ts` checks exit in O(shards) when zero transactions are open.
+    open_txn_shards: Box<[PaddedAtomicUsize]>,
+    open_txn_mask: usize,
+    /// Monotonic odd/even Steam compaction epoch (odd while a Steam compaction is active).
+    steam_epoch: PaddedAtomicU64,
     initial_cap: usize,
     max_cap: usize,
     bucket_count: usize,
@@ -318,11 +372,19 @@ impl WorkerTable {
         if let Some(cell) = buckets.first() {
             let _ = cell.set(first.into_boxed_slice());
         }
+        let shards = worker_shard_count();
+        let mut open_txn_shards = Vec::new();
+        open_txn_shards
+            .try_reserve_exact(shards)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        open_txn_shards.resize_with(shards, || PaddedAtomicUsize(AtomicUsize::new(0)));
 
         Ok(Self {
             global_epoch: PaddedAtomicU64(AtomicU64::new(1)),
             acquire_hint: PaddedAtomicUsize(AtomicUsize::new(0)),
-            open_txn_count: PaddedAtomicUsize(AtomicUsize::new(0)),
+            open_txn_shards: open_txn_shards.into_boxed_slice(),
+            open_txn_mask: shards.saturating_sub(1),
+            steam_epoch: PaddedAtomicU64(AtomicU64::new(0)),
             initial_cap,
             max_cap,
             bucket_count,
@@ -352,16 +414,35 @@ impl WorkerTable {
         if let Some(cell) = buckets.first() {
             let _ = cell.set(first.into_boxed_slice());
         }
+        let shards = worker_shard_count();
+        let open_txn_shards: Box<[PaddedAtomicUsize]> = (0..shards)
+            .map(|_| PaddedAtomicUsize(AtomicUsize::new(0)))
+            .collect();
         Self {
             global_epoch: PaddedAtomicU64(AtomicU64::new(1)),
             acquire_hint: PaddedAtomicUsize(AtomicUsize::new(0)),
-            open_txn_count: PaddedAtomicUsize(AtomicUsize::new(0)),
+            open_txn_shards,
+            open_txn_mask: shards.saturating_sub(1),
+            steam_epoch: PaddedAtomicU64(AtomicU64::new(0)),
             initial_cap,
             max_cap: effective_max,
             bucket_count,
             allocated_cap: AtomicUsize::new(initial_cap),
             buckets,
         }
+    }
+
+    /// Enters a Steam compaction window (bumping `steam_epoch` odd until the guard drops).
+    pub(super) fn enter_steam_window(&self) -> SteamEpochGuard<'_> {
+        self.steam_epoch.0.fetch_add(1, Ordering::SeqCst);
+        SteamEpochGuard {
+            epoch: &self.steam_epoch.0,
+        }
+    }
+
+    #[inline]
+    fn open_txn_shard(&self, slot_index: usize) -> Option<&PaddedAtomicUsize> {
+        self.open_txn_shards.get(slot_index & self.open_txn_mask)
     }
 
     /// Configured maximum number of concurrent [`WorkerLease`]s.
@@ -605,7 +686,7 @@ impl WorkerTable {
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         }
-        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
+        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam_epoch.0, v0) else {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
@@ -653,7 +734,19 @@ impl WorkerTable {
     /// Pins a lock-free transaction snapshot against `visible`, returning `(slot_index, start)`.
     /// Caller MUST eventually release `slot_index` via [`WorkerTable::release_txn_slot`].
     pub fn pin_txn_snapshot(&self, visible: &AtomicU64) -> Result<(usize, u64)> {
-        let slot_index = self.acquire_slot_index()?;
+        thread_local! {
+            static LOCAL_TXN_HINT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+        }
+        let hint = LOCAL_TXN_HINT.with(|c| {
+            let v = c.get();
+            if v == usize::MAX {
+                None
+            } else {
+                Some(v)
+            }
+        });
+        let slot_index = self.acquire_slot_index_hinted(hint)?;
+        LOCAL_TXN_HINT.with(|c| c.set(slot_index));
         let Some(slot) = self.slot(slot_index) else {
             return Err(LimboError::InternalError(
                 "epoch_slots: missing acquired txn snapshot slot".into(),
@@ -662,19 +755,25 @@ impl WorkerTable {
         slot.read_closable.store(TS_UNPINNED, Ordering::Release);
         slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
         slot.is_txn.store(true, Ordering::Release);
-        self.open_txn_count.0.fetch_add(1, Ordering::SeqCst);
+        if let Some(shard) = self.open_txn_shard(slot_index) {
+            shard.0.fetch_add(1, Ordering::SeqCst);
+        }
         let v0 = visible.load(Ordering::Acquire);
         if v0 == TS_UNPINNED {
             if slot.is_txn.swap(false, Ordering::AcqRel) {
-                self.open_txn_count.0.fetch_sub(1, Ordering::Release);
+                if let Some(shard) = self.open_txn_shard(slot_index) {
+                    shard.0.fetch_sub(1, Ordering::Release);
+                }
             }
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         }
-        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
+        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam_epoch.0, v0) else {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             if slot.is_txn.swap(false, Ordering::AcqRel) {
-                self.open_txn_count.0.fetch_sub(1, Ordering::Release);
+                if let Some(shard) = self.open_txn_shard(slot_index) {
+                    shard.0.fetch_sub(1, Ordering::Release);
+                }
             }
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
@@ -693,7 +792,7 @@ impl WorkerTable {
         if v0 == TS_UNPINNED {
             return Err(LimboError::IntegerOverflow);
         }
-        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
+        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam_epoch.0, v0) else {
             slot.snap_ts.store(prev, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         };
@@ -721,7 +820,7 @@ impl WorkerTable {
             slot.epq_snap_ts.store(cur_snap, Ordering::Release);
             atomic::fence(Ordering::SeqCst);
         }
-        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
+        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam_epoch.0, v0) else {
             slot.snap_ts.store(cur_snap, Ordering::Release);
             if !has_epq {
                 slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
@@ -742,7 +841,9 @@ impl WorkerTable {
             slot.writing_gen.store(0, Ordering::Release);
             slot.in_use.store(false, Ordering::Release);
             if was_txn {
-                self.open_txn_count.0.fetch_sub(1, Ordering::Release);
+                if let Some(shard) = self.open_txn_shard(slot_index) {
+                    shard.0.fetch_sub(1, Ordering::Release);
+                }
             }
         }
     }
@@ -823,7 +924,11 @@ impl WorkerTable {
     #[must_use]
     pub fn oldest_txn_ts(&self, visible: &AtomicU64) -> u64 {
         let vis = visible.load(Ordering::Acquire);
-        if self.open_txn_count.0.load(Ordering::SeqCst) == 0 {
+        if self
+            .open_txn_shards
+            .iter()
+            .all(|s| s.0.load(Ordering::SeqCst) == 0)
+        {
             return vis;
         }
         asymmetric_gc_barrier();
@@ -854,6 +959,7 @@ impl WorkerTable {
     /// `visible` commit timestamp sampled before the GC barrier (Steam version pruning).
     #[must_use]
     pub fn open_starts(&self, visible: &AtomicU64) -> (Vec<u64>, u64) {
+        self.steam_epoch.0.fetch_add(2, Ordering::SeqCst);
         let vis = visible.load(Ordering::Acquire);
         asymmetric_gc_barrier();
 
@@ -1906,6 +2012,45 @@ impl TxnStatusTable {
         self.finalize_as(txn_id, ts | STATUS_PENDING_BIT, Release::Later)
     }
 
+    /// Fast-path [`TxnStatusTable::commit_pending`] for a transaction currently known to be open
+    /// (holding `slab.open_count >= 1` from [`TxnStatusTable::begin`]), avoiding the redundant
+    /// `SeqCst` slab pin/unpin pair inside the parallel commit window.
+    #[inline]
+    pub(super) fn commit_pending_open(&self, txn_id: u64, ts: u64) -> Result<()> {
+        check_commit_ts(ts)?;
+        let (slab_id, ring_idx, offset) = self.locate(txn_id).ok_or(LimboError::IntegerOverflow)?;
+        let slab = self
+            .slabs
+            .get(ring_idx)
+            .ok_or_else(|| LimboError::InternalError("epoch_slots: missing status slab".into()))?;
+        if slab.slab_id.load(Ordering::Acquire) != slab_id {
+            return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+        }
+        let Some(entries) = slab.entries.get() else {
+            return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+        };
+        let cell = entries
+            .get(offset)
+            .ok_or_else(|| LimboError::InternalError("epoch_slots: missing slab entry".into()))?;
+        match cell.compare_exchange(
+            STATUS_OPEN,
+            ts | STATUS_PENDING_BIT,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // While this transaction holds its `begin` open_count (released only by
+                // `release_committed`), `slab` cannot retire or recycle.
+                slab.finalized_count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            Err(STATUS_EMPTY) => Err(LimboError::NoSuchTransactionID(txn_id.to_string())),
+            Err(_) => Err(LimboError::Conflict(format!(
+                "transaction {txn_id} is already finalized"
+            ))),
+        }
+    }
+
     fn pin_active_slab<'a>(slab: &'a StatusSlab, slab_id: u64, txn_id: u64) -> Result<SlabPin<'a>> {
         loop {
             if slab.slab_id.load(Ordering::Acquire) != slab_id {
@@ -1982,6 +2127,32 @@ impl TxnStatusTable {
     /// Atomically transitions `txn_id` from `Open` to `Aborted`.
     pub fn abort(&self, txn_id: u64) -> Result<()> {
         self.finalize(txn_id, STATUS_ABORTED)
+    }
+
+    /// Accounts for never-begun transaction IDs `[start_id, end_id)` within one already-activated
+    /// slab when a connection drops its leased ID block early, allowing the slab to retire cleanly
+    /// once all begun transactions finish.
+    pub(super) fn abandon_unused(&self, start_id: u64, end_id: u64) {
+        if start_id >= end_id {
+            return;
+        }
+        let Some((slab_id, ring_idx, _)) = self.locate(start_id) else {
+            return;
+        };
+        let Some(slab) = self.slabs.get(ring_idx) else {
+            return;
+        };
+        let Ok(pin) = Self::pin_active_slab(slab, slab_id, start_id) else {
+            return;
+        };
+        let count = usize::try_from(end_id.saturating_sub(start_id)).unwrap_or(0);
+        let max_len = self.slab_len;
+        let _ = slab
+            .finalized_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(count).min(max_len))
+            });
+        drop(pin);
     }
 
     fn finalize(&self, txn_id: u64, target_word: u64) -> Result<()> {

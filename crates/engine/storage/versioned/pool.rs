@@ -391,6 +391,9 @@ pub struct Pool {
     /// sweeps when hot clean inner pages coexist with tens of thousands of dirty frames. Reset
     /// when [`Pool::settle`] cleans checkpointed pages.
     reusable_skip: AtomicUsize,
+    /// True once any slab frame has been detached/recycled via `finish_detach`; while false, fresh
+    /// `take_unused` frames come straight from OS-zeroed mmap memory and skip 4 KiB `fill_zero`.
+    slab_recycled: AtomicBool,
     hand: AtomicUsize,
     /// The highest version any evicted frame reached: a page read in starts past it, so no copy a
     /// reader kept from an earlier stay of the page matches its frame's version.
@@ -976,6 +979,7 @@ impl Pool {
             swept: AtomicU64::new(0),
             reusable_sweeping: AtomicBool::new(false),
             reusable_skip: AtomicUsize::new(0),
+            slab_recycled: AtomicBool::new(false),
             hand: AtomicUsize::new(0),
             evicted_version: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -1396,6 +1400,7 @@ impl Pool {
 
     /// Returns a detached slab frame to user-space recycling and refunds its charge to `source`.
     fn finish_detach(&self, fid: FrameId) {
+        self.slab_recycled.store(true, Ordering::Release);
         self.slab.release(fid);
         if let Some(source) = &self.source {
             let _ = self
@@ -1779,16 +1784,24 @@ impl Pool {
     /// and read-ahead is on ([`Pool::read_run`]).
     fn bring(&self, page: u64, slot: &Slot, zero: bool) -> Result<()> {
         let held = self.stripe_of(page)?;
-        let _loading = self
-            .loading
-            .get(held)
-            .ok_or(LimboError::IntegerOverflow)?
-            .lock();
+        // Brand-new page numbers from `Pool::allocate` are not published to any tree before
+        // `bring(..., true)` returns, so they cannot race with another loader on `loading[held]`.
+        let _loading = if zero {
+            None
+        } else {
+            Some(
+                self.loading
+                    .get(held)
+                    .ok_or(LimboError::IntegerOverflow)?
+                    .lock(),
+            )
+        };
         if slot.frame().is_some() {
             return Ok(());
         }
         let ((i, g), already_unlinked) = self.victim(!zero && self.reused(slot))?;
         let fr = self.frame(i)?;
+        let was_resident = fr.tag.load(Ordering::Acquire) != 0;
         if let Err(err) = self.evict(i, fr, &g, already_unlinked) {
             if already_unlinked {
                 self.restore_eviction_if_resident(i, fr)?;
@@ -1798,7 +1811,8 @@ impl Pool {
         if zero {
             fr.dirty.store(true, Ordering::Release);
             record_dirty_epoch(&self.dirty_epoch, self.epoch.load(Ordering::Acquire));
-            return self.install_bytes(page, slot, (i, fr, g), None, true);
+            let needs_zero = was_resident || self.slab_recycled.load(Ordering::Acquire);
+            return self.install_bytes(page, slot, (i, fr, g), None, true, needs_zero);
         }
         if self.sequential(page) {
             return self.read_run(page, slot, held, i, g);
@@ -1820,7 +1834,7 @@ impl Pool {
         self.misses.fetch_add(1, Ordering::Relaxed);
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.longest.fetch_max(1, Ordering::Relaxed);
-        self.install_bytes(page, slot, (i, fr, g), Some(&buf), true)
+        self.install_bytes(page, slot, (i, fr, g), Some(&buf), true, false)
     }
 
     /// Writes `fr`'s dirty page to `File::Spill` under its exclusive latch (`held`) and marks it
@@ -1930,6 +1944,7 @@ impl Pool {
         target: (usize, &Frame, RwLockWriteGuard<'_, Option<FrameId>>),
         bytes: Option<&[u8; PAGE_SIZE]>,
         referenced: bool,
+        needs_zero: bool,
     ) -> Result<()> {
         let (i, fr, g) = target;
         let Some(fid) = *g else {
@@ -1957,7 +1972,8 @@ impl Pool {
         })?;
         match bytes {
             Some(buf) => wl.write_bytes(buf),
-            None => wl.fill_zero(),
+            None if needs_zero => wl.fill_zero(),
+            None => {}
         }
         wl.advance_to_even(target_seq);
         wl.retag_page(Some(pid));
@@ -2139,7 +2155,7 @@ impl Pool {
             let _ = self
                 .reusable_skip
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-            if let Err(err) = self.install_bytes(q, s, (j, fj, gj), Some(chunk), k == 0) {
+            if let Err(err) = self.install_bytes(q, s, (j, fj, gj), Some(chunk), k == 0, false) {
                 if k == 0 {
                     first_err = Some(err);
                 }

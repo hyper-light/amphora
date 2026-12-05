@@ -669,14 +669,15 @@ impl Lz4ScratchInner {
     }
 
     /// Lock-free, allocation-free stack-buffer LZ4 probe for small single-row redo payloads
-    /// (`raw.len() <= 256`): emits bit-for-bit identical `FLAG_LZ4` / `FLAG_RAW` frames without
-    /// acquiring `self.cached` or touching the global credit budget.
+    /// (`raw.len() <= 256`): skips LZ4 below one hardware cache line (where zeroing LZ4's 8 KiB
+    /// hash table dominates) and emits bit-for-bit identical `FLAG_LZ4` / `FLAG_RAW` frames
+    /// without acquiring `self.cached` or touching the global credit budget.
     fn prepare_frame_fast_inline(
         raw: &[u8],
         op_count: u32,
     ) -> Result<(PreparedFrame, FastRedoPayload)> {
-        const LZ4_MIN_COMPRESSIBLE_BYTES: usize = 13;
-        if raw.len() < LZ4_MIN_COMPRESSIBLE_BYTES || op_count == 0 {
+        let min_lz4_bytes = core::mem::size_of::<super::version::CachePadded<u8>>();
+        if raw.len() < min_lz4_bytes || op_count == 0 {
             return Ok((
                 PreparedFrame::prepare_raw(raw, op_count)?,
                 FastRedoPayload::Raw,

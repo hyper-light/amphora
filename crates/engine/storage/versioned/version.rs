@@ -132,19 +132,55 @@ fn contract_emptied<T>(v: &mut Vec<T>, ewma_len: u64) {
 /// Ids at or above this name a transaction; below it, a commit timestamp.
 const TX: u64 = 1 << 63;
 
-/// Minimum shard count of a tree's head map; scaled by host hardware concurrency via
-/// [`head_shard_count`] so multi-core writers avoid `RwLock` shard convoys (`no-shared-writes`).
+/// Minimum shard count of a tree's head map; scaled by host L1D cache and core count via
+/// [`head_shard_count`] so random point reads stay L1D-resident while writers stay isolated
+/// (`no-shared-writes`, `no-picked-constants`).
 const SHARDS: usize = 64;
 
-/// Power-of-two head-shard count derived from the host's runtime core count (`64× cores`, rounded
-/// up to a power of two, at least [`SHARDS`]) so concurrent multi-core writers have `<10%`
-/// birthday shard-collision probability.
+/// Power-of-two head-shard count derived from host L1D cache size and core count: fits the entire
+/// cache-line-padded [`HeadShard`] directory inside a quarter of L1D cache (`l1d / (4 * 128B)` =
+/// 128 shards = 16 KiB on 64 KiB L1D) so 75% of L1D remains hot for B-link leaves on point reads.
 #[inline]
 fn head_shard_count() -> usize {
+    let profile = crate::storage::MachineProfile::current().ok();
+    let cores = profile
+        .as_ref()
+        .map_or_else(budget_shard_count, |p| p.cores);
+    let l1d = profile
+        .and_then(|p| p.l1d_bytes)
+        .map_or(page::PAGE_SIZE.saturating_mul(16), NonZeroUsize::get);
+    let shard_bytes = size_of::<HeadShard>().max(1);
+    let max_in_quarter_l1d = l1d
+        .checked_div(4)
+        .and_then(|q| q.checked_div(shard_bytes))
+        .unwrap_or(SHARDS)
+        .max(SHARDS);
+    // Largest power of two `<= max_in_quarter_l1d`.
+    let l1d_pow2 = if max_in_quarter_l1d.is_power_of_two() {
+        max_in_quarter_l1d
+    } else {
+        max_in_quarter_l1d
+            .next_power_of_two()
+            .checked_div(2)
+            .unwrap_or(SHARDS)
+            .max(SHARDS)
+    };
+    let by_cores = cores.saturating_mul(8).next_power_of_two().max(SHARDS);
+    by_cores.min(l1d_pow2)
+}
+
+/// Power-of-two transaction status ring slab count derived from host concurrency (`8× cores`,
+/// minimum [`STATUS_MAX_SLABS`]) so each active writer thread owns a dedicated L1-local status
+/// slab without bouncing shared `open_count` lines (`no-shared-writes`, `no-picked-constants`).
+#[inline]
+fn status_max_slabs() -> usize {
     let cores = crate::storage::MachineProfile::current()
         .ok()
         .map_or_else(budget_shard_count, |p| p.cores);
-    cores.saturating_mul(64).next_power_of_two().max(SHARDS)
+    cores
+        .saturating_mul(8)
+        .next_power_of_two()
+        .max(STATUS_MAX_SLABS)
 }
 
 /// A commit timestamp.
@@ -233,8 +269,19 @@ pub struct Clock {
     out_first_seq: CachePadded<AtomicU64>,
     /// Highest commit timestamp whose commit recorded `out_first.is_some()`.
     max_out_first_commit_ts: CachePadded<AtomicU64>,
-    /// Held to publish a commit: the last timestamp handed out (writer-hot, isolated from readers).
-    publish: CachePadded<Mutex<Ts>>,
+    /// Cache-line-sharded publish gate (`no-shared-writes`, `AC-NS.2.1`): non-conflicting
+    /// post-FWW-empty-read commits hold their thread-local shard shared and publish in parallel;
+    /// read-validating, catalog/DDL, custom-log, checkpoint (`at_publish`), `follow`, and
+    /// `recovered` paths hold all shards exclusive.
+    publish_gate: ShardedGate,
+    /// Canonical monotonic commit timestamp allocator (shared by parallel `fetch_add` publishers
+    /// under `publish_gate.read()` and serialized batch publishers under `publish_gate.write()`).
+    next_commit_ts: CachePadded<AtomicU64>,
+    /// True once at least one commit published via the parallel lock-free path without pushing a
+    /// `Committed` record into `recent`, instructing subsequent read-bearing SSI/Precision commits
+    /// to check tree versions past their snapshot; reset under `publish_gate.write()` once
+    /// `oldest_txn >= parallel_max_ts`.
+    any_parallel: CachePadded<AtomicBool>,
     next_tx: CachePadded<AtomicU64>,
     /// Lock-free direct-indexed transaction status ring (`epoch_slots::TxnStatusTable`).
     statuses: Arc<TxnStatusTable>,
@@ -1731,8 +1778,13 @@ impl Snapshot {
 /// across transactions (`Switch` reuse path). All retained capacities stay strictly accounted in
 /// `budget` and contract adaptively via CLRS §17.4 / RFC 6298 §2.3 EWMA.
 pub struct TxnScratch {
-    budget: Arc<BudgetInner>,
-    arena: TxnArena<'static>,
+    budget: Option<Arc<BudgetInner>>,
+    snap_workers: Option<Arc<WorkerTable>>,
+    statuses: Option<Arc<TxnStatusTable>>,
+    /// Unused leased transaction ID block `[tx_next, tx_end)` within one active `StatusSlab`.
+    tx_next: u64,
+    tx_end: u64,
+    arena: Option<TxnArena<'static>>,
     lease: Option<CreditLease<'static>>,
     redo: RedoBuf,
     changed: Vec<(u64, Vec<u8>)>,
@@ -1762,7 +1814,12 @@ pub struct TxnScratch {
 }
 
 struct TxnScratchParts {
-    arena: TxnArena<'static>,
+    budget: Option<Arc<BudgetInner>>,
+    snap_workers: Option<Arc<WorkerTable>>,
+    statuses: Option<Arc<TxnStatusTable>>,
+    tx_next: u64,
+    tx_end: u64,
+    arena: Option<TxnArena<'static>>,
     lease: Option<CreditLease<'static>>,
     redo: RedoBuf,
     changed: Vec<(u64, Vec<u8>)>,
@@ -1790,8 +1847,12 @@ impl TxnScratch {
         let cb = budget.credit_budget();
         let lease = cb.acquire_lease_shared().ok();
         Self {
-            budget: Arc::clone(&budget.inner),
-            arena: TxnArena::new_shared(Arc::clone(cb)),
+            budget: Some(Arc::clone(&budget.inner)),
+            snap_workers: None,
+            statuses: None,
+            tx_next: 0,
+            tx_end: 0,
+            arena: Some(TxnArena::new_shared(Arc::clone(cb))),
             lease,
             redo: RedoBuf::new(),
             changed: Vec::new(),
@@ -1815,8 +1876,12 @@ impl TxnScratch {
     }
 
     fn into_parts(mut self) -> TxnScratchParts {
-        let cb = Arc::clone(self.budget.credit_budget());
-        let arena = std::mem::replace(&mut self.arena, TxnArena::new_shared(cb));
+        let budget = self.budget.take();
+        let snap_workers = self.snap_workers.take();
+        let statuses = self.statuses.take();
+        let tx_next = std::mem::take(&mut self.tx_next);
+        let tx_end = std::mem::take(&mut self.tx_end);
+        let arena = self.arena.take();
         let lease = self.lease.take();
         let redo = std::mem::replace(&mut self.redo, RedoBuf::new());
         let changed = std::mem::take(&mut self.changed);
@@ -1831,6 +1896,11 @@ impl TxnScratch {
         let rowid_table = self.rowid_table.take();
         let commit_waiter = self.commit_waiter.take();
         TxnScratchParts {
+            budget,
+            snap_workers,
+            statuses,
+            tx_next,
+            tx_end,
             arena,
             lease,
             redo,
@@ -1858,19 +1928,25 @@ impl TxnScratch {
     #[inline]
     #[must_use]
     pub fn arena_alloc_events(&self) -> u64 {
-        self.arena.alloc_events()
+        self.arena.as_ref().map_or(0, TxnArena::alloc_events)
     }
 
     /// Current charged capacity bytes retained by the warmed arena.
     #[inline]
     #[must_use]
     pub fn arena_charged_bytes(&self) -> u64 {
-        self.arena.charged_bytes()
+        self.arena.as_ref().map_or(0, TxnArena::charged_bytes)
     }
 }
 
 impl Drop for TxnScratch {
     fn drop(&mut self) {
+        if self.tx_next < self.tx_end {
+            if let Some(ref statuses) = self.statuses {
+                statuses.abandon_unused(self.tx_next, self.tx_end);
+            }
+            self.tx_next = self.tx_end;
+        }
         // Free pooled buffers FIRST before releasing their charges to `HierarchicalBudget`.
         let redo_bytes = std::mem::take(&mut self.redo.bytes);
         let redo_charged = std::mem::take(&mut self.redo.charged);
@@ -1884,12 +1960,14 @@ impl Drop for TxnScratch {
         let locked = std::mem::take(&mut self.locked);
         let reads = std::mem::take(&mut self.reads);
         let retained_charged = std::mem::take(&mut self.retained_charged);
+        let arena = self.arena.take();
         drop(redo_bytes);
         drop(changed);
         drop(key_pool);
         drop(trees);
         drop(locked);
         drop(reads);
+        drop(arena);
         let total = redo_charged
             .saturating_add(changed_cap_charged)
             .saturating_add(key_pool_cap_charged)
@@ -1900,8 +1978,8 @@ impl Drop for TxnScratch {
                 let _ = lease.resume();
                 lease.release(total);
                 drop(lease);
-            } else {
-                self.budget.credit_budget().give(total);
+            } else if let Some(ref budget) = self.budget {
+                budget.credit_budget().give(total);
             }
         }
     }
@@ -1925,8 +2003,12 @@ pub struct Txn {
     schema_seen: Ts,
     /// Dedicated slot index inside `Clock::snap_workers` holding this transaction's watermark.
     snap_slot: usize,
-    snap_workers: Arc<WorkerTable>,
-    statuses: Arc<TxnStatusTable>,
+    snap_workers: Option<Arc<WorkerTable>>,
+    statuses: Option<Arc<TxnStatusTable>>,
+    /// Remaining unused leased transaction IDs `[tx_next, tx_end)` within one active `StatusSlab`,
+    /// carried across [`TxnScratch`] reuse so each writer thread owns a dedicated L1-local slab.
+    tx_next: u64,
+    tx_end: u64,
     finalized: bool,
     slot_released: bool,
     /// `Some` only for the cold overflow path when all `STATUS_MAX_SLABS` slabs are pinned;
@@ -1967,8 +2049,9 @@ pub struct Txn {
     /// commit's validation.
     reads: Reads,
     /// Strong handle to the originating budget so a `Txn` outliving `Versioned::drop` keeps its
-    /// live charges accounted in `Source` and drops free buffers before refunding.
-    budget: Arc<BudgetInner>,
+    /// live charges accounted in `Source` and drops free buffers before refunding. Moved back into
+    /// [`TxnScratch`] on commit/abort without atomic refcount churn.
+    budget: Option<Arc<BudgetInner>>,
     /// Lock-free worker credit lease (`credit_lease.rs`); when `None` (>max_workers concurrent
     /// transactions), falls back directly to lock-free `HierarchicalBudget` `Source::take`/`give`.
     credit_lease: Option<CreditLease<'static>>,
@@ -2613,6 +2696,11 @@ struct PublishBatchCtx<'a> {
     batch_freed: &'a mut u64,
     batch_cat_epoch: u64,
     validated_tree: Option<u64>,
+    /// Highest commit timestamp published via the parallel lock-free path (`0` if none since last
+    /// `oldest_txn` catch-up), sampled once per exclusive batch under `publish_gate.write()`.
+    parallel_max_ts: Ts,
+    /// Scratch descender for tree-side read-set validation against parallel commits.
+    descender: &'a mut Descender,
 }
 
 /// Target sink for [`Versioned::commit_logged_inner`]: standard redo-only OLTP commits coalesce
@@ -2866,6 +2954,12 @@ struct CommitSlot {
     busy: AtomicBool,
     state: AtomicU8,
     is_inline: AtomicBool,
+    /// Non-zero lower bound of the commit timestamp currently being published in parallel on this
+    /// slot (`AC-NS.2.1` prefix fence for `Clock::visible`).
+    publishing_ts: AtomicU64,
+    /// Highest commit timestamp published through the parallel lock-free path on this slot
+    /// (read only under `Clock::publish_gate.write()` by read-bearing SSI/Precision validators).
+    last_parallel_ts: AtomicU64,
     result_ts: AtomicU64,
     lane_turn: AtomicU64,
     inline_txn_id: AtomicU64,
@@ -2887,6 +2981,8 @@ impl CommitSlot {
             busy: AtomicBool::new(false),
             state: AtomicU8::new(SLOT_IDLE),
             is_inline: AtomicBool::new(false),
+            publishing_ts: AtomicU64::new(0),
+            last_parallel_ts: AtomicU64::new(0),
             result_ts: AtomicU64::new(0),
             lane_turn: AtomicU64::new(0),
             inline_txn_id: AtomicU64::new(0),
@@ -2932,6 +3028,9 @@ impl CommitSlot {
 /// write lock, while each thread executes redo framing + stripe append in parallel off-lock.
 struct CommitCombiner {
     slots: Box<[CachePadded<CommitSlot>]>,
+    /// Upper bound (`1..=COMBINER_SLOTS`) on claimed slot indices so `advance_visible_through`
+    /// scans only active worker slots instead of all 64 cache lines.
+    max_claimed_slot: CachePadded<AtomicUsize>,
     pending_mask: CachePadded<AtomicU64>,
     combiner_active: CachePadded<AtomicBool>,
     parked_count: CachePadded<AtomicUsize>,
@@ -2950,6 +3049,7 @@ impl Default for CommitCombiner {
         }
         Self {
             slots: slots.into_boxed_slice(),
+            max_claimed_slot: CachePadded(AtomicUsize::new(0)),
             pending_mask: CachePadded(AtomicU64::new(0)),
             combiner_active: CachePadded(AtomicBool::new(false)),
             parked_count: CachePadded(AtomicUsize::new(0)),
@@ -2963,7 +3063,20 @@ impl Default for CommitCombiner {
 impl CommitCombiner {
     #[inline]
     fn try_claim_slot(&self) -> Option<usize> {
-        let start = thread_stripe_index(COMBINER_SLOTS);
+        static NEXT_COMBINER_SLOT: AtomicUsize = AtomicUsize::new(0);
+        std::thread_local! {
+            static LOCAL_COMBINER_SLOT: std::cell::Cell<Option<usize>> =
+                const { std::cell::Cell::new(None) };
+        }
+        let start = LOCAL_COMBINER_SLOT.with(|cell| {
+            if let Some(id) = cell.get() {
+                id
+            } else {
+                let id = NEXT_COMBINER_SLOT.fetch_add(1, Ordering::Relaxed) & (COMBINER_SLOTS - 1);
+                cell.set(Some(id));
+                id
+            }
+        });
         for off in 0..COMBINER_SLOTS {
             let idx = (start.wrapping_add(off)) & (COMBINER_SLOTS - 1);
             if let Some(slot) = self.slots.get(idx) {
@@ -2972,6 +3085,10 @@ impl CommitCombiner {
                     .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
+                    let need = idx.saturating_add(1);
+                    if self.max_claimed_slot.load(Ordering::Relaxed) < need {
+                        self.max_claimed_slot.fetch_max(need, Ordering::Release);
+                    }
                     return Some(idx);
                 }
             }
@@ -2980,9 +3097,30 @@ impl CommitCombiner {
     }
 
     #[inline]
+    fn active_slots(&self) -> usize {
+        self.max_claimed_slot
+            .load(Ordering::Acquire)
+            .clamp(1, self.slots.len())
+    }
+
+    #[inline]
     fn has_pending_work(&self) -> bool {
         self.pending_mask.load(Ordering::SeqCst) != 0
             || self.overflow_nonempty.load(Ordering::SeqCst)
+    }
+
+    /// Highest commit timestamp published via the parallel lock-free path across all slots
+    /// (called strictly under `Clock::publish_gate.write()`).
+    #[inline]
+    fn parallel_max_ts(&self) -> Ts {
+        let mut max_ts = 0u64;
+        for slot in &self.slots {
+            let ts = slot.last_parallel_ts.load(Ordering::Acquire);
+            if ts > max_ts {
+                max_ts = ts;
+            }
+        }
+        max_ts
     }
 }
 
@@ -3248,12 +3386,17 @@ impl Txn {
     }
 
     fn ensure_arena_and_lease(&mut self) -> Result<()> {
+        let Some(budget) = self.budget.as_ref() else {
+            return Err(LimboError::InternalError(
+                "versioned storage: transaction missing memory budget".into(),
+            ));
+        };
         if self.credit_lease.is_none() {
-            let cb = self.budget.credit_budget();
+            let cb = budget.credit_budget();
             self.credit_lease = Some(cb.acquire_lease_shared()?);
         }
         if self.arena.is_none() {
-            let cb = Arc::clone(self.budget.credit_budget());
+            let cb = Arc::clone(budget.credit_budget());
             self.arena = Some(TxnArena::new_shared(cb));
         }
         Ok(())
@@ -3358,7 +3501,11 @@ impl Txn {
     }
 
     fn check_budget(&self, budget: &Budget) -> Result<()> {
-        if Arc::ptr_eq(&self.budget, &budget.inner) {
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|b| Arc::ptr_eq(b, &budget.inner))
+        {
             Ok(())
         } else {
             Err(LimboError::InvalidArgument(
@@ -3368,7 +3515,12 @@ impl Txn {
     }
 
     fn reserve_credit(&mut self, what: &'static str, n: usize) -> Result<u64> {
-        let cb = self.budget.credit_budget();
+        let Some(budget) = self.budget.as_ref() else {
+            return Err(LimboError::InternalError(
+                "versioned storage: transaction missing memory budget".into(),
+            ));
+        };
+        let cb = budget.credit_budget();
         let mut payer = CreditPayer {
             lease: &mut self.credit_lease,
             budget: cb,
@@ -3377,12 +3529,14 @@ impl Txn {
     }
 
     fn release_credit(&mut self, bytes: u64) {
-        let cb = self.budget.credit_budget();
-        let mut payer = CreditPayer {
-            lease: &mut self.credit_lease,
-            budget: cb,
-        };
-        payer.release(bytes);
+        if let Some(budget) = self.budget.as_ref() {
+            let cb = budget.credit_budget();
+            let mut payer = CreditPayer {
+                lease: &mut self.credit_lease,
+                budget: cb,
+            };
+            payer.release(bytes);
+        }
     }
 
     /// Reserves (or pops from the recycled `key_pool`) `noted_key` and grows `self.changed`
@@ -3511,7 +3665,13 @@ impl Txn {
             }
         };
         let grow_res = {
-            let cb = self.budget.credit_budget();
+            let Some(budget) = self.budget.as_ref() else {
+                drop(noted_key);
+                return Err(LimboError::InternalError(
+                    "versioned storage: transaction missing memory budget".into(),
+                ));
+            };
+            let cb = budget.credit_budget();
             let mut payer = CreditPayer {
                 lease: &mut self.credit_lease,
                 budget: cb,
@@ -3551,19 +3711,21 @@ impl Txn {
         self.charged = self.charged.saturating_sub(key_cap);
         self.release_credit(key_cap);
         let len = self.changed.len();
-        let cb = self.budget.credit_budget();
-        let mut payer = CreditPayer {
-            lease: &mut self.credit_lease,
-            budget: cb,
-        };
-        let _ = shrink_vec_budgeted(
-            &mut self.changed,
-            len,
-            &mut self.changed_cap_charged,
-            &mut self.charged,
-            &mut payer,
-            "a transaction's changes",
-        );
+        if let Some(budget) = self.budget.as_ref() {
+            let cb = budget.credit_budget();
+            let mut payer = CreditPayer {
+                lease: &mut self.credit_lease,
+                budget: cb,
+            };
+            let _ = shrink_vec_budgeted(
+                &mut self.changed,
+                len,
+                &mut self.changed_cap_charged,
+                &mut self.charged,
+                &mut payer,
+                "a transaction's changes",
+            );
+        }
     }
 
     /// Clears and returns reusable transaction buffers into a warmed [`TxnScratch`] when
@@ -3599,7 +3761,8 @@ impl Txn {
             let read_bytes = std::mem::take(&mut self.read_bytes);
 
             // Recycle `changed` inner key buffers into `key_pool` with zero heap frees/allocs.
-            let cb = self.budget.credit_budget();
+            let budget = self.budget.take()?;
+            let cb = budget.credit_budget();
             let mut drained_changed = std::mem::take(&mut self.changed);
             for (_, mut k) in drained_changed.drain(..) {
                 let k_cap = u64::try_from(k.capacity()).unwrap_or(u64::MAX);
@@ -3800,9 +3963,16 @@ impl Txn {
                 }
             };
 
-            let mut lease = lease_slot?;
+            let Some(mut lease) = lease_slot else {
+                self.budget = Some(budget);
+                return None;
+            };
             lease.park();
 
+            let snap_workers = self.snap_workers.take();
+            let statuses = self.statuses.take();
+            let tx_next = std::mem::take(&mut self.tx_next);
+            let tx_end = std::mem::take(&mut self.tx_end);
             let redo = std::mem::replace(&mut self.redo, RedoBuf::new());
             let changed = std::mem::take(&mut self.changed);
             let changed_cap_charged = std::mem::take(&mut self.changed_cap_charged);
@@ -3818,8 +3988,12 @@ impl Txn {
             self.charged = 0;
 
             return Some(TxnScratch {
-                budget: Arc::clone(&self.budget),
-                arena,
+                budget: Some(budget),
+                snap_workers,
+                statuses,
+                tx_next,
+                tx_end,
+                arena: Some(arena),
                 lease: Some(lease),
                 redo,
                 changed,
@@ -3904,10 +4078,16 @@ impl Drop for Txn {
                 if overflow.states.lock().remove(&raw).is_some() {
                     overflow.count.fetch_sub(1, Ordering::AcqRel);
                 }
-            } else {
-                let _ = self.statuses.abort(raw);
+            } else if let Some(ref statuses) = self.statuses {
+                let _ = statuses.abort(raw);
             }
             self.finalized = true;
+        }
+        if self.tx_next < self.tx_end {
+            if let Some(ref statuses) = self.statuses {
+                statuses.abandon_unused(self.tx_next, self.tx_end);
+            }
+            self.tx_next = self.tx_end;
         }
         if !self.rowid_trees.is_empty() {
             if let Some(table) = self.rowid_table.as_ref().and_then(Weak::upgrade) {
@@ -3925,7 +4105,9 @@ impl Drop for Txn {
             }
         }
         if !self.slot_released {
-            self.snap_workers.release_txn_slot(self.snap_slot);
+            if let Some(ref snap_workers) = self.snap_workers {
+                snap_workers.release_txn_slot(self.snap_slot);
+            }
             self.slot_released = true;
         }
         self.release_buffers_and_charge();
@@ -3977,11 +4159,13 @@ impl Clock {
             gc_floor: CachePadded(AtomicU64::new(0)),
             out_first_seq: CachePadded(AtomicU64::new(0)),
             max_out_first_commit_ts: CachePadded(AtomicU64::new(0)),
-            publish: CachePadded(Mutex::new(0)),
+            publish_gate: ShardedGate::new(),
+            next_commit_ts: CachePadded(AtomicU64::new(0)),
+            any_parallel: CachePadded(AtomicBool::new(false)),
             next_tx: CachePadded(AtomicU64::new(0)),
             statuses: Arc::new(TxnStatusTable::new_ring_infallible(
                 STATUS_SLAB_LEN,
-                STATUS_MAX_SLABS,
+                status_max_slabs(),
             )),
             overflow: OnceLock::new(),
             snap_workers: Arc::new(WorkerTable::new_segmented_infallible(
@@ -4201,7 +4385,11 @@ impl Clock {
     /// A transaction on a snapshot of every commit published now, reusing a connection's warmed
     /// [`TxnScratch`] (`TxnArena` + `CreditLease`) with zero upfront heap allocations.
     pub fn begin_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
-        if !Arc::ptr_eq(&scratch.budget, &self.budget.inner) {
+        if !scratch
+            .budget
+            .as_ref()
+            .is_some_and(|b| Arc::ptr_eq(b, &self.budget.inner))
+        {
             return Err(LimboError::InvalidArgument(
                 "versioned storage: transaction scratch belongs to a different memory budget"
                     .into(),
@@ -4216,7 +4404,11 @@ impl Clock {
     /// with zero redo flushes while preserving strict linearizability (`AC-NS.2.1`, `T-T1.3.1`).
     /// Falls back cleanly to `visible` if GC already reclaimed past `durable_visible`.
     pub fn begin_durable_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
-        if !Arc::ptr_eq(&scratch.budget, &self.budget.inner) {
+        if !scratch
+            .budget
+            .as_ref()
+            .is_some_and(|b| Arc::ptr_eq(b, &self.budget.inner))
+        {
             return Err(LimboError::InvalidArgument(
                 "versioned storage: transaction scratch belongs to a different memory budget"
                     .into(),
@@ -4229,16 +4421,63 @@ impl Clock {
         Ok(txn)
     }
 
-    fn begin_inner(&self, scratch: Option<TxnScratch>, clock_source: &AtomicU64) -> Result<Txn> {
+    fn begin_inner(
+        &self,
+        mut scratch: Option<TxnScratch>,
+        clock_source: &AtomicU64,
+    ) -> Result<Txn> {
         let (snap_slot, start) = self.snap_workers.pin_txn_snapshot(clock_source)?;
-        let n = self.next_tx.fetch_add(1, Ordering::AcqRel);
+        let slab_len_u64 = u64::try_from(self.statuses.slab_len()).unwrap_or(1);
+
+        let has_scratch = scratch.is_some();
+        let reused_from_scratch = scratch.as_mut().and_then(|s| {
+            let same_clock = s
+                .statuses
+                .as_ref()
+                .is_some_and(|st| Arc::ptr_eq(st, &self.statuses));
+            if same_clock && s.tx_next < s.tx_end {
+                let n = s.tx_next;
+                s.tx_next = n.saturating_add(1);
+                Some((n, s.tx_next, s.tx_end))
+            } else {
+                None
+            }
+        });
+
+        let (n, mut tx_next, mut tx_end) = if let Some((n, next, end)) = reused_from_scratch {
+            (n, next, end)
+        } else if has_scratch {
+            let leased = loop {
+                let cur = self.next_tx.load(Ordering::Acquire);
+                let off = cur.checked_rem(slab_len_u64).unwrap_or(0);
+                let take = slab_len_u64.saturating_sub(off).max(1);
+                let Some(end) = cur.checked_add(take) else {
+                    self.snap_workers.release_txn_slot(snap_slot);
+                    return Err(LimboError::IntegerOverflow);
+                };
+                if self
+                    .next_tx
+                    .compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break (cur, cur.saturating_add(1), end);
+                }
+            };
+            if leased.0 > 0 {
+                self.try_reclaim_status_slabs();
+            }
+            leased
+        } else {
+            let cur = self.next_tx.fetch_add(1, Ordering::AcqRel);
+            if cur > 0 && cur.is_multiple_of(slab_len_u64) {
+                self.try_reclaim_status_slabs();
+            }
+            (cur, 0, 0)
+        };
+
         if n >= TX {
             self.snap_workers.release_txn_slot(snap_slot);
             return Err(LimboError::IntegerOverflow);
-        }
-        let slab_len_u64 = u64::try_from(self.statuses.slab_len()).unwrap_or(1);
-        if n > 0 && n.is_multiple_of(slab_len_u64) {
-            self.try_reclaim_status_slabs();
         }
         let overflow = match self.statuses.begin(n) {
             Ok(()) => None,
@@ -4258,18 +4497,27 @@ impl Clock {
                         Some(overflow)
                     }
                     Err(e) => {
+                        if reused_from_scratch.is_none() && tx_next < tx_end {
+                            self.statuses.abandon_unused(tx_next, tx_end);
+                        }
                         self.snap_workers.release_txn_slot(snap_slot);
                         return Err(e);
                     }
                 }
             }
             Err(e) => {
+                if reused_from_scratch.is_none() && tx_next < tx_end {
+                    self.statuses.abandon_unused(tx_next, tx_end);
+                }
                 self.snap_workers.release_txn_slot(snap_slot);
                 return Err(e);
             }
         };
 
         let (
+            parts_budget,
+            parts_snap_workers,
+            parts_statuses,
             credit_lease,
             arena,
             redo,
@@ -4298,9 +4546,25 @@ impl Clock {
                 } else {
                     parts.lease = self.budget.credit_budget().acquire_lease_shared().ok();
                 }
+                let same_clock = parts
+                    .statuses
+                    .as_ref()
+                    .is_some_and(|st| Arc::ptr_eq(st, &self.statuses));
+                if reused_from_scratch.is_none() && parts.tx_next < parts.tx_end {
+                    if let Some(ref st) = parts.statuses {
+                        st.abandon_unused(parts.tx_next, parts.tx_end);
+                    }
+                }
+                let reused_statuses = if same_clock { parts.statuses } else { None };
+                let reused_workers = parts
+                    .snap_workers
+                    .filter(|w| Arc::ptr_eq(w, &self.snap_workers));
                 (
+                    parts.budget,
+                    reused_workers,
+                    reused_statuses,
                     parts.lease,
-                    Some(parts.arena),
+                    parts.arena,
                     parts.redo,
                     parts.changed,
                     parts.changed_cap_charged,
@@ -4321,28 +4585,35 @@ impl Clock {
                     parts.commit_waiter,
                 )
             }
-            None => (
-                self.budget.credit_budget().acquire_lease_shared().ok(),
-                None,
-                RedoBuf::new(),
-                Vec::new(),
-                0,
-                Vec::new(),
-                0,
-                0,
-                Vec::new(),
-                Vec::new(),
-                Reads::default(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-            ),
+            None => {
+                tx_next = 0;
+                tx_end = 0;
+                (
+                    None,
+                    None,
+                    None,
+                    self.budget.credit_budget().acquire_lease_shared().ok(),
+                    None,
+                    RedoBuf::new(),
+                    Vec::new(),
+                    0,
+                    Vec::new(),
+                    0,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                    Reads::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                )
+            }
         };
 
         let charged = redo.charged.saturating_add(changed_cap_charged);
@@ -4359,8 +4630,12 @@ impl Clock {
             mutation_seq: 0,
             schema_seen: start,
             snap_slot,
-            snap_workers: Arc::clone(&self.snap_workers),
-            statuses: Arc::clone(&self.statuses),
+            snap_workers: Some(
+                parts_snap_workers.unwrap_or_else(|| Arc::clone(&self.snap_workers)),
+            ),
+            statuses: Some(parts_statuses.unwrap_or_else(|| Arc::clone(&self.statuses))),
+            tx_next,
+            tx_end,
             finalized: false,
             slot_released: false,
             overflow,
@@ -4381,7 +4656,7 @@ impl Clock {
             writing_shard: 0,
             redo,
             reads,
-            budget: Arc::clone(&self.budget.inner),
+            budget: Some(parts_budget.unwrap_or_else(|| Arc::clone(&self.budget.inner))),
             credit_lease,
             arena,
             pg_next_oid_high_water: 0,
@@ -4438,14 +4713,71 @@ impl Clock {
         Ok(())
     }
 
+    /// Acquires exclusive ownership over commit publication (draining all active parallel
+    /// lock-free publishers) and returns the current prefix-complete commit timestamp.
+    #[inline]
+    fn lock_publish_exclusive(&self) -> (ShardedGateWriteGuard<'_>, Ts) {
+        let guard = self.publish_gate.write();
+        let last = self.next_commit_ts.load(Ordering::Acquire);
+        (guard, last)
+    }
+
+    /// Advances `visible` monotonically up to at least `target` without jumping past any
+    /// concurrently publishing parallel slot (`AC-NS.2.1`).
+    fn advance_visible_through(
+        &self,
+        target: Ts,
+        slots: &[CachePadded<CommitSlot>],
+        active_slots: usize,
+    ) {
+        let scan = slots.get(..active_slots).unwrap_or(slots);
+        let mut spins = 0usize;
+        loop {
+            let cur = self.visible.load(Ordering::Acquire);
+            if cur >= target {
+                return;
+            }
+            let head = self.next_commit_ts.load(Ordering::SeqCst);
+            let mut min_pub = u64::MAX;
+            for slot in scan {
+                let p = slot.publishing_ts.load(Ordering::SeqCst);
+                if p != 0 && p < min_pub {
+                    min_pub = p;
+                }
+            }
+            let safe = if min_pub == u64::MAX {
+                head
+            } else {
+                head.min(min_pub.saturating_sub(1))
+            };
+            if safe > cur {
+                self.visible.fetch_max(safe, Ordering::AcqRel);
+            }
+            if safe >= target {
+                return;
+            }
+            #[cfg(shuttle)]
+            shuttle::thread::yield_now();
+            #[cfg(not(shuttle))]
+            {
+                if spins < COMBINER_SPIN_LIMIT {
+                    std::hint::spin_loop();
+                    spins = spins.saturating_add(1);
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
     /// `txn`'s changes made against every commit published now, its running statement still reading
     /// where it began: 19's EvalPlanQual changes the newest version of a row and scans the rest at
     /// the statement's snapshot (docs/design/postgres.md section 8). The snapshot stays open, so no
     /// version it sees is collected, until the next statement's ([`Clock::renew`]) or the end.
     fn follow(&self, txn: &mut Txn) -> Result<()> {
-        // A commit is seen by its state before its timestamp is published, both under this lock:
-        // once it is free, what `take` found is published.
-        drop(self.publish.lock());
+        // Drains any in-flight commit whose status was finalized before its timestamp became
+        // visible so what `take` found is guaranteed published in `self.visible`.
+        drop(self.publish_gate.write());
         let has_epq = txn.reading.is_some();
         let cur_snap = txn.start;
         let new_start =
@@ -4600,7 +4932,7 @@ impl Clock {
     /// back.
     #[cfg(test)]
     fn commit(&self, txn: &Txn, log: impl FnOnce(Ts, &RedoBuf) -> Result<()>) -> Result<Ts> {
-        let mut last = self.publish.lock();
+        let (_guard, last) = self.lock_publish_exclusive();
         let ts = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         // Refused before it is logged: a status word holds commit timestamps below its pending bit.
         if ts >= TX || ts >= STATUS_PENDING_BIT {
@@ -4608,7 +4940,7 @@ impl Clock {
         }
         log(ts, &txn.redo)?;
         self.mark_committed_status_raw(txn.id, txn.overflow.as_ref(), ts)?;
-        *last = ts;
+        self.next_commit_ts.store(ts, Ordering::Release);
         self.visible.store(ts, Ordering::Release);
         Ok(ts)
     }
@@ -4625,15 +4957,16 @@ impl Clock {
     /// `f` with the last commit's timestamp, while no commit can be published: a checkpoint's
     /// timestamp and the redo log's switch at it (decisions 6 and 7).
     pub fn at_publish<R>(&self, f: impl FnOnce(Ts) -> R) -> R {
-        let last = self.publish.lock();
-        f(*last)
+        let (_guard, last) = self.lock_publish_exclusive();
+        f(last)
     }
 
     /// After recovery: commits up to `ts` are in, published, and the next is after it.
     pub fn recovered(&self, ts: Ts) {
-        let mut last = self.publish.lock();
-        *last = (*last).max(ts);
-        self.visible.store(*last, Ordering::Release);
+        let (_guard, cur) = self.lock_publish_exclusive();
+        let next = cur.max(ts);
+        self.next_commit_ts.store(next, Ordering::Release);
+        self.visible.store(next, Ordering::Release);
     }
 
     fn set_aborted(&self, txn: &mut Txn) -> Result<()> {
@@ -5046,6 +5379,9 @@ struct HeadShard {
     /// Number of heads currently held by open (uncommitted) transactions in this shard; allows
     /// [`VTree::corrections`] to skip fully committed shards in O(1) during checkpoint pauses.
     open_writers: AtomicUsize,
+    /// Exact entry count in `map`, updated under `map.write()` so point readers on empty shards
+    /// bypass `RwLock::read` and `FxHashMap::get` in a single shared L1 load.
+    len: AtomicUsize,
 }
 
 impl HeadShard {
@@ -5053,6 +5389,7 @@ impl HeadShard {
         Self {
             map: RwLock::new(FxHashMap::default()),
             open_writers: AtomicUsize::new(0),
+            len: AtomicUsize::new(0),
         }
     }
 
@@ -5503,11 +5840,22 @@ pub struct VTree {
     /// Auxiliary tombstone graveyard (initialized lazily when `collect` moves a committed delete
     /// out of hot leaves; bypassed in 1 `Acquire` load when empty or `snap_ts >= graveyard_max_ts`).
     graveyard: OnceLock<GraveyardIndex>,
+    /// Packed `(gen << 1) | any_heads_bit`: bit 0 is set whenever any [`HeadShard`] may hold a
+    /// version head; `gen` increments on every clean->dirty transition so optimistic point reads on
+    /// clean trees verify zero heads existed before, during, and after the leaf probe and skip
+    /// `pool.version(leaf)` completely without adding any shared write on the write hot path.
+    head_state: CachePadded<AtomicU64>,
+    /// Highest `visible` timestamp at which Steam undo compaction pruned intermediate versions on
+    /// this tree (enables sound SSI `out_first` lower-bounding against parallel commits).
+    last_compacted_ts: AtomicU64,
     /// Granting budget captured lazily on first version reservation so retained `Arc<VTree>`
     /// handles keep live charges accounted in `Source` past `Versioned::drop` and handles obtained
     /// before `Versioned::with_budget` always bind to the replacement budget (zero `Arc` cycles).
     budget: OnceLock<Arc<BudgetInner>>,
 }
+
+const HEAD_ANY_BIT: u64 = 1;
+const HEAD_GEN_STEP: u64 = 2;
 
 /// Borrowing context for [`VTree::read_value_fast`].
 pub struct FastReadCtx<'a> {
@@ -5533,8 +5881,37 @@ impl VTree {
             rowid_alloc: RowidAllocator::new(),
             undo: OnceLock::new(),
             graveyard: OnceLock::new(),
+            head_state: CachePadded(AtomicU64::new(0)),
+            last_compacted_ts: AtomicU64::new(0),
             budget: OnceLock::new(),
         }
+    }
+
+    #[inline]
+    fn has_any_heads(&self) -> bool {
+        (self.head_state.load(Ordering::Acquire) & HEAD_ANY_BIT) != 0
+    }
+
+    #[inline]
+    fn mark_has_heads(&self) {
+        let mut cur = self.head_state.load(Ordering::Relaxed);
+        while (cur & HEAD_ANY_BIT) == 0 {
+            let next = cur.wrapping_add(HEAD_GEN_STEP) | HEAD_ANY_BIT;
+            match self.head_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_any_heads(&self) {
+        self.head_state.fetch_and(!HEAD_ANY_BIT, Ordering::Release);
     }
 
     #[inline]
@@ -5858,6 +6235,81 @@ impl VTree {
         Ok(rows)
     }
 
+    /// Smallest committed timestamp strictly greater than `after_ts` in `head` and its undo chain
+    /// (zero recursion, bounded by `head.older_len + 1`). When Steam compaction pruned intermediate
+    /// versions after `after_ts` and a newer version exists, returns `after_ts + 1` as a sound
+    /// conservative SSI lower bound.
+    fn min_committed_ts_after(
+        &self,
+        clock: &Clock,
+        head: &Head,
+        after_ts: Ts,
+        guard: &EpochGuard<'_>,
+    ) -> Result<Option<Ts>> {
+        let mut min_ts: Option<Ts> = None;
+        match clock.resolve_pinned(head.writer_id(), guard)? {
+            Writer::Committed(ts) => {
+                if ts <= after_ts {
+                    return Ok(None);
+                }
+                min_ts = Some(ts);
+            }
+            Writer::Open(_) | Writer::Aborted => {}
+        }
+        if head.undo_head.is_some() {
+            if let Some(undo) = self.undo.get() {
+                let bank = undo.bank.read();
+                let mut cur = head.undo_head;
+                let max_steps = head.older_len.saturating_add(1);
+                for _ in 0..max_steps {
+                    if cur.is_none() {
+                        break;
+                    }
+                    let delta = bank.get(cur)?;
+                    if delta.commit_ts <= after_ts {
+                        break;
+                    }
+                    min_ts = Some(min_ts.map_or(delta.commit_ts, |m| m.min(delta.commit_ts)));
+                    cur = delta.prev;
+                }
+            }
+        }
+        if min_ts.is_some() && self.last_compacted_ts.load(Ordering::Acquire) > after_ts {
+            return Ok(Some(after_ts.saturating_add(1)));
+        }
+        Ok(min_ts)
+    }
+
+    /// Smallest committed timestamp strictly greater than `after_ts` along an undo chain starting
+    /// at `handle` (used for graveyard tombstones whose `delete_ts > after_ts`).
+    fn min_undo_ts_after(&self, handle: VersionHandle, after_ts: Ts) -> Result<Option<Ts>> {
+        if handle.is_none() {
+            return Ok(None);
+        }
+        let Some(undo) = self.undo.get() else {
+            return Ok(None);
+        };
+        let bank = undo.bank.read();
+        let mut cur = handle;
+        let mut min_ts: Option<Ts> = None;
+        // Counted bound matching UndoSlabBank chain safety (`CLAUDE.md §2`).
+        let mut steps = 0usize;
+        let limit = page::PAGE_SIZE.saturating_mul(16);
+        while cur.is_some() && steps < limit {
+            let delta = bank.get(cur)?;
+            if delta.commit_ts <= after_ts {
+                break;
+            }
+            min_ts = Some(min_ts.map_or(delta.commit_ts, |m| m.min(delta.commit_ts)));
+            cur = delta.prev;
+            steps = steps.saturating_add(1);
+        }
+        if min_ts.is_some() && self.last_compacted_ts.load(Ordering::Acquire) > after_ts {
+            return Ok(Some(after_ts.saturating_add(1)));
+        }
+        Ok(min_ts)
+    }
+
     /// The version of a row `snap` sees, its cell and head given (the leaf latched).
     fn visible(
         &self,
@@ -5873,9 +6325,11 @@ impl VTree {
         if !c.flags.versioned {
             return Ok(row_of(Some(c)));
         }
-        // Heads come and go under the leaf's exclusive latch with their cells' flags, and
-        // recovery clears the flags it reads back: a versioned cell has a head.
         let Some(head) = head else {
+            if !c.flags.removed {
+                // Live row whose head was pruned once `commit_ts <= lwm <= snap.start`.
+                return Ok(Some(c.value.to_vec()));
+            }
             return Err(LimboError::InternalError(
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
@@ -5919,6 +6373,9 @@ impl VTree {
             return Ok(!c.flags.removed);
         }
         let Some(head) = head else {
+            if !c.flags.removed {
+                return Ok(true);
+            }
             return Err(LimboError::InternalError(
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
@@ -5964,6 +6421,10 @@ impl VTree {
             return Ok(true);
         }
         let Some(head) = head else {
+            if !c.flags.removed {
+                out.extend_from_slice(c.value);
+                return Ok(true);
+            }
             return Err(LimboError::InternalError(
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
@@ -6014,6 +6475,9 @@ impl VTree {
             });
         }
         let Some(head) = head else {
+            if !cell.flags.removed {
+                return Ok(Some(Cow::Borrowed(cell.value)));
+            }
             return Err(LimboError::InternalError(
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
@@ -6056,10 +6520,14 @@ impl VTree {
         key: &[u8],
         cell: Cell<'_>,
     ) -> Result<bool> {
-        if !cell.flags.versioned {
+        if !cell.flags.versioned || (!cell.flags.removed && !self.has_any_heads()) {
             return Ok(!cell.flags.removed);
         }
-        let heads = self.heads(key)?.read();
+        let shard = self.heads(key)?;
+        if !cell.flags.removed && shard.len.load(Ordering::Acquire) == 0 {
+            return Ok(true);
+        }
+        let heads = shard.read();
         self.is_visible(clock, snap, key, Some(cell), heads.get(key))
     }
 
@@ -6117,12 +6585,31 @@ impl VTree {
         snap: &Snapshot,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        let h0 = self.head_state.load(Ordering::Acquire);
+        let clean_before = (h0 & HEAD_ANY_BIT) == 0;
         self.tree
             .read_cell(pool, d, key, |cell, optimistic| match cell {
-                Some(c) if !c.flags.versioned => Ok(Some(row_of(Some(c)))),
+                Some(c) if !c.flags.versioned => Ok(Some((row_of(Some(c)), false))),
+                Some(c)
+                    if !c.flags.removed
+                        && clean_before
+                        && self.head_state.load(Ordering::Acquire) == h0 =>
+                {
+                    Ok(Some((Some(c.value.to_vec()), false)))
+                }
+                Some(c) if !c.flags.removed && !self.has_any_heads() => {
+                    Ok(Some((Some(c.value.to_vec()), true)))
+                }
                 Some(c) => {
-                    let heads = self.heads(key)?.read();
+                    let shard = self.heads(key)?;
+                    if !c.flags.removed && shard.len.load(Ordering::Acquire) == 0 {
+                        return Ok(Some((Some(c.value.to_vec()), true)));
+                    }
+                    let heads = shard.read();
                     let Some(head) = heads.get(key) else {
+                        if !c.flags.removed {
+                            return Ok(Some((Some(c.value.to_vec()), true)));
+                        }
                         if optimistic {
                             return Ok(None);
                         }
@@ -6131,9 +6618,11 @@ impl VTree {
                         ));
                     };
                     self.visible(clock, snap, key, Some(c), Some(head))
-                        .map(Some)
+                        .map(|r| Some((r, true)))
                 }
-                None => self.lookup_graveyard_as_of(key, snap.start).map(Some),
+                None => self
+                    .lookup_graveyard_as_of(key, snap.start)
+                    .map(|r| Some((r, true))),
             })
     }
 
@@ -6154,18 +6643,38 @@ impl VTree {
             snap,
             scratch,
         } = ctx;
+        let h0 = self.head_state.load(Ordering::Acquire);
+        let clean_before = (h0 & HEAD_ANY_BIT) == 0;
         self.tree
             .read_cell(pool, descender, key, |cell, optimistic| match cell {
                 Some(c) if !c.flags.versioned => {
                     if c.flags.removed {
-                        Ok(Some(None))
+                        Ok(Some((None, false)))
                     } else {
-                        on_found(c.value).map(|r| Some(Some(r)))
+                        on_found(c.value).map(|r| Some((Some(r), false)))
                     }
                 }
+                Some(c)
+                    if !c.flags.removed
+                        && clean_before
+                        && self.head_state.load(Ordering::Acquire) == h0 =>
+                {
+                    on_found(c.value).map(|r| Some((Some(r), false)))
+                }
+                Some(c) if !c.flags.removed && !self.has_any_heads() => {
+                    on_found(c.value).map(|r| Some((Some(r), true)))
+                }
                 Some(c) => {
-                    let heads = self.heads(key)?.read();
+                    let shard = self.heads(key)?;
+                    if !c.flags.removed && shard.len.load(Ordering::Acquire) == 0 {
+                        return on_found(c.value).map(|r| Some((Some(r), true)));
+                    }
+                    let heads = shard.read();
                     let Some(head) = heads.get(key) else {
+                        if !c.flags.removed {
+                            drop(heads);
+                            return on_found(c.value).map(|r| Some((Some(r), true)));
+                        }
                         if optimistic {
                             return Ok(None);
                         }
@@ -6181,26 +6690,26 @@ impl VTree {
                     if cell_seen {
                         drop(heads);
                         if c.flags.removed {
-                            Ok(Some(None))
+                            Ok(Some((None, true)))
                         } else {
-                            on_found(c.value).map(|r| Some(Some(r)))
+                            on_found(c.value).map(|r| Some((Some(r), true)))
                         }
                     } else {
                         scratch.clear();
                         if self.visible_into(clock, snap, key, Some(c), Some(head), scratch)? {
                             drop(heads);
-                            on_found(scratch).map(|r| Some(Some(r)))
+                            on_found(scratch).map(|r| Some((Some(r), true)))
                         } else {
-                            Ok(Some(None))
+                            Ok(Some((None, true)))
                         }
                     }
                 }
                 None => {
                     scratch.clear();
                     if self.lookup_graveyard_into(key, snap.start, scratch)? {
-                        on_found(scratch).map(|r| Some(Some(r)))
+                        on_found(scratch).map(|r| Some((Some(r), true)))
                     } else {
-                        Ok(Some(None))
+                        Ok(Some((None, true)))
                     }
                 }
             })
@@ -6219,20 +6728,43 @@ impl VTree {
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         let out_start = out.len();
+        let h0 = self.head_state.load(Ordering::Acquire);
+        let clean_before = (h0 & HEAD_ANY_BIT) == 0;
         self.tree.read_cell(pool, d, key, |cell, optimistic| {
             out.truncate(out_start);
             match cell {
                 Some(c) if !c.flags.versioned => {
                     if c.flags.removed {
-                        Ok(Some(false))
+                        Ok(Some((false, false)))
                     } else {
                         out.extend_from_slice(c.value);
-                        Ok(Some(true))
+                        Ok(Some((true, false)))
                     }
                 }
+                Some(c)
+                    if !c.flags.removed
+                        && clean_before
+                        && self.head_state.load(Ordering::Acquire) == h0 =>
+                {
+                    out.extend_from_slice(c.value);
+                    Ok(Some((true, false)))
+                }
+                Some(c) if !c.flags.removed && !self.has_any_heads() => {
+                    out.extend_from_slice(c.value);
+                    Ok(Some((true, true)))
+                }
                 Some(c) => {
-                    let heads = self.heads(key)?.read();
+                    let shard = self.heads(key)?;
+                    if !c.flags.removed && shard.len.load(Ordering::Acquire) == 0 {
+                        out.extend_from_slice(c.value);
+                        return Ok(Some((true, true)));
+                    }
+                    let heads = shard.read();
                     let Some(head) = heads.get(key) else {
+                        if !c.flags.removed {
+                            out.extend_from_slice(c.value);
+                            return Ok(Some((true, true)));
+                        }
                         if optimistic {
                             return Ok(None);
                         }
@@ -6241,9 +6773,11 @@ impl VTree {
                         ));
                     };
                     self.visible_into(clock, snap, key, Some(c), Some(head), out)
-                        .map(Some)
+                        .map(|r| Some((r, true)))
                 }
-                None => self.lookup_graveyard_into(key, snap.start, out).map(Some),
+                None => self
+                    .lookup_graveyard_into(key, snap.start, out)
+                    .map(|r| Some((r, true))),
             }
         })
     }
@@ -6496,16 +7030,50 @@ impl VTree {
                     clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                     return Err(txn.taken(None));
                 }
+                // Inline ripe-head pruning right before `FxHashMap` would allocate/rehash: keeps
+                // every shard L1-resident with zero table growth and recycles freed credit locally.
+                let mut pruned_bytes = 0u64;
+                if heads.len() >= heads.capacity() && heads.capacity() > 0 {
+                    let lwm = clock.low_watermark();
+                    clock.advance_gc_floor(lwm);
+                    let before_len = heads.len();
+                    heads.retain(|k, h| {
+                        if !h.removed && h.undo_head.is_none() {
+                            if let Ok(Writer::Committed(ts)) = clock.resolve(h.writer_id()) {
+                                if ts <= lwm {
+                                    pruned_bytes = pruned_bytes.saturating_add(
+                                        u64::try_from(head_entry_bytes(k.len())).unwrap_or(0),
+                                    );
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    });
+                    if heads.len() != before_len {
+                        shard.len.store(heads.len(), Ordering::Release);
+                    }
+                }
                 let head_bytes = u64::try_from(head_entry_bytes(key.len()))
                     .map_err(|_| LimboError::IntegerOverflow)?;
-                clock
-                    .budget
-                    .credit_budget()
-                    .take("a row's version", head_bytes)?;
+                if pruned_bytes >= head_bytes {
+                    let excess = pruned_bytes.saturating_sub(head_bytes);
+                    if excess > 0 {
+                        txn.release_credit(excess);
+                    }
+                } else {
+                    let need = head_bytes.saturating_sub(pruned_bytes);
+                    let cb = clock.budget.credit_budget();
+                    let mut payer = CreditPayer {
+                        lease: &mut txn.credit_lease,
+                        budget: cb,
+                    };
+                    payer.reserve_u64("a row's version", need)?;
+                }
                 let noted_key = match txn.prepare_changed_push(key) {
                     Ok(k) => k,
                     Err(e) => {
-                        clock.budget.credit_budget().give(head_bytes);
+                        txn.release_credit(head_bytes);
                         return Err(e);
                     }
                 };
@@ -6524,7 +7092,7 @@ impl VTree {
                         Ok(h) => (h, 1usize),
                         Err(e) => {
                             txn.undo_prepared_changed_push(noted_key);
-                            clock.budget.credit_budget().give(head_bytes);
+                            txn.release_credit(head_bytes);
                             return Err(e);
                         }
                     },
@@ -6539,6 +7107,8 @@ impl VTree {
                         removed: cell.is_some_and(|c| c.flags.removed),
                     },
                 );
+                shard.len.store(heads.len(), Ordering::Release);
+                self.mark_has_heads();
                 shard.open_writers.fetch_add(1, Ordering::Release);
                 txn.changed.push((self.id, noted_key));
             }
@@ -6784,11 +7354,32 @@ impl VTree {
                         }
                         let noted_key = txn.prepare_changed_push(key)?;
                         let shard = self.heads(key)?;
-                        let inserted_head = {
+                        let (inserted_head, pruned_bytes) = {
                             let mut heads = shard.write();
                             if heads.contains_key(key) {
-                                false
+                                (false, 0u64)
                             } else {
+                                let mut pruned = 0u64;
+                                if heads.len() >= heads.capacity() && heads.capacity() > 0 {
+                                    let lwm = clock.low_watermark();
+                                    clock.advance_gc_floor(lwm);
+                                    heads.retain(|k, h| {
+                                        if !h.removed && h.undo_head.is_none() {
+                                            if let Ok(Writer::Committed(ts)) =
+                                                clock.resolve(h.writer_id())
+                                            {
+                                                if ts <= lwm {
+                                                    pruned = pruned.saturating_add(
+                                                        u64::try_from(head_entry_bytes(k.len()))
+                                                            .unwrap_or(0),
+                                                    );
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                        true
+                                    });
+                                }
                                 heads.insert(
                                     ReadKey::from_slice(key),
                                     Head {
@@ -6798,10 +7389,15 @@ impl VTree {
                                         removed: false,
                                     },
                                 );
+                                shard.len.store(heads.len(), Ordering::Release);
+                                self.mark_has_heads();
                                 shard.open_writers.fetch_add(1, Ordering::Release);
-                                true
+                                (true, pruned)
                             }
                         };
+                        if pruned_bytes > 0 {
+                            head_pool.remaining = head_pool.remaining.saturating_add(pruned_bytes);
+                        }
                         if !inserted_head {
                             txn.undo_prepared_changed_push(noted_key);
                             return Ok(false);
@@ -7093,17 +7689,27 @@ impl VTree {
         mut f: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<bool> {
         if !self.needs_graveyard(snap.start) {
+            let has_any_heads = self.has_any_heads();
             for i in slice.cells {
                 let key = page::key(slice.page, i)?;
                 let cell = Cell {
                     flags: page::flags(slice.page, i)?,
                     value: page::value(slice.page, i)?,
                 };
-                if cell.flags.versioned {
-                    let heads = self.heads(key)?.read();
-                    if let Some(row) = self.visible_cow(clock, snap, key, cell, heads.get(key))? {
-                        if !f(key, &row)? {
+                if cell.flags.versioned && (cell.flags.removed || has_any_heads) {
+                    let shard = self.heads(key)?;
+                    if !cell.flags.removed && shard.len.load(Ordering::Acquire) == 0 {
+                        if !f(key, cell.value)? {
                             return Ok(false);
+                        }
+                    } else {
+                        let heads = shard.read();
+                        if let Some(row) =
+                            self.visible_cow(clock, snap, key, cell, heads.get(key))?
+                        {
+                            if !f(key, &row)? {
+                                return Ok(false);
+                            }
                         }
                     }
                 } else if !cell.flags.removed && !f(key, cell.value)? {
@@ -7292,6 +7898,7 @@ impl VTree {
             };
             if forget {
                 if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
+                    shard.len.store(heads.len(), Ordering::Release);
                     detached.bytes = detached.bytes.saturating_add(
                         u64::try_from(head_entry_bytes(removed_key.len())).unwrap_or(u64::MAX),
                     );
@@ -8312,7 +8919,7 @@ impl Versioned {
         &self,
         input: PublishCommitInput<'_>,
         ctx: &mut PublishBatchCtx<'_>,
-        occ_ctx: Option<(&Txn, &mut Descender)>,
+        occ_txn: Option<&Txn>,
         log_fn: impl FnOnce(Ts) -> Result<()>,
     ) -> Result<Ts> {
         let PublishCommitInput {
@@ -8364,7 +8971,9 @@ impl Versioned {
                 tree_mask: txn_write_mask,
             },
             ctx.recent,
-            occ_ctx,
+            occ_txn,
+            ctx.descender,
+            ctx.parallel_max_ts,
             pre,
         ) {
             Ok(out_first) => out_first,
@@ -8625,9 +9234,14 @@ impl Versioned {
             let cached_redo = self.combiner.cached_redo.get();
 
             let batch_freed = {
-                let mut last = self.clock.publish.lock();
+                let (_pub_guard, last) = self.clock.lock_publish_exclusive();
                 let mut recent = self.recent.write();
-                let mut batch_freed = self.let_go_accum(&mut recent);
+                let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
+                    self.combiner.parallel_max_ts()
+                } else {
+                    0
+                };
+                let mut batch_freed = self.let_go_accum(&mut recent, parallel_max_ts);
                 let batch_count = slot_count.saturating_add(overflow_jobs.len());
                 let need_batch = u64::try_from(batch_count)
                     .unwrap_or(0)
@@ -8644,10 +9258,11 @@ impl Versioned {
                         batch_freed = batch_freed.saturating_add(shortfall);
                     }
                 }
-                let mut batch_ts = *last;
+                let mut batch_ts = last;
                 let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
                 let mut fallback_redo: Option<Arc<Redo>> = None;
                 let batch_cat_epoch = self.catalog_epoch.load(Ordering::Acquire);
+                let mut batch_descender = Descender::new();
                 {
                     let mut ctx = PublishBatchCtx {
                         batch_ts: &mut batch_ts,
@@ -8656,6 +9271,8 @@ impl Versioned {
                         batch_freed: &mut batch_freed,
                         batch_cat_epoch,
                         validated_tree: None,
+                        parallel_max_ts,
+                        descender: &mut batch_descender,
                     };
                     for &idx_u8 in slot_indices.get(..slot_count).unwrap_or(&[]) {
                         let idx = usize::from(idx_u8);
@@ -8701,11 +9318,11 @@ impl Versioned {
                 if !committed_rowids.is_empty() {
                     self.apply_committed_rowids(&committed_rowids);
                 }
-                if batch_ts > *last {
+                if batch_ts > last {
                     if let Some(redo) = cached_redo.map(Arc::as_ref).or(fallback_redo.as_deref()) {
                         redo.note_published(batch_ts);
                     }
-                    *last = batch_ts;
+                    self.clock.next_commit_ts.store(batch_ts, Ordering::Release);
                     self.clock.visible.store(batch_ts, Ordering::Release);
                 }
                 batch_freed
@@ -8885,39 +9502,7 @@ impl Versioned {
             self.abort(txn, d)?;
             return Err(LimboError::SchemaConflict);
         }
-        let txn_write_mask = txn
-            .changed
-            .iter()
-            .fold(0u64, |mask, (tree, _)| mask | tree_bit(*tree));
         let eff_validation = self.validation_of(&txn);
-        if matches!(eff_validation, Validation::Precision | Validation::Ssi) {
-            txn.reads.prepare_sorted(self);
-        }
-        let needs_sorted_writes = !txn.changed.is_empty()
-            && (self.keeps_reads(&txn)
-                || matches!(self.validation, Validation::Precision | Validation::Ssi)
-                || matches!(eff_validation, Validation::Ssi));
-        let mut prepared_writes = if needs_sorted_writes {
-            if let [single] = txn.changed.as_slice() {
-                KeptWrites::One((single.0, ReadKey::from_slice(&single.1)))
-            } else {
-                let mut w = Vec::new();
-                if w.try_reserve_exact(txn.changed.len()).is_err() {
-                    drop(prepared);
-                    self.abort(txn, d)?;
-                    return Err(LimboError::OutOfMemory);
-                }
-                for (tree, key) in &txn.changed {
-                    w.push((*tree, ReadKey::from_slice(key)));
-                }
-                sort_tree_key_pairs(self, &mut w);
-                KeptWrites::Many(w)
-            }
-        } else {
-            KeptWrites::Empty
-        };
-
-        let target = make_target(prepared);
         let mut reads = std::mem::take(&mut txn.reads);
         // The reads' charge moves to the kept commit, or is released on abort / FWW pruning.
         let mut read_bytes = std::mem::take(&mut txn.read_bytes);
@@ -8927,7 +9512,8 @@ impl Versioned {
         // via `VTree::take` cannot have an incoming `rw`-edge from an earlier concurrent writer
         // (FWW already verified `newest <= txn.start`) nor an outgoing `rw`-edge with a later
         // concurrent writer (FWW rejects any later concurrent write to `k`). Pruning subsumed
-        // point reads off-lock eliminates redundant `recent` scans and `KeptCommit` read copies.
+        // point reads off-lock eliminates redundant `recent` scans and enables lock-free parallel
+        // commit sequencing.
         if !txn.changed.is_empty()
             && !reads.lost
             && reads.spans.is_empty()
@@ -8937,7 +9523,7 @@ impl Versioned {
                 if rt == wt && rk.as_slice() == wk.as_slice() {
                     reads.clear();
                     if read_bytes > 0 {
-                        self.clock.budget.credit_budget().give(read_bytes);
+                        txn.release_credit(read_bytes);
                         read_bytes = 0;
                     }
                 }
@@ -8957,434 +9543,706 @@ impl Versioned {
                 if all_subsumed {
                     reads.clear();
                     if read_bytes > 0 {
-                        self.clock.budget.credit_budget().give(read_bytes);
+                        txn.release_credit(read_bytes);
                         read_bytes = 0;
                     }
                 }
             }
         }
 
-        let use_fast_combiner =
-            txn.overflow.is_none() && !matches!(eff_validation, Validation::Occ);
-        let (published_ts, chosen_lane) = match target {
-            CommitLogTarget::RedoFast {
+        let target = make_target(prepared);
+        let has_changes = !txn.changed.is_empty();
+        let changes_catalog = self.changes_catalog(&txn);
+
+        // Parallel Lock-Free Epoch Commit Sequencer (`AC-NS.2.1`, `T-T1.3.1`, `no-shared-writes`):
+        // A redo-only non-catalog write whose read set is empty (after FWW subsumption) has zero
+        // outgoing `rw`-antidependencies (`out_first = None`) and zero SSI reads to keep. It
+        // publishes completely in parallel across cores under `publish_gate.read()`, stamping
+        // `TxnStatusTable` + `Redo::in_flight` + prefix-complete `Clock::visible` without touching
+        // `recent` or serializing behind a single combiner core. Any concurrent read-bearing
+        // SSI/Precision transaction validates against these commits via `validate_reads_against_tree`.
+        let parallel_eligible = txn.overflow.is_none()
+            && has_changes
+            && !changes_catalog
+            && reads.is_empty()
+            && !reads.lost
+            && read_bytes == 0;
+
+        let mut remaining_target = Some(target);
+        let mut parallel_done: Option<(Result<Ts>, Option<LaneId>)> = None;
+        if parallel_eligible && matches!(remaining_target, Some(CommitLogTarget::RedoFast { .. })) {
+            if let Some(CommitLogTarget::RedoFast {
                 redo,
                 fixed_lane,
                 frame,
                 payload,
-            } if use_fast_combiner => {
-                let has_changes = !txn.changed.is_empty();
-                let changes_catalog = self.changes_catalog(&txn);
-                let cached_redo = self.combiner.cached_redo.get_or_init(|| Arc::clone(redo));
-                let claimed_slot = self.combiner.try_claim_slot();
-                let publish_res = if let Some(slot_idx) = claimed_slot {
-                    let inline_key: Option<(u64, [u8; 8], usize)> =
-                        if Arc::ptr_eq(cached_redo, redo)
-                            && !changes_catalog
-                            && reads.is_empty()
-                            && !reads.lost
-                            && read_bytes == 0
-                            && txn.rowid_trees.len() <= 1
-                        {
-                            match &prepared_writes {
-                                KeptWrites::One((wt, wk))
-                                    if wk.len() <= 8
-                                        && txn
-                                            .rowid_trees
-                                            .first()
-                                            .is_none_or(|tr| tr.tree_id == *wt) =>
-                                {
-                                    let mut buf = [0u8; 8];
-                                    if let Some(dst) = buf.get_mut(..wk.len()) {
-                                        dst.copy_from_slice(wk.as_slice());
-                                    }
-                                    Some((*wt, buf, wk.len()))
-                                }
-                                _ => None,
+            }) = remaining_target.take()
+            {
+                let safe_ts_limit = STATUS_PENDING_BIT.min(TX).saturating_sub(
+                    u64::try_from(COMBINER_SLOTS)
+                        .unwrap_or(64)
+                        .saturating_mul(2),
+                );
+                if let Some(slot_idx) = self.combiner.try_claim_slot() {
+                    let pub_shared = self.clock.publish_gate.read();
+                    let can_run_parallel = self.clock.next_commit_ts.load(Ordering::Acquire)
+                        < safe_ts_limit
+                        && self.combiner.slots.get(slot_idx).is_some();
+                    if !can_run_parallel {
+                        drop(pub_shared);
+                        if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                            slot.busy.store(false, Ordering::Release);
+                        }
+                        remaining_target = Some(CommitLogTarget::RedoFast {
+                            redo,
+                            fixed_lane,
+                            frame,
+                            payload,
+                        });
+                    } else {
+                        let pre_check: Result<()> = (|| {
+                            if self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen {
+                                return Err(LimboError::SchemaConflict);
                             }
-                        } else {
-                            None
-                        };
-                    if let Some(slot) = self.combiner.slots.get(slot_idx) {
-                        if let Some((wt, key_buf, key_len)) = inline_key {
-                            let (has_rowid_tree, has_rowid_max, rowid_max) =
-                                match txn.rowid_trees.first() {
-                                    Some(tr) => match tr.max_touched {
-                                        Some(m) => (true, true, m),
-                                        None => (true, false, 0),
-                                    },
-                                    None => (false, false, 0),
+                            redo.usable()?;
+                            for tr in &txn.rowid_trees {
+                                self.with_tree_or_dropped_unpinned(tr.tree_id, |_| {})?;
+                            }
+                            Ok(())
+                        })();
+                        match pre_check {
+                            Err(e) => {
+                                drop(pub_shared);
+                                if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                                    slot.busy.store(false, Ordering::Release);
+                                }
+                                parallel_done = Some((Err(e), None));
+                            }
+                            Ok(()) => {
+                                let Some(slot) = self.combiner.slots.get(slot_idx) else {
+                                    drop(pub_shared);
+                                    self.abort(txn, d)?;
+                                    return Err(LimboError::InternalError(
+                                        "versioned storage: missing parallel publish slot".into(),
+                                    ));
                                 };
-                            slot.inline_txn_id.store(txn.id, Ordering::Relaxed);
-                            slot.inline_start.store(txn.start, Ordering::Relaxed);
-                            slot.inline_schema_seen
-                                .store(txn.schema_seen, Ordering::Relaxed);
-                            slot.inline_tree_id.store(wt, Ordering::Relaxed);
-                            slot.inline_key_words
-                                .store(u64::from_ne_bytes(key_buf), Ordering::Relaxed);
-                            slot.inline_rowid_max.store(rowid_max, Ordering::Relaxed);
-                            slot.inline_meta.store(
-                                pack_inline_meta(
-                                    key_len,
-                                    eff_validation,
-                                    has_rowid_tree,
-                                    has_rowid_max,
-                                    fixed_lane,
-                                ),
-                                Ordering::Relaxed,
-                            );
-                            slot.is_inline.store(true, Ordering::Release);
-                            slot.state.store(SLOT_SUBMITTED, Ordering::Release);
-                        } else {
-                            let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
-                                .rowid_trees
-                                .iter()
-                                .map(|tr| (tr.tree_id, tr.max_touched))
-                                .collect();
-                            let req = FastPublishReq {
-                                txn_id: txn.id,
-                                start: txn.start,
-                                schema_seen: txn.schema_seen,
-                                eff_validation,
-                                has_changes,
-                                changes_catalog,
-                                reads,
-                                read_bytes,
-                                prepared_writes,
-                                write_tree_mask: txn_write_mask,
-                                rowid_trees,
-                                redo: Arc::clone(redo),
-                                fixed_lane,
-                                waiter: None,
-                            };
-                            *slot.req.lock() = Some(req);
-                            slot.is_inline.store(false, Ordering::Release);
-                            slot.state.store(SLOT_SUBMITTED, Ordering::Release);
+                                let lb = self.clock.next_commit_ts.load(Ordering::Acquire);
+                                slot.publishing_ts
+                                    .store(lb.saturating_add(1), Ordering::SeqCst);
+                                let prev = self.clock.next_commit_ts.fetch_add(1, Ordering::SeqCst);
+                                let ts = prev.saturating_add(1);
+                                match self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
+                                    Err(e) => {
+                                        slot.publishing_ts.store(0, Ordering::SeqCst);
+                                        drop(pub_shared);
+                                        slot.busy.store(false, Ordering::Release);
+                                        parallel_done = Some((Err(e), None));
+                                    }
+                                    Ok(()) => {
+                                        let _ = redo.begin_in_flight(Some(slot_idx), ts);
+                                        let turn = redo.current_turn();
+                                        slot.last_parallel_ts.store(ts, Ordering::Relaxed);
+                                        if !self.clock.any_parallel.load(Ordering::Relaxed) {
+                                            self.clock.any_parallel.store(true, Ordering::Release);
+                                        }
+                                        slot.publishing_ts.store(0, Ordering::SeqCst);
+                                        let lane =
+                                            fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                                        if self
+                                            .clock
+                                            .visible
+                                            .compare_exchange(
+                                                prev,
+                                                ts,
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                            )
+                                            .is_err()
+                                        {
+                                            let active_slots = self.combiner.active_slots();
+                                            self.clock.advance_visible_through(
+                                                ts,
+                                                &self.combiner.slots,
+                                                active_slots,
+                                            );
+                                        }
+                                        for tr in &txn.rowid_trees {
+                                            if let Some(max_touched) = tr.max_touched {
+                                                let _ = self.with_tree_or_dropped_unpinned(
+                                                    tr.tree_id,
+                                                    |t| {
+                                                        t.note_committed_rowid(max_touched);
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        drop(pub_shared);
+
+                                        struct ParInFlightGuard<'r> {
+                                            redo: &'r Redo,
+                                            slot_idx: usize,
+                                            ts: Ts,
+                                        }
+                                        impl Drop for ParInFlightGuard<'_> {
+                                            fn drop(&mut self) {
+                                                self.redo
+                                                    .end_in_flight(Some(self.slot_idx), self.ts);
+                                            }
+                                        }
+                                        let slice: &[u8] = match &payload {
+                                            FastRedoPayload::Raw => txn.redo.as_bytes(),
+                                            FastRedoPayload::CompressedInline(buf) => {
+                                                buf.as_slice()
+                                            }
+                                        };
+                                        let append_res = {
+                                            let _inflight = ParInFlightGuard { redo, slot_idx, ts };
+                                            redo.ready_framed(lane, ts, &frame, slice).and_then(
+                                                |ready| redo.push_framed_parallel(ready, turn),
+                                            )
+                                        };
+                                        slot.busy.store(false, Ordering::Release);
+                                        match append_res {
+                                            Ok(()) => {
+                                                parallel_done = Some((Ok(ts), Some(lane)));
+                                            }
+                                            Err(e) => {
+                                                redo.poison();
+                                                txn.finalized = true;
+                                                let _ =
+                                                    self.leave_rowid_trees(&mut txn.rowid_trees);
+                                                return Err(e);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    let bit = 1u64.wrapping_shl(u32::try_from(slot_idx).unwrap_or(0));
-                    self.combiner.pending_mask.fetch_or(bit, Ordering::SeqCst);
-                    if !self.combiner.combiner_active.load(Ordering::Acquire)
-                        && self
-                            .combiner
-                            .combiner_active
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                    {
-                        self.drain_combiner_slots();
-                    }
-                    self.wait_combiner_slot(slot_idx)
                 } else {
+                    remaining_target = Some(CommitLogTarget::RedoFast {
+                        redo,
+                        fixed_lane,
+                        frame,
+                        payload,
+                    });
+                }
+            }
+        }
+
+        let (published_ts, chosen_lane) = if let Some(done) = parallel_done {
+            done
+        } else {
+            let Some(target) = remaining_target else {
+                self.abort(txn, d)?;
+                return Err(LimboError::InternalError(
+                    "versioned storage: missing commit log target".into(),
+                ));
+            };
+            let txn_write_mask = txn
+                .changed
+                .iter()
+                .fold(0u64, |mask, (tree, _)| mask | tree_bit(*tree));
+            if matches!(eff_validation, Validation::Precision | Validation::Ssi) {
+                reads.prepare_sorted(self);
+            }
+            let needs_sorted_writes = has_changes
+                && (self.keeps_reads(&txn)
+                    || matches!(self.validation, Validation::Precision | Validation::Ssi)
+                    || matches!(eff_validation, Validation::Ssi));
+            let mut prepared_writes = if needs_sorted_writes {
+                if let [single] = txn.changed.as_slice() {
+                    KeptWrites::One((single.0, ReadKey::from_slice(&single.1)))
+                } else {
+                    let mut w = Vec::new();
+                    if w.try_reserve_exact(txn.changed.len()).is_err() {
+                        drop(target);
+                        if read_bytes > 0 {
+                            txn.release_credit(read_bytes);
+                        }
+                        self.abort(txn, d)?;
+                        return Err(LimboError::OutOfMemory);
+                    }
+                    for (tree, key) in &txn.changed {
+                        w.push((*tree, ReadKey::from_slice(key)));
+                    }
+                    sort_tree_key_pairs(self, &mut w);
+                    KeptWrites::Many(w)
+                }
+            } else {
+                KeptWrites::Empty
+            };
+
+            let use_fast_combiner =
+                txn.overflow.is_none() && !matches!(eff_validation, Validation::Occ);
+            match target {
+                CommitLogTarget::RedoFast {
+                    redo,
+                    fixed_lane,
+                    frame,
+                    payload,
+                } if use_fast_combiner => {
+                    let cached_redo = self.combiner.cached_redo.get_or_init(|| Arc::clone(redo));
+                    let claimed_slot = self.combiner.try_claim_slot();
+                    let publish_res = if let Some(slot_idx) = claimed_slot {
+                        let inline_key: Option<(u64, [u8; 8], usize)> =
+                            if Arc::ptr_eq(cached_redo, redo)
+                                && !changes_catalog
+                                && reads.is_empty()
+                                && !reads.lost
+                                && read_bytes == 0
+                                && txn.rowid_trees.len() <= 1
+                            {
+                                match &prepared_writes {
+                                    KeptWrites::One((wt, wk))
+                                        if wk.len() <= 8
+                                            && txn
+                                                .rowid_trees
+                                                .first()
+                                                .is_none_or(|tr| tr.tree_id == *wt) =>
+                                    {
+                                        let mut buf = [0u8; 8];
+                                        if let Some(dst) = buf.get_mut(..wk.len()) {
+                                            dst.copy_from_slice(wk.as_slice());
+                                        }
+                                        Some((*wt, buf, wk.len()))
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                        if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                            if let Some((wt, key_buf, key_len)) = inline_key {
+                                let (has_rowid_tree, has_rowid_max, rowid_max) =
+                                    match txn.rowid_trees.first() {
+                                        Some(tr) => match tr.max_touched {
+                                            Some(m) => (true, true, m),
+                                            None => (true, false, 0),
+                                        },
+                                        None => (false, false, 0),
+                                    };
+                                slot.inline_txn_id.store(txn.id, Ordering::Relaxed);
+                                slot.inline_start.store(txn.start, Ordering::Relaxed);
+                                slot.inline_schema_seen
+                                    .store(txn.schema_seen, Ordering::Relaxed);
+                                slot.inline_tree_id.store(wt, Ordering::Relaxed);
+                                slot.inline_key_words
+                                    .store(u64::from_ne_bytes(key_buf), Ordering::Relaxed);
+                                slot.inline_rowid_max.store(rowid_max, Ordering::Relaxed);
+                                slot.inline_meta.store(
+                                    pack_inline_meta(
+                                        key_len,
+                                        eff_validation,
+                                        has_rowid_tree,
+                                        has_rowid_max,
+                                        fixed_lane,
+                                    ),
+                                    Ordering::Relaxed,
+                                );
+                                slot.is_inline.store(true, Ordering::Release);
+                                slot.state.store(SLOT_SUBMITTED, Ordering::Release);
+                            } else {
+                                let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
+                                    .rowid_trees
+                                    .iter()
+                                    .map(|tr| (tr.tree_id, tr.max_touched))
+                                    .collect();
+                                let req = FastPublishReq {
+                                    txn_id: txn.id,
+                                    start: txn.start,
+                                    schema_seen: txn.schema_seen,
+                                    eff_validation,
+                                    has_changes,
+                                    changes_catalog,
+                                    reads,
+                                    read_bytes,
+                                    prepared_writes,
+                                    write_tree_mask: txn_write_mask,
+                                    rowid_trees,
+                                    redo: Arc::clone(redo),
+                                    fixed_lane,
+                                    waiter: None,
+                                };
+                                *slot.req.lock() = Some(req);
+                                slot.is_inline.store(false, Ordering::Release);
+                                slot.state.store(SLOT_SUBMITTED, Ordering::Release);
+                            }
+                        }
+                        let bit = 1u64.wrapping_shl(u32::try_from(slot_idx).unwrap_or(0));
+                        self.combiner.pending_mask.fetch_or(bit, Ordering::SeqCst);
+                        if !self.combiner.combiner_active.load(Ordering::Acquire)
+                            && self
+                                .combiner
+                                .combiner_active
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            self.drain_combiner_slots();
+                        }
+                        self.wait_combiner_slot(slot_idx)
+                    } else {
+                        let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
+                            .rowid_trees
+                            .iter()
+                            .map(|tr| (tr.tree_id, tr.max_touched))
+                            .collect();
+                        let waiter = txn
+                            .commit_waiter
+                            .get_or_insert_with(|| Arc::new(CommitWaiter::new()))
+                            .clone();
+                        waiter.reset();
+                        let req = FastPublishReq {
+                            txn_id: txn.id,
+                            start: txn.start,
+                            schema_seen: txn.schema_seen,
+                            eff_validation,
+                            has_changes,
+                            changes_catalog,
+                            reads,
+                            read_bytes,
+                            prepared_writes,
+                            write_tree_mask: txn_write_mask,
+                            rowid_trees,
+                            redo: Arc::clone(redo),
+                            fixed_lane,
+                            waiter: Some(Arc::clone(&waiter)),
+                        };
+                        {
+                            let mut ov = self.combiner.overflow.lock();
+                            ov.push(req);
+                            self.combiner
+                                .overflow_nonempty
+                                .store(true, Ordering::SeqCst);
+                        }
+                        if !self.combiner.combiner_active.load(Ordering::Acquire)
+                            && self
+                                .combiner
+                                .combiner_active
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            self.drain_combiner_slots();
+                        }
+                        waiter.wait(self).result
+                    };
+                    match publish_res {
+                        Ok((ts, lane, turn)) => {
+                            struct InFlightGuard<'r> {
+                                redo: &'r Redo,
+                                slot_idx: Option<usize>,
+                                ts: Ts,
+                            }
+                            impl Drop for InFlightGuard<'_> {
+                                fn drop(&mut self) {
+                                    self.redo.end_in_flight(self.slot_idx, self.ts);
+                                }
+                            }
+                            let slice: &[u8] = match &payload {
+                                FastRedoPayload::Raw => txn.redo.as_bytes(),
+                                FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                            };
+                            let append_res = {
+                                let _inflight = InFlightGuard {
+                                    redo,
+                                    slot_idx: claimed_slot,
+                                    ts,
+                                };
+                                redo.ready_framed(lane, ts, &frame, slice)
+                                    .and_then(|ready| redo.push_framed_parallel(ready, turn))
+                            };
+                            if let Some(slot_idx) = claimed_slot {
+                                if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                                    slot.busy.store(false, Ordering::Release);
+                                }
+                            }
+                            match append_res {
+                                Ok(()) => (Ok(ts), Some(lane)),
+                                Err(e) => {
+                                    redo.poison();
+                                    txn.finalized = true;
+                                    let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(slot_idx) = claimed_slot {
+                                if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                                    slot.busy.store(false, Ordering::Release);
+                                }
+                            }
+                            if matches!(e, LimboError::SerializationFailure)
+                                && !txn.changed.is_empty()
+                                && self.clock.hot_keys().is_some()
+                            {
+                                for (tree, key) in &txn.changed {
+                                    self.clock
+                                        .observe_hot_key_conflict(*tree, key, txn.started_at);
+                                }
+                            }
+                            (Err(e), None)
+                        }
+                    }
+                }
+                CommitLogTarget::RedoFast {
+                    redo,
+                    fixed_lane,
+                    frame,
+                    payload,
+                } => {
                     let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
                         .rowid_trees
                         .iter()
                         .map(|tr| (tr.tree_id, tr.max_touched))
                         .collect();
-                    let waiter = txn
-                        .commit_waiter
-                        .get_or_insert_with(|| Arc::new(CommitWaiter::new()))
-                        .clone();
-                    waiter.reset();
-                    let req = FastPublishReq {
-                        txn_id: txn.id,
-                        start: txn.start,
-                        schema_seen: txn.schema_seen,
-                        eff_validation,
-                        has_changes,
-                        changes_catalog,
-                        reads,
-                        read_bytes,
-                        prepared_writes,
-                        write_tree_mask: txn_write_mask,
-                        rowid_trees,
-                        redo: Arc::clone(redo),
-                        fixed_lane,
-                        waiter: Some(Arc::clone(&waiter)),
-                    };
-                    {
-                        let mut ov = self.combiner.overflow.lock();
-                        ov.push(req);
-                        self.combiner
-                            .overflow_nonempty
-                            .store(true, Ordering::SeqCst);
-                    }
-                    if !self.combiner.combiner_active.load(Ordering::Acquire)
-                        && self
-                            .combiner
-                            .combiner_active
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                    {
-                        self.drain_combiner_slots();
-                    }
-                    waiter.wait(self).result
-                };
-                match publish_res {
-                    Ok((ts, lane, turn)) => {
-                        // Execute redo framing + stripe append 100% in parallel off `Clock::publish`
-                        // while holding `Redo::in_flight` (and `claimed_slot`'s `busy` bit).
-                        struct InFlightGuard<'r> {
-                            redo: &'r Redo,
-                            slot_idx: Option<usize>,
-                            ts: Ts,
-                        }
-                        impl Drop for InFlightGuard<'_> {
-                            fn drop(&mut self) {
-                                self.redo.end_in_flight(self.slot_idx, self.ts);
-                            }
-                        }
-                        let slice: &[u8] = match &payload {
-                            FastRedoPayload::Raw => txn.redo.as_bytes(),
-                            FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                    let mut chosen_lane = fixed_lane.unwrap_or_else(|| redo.route_lane(0));
+                    let (res, batch_freed) = {
+                        let (_pub_guard, last) = self.clock.lock_publish_exclusive();
+                        let mut recent = self.recent.write();
+                        let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
+                            self.combiner.parallel_max_ts()
+                        } else {
+                            0
                         };
-                        let append_res = {
-                            let _inflight = InFlightGuard {
-                                redo,
-                                slot_idx: claimed_slot,
-                                ts,
+                        let mut batch_freed = self.let_go_accum(&mut recent, parallel_max_ts);
+                        let mut batch_ts = last;
+                        let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
+                        let res = {
+                            let mut ctx = PublishBatchCtx {
+                                batch_ts: &mut batch_ts,
+                                recent: &mut recent,
+                                committed_rowids: &mut committed_rowids,
+                                batch_freed: &mut batch_freed,
+                                batch_cat_epoch: self.catalog_epoch.load(Ordering::Acquire),
+                                validated_tree: None,
+                                parallel_max_ts,
+                                descender: d,
                             };
-                            redo.ready_framed(lane, ts, &frame, slice)
-                                .and_then(|ready| redo.push_framed_parallel(ready, turn))
+                            self.publish_one_commit_locked(
+                                PublishCommitInput {
+                                    txn_id: txn.id,
+                                    start: txn.start,
+                                    schema_seen: txn.schema_seen,
+                                    eff_validation,
+                                    has_changes,
+                                    changes_catalog,
+                                    overflow: txn.overflow.as_ref(),
+                                    rowid_trees: &rowid_trees,
+                                    reads: &mut reads,
+                                    read_bytes,
+                                    prepared_writes: &mut prepared_writes,
+                                    txn_write_mask,
+                                },
+                                &mut ctx,
+                                Some(&txn),
+                                |ts| {
+                                    let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                                    chosen_lane = lane;
+                                    let slice: &[u8] = match &payload {
+                                        FastRedoPayload::Raw => txn.redo.as_bytes(),
+                                        FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                                    };
+                                    let ready = redo.ready_framed(lane, ts, &frame, slice)?;
+                                    redo.push_framed(ready)
+                                },
+                            )
                         };
-                        if let Some(slot_idx) = claimed_slot {
-                            if let Some(slot) = self.combiner.slots.get(slot_idx) {
-                                slot.busy.store(false, Ordering::Release);
+                        if res.is_ok() {
+                            if !committed_rowids.is_empty() {
+                                self.apply_committed_rowids(&committed_rowids);
                             }
+                            self.clock.next_commit_ts.store(batch_ts, Ordering::Release);
+                            self.clock.visible.store(batch_ts, Ordering::Release);
                         }
-                        match append_res {
-                            Ok(()) => (Ok(ts), Some(lane)),
-                            Err(e) => {
-                                // Commit `ts` is already published in memory; poison redo so
-                                // durability never advances past `ts - 1` (`T-T1.3.1`), release
-                                // rowid registrations cleanly, and return the error.
-                                redo.poison();
-                                txn.finalized = true;
-                                let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
-                                return Err(e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(slot_idx) = claimed_slot {
-                            if let Some(slot) = self.combiner.slots.get(slot_idx) {
-                                slot.busy.store(false, Ordering::Release);
-                            }
-                        }
-                        if matches!(e, LimboError::SerializationFailure)
-                            && !txn.changed.is_empty()
-                            && self.clock.hot_keys().is_some()
-                        {
-                            for (tree, key) in &txn.changed {
-                                self.clock
-                                    .observe_hot_key_conflict(*tree, key, txn.started_at);
-                            }
-                        }
-                        (Err(e), None)
-                    }
-                }
-            }
-            CommitLogTarget::RedoFast {
-                redo,
-                fixed_lane,
-                frame,
-                payload,
-            } => {
-                let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
-                    .rowid_trees
-                    .iter()
-                    .map(|tr| (tr.tree_id, tr.max_touched))
-                    .collect();
-                let mut chosen_lane = fixed_lane.unwrap_or_else(|| redo.route_lane(0));
-                let (res, batch_freed) = {
-                    let mut last = self.clock.publish.lock();
-                    let mut recent = self.recent.write();
-                    let mut batch_freed = self.let_go_accum(&mut recent);
-                    let mut batch_ts = *last;
-                    let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
-                    let res = {
-                        let mut ctx = PublishBatchCtx {
-                            batch_ts: &mut batch_ts,
-                            recent: &mut recent,
-                            committed_rowids: &mut committed_rowids,
-                            batch_freed: &mut batch_freed,
-                            batch_cat_epoch: self.catalog_epoch.load(Ordering::Acquire),
-                            validated_tree: None,
-                        };
-                        self.publish_one_commit_locked(
-                            PublishCommitInput {
-                                txn_id: txn.id,
-                                start: txn.start,
-                                schema_seen: txn.schema_seen,
-                                eff_validation,
-                                has_changes: !txn.changed.is_empty(),
-                                changes_catalog: self.changes_catalog(&txn),
-                                overflow: txn.overflow.as_ref(),
-                                rowid_trees: &rowid_trees,
-                                reads: &mut reads,
-                                read_bytes,
-                                prepared_writes: &mut prepared_writes,
-                                txn_write_mask,
-                            },
-                            &mut ctx,
-                            Some((&txn, d)),
-                            |ts| {
-                                let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                                chosen_lane = lane;
-                                let slice: &[u8] = match &payload {
-                                    FastRedoPayload::Raw => txn.redo.as_bytes(),
-                                    FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
-                                };
-                                let ready = redo.ready_framed(lane, ts, &frame, slice)?;
-                                redo.push_framed(ready)
-                            },
-                        )
+                        (res, batch_freed)
                     };
-                    if res.is_ok() {
-                        if !committed_rowids.is_empty() {
-                            self.apply_committed_rowids(&committed_rowids);
+                    if batch_freed > 0 {
+                        self.clock.budget.credit_budget().give(batch_freed);
+                    }
+                    if matches!(res, Err(LimboError::SerializationFailure))
+                        && !txn.changed.is_empty()
+                        && self.clock.hot_keys().is_some()
+                    {
+                        for (tree, key) in &txn.changed {
+                            self.clock
+                                .observe_hot_key_conflict(*tree, key, txn.started_at);
                         }
-                        *last = batch_ts;
-                        self.clock.visible.store(batch_ts, Ordering::Release);
                     }
-                    (res, batch_freed)
-                };
-                if batch_freed > 0 {
-                    self.clock.budget.credit_budget().give(batch_freed);
+                    drop(prepared_writes);
+                    (res, Some(chosen_lane))
                 }
-                if matches!(res, Err(LimboError::SerializationFailure))
-                    && !txn.changed.is_empty()
-                    && self.clock.hot_keys().is_some()
-                {
-                    for (tree, key) in &txn.changed {
-                        self.clock
-                            .observe_hot_key_conflict(*tree, key, txn.started_at);
-                    }
-                }
-                drop(prepared_writes);
-                (res, Some(chosen_lane))
-            }
-            CommitLogTarget::Custom { prepared, log } => {
-                let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
-                    .rowid_trees
-                    .iter()
-                    .map(|tr| (tr.tree_id, tr.max_touched))
-                    .collect();
-                let (res, batch_freed) = {
-                    let mut last = self.clock.publish.lock();
-                    let mut recent = self.recent.write();
-                    let mut batch_freed = self.let_go_accum(&mut recent);
-                    let mut batch_ts = *last;
-                    let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
-                    let res = {
-                        let mut ctx = PublishBatchCtx {
-                            batch_ts: &mut batch_ts,
-                            recent: &mut recent,
-                            committed_rowids: &mut committed_rowids,
-                            batch_freed: &mut batch_freed,
-                            batch_cat_epoch: self.catalog_epoch.load(Ordering::Acquire),
-                            validated_tree: None,
+                CommitLogTarget::Custom { prepared, log } => {
+                    let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
+                        .rowid_trees
+                        .iter()
+                        .map(|tr| (tr.tree_id, tr.max_touched))
+                        .collect();
+                    let (res, batch_freed) = {
+                        let (_pub_guard, last) = self.clock.lock_publish_exclusive();
+                        let mut recent = self.recent.write();
+                        let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
+                            self.combiner.parallel_max_ts()
+                        } else {
+                            0
                         };
-                        self.publish_one_commit_locked(
-                            PublishCommitInput {
-                                txn_id: txn.id,
-                                start: txn.start,
-                                schema_seen: txn.schema_seen,
-                                eff_validation,
-                                has_changes: !txn.changed.is_empty(),
-                                changes_catalog: self.changes_catalog(&txn),
-                                overflow: txn.overflow.as_ref(),
-                                rowid_trees: &rowid_trees,
-                                reads: &mut reads,
-                                read_bytes,
-                                prepared_writes: &mut prepared_writes,
-                                txn_write_mask,
-                            },
-                            &mut ctx,
-                            Some((&txn, d)),
-                            |ts| log(ts, &txn.redo, prepared),
-                        )
-                    };
-                    if res.is_ok() {
-                        if !committed_rowids.is_empty() {
-                            self.apply_committed_rowids(&committed_rowids);
+                        let mut batch_freed = self.let_go_accum(&mut recent, parallel_max_ts);
+                        let mut batch_ts = last;
+                        let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
+                        let res = {
+                            let mut ctx = PublishBatchCtx {
+                                batch_ts: &mut batch_ts,
+                                recent: &mut recent,
+                                committed_rowids: &mut committed_rowids,
+                                batch_freed: &mut batch_freed,
+                                batch_cat_epoch: self.catalog_epoch.load(Ordering::Acquire),
+                                validated_tree: None,
+                                parallel_max_ts,
+                                descender: d,
+                            };
+                            self.publish_one_commit_locked(
+                                PublishCommitInput {
+                                    txn_id: txn.id,
+                                    start: txn.start,
+                                    schema_seen: txn.schema_seen,
+                                    eff_validation,
+                                    has_changes,
+                                    changes_catalog,
+                                    overflow: txn.overflow.as_ref(),
+                                    rowid_trees: &rowid_trees,
+                                    reads: &mut reads,
+                                    read_bytes,
+                                    prepared_writes: &mut prepared_writes,
+                                    txn_write_mask,
+                                },
+                                &mut ctx,
+                                Some(&txn),
+                                |ts| log(ts, &txn.redo, prepared),
+                            )
+                        };
+                        if res.is_ok() {
+                            if !committed_rowids.is_empty() {
+                                self.apply_committed_rowids(&committed_rowids);
+                            }
+                            self.clock.next_commit_ts.store(batch_ts, Ordering::Release);
+                            self.clock.visible.store(batch_ts, Ordering::Release);
                         }
-                        *last = batch_ts;
-                        self.clock.visible.store(batch_ts, Ordering::Release);
+                        (res, batch_freed)
+                    };
+                    if batch_freed > 0 {
+                        self.clock.budget.credit_budget().give(batch_freed);
                     }
-                    (res, batch_freed)
-                };
-                if batch_freed > 0 {
-                    self.clock.budget.credit_budget().give(batch_freed);
-                }
-                if matches!(res, Err(LimboError::SerializationFailure))
-                    && !txn.changed.is_empty()
-                    && self.clock.hot_keys().is_some()
-                {
-                    for (tree, key) in &txn.changed {
-                        self.clock
-                            .observe_hot_key_conflict(*tree, key, txn.started_at);
+                    if matches!(res, Err(LimboError::SerializationFailure))
+                        && !txn.changed.is_empty()
+                        && self.clock.hot_keys().is_some()
+                    {
+                        for (tree, key) in &txn.changed {
+                            self.clock
+                                .observe_hot_key_conflict(*tree, key, txn.started_at);
+                        }
                     }
+                    drop(prepared_writes);
+                    (res, None)
                 }
-                drop(prepared_writes);
-                (res, None)
             }
         };
 
-        let (ts, rowid_released) = match published_ts {
+        let track_hot_keys = self.clock.hot_keys().is_some();
+        let (ts, rowid_released, stamping) = match published_ts {
             Ok(ts) => {
                 txn.finalized = true;
-                let rowid_released = if txn.wrote() {
-                    self.leave_rowid_trees(&mut txn.rowid_trees)
+                // Single-tree point-write fast path: fuse `rowid_leave_user` + head stamping
+                // under ONE `TreeTable` lookup (`ArcSwap::load`) instead of two.
+                let fused = if txn.wrote() && txn.rowid_trees.len() == 1 && txn.changed.len() == 1 {
+                    match (txn.rowid_trees.first(), txn.changed.first()) {
+                        (Some(track), Some((tree, key))) if track.tree_id == *tree => {
+                            let track = *track;
+                            txn.rowid_trees.clear();
+                            let tree = *tree;
+                            let mut rowid_res: Result<()> = Ok(());
+                            let stamp_res = match self.with_tree_slot_unpinned(tree, |t| {
+                                rowid_res = t.rowid_leave_user(track.shard);
+                                let shard = t.heads(key)?;
+                                let heads = shard.read();
+                                if let Some(head) = heads.get(key.as_slice()) {
+                                    if head.stamp_writer(txn.id, ts) {
+                                        let _ = shard.open_writers.try_update(
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                            |n| n.checked_sub(1),
+                                        );
+                                    }
+                                }
+                                Ok(())
+                            }) {
+                                Some(res) => res,
+                                None => Ok(()),
+                            };
+                            if track_hot_keys {
+                                self.clock.observe_hot_key_commit(tree, key);
+                            }
+                            Some((rowid_res, stamp_res))
+                        }
+                        _ => None,
+                    }
                 } else {
-                    self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees)
+                    None
                 };
-                (ts, rowid_released)
+                if let Some((rowid_res, stamp_res)) = fused {
+                    (ts, rowid_res, stamp_res)
+                } else {
+                    let rowid_released = if txn.wrote() {
+                        self.leave_rowid_trees(&mut txn.rowid_trees)
+                    } else {
+                        self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees)
+                    };
+                    // Stamp each contiguous tree run under one tree-slot load and shared shard
+                    // read locks (`Head.writer: AtomicU64`), avoiding per-row `arc_swap` reloads
+                    // and exclusive shard write-lock convoys across concurrent multi-row writers.
+                    let stamping = (|| -> Result<()> {
+                        let mut idx = 0usize;
+                        while let Some((tree, _)) = txn.changed.get(idx) {
+                            let tree = *tree;
+                            let mut end = idx.saturating_add(1);
+                            while txn.changed.get(end).is_some_and(|(t, _)| *t == tree) {
+                                end = end.saturating_add(1);
+                            }
+                            let run = txn.changed.get(idx..end).unwrap_or(&[]);
+                            if let Some(stamped) = self.with_tree_slot_unpinned(tree, |t| {
+                                for (_, key) in run {
+                                    let shard = t.heads(key)?;
+                                    let heads = shard.read();
+                                    if let Some(head) = heads.get(key.as_slice()) {
+                                        if head.stamp_writer(txn.id, ts) {
+                                            let _ = shard.open_writers.try_update(
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                                |n| n.checked_sub(1),
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            }) {
+                                stamped?;
+                            }
+                            if track_hot_keys {
+                                for (_, key) in run {
+                                    self.clock.observe_hot_key_commit(tree, key);
+                                }
+                            }
+                            idx = end;
+                        }
+                        Ok(())
+                    })();
+                    (ts, rowid_released, stamping)
+                }
             }
             Err(e) => {
                 self.abort(txn, d)?;
                 return Err(e);
             }
         };
-        let track_hot_keys = self.clock.hot_keys().is_some();
-        // Stamp each contiguous tree run under one tree-slot load and shared shard read locks
-        // (`Head.writer: AtomicU64`), avoiding per-row `arc_swap` reloads and exclusive shard
-        // write-lock convoys across concurrent multi-row writers.
-        let stamping = (|| -> Result<()> {
-            let mut idx = 0usize;
-            while let Some((tree, _)) = txn.changed.get(idx) {
-                let tree = *tree;
-                let mut end = idx.saturating_add(1);
-                while txn.changed.get(end).is_some_and(|(t, _)| *t == tree) {
-                    end = end.saturating_add(1);
-                }
-                let run = txn.changed.get(idx..end).unwrap_or(&[]);
-                if let Some(stamped) = self.with_tree_slot_unpinned(tree, |t| {
-                    for (_, key) in run {
-                        let shard = t.heads(key)?;
-                        let heads = shard.read();
-                        if let Some(head) = heads.get(key.as_slice()) {
-                            if head.stamp_writer(txn.id, ts) {
-                                let _ = shard.open_writers.try_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |n| n.checked_sub(1),
-                                );
-                            }
-                        }
-                    }
-                    Ok(())
-                }) {
-                    stamped?;
-                }
-                if track_hot_keys {
-                    for (_, key) in run {
-                        self.clock.observe_hot_key_commit(tree, key);
-                    }
-                }
-                idx = end;
-            }
-            Ok(())
-        })();
         // A row left unstamped still names the id, which its status slab or overflow map must go
         // on resolving.
         let stamped_all = stamping.is_ok();
@@ -9721,15 +10579,138 @@ impl Versioned {
         }
     }
 
-    /// Whether the commit may go ahead (decision 5) under the publish lock with `recent`
+    /// Validates read-set points and spans directly against tree heads, undo chains, and graveyard
+    /// entries when one or more blind/FWW-subsumed writes committed via the parallel lock-free
+    /// sequencer after `vmeta.start` (`AC-NS.2.1`).
+    ///
+    /// - Under [`Validation::Precision`], returns `Err(SerializationFailure)` as soon as any key
+    ///   or span has a committed version `ts > vmeta.start`.
+    /// - Under [`Validation::Ssi`], returns the smallest committed `ts > vmeta.start` across all
+    ///   read points and spans so the caller folds it into `out_first` and checks `in_last >= out_first`.
+    fn validate_reads_against_tree(
+        &self,
+        vmeta: ValidateMeta,
+        reads: &Reads,
+        d: &mut Descender,
+        guard: &EpochGuard<'_>,
+    ) -> Result<Option<Ts>> {
+        let abort_on_any = matches!(vmeta.eff_validation, Validation::Precision);
+        let mut min_out: Option<Ts> = None;
+        for (tree, key) in &reads.points {
+            let hit = self.with_tree_pinned(*tree, guard, |t| {
+                let mut found: Option<Ts> = None;
+                let shard = t.heads(key)?;
+                if shard.len.load(Ordering::Acquire) > 0 {
+                    let heads = shard.read();
+                    if let Some(head) = heads.get(key.as_slice()) {
+                        found = t.min_committed_ts_after(&self.clock, head, vmeta.start, guard)?;
+                    }
+                }
+                if (!abort_on_any || found.is_none()) && t.needs_graveyard(vmeta.start) {
+                    if let Some(entry) = t
+                        .graveyard
+                        .get()
+                        .and_then(|gy| gy.lookup_as_of(key.as_slice(), vmeta.start))
+                    {
+                        let mut gy_ts = entry.delete_ts;
+                        if let Some(older) = t.min_undo_ts_after(entry.prev_handle, vmeta.start)? {
+                            gy_ts = gy_ts.min(older);
+                        }
+                        found = Some(found.map_or(gy_ts, |cur| cur.min(gy_ts)));
+                    }
+                }
+                Ok(found)
+            })?;
+            if let Some(ts) = hit {
+                if abort_on_any {
+                    return Err(LimboError::SerializationFailure);
+                }
+                min_out = Some(min_out.map_or(ts, |o| o.min(ts)));
+            }
+        }
+        for s in &reads.spans {
+            let hit = self.with_tree_pinned(s.tree, guard, |t| {
+                let cmp = t.tree.compare();
+                let mut found: Option<Ts> = None;
+                let has_any_heads = t.has_any_heads();
+                if has_any_heads {
+                    t.tree
+                        .scan_with(&self.pool, d, s.from.as_deref(), |key, cell| {
+                            if s.to
+                                .as_deref()
+                                .is_some_and(|to| cmp(key, to) == Order::Greater)
+                            {
+                                return Ok(false);
+                            }
+                            if cell.flags.versioned {
+                                let shard = t.heads(key)?;
+                                if shard.len.load(Ordering::Acquire) > 0 {
+                                    let heads = shard.read();
+                                    if let Some(head) = heads.get(key) {
+                                        if let Some(ts) = t.min_committed_ts_after(
+                                            &self.clock,
+                                            head,
+                                            vmeta.start,
+                                            guard,
+                                        )? {
+                                            found = Some(found.map_or(ts, |cur| cur.min(ts)));
+                                            if abort_on_any {
+                                                return Ok(false);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(true)
+                        })?;
+                }
+                if (!abort_on_any || found.is_none()) && t.needs_graveyard(vmeta.start) {
+                    if let Some(gy) = t.graveyard.get() {
+                        gy.visit_as_of(.., vmeta.start, |key, entry| {
+                            let in_span = s
+                                .from
+                                .as_deref()
+                                .is_none_or(|f| cmp(f, key) != Order::Greater)
+                                && s.to
+                                    .as_deref()
+                                    .is_none_or(|to| cmp(key, to) != Order::Greater);
+                            if in_span {
+                                let mut gy_ts = entry.delete_ts;
+                                if let Some(older) =
+                                    t.min_undo_ts_after(entry.prev_handle, vmeta.start)?
+                                {
+                                    gy_ts = gy_ts.min(older);
+                                }
+                                found = Some(found.map_or(gy_ts, |cur| cur.min(gy_ts)));
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+                Ok(found)
+            })?;
+            if let Some(ts) = hit {
+                if abort_on_any {
+                    return Err(LimboError::SerializationFailure);
+                }
+                min_out = Some(min_out.map_or(ts, |o| o.min(ts)));
+            }
+        }
+        Ok(min_out)
+    }
+
+    /// Whether the commit may go ahead (decision 5) under the exclusive publish gate with `recent`
     /// write-locked.
+    #[allow(clippy::too_many_arguments)]
     fn validate_incremental_meta(
         &self,
         vmeta: ValidateMeta,
         reads: &Reads,
         txn_writes: WriteSetView<'_>,
         recent: &RecentLog,
-        occ_ctx: Option<(&Txn, &mut Descender)>,
+        occ_txn: Option<&Txn>,
+        descender: &mut Descender,
+        parallel_max_ts: Ts,
         pre: PreValidate,
     ) -> Result<Option<Ts>> {
         match vmeta.eff_validation {
@@ -9740,18 +10721,31 @@ impl Versioned {
                 if reads.is_empty() {
                     return Ok(None);
                 }
-                let Some((txn, d)) = occ_ctx else {
+                let Some(txn) = occ_txn else {
                     return Err(LimboError::InternalError(
                         "versioned storage: missing OCC validation context".into(),
                     ));
                 };
                 let guard = self.clock.op_workers.enter_reclaim_epoch()?;
-                self.occ_pinned(txn, reads, d, &guard)?;
+                self.occ_pinned(txn, reads, descender, &guard)?;
                 Ok(None)
             }
             Validation::Precision | Validation::Ssi => {
-                let (out_first, _) =
+                let (mut out_first, in_last) =
                     self.validate_window_meta(vmeta, reads, txn_writes, recent, pre)?;
+                if parallel_max_ts > vmeta.start && !reads.is_empty() {
+                    let guard = self.clock.op_workers.enter_reclaim_epoch()?;
+                    if let Some(tree_out) =
+                        self.validate_reads_against_tree(vmeta, reads, descender, &guard)?
+                    {
+                        out_first = Some(out_first.map_or(tree_out, |o| o.min(tree_out)));
+                        if let (Some(o), Some(i)) = (out_first, in_last) {
+                            if i >= o {
+                                return Err(LimboError::SerializationFailure);
+                            }
+                        }
+                    }
+                }
                 Ok(out_first)
             }
         }
@@ -9839,8 +10833,9 @@ impl Versioned {
 
     /// Drops kept commits no open transaction began before and returns the freed credit byte total
     /// so the publish batch reuses freed credit without touching global `CreditBudget` on steady
-    /// state commits.
-    fn let_go_accum(&self, recent: &mut RecentLog) -> u64 {
+    /// state commits. Also clears `Clock::any_parallel` once every open transaction began at or
+    /// after `parallel_max_ts`.
+    fn let_go_accum(&self, recent: &mut RecentLog, parallel_max_ts: Ts) -> u64 {
         let oldest = self.clock.oldest_txn();
         let mut dropped_ts = 0u64;
         let mut freed_bytes = 0u64;
@@ -9853,6 +10848,9 @@ impl Versioned {
         }
         if dropped_ts > 0 {
             self.clock.advance_gc_floor(dropped_ts);
+        }
+        if parallel_max_ts > 0 && oldest >= parallel_max_ts {
+            self.clock.any_parallel.store(false, Ordering::Release);
         }
         freed_bytes
     }
@@ -10325,6 +11323,7 @@ impl Versioned {
             .and_then(|b| b.get().checked_div(page::PAGE_SIZE))
             .unwrap_or(1)
             .max(1);
+        let _steam_guard = self.clock.snap_workers.enter_steam_window();
         let (open, visible) = self.clock.open_starts();
         let lwm = open.first().map_or(visible, |&oldest| oldest.min(visible));
         self.clock.advance_gc_floor(lwm);
@@ -10335,35 +11334,70 @@ impl Versioned {
                 let _ = gy.prune_below(lwm);
             }
 
-            // 2. Scan heads to identify ripe rows (`ts <= lwm`) and committed deletes (`ts > lwm`)
-            //    eligible to evacuate from hot leaves into GraveyardIndex.
-            let mut ripe = Vec::new();
+            // 2. Reclaim ripe live heads (`!head.removed && ts <= lwm`) directly in O(1) without
+            //    descending B-link leaves; collect only ripe delete tombstones (for physical leaf
+            //    removal) and live delete tombstones (`ts > lwm`, for GraveyardIndex evacuation).
+            let mut ripe_tombstones = Vec::new();
             let mut gy_candidates = Vec::new();
+            let mut total_remaining = 0usize;
             for shard in &t.heads {
-                let heads = shard.read();
-                for (key, head) in heads.iter() {
-                    if let Writer::Committed(ts) = self.clock.resolve(head.writer_id())? {
-                        if ts <= lwm {
-                            ripe.push(key.clone());
-                        } else if head.removed {
-                            gy_candidates.push(key.clone());
+                if shard.len.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
+                let mut freed_bytes = 0u64;
+                let mut removed_live = 0usize;
+                let mut dropped_heads: Vec<(ReadKey, Head)> = Vec::new();
+                {
+                    let mut heads = shard.write();
+                    let mut ripe_live_keys: SmallVec<[ReadKey; 32]> = SmallVec::new();
+                    for (key, head) in heads.iter() {
+                        if let Writer::Committed(ts) = self.clock.resolve(head.writer_id())? {
+                            if ts <= lwm {
+                                if head.removed {
+                                    ripe_tombstones.push(key.clone());
+                                } else {
+                                    ripe_live_keys.push(key.clone());
+                                }
+                            } else if head.removed {
+                                gy_candidates.push(key.clone());
+                            }
                         }
                     }
+                    for key in ripe_live_keys {
+                        if let Some((rk, rh)) = heads.remove_entry(key.as_slice()) {
+                            freed_bytes = freed_bytes.saturating_add(
+                                u64::try_from(head_entry_bytes(rk.len())).unwrap_or(u64::MAX),
+                            );
+                            dropped_heads.push((rk, rh));
+                            removed_live = removed_live.saturating_add(1);
+                        }
+                    }
+                    let rem = heads.len();
+                    if removed_live > 0 {
+                        shard.len.store(rem, Ordering::Release);
+                    }
+                    total_remaining = total_remaining.saturating_add(rem);
                 }
+                drop(dropped_heads);
+                if freed_bytes > 0 {
+                    self.clock.budget.credit_budget().give(freed_bytes);
+                }
+                collected = collected.saturating_add(removed_live);
             }
-            // Sort byte-order ripe keys so consecutive leaf unversioning hits warm L1 leaves.
-            if t.tree.is_byte_order() && ripe.len() > 1 {
-                ripe.sort_unstable();
+            if t.tree.is_byte_order() && ripe_tombstones.len() > 1 {
+                ripe_tombstones.sort_unstable();
             }
 
-            // 3. Collect ripe rows (`ts <= lwm`) in short gate-shared chunks.
-            for chunk in ripe.chunks(chunk_len) {
+            // 3. Physically remove ripe tombstone cells (`head.removed && ts <= lwm`) in short
+            //    gate-shared chunks.
+            for chunk in ripe_tombstones.chunks(chunk_len) {
                 let _changing = gate.map(ShardedGate::read);
                 for key in chunk {
                     let mut detached = DetachedCharges::new(&self.clock.budget);
                     let key_bytes = key.as_slice();
                     let res = t.tree.modify(&self.pool, d, key_bytes, |cell| {
-                        let mut heads = t.heads(key_bytes)?.write();
+                        let shard = t.heads(key_bytes)?;
+                        let mut heads = shard.write();
                         let ripe = match heads.get(key_bytes) {
                             Some(head) => {
                                 matches!(self.clock.resolve(head.writer_id())?, Writer::Committed(ts) if ts <= lwm)
@@ -10374,6 +11408,7 @@ impl Versioned {
                             return Ok((Change::Keep, false));
                         }
                         if let Some((removed_key, removed_head)) = heads.remove_entry(key_bytes) {
+                            shard.len.store(heads.len(), Ordering::Release);
                             detached.bytes = detached.bytes.saturating_add(
                                 u64::try_from(head_entry_bytes(removed_key.len()))
                                     .unwrap_or(u64::MAX),
@@ -10407,7 +11442,8 @@ impl Versioned {
                         if !c.flags.removed {
                             return Ok((Change::Keep, false));
                         }
-                        let mut heads = t.heads(key_bytes)?.write();
+                        let shard = t.heads(key_bytes)?;
+                        let mut heads = shard.write();
                         let Some(head) = heads.get(key_bytes) else {
                             return Ok((Change::Keep, false));
                         };
@@ -10423,6 +11459,7 @@ impl Versioned {
                                 if let Some((removed_key, removed_head)) =
                                     heads.remove_entry(key_bytes)
                                 {
+                                    shard.len.store(heads.len(), Ordering::Release);
                                     detached.bytes = detached.bytes.saturating_add(
                                         u64::try_from(head_entry_bytes(removed_key.len()))
                                             .unwrap_or(u64::MAX),
@@ -10466,15 +11503,22 @@ impl Versioned {
                     }
                 }
                 let head_spec_count = specs.len();
+                let mut compacted = false;
                 if let Some(gy) = t.graveyard.get() {
                     gy.compact_with_lock(&mut specs, |all_specs| {
                         let mut bank = undo.bank.write();
-                        let _ = bank.compact_for_per_head_snapshots(&open, visible, all_specs)?;
+                        let stats =
+                            bank.compact_for_per_head_snapshots(&open, visible, all_specs)?;
+                        compacted = !all_specs.is_empty() && stats.records_dropped > 0;
                         Ok(())
                     })?;
                 } else {
                     let mut bank = undo.bank.write();
-                    let _ = bank.compact_for_per_head_snapshots(&open, visible, &mut specs)?;
+                    let stats = bank.compact_for_per_head_snapshots(&open, visible, &mut specs)?;
+                    compacted = !specs.is_empty() && stats.records_dropped > 0;
+                }
+                if compacted {
+                    t.last_compacted_ts.fetch_max(visible, Ordering::Release);
                 }
 
                 for ((shard_idx, key), spec) in head_locations
@@ -10491,12 +11535,22 @@ impl Versioned {
                 drop(shard_guards);
             }
 
-            // 6. Contract sparse head shards (CLRS §17.4.2).
+            // 6. Contract sparse head shards (CLRS §17.4.2) and clear `any_heads` when clean.
+            let mut empty_after = true;
             for shard in &t.heads {
                 let mut heads = shard.write();
                 let len = heads.len();
+                if len > 0 {
+                    empty_after = false;
+                }
                 if len.saturating_mul(4) < heads.capacity() {
                     heads.shrink_to(len.saturating_mul(2));
+                }
+            }
+            if empty_after && total_remaining == 0 && t.has_any_heads() {
+                let guards: Vec<_> = t.heads.iter().map(|s| s.write()).collect();
+                if guards.iter().all(|g| g.is_empty()) {
+                    t.clear_any_heads();
                 }
             }
         }
@@ -10722,14 +11776,18 @@ impl Versioned {
         self.live()
             .iter()
             .map(|t| {
+                let Some(gy) = t.graveyard.get() else {
+                    if !t.has_any_heads() {
+                        return 0;
+                    }
+                    return t.heads.iter().map(|s| s.len.load(Ordering::Acquire)).sum();
+                };
                 let guards: Vec<_> = t.heads.iter().map(|s| s.read()).collect();
                 let head_count: usize = guards.iter().map(|g| g.len()).sum();
-                let gy_only = t.graveyard.get().map_or(0, |gy| {
-                    gy.count_keys_not_in(|key| {
-                        guards
-                            .get(shard_of_len(key, t.heads.len()))
-                            .is_some_and(|g| g.contains_key(key))
-                    })
+                let gy_only = gy.count_keys_not_in(|key| {
+                    guards
+                        .get(shard_of_len(key, t.heads.len()))
+                        .is_some_and(|g| g.contains_key(key))
                 });
                 head_count.saturating_add(gy_only)
             })

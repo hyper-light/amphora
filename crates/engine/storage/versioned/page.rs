@@ -26,6 +26,7 @@
 
 use crate::error::LimboError;
 use crate::Result;
+use smallvec::SmallVec;
 use std::cmp::Ordering;
 
 /// Bytes of a page.
@@ -354,6 +355,26 @@ pub fn insert(p: &mut [u8], at: usize, key: &[u8], tail: Tail) -> Result<bool> {
     insert_flagged(p, at, key, tail, Flags::default())
 }
 
+/// Total byte footprint of all live cells and upper bound on `p` (excluding header and slot array).
+fn live_content_bytes(p: &[u8], n: usize) -> Result<usize> {
+    let page_kind = kind(p)?;
+    let mut live = match high(p)? {
+        Some(h) => cell_len(h, Tail::Bound)?,
+        None => 0usize,
+    };
+    for i in 0..n {
+        let k = key(p, i)?;
+        let t = match page_kind {
+            Kind::Leaf => Tail::Value(value(p, i)?),
+            Kind::Inner => Tail::Child(child(p, i)?),
+        };
+        live = live
+            .checked_add(cell_len(k, t)?)
+            .ok_or(LimboError::IntegerOverflow)?;
+    }
+    Ok(live)
+}
+
 /// [`insert`], the cell with `flags`.
 pub fn insert_flagged(
     p: &mut [u8],
@@ -370,6 +391,16 @@ pub fn insert_flagged(
     let offset = match put_cell(p, key, tail, flags, after)? {
         Some(offset) => offset,
         None => {
+            let need = cell_len(key, tail)?;
+            let floor = slot_at(after)?;
+            let live = live_content_bytes(p, n)?;
+            let required = floor
+                .checked_add(live)
+                .and_then(|v| v.checked_add(need))
+                .ok_or(LimboError::IntegerOverflow)?;
+            if required > p.len() {
+                return Ok(false);
+            }
             compact(p)?;
             match put_cell(p, key, tail, flags, after)? {
                 Some(offset) => offset,
@@ -415,8 +446,8 @@ pub fn replace(p: &mut [u8], at: usize, value: &[u8]) -> Result<bool> {
 
 /// Replaces leaf cell `at`'s value and flags: whether it had room (without, the cell is as it was).
 pub fn replace_flagged(p: &mut [u8], at: usize, value: &[u8], flags: Flags) -> Result<bool> {
-    let key = self::key(p, at)?.to_vec();
-    let old = self::value(p, at)?.to_vec();
+    let key: SmallVec<[u8; 32]> = SmallVec::from_slice(self::key(p, at)?);
+    let old: SmallVec<[u8; 128]> = SmallVec::from_slice(self::value(p, at)?);
     let old_flags = self::flags(p, at)?;
     remove(p, at)?;
     if insert_flagged(p, at, &key, Tail::Value(value), flags)? {
@@ -431,8 +462,14 @@ pub fn replace_flagged(p: &mut [u8], at: usize, value: &[u8], flags: Flags) -> R
 
 /// The page's cells, upper bound and header, rewritten with no space between the cells.
 pub fn compact(p: &mut [u8]) -> Result<()> {
-    let image = p.to_vec();
-    rebuild(p, &image)
+    if p.len() == PAGE_SIZE {
+        let mut image = [0u8; PAGE_SIZE];
+        image.copy_from_slice(p);
+        rebuild(p, &image)
+    } else {
+        let image = p.to_vec();
+        rebuild(p, &image)
+    }
 }
 
 /// Writes `image`'s header, upper bound and cells into `p`, the cells end to end; it touches the
@@ -484,6 +521,7 @@ struct Moved<'a> {
     key: &'a [u8],
     tail: Tail<'a>,
     flags: Flags,
+    size: usize,
 }
 
 /// Splits the full page `p` into it and `right` (page `right_no`, which takes the upper keys, the
@@ -502,56 +540,84 @@ pub fn split(
     new: (&[u8], Tail, Flags),
     cmp: Compare,
 ) -> Result<Vec<u8>> {
-    let image = p.to_vec();
-    let kind = kind(&image)?;
-    let n = count(&image)?;
-    let mut cells = Vec::with_capacity(n.saturating_add(1));
+    if p.len() == PAGE_SIZE {
+        let mut stack_image = [0u8; PAGE_SIZE];
+        stack_image.copy_from_slice(p);
+        split_from_image(&stack_image, p, right, right_no, new, cmp)
+    } else {
+        let heap_image = p.to_vec();
+        split_from_image(&heap_image, p, right, right_no, new, cmp)
+    }
+}
+
+fn split_from_image(
+    image: &[u8],
+    p: &mut [u8],
+    right: &mut [u8],
+    right_no: u64,
+    new: (&[u8], Tail, Flags),
+    cmp: Compare,
+) -> Result<Vec<u8>> {
+    let kind = kind(image)?;
+    let n = count(image)?;
+    // Inline stack buffer holds up to 128 cells (typical 4 KiB leaf holds ~60-90 cells).
+    let mut cells: SmallVec<[Moved<'_>; 128]> = SmallVec::new();
+    if n.saturating_add(1) > cells.capacity() {
+        cells.reserve(n.saturating_add(1).saturating_sub(cells.capacity()));
+    }
+    let mut total = 0usize;
     for i in 0..n {
+        let k = key(image, i)?;
+        let t = match kind {
+            Kind::Leaf => Tail::Value(value(image, i)?),
+            Kind::Inner => Tail::Child(child(image, i)?),
+        };
+        let sz = cell_len(k, t)?
+            .checked_add(SLOT)
+            .ok_or(LimboError::IntegerOverflow)?;
+        total = total.checked_add(sz).ok_or(LimboError::IntegerOverflow)?;
         cells.push(Moved {
-            key: key(&image, i)?,
-            tail: match kind {
-                Kind::Leaf => Tail::Value(value(&image, i)?),
-                Kind::Inner => Tail::Child(child(&image, i)?),
-            },
-            flags: flags(&image, i)?,
+            key: k,
+            tail: t,
+            flags: flags(image, i)?,
+            size: sz,
         });
     }
-    let at = match search(&image, new.0, cmp)? {
+    let at = match search(image, new.0, cmp)? {
         Ok(_) => return Err(corrupt("a split inserting a key the page holds")),
         Err(i) => i,
     };
     if at > cells.len() {
         return Err(corrupt("a split's cell past the page"));
     }
+    let new_sz = cell_len(new.0, new.1)?
+        .checked_add(SLOT)
+        .ok_or(LimboError::IntegerOverflow)?;
+    total = total
+        .checked_add(new_sz)
+        .ok_or(LimboError::IntegerOverflow)?;
     cells.insert(
         at,
         Moved {
             key: new.0,
             tail: new.1,
             flags: new.2,
+            size: new_sz,
         },
     );
-    let mut sizes = Vec::with_capacity(cells.len());
-    for c in &cells {
-        sizes.push(
-            cell_len(c.key, c.tail)?
-                .checked_add(SLOT)
-                .ok_or(LimboError::IntegerOverflow)?,
-        );
-    }
-    let total: usize = sizes.iter().sum();
     let last = cells
         .len()
         .checked_sub(1)
         .filter(|&l| l >= 1)
         .ok_or_else(|| corrupt("a split of fewer than two cells"))?;
+    let half = total.checked_div(2).unwrap_or(0);
     let mut mid = 0usize;
     let mut before = 0usize;
-    for &size in &sizes {
+    for c in &cells {
         let next = before
-            .checked_add(size)
+            .checked_add(c.size)
             .ok_or(LimboError::IntegerOverflow)?;
-        if next > total / 2 {
+        if next > half {
             break;
         }
         before = next;
@@ -571,16 +637,16 @@ pub fn split(
     };
     let full = || corrupt("half a split page without room for its cell");
     init(right, kind, right_first)?;
-    set_level(right, level(&image)?)?;
-    set_right(right, self::right(&image)?)?;
-    set_high(right, high(&image)?)?;
+    set_level(right, level(image)?)?;
+    set_right(right, self::right(image)?)?;
+    set_high(right, high(image)?)?;
     for (j, c) in cells.get(from..).unwrap_or_default().iter().enumerate() {
         if !insert_flagged(right, j, c.key, c.tail, c.flags)? {
             return Err(full());
         }
     }
-    init(p, kind, first(&image)?)?;
-    set_level(p, level(&image)?)?;
+    init(p, kind, first(image)?)?;
+    set_level(p, level(image)?)?;
     set_right(p, Some(right_no))?;
     set_high(p, Some(&separator))?;
     for (j, c) in cells.get(..mid).unwrap_or_default().iter().enumerate() {

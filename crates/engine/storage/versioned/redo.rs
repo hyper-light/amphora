@@ -32,7 +32,7 @@
 use super::disk::{Disk, File};
 use super::page::PAGE_SIZE;
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
-use super::version::{contention_shard_count, thread_stripe_index, CachePadded};
+use super::version::{contention_shard_count, CachePadded};
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, Weak};
@@ -2700,7 +2700,23 @@ impl Redo {
         let n = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
         let logged = self.logged.get(turn).ok_or_else(missing)?;
         let target = self.get(lane.0)?;
-        let stripe_idx = thread_stripe_index(target.stripes.len());
+        let stripe_idx = {
+            static NEXT_REDO_STRIPE: AtomicUsize = AtomicUsize::new(0);
+            std::thread_local! {
+                static LOCAL_REDO_STRIPE: std::cell::Cell<Option<usize>> =
+                    const { std::cell::Cell::new(None) };
+            }
+            let dense = LOCAL_REDO_STRIPE.with(|cell| {
+                if let Some(id) = cell.get() {
+                    id
+                } else {
+                    let id = NEXT_REDO_STRIPE.fetch_add(1, Ordering::Relaxed);
+                    cell.set(Some(id));
+                    id
+                }
+            });
+            dense.checked_rem(target.stripes.len()).unwrap_or(0)
+        };
         let stripe = target.stripes.get(stripe_idx).ok_or_else(missing)?;
         let fold_delta = {
             let mut p = stripe.pending.lock();
@@ -2844,6 +2860,7 @@ impl Redo {
         if let Some(own) = own_lane {
             self.get(own)?;
         }
+        self.note_published(ts);
         self.wait_in_flight_through(ts)?;
         let mut own_is_dirty = false;
         let mut first_dirty: Option<usize> = None;
@@ -2926,6 +2943,7 @@ impl Redo {
         if let Some(own) = own_lane {
             self.get(own)?;
         }
+        self.note_published(ts);
         self.wait_in_flight_through(ts)?;
         let mut own_is_dirty = false;
         let mut first_dirty: Option<usize> = None;
@@ -3052,7 +3070,7 @@ impl Redo {
             // then strictly cap drained records at `safe_ceiling = batch_ceiling` so commits
             // published concurrently while scanning stripes (`ts > batch_ceiling`) are NEVER
             // written ahead of a peer commit still in flight (`T-T1.3.1`).
-            let batch_ceiling = self.appended.load(Ordering::Acquire).max(ts);
+            let batch_ceiling = self.appended.fetch_max(ts, Ordering::AcqRel).max(ts);
             if let Err(e) = self.wait_in_flight_through(batch_ceiling) {
                 drop(ends);
                 drop(ticket);

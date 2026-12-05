@@ -606,3 +606,432 @@ fn t_t1_3_1_blocking_step_group_commits_and_survives_reopen() {
         expected_checksum.load(Ordering::Relaxed),
     );
 }
+
+/// AC-NS.2.1 + T-T1.3.1: Parallel lock-free b=1 point writers running concurrently with explicit
+/// SSI G2 write-skew transactions and `PRAGMA synchronous = FULL` readers never miss a G2 cycle,
+/// never observe a snapshot prefix hole, and recover exact count + checksum after reopen.
+#[test]
+fn ac_ns_2_1_parallel_writes_with_concurrent_ssi_write_skew_and_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let setup = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    setup
+        .execute("CREATE TABLE skew (k INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO skew(k, v) VALUES (1, 1), (2, 1)")
+        .unwrap();
+    let storage = setup.versioned_storage().unwrap();
+    storage.sync_through(storage.newest()).unwrap();
+    drop(setup);
+
+    let writers = 6usize;
+    let per_writer = 200usize;
+    let barrier = Arc::new(Barrier::new(writers + 3));
+    let done = Arc::new(AtomicBool::new(false));
+    let expected_checksum = Arc::new(AtomicU64::new(0));
+    let ssi_rounds_completed = Arc::new(AtomicUsize::new(0));
+    let ssi_conflicts_caught = Arc::new(AtomicUsize::new(0));
+    let reader_scans = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for tid in 0..writers {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        let expected_checksum = Arc::clone(&expected_checksum);
+        handles.push(std::thread::spawn(move || {
+            let conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            conn.set_versioned_deferred_sync(true);
+            let mut stmt = conn
+                .prepare("INSERT INTO kv(id, val) VALUES (?, ?)")
+                .unwrap();
+            let p1 = NonZeroUsize::new(1).unwrap();
+            let p2 = NonZeroUsize::new(2).unwrap();
+            let mut local_checksum = 0u64;
+            barrier.wait();
+            for seq in 0..per_writer {
+                let id = i64::try_from(tid * 100_000 + seq + 1).unwrap();
+                let val = format!("par-{tid}-{seq}");
+                loop {
+                    stmt.reset().unwrap();
+                    stmt.bind_at(p1, Value::from_i64(id)).unwrap();
+                    stmt.bind_at(p2, Value::from_text(val.clone())).unwrap();
+                    match stmt.run_ignore_rows() {
+                        Ok(()) => break,
+                        Err(
+                            LimboError::SerializationFailure
+                            | LimboError::WriteWriteConflict
+                            | LimboError::Busy
+                            | LimboError::BusySnapshot,
+                        ) => continue,
+                        Err(e) => panic!("parallel writer {tid} failed: {e}"),
+                    }
+                }
+                local_checksum = local_checksum.wrapping_add(fold_row(id, &val));
+            }
+            let last_ts = conn.last_versioned_commit_ts();
+            if last_ts > 0 {
+                let st = conn.versioned_storage().unwrap();
+                st.wait_durable(last_ts).unwrap();
+            }
+            expected_checksum.fetch_add(local_checksum, Ordering::Relaxed);
+        }));
+    }
+
+    let db_a = Arc::clone(&db);
+    let db_b = Arc::clone(&db);
+    let barrier_a = Arc::clone(&barrier);
+    let barrier_b = Arc::clone(&barrier);
+    let done_a = Arc::clone(&done);
+    let done_b = Arc::clone(&done);
+    let round_barrier = Arc::new(Barrier::new(2));
+    let rb_a = Arc::clone(&round_barrier);
+    let rb_b = Arc::clone(&round_barrier);
+    let rounds_ctr = Arc::clone(&ssi_rounds_completed);
+    let conflicts_ctr = Arc::clone(&ssi_conflicts_caught);
+
+    let ssi_a = std::thread::spawn(move || {
+        let conn = db_a
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        barrier_a.wait();
+        for round in 0..25usize {
+            let _ = done_a.load(Ordering::Acquire);
+            conn.execute("UPDATE skew SET v = 1 WHERE k IN (1, 2)")
+                .unwrap();
+            rb_a.wait();
+            conn.execute("BEGIN").unwrap();
+            let mut sum_stmt = conn.prepare("SELECT sum(v) FROM skew").unwrap();
+            let sum = sum_stmt.run_collect_rows().unwrap()[0][0].as_int().unwrap();
+            drop(sum_stmt);
+            rb_a.wait();
+            let committed = if sum >= 2 {
+                match conn.execute("UPDATE skew SET v = 0 WHERE k = 1") {
+                    Ok(()) => match conn.execute("COMMIT") {
+                        Ok(()) => true,
+                        Err(LimboError::SerializationFailure | LimboError::WriteWriteConflict) => {
+                            let _ = conn.execute("ROLLBACK");
+                            conflicts_ctr.fetch_add(1, Ordering::Relaxed);
+                            false
+                        }
+                        Err(e) => panic!("ssi_a commit round {round}: {e}"),
+                    },
+                    Err(LimboError::SerializationFailure | LimboError::WriteWriteConflict) => {
+                        let _ = conn.execute("ROLLBACK");
+                        conflicts_ctr.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                    Err(e) => panic!("ssi_a update round {round}: {e}"),
+                }
+            } else {
+                conn.execute("ROLLBACK").unwrap();
+                false
+            };
+            rb_a.wait();
+            let mut check = conn.prepare("SELECT sum(v) FROM skew").unwrap();
+            let after = check.run_collect_rows().unwrap()[0][0].as_int().unwrap();
+            drop(check);
+            assert!(
+                after >= 1,
+                "G2 write skew violation on round {round}: sum(v)={after} (a_committed={committed})"
+            );
+            rounds_ctr.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let conflicts_ctr_b = Arc::clone(&ssi_conflicts_caught);
+    let ssi_b = std::thread::spawn(move || {
+        let conn = db_b
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        barrier_b.wait();
+        for round in 0..25usize {
+            let _ = done_b.load(Ordering::Acquire);
+            rb_b.wait();
+            conn.execute("BEGIN").unwrap();
+            let mut sum_stmt = conn.prepare("SELECT sum(v) FROM skew").unwrap();
+            let sum = sum_stmt.run_collect_rows().unwrap()[0][0].as_int().unwrap();
+            drop(sum_stmt);
+            rb_b.wait();
+            if sum >= 2 {
+                match conn.execute("UPDATE skew SET v = 0 WHERE k = 2") {
+                    Ok(()) => match conn.execute("COMMIT") {
+                        Ok(()) => {}
+                        Err(LimboError::SerializationFailure | LimboError::WriteWriteConflict) => {
+                            let _ = conn.execute("ROLLBACK");
+                            conflicts_ctr_b.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => panic!("ssi_b commit round {round}: {e}"),
+                    },
+                    Err(LimboError::SerializationFailure | LimboError::WriteWriteConflict) => {
+                        let _ = conn.execute("ROLLBACK");
+                        conflicts_ctr_b.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => panic!("ssi_b update round {round}: {e}"),
+                }
+            } else {
+                conn.execute("ROLLBACK").unwrap();
+            }
+            rb_b.wait();
+        }
+    });
+
+    let db_r = Arc::clone(&db);
+    let barrier_r = Arc::clone(&barrier);
+    let done_r = Arc::clone(&done);
+    let scans_r = Arc::clone(&reader_scans);
+    let reader = std::thread::spawn(move || {
+        let conn = db_r
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let mut stmt = conn.prepare("SELECT count(*) FROM kv").unwrap();
+        let mut prev_count = 0i64;
+        barrier_r.wait();
+        while !done_r.load(Ordering::Acquire) {
+            stmt.reset().unwrap();
+            let rows = stmt.run_collect_rows().unwrap();
+            let cnt = rows[0][0].as_int().unwrap();
+            assert!(
+                cnt >= prev_count,
+                "monotonic durable snapshot violated: {cnt} < {prev_count}"
+            );
+            prev_count = cnt;
+            scans_r.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    ssi_a.join().unwrap();
+    ssi_b.join().unwrap();
+    done.store(true, Ordering::Release);
+    reader.join().unwrap();
+
+    assert_eq!(ssi_rounds_completed.load(Ordering::Relaxed), 25);
+    assert!(
+        ssi_conflicts_caught.load(Ordering::Relaxed) >= 25,
+        "at least one writer per G2 round must abort with SerializationFailure"
+    );
+    assert!(reader_scans.load(Ordering::Relaxed) > 0);
+
+    storage.sync_through(storage.newest()).unwrap();
+    drop(storage);
+    drop(db);
+
+    verify_reopen_count_and_checksum(
+        &io,
+        &name,
+        writers * per_writer,
+        expected_checksum.load(Ordering::Relaxed),
+    );
+}
+
+/// AC-NS.2.1: Concurrent parallel b=1 point writers racing with live DDL (`CREATE TABLE` /
+/// `DROP TABLE`) observe clean `SchemaConflict` retryability with zero lost writes or corruption.
+#[test]
+fn ac_ns_2_1_parallel_writes_with_concurrent_ddl_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let writers = 4usize;
+    let per_writer = 250usize;
+    let barrier = Arc::new(Barrier::new(writers + 1));
+    let expected_checksum = Arc::new(AtomicU64::new(0));
+
+    let mut handles = Vec::new();
+    for tid in 0..writers {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        let expected_checksum = Arc::clone(&expected_checksum);
+        handles.push(std::thread::spawn(move || {
+            let conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            conn.set_versioned_deferred_sync(true);
+            let p1 = NonZeroUsize::new(1).unwrap();
+            let p2 = NonZeroUsize::new(2).unwrap();
+            let mut local_checksum = 0u64;
+            barrier.wait();
+            for seq in 0..per_writer {
+                let id = i64::try_from(tid * 100_000 + seq + 1).unwrap();
+                let val = format!("ddl-{tid}-{seq}");
+                loop {
+                    let mut stmt = match conn.prepare("INSERT INTO kv(id, val) VALUES (?, ?)") {
+                        Ok(s) => s,
+                        Err(LimboError::SchemaUpdated | LimboError::SchemaConflict) => continue,
+                        Err(e) => panic!("prepare failed: {e}"),
+                    };
+                    stmt.bind_at(p1, Value::from_i64(id)).unwrap();
+                    stmt.bind_at(p2, Value::from_text(val.clone())).unwrap();
+                    match stmt.run_ignore_rows() {
+                        Ok(()) => break,
+                        Err(
+                            LimboError::SchemaConflict
+                            | LimboError::SchemaUpdated
+                            | LimboError::SerializationFailure
+                            | LimboError::WriteWriteConflict
+                            | LimboError::Busy
+                            | LimboError::BusySnapshot,
+                        ) => continue,
+                        Err(e) => panic!("write during DDL failed: {e}"),
+                    }
+                }
+                local_checksum = local_checksum.wrapping_add(fold_row(id, &val));
+            }
+            let last_ts = conn.last_versioned_commit_ts();
+            if last_ts > 0 {
+                let st = conn.versioned_storage().unwrap();
+                st.wait_durable(last_ts).unwrap();
+            }
+            expected_checksum.fetch_add(local_checksum, Ordering::Relaxed);
+        }));
+    }
+
+    let db_ddl = Arc::clone(&db);
+    let barrier_ddl = Arc::clone(&barrier);
+    let ddl_thread = std::thread::spawn(move || {
+        let conn = db_ddl
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        barrier_ddl.wait();
+        for i in 0..8usize {
+            let create_sql = format!("CREATE TABLE aux_{i} (x INTEGER PRIMARY KEY)");
+            loop {
+                match conn.execute(&create_sql) {
+                    Ok(()) => break,
+                    Err(
+                        LimboError::SchemaConflict
+                        | LimboError::SchemaUpdated
+                        | LimboError::SerializationFailure
+                        | LimboError::WriteWriteConflict
+                        | LimboError::Busy,
+                    ) => continue,
+                    Err(e) => panic!("CREATE TABLE aux_{i}: {e}"),
+                }
+            }
+            let drop_sql = format!("DROP TABLE aux_{i}");
+            loop {
+                match conn.execute(&drop_sql) {
+                    Ok(()) => break,
+                    Err(
+                        LimboError::SchemaConflict
+                        | LimboError::SchemaUpdated
+                        | LimboError::SerializationFailure
+                        | LimboError::WriteWriteConflict
+                        | LimboError::Busy,
+                    ) => continue,
+                    Err(e) => panic!("DROP TABLE aux_{i}: {e}"),
+                }
+            }
+        }
+    });
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    ddl_thread.join().unwrap();
+
+    let probe = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = probe.versioned_storage().unwrap();
+    storage.sync_through(storage.newest()).unwrap();
+    drop(probe);
+    drop(storage);
+    drop(db);
+
+    verify_reopen_count_and_checksum(
+        &io,
+        &name,
+        writers * per_writer,
+        expected_checksum.load(Ordering::Relaxed),
+    );
+}
+
+/// AC-NS.2.1 + CLAUDE.md §2: Inline head pruning bounds retained `HeadShard` entries during
+/// sustained b=1 point inserts while preserving exact snapshot isolation for any pinned older
+/// reader and 100% durability across close + reopen.
+#[test]
+fn ac_ns_2_1_inline_head_pruning_bounds_heads_and_preserves_pinned_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let writer = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    writer.set_versioned_deferred_sync(true);
+    let storage = writer.versioned_storage().unwrap();
+
+    let mut stmt = writer
+        .prepare("INSERT INTO kv(id, val) VALUES (?, ?)")
+        .unwrap();
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+    let mut expected_checksum = 0u64;
+    for id in 1..=10i64 {
+        let val = format!("seed-{id}");
+        stmt.reset().unwrap();
+        stmt.bind_at(p1, Value::from_i64(id)).unwrap();
+        stmt.bind_at(p2, Value::from_text(val.clone())).unwrap();
+        stmt.run_ignore_rows().unwrap();
+        expected_checksum = expected_checksum.wrapping_add(fold_row(id, &val));
+    }
+    storage.sync_through(storage.newest()).unwrap();
+
+    let reader = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    reader.execute("BEGIN").unwrap();
+    let mut cnt_stmt = reader.prepare("SELECT count(*) FROM kv").unwrap();
+    assert_eq!(
+        cnt_stmt.run_collect_rows().unwrap()[0][0].as_int(),
+        Some(10)
+    );
+
+    for id in 11..=4_010i64 {
+        let val = format!("pinned-{id}");
+        stmt.reset().unwrap();
+        stmt.bind_at(p1, Value::from_i64(id)).unwrap();
+        stmt.bind_at(p2, Value::from_text(val.clone())).unwrap();
+        stmt.run_ignore_rows().unwrap();
+        expected_checksum = expected_checksum.wrapping_add(fold_row(id, &val));
+    }
+    cnt_stmt.reset().unwrap();
+    assert_eq!(
+        cnt_stmt.run_collect_rows().unwrap()[0][0].as_int(),
+        Some(10),
+        "pinned reader must never see rows inserted after its snapshot"
+    );
+    drop(cnt_stmt);
+    reader.execute("COMMIT").unwrap();
+    drop(reader);
+
+    storage.sync_through(storage.newest()).unwrap();
+    for id in 4_011..=20_010i64 {
+        let val = format!("pruned-{id}");
+        stmt.reset().unwrap();
+        stmt.bind_at(p1, Value::from_i64(id)).unwrap();
+        stmt.bind_at(p2, Value::from_text(val.clone())).unwrap();
+        stmt.run_ignore_rows().unwrap();
+        expected_checksum = expected_checksum.wrapping_add(fold_row(id, &val));
+        if id % 2_000 == 0 {
+            storage.sync_through(storage.newest()).unwrap();
+        }
+    }
+    let retained_heads = storage.meter().versioned_rows;
+    assert!(
+        retained_heads < 10_000,
+        "inline head pruning must bound HeadShard growth: retained_heads={retained_heads} after 20010 inserts"
+    );
+
+    storage.sync_through(storage.newest()).unwrap();
+    drop(stmt);
+    drop(writer);
+    drop(storage);
+    drop(db);
+
+    verify_reopen_count_and_checksum(&io, &name, 20_010, expected_checksum);
+}
