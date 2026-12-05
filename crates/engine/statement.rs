@@ -421,7 +421,9 @@ enum DurableWaitState {
     Pending {
         switch: Arc<crate::storage::versioned::switch::Switch>,
         commit_ts: u64,
-        registered_epoch: u64,
+        /// The flusher's flush epoch and the waker registered in it: a poll from another waker,
+        /// or after a flush woke the last one, registers again so the newest poller is woken.
+        registered: Option<(u64, Waker)>,
     },
 }
 
@@ -1315,7 +1317,7 @@ impl Statement {
         let DurableWaitState::Pending {
             switch,
             commit_ts,
-            registered_epoch,
+            registered,
         } = &mut self.durable_wait
         else {
             return Ok(StepResult::Done);
@@ -1337,7 +1339,10 @@ impl Statement {
         }
         if let Some(waker) = waker {
             let cur_epoch = switch.db().durable_flush_epoch();
-            if *registered_epoch != cur_epoch {
+            let current = registered
+                .as_ref()
+                .is_some_and(|(epoch, w)| *epoch == cur_epoch && w.will_wake(waker));
+            if !current {
                 match switch.db().register_durable_waker(target_ts, waker) {
                     Ok(true) => {
                         switch.clear_owed_through(target_ts);
@@ -1345,7 +1350,7 @@ impl Statement {
                         return self.complete_statement_done(Some(waker));
                     }
                     Ok(false) => {
-                        *registered_epoch = cur_epoch;
+                        *registered = Some((cur_epoch, waker.clone()));
                     }
                     Err(err) => {
                         self.durable_wait = DurableWaitState::None;
@@ -1429,7 +1434,7 @@ impl Statement {
                 self.durable_wait = DurableWaitState::Pending {
                     switch,
                     commit_ts,
-                    registered_epoch: u64::MAX,
+                    registered: None,
                 };
                 return self.poll_durable_wait(waker);
             }
@@ -2467,6 +2472,13 @@ impl Statement {
 
         let had_durable_wait = !matches!(self.durable_wait, DurableWaitState::None);
         self.durable_wait = DurableWaitState::None;
+        if had_durable_wait {
+            // Amphora (PL.9): the statement committed before it waited for durability, so its
+            // rows count once here, where no later step reaches `complete_statement_done`.
+            if let Some(target) = self.program.write_target.as_ref() {
+                target.fold(*self.state.n_change.get_mut());
+            }
+        }
         self.release_wait = None;
         let mut reset_error: Option<LimboError> = None;
         // Amphora (PL.7): a run reset before its end is not timed.

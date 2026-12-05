@@ -1150,3 +1150,67 @@ fn sync_through_clears_versioned_heads_for_zero_head_reads() {
 
     verify_reopen_count_and_checksum(&io, &name, 10_000, expected_checksum);
 }
+
+struct NamedWake(&'static str, std::sync::mpsc::Sender<&'static str>);
+
+impl Wake for NamedWake {
+    fn wake(self: Arc<Self>) {
+        let _ = self.1.send(self.0);
+    }
+}
+
+/// T-T1.3.1 (Rust `Future::poll` contract): a statement pending on its durability barrier and
+/// polled again from another task wakes that task, the one that polled last.
+#[test]
+fn a_durable_wait_repolled_by_another_waker_wakes_the_newest_poller() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_io, db, _) = open_kv_db(dir.path());
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let mut stmt = conn.prepare("INSERT INTO kv VALUES (1, 'one')").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let old = Waker::from(Arc::new(NamedWake("old", tx.clone())));
+    let current = Waker::from(Arc::new(NamedWake("current", tx)));
+    if matches!(stmt.step_with_waker(&old).unwrap(), StepResult::Done) {
+        return;
+    }
+    if matches!(stmt.step_with_waker(&current).unwrap(), StepResult::Done) {
+        return;
+    }
+    let mut woken = Vec::new();
+    while !woken.contains(&"current") {
+        woken.push(
+            rx.recv_timeout(Duration::from_secs(30))
+                .expect("the newest poller was never woken"),
+        );
+    }
+    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+}
+
+/// Amphora PL.9: a statement reset while it waits on its durability barrier has committed, so
+/// its row counts toward the table's changes since ANALYZE exactly once.
+#[test]
+fn a_statement_reset_during_its_durable_wait_counts_its_row_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_io, db, _) = open_kv_db(dir.path());
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let waker = Waker::from(Arc::new(NamedWake("writer", tx)));
+    let mut stmt = conn.prepare("INSERT INTO kv VALUES (1, 'one')").unwrap();
+    let first = stmt.step_with_waker(&waker).unwrap();
+    assert!(matches!(first, StepResult::Done | StepResult::IO));
+    stmt.reset().unwrap();
+    let ids: Vec<i64> = conn
+        .prepare("SELECT id FROM kv")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|r| r[0].as_int().unwrap())
+        .collect();
+    assert_eq!(ids, [1]);
+    assert_eq!(conn.changes_since_analyze("kv"), 1);
+}
