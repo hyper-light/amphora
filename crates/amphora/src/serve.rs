@@ -888,7 +888,10 @@ pub enum SqlRequest {
     /// Version 4: `sql` validated and compiled once for this connection, answered
     /// [`SqlAnswer::Prepared`] with the id later requests run it by, until it is closed or the
     /// connection ends. Its memory is charged to the connection's sessions while it is held.
-    Prepare { sql: String },
+    Prepare {
+        #[serde(deserialize_with = "crate::transport::bounded::sql")]
+        sql: String,
+    },
     /// Version 4: prepared statement `id` run with `params` as [`SqlRequest::Read`] runs one.
     ExecRead {
         id: u32,
@@ -1223,14 +1226,19 @@ fn read_frame(
 }
 
 /// A decoded request's memory, charged while it runs, waiting for room until its deadline `until`
-/// or its `owner`'s end as its frame did: its frame was charged by its length, but a value decodes to
-/// [`Value`]'s size from as little as one byte (bounded in count by `transport::bounded`'s decoders,
-/// as `C` connections' requests are).
+/// or its `owner`'s end as its frame did ([`request_bytes`]).
 fn request_charge(
     request: &SqlRequest,
     until: Instant,
     owner: &memory::Ending,
 ) -> Result<memory::Charge, Refusal> {
+    memory::process().take_until(Use::Queues, request_bytes(request)?, until, owner, || {})
+}
+
+/// The memory `request` holds once decoded: its frame was charged by its length, but a value
+/// decodes to [`Value`]'s size from as little as one byte (bounded in count by
+/// `transport::bounded`'s decoders, as `C` connections' requests are).
+pub(crate) fn request_bytes(request: &SqlRequest) -> Result<u64, Refusal> {
     let statement = |s: &Statement| {
         s.params.iter().map(value_bytes).fold(
             std::mem::size_of::<Statement>().saturating_add(s.sql.len()),
@@ -1259,8 +1267,22 @@ fn request_charge(
             .map(|(_, p)| params(p))
             .fold(0, usize::saturating_add),
     };
-    let bytes = u64::try_from(bytes).map_err(|_| amphora_api::invalid("SQL bytes", "past u64"))?;
-    memory::process().take_until(Use::Queues, bytes, until, owner, || {})
+    u64::try_from(bytes).map_err(|_| amphora_api::invalid("SQL bytes", "past u64"))
+}
+
+/// `columns`, a prepared statement's names, within what a client decodes of one answer: refused
+/// [`Refusal::TooLarge`] past [`amphora_api::RESULT_MAX`] bytes, each name's `String` and its
+/// bytes, as `transport::bounded::rows` counts a row's values.
+pub(crate) fn columns_fit(columns: &[String]) -> Result<(), Refusal> {
+    let bytes = columns
+        .iter()
+        .map(|name| name.len().saturating_add(std::mem::size_of::<String>()))
+        .fold(0, usize::saturating_add);
+    amphora_api::bound(
+        "a prepared statement's column names",
+        bytes,
+        amphora_api::RESULT_MAX,
+    )
 }
 
 fn write_frame(w: &mut impl Write, bytes: &[u8]) -> anyhow::Result<()> {
@@ -1762,6 +1784,7 @@ impl Shared {
         } else {
             Vec::new()
         };
+        columns_fit(&columns)?;
         let id = prepared.hold(&memory::process(), sql)?;
         Ok(SqlAnswer::Prepared { id, columns })
     }
@@ -2202,6 +2225,9 @@ impl Client {
 /// over one connection kept for every request.
 pub struct SqlClient {
     r: BufReader<Link>,
+    /// The socket under the link: what a pipeline's first write leaves goes out on it from a
+    /// second thread while this one reads the answers.
+    socket: TcpStream,
     /// An exchange failed partway (a timeout, a cut link, an answer this process couldn't hold):
     /// its answer may still come, so no later request may read it as its own.
     broken: bool,
@@ -2212,9 +2238,10 @@ pub struct SqlClient {
 impl SqlClient {
     /// A SQL client of the member at `addr`, its link proving `keys`, the versions agreed.
     pub fn connect(addr: &str, keys: &Keys, deadline: Duration) -> anyhow::Result<Self> {
-        let (r, _socket) = open(addr, keys, deadline, SQL)?;
+        let (r, socket) = open(addr, keys, deadline, SQL)?;
         let mut client = Self {
             r,
+            socket,
             broken: false,
             deadline,
         };
@@ -2235,6 +2262,11 @@ impl SqlClient {
 }
 
 impl SqlPipe for SqlClient {
+    /// A member reads a request's frame whole before it answers, so one request goes out whole
+    /// before its answer is read. Past one, the member answers while the rest still come: over a
+    /// plain link, what the socket's send buffer won't take at once goes from a second thread
+    /// while this one reads the answers, so neither side waits on the other. A TLS link's session
+    /// reads and writes through one state, so its pipeline goes out whole first.
     fn pipeline(&mut self, requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
         ensure!(
             !self.broken,
@@ -2242,16 +2274,85 @@ impl SqlPipe for SqlClient {
         );
         let bytes = pipelined(requests)?;
         self.broken = true;
-        let link = self.r.get_mut();
-        link.write_all(&bytes)?;
-        link.flush()?;
-        let answers = requests
-            .iter()
-            .map(|request| answer(&mut self.r, request.tables(), self.deadline))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let answers = match self.r.get_ref() {
+            Link::Plain(_) if requests.len() > 1 => self.duplex(&bytes, requests)?,
+            Link::Plain(_) | Link::Accepted(_) | Link::Dialed(_) => {
+                let link = self.r.get_mut();
+                link.write_all(&bytes)?;
+                link.flush()?;
+                answers(&mut self.r, requests, self.deadline)?
+            }
+        };
         self.broken = false;
         Ok(answers)
     }
+}
+
+impl SqlClient {
+    /// `bytes` sent while `requests`' answers are read: what the socket takes now, from this
+    /// thread; the rest, once its send buffer is full, from a second thread on the socket. An
+    /// exchange that fails shuts the socket, so the second thread's write ends with it.
+    fn duplex(&mut self, bytes: &[u8], requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
+        let sent = send_now(&self.socket, bytes)?;
+        let rest = bytes.get(sent..).unwrap_or_default();
+        if rest.is_empty() {
+            return answers(&mut self.r, requests, self.deadline);
+        }
+        let socket = &self.socket;
+        let (r, deadline) = (&mut self.r, self.deadline);
+        std::thread::scope(|scope| {
+            let writer = std::thread::Builder::new()
+                .name("amphora-sql-pipeline".to_owned())
+                .spawn_scoped(scope, move || {
+                    let mut w = socket;
+                    w.write_all(rest)
+                })?;
+            let answered = answers(r, requests, deadline);
+            if answered.is_err() {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+            let wrote = writer
+                .join()
+                .map_err(|_| anyhow!("a pipeline's writer ended without finishing"))?;
+            let answered = answered?;
+            wrote?;
+            Ok(answered)
+        })
+    }
+}
+
+/// As much of `bytes` as `socket`'s send buffer takes without waiting: the bytes sent.
+fn send_now(socket: &TcpStream, bytes: &[u8]) -> anyhow::Result<usize> {
+    socket.set_nonblocking(true)?;
+    let mut w = socket;
+    let mut sent = 0;
+    let wrote = loop {
+        let Some(rest) = bytes.get(sent..).filter(|rest| !rest.is_empty()) else {
+            break Ok(());
+        };
+        match w.write(rest) {
+            Ok(0) => break Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            Ok(n) => sent = sent.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    socket.set_nonblocking(false)?;
+    wrote?;
+    Ok(sent)
+}
+
+/// Each of `requests`' answers read from `r`, in order.
+fn answers(
+    r: &mut BufReader<Link>,
+    requests: &[SqlRequest],
+    deadline: Duration,
+) -> anyhow::Result<Vec<SqlAnswer>> {
+    requests
+        .iter()
+        .map(|request| answer(r, request.tables(), deadline))
+        .collect()
 }
 
 /// The greeting a client opens a `Q` connection with: every version this side speaks.
@@ -4146,5 +4247,40 @@ mod tests {
             "{} bytes",
             got.len()
         );
+    }
+
+    /// CLAUDE.md §2 (AC-MB.1.1): a `Prepare`'s SQL is bounded as it decodes. Do: decode a
+    /// `Prepare` whose SQL is `SQL_MAX` bytes, then one a byte past it. Expect the first with
+    /// exactly its SQL, the second refused by the decoder rather than allocated.
+    #[test]
+    fn a_prepare_past_the_sql_bound_is_refused_as_it_decodes() {
+        let at_bound = "x".repeat(amphora_api::SQL_MAX);
+        let bytes = postcard::to_allocvec(&SqlRequest::Prepare {
+            sql: at_bound.clone(),
+        })
+        .unwrap();
+        match postcard::from_bytes::<SqlRequest>(&bytes).unwrap() {
+            SqlRequest::Prepare { sql } => assert_eq!(sql, at_bound),
+            other => panic!("{other:?}"),
+        }
+        let past = postcard::to_allocvec(&SqlRequest::Prepare {
+            sql: "x".repeat(amphora_api::SQL_MAX + 1),
+        })
+        .unwrap();
+        assert!(postcard::from_bytes::<SqlRequest>(&past).is_err());
+    }
+
+    /// CLAUDE.md §2/§3 (AC-MB.1.1): a `Prepared` answer's column names are bounded as a client
+    /// decodes one answer. Do: bound names whose `String`s and bytes come to exactly
+    /// `RESULT_MAX`, then a byte past it. Expect the first to fit and the second refused
+    /// `TooLarge`.
+    #[test]
+    fn prepared_column_names_past_the_result_bound_are_refused() {
+        let name = amphora_api::RESULT_MAX - std::mem::size_of::<String>();
+        assert!(columns_fit(&["x".repeat(name)]).is_ok());
+        assert!(matches!(
+            columns_fit(&["x".repeat(name + 1)]),
+            Err(Refusal::TooLarge { .. })
+        ));
     }
 }

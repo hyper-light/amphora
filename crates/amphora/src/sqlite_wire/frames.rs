@@ -182,8 +182,9 @@ impl Held {
     fn cover(&mut self, bytes: usize) -> Result<(), Refusal> {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         match bytes.checked_sub(self.bytes) {
-            Some(more) if more > 0 => self.budget.hold(Use::Sessions, more)?,
-            _ => self
+            Some(0) => return Ok(()),
+            Some(more) => self.budget.hold(Use::Sessions, more)?,
+            None => self
                 .budget
                 .give(Use::Sessions, self.bytes.saturating_sub(bytes)),
         }

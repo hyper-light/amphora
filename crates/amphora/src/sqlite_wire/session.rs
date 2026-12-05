@@ -261,9 +261,10 @@ impl Session {
             .conn
             .prepare(sql)
             .map_err(|e| Ran::Engine(e).refusal(0))?;
-        let columns = (0..statement.num_columns())
+        let columns: Vec<String> = (0..statement.num_columns())
             .map(|i| statement.get_column_name(i).into_owned())
             .collect();
+        crate::serve::columns_fit(&columns)?;
         let id = self.prepared.insert(
             &self.budget,
             Prepared {

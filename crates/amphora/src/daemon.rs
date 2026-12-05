@@ -255,6 +255,9 @@ pub struct ServerSpec {
     /// Whether to install OS signal handlers (`SIGTERM`/`SIGINT`/`SIGHUP` on Unix; Ctrl-C/Close/
     /// Shutdown on Windows) inside the event loop.
     pub install_signals: bool,
+    /// The memory budget this daemon's connections (their frames, sessions and decoded requests)
+    /// and its versioned `state.db` charge; `None`: the process's ([`crate::memory::process`]).
+    pub budget: Option<Arc<Budget>>,
 }
 
 impl ServerSpec {
@@ -278,7 +281,12 @@ impl ServerSpec {
             deadline: Duration::from_secs(10),
             cores: None,
             install_signals: true,
+            budget: None,
         }
+    }
+
+    fn memory(&self) -> Arc<Budget> {
+        self.budget.clone().unwrap_or_else(crate::memory::process)
     }
 }
 
@@ -1503,6 +1511,7 @@ impl SqlEngine {
                 } else {
                     Vec::new()
                 };
+                crate::serve::columns_fit(&columns)?;
                 let id = prepared.hold(&ctx.budget, sql)?;
                 Ok((id, columns))
             }
@@ -1825,6 +1834,16 @@ async fn answer_frame(
             return Ok(());
         }
         (request, Some(version)) => (request, version),
+    };
+    // The decoded request's memory, held until it is answered: taken without waiting, since a
+    // shard's thread must not block.
+    let _decoded = match crate::serve::request_bytes(&request) {
+        Ok(0) => None,
+        Ok(bytes) => match ctx.budget.try_take(Use::Queues, bytes) {
+            Ok(charge) => Some(charge),
+            Err(refusal) => return encode_sql_answer(writer, Err(refusal), version),
+        },
+        Err(refusal) => return encode_sql_answer(writer, Err(refusal), version),
     };
     match request {
         SqlRequest::Prepare { sql } => {
@@ -2546,7 +2565,7 @@ fn open_sqlite(
     );
     let state_db = spec.data_dir.join("state.db");
     let db = Arc::new(
-        SqliteVersionedDb::open(&state_db, crate::memory::process())
+        SqliteVersionedDb::open(&state_db, spec.memory())
             .with_context(|| format!("opening database {}", state_db.display()))?,
     );
     Ok(Opened {
@@ -2616,6 +2635,7 @@ impl<S> Daemon<S> {
             peer_addrs,
             peer_members,
         } = open(&spec, until)?;
+        let budget = spec.memory();
 
         let secret = match spec.cluster_secret {
             Some(s) => {
@@ -2665,7 +2685,6 @@ impl<S> Daemon<S> {
         });
         let shard_count = shard_count.clamp(1, hyper_rt::registry::MAX_SHARDS.max(1));
 
-        let budget = crate::memory::process();
         let lifecycle = Arc::new(Lifecycle::new());
         let metrics = Arc::new(DaemonMetrics::new());
         let gate = SessionGate::new(

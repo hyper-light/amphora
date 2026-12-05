@@ -467,6 +467,14 @@ pub struct Budget {
     queue_hooks: Mutex<QueueHooks>,
 }
 
+impl std::fmt::Debug for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Budget")
+            .field("held", &Use::ALL.map(|used| (used, self.held(used))))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Deregisters a [`Budget::on_queue_pressure`] callback once, either explicitly or on drop.
 pub(crate) struct QueuePressureRegistration {
     budget: Arc<Budget>,
@@ -784,6 +792,18 @@ impl Budget {
                 return Err(retry_refusal);
             }
         }
+        Ok(Charge {
+            budget: Arc::clone(self),
+            used,
+            bytes,
+        })
+    }
+
+    /// `bytes` more held by `used`, as [`Budget::take`], never waiting and never sweeping other
+    /// holders' idle credit (that sweep takes their locks): for an async task's thread, which must
+    /// not block. Past the room, its refusal.
+    pub fn try_take(self: &Arc<Self>, used: Use, bytes: u64) -> Result<Charge, Refusal> {
+        self.hold(used, bytes)?;
         Ok(Charge {
             budget: Arc::clone(self),
             used,
