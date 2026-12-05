@@ -92,8 +92,11 @@ struct Pause {
 }
 
 /// Parsed 8-byte byte-order inner page stored in flat sorted `(separator_u64_be, child_page)`
-/// layout for zero-lock, zero-fence inner routing in [`Descender`].
+/// layout for zero-lock, zero-fence inner routing in [`Descender`], reusing its `seps` buffer in
+/// place across version refreshes (`ZERO` heap allocation on leaf splits).
 struct FastInnerPage {
+    version: u64,
+    validated_gen: u64,
     level: u8,
     first: u64,
     high: Option<u64>,
@@ -101,12 +104,34 @@ struct FastInnerPage {
     seps: Vec<(u64, u64)>,
 }
 
+enum BoundedStep {
+    MoveRight(Option<u64>),
+    Child {
+        child: u64,
+        level: u8,
+        low_be: Option<u64>,
+        high_be: Option<u64>,
+    },
+}
+
 impl FastInnerPage {
+    fn empty() -> Self {
+        Self {
+            version: u64::MAX,
+            validated_gen: 0,
+            level: 0,
+            first: 0,
+            high: None,
+            right: None,
+            seps: Vec::new(),
+        }
+    }
+
     #[inline]
-    fn route(&self, target_be: u64) -> InnerStep {
+    fn route_with_bounds(&self, target_be: u64, parent_low: Option<u64>) -> BoundedStep {
         if let Some(high) = self.high {
             if target_be >= high {
-                return InnerStep::MoveRight(self.right);
+                return BoundedStep::MoveRight(self.right);
             }
         }
         let (mut lo, mut hi) = (0usize, self.seps.len());
@@ -124,31 +149,87 @@ impl FastInnerPage {
                 },
                 Order::Greater => hi = mid,
                 Order::Equal => {
-                    return InnerStep::Child {
+                    let next_hi = mid
+                        .checked_add(1)
+                        .and_then(|next| self.seps.get(next))
+                        .map(|&(s, _)| s)
+                        .or(self.high);
+                    return BoundedStep::Child {
                         child,
                         level: self.level,
+                        low_be: Some(sep),
+                        high_be: next_hi,
                     };
                 }
             }
         }
-        let child = match lo.checked_sub(1) {
-            Some(prev) => self.seps.get(prev).map_or(self.first, |&(_, child)| child),
-            None => self.first,
-        };
-        InnerStep::Child {
-            child,
-            level: self.level,
+        match lo.checked_sub(1) {
+            Some(prev) => {
+                let (low_be, child) = self
+                    .seps
+                    .get(prev)
+                    .map_or((parent_low, self.first), |&(s, c)| (Some(s), c));
+                let next_hi = self.seps.get(lo).map(|&(s, _)| s).or(self.high);
+                BoundedStep::Child {
+                    child,
+                    level: self.level,
+                    low_be,
+                    high_be: next_hi,
+                }
+            }
+            None => {
+                let next_hi = self.seps.first().map(|&(s, _)| s).or(self.high);
+                BoundedStep::Child {
+                    child: self.first,
+                    level: self.level,
+                    low_be: parent_low,
+                    high_be: next_hi,
+                }
+            }
         }
     }
 }
 
-/// Per-descender flat inner-page routing cache validated by `(tree_uid, inner_epoch, root_page)`.
+/// Last-visited leaf entry cached on [`FastInnerCache`] so `op_not_exists` -> `op_insert` and
+/// sequential key runs hit the exact leaf (and its recorded inner [`Path`]) in O(1) without
+/// descending inner pages twice (safe under Lehman & Yao B-link right-link monotonicity).
+#[derive(Clone, Copy)]
+struct CachedLeaf {
+    leaf_page: u64,
+    low_be: Option<u64>,
+    high_be: Option<u64>,
+    path_pages: [u64; MAX_LEVELS],
+    path_len: usize,
+    epoch: u64,
+}
+
+impl CachedLeaf {
+    #[inline]
+    fn contains(&self, target_be: u64, epoch: u64) -> bool {
+        self.epoch == epoch
+            && self.low_be.is_none_or(|lo| target_be >= lo)
+            && self.high_be.is_none_or(|hi| target_be < hi)
+    }
+
+    #[inline]
+    fn path(&self) -> Path {
+        Path {
+            pages: self.path_pages,
+            len: self.path_len,
+        }
+    }
+}
+
+/// Per-descender flat inner-page routing cache validated lazily per page by frame version so a
+/// leaf split anywhere in the tree never drops unchanged root/inner entries or reallocates `Vec`s.
 struct FastInnerCache {
     tree_uid: u64,
     epoch: u64,
     root_page: u64,
+    validation_gen: u64,
     root_entry: Option<FastInnerPage>,
     pages: FxHashMap<u64, FastInnerPage>,
+    last_leaf: Option<CachedLeaf>,
 }
 
 impl FastInnerCache {
@@ -157,19 +238,33 @@ impl FastInnerCache {
             tree_uid,
             epoch,
             root_page,
+            validation_gen: 1,
             root_entry: None,
             pages: FxHashMap::default(),
+            last_leaf: None,
         }
     }
 
     #[inline]
-    fn reset_if_stale(&mut self, tree_uid: u64, epoch: u64, root_page: u64) {
-        if self.tree_uid != tree_uid || self.epoch != epoch || self.root_page != root_page {
+    fn sync_epoch(&mut self, tree_uid: u64, epoch: u64, root_page: u64) {
+        if self.tree_uid != tree_uid {
             self.tree_uid = tree_uid;
             self.epoch = epoch;
             self.root_page = root_page;
+            self.validation_gen = 1;
             self.root_entry = None;
             self.pages.clear();
+            self.last_leaf = None;
+            return;
+        }
+        if self.epoch != epoch || self.root_page != root_page {
+            if self.root_page != root_page {
+                self.root_entry = None;
+            }
+            self.epoch = epoch;
+            self.root_page = root_page;
+            self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
+            self.last_leaf = None;
         }
     }
 }
@@ -347,86 +442,133 @@ fn snap_header(snap: &ReadSnapshot<'_>) -> std::result::Result<PageHeader, ReadR
     Ok(hdr)
 }
 
-fn parse_fast_inner_snap(
+fn parse_fast_inner_snap_into(
     snap: &ReadSnapshot<'_>,
-) -> std::result::Result<Option<FastInnerPage>, ReadRefused> {
+    dst: &mut FastInnerPage,
+) -> std::result::Result<bool, ReadRefused> {
     let hdr = snap_header_unvalidated(snap)?;
     if hdr.kind != KIND_INNER || hdr.level == 0 {
-        return Ok(None);
+        return Ok(false);
     }
     let high = if hdr.high_off != 0 {
         let ch = snap.read_u16(hdr.high_off)?;
         if usize::from(ch & KEY_LEN_MASK) != 8 {
-            return Ok(None);
+            return Ok(false);
         }
         let start = hdr.high_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
         Some(snap.read_u64_be(start)?)
     } else {
         None
     };
-    let mut seps = Vec::with_capacity(hdr.count);
+    dst.seps.clear();
+    if dst.seps.capacity() < hdr.count {
+        if dst
+            .seps
+            .try_reserve(hdr.count.saturating_sub(dst.seps.len()))
+            .is_err()
+        {
+            return Err(ReadRefused::Changed);
+        }
+    }
     for i in 0..hdr.count {
         let cell_off = snap_slot_offset(snap, i)?;
         let ch = snap.read_u16(cell_off)?;
         if usize::from(ch & KEY_LEN_MASK) != 8 {
-            return Ok(None);
+            return Ok(false);
         }
         let kstart = cell_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
         let kend = kstart.checked_add(8).ok_or(ReadRefused::OutOfFrame)?;
         let sep = snap.read_u64_be(kstart)?;
         let child = snap.read_u64_le(kend)?;
-        seps.push((sep, child));
+        dst.seps.push((sep, child));
     }
-    Ok(Some(FastInnerPage {
-        level: hdr.level,
-        first: hdr.first,
-        high,
-        right: hdr.right,
-        seps,
-    }))
+    dst.level = hdr.level;
+    dst.first = hdr.first;
+    dst.high = high;
+    dst.right = hdr.right;
+    Ok(true)
 }
 
-fn parse_fast_inner_slice(p: &[u8]) -> Result<Option<FastInnerPage>> {
+fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool> {
     if page::kind(p)? != Kind::Inner {
-        return Ok(None);
+        return Ok(false);
     }
     let level = page::level(p)?;
     if level == 0 {
-        return Ok(None);
+        return Ok(false);
     }
     let high = match page::high(p)? {
         Some(h) => {
             let Ok(arr) = <[u8; 8]>::try_from(h) else {
-                return Ok(None);
+                return Ok(false);
             };
             Some(u64::from_be_bytes(arr))
         }
         None => None,
     };
     let count = page::count(p)?;
-    let mut seps = Vec::with_capacity(count);
+    dst.seps.clear();
+    if dst.seps.capacity() < count {
+        dst.seps
+            .try_reserve(count.saturating_sub(dst.seps.len()))
+            .map_err(|_| LimboError::OutOfMemory)?;
+    }
     for i in 0..count {
         let k = page::key(p, i)?;
         let Ok(arr) = <[u8; 8]>::try_from(k) else {
-            return Ok(None);
+            return Ok(false);
         };
-        seps.push((u64::from_be_bytes(arr), page::child(p, i)?));
+        dst.seps.push((u64::from_be_bytes(arr), page::child(p, i)?));
     }
-    Ok(Some(FastInnerPage {
-        level,
-        first: page::first(p)?,
-        high,
-        right: page::right(p)?,
-        seps,
-    }))
+    dst.level = level;
+    dst.first = page::first(p)?;
+    dst.high = high;
+    dst.right = page::right(p)?;
+    Ok(true)
 }
 
-fn load_fast_inner_page(pool: &Pool, page: u64) -> Result<Option<FastInnerPage>> {
-    if let Some((parsed, _)) = pool.try_read_optimistic(page, parse_fast_inner_snap)? {
-        return Ok(parsed);
+/// Refreshes `dst` in place (reusing `dst.seps` with zero heap allocation) only when `page`'s
+/// own frame version changed since `dst.version`. Returns `Ok(true)` if `dst` holds a valid
+/// 8-byte inner page for `validation_gen`, `Ok(false)` if `page` is a leaf or non-8-byte inner.
+#[inline]
+fn ensure_fast_inner_page(
+    pool: &Pool,
+    page: u64,
+    validation_gen: u64,
+    dst: &mut FastInnerPage,
+) -> Result<bool> {
+    if dst.validated_gen == validation_gen {
+        return Ok(true);
+    }
+    if dst.version != u64::MAX {
+        let cur_ver = pool.version(page)?;
+        if cur_ver == dst.version {
+            dst.validated_gen = validation_gen;
+            return Ok(true);
+        }
+    }
+    if let Some((ok, ver)) =
+        pool.try_read_optimistic(page, |snap| parse_fast_inner_snap_into(snap, dst))?
+    {
+        if ok {
+            dst.version = ver;
+            dst.validated_gen = validation_gen;
+            return Ok(true);
+        }
+        dst.version = u64::MAX;
+        dst.validated_gen = 0;
+        return Ok(false);
     }
     let r = pool.read(page)?;
-    parse_fast_inner_slice(&r)
+    if parse_fast_inner_slice_into(&r, dst)? {
+        dst.version = r.version();
+        dst.validated_gen = validation_gen;
+        Ok(true)
+    } else {
+        dst.version = u64::MAX;
+        dst.validated_gen = 0;
+        Ok(false)
+    }
 }
 
 #[inline]
@@ -1347,9 +1489,9 @@ impl Tree {
         }
     }
 
-    /// Fast flat-array inner routing for 8-byte keys on byte-order trees, validated with a single
-    /// `Acquire` load of [`Tree::inner_epoch`] (0 pool lookups and 0 seqlock fences on cache hit).
-    /// Returns `Ok(None)` when the root is a leaf or any inner page holds non-8-byte separators.
+    /// Fast flat-array inner routing for 8-byte keys on byte-order trees with per-page version
+    /// reuse (zero heap allocations across leaf splits) and O(1) last-leaf caching so
+    /// `op_not_exists` -> `op_insert` and sequential runs avoid double inner descents.
     #[inline]
     fn descend_leaf_u64(
         &self,
@@ -1357,59 +1499,12 @@ impl Tree {
         d: &mut Descender,
         target_be: u64,
     ) -> Result<Option<u64>> {
-        let epoch = self.inner_epoch.load(Ordering::Acquire);
-        let root = self.root();
-        let cache = d
-            .fast_inner
-            .get_or_insert_with(|| Box::new(FastInnerCache::new(self.uid, epoch, root)));
-        cache.reset_if_stale(self.uid, epoch, root);
-        let mut page = root;
-        for _ in 0..MAX_LEVELS {
-            let mut moves = 0u64;
-            let (child, level) = loop {
-                let step = if page == cache.root_page {
-                    if cache.root_entry.is_none() {
-                        let Some(parsed) = load_fast_inner_page(pool, page)? else {
-                            return Ok(None);
-                        };
-                        cache.root_entry = Some(parsed);
-                    }
-                    let Some(entry) = cache.root_entry.as_ref() else {
-                        return Ok(None);
-                    };
-                    entry.route(target_be)
-                } else {
-                    if !cache.pages.contains_key(&page) {
-                        let Some(parsed) = load_fast_inner_page(pool, page)? else {
-                            return Ok(None);
-                        };
-                        if cache.pages.len() >= COPIES {
-                            cache.pages.clear();
-                        }
-                        cache.pages.insert(page, parsed);
-                    }
-                    let Some(entry) = cache.pages.get(&page) else {
-                        return Ok(None);
-                    };
-                    entry.route(target_be)
-                };
-                match step {
-                    InnerStep::MoveRight(next) => {
-                        page = step_right(pool, &mut moves, page, next)?;
-                    }
-                    InnerStep::AtLeaf => return Ok(Some(page)),
-                    InnerStep::Child { child, level } => break (child, level),
-                }
-            };
-            if level == 1 {
-                return Ok(Some(child));
-            }
-            page = child;
-        }
-        Err(too_tall())
+        self.descend_fast_u64(pool, d, target_be)
+            .map(|opt| opt.map(|(leaf, _)| leaf))
     }
 
-    /// Same as [`Tree::descend_leaf_u64`], also recording the inner descent [`Path`] for writers.
+    /// Same as [`Tree::descend_leaf_u64`], also returning the recorded inner descent [`Path`] for
+    /// writers (reusing the cached leaf + path on hit with zero inner-page routing).
     #[inline]
     fn descend_fast_u64(
         &self,
@@ -1422,55 +1517,65 @@ impl Tree {
         let cache = d
             .fast_inner
             .get_or_insert_with(|| Box::new(FastInnerCache::new(self.uid, epoch, root)));
-        cache.reset_if_stale(self.uid, epoch, root);
+        cache.sync_epoch(self.uid, epoch, root);
+        if let Some(cached) = cache.last_leaf {
+            if cached.contains(target_be, epoch) {
+                return Ok(Some((cached.leaf_page, cached.path())));
+            }
+        }
+        let vgen = cache.validation_gen;
         let mut page = root;
         let mut path = Path::new();
+        let mut cur_low: Option<u64> = None;
         for _ in 0..MAX_LEVELS {
             let mut moves = 0u64;
-            let (child, level) = loop {
+            let (child, level, next_low, next_high) = loop {
                 let step = if page == cache.root_page {
-                    if cache.root_entry.is_none() {
-                        let Some(parsed) = load_fast_inner_page(pool, page)? else {
-                            return Ok(None);
-                        };
-                        cache.root_entry = Some(parsed);
-                    }
-                    let Some(entry) = cache.root_entry.as_ref() else {
+                    let entry = cache.root_entry.get_or_insert_with(FastInnerPage::empty);
+                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                        cache.root_entry = None;
                         return Ok(None);
-                    };
-                    entry.route(target_be)
+                    }
+                    entry.route_with_bounds(target_be, cur_low)
                 } else {
-                    if !cache.pages.contains_key(&page) {
-                        let Some(parsed) = load_fast_inner_page(pool, page)? else {
-                            return Ok(None);
-                        };
-                        if cache.pages.len() >= COPIES {
-                            cache.pages.clear();
-                        }
-                        cache.pages.insert(page, parsed);
+                    if !cache.pages.contains_key(&page) && cache.pages.len() >= COPIES {
+                        cache.pages.clear();
                     }
-                    let Some(entry) = cache.pages.get(&page) else {
+                    let entry = cache.pages.entry(page).or_insert_with(FastInnerPage::empty);
+                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                        cache.pages.remove(&page);
                         return Ok(None);
-                    };
-                    entry.route(target_be)
+                    }
+                    entry.route_with_bounds(target_be, cur_low)
                 };
                 match step {
-                    InnerStep::MoveRight(next) => {
+                    BoundedStep::MoveRight(next) => {
                         page = step_right(pool, &mut moves, page, next)?;
+                        cur_low = None;
                     }
-                    InnerStep::AtLeaf => {
-                        path.reverse();
-                        return Ok(Some((page, path)));
-                    }
-                    InnerStep::Child { child, level } => break (child, level),
+                    BoundedStep::Child {
+                        child,
+                        level,
+                        low_be,
+                        high_be,
+                    } => break (child, level, low_be, high_be),
                 }
             };
             path.push(page)?;
             if level == 1 {
                 path.reverse();
+                cache.last_leaf = Some(CachedLeaf {
+                    leaf_page: child,
+                    low_be: next_low,
+                    high_be: next_high,
+                    path_pages: path.pages,
+                    path_len: path.len,
+                    epoch,
+                });
                 return Ok(Some((child, path)));
             }
             page = child;
+            cur_low = next_low;
         }
         Err(too_tall())
     }

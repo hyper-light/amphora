@@ -136,14 +136,15 @@ const TX: u64 = 1 << 63;
 /// [`head_shard_count`] so multi-core writers avoid `RwLock` shard convoys (`no-shared-writes`).
 const SHARDS: usize = 64;
 
-/// Power-of-two head-shard count derived from the host's runtime core count (`8× cores`, rounded
-/// up to a power of two, at least [`SHARDS`]).
+/// Power-of-two head-shard count derived from the host's runtime core count (`64× cores`, rounded
+/// up to a power of two, at least [`SHARDS`]) so concurrent multi-core writers have `<10%`
+/// birthday shard-collision probability.
 #[inline]
 fn head_shard_count() -> usize {
     let cores = crate::storage::MachineProfile::current()
         .ok()
         .map_or_else(budget_shard_count, |p| p.cores);
-    cores.saturating_mul(8).next_power_of_two().max(SHARDS)
+    cores.saturating_mul(64).next_power_of_two().max(SHARDS)
 }
 
 /// A commit timestamp.
@@ -151,11 +152,21 @@ pub type Ts = u64;
 
 #[inline]
 fn shard_of_len(bytes: &[u8], shard_count: usize) -> usize {
-    // FNV-1a: cheap, and spreads keys that differ in their last bytes.
+    // Hash all but the trailing byte on multi-byte keys so 256-key sequential runs stay L1-hot
+    // on one shard per writer thread instead of bouncing all shards across cores, while distinct
+    // 256-key ranges and random keys distribute uniformly via SplitMix64 avalanche.
+    let prefix = if bytes.len() >= 2 {
+        bytes.get(..bytes.len().saturating_sub(1)).unwrap_or(bytes)
+    } else {
+        bytes
+    };
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
+    for &b in prefix {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
     let mask = shard_count.saturating_sub(1);
     usize::try_from(h & u64::try_from(mask).unwrap_or(0)).unwrap_or(0)
 }
@@ -183,7 +194,7 @@ struct OverflowStates {
 /// Cache-line-isolated wrapper avoiding false sharing across 128-byte Apple Silicon L1/L2 cache
 /// lines and 64-byte x86_64 adjacent-line spatial prefetcher pairs.
 #[repr(align(128))]
-struct CachePadded<T>(T);
+pub(super) struct CachePadded<T>(pub(super) T);
 
 impl<T> std::ops::Deref for CachePadded<T> {
     type Target = T;
@@ -2538,8 +2549,57 @@ pub(crate) enum FastRedoPayload {
     CompressedInline(SmallVec<[u8; 256]>),
 }
 
+/// Validation commit history guarded by `Versioned::recent`, tracking the exact count of kept
+/// commits with non-empty or unkept read sets so read-free/FWW-subsumed writers validate in O(1).
+#[derive(Default)]
+struct RecentLog {
+    commits: VecDeque<Committed>,
+    with_reads: usize,
+}
+
+impl RecentLog {
+    #[inline]
+    fn push_back(&mut self, c: Committed) {
+        if !c.reads.is_empty() || c.reads_unkept {
+            self.with_reads = self.with_reads.saturating_add(1);
+        }
+        self.commits.push_back(c);
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<Committed> {
+        let c = self.commits.pop_front()?;
+        if !c.reads.is_empty() || c.reads_unkept {
+            self.with_reads = self.with_reads.saturating_sub(1);
+        }
+        Some(c)
+    }
+
+    #[inline]
+    fn front(&self) -> Option<&Committed> {
+        self.commits.front()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.commits.len()
+    }
+
+    #[inline]
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, Committed> {
+        self.commits.iter()
+    }
+}
+
 struct PublishCommitInput<'a> {
-    txn: &'a Txn,
+    txn_id: u64,
+    start: Ts,
+    schema_seen: Ts,
+    eff_validation: Validation,
+    has_changes: bool,
+    changes_catalog: bool,
+    overflow: Option<&'a Arc<OverflowStates>>,
+    rowid_trees: &'a [(u64, Option<i64>)],
     reads: &'a mut Reads,
     read_bytes: u64,
     prepared_writes: &'a mut KeptWrites,
@@ -2548,14 +2608,17 @@ struct PublishCommitInput<'a> {
 
 struct PublishBatchCtx<'a> {
     batch_ts: &'a mut Ts,
-    recent: &'a mut VecDeque<Committed>,
+    recent: &'a mut RecentLog,
     committed_rowids: &'a mut SmallVec<[(u64, i64); 8]>,
-    d: &'a mut Descender,
+    batch_freed: &'a mut u64,
+    batch_cat_epoch: u64,
+    validated_tree: Option<u64>,
 }
 
 /// Target sink for [`Versioned::commit_logged_inner`]: standard redo-only OLTP commits coalesce
-/// through the built-in flat combiner under the ONE `Clock::publish` + `recent` lock; DDL,
-/// atomic header updates, column feeds, and generic callers execute through the exact same
+/// through the built-in flat combiner under the ONE `Clock::publish` + `recent` lock and append
+/// redo bytes in parallel off-lock under `Redo`'s `in_flight` prefix fence; DDL, atomic header
+/// updates, column feeds, OCC, and generic callers execute through the exact same
 /// `publish_one_commit_locked` helper.
 enum CommitLogTarget<'a, P, F> {
     RedoFast {
@@ -2570,25 +2633,30 @@ enum CommitLogTarget<'a, P, F> {
     },
 }
 
-struct CommitJob {
-    txn: Txn,
+/// Compact zero-`Txn`-copy request submitted into a cache-line-padded [`CommitSlot`].
+/// Caller keeps `Txn`, `PreparedFrame`, and `FastRedoPayload` on its own stack and appends redo
+/// bytes in parallel off `Clock::publish` once `(ts, lane, turn)` is assigned.
+struct FastPublishReq {
+    txn_id: u64,
+    start: Ts,
+    schema_seen: Ts,
+    eff_validation: Validation,
+    has_changes: bool,
+    changes_catalog: bool,
     reads: Reads,
     read_bytes: u64,
     prepared_writes: KeptWrites,
     write_tree_mask: u64,
+    rowid_trees: SmallVec<[(u64, Option<i64>); 2]>,
     redo: Arc<Redo>,
     fixed_lane: Option<LaneId>,
-    frame: PreparedFrame,
-    payload: FastRedoPayload,
     /// Present only for >64-thread overflow submissions; 64-slot fast path delivers directly into
-    /// the caller's dedicated `CommitSlot`.
+    /// the caller's dedicated `CommitSlot` via atomic stores with zero mutex locks.
     waiter: Option<Arc<CommitWaiter>>,
 }
 
 struct WaiterOutcome {
-    txn: Txn,
-    reads: Reads,
-    result: Result<(Ts, LaneId)>,
+    result: Result<(Ts, LaneId, usize)>,
 }
 
 const SLOT_IDLE: u8 = 0;
@@ -2599,13 +2667,26 @@ const SLOT_PARKED: u8 = 3;
 /// Number of cache-line-padded fast-path slots in [`CommitCombiner`], matching the 64-bit
 /// `AtomicU64` pending bitmask (threads beyond 64 concurrent committers spill cleanly to
 /// `overflow`).
-const COMBINER_SLOTS: usize = 64;
+const COMBINER_SLOTS: usize = u64::BITS as usize;
 
 /// Bounded user-space spin iterations on the thread's own private L1 cache line (`slot.state`)
-/// before falling back to `Condvar` park, covering ~30µs of flat-combining latency on ARM64
-/// (where `YIELD`/`ISB` is ~2ns) so steady-state commits incur zero kernel futex syscalls while
-/// oversubscribed threads still park cleanly.
-const COMBINER_SPIN_LIMIT: usize = 16_384;
+/// before falling back to `Condvar` park (`COMBINER_SLOTS * u32::BITS` = 2048 iterations,
+/// covering one full 64-slot publish micro-batch without stalling oversubscribed threads).
+const COMBINER_SPIN_LIMIT: usize = COMBINER_SLOTS * (u32::BITS as usize);
+
+#[inline]
+fn pack_lane_turn(lane: LaneId, turn: usize) -> u64 {
+    let lane_u64 = u64::try_from(lane.index()).unwrap_or(0);
+    let turn_bit = u64::try_from(turn & 1).unwrap_or(0);
+    (lane_u64 << 1) | turn_bit
+}
+
+#[inline]
+fn unpack_lane_turn(packed: u64) -> (LaneId, usize) {
+    let turn = usize::try_from(packed & 1).unwrap_or(0);
+    let lane_idx = usize::try_from(packed >> 1).unwrap_or(0);
+    (LaneId::from_index(lane_idx), turn)
+}
 
 struct CommitWaiter {
     state: AtomicU8,
@@ -2635,7 +2716,7 @@ impl CommitWaiter {
         }
     }
 
-    fn wait(&self, versioned: &Versioned, d: &mut Descender) -> WaiterOutcome {
+    fn wait(&self, versioned: &Versioned) -> WaiterOutcome {
         loop {
             for _ in 0..COMBINER_SPIN_LIMIT {
                 if self.state.load(Ordering::Acquire) == SLOT_DONE {
@@ -2651,7 +2732,7 @@ impl CommitWaiter {
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
-                    versioned.drain_combiner_slots(d);
+                    versioned.drain_combiner_slots();
                     if self.state.load(Ordering::Acquire) == SLOT_DONE {
                         if let Some(out) = self.outcome.lock().take() {
                             self.state.store(SLOT_IDLE, Ordering::Release);
@@ -2708,7 +2789,7 @@ impl CommitWaiter {
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
-                    versioned.drain_combiner_slots(d);
+                    versioned.drain_combiner_slots();
                 }
                 continue;
             }
@@ -2725,16 +2806,78 @@ impl CommitWaiter {
     }
 }
 
+#[inline]
+fn pack_inline_meta(
+    key_len: usize,
+    eff_validation: Validation,
+    has_rowid_tree: bool,
+    has_rowid_max: bool,
+    fixed_lane: Option<LaneId>,
+) -> u64 {
+    let val_code: u64 = match eff_validation {
+        Validation::Snapshot => 0,
+        Validation::Precision => 1,
+        Validation::Ssi => 2,
+        Validation::Occ => 3,
+    };
+    let kl = u64::try_from(key_len).unwrap_or(0) & 0x0f;
+    let rt = u64::from(has_rowid_tree);
+    let rm = u64::from(has_rowid_max);
+    let (fl_present, fl_idx) = match fixed_lane {
+        Some(l) => (1u64, u64::try_from(l.index()).unwrap_or(0)),
+        None => (0u64, 0u64),
+    };
+    kl | (val_code << 4) | (rt << 6) | (rm << 7) | (fl_present << 8) | (fl_idx << 16)
+}
+
+#[inline]
+fn unpack_inline_meta(packed: u64) -> (usize, Validation, bool, bool, Option<LaneId>) {
+    let key_len = usize::try_from(packed & 0x0f).unwrap_or(0).min(8);
+    let eff_validation = match (packed >> 4) & 0x03 {
+        0 => Validation::Snapshot,
+        1 => Validation::Precision,
+        2 => Validation::Ssi,
+        _ => Validation::Occ,
+    };
+    let has_rowid_tree = ((packed >> 6) & 1) != 0;
+    let has_rowid_max = ((packed >> 7) & 1) != 0;
+    let fixed_lane = if ((packed >> 8) & 1) != 0 {
+        Some(LaneId::from_index(
+            usize::try_from(packed >> 16).unwrap_or(0),
+        ))
+    } else {
+        None
+    };
+    (
+        key_len,
+        eff_validation,
+        has_rowid_tree,
+        has_rowid_max,
+        fixed_lane,
+    )
+}
+
 /// One cache-line-isolated publication slot in [`CommitCombiner`].
 ///
-/// The owner thread writes `job` and reads `outcome` with zero contention against peer threads;
-/// the elected combiner reads `job` once its bit is claimed from `pending_mask`, writes `outcome`,
-/// and sets `state = SLOT_DONE` (calling `cv.notify_one()` only when the waiter had parked).
+/// Single-row `<= 8B`-key writes with post-FWW-empty read sets submit lock-free through the inline
+/// atomic payload (`is_inline = true`, zero mutex locks and zero `Arc<Redo>` clones); multi-row,
+/// wider-key, catalog, or read-bearing commits use `req` on the exact same slot and combiner.
 struct CommitSlot {
     busy: AtomicBool,
     state: AtomicU8,
-    job: parking_lot::Mutex<Option<CommitJob>>,
-    outcome: parking_lot::Mutex<Option<WaiterOutcome>>,
+    is_inline: AtomicBool,
+    result_ts: AtomicU64,
+    lane_turn: AtomicU64,
+    inline_txn_id: AtomicU64,
+    inline_start: AtomicU64,
+    inline_schema_seen: AtomicU64,
+    inline_tree_id: AtomicU64,
+    inline_key_words: AtomicU64,
+    inline_rowid_max: AtomicI64,
+    inline_meta: AtomicU64,
+    req: parking_lot::Mutex<Option<FastPublishReq>>,
+    err: parking_lot::Mutex<Option<LimboError>>,
+    park_lock: parking_lot::Mutex<()>,
     cv: parking_lot::Condvar,
 }
 
@@ -2743,38 +2886,60 @@ impl CommitSlot {
         Self {
             busy: AtomicBool::new(false),
             state: AtomicU8::new(SLOT_IDLE),
-            job: parking_lot::Mutex::new(None),
-            outcome: parking_lot::Mutex::new(None),
+            is_inline: AtomicBool::new(false),
+            result_ts: AtomicU64::new(0),
+            lane_turn: AtomicU64::new(0),
+            inline_txn_id: AtomicU64::new(0),
+            inline_start: AtomicU64::new(0),
+            inline_schema_seen: AtomicU64::new(0),
+            inline_tree_id: AtomicU64::new(0),
+            inline_key_words: AtomicU64::new(0),
+            inline_rowid_max: AtomicI64::new(0),
+            inline_meta: AtomicU64::new(0),
+            req: parking_lot::Mutex::new(None),
+            err: parking_lot::Mutex::new(None),
+            park_lock: parking_lot::Mutex::new(()),
             cv: parking_lot::Condvar::new(),
         }
     }
 
     #[inline]
-    fn deliver_deferred_wake(&self, outcome: WaiterOutcome) -> bool {
-        *self.outcome.lock() = Some(outcome);
+    fn deliver_ok_packed_deferred_wake(&self, ts: Ts, packed_lane_turn: u64) -> bool {
+        self.lane_turn.store(packed_lane_turn, Ordering::Relaxed);
+        self.result_ts.store(ts, Ordering::Relaxed);
+        self.state.swap(SLOT_DONE, Ordering::AcqRel) == SLOT_PARKED
+    }
+
+    #[inline]
+    fn deliver_err_deferred_wake(&self, err: LimboError) -> bool {
+        *self.err.lock() = Some(err);
+        self.result_ts.store(0, Ordering::Relaxed);
         self.state.swap(SLOT_DONE, Ordering::AcqRel) == SLOT_PARKED
     }
 
     #[inline]
     fn wake_if_parked(&self) {
-        let _g = self.outcome.lock();
+        let _g = self.park_lock.lock();
         self.cv.notify_one();
     }
 }
 
 /// Safe, zero-`unsafe` lock-free bitmask flat combiner inside [`Versioned::commit_logged_inner`]
-/// (Hendler et al., SPAA 2010): concurrent writers publish into thread-striped cache-line-padded
-/// [`CommitSlot`]s via a single `AtomicU64::fetch_or` bitmask and elect one combiner via
-/// `combiner_active` CAS. The combiner validates, logs, and publishes the entire micro-batch
-/// under ONE `Clock::publish` + ONE `recent.write()` lock, waking waiting peers via a cache-line
-/// atomic flag (with `Condvar` fallback + `SeqCst` Dekker fence for zero lost wakeups).
+/// (Hendler et al., SPAA 2010): concurrent writers publish compact metadata into thread-striped
+/// cache-line-padded [`CommitSlot`]s via a single `AtomicU64::fetch_or` bitmask and elect one
+/// combiner via `combiner_active` CAS. The combiner validates, assigns timestamps, stamps
+/// `Redo::in_flight`, and publishes the micro-batch under ONE `Clock::publish` + ONE `recent`
+/// write lock, while each thread executes redo framing + stripe append in parallel off-lock.
 struct CommitCombiner {
     slots: Box<[CachePadded<CommitSlot>]>,
     pending_mask: CachePadded<AtomicU64>,
     combiner_active: CachePadded<AtomicBool>,
     parked_count: CachePadded<AtomicUsize>,
+    /// Shared [`Redo`] reference cached once for the database so inline combiner commits never
+    /// bounce `Arc<Redo>` strong refcounts per commit.
+    cached_redo: OnceLock<Arc<Redo>>,
     overflow_nonempty: AtomicBool,
-    overflow: parking_lot::Mutex<Vec<CommitJob>>,
+    overflow: parking_lot::Mutex<Vec<FastPublishReq>>,
 }
 
 impl Default for CommitCombiner {
@@ -2788,6 +2953,7 @@ impl Default for CommitCombiner {
             pending_mask: CachePadded(AtomicU64::new(0)),
             combiner_active: CachePadded(AtomicBool::new(false)),
             parked_count: CachePadded(AtomicUsize::new(0)),
+            cached_redo: OnceLock::new(),
             overflow_nonempty: AtomicBool::new(false),
             overflow: parking_lot::Mutex::new(Vec::new()),
         }
@@ -4411,11 +4577,16 @@ impl Clock {
         self.resolve_pinned(writer, &guard)
     }
 
-    /// Records `txn`'s committed status word under the caller-held `Clock::publish` lock.
+    /// Records a commit status word under the caller-held `Clock::publish` lock.
     #[inline]
-    fn mark_committed_status(&self, txn: &Txn, ts: Ts) -> Result<()> {
-        let raw = txn.id ^ TX;
-        if let Some(ref overflow) = txn.overflow {
+    fn mark_committed_status_raw(
+        &self,
+        txn_id: u64,
+        overflow: Option<&Arc<OverflowStates>>,
+        ts: Ts,
+    ) -> Result<()> {
+        let raw = txn_id ^ TX;
+        if let Some(overflow) = overflow {
             overflow.states.lock().insert(raw, ts);
         } else {
             self.statuses.commit_pending(raw, ts)?;
@@ -4436,7 +4607,7 @@ impl Clock {
             return Err(LimboError::IntegerOverflow);
         }
         log(ts, &txn.redo)?;
-        self.mark_committed_status(txn, ts)?;
+        self.mark_committed_status_raw(txn.id, txn.overflow.as_ref(), ts)?;
         *last = ts;
         self.visible.store(ts, Ordering::Release);
         Ok(ts)
@@ -7422,7 +7593,7 @@ pub struct Versioned {
     /// watermark, so bounded as the versions are (every row one of them wrote keeps its head
     /// until its newest version is at or below the watermark). Shared reads allow optimistic
     /// off-lock pre-validation; writes run strictly under the publish lock.
-    recent: RwLock<VecDeque<Committed>>,
+    recent: RwLock<RecentLog>,
     /// The catalog's tree and its newest change ([`Versioned::keep_catalog`]).
     catalog: Catalog,
     /// Optional bounded [`EscrowTable`] for lock-free hot-counter updates initialized on demand
@@ -7430,6 +7601,14 @@ pub struct Versioned {
     escrow: OnceLock<EscrowState>,
     /// Built-in flat combiner coalescing concurrent commits inside [`Versioned::commit_logged_inner`].
     combiner: CommitCombiner,
+}
+
+/// Compact commit validation metadata shared by zero-copy fast combiner and custom commits.
+#[derive(Clone, Copy)]
+struct ValidateMeta {
+    eff_validation: Validation,
+    start: Ts,
+    has_changes: bool,
 }
 
 /// Result of Phase-1 off-lock pre-validation against commits already in `recent`.
@@ -7507,7 +7686,7 @@ impl Versioned {
             tree_ddl: Mutex::new(()),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
-            recent: RwLock::new(VecDeque::new()),
+            recent: RwLock::new(RecentLog::default()),
             catalog: Catalog::new(),
             escrow: OnceLock::new(),
             combiner: CommitCombiner::default(),
@@ -7594,7 +7773,7 @@ impl Versioned {
             tree_ddl: Mutex::new(()),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
-            recent: RwLock::new(VecDeque::new()),
+            recent: RwLock::new(RecentLog::default()),
             catalog: Catalog::new(),
             escrow: OnceLock::new(),
             combiner: CommitCombiner::default(),
@@ -8126,17 +8305,25 @@ impl Versioned {
         Ok((ts, lane, scratch))
     }
 
-    /// Validates, logs, and publishes ONE commit under caller-held `Clock::publish` + `recent`
-    /// write lock (shared by both single/custom commits and flat-combined micro-batches so every
-    /// commit in Amphora obeys the exact same `AC-NS.2.1` strict-serializability proof).
+    /// Validates, logs/fences, and publishes ONE commit under caller-held `Clock::publish` +
+    /// `recent` write lock (shared by both single/custom commits and flat-combined micro-batches
+    /// so every commit in Amphora obeys the exact same `AC-NS.2.1` strict-serializability proof).
     fn publish_one_commit_locked(
         &self,
         input: PublishCommitInput<'_>,
         ctx: &mut PublishBatchCtx<'_>,
-        log_fn: impl FnOnce(Ts, &RedoBuf) -> Result<()>,
+        occ_ctx: Option<(&Txn, &mut Descender)>,
+        log_fn: impl FnOnce(Ts) -> Result<()>,
     ) -> Result<Ts> {
         let PublishCommitInput {
-            txn,
+            txn_id,
+            start,
+            schema_seen,
+            eff_validation,
+            has_changes,
+            changes_catalog,
+            overflow,
+            rowid_trees,
             reads,
             read_bytes,
             prepared_writes,
@@ -8148,57 +8335,72 @@ impl Versioned {
             .ok_or(LimboError::IntegerOverflow)?;
         if ts >= TX || ts >= STATUS_PENDING_BIT {
             reads.clear();
-            self.clock.budget.credit_budget().give(read_bytes);
+            *ctx.batch_freed = ctx.batch_freed.saturating_add(read_bytes);
             return Err(LimboError::IntegerOverflow);
         }
         // A writer whose schema checks came before the catalog's newest change wrote against
         // an older one (lane g7s2-17; its limit, lane g7s2-19, `Txn::schema_seen_by`):
         // checked and moved under this lock, so none slips between.
-        if !txn.changed.is_empty()
-            && self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen
-        {
+        if has_changes && self.catalog.changed_at.load(Ordering::Acquire) > schema_seen {
             reads.clear();
-            self.clock.budget.credit_budget().give(read_bytes);
+            *ctx.batch_freed = ctx.batch_freed.saturating_add(read_bytes);
             return Err(LimboError::SchemaConflict);
         }
+        let vmeta = ValidateMeta {
+            eff_validation,
+            start,
+            has_changes,
+        };
         let pre = PreValidate {
-            after_ts: txn.start,
+            after_ts: start,
             out_first: None,
             in_last: None,
         };
-        let out_first = match self.validate_incremental(
-            txn,
+        let out_first = match self.validate_incremental_meta(
+            vmeta,
             reads,
             WriteSetView {
                 writes: prepared_writes.as_slice(),
                 tree_mask: txn_write_mask,
             },
             ctx.recent,
-            ctx.d,
+            occ_ctx,
             pre,
         ) {
             Ok(out_first) => out_first,
             Err(e) => {
-                if matches!(e, LimboError::SerializationFailure) && self.clock.hot_keys().is_some()
+                if matches!(e, LimboError::SerializationFailure)
+                    && !has_changes
+                    && self.clock.hot_keys().is_some()
                 {
-                    self.record_validation_hot_keys(txn, reads);
+                    let now = Instant::now();
+                    for (tree, key) in &reads.points {
+                        self.clock.observe_hot_key_conflict(*tree, key, Some(now));
+                    }
                 }
                 reads.clear();
-                self.clock.budget.credit_budget().give(read_bytes);
+                *ctx.batch_freed = ctx.batch_freed.saturating_add(read_bytes);
                 return Err(e);
             }
         };
-        if txn.wrote() && !txn.rowid_trees.is_empty() {
-            for track in &txn.rowid_trees {
-                if let Err(e) = self.with_tree_or_dropped_unpinned(track.tree_id, |_| {}) {
-                    reads.clear();
-                    self.clock.budget.credit_budget().give(read_bytes);
-                    return Err(e);
+        if has_changes && !rowid_trees.is_empty() {
+            for &(tree_id, _) in rowid_trees {
+                let already_ok = ctx.validated_tree == Some(tree_id)
+                    && self.catalog_epoch.load(Ordering::Acquire) == ctx.batch_cat_epoch;
+                if !already_ok {
+                    if let Err(e) = self.with_tree_or_dropped_unpinned(tree_id, |_| {}) {
+                        reads.clear();
+                        *ctx.batch_freed = ctx.batch_freed.saturating_add(read_bytes);
+                        return Err(e);
+                    }
+                    if self.catalog_epoch.load(Ordering::Acquire) == ctx.batch_cat_epoch {
+                        ctx.validated_tree = Some(tree_id);
+                    }
                 }
             }
         }
-        let kept = self.kept(
-            txn,
+        let kept = self.kept_meta(
+            vmeta,
             reads,
             prepared_writes,
             KeptCommitMeta {
@@ -8207,20 +8409,21 @@ impl Versioned {
                 ts,
                 out_first,
             },
+            ctx.batch_freed,
         )?;
-        if let Err(e) = log_fn(ts, &txn.redo) {
+        if let Err(e) = log_fn(ts) {
             if let Some(c) = kept {
                 let charge_bytes = c.charge_bytes;
                 drop(c);
-                self.clock.budget.credit_budget().give(charge_bytes);
+                *ctx.batch_freed = ctx.batch_freed.saturating_add(charge_bytes);
             }
             return Err(e);
         }
-        if let Err(e) = self.clock.mark_committed_status(txn, ts) {
+        if let Err(e) = self.clock.mark_committed_status_raw(txn_id, overflow, ts) {
             if let Some(c) = kept {
                 let charge_bytes = c.charge_bytes;
                 drop(c);
-                self.clock.budget.credit_budget().give(charge_bytes);
+                *ctx.batch_freed = ctx.batch_freed.saturating_add(charge_bytes);
             }
             return Err(e);
         }
@@ -8231,22 +8434,22 @@ impl Versioned {
             self.clock.record_out_first(ts);
         }
         // Moved only here, under the publish lock, where timestamps rise.
-        if self.changes_catalog(txn) {
+        if changes_catalog {
             self.catalog.changed_at.store(ts, Ordering::Release);
         }
-        if txn.wrote() && !txn.rowid_trees.is_empty() {
-            for track in &txn.rowid_trees {
-                if let Some(max_touched) = track.max_touched {
+        if has_changes && !rowid_trees.is_empty() {
+            for &(tree_id, max_touched) in rowid_trees {
+                if let Some(max_touched) = max_touched {
                     if let Some((_, existing)) = ctx
                         .committed_rowids
                         .iter_mut()
-                        .find(|(tid, _)| *tid == track.tree_id)
+                        .find(|(tid, _)| *tid == tree_id)
                     {
                         if max_touched > *existing {
                             *existing = max_touched;
                         }
                     } else {
-                        ctx.committed_rowids.push((track.tree_id, max_touched));
+                        ctx.committed_rowids.push((tree_id, max_touched));
                     }
                 }
             }
@@ -8263,42 +8466,103 @@ impl Versioned {
         }
     }
 
-    fn publish_one_fast_job_locked(
+    fn publish_one_fast_req_locked(
         &self,
-        job: &mut CommitJob,
+        req: &mut FastPublishReq,
+        slot_idx: Option<usize>,
         ctx: &mut PublishBatchCtx<'_>,
-    ) -> Result<(Ts, LaneId)> {
-        let mut chosen_lane = job
+    ) -> Result<(Ts, LaneId, usize)> {
+        let mut chosen_lane = req
             .fixed_lane
-            .unwrap_or_else(|| job.redo.route_lane(*ctx.batch_ts));
-        let redo = &job.redo;
-        let fixed_lane = job.fixed_lane;
-        let frame = &job.frame;
-        let payload = &job.payload;
+            .unwrap_or_else(|| req.redo.route_lane(*ctx.batch_ts));
+        let mut chosen_turn = 0usize;
+        let redo = &req.redo;
+        let fixed_lane = req.fixed_lane;
         let ts = self.publish_one_commit_locked(
             PublishCommitInput {
-                txn: &job.txn,
-                reads: &mut job.reads,
-                read_bytes: job.read_bytes,
-                prepared_writes: &mut job.prepared_writes,
-                txn_write_mask: job.write_tree_mask,
+                txn_id: req.txn_id,
+                start: req.start,
+                schema_seen: req.schema_seen,
+                eff_validation: req.eff_validation,
+                has_changes: req.has_changes,
+                changes_catalog: req.changes_catalog,
+                overflow: None,
+                rowid_trees: &req.rowid_trees,
+                reads: &mut req.reads,
+                read_bytes: req.read_bytes,
+                prepared_writes: &mut req.prepared_writes,
+                txn_write_mask: req.write_tree_mask,
             },
             ctx,
-            |ts, txn_redo| {
+            None,
+            |ts| {
+                redo.usable()?;
                 let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                let turn = redo.current_turn();
                 chosen_lane = lane;
-                let slice: &[u8] = match payload {
-                    FastRedoPayload::Raw => txn_redo.as_bytes(),
-                    FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
-                };
-                let ready = redo.ready_framed(lane, ts, frame, slice)?;
-                redo.push_framed(ready)
+                chosen_turn = turn;
+                let _ = redo.begin_in_flight(slot_idx, ts);
+                Ok(())
             },
         )?;
-        Ok((ts, chosen_lane))
+        Ok((ts, chosen_lane, chosen_turn))
     }
 
-    fn drain_combiner_slots(&self, d: &mut Descender) {
+    fn publish_inline_slot_locked(
+        &self,
+        slot: &CommitSlot,
+        slot_idx: usize,
+        redo: &Redo,
+        ctx: &mut PublishBatchCtx<'_>,
+    ) -> Result<(Ts, LaneId, usize)> {
+        let txn_id = slot.inline_txn_id.load(Ordering::Relaxed);
+        let start = slot.inline_start.load(Ordering::Relaxed);
+        let schema_seen = slot.inline_schema_seen.load(Ordering::Relaxed);
+        let tree_id = slot.inline_tree_id.load(Ordering::Relaxed);
+        let key_words = slot.inline_key_words.load(Ordering::Relaxed);
+        let rowid_max = slot.inline_rowid_max.load(Ordering::Relaxed);
+        let meta = slot.inline_meta.load(Ordering::Relaxed);
+        let (key_len, eff_validation, has_rowid_tree, has_rowid_max, fixed_lane) =
+            unpack_inline_meta(meta);
+        let key_raw = key_words.to_ne_bytes();
+        let key_slice = key_raw.get(..key_len).unwrap_or(&[]);
+        let mut prepared_writes = KeptWrites::One((tree_id, ReadKey::from_slice(key_slice)));
+        let mut empty_reads = Reads::default();
+        let rowid_buf = [(tree_id, if has_rowid_max { Some(rowid_max) } else { None })];
+        let rowid_slice: &[(u64, Option<i64>)] = if has_rowid_tree { &rowid_buf } else { &[] };
+        let mut chosen_lane = fixed_lane.unwrap_or_else(|| redo.route_lane(*ctx.batch_ts));
+        let mut chosen_turn = 0usize;
+        let ts = self.publish_one_commit_locked(
+            PublishCommitInput {
+                txn_id,
+                start,
+                schema_seen,
+                eff_validation,
+                has_changes: true,
+                changes_catalog: false,
+                overflow: None,
+                rowid_trees: rowid_slice,
+                reads: &mut empty_reads,
+                read_bytes: 0,
+                prepared_writes: &mut prepared_writes,
+                txn_write_mask: tree_bit(tree_id),
+            },
+            ctx,
+            None,
+            |ts| {
+                redo.usable()?;
+                let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                let turn = redo.current_turn();
+                chosen_lane = lane;
+                chosen_turn = turn;
+                let _ = redo.begin_in_flight(Some(slot_idx), ts);
+                Ok(())
+            },
+        )?;
+        Ok((ts, chosen_lane, chosen_turn))
+    }
+
+    fn drain_combiner_slots(&self) {
         let mut active_guard = CombinerActiveGuard {
             combiner: &self.combiner,
             held: true,
@@ -8306,7 +8570,7 @@ impl Versioned {
         let mut passes = 0u32;
         loop {
             let mut mask = self.combiner.pending_mask.swap(0, Ordering::SeqCst);
-            let mut overflow_jobs: Vec<CommitJob> =
+            let mut overflow_jobs: Vec<FastPublishReq> =
                 if self.combiner.overflow_nonempty.load(Ordering::Acquire) {
                     let mut ov = self.combiner.overflow.lock();
                     self.combiner
@@ -8322,7 +8586,7 @@ impl Versioned {
                 // Dekker fence: `combiner_active = false` (SeqCst) happened-before reading
                 // `pending_mask` / `overflow_nonempty` (SeqCst).
                 if self.combiner.has_pending_work()
-                    && (passes < 2 || self.combiner.parked_count.load(Ordering::SeqCst) > 0)
+                    && (passes < 8 || self.combiner.parked_count.load(Ordering::SeqCst) > 0)
                     && self
                         .combiner
                         .combiner_active
@@ -8335,44 +8599,102 @@ impl Versioned {
                 return;
             }
 
-            let mut slot_batch: SmallVec<[(usize, CommitJob); 32]> = SmallVec::new();
+            let mut slot_indices = [0u8; COMBINER_SLOTS];
+            let mut slot_count = 0usize;
             while mask != 0 {
                 let idx = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
                 mask &= mask.wrapping_sub(1);
-                if let Some(slot) = self.combiner.slots.get(idx) {
-                    if let Some(job) = slot.job.lock().take() {
-                        slot_batch.push((idx, job));
-                    }
+                if let Some(entry) = slot_indices.get_mut(slot_count) {
+                    *entry = u8::try_from(idx).unwrap_or(0);
+                    slot_count = slot_count.saturating_add(1);
                 }
             }
-            if slot_batch.is_empty() && overflow_jobs.is_empty() {
+            if slot_count == 0 && overflow_jobs.is_empty() {
                 continue;
             }
 
-            let mut slot_results: SmallVec<[Result<(Ts, LaneId)>; 32]> =
-                SmallVec::with_capacity(slot_batch.len());
-            let mut overflow_results: Vec<Result<(Ts, LaneId)>> =
-                Vec::with_capacity(overflow_jobs.len());
-
+            let mut ok_results = [(0u8, 0u64, 0u64); COMBINER_SLOTS];
+            let mut ok_count = 0usize;
+            let mut err_results: SmallVec<[(usize, LimboError); 4]> = SmallVec::new();
+            let mut overflow_results: Vec<Result<(Ts, LaneId, usize)>> = if overflow_jobs.is_empty()
             {
+                Vec::new()
+            } else {
+                Vec::with_capacity(overflow_jobs.len())
+            };
+            let cached_redo = self.combiner.cached_redo.get();
+
+            let batch_freed = {
                 let mut last = self.clock.publish.lock();
                 let mut recent = self.recent.write();
-                self.let_go(&mut recent);
+                let mut batch_freed = self.let_go_accum(&mut recent);
+                let batch_count = slot_count.saturating_add(overflow_jobs.len());
+                let need_batch = u64::try_from(batch_count)
+                    .unwrap_or(0)
+                    .saturating_mul(u64::try_from(size_of::<Committed>()).unwrap_or(0));
+                if batch_freed < need_batch {
+                    let shortfall = need_batch.saturating_sub(batch_freed);
+                    if self
+                        .clock
+                        .budget
+                        .credit_budget()
+                        .take("kept commits batch", shortfall)
+                        .is_ok()
+                    {
+                        batch_freed = batch_freed.saturating_add(shortfall);
+                    }
+                }
                 let mut batch_ts = *last;
                 let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
+                let mut fallback_redo: Option<Arc<Redo>> = None;
+                let batch_cat_epoch = self.catalog_epoch.load(Ordering::Acquire);
                 {
                     let mut ctx = PublishBatchCtx {
                         batch_ts: &mut batch_ts,
                         recent: &mut recent,
                         committed_rowids: &mut committed_rowids,
-                        d,
+                        batch_freed: &mut batch_freed,
+                        batch_cat_epoch,
+                        validated_tree: None,
                     };
-                    for (_, job) in &mut slot_batch {
-                        let res = self.publish_one_fast_job_locked(job, &mut ctx);
-                        slot_results.push(res);
+                    for &idx_u8 in slot_indices.get(..slot_count).unwrap_or(&[]) {
+                        let idx = usize::from(idx_u8);
+                        let Some(slot) = self.combiner.slots.get(idx) else {
+                            continue;
+                        };
+                        let res = if slot.is_inline.load(Ordering::Acquire) {
+                            if let Some(redo) = cached_redo {
+                                self.publish_inline_slot_locked(slot, idx, redo, &mut ctx)
+                            } else {
+                                Err(LimboError::InternalError(
+                                    "versioned storage: missing cached redo for inline slot".into(),
+                                ))
+                            }
+                        } else if let Some(mut req) = slot.req.lock().take() {
+                            let res =
+                                self.publish_one_fast_req_locked(&mut req, Some(idx), &mut ctx);
+                            if res.is_ok() && cached_redo.is_none() && fallback_redo.is_none() {
+                                fallback_redo = Some(Arc::clone(&req.redo));
+                            }
+                            res
+                        } else {
+                            continue;
+                        };
+                        match res {
+                            Ok((ts, lane, turn)) => {
+                                if let Some(out) = ok_results.get_mut(ok_count) {
+                                    *out = (idx_u8, ts, pack_lane_turn(lane, turn));
+                                    ok_count = ok_count.saturating_add(1);
+                                }
+                            }
+                            Err(e) => err_results.push((idx, e)),
+                        }
                     }
-                    for job in &mut overflow_jobs {
-                        let res = self.publish_one_fast_job_locked(job, &mut ctx);
+                    for req in &mut overflow_jobs {
+                        let res = self.publish_one_fast_req_locked(req, None, &mut ctx);
+                        if res.is_ok() && cached_redo.is_none() && fallback_redo.is_none() {
+                            fallback_redo = Some(Arc::clone(&req.redo));
+                        }
                         overflow_results.push(res);
                     }
                 }
@@ -8380,35 +8702,42 @@ impl Versioned {
                     self.apply_committed_rowids(&committed_rowids);
                 }
                 if batch_ts > *last {
+                    if let Some(redo) = cached_redo.map(Arc::as_ref).or(fallback_redo.as_deref()) {
+                        redo.note_published(batch_ts);
+                    }
                     *last = batch_ts;
                     self.clock.visible.store(batch_ts, Ordering::Release);
                 }
+                batch_freed
+            };
+            if batch_freed > 0 {
+                self.clock.budget.credit_budget().give(batch_freed);
             }
 
             let mut parked_slots: SmallVec<[usize; 32]> = SmallVec::new();
-            for ((idx, job), res) in slot_batch.into_iter().zip(slot_results.into_iter()) {
+            for &(idx_u8, ts, packed) in ok_results.get(..ok_count).unwrap_or(&[]) {
+                let idx = usize::from(idx_u8);
                 if let Some(slot) = self.combiner.slots.get(idx) {
-                    if slot.deliver_deferred_wake(WaiterOutcome {
-                        txn: job.txn,
-                        reads: job.reads,
-                        result: res,
-                    }) {
+                    if slot.deliver_ok_packed_deferred_wake(ts, packed) {
                         parked_slots.push(idx);
                     }
                 }
             }
-            for (job, res) in overflow_jobs.into_iter().zip(overflow_results.into_iter()) {
-                if let Some(waiter) = job.waiter {
-                    waiter.deliver(WaiterOutcome {
-                        txn: job.txn,
-                        reads: job.reads,
-                        result: res,
-                    });
+            for (idx, e) in err_results {
+                if let Some(slot) = self.combiner.slots.get(idx) {
+                    if slot.deliver_err_deferred_wake(e) {
+                        parked_slots.push(idx);
+                    }
+                }
+            }
+            for (req, res) in overflow_jobs.into_iter().zip(overflow_results.into_iter()) {
+                if let Some(waiter) = req.waiter {
+                    waiter.deliver(WaiterOutcome { result: res });
                 }
             }
             passes = passes.saturating_add(1);
             let done_combining = !parked_slots.is_empty()
-                || (passes >= 2 && self.combiner.parked_count.load(Ordering::Acquire) == 0);
+                || (passes >= 8 && self.combiner.parked_count.load(Ordering::Acquire) == 0);
             if done_combining {
                 active_guard.release();
                 for idx in parked_slots {
@@ -8432,17 +8761,28 @@ impl Versioned {
         }
     }
 
-    fn wait_combiner_slot(&self, idx: usize, d: &mut Descender) -> Result<WaiterOutcome> {
+    fn wait_combiner_slot(&self, idx: usize) -> Result<(Ts, LaneId, usize)> {
         let slot = self.combiner.slots.get(idx).ok_or_else(|| {
             LimboError::InternalError("versioned storage: invalid combiner slot".into())
         })?;
+        let read_done = |slot: &CommitSlot| -> Result<(Ts, LaneId, usize)> {
+            let ts = slot.result_ts.load(Ordering::Relaxed);
+            if ts != 0 {
+                let (lane, turn) = unpack_lane_turn(slot.lane_turn.load(Ordering::Relaxed));
+                slot.state.store(SLOT_IDLE, Ordering::Release);
+                Ok((ts, lane, turn))
+            } else {
+                let err = slot.err.lock().take().unwrap_or_else(|| {
+                    LimboError::InternalError("versioned storage: missing combiner error".into())
+                });
+                slot.state.store(SLOT_IDLE, Ordering::Release);
+                Err(err)
+            }
+        };
         loop {
             for spin in 0..COMBINER_SPIN_LIMIT {
                 if slot.state.load(Ordering::Acquire) == SLOT_DONE {
-                    if let Some(out) = slot.outcome.lock().take() {
-                        slot.state.store(SLOT_IDLE, Ordering::Release);
-                        return Ok(out);
-                    }
+                    return read_done(slot);
                 }
                 if (spin & 63) == 63
                     && !self.combiner.combiner_active.load(Ordering::Acquire)
@@ -8452,21 +8792,18 @@ impl Versioned {
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
-                    self.drain_combiner_slots(d);
+                    self.drain_combiner_slots();
                     if slot.state.load(Ordering::Acquire) == SLOT_DONE {
-                        if let Some(out) = slot.outcome.lock().take() {
-                            slot.state.store(SLOT_IDLE, Ordering::Release);
-                            return Ok(out);
-                        }
+                        return read_done(slot);
                     }
                 }
                 std::hint::spin_loop();
             }
 
-            let mut guard = slot.outcome.lock();
-            if let Some(out) = guard.take() {
-                slot.state.store(SLOT_IDLE, Ordering::Release);
-                return Ok(out);
+            let mut guard = slot.park_lock.lock();
+            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
+                drop(guard);
+                return read_done(slot);
             }
             self.combiner.parked_count.fetch_add(1, Ordering::SeqCst);
             if slot
@@ -8501,15 +8838,15 @@ impl Versioned {
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
-                    self.drain_combiner_slots(d);
+                    self.drain_combiner_slots();
                 }
                 continue;
             }
             slot.cv.wait(&mut guard);
             self.combiner.parked_count.fetch_sub(1, Ordering::SeqCst);
-            if let Some(out) = guard.take() {
-                slot.state.store(SLOT_IDLE, Ordering::Release);
-                return Ok(out);
+            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
+                drop(guard);
+                return read_done(slot);
             }
         }
     }
@@ -8582,130 +8919,417 @@ impl Versioned {
 
         let target = make_target(prepared);
         let mut reads = std::mem::take(&mut txn.reads);
-        // The reads' charge moves to the kept commit, or is released inside `publish_one_commit_locked`.
-        let read_bytes = std::mem::take(&mut txn.read_bytes);
+        // The reads' charge moves to the kept commit, or is released on abort / FWW pruning.
+        let mut read_bytes = std::mem::take(&mut txn.read_bytes);
 
+        // First-Writer-Wins subsumption at commit time (`AC-NS.2.1`): after all savepoint
+        // rollbacks are finalized, any point read of `(tree, k)` that this transaction ALSO wrote
+        // via `VTree::take` cannot have an incoming `rw`-edge from an earlier concurrent writer
+        // (FWW already verified `newest <= txn.start`) nor an outgoing `rw`-edge with a later
+        // concurrent writer (FWW rejects any later concurrent write to `k`). Pruning subsumed
+        // point reads off-lock eliminates redundant `recent` scans and `KeptCommit` read copies.
+        if !txn.changed.is_empty()
+            && !reads.lost
+            && reads.spans.is_empty()
+            && !reads.points.is_empty()
+        {
+            if let ([(rt, rk)], [(wt, wk)]) = (reads.points.as_slice(), txn.changed.as_slice()) {
+                if rt == wt && rk.as_slice() == wk.as_slice() {
+                    reads.clear();
+                    if read_bytes > 0 {
+                        self.clock.budget.credit_budget().give(read_bytes);
+                        read_bytes = 0;
+                    }
+                }
+            } else if reads.points.len() <= 8 {
+                let mut all_subsumed = true;
+                for (rt, rk) in &reads.points {
+                    let rk_bytes = rk.as_slice();
+                    if !txn
+                        .changed
+                        .iter()
+                        .any(|(wt, wk)| wt == rt && wk.as_slice() == rk_bytes)
+                    {
+                        all_subsumed = false;
+                        break;
+                    }
+                }
+                if all_subsumed {
+                    reads.clear();
+                    if read_bytes > 0 {
+                        self.clock.budget.credit_budget().give(read_bytes);
+                        read_bytes = 0;
+                    }
+                }
+            }
+        }
+
+        let use_fast_combiner =
+            txn.overflow.is_none() && !matches!(eff_validation, Validation::Occ);
         let (published_ts, chosen_lane) = match target {
             CommitLogTarget::RedoFast {
                 redo,
                 fixed_lane,
                 frame,
                 payload,
-            } => {
-                let outcome = if let Some(slot_idx) = self.combiner.try_claim_slot() {
-                    let job = CommitJob {
-                        txn,
-                        reads,
-                        read_bytes,
-                        prepared_writes,
-                        write_tree_mask: txn_write_mask,
-                        redo: Arc::clone(redo),
-                        fixed_lane,
-                        frame,
-                        payload,
-                        waiter: None,
-                    };
+            } if use_fast_combiner => {
+                let has_changes = !txn.changed.is_empty();
+                let changes_catalog = self.changes_catalog(&txn);
+                let cached_redo = self.combiner.cached_redo.get_or_init(|| Arc::clone(redo));
+                let claimed_slot = self.combiner.try_claim_slot();
+                let publish_res = if let Some(slot_idx) = claimed_slot {
+                    let inline_key: Option<(u64, [u8; 8], usize)> =
+                        if Arc::ptr_eq(cached_redo, redo)
+                            && !changes_catalog
+                            && reads.is_empty()
+                            && !reads.lost
+                            && read_bytes == 0
+                            && txn.rowid_trees.len() <= 1
+                        {
+                            match &prepared_writes {
+                                KeptWrites::One((wt, wk))
+                                    if wk.len() <= 8
+                                        && txn
+                                            .rowid_trees
+                                            .first()
+                                            .is_none_or(|tr| tr.tree_id == *wt) =>
+                                {
+                                    let mut buf = [0u8; 8];
+                                    if let Some(dst) = buf.get_mut(..wk.len()) {
+                                        dst.copy_from_slice(wk.as_slice());
+                                    }
+                                    Some((*wt, buf, wk.len()))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                     if let Some(slot) = self.combiner.slots.get(slot_idx) {
-                        *slot.job.lock() = Some(job);
-                        slot.state.store(SLOT_SUBMITTED, Ordering::Release);
+                        if let Some((wt, key_buf, key_len)) = inline_key {
+                            let (has_rowid_tree, has_rowid_max, rowid_max) =
+                                match txn.rowid_trees.first() {
+                                    Some(tr) => match tr.max_touched {
+                                        Some(m) => (true, true, m),
+                                        None => (true, false, 0),
+                                    },
+                                    None => (false, false, 0),
+                                };
+                            slot.inline_txn_id.store(txn.id, Ordering::Relaxed);
+                            slot.inline_start.store(txn.start, Ordering::Relaxed);
+                            slot.inline_schema_seen
+                                .store(txn.schema_seen, Ordering::Relaxed);
+                            slot.inline_tree_id.store(wt, Ordering::Relaxed);
+                            slot.inline_key_words
+                                .store(u64::from_ne_bytes(key_buf), Ordering::Relaxed);
+                            slot.inline_rowid_max.store(rowid_max, Ordering::Relaxed);
+                            slot.inline_meta.store(
+                                pack_inline_meta(
+                                    key_len,
+                                    eff_validation,
+                                    has_rowid_tree,
+                                    has_rowid_max,
+                                    fixed_lane,
+                                ),
+                                Ordering::Relaxed,
+                            );
+                            slot.is_inline.store(true, Ordering::Release);
+                            slot.state.store(SLOT_SUBMITTED, Ordering::Release);
+                        } else {
+                            let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
+                                .rowid_trees
+                                .iter()
+                                .map(|tr| (tr.tree_id, tr.max_touched))
+                                .collect();
+                            let req = FastPublishReq {
+                                txn_id: txn.id,
+                                start: txn.start,
+                                schema_seen: txn.schema_seen,
+                                eff_validation,
+                                has_changes,
+                                changes_catalog,
+                                reads,
+                                read_bytes,
+                                prepared_writes,
+                                write_tree_mask: txn_write_mask,
+                                rowid_trees,
+                                redo: Arc::clone(redo),
+                                fixed_lane,
+                                waiter: None,
+                            };
+                            *slot.req.lock() = Some(req);
+                            slot.is_inline.store(false, Ordering::Release);
+                            slot.state.store(SLOT_SUBMITTED, Ordering::Release);
+                        }
                     }
                     let bit = 1u64.wrapping_shl(u32::try_from(slot_idx).unwrap_or(0));
                     self.combiner.pending_mask.fetch_or(bit, Ordering::SeqCst);
-                    if self
-                        .combiner
-                        .combiner_active
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
+                    if !self.combiner.combiner_active.load(Ordering::Acquire)
+                        && self
+                            .combiner
+                            .combiner_active
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
                     {
-                        self.drain_combiner_slots(d);
+                        self.drain_combiner_slots();
                     }
-                    let out = self.wait_combiner_slot(slot_idx, d)?;
-                    if let Some(slot) = self.combiner.slots.get(slot_idx) {
-                        slot.busy.store(false, Ordering::Release);
-                    }
-                    out
+                    self.wait_combiner_slot(slot_idx)
                 } else {
+                    let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
+                        .rowid_trees
+                        .iter()
+                        .map(|tr| (tr.tree_id, tr.max_touched))
+                        .collect();
                     let waiter = txn
                         .commit_waiter
                         .get_or_insert_with(|| Arc::new(CommitWaiter::new()))
                         .clone();
                     waiter.reset();
-                    let job = CommitJob {
-                        txn,
+                    let req = FastPublishReq {
+                        txn_id: txn.id,
+                        start: txn.start,
+                        schema_seen: txn.schema_seen,
+                        eff_validation,
+                        has_changes,
+                        changes_catalog,
                         reads,
                         read_bytes,
                         prepared_writes,
                         write_tree_mask: txn_write_mask,
+                        rowid_trees,
                         redo: Arc::clone(redo),
                         fixed_lane,
-                        frame,
-                        payload,
                         waiter: Some(Arc::clone(&waiter)),
                     };
                     {
                         let mut ov = self.combiner.overflow.lock();
-                        ov.push(job);
+                        ov.push(req);
                         self.combiner
                             .overflow_nonempty
                             .store(true, Ordering::SeqCst);
                     }
-                    if self
-                        .combiner
-                        .combiner_active
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
+                    if !self.combiner.combiner_active.load(Ordering::Acquire)
+                        && self
+                            .combiner
+                            .combiner_active
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
                     {
-                        self.drain_combiner_slots(d);
+                        self.drain_combiner_slots();
                     }
-                    waiter.wait(self, d)
+                    waiter.wait(self).result
                 };
-                txn = outcome.txn;
-                reads = outcome.reads;
-                match outcome.result {
-                    Ok((ts, lane)) => (Ok(ts), Some(lane)),
-                    Err(e) => (Err(e), None),
+                match publish_res {
+                    Ok((ts, lane, turn)) => {
+                        // Execute redo framing + stripe append 100% in parallel off `Clock::publish`
+                        // while holding `Redo::in_flight` (and `claimed_slot`'s `busy` bit).
+                        struct InFlightGuard<'r> {
+                            redo: &'r Redo,
+                            slot_idx: Option<usize>,
+                            ts: Ts,
+                        }
+                        impl Drop for InFlightGuard<'_> {
+                            fn drop(&mut self) {
+                                self.redo.end_in_flight(self.slot_idx, self.ts);
+                            }
+                        }
+                        let slice: &[u8] = match &payload {
+                            FastRedoPayload::Raw => txn.redo.as_bytes(),
+                            FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                        };
+                        let append_res = {
+                            let _inflight = InFlightGuard {
+                                redo,
+                                slot_idx: claimed_slot,
+                                ts,
+                            };
+                            redo.ready_framed(lane, ts, &frame, slice)
+                                .and_then(|ready| redo.push_framed_parallel(ready, turn))
+                        };
+                        if let Some(slot_idx) = claimed_slot {
+                            if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                                slot.busy.store(false, Ordering::Release);
+                            }
+                        }
+                        match append_res {
+                            Ok(()) => (Ok(ts), Some(lane)),
+                            Err(e) => {
+                                // Commit `ts` is already published in memory; poison redo so
+                                // durability never advances past `ts - 1` (`T-T1.3.1`), release
+                                // rowid registrations cleanly, and return the error.
+                                redo.poison();
+                                txn.finalized = true;
+                                let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(slot_idx) = claimed_slot {
+                            if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                                slot.busy.store(false, Ordering::Release);
+                            }
+                        }
+                        if matches!(e, LimboError::SerializationFailure)
+                            && !txn.changed.is_empty()
+                            && self.clock.hot_keys().is_some()
+                        {
+                            for (tree, key) in &txn.changed {
+                                self.clock
+                                    .observe_hot_key_conflict(*tree, key, txn.started_at);
+                            }
+                        }
+                        (Err(e), None)
+                    }
                 }
             }
-            CommitLogTarget::Custom { prepared, log } => {
-                let mut last = self.clock.publish.lock();
-                let mut recent = self.recent.write();
-                self.let_go(&mut recent);
-                let mut batch_ts = *last;
-                let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
-                let res = {
-                    let mut ctx = PublishBatchCtx {
-                        batch_ts: &mut batch_ts,
-                        recent: &mut recent,
-                        committed_rowids: &mut committed_rowids,
-                        d,
+            CommitLogTarget::RedoFast {
+                redo,
+                fixed_lane,
+                frame,
+                payload,
+            } => {
+                let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
+                    .rowid_trees
+                    .iter()
+                    .map(|tr| (tr.tree_id, tr.max_touched))
+                    .collect();
+                let mut chosen_lane = fixed_lane.unwrap_or_else(|| redo.route_lane(0));
+                let (res, batch_freed) = {
+                    let mut last = self.clock.publish.lock();
+                    let mut recent = self.recent.write();
+                    let mut batch_freed = self.let_go_accum(&mut recent);
+                    let mut batch_ts = *last;
+                    let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
+                    let res = {
+                        let mut ctx = PublishBatchCtx {
+                            batch_ts: &mut batch_ts,
+                            recent: &mut recent,
+                            committed_rowids: &mut committed_rowids,
+                            batch_freed: &mut batch_freed,
+                            batch_cat_epoch: self.catalog_epoch.load(Ordering::Acquire),
+                            validated_tree: None,
+                        };
+                        self.publish_one_commit_locked(
+                            PublishCommitInput {
+                                txn_id: txn.id,
+                                start: txn.start,
+                                schema_seen: txn.schema_seen,
+                                eff_validation,
+                                has_changes: !txn.changed.is_empty(),
+                                changes_catalog: self.changes_catalog(&txn),
+                                overflow: txn.overflow.as_ref(),
+                                rowid_trees: &rowid_trees,
+                                reads: &mut reads,
+                                read_bytes,
+                                prepared_writes: &mut prepared_writes,
+                                txn_write_mask,
+                            },
+                            &mut ctx,
+                            Some((&txn, d)),
+                            |ts| {
+                                let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                                chosen_lane = lane;
+                                let slice: &[u8] = match &payload {
+                                    FastRedoPayload::Raw => txn.redo.as_bytes(),
+                                    FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                                };
+                                let ready = redo.ready_framed(lane, ts, &frame, slice)?;
+                                redo.push_framed(ready)
+                            },
+                        )
                     };
-                    self.publish_one_commit_locked(
-                        PublishCommitInput {
-                            txn: &txn,
-                            reads: &mut reads,
-                            read_bytes,
-                            prepared_writes: &mut prepared_writes,
-                            txn_write_mask,
-                        },
-                        &mut ctx,
-                        |ts, txn_redo| log(ts, txn_redo, prepared),
-                    )
-                };
-                if res.is_ok() {
-                    if !committed_rowids.is_empty() {
-                        self.apply_committed_rowids(&committed_rowids);
+                    if res.is_ok() {
+                        if !committed_rowids.is_empty() {
+                            self.apply_committed_rowids(&committed_rowids);
+                        }
+                        *last = batch_ts;
+                        self.clock.visible.store(batch_ts, Ordering::Release);
                     }
-                    *last = batch_ts;
-                    self.clock.visible.store(batch_ts, Ordering::Release);
+                    (res, batch_freed)
+                };
+                if batch_freed > 0 {
+                    self.clock.budget.credit_budget().give(batch_freed);
                 }
-                drop(recent);
-                drop(last);
+                if matches!(res, Err(LimboError::SerializationFailure))
+                    && !txn.changed.is_empty()
+                    && self.clock.hot_keys().is_some()
+                {
+                    for (tree, key) in &txn.changed {
+                        self.clock
+                            .observe_hot_key_conflict(*tree, key, txn.started_at);
+                    }
+                }
+                drop(prepared_writes);
+                (res, Some(chosen_lane))
+            }
+            CommitLogTarget::Custom { prepared, log } => {
+                let rowid_trees: SmallVec<[(u64, Option<i64>); 2]> = txn
+                    .rowid_trees
+                    .iter()
+                    .map(|tr| (tr.tree_id, tr.max_touched))
+                    .collect();
+                let (res, batch_freed) = {
+                    let mut last = self.clock.publish.lock();
+                    let mut recent = self.recent.write();
+                    let mut batch_freed = self.let_go_accum(&mut recent);
+                    let mut batch_ts = *last;
+                    let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
+                    let res = {
+                        let mut ctx = PublishBatchCtx {
+                            batch_ts: &mut batch_ts,
+                            recent: &mut recent,
+                            committed_rowids: &mut committed_rowids,
+                            batch_freed: &mut batch_freed,
+                            batch_cat_epoch: self.catalog_epoch.load(Ordering::Acquire),
+                            validated_tree: None,
+                        };
+                        self.publish_one_commit_locked(
+                            PublishCommitInput {
+                                txn_id: txn.id,
+                                start: txn.start,
+                                schema_seen: txn.schema_seen,
+                                eff_validation,
+                                has_changes: !txn.changed.is_empty(),
+                                changes_catalog: self.changes_catalog(&txn),
+                                overflow: txn.overflow.as_ref(),
+                                rowid_trees: &rowid_trees,
+                                reads: &mut reads,
+                                read_bytes,
+                                prepared_writes: &mut prepared_writes,
+                                txn_write_mask,
+                            },
+                            &mut ctx,
+                            Some((&txn, d)),
+                            |ts| log(ts, &txn.redo, prepared),
+                        )
+                    };
+                    if res.is_ok() {
+                        if !committed_rowids.is_empty() {
+                            self.apply_committed_rowids(&committed_rowids);
+                        }
+                        *last = batch_ts;
+                        self.clock.visible.store(batch_ts, Ordering::Release);
+                    }
+                    (res, batch_freed)
+                };
+                if batch_freed > 0 {
+                    self.clock.budget.credit_budget().give(batch_freed);
+                }
+                if matches!(res, Err(LimboError::SerializationFailure))
+                    && !txn.changed.is_empty()
+                    && self.clock.hot_keys().is_some()
+                {
+                    for (tree, key) in &txn.changed {
+                        self.clock
+                            .observe_hot_key_conflict(*tree, key, txn.started_at);
+                    }
+                }
                 drop(prepared_writes);
                 (res, None)
             }
         };
 
-        txn.reads = reads;
         let (ts, rowid_released) = match published_ts {
             Ok(ts) => {
                 txn.finalized = true;
@@ -8971,40 +9595,24 @@ impl Versioned {
             })
     }
 
-    fn record_validation_hot_keys(&self, txn: &Txn, reads: &Reads) {
-        if txn.changed.is_empty() {
-            for (tree, key) in &reads.points {
-                self.clock
-                    .observe_hot_key_conflict(*tree, key, txn.started_at);
-            }
-        } else {
-            for (tree, key) in &txn.changed {
-                self.clock
-                    .observe_hot_key_conflict(*tree, key, txn.started_at);
-            }
-        }
-    }
-
-    /// Validates `txn` against commits in `recent` with `c.ts > pre.after_ts`, folding SSI
-    /// `out_first` / `in_last` edges onto prior Phase-1 results. Uses 1-instruction `tree_mask`
-    /// intersection to skip disjoint-tree commits immediately, acquires at most one `op_workers`
-    /// epoch guard lazily, and checks exact sorted per-tree intersections (`O(1)` when disjoint,
-    /// `O(min log max)` / `O(N + M)` when overlapping).
-    fn validate_window(
+    /// Validates against commits in `recent` with `c.ts > pre.after_ts`, folding SSI `out_first`
+    /// / `in_last` edges onto prior Phase-1 results. Returns in O(1) with zero iterations when
+    /// `reads` is empty and no kept commit holds reads (`recent.with_reads == 0`).
+    fn validate_window_meta(
         &self,
-        txn: &Txn,
+        vmeta: ValidateMeta,
         reads: &Reads,
         txn_writes: WriteSetView<'_>,
-        recent: &VecDeque<Committed>,
+        recent: &RecentLog,
         pre: PreValidate,
     ) -> Result<(Option<Ts>, Option<Ts>)> {
         let mut out_first = pre.out_first;
         let mut in_last = pre.in_last;
         let since = || recent.iter().rev().take_while(|c| c.ts > pre.after_ts);
-        match self.validation_of(txn) {
+        match vmeta.eff_validation {
             Validation::Snapshot => Ok((None, None)),
             // One that only read is serialized at its snapshot, a prefix of the commit order.
-            Validation::Precision | Validation::Occ if txn.changed.is_empty() => Ok((None, None)),
+            Validation::Precision | Validation::Occ if !vmeta.has_changes => Ok((None, None)),
             // Reads lost to a refused escalation (`Reads::keep`) can't show what it read.
             _ if reads.lost => Err(LimboError::SerializationFailure),
             Validation::Precision => {
@@ -9065,7 +9673,10 @@ impl Versioned {
                 // one `txn` wrote. Each pair is seen at the later commit of the two, so only
                 // committed transactions need checking (Fekete et al.'s theorem: every cycle
                 // has a dangerous structure whose `out` commits first).
-                let read_only = txn.changed.is_empty();
+                let read_only = !vmeta.has_changes;
+                if reads.is_empty() && (read_only || recent.with_reads == 0) {
+                    return Ok((out_first, in_last));
+                }
                 let mut pinned: Option<EpochGuard<'_>> = None;
                 for c in since() {
                     let out = if (reads.tree_mask & c.write_tree_mask) != 0 {
@@ -9080,7 +9691,7 @@ impl Versioned {
                     if out {
                         // `txn -> c -> o` with `o` committed before `c`, so before a writer
                         // `txn`; a read-only `txn` completes it only where `o` is in its snapshot.
-                        if c.out_first.is_some_and(|o| !read_only || o <= txn.start) {
+                        if c.out_first.is_some_and(|o| !read_only || o <= vmeta.start) {
                             return Err(LimboError::SerializationFailure);
                         }
                         out_first = Some(out_first.map_or(c.ts, |o| o.min(c.ts)));
@@ -9110,31 +9721,37 @@ impl Versioned {
         }
     }
 
-    /// Whether `txn`'s commit may go ahead (decision 5), continuing incrementally from Phase-1
-    /// pre-validation `pre` under the publish lock with `recent` write-locked.
-    fn validate_incremental(
+    /// Whether the commit may go ahead (decision 5) under the publish lock with `recent`
+    /// write-locked.
+    fn validate_incremental_meta(
         &self,
-        txn: &Txn,
+        vmeta: ValidateMeta,
         reads: &Reads,
         txn_writes: WriteSetView<'_>,
-        recent: &VecDeque<Committed>,
-        d: &mut Descender,
+        recent: &RecentLog,
+        occ_ctx: Option<(&Txn, &mut Descender)>,
         pre: PreValidate,
     ) -> Result<Option<Ts>> {
-        match self.validation_of(txn) {
+        match vmeta.eff_validation {
             Validation::Snapshot => Ok(None),
-            Validation::Precision | Validation::Occ if txn.changed.is_empty() => Ok(None),
+            Validation::Precision | Validation::Occ if !vmeta.has_changes => Ok(None),
             _ if reads.lost => Err(LimboError::SerializationFailure),
             Validation::Occ => {
                 if reads.is_empty() {
                     return Ok(None);
                 }
+                let Some((txn, d)) = occ_ctx else {
+                    return Err(LimboError::InternalError(
+                        "versioned storage: missing OCC validation context".into(),
+                    ));
+                };
                 let guard = self.clock.op_workers.enter_reclaim_epoch()?;
                 self.occ_pinned(txn, reads, d, &guard)?;
                 Ok(None)
             }
             Validation::Precision | Validation::Ssi => {
-                let (out_first, _) = self.validate_window(txn, reads, txn_writes, recent, pre)?;
+                let (out_first, _) =
+                    self.validate_window_meta(vmeta, reads, txn_writes, recent, pre)?;
                 Ok(out_first)
             }
         }
@@ -9220,9 +9837,10 @@ impl Versioned {
         Ok(())
     }
 
-    /// Drops kept commits no open transaction began before and returns their credit immediately
-    /// so [`Versioned::kept`] reuses the freed credit without extra upstream `Source::take` calls.
-    fn let_go(&self, recent: &mut VecDeque<Committed>) {
+    /// Drops kept commits no open transaction began before and returns the freed credit byte total
+    /// so the publish batch reuses freed credit without touching global `CreditBudget` on steady
+    /// state commits.
+    fn let_go_accum(&self, recent: &mut RecentLog) -> u64 {
         let oldest = self.clock.oldest_txn();
         let mut dropped_ts = 0u64;
         let mut freed_bytes = 0u64;
@@ -9233,46 +9851,45 @@ impl Versioned {
                 drop(c);
             }
         }
-        if freed_bytes > 0 {
-            self.clock.budget.credit_budget().give(freed_bytes);
-        }
         if dropped_ts > 0 {
             self.clock.advance_gc_floor(dropped_ts);
         }
+        freed_bytes
     }
 
-    /// `txn`'s commit at `ts` as kept for the validations of transactions concurrent with it, if
-    /// its validation keeps it: moves pre-sorted `prepared_writes` in O(1) without cloning under
-    /// `Clock::publish`, and returns credit cleanly on budget refusal.
-    fn kept(
+    /// Commit at `ts` as kept for validations of concurrent transactions, reusing `batch_freed`
+    /// credit before calling global `CreditBudget::take` and moving pre-sorted `prepared_writes`
+    /// in O(1) without cloning under `Clock::publish`.
+    fn kept_meta(
         &self,
-        txn: &Txn,
+        vmeta: ValidateMeta,
         reads: &mut Reads,
         prepared_writes: &mut KeptWrites,
         meta: KeptCommitMeta,
+        batch_freed: &mut u64,
     ) -> Result<Option<Committed>> {
         // Its writes are read by the database's validation where that checks commits since a
         // snapshot, and by any SSI transaction's; its reads only by SSI's, so kept where it takes
         // part in SSI (PostgreSQL keeps a SERIALIZABLE transaction's SIREAD locks past its
         // commit while a concurrent one is open: Ports & Grittner, PVLDB 5(12) 2012, section 5).
-        let ssi = self.keeps_reads(txn);
+        let ssi = matches!(vmeta.eff_validation, Validation::Ssi);
         let keeps_writes =
             ssi || matches!(self.validation, Validation::Precision | Validation::Ssi);
         let keep_reads = ssi && !reads.is_empty();
         let reads_unkept = !ssi
             && !reads.is_empty()
             && matches!(
-                self.validation_of(txn),
+                vmeta.eff_validation,
                 Validation::Precision | Validation::Occ
             );
         if !keep_reads {
             reads.clear();
         }
-        let keep = (keeps_writes && !txn.changed.is_empty()) || keep_reads;
+        let keep = (keeps_writes && vmeta.has_changes) || keep_reads;
         let read_bytes = if keep_reads {
             meta.read_bytes
         } else {
-            self.clock.budget.credit_budget().give(meta.read_bytes);
+            *batch_freed = batch_freed.saturating_add(meta.read_bytes);
             0
         };
         if !keep {
@@ -9280,26 +9897,32 @@ impl Versioned {
         }
         let size = size_of::<Committed>().saturating_add(prepared_writes.heap_bytes());
         let size_u64 = u64::try_from(size).map_err(|_| LimboError::IntegerOverflow)?;
-        let cb = self.clock.budget.credit_budget();
-        if let Err(e) = cb.take("a commit kept for validation", size_u64) {
-            reads.clear();
-            cb.give(read_bytes);
-            return Err(e);
+        if *batch_freed >= size_u64 {
+            *batch_freed = batch_freed.saturating_sub(size_u64);
+        } else {
+            let need = size_u64.saturating_sub(*batch_freed);
+            let cb = self.clock.budget.credit_budget();
+            if let Err(e) = cb.take("a commit kept for validation", need) {
+                reads.clear();
+                *batch_freed = batch_freed.saturating_add(read_bytes);
+                return Err(e);
+            }
+            *batch_freed = 0;
         }
         let kept_reads = if keep_reads {
             std::mem::take(reads)
         } else {
             Reads::default()
         };
-        let writes = if keeps_writes && !txn.changed.is_empty() {
+        let writes = if keeps_writes && vmeta.has_changes {
             std::mem::take(prepared_writes)
         } else {
             KeptWrites::Empty
         };
         Ok(Some(Committed {
             ts: meta.ts,
-            in_at: if txn.changed.is_empty() {
-                txn.start
+            in_at: if !vmeta.has_changes {
+                vmeta.start
             } else {
                 meta.ts
             },
@@ -13598,7 +14221,14 @@ mod tests {
         v.observe_rowid_for_txn(&mut seed_tx, 0, 100).unwrap();
         v.tree(0)
             .unwrap()
-            .put(&v.pool, &mut d, &v.clock, &mut seed_tx, &100i64.to_be_bytes(), b"v")
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut seed_tx,
+                &100i64.to_be_bytes(),
+                b"v",
+            )
             .unwrap();
         v.commit(seed_tx, &mut d).unwrap();
 

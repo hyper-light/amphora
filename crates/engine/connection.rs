@@ -2418,6 +2418,15 @@ impl Connection {
         }
     }
 
+    /// Commit timestamp assigned to this connection's most recent committed versioned write
+    /// transaction (`0` if none has committed yet or versioned storage is disabled).
+    #[inline]
+    pub fn last_versioned_commit_ts(&self) -> u64 {
+        self.versioned
+            .as_ref()
+            .map_or(0, |switch| switch.last_commit_ts())
+    }
+
     pub(crate) fn sorted_fetches(&self) -> bool {
         self.sorted_fetches.load(Ordering::Acquire)
     }

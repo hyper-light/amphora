@@ -3748,6 +3748,7 @@ impl Program {
                 // skipping summaries, so skip the shared database touch when `tx_state` is `Read`.
                 if matches!(tx_state, TransactionState::Write { .. })
                     && self.connection.main_versioned().is_some()
+                    && self.connection.db.skipping.installs() != 0
                 {
                     let writer = self.connection.skipping_id();
                     if rollback || ended.is_err() {

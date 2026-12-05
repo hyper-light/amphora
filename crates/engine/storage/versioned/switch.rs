@@ -302,8 +302,28 @@ impl Storage {
     }
 
     /// Highest commit timestamp guaranteed durable on disk (`F_FULLFSYNC`).
+    #[inline]
     pub fn durable_published(&self) -> Ts {
         self.db.durable_published()
+    }
+
+    /// Returns `Err` if a prior built-in group-commit `F_FULLFSYNC` failed.
+    #[inline]
+    pub fn durable_wait_error(&self) -> Result<()> {
+        self.db.durable_wait_error()
+    }
+
+    /// Lazily starts and wakes the built-in event-driven group-commit `F_FULLFSYNC` flusher if
+    /// sleeping, so pipelined deferred commits flush continuously to disk.
+    #[inline]
+    pub fn kick_durable_flusher(&self) {
+        self.db.kick_durable_flusher();
+    }
+
+    /// Blocks cleanly on the built-in group-commit flusher until `durable_published() >= ts`,
+    /// propagating any flush failure.
+    pub fn wait_durable(&self, ts: Ts) -> Result<()> {
+        self.db.wait_durable(ts)
     }
 
     /// `(flush_count, commits_flushed)` telemetry from the built-in group-commit flusher.
@@ -798,6 +818,8 @@ pub struct Switch {
     /// Published timestamp sampled by [`Switch::pager_read_begins`] (`u64::MAX` = none yet),
     /// stored atomically so `op_transaction` avoids locking `SwitchState` on every write.
     header_at: AtomicU64,
+    /// Commit timestamp of this connection's most recent committed versioned transaction (`0` if none).
+    last_commit_ts: AtomicU64,
 }
 
 impl Drop for Switch {
@@ -838,7 +860,14 @@ impl Switch {
             last_snap_slot: AtomicUsize::new(usize::MAX),
             last_pager_cookie_gen: AtomicU64::new(u64::MAX),
             header_at: AtomicU64::new(u64::MAX),
+            last_commit_ts: AtomicU64::new(0),
         }
+    }
+
+    /// Commit timestamp assigned to this connection's most recent committed write transaction.
+    #[inline]
+    pub fn last_commit_ts(&self) -> Ts {
+        self.last_commit_ts.load(Ordering::Acquire)
     }
 
     /// Underlying versioned durable database shared by this connection.
@@ -2045,13 +2074,11 @@ impl Switch {
                             let mut d = self.d.lock();
                             self.db
                                 .commit_opt_with_routed_returning_scratch(
-                                    txn,
-                                    &mut d,
-                                    durability,
-                                    with,
+                                    txn, &mut d, durability, with,
                                 )
                                 .map(|(ts, _, scratch)| {
                                     returned_scratch = scratch;
+                                    self.last_commit_ts.store(ts, Ordering::Release);
                                     match durability {
                                         super::durable::CommitDurability::GroupFlusher => {
                                             self.owes.fetch_max(ts, Ordering::Release);

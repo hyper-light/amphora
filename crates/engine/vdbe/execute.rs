@@ -14644,6 +14644,9 @@ fn skipping_watched_root(
     state: &mut ProgramState,
     cursor_id: crate::vdbe::CursorID,
 ) -> Option<i64> {
+    if program.connection.db.skipping.installs() == 0 {
+        return None;
+    }
     let cursor = state.get_cursor(cursor_id);
     let cursor = cursor.as_btree_mut();
     if !cursor.has_rowid()

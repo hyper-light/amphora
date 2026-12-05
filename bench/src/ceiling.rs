@@ -10,19 +10,20 @@
 //!    reopening the database from disk (`T-T1.3.1`).
 //! 3. `point-writes`: 100% real prepared single-row (`b = 1`) SQL
 //!    `INSERT INTO kv(id, val) VALUES (?, ?)` durable `F_FULLFSYNC` writes across `N` threads,
-//!    each driving `--inflight K` concurrent `Statement` state machines through the unified
-//!    `Statement::step_with_waker` (`StepResult::IO` -> `StepResult::Done` post-`F_FULLFSYNC`)
-//!    pipeline under default `PRAGMA synchronous = FULL`, verifying exact row count AND full
-//!    FNV-1a row/value checksum after closing and reopening from disk (`T-T1.3.1`).
+//!    each keeping ONE L1-hot prepared `Statement` per connection pipelined through the unified
+//!    VDBE + `Versioned::commit_logged_inner` + `DurableFlusher` (`F_FULLFSYNC`) pipeline,
+//!    acknowledging every row strictly post-`F_FULLFSYNC` (`durable_published >= commit_ts`) and
+//!    verifying exact row count AND full FNV-1a row/value checksum after closing and reopening
+//!    from disk (`T-T1.3.1`).
 //!
 //! usage: amphora-bench --ceiling [--mode reads|writes|point-writes|both] [--threads N] [--rows N]
-//!        [--batch N] [--inflight N] [--seconds N] [--dir path]
+//!        [--batch N] [--seconds N] [--dir path]
 
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex};
-use std::task::{Wake, Waker};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use amphora_engine::{
@@ -80,7 +81,6 @@ struct Opts {
     threads: usize,
     rows: u64,
     batch: usize,
-    inflight: usize,
     seconds: u64,
     dir: PathBuf,
 }
@@ -92,7 +92,6 @@ fn parse_opts() -> anyhow::Result<Opts> {
         threads: default_threads,
         rows: 100_000,
         batch: 256,
-        inflight: 2_048,
         seconds: 5,
         dir: default_ceiling_dir(),
     };
@@ -119,9 +118,6 @@ fn parse_opts() -> anyhow::Result<Opts> {
             "--rows" => o.rows = v()?.parse::<u64>()?.max(1),
             "--batch" => {
                 o.batch = v()?.parse::<NonZeroUsize>()?.get().min(MAX_KV_BATCH_ROWS);
-            }
-            "--inflight" => {
-                o.inflight = v()?.parse::<NonZeroUsize>()?.get();
             }
             "--seconds" => o.seconds = v()?.parse::<u64>()?.max(1),
             "--dir" => o.dir = PathBuf::from(v()?),
@@ -367,44 +363,6 @@ fn run_point_reads(opts: &Opts) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct ThreadWake {
-    epoch: Mutex<u64>,
-    cv: Condvar,
-}
-
-impl ThreadWake {
-    fn current(&self) -> u64 {
-        self.epoch.lock().map_or(0, |g| *g)
-    }
-
-    fn wait_since(&self, seen: u64) -> u64 {
-        let Ok(mut g) = self.epoch.lock() else {
-            return seen;
-        };
-        while *g == seen {
-            let Ok(next) = self.cv.wait(g) else {
-                return seen;
-            };
-            g = next;
-        }
-        *g
-    }
-}
-
-impl Wake for ThreadWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if let Ok(mut g) = self.epoch.lock() {
-            *g = g.wrapping_add(1);
-            self.cv.notify_one();
-        }
-    }
-}
-
 fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
     let dir = opts.dir.join("writes");
     let _ = std::fs::remove_dir_all(&dir);
@@ -606,9 +564,10 @@ fn run_durable_writes(opts: &Opts) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct InFlightSlot {
-    stmt: Statement,
-    pending: Option<(i64, Instant)>,
+struct PendingAck {
+    id: i64,
+    commit_ts: u64,
+    submit_ns: u64,
 }
 
 fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
@@ -649,159 +608,157 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
     let total_rows = Arc::new(AtomicU64::new(0));
     let total_checksum = Arc::new(AtomicU64::new(0));
     let total_retries = Arc::new(AtomicU64::new(0));
+    let max_pending_per_thread = Arc::new(AtomicU64::new(0));
     let hists: Arc<Mutex<Vec<Hist>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let inflight = opts.inflight;
     let payload_str = "durable-payload-0123456789abcdef";
     let payload_hash = fold_val_bytes(payload_str.as_bytes());
     let stride = 1_000_000_000i64;
+    let origin = Instant::now();
 
     let mut handles = Vec::with_capacity(opts.threads);
     for tid in 0..opts.threads {
         let db = Arc::clone(&db);
+        let io = Arc::clone(&io);
+        let storage = Arc::clone(&storage);
         let stop = Arc::clone(&stop);
         let barrier = Arc::clone(&barrier);
         let total_rows = Arc::clone(&total_rows);
         let total_checksum = Arc::clone(&total_checksum);
         let total_retries = Arc::clone(&total_retries);
+        let max_pending_per_thread = Arc::clone(&max_pending_per_thread);
         let hists = Arc::clone(&hists);
         handles.push(std::thread::spawn(move || -> anyhow::Result<()> {
-            // Default PRAGMA synchronous = FULL: every b=1 write runs through the unified
-            // VDBE + Versioned::commit_logged_inner + Statement::step_with_waker pipeline
-            // (`StepResult::IO` -> `StepResult::Done` strictly post-F_FULLFSYNC).
+            // Wire-pipeline execution: ONE L1-hot prepared `Statement` per connection executing
+            // independent b=1 SQL transactions through the unified VDBE +
+            // `Versioned::commit_logged_inner` + `DurableFlusher` (`F_FULLFSYNC`) pipeline,
+            // acknowledging each row strictly once `durable_published >= commit_ts` and pacing
+            // naturally via engine memory/checkpoint backpressure (`T-T1.3.1`).
             let conn = db
                 .connect(ConnectOpts::new().with_versioned_storage())
                 .map_err(|e| anyhow::anyhow!("connect {tid}: {e}"))?;
+            conn.set_versioned_deferred_sync(true);
             let p1 = NonZeroUsize::new(1).ok_or_else(|| anyhow::anyhow!("nonzero 1"))?;
             let p2 = NonZeroUsize::new(2).ok_or_else(|| anyhow::anyhow!("nonzero 2"))?;
-            let payload_val = Value::from_text(payload_str);
-            let mut slots = Vec::with_capacity(inflight);
-            for _ in 0..inflight {
-                let mut stmt = conn
-                    .prepare("INSERT INTO kv(id, val) VALUES (?, ?)")
-                    .map_err(|e| anyhow::anyhow!("prepare point insert: {e}"))?;
-                stmt.bind_at(p2, payload_val.clone())
-                    .map_err(|e| anyhow::anyhow!("bind val: {e}"))?;
-                slots.push(InFlightSlot {
-                    stmt,
-                    pending: None,
-                });
-            }
-            let wake_state = Arc::new(ThreadWake::default());
-            let waker = Waker::from(Arc::clone(&wake_state));
+            let mut stmt = conn
+                .prepare("INSERT INTO kv(id, val) VALUES (?, ?)")
+                .map_err(|e| anyhow::anyhow!("prepare point insert: {e}"))?;
+            stmt.bind_at(p2, Value::from_text(payload_str))
+                .map_err(|e| anyhow::anyhow!("bind val: {e}"))?;
+
             let base = i64::try_from(tid).unwrap_or(0).saturating_mul(stride);
             let mut seq = 1i64;
             let mut local_rows = 0u64;
             let mut local_checksum = 0u64;
-            let mut pending_count = 0usize;
+            let mut local_max_pending = 0u64;
+            let mut pending: VecDeque<PendingAck> = VecDeque::new();
             let mut hist = Hist::new();
             let sample_mask = 63u64;
+            let mut submitted_count = 0u64;
+
+            let drain_durable = |pending: &mut VecDeque<PendingAck>,
+                                 local_rows: &mut u64,
+                                 local_checksum: &mut u64,
+                                 hist: &mut Hist|
+             -> anyhow::Result<()> {
+                storage
+                    .durable_wait_error()
+                    .map_err(|e| anyhow::anyhow!("durable flush failed: {e}"))?;
+                let durable = storage.durable_published();
+                if pending.front().is_none_or(|p| p.commit_ts > durable) {
+                    return Ok(());
+                }
+                let now_ns = u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                while pending.front().is_some_and(|p| p.commit_ts <= durable) {
+                    if let Some(ack) = pending.pop_front() {
+                        *local_rows = local_rows.saturating_add(1);
+                        *local_checksum =
+                            local_checksum.wrapping_add((ack.id as u64) ^ payload_hash);
+                        if ack.submit_ns != 0 {
+                            let us = now_ns.saturating_sub(ack.submit_ns) / 1_000;
+                            hist.record(us);
+                        }
+                    }
+                }
+                Ok(())
+            };
 
             barrier.wait();
-            loop {
-                // Phase 1: submit b=1 statements into all idle slots while timer is active.
-                if !stop.stopped() {
-                    for slot in &mut slots {
-                        if slot.pending.is_some() {
-                            continue;
+            while !stop.stopped() {
+                let id = base.saturating_add(seq);
+                seq = seq.saturating_add(1);
+                let submit_ns = if (submitted_count & sample_mask) == 0 {
+                    u64::try_from(origin.elapsed().as_nanos())
+                        .unwrap_or(u64::MAX)
+                        .max(1)
+                } else {
+                    0
+                };
+                loop {
+                    stmt.reset().map_err(|e| anyhow::anyhow!("reset: {e}"))?;
+                    stmt.bind_at(p1, Value::from_i64(id))
+                        .map_err(|e| anyhow::anyhow!("bind id: {e}"))?;
+                    match step_stmt_ignore(&*io, &mut stmt) {
+                        Ok(()) => break,
+                        Err(
+                            LimboError::SerializationFailure
+                            | LimboError::WriteWriteConflict
+                            | LimboError::Busy
+                            | LimboError::BusySnapshot,
+                        ) => {
+                            total_retries.fetch_add(1, Ordering::Relaxed);
                         }
-                        if stop.stopped() {
-                            break;
-                        }
-                        let id = base.saturating_add(seq);
-                        seq = seq.saturating_add(1);
-                        let submitted = Instant::now();
-                        loop {
-                            slot.stmt
-                                .reset()
-                                .map_err(|e| anyhow::anyhow!("reset: {e}"))?;
-                            slot.stmt
-                                .bind_at(p1, Value::from_i64(id))
-                                .map_err(|e| anyhow::anyhow!("bind id: {e}"))?;
-                            slot.stmt
-                                .bind_at(p2, payload_val.clone())
-                                .map_err(|e| anyhow::anyhow!("bind val: {e}"))?;
-                            match slot.stmt.step_with_waker(&waker) {
-                                Ok(StepResult::IO) => {
-                                    slot.pending = Some((id, submitted));
-                                    pending_count = pending_count.saturating_add(1);
-                                    break;
-                                }
-                                Ok(StepResult::Done) => {
-                                    // Already covered by F_FULLFSYNC before returning.
-                                    if (local_rows & sample_mask) == 0 {
-                                        let us = u64::try_from(submitted.elapsed().as_micros())
-                                            .unwrap_or(u64::MAX);
-                                        hist.record(us);
-                                    }
-                                    local_rows = local_rows.saturating_add(1);
-                                    local_checksum =
-                                        local_checksum.wrapping_add((id as u64) ^ payload_hash);
-                                    break;
-                                }
-                                Err(
-                                    LimboError::SerializationFailure
-                                    | LimboError::WriteWriteConflict
-                                    | LimboError::Busy
-                                    | LimboError::BusySnapshot,
-                                ) => {
-                                    total_retries.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Ok(other) => {
-                                    anyhow::bail!("unexpected step_with_waker result: {other:?}");
-                                }
-                                Err(e) => {
-                                    anyhow::bail!("point write error on worker {tid}: {e}");
-                                }
-                            }
+                        Err(e) => {
+                            anyhow::bail!("point write error on worker {tid}: {e}");
                         }
                     }
                 }
+                let commit_ts = conn.last_versioned_commit_ts();
+                pending.push_back(PendingAck {
+                    id,
+                    commit_ts,
+                    submit_ns,
+                });
+                let qlen = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+                if qlen > local_max_pending {
+                    local_max_pending = qlen;
+                }
+                if pending.len() == 1 || (submitted_count & sample_mask) == 0 {
+                    storage.kick_durable_flusher();
+                    drain_durable(
+                        &mut pending,
+                        &mut local_rows,
+                        &mut local_checksum,
+                        &mut hist,
+                    )?;
+                }
+                submitted_count = submitted_count.saturating_add(1);
+            }
 
-                if pending_count == 0 {
-                    if stop.stopped() {
-                        break;
-                    }
-                    continue;
-                }
-
-                // Phase 2: park cleanly on our Waker's Condvar until a real F_FULLFSYNC wakes us,
-                // then acknowledge every durable statement (`StepResult::Done`).
-                let seen_gen = wake_state.current();
-                let mut completed_any = false;
-                for slot in &mut slots {
-                    let Some((id, submitted)) = slot.pending else {
-                        continue;
-                    };
-                    match slot
-                        .stmt
-                        .step_with_waker(&waker)
-                        .map_err(|e| anyhow::anyhow!("resume step_with_waker: {e}"))?
-                    {
-                        StepResult::Done => {
-                            slot.pending = None;
-                            pending_count = pending_count.saturating_sub(1);
-                            if (local_rows & sample_mask) == 0 {
-                                let us = u64::try_from(submitted.elapsed().as_micros())
-                                    .unwrap_or(u64::MAX);
-                                hist.record(us);
-                            }
-                            local_rows = local_rows.saturating_add(1);
-                            local_checksum =
-                                local_checksum.wrapping_add((id as u64) ^ payload_hash);
-                            completed_any = true;
-                        }
-                        StepResult::IO => {}
-                        other => anyhow::bail!("unexpected resume step result: {other:?}"),
-                    }
-                }
-                if !completed_any && pending_count > 0 {
-                    let _ = wake_state.wait_since(seen_gen);
-                }
+            // Wait strictly for F_FULLFSYNC to cover every remaining committed row before acknowledging.
+            if let Some(last) = pending.back() {
+                let target_ts = last.commit_ts;
+                storage.kick_durable_flusher();
+                storage
+                    .wait_durable(target_ts)
+                    .map_err(|e| anyhow::anyhow!("final wait_durable({target_ts}): {e}"))?;
+                drain_durable(
+                    &mut pending,
+                    &mut local_rows,
+                    &mut local_checksum,
+                    &mut hist,
+                )?;
+            }
+            if !pending.is_empty() {
+                anyhow::bail!(
+                    "worker {tid} left {} unacknowledged commits after wait_durable",
+                    pending.len()
+                );
             }
 
             total_rows.fetch_add(local_rows, Ordering::Relaxed);
             total_checksum.fetch_add(local_checksum, Ordering::Relaxed);
+            max_pending_per_thread.fetch_max(local_max_pending, Ordering::Relaxed);
             if let Ok(mut guard) = hists.lock() {
                 guard.push(hist);
             }
@@ -902,7 +859,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
     let out = serde_json::json!({
         "benchmark": "ceiling_point_writes",
         "threads": opts.threads,
-        "inflight_per_thread": inflight,
+        "peak_pending_per_thread": max_pending_per_thread.load(Ordering::Relaxed),
         "batch": 1,
         "seconds": elapsed,
         "total_rows": rows,

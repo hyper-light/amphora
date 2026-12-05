@@ -2600,164 +2600,164 @@ impl Database {
         let header_base = txn.header_base();
         let txn_has_header = txn.latest_header().is_some();
         let oid_floor = opts.oid_floor.max(txn.pg_next_oid_high_water());
-        let fast_eligible = with.is_none()
-            && !txn_has_header
-            && oid_floor <= self.committed_pg_next_oid.load(Ordering::Acquire)
-            && !self.has_columns.load(Ordering::Acquire)
-            && !txn.has_buffered_writes()
-            && txn.redo_len() <= 256;
-
         let mut changes = 0usize;
         let mut chosen_lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(0));
         let mut committed_header: Option<HeaderMetadata> = None;
 
-        let (ts, scratch) = if fast_eligible {
+        let (ts, scratch) = {
             let _changing = self.gate.read();
-            let (ts, lane, scratch) = self.v.commit_logged_fast_returning_scratch(
-                txn,
-                d,
-                opts.keep_scratch,
-                &self.redo,
-                opts.fixed_lane,
-                |redo| {
-                    changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
-                    Lz4ScratchInner::prepare_frame_fast_inline(redo.as_bytes(), redo.op_count())
-                },
-            )?;
-            chosen_lane = lane;
-            (ts, scratch)
-        } else {
-            let _changing = self.gate.read();
-            let prepare = |redo: &RedoBuf| {
-                let needs_raw_oid_suffix = !txn_has_header
-                    && oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire);
-                let (frame, compressed) = if needs_raw_oid_suffix {
-                    (
-                        PreparedFrame::prepare_raw(redo.as_bytes(), redo.op_count())?,
-                        None,
-                    )
-                } else {
-                    self.lz4_scratch.prepare_frame(
-                        redo.as_bytes(),
-                        redo.op_count(),
-                        self.v.clock.budget(),
-                    )?
-                };
-                let whole = if !self.has_columns.load(Ordering::Acquire)
-                    || self.columns.read().is_empty()
-                {
-                    None
-                } else {
-                    Some(self.whole_from_redo(redo)?)
-                };
-                Ok((frame, compressed, whole))
-            };
-            let log = |ts: Ts,
-                       redo: &RedoBuf,
-                       (frame, compressed, whole): (
-                redo::PreparedFrame,
-                Option<Lz4ScratchGuard<'_>>,
-                Option<Vec<Op>>,
-            )| {
-                let lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
+            let fast_eligible = with.is_none()
+                && !txn_has_header
+                && oid_floor <= self.committed_pg_next_oid.load(Ordering::Acquire)
+                && !self.has_columns.load(Ordering::Acquire)
+                && !txn.has_buffered_writes()
+                && txn.redo_len() <= 256;
+            if fast_eligible {
+                let (ts, lane, scratch) = self.v.commit_logged_fast_returning_scratch(
+                    txn,
+                    d,
+                    opts.keep_scratch,
+                    &self.redo,
+                    opts.fixed_lane,
+                    |redo| {
+                        changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
+                        Lz4ScratchInner::prepare_frame_fast_inline(redo.as_bytes(), redo.op_count())
+                    },
+                )?;
                 chosen_lane = lane;
-
-                let latest_redo_header = if txn_has_header {
-                    Self::latest_header_in_redo(redo)?
-                } else {
-                    None
+                (ts, scratch)
+            } else {
+                let prepare = |redo: &RedoBuf| {
+                    let needs_raw_oid_suffix = !txn_has_header
+                        && oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire);
+                    let (frame, compressed) = if needs_raw_oid_suffix {
+                        (
+                            PreparedFrame::prepare_raw(redo.as_bytes(), redo.op_count())?,
+                            None,
+                        )
+                    } else {
+                        self.lz4_scratch.prepare_frame(
+                            redo.as_bytes(),
+                            redo.op_count(),
+                            self.v.clock.budget(),
+                        )?
+                    };
+                    let whole = if !self.has_columns.load(Ordering::Acquire)
+                        || self.columns.read().is_empty()
+                    {
+                        None
+                    } else {
+                        Some(self.whole_from_redo(redo)?)
+                    };
+                    Ok((frame, compressed, whole))
                 };
-                let (append_header, new_header) = if let Some(meta) = latest_redo_header {
-                    if self.header_content_ts.load(Ordering::Acquire) > header_base {
-                        return Err(LimboError::WriteWriteConflict);
-                    }
-                    let cur = *self.header.lock();
-                    let floor = cur.pg_next_oid.max(oid_floor).max(meta.pg_next_oid);
-                    let effective = meta.with_monotonic_oid(floor);
-                    let append = if effective.pg_next_oid > meta.pg_next_oid {
-                        Some(effective)
+                let log = |ts: Ts,
+                           redo: &RedoBuf,
+                           (frame, compressed, whole): (
+                    redo::PreparedFrame,
+                    Option<Lz4ScratchGuard<'_>>,
+                    Option<Vec<Op>>,
+                )| {
+                    let lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
+                    chosen_lane = lane;
+
+                    let latest_redo_header = if txn_has_header {
+                        Self::latest_header_in_redo(redo)?
                     } else {
                         None
                     };
-                    (append, Some((effective, true)))
-                } else if oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire) {
-                    let cur = *self.header.lock();
-                    if oid_floor > cur.pg_next_oid {
-                        let effective = cur.with_monotonic_oid(oid_floor);
-                        (Some(effective), Some((effective, false)))
+                    let (append_header, new_header) = if let Some(meta) = latest_redo_header {
+                        if self.header_content_ts.load(Ordering::Acquire) > header_base {
+                            return Err(LimboError::WriteWriteConflict);
+                        }
+                        let cur = *self.header.lock();
+                        let floor = cur.pg_next_oid.max(oid_floor).max(meta.pg_next_oid);
+                        let effective = meta.with_monotonic_oid(floor);
+                        let append = if effective.pg_next_oid > meta.pg_next_oid {
+                            Some(effective)
+                        } else {
+                            None
+                        };
+                        (append, Some((effective, true)))
+                    } else if oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire) {
+                        let cur = *self.header.lock();
+                        if oid_floor > cur.pg_next_oid {
+                            let effective = cur.with_monotonic_oid(oid_floor);
+                            (Some(effective), Some((effective, false)))
+                        } else {
+                            (None, None)
+                        }
                     } else {
                         (None, None)
-                    }
-                } else {
-                    (None, None)
-                };
+                    };
 
-                let hdr_op_buf = append_header.map(redo::encode_header_bytes).transpose()?;
-                let ready = if let Some(ref suffix) = hdr_op_buf {
-                    let op_count = redo.op_count().checked_add(1).ok_or(LimboError::TooBig)?;
-                    changes = usize::try_from(op_count).unwrap_or(usize::MAX);
-                    let synth_frame =
-                        PreparedFrame::prepare_raw_parts(redo.as_bytes(), suffix, op_count)?;
-                    self.redo.ready_framed_with_suffix(
-                        lane,
-                        ts,
-                        &synth_frame,
-                        redo.as_bytes(),
-                        suffix,
-                    )?
-                } else {
-                    changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
-                    let payload = compressed
-                        .as_ref()
-                        .map_or_else(|| redo.as_bytes(), Lz4ScratchGuard::as_slice);
-                    self.redo.ready_framed(lane, ts, &frame, payload)?
-                };
+                    let hdr_op_buf = append_header.map(redo::encode_header_bytes).transpose()?;
+                    let ready = if let Some(ref suffix) = hdr_op_buf {
+                        let op_count = redo.op_count().checked_add(1).ok_or(LimboError::TooBig)?;
+                        changes = usize::try_from(op_count).unwrap_or(usize::MAX);
+                        let synth_frame =
+                            PreparedFrame::prepare_raw_parts(redo.as_bytes(), suffix, op_count)?;
+                        self.redo.ready_framed_with_suffix(
+                            lane,
+                            ts,
+                            &synth_frame,
+                            redo.as_bytes(),
+                            suffix,
+                        )?
+                    } else {
+                        changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
+                        let payload = compressed
+                            .as_ref()
+                            .map_or_else(|| redo.as_bytes(), Lz4ScratchGuard::as_slice);
+                        self.redo.ready_framed(lane, ts, &frame, payload)?
+                    };
 
-                let feeds = if self.has_columns.load(Ordering::Acquire) {
-                    Some(self.columns.read())
+                    let feeds = if self.has_columns.load(Ordering::Acquire) {
+                        Some(self.columns.read())
+                    } else {
+                        None
+                    };
+                    let whole = match feeds.as_ref() {
+                        None => None,
+                        Some(feeds) if feeds.is_empty() => None,
+                        Some(_) => match whole {
+                            Some(whole) => Some(whole),
+                            None => Some(self.whole_from_redo(redo)?),
+                        },
+                    };
+                    if let Some(with) = with {
+                        with()?;
+                    }
+                    self.redo.push_framed(ready)?;
+                    if let Some((effective, is_content_update)) = new_header {
+                        let mut hdr = self.header.lock();
+                        let prev_oid = hdr.pg_next_oid;
+                        *hdr = effective;
+                        if effective.pg_next_oid > prev_oid {
+                            self.header_oid_ts.store(ts, Ordering::Release);
+                        }
+                        self.committed_pg_next_oid
+                            .store(effective.pg_next_oid, Ordering::Release);
+                        if is_content_update {
+                            self.header_content_ts.store(ts, Ordering::Release);
+                        }
+                        self.header_epoch.fetch_add(1, Ordering::AcqRel);
+                        committed_header = Some(effective);
+                    }
+                    drop(compressed);
+                    if let (Some(whole), Some(feeds)) = (whole, feeds) {
+                        for feed in feeds.iter() {
+                            feed.offer(ts, &whole);
+                        }
+                    }
+                    Ok(())
+                };
+                if opts.keep_scratch {
+                    self.v
+                        .commit_logged_returning_scratch(txn, d, prepare, log)?
                 } else {
-                    None
-                };
-                let whole = match feeds.as_ref() {
-                    None => None,
-                    Some(feeds) if feeds.is_empty() => None,
-                    Some(_) => match whole {
-                        Some(whole) => Some(whole),
-                        None => Some(self.whole_from_redo(redo)?),
-                    },
-                };
-                if let Some(with) = with {
-                    with()?;
+                    (self.v.commit_logged(txn, d, prepare, log)?, None)
                 }
-                self.redo.push_framed(ready)?;
-                if let Some((effective, is_content_update)) = new_header {
-                    let mut hdr = self.header.lock();
-                    let prev_oid = hdr.pg_next_oid;
-                    *hdr = effective;
-                    if effective.pg_next_oid > prev_oid {
-                        self.header_oid_ts.store(ts, Ordering::Release);
-                    }
-                    self.committed_pg_next_oid
-                        .store(effective.pg_next_oid, Ordering::Release);
-                    if is_content_update {
-                        self.header_content_ts.store(ts, Ordering::Release);
-                    }
-                    self.header_epoch.fetch_add(1, Ordering::AcqRel);
-                    committed_header = Some(effective);
-                }
-                drop(compressed);
-                if let (Some(whole), Some(feeds)) = (whole, feeds) {
-                    for feed in feeds.iter() {
-                        feed.offer(ts, &whole);
-                    }
-                }
-                Ok(())
-            };
-            if opts.keep_scratch {
-                self.v
-                    .commit_logged_returning_scratch(txn, d, prepare, log)?
-            } else {
-                (self.v.commit_logged(txn, d, prepare, log)?, None)
             }
         };
         match opts.durability {
@@ -2767,9 +2767,6 @@ impl Database {
                 self.owe(changes, d);
             }
             CommitDurability::GroupFlusher | CommitDurability::Deferred => {
-                if self.redo.durable() >= ts {
-                    self.v.clock.advance_durable(ts);
-                }
                 self.record_owed_only(changes);
             }
             CommitDurability::Unflushed => {
@@ -2833,6 +2830,13 @@ impl Database {
             return Ok(());
         }
         self.durable_flusher().wait_blocking(self, ts)
+    }
+
+    /// Lazily starts (if not yet started) and wakes the built-in event-driven group-commit
+    /// `F_FULLFSYNC` flusher if it is currently sleeping.
+    #[inline]
+    pub fn kick_durable_flusher(self: &Arc<Self>) {
+        self.durable_flusher().kick_if_sleeping();
     }
 
     /// Built-in group-commit flusher counters: `(flushes, total_flush_microseconds)`.
@@ -2948,7 +2952,7 @@ impl Database {
 
     #[inline]
     fn checkpoint_threshold(&self) -> u64 {
-        let at_least = data_bytes(1).unwrap_or(u64::MAX);
+        let at_least = u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX);
         self.checkpointed.load(Ordering::Acquire).max(at_least)
     }
 
@@ -2970,6 +2974,10 @@ impl Database {
     /// making nothing more durable until it is reopened, as [`Database::checkpoint`]'s does.
     fn checkpoint_when_due(&self) {
         let threshold = self.checkpoint_threshold();
+        let logged = self.redo.logged_fast();
+        if logged < threshold {
+            return;
+        }
         let logged = self.redo.logged();
         if logged < threshold {
             return;
@@ -3084,7 +3092,10 @@ impl Database {
         }
         match self.collect(d) {
             Ok(_) => {
-                let kept = self.v.versioned_rows().saturating_add(self.v.head_shards());
+                let kept = self
+                    .v
+                    .versioned_rows()
+                    .saturating_add(contention_shard_count());
                 c.kept
                     .store(u64::try_from(kept).unwrap_or(u64::MAX), Ordering::Release);
                 c.runs.fetch_add(1, Ordering::Relaxed);
@@ -3251,6 +3262,10 @@ impl Database {
     /// From the next commit on, hands each commit's record to `feed` as it is appended to the redo
     /// log (G11 decision 1, part 2). One feed a database: a second is refused.
     pub fn keep_columns(&self, feed: Arc<Feed>) -> Result<()> {
+        // Hold `gate` exclusive so every in-flight fast-path commit finishes publishing BEFORE
+        // `keep_columns` returns, and every commit entering `gate.read()` after observes
+        // `has_columns == true` and feeds every post-registration row without dropping any.
+        let _alone = self.gate.write();
         let mut feeds = self.columns.write();
         if feeds.iter().any(|f| f.tree() == feed.tree()) {
             return Err(LimboError::InternalError(format!(
@@ -3265,6 +3280,7 @@ impl Database {
 
     /// Stops feeding tree `tree`'s column copy (its table dropped, G11 step 5): whether it kept one.
     pub fn drop_columns(&self, tree: u64) -> bool {
+        let _alone = self.gate.write();
         let mut feeds = self.columns.write();
         let before = feeds.len();
         feeds.retain(|f| f.tree() != tree);
@@ -3358,7 +3374,10 @@ impl Database {
         }
         match self.collect(d) {
             Ok(_) => {
-                let kept = self.v.versioned_rows().saturating_add(self.v.head_shards());
+                let kept = self
+                    .v
+                    .versioned_rows()
+                    .saturating_add(contention_shard_count());
                 c.kept
                     .store(u64::try_from(kept).unwrap_or(u64::MAX), Ordering::Release);
                 c.runs.fetch_add(1, Ordering::Relaxed);

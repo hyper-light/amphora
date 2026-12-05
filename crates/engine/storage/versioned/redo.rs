@@ -30,9 +30,11 @@
 //! only `val_len` (`u32`) + `value`.
 
 use super::disk::{Disk, File};
+use super::page::PAGE_SIZE;
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
+use super::version::{contention_shard_count, thread_stripe_index, CachePadded};
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{self, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, Weak};
 use crate::Result;
 use smallvec::SmallVec;
@@ -46,12 +48,6 @@ const MAGIC_V2_BYTES: [u8; 4] = MAGIC_V2.to_le_bytes();
 const RETIRED_MAGIC_V1: u32 = 0x4f44_5241;
 /// Exact byte width of a `MAGIC_V2` header (`0..41`).
 pub const HEAD_V2: usize = 41;
-/// Byte offset of `body_len` (`u32` LE) inside a `MAGIC_V2` header (`13..17`).
-const BODY_LEN_OFFSET: usize = 13;
-/// Byte offset of `ts` (`u64` LE) inside a `MAGIC_V2` header (`17..25`).
-const TS_OFFSET: usize = 17;
-/// End byte offset of `ts` (`u64` LE) inside a `MAGIC_V2` header (`17..25`).
-const TS_END: usize = 25;
 /// Byte prefix covered by `header_hash` (`0..33`).
 const HEADER_HASHED_LEN: usize = 33;
 /// Uncompressed `ops_stream` payload flag.
@@ -878,64 +874,191 @@ impl PreparedFrame {
     }
 }
 
-/// A lane's records appended and not yet flushed, and their count and timestamp bounds, by turn.
-struct Pending {
-    bytes: [Vec<u8>; 2],
-    records: [u64; 2],
-    first_ts: [u64; 2],
-    last_ts: [u64; 2],
+/// One stripe's pending `MAGIC_V2` records for a single redo turn.
+struct StripeTurn {
+    bytes: Vec<u8>,
+    /// `(ts, byte_offset, byte_len)` for each framed record in `bytes`.
+    index: Vec<(u64, u32, u32)>,
+    first_ts: u64,
+    last_ts: u64,
+    sorted: bool,
 }
 
-/// Walks 41-byte `MAGIC_V2` headers in `buf` to find the smallest commit timestamp strictly above
-/// `lane_durable` (`docs/design/engine.md §16.2`).
-fn scan_earliest_ts_above(buf: &[u8], lane_durable: u64) -> Option<u64> {
-    let mut offset = 0usize;
-    while let Some(header) = buf.get(offset..).and_then(|rest| rest.get(..HEAD_V2)) {
-        let body_len_bytes: [u8; 4] = header.get(BODY_LEN_OFFSET..TS_OFFSET)?.try_into().ok()?;
-        let ts_bytes: [u8; 8] = header.get(TS_OFFSET..TS_END)?.try_into().ok()?;
-        let ts = u64::from_le_bytes(ts_bytes);
-        if ts > lane_durable {
-            return Some(ts);
+impl StripeTurn {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            index: Vec::new(),
+            first_ts: 0,
+            last_ts: 0,
+            sorted: true,
         }
-        let body_len = usize::try_from(u32::from_le_bytes(body_len_bytes)).ok()?;
-        let step = HEAD_V2.checked_add(body_len)?;
-        offset = offset.checked_add(step)?;
     }
-    None
-}
 
-/// Exact smallest commit timestamp in `pending` strictly greater than `lane_durable`, or
-/// `u64::MAX` when no un-durable commit remains (`docs/design/engine.md §16.2`).
-fn earliest_undurable(pending: &mut Pending, lane_durable: u64) -> u64 {
-    let mut earliest = u64::MAX;
-    for t in 0..2 {
-        let records = pending.records.get(t).copied().unwrap_or(0);
-        let last_ts = pending.last_ts.get(t).copied().unwrap_or(0);
-        if records == 0 || last_ts <= lane_durable {
-            if let Some(first) = pending.first_ts.get_mut(t) {
-                *first = 0;
+    fn clear_reset(&mut self) {
+        self.bytes = Vec::new();
+        self.index = Vec::new();
+        self.first_ts = 0;
+        self.last_ts = 0;
+        self.sorted = true;
+    }
+
+    fn clear_keep_cap(&mut self) {
+        self.bytes.clear();
+        self.index.clear();
+        self.first_ts = 0;
+        self.last_ts = 0;
+        self.sorted = true;
+    }
+
+    /// Extracts all records with `ts <= ceiling` into `spare` (reusing its allocated buffers to
+    /// avoid per-flush stripe reallocations), leaving any newer records (`ts > ceiling`) compacted
+    /// in place so on-disk lane files remain strictly monotonic in `ts` across consecutive flushes
+    /// (`T-T1.3.1`). Returns `true` iff at least one record was moved into `spare`.
+    fn take_through_reusing(&mut self, ceiling: u64, spare: &mut Self) -> bool {
+        if self.index.is_empty() || self.first_ts > ceiling {
+            return false;
+        }
+        spare.clear_keep_cap();
+        if self.last_ts <= ceiling {
+            std::mem::swap(self, spare);
+            return true;
+        }
+        let mut kept_bytes = Vec::new();
+        let mut kept_index = Vec::new();
+        let mut kept_first = u64::MAX;
+        let mut kept_last = 0u64;
+        let mut kept_sorted = true;
+        for &(rec_ts, off, len) in &self.index {
+            let start = usize::try_from(off).unwrap_or(usize::MAX);
+            let end = start
+                .checked_add(usize::try_from(len).unwrap_or(usize::MAX))
+                .unwrap_or(usize::MAX);
+            let Some(slice) = self.bytes.get(start..end) else {
+                continue;
+            };
+            if rec_ts <= ceiling {
+                let dst_off = u32::try_from(spare.bytes.len()).unwrap_or(u32::MAX);
+                spare.bytes.extend_from_slice(slice);
+                if spare.index.is_empty() {
+                    spare.first_ts = rec_ts;
+                    spare.last_ts = rec_ts;
+                    spare.sorted = true;
+                } else {
+                    if rec_ts <= spare.last_ts {
+                        spare.sorted = false;
+                    }
+                    spare.first_ts = spare.first_ts.min(rec_ts);
+                    spare.last_ts = spare.last_ts.max(rec_ts);
+                }
+                spare.index.push((rec_ts, dst_off, len));
+            } else {
+                let dst_off = u32::try_from(kept_bytes.len()).unwrap_or(u32::MAX);
+                kept_bytes.extend_from_slice(slice);
+                if kept_index.is_empty() {
+                    kept_first = rec_ts;
+                    kept_last = rec_ts;
+                    kept_sorted = true;
+                } else {
+                    if rec_ts <= kept_last {
+                        kept_sorted = false;
+                    }
+                    kept_first = kept_first.min(rec_ts);
+                    kept_last = kept_last.max(rec_ts);
+                }
+                kept_index.push((rec_ts, dst_off, len));
             }
-            continue;
         }
-        let first_ts = pending.first_ts.get(t).copied().unwrap_or(0);
-        if first_ts > lane_durable {
-            earliest = earliest.min(first_ts);
-            continue;
-        }
-        // Mixed turn (`first_ts <= lane_durable < last_ts`), e.g. after a refused-and-retried
-        // checkpoint switch: walk the framed headers in `pending.bytes[t]` to advance `first_ts`.
-        let found = pending
-            .bytes
-            .get(t)
-            .and_then(|buf| scan_earliest_ts_above(buf, lane_durable))
-            .unwrap_or(last_ts);
-        if let Some(first) = pending.first_ts.get_mut(t) {
-            *first = found;
-        }
-        earliest = earliest.min(found);
+        self.bytes.clear();
+        self.bytes.extend_from_slice(&kept_bytes);
+        self.index.clear();
+        self.index.extend_from_slice(&kept_index);
+        self.first_ts = if self.index.is_empty() { 0 } else { kept_first };
+        self.last_ts = kept_last;
+        self.sorted = kept_sorted;
+        !spare.index.is_empty()
     }
-    earliest
+
+    fn earliest_above(&self, lane_durable: u64) -> Option<u64> {
+        if self.index.is_empty() || self.last_ts <= lane_durable {
+            return None;
+        }
+        if self.first_ts > lane_durable {
+            return Some(self.first_ts);
+        }
+        self.index
+            .iter()
+            .filter_map(|&(ts, _, _)| if ts > lane_durable { Some(ts) } else { None })
+            .min()
+    }
 }
+
+/// One stripe's pending turns on a lane.
+struct StripePending {
+    turns: [StripeTurn; 2],
+}
+
+impl StripePending {
+    fn new() -> Self {
+        Self {
+            turns: [StripeTurn::new(), StripeTurn::new()],
+        }
+    }
+
+    fn earliest_undurable(&mut self, lane_durable: u64) -> u64 {
+        let mut earliest = u64::MAX;
+        for t in 0..2 {
+            if let Some(turn) = self.turns.get_mut(t) {
+                match turn.earliest_above(lane_durable) {
+                    Some(ts) => {
+                        turn.first_ts = ts;
+                        earliest = earliest.min(ts);
+                    }
+                    None => {
+                        if turn.index.is_empty() {
+                            turn.first_ts = 0;
+                        }
+                    }
+                }
+            }
+        }
+        earliest
+    }
+}
+
+/// Cache-line-isolated append stripe on a [`Lane`] eliminating cross-core mutex and atomic
+/// contention during parallel off-`Clock::publish` redo appends (`no-shared-writes`).
+#[repr(align(128))]
+struct AppendStripe {
+    pending: Mutex<StripePending>,
+    dirty_since_ts: AtomicU64,
+    unreported_logged: [AtomicU64; 2],
+    has_pending: [AtomicBool; 2],
+}
+
+impl AppendStripe {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(StripePending::new()),
+            dirty_since_ts: AtomicU64::new(u64::MAX),
+            unreported_logged: [AtomicU64::new(0), AtomicU64::new(0)],
+            has_pending: [AtomicBool::new(false), AtomicBool::new(false)],
+        }
+    }
+}
+
+/// Cache-line-isolated in-flight commit timestamp slot used as a lock-free prefix fence
+/// between parallel off-`Clock::publish` redo appends and [`Redo::sync_all_arc`] (`T-T1.3.1`).
+#[repr(align(128))]
+struct InFlightSlot(AtomicU64);
+
+/// Number of fixed cache-line-padded in-flight slots, matching `CommitCombiner`'s 64-bit mask.
+const IN_FLIGHT_SLOTS: usize = u64::BITS as usize;
+
+/// Per-stripe byte batch threshold before folding stripe-local logged bytes into `Redo::logged`
+/// (`16 * PAGE_SIZE` = 64 KiB, keeping `Redo::logged_fast()` cache-line writes infrequent while
+/// exact [`Redo::logged`] sums all stripes' unreported bytes).
+const LOGGED_FOLD_BYTES: u64 = (PAGE_SIZE as u64).saturating_mul(16);
 
 /// What the log's flushes have done: their count and the records they carried. Records over
 /// flushes is the group size, which no constant sets: each flush carries what arrived while the
@@ -1887,28 +2010,36 @@ impl Adaptive {
 }
 
 /// Oldest non-empty pending turn on a lane (`other` switched-from turn first, then active `turn`).
-fn oldest_non_empty_turn(pending: &Pending, current_turn: usize) -> Option<usize> {
+fn oldest_non_empty_turn(lane: &Lane, current_turn: usize) -> Option<usize> {
     let other = 1usize.saturating_sub(current_turn);
-    [other, current_turn]
-        .into_iter()
-        .find(|&t| pending.records.get(t).copied().unwrap_or(0) > 0)
+    [other, current_turn].into_iter().find(|&t| {
+        lane.stripes.iter().any(|s| {
+            s.has_pending
+                .get(t)
+                .is_some_and(|f| f.load(Ordering::Acquire))
+        })
+    })
 }
 
-/// Per-lane on-disk offsets and reusable flush buffer swapped O(1) with `Pending::bytes`.
+/// Per-lane on-disk offsets and reusable flush/merge buffers.
 struct LaneEnds {
     offsets: [u64; 2],
     scratch: Vec<u8>,
+    /// Reusable `(ts, stripe_idx, offset, len)` merge table sorting parallel stripe appends into
+    /// strictly ascending `ts` order before one contiguous `pwrite + F_FULLFSYNC`.
+    merge_entries: Vec<(u64, u16, u32, u32)>,
+    /// Pool of pre-allocated empty [`StripeTurn`] buffers swapped back into stripes on drain so
+    /// parallel stripe appends stay zero-reallocation after warmup.
+    reusable_stripes: Vec<StripeTurn>,
 }
 
-/// A 128-byte-aligned redo lane (preventing false sharing across adjacent lane atomics on both
-/// `aarch64` and `x86_64`, `docs/design/engine.md §16.2, §16.4`).
+/// A 128-byte-aligned redo lane with cache-line-sharded append stripes (preventing false sharing
+/// across both lane atomics and concurrent writers, `docs/design/engine.md §16.2, §16.4`).
 #[repr(align(128))]
 struct Lane {
-    pending: Mutex<Pending>,
+    stripes: Box<[AppendStripe]>,
     ends: Mutex<LaneEnds>,
     durable: AtomicU64,
-    last_pushed_ts: AtomicU64,
-    dirty_since_ts: AtomicU64,
 }
 
 /// Verified stack-framed `MAGIC_V2` append capability ([`Redo::ready_framed`],
@@ -1929,6 +2060,11 @@ impl LaneId {
     /// Zero-based lane index.
     pub fn index(self) -> usize {
         self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_index(index: usize) -> Self {
+        Self(index)
     }
 }
 
@@ -2116,14 +2252,14 @@ impl Drop for SyncPool {
 pub struct Redo {
     lanes: Vec<Lane>,
     /// The turn appends go to; switched by a checkpoint, under the clock's publish lock as appends.
-    turn: AtomicUsize,
+    turn: CachePadded<AtomicUsize>,
     /// Commit timestamp durably covered by `File::Data` checkpoints (`<= redo_durable`).
     checkpoint_durable: AtomicU64,
     /// The newest commit appended to any lane: set after its record is in its lane's pending bytes,
     /// so a flush that takes a lane's bytes takes every record of the lane up to it.
-    appended: AtomicU64,
+    appended: CachePadded<AtomicU64>,
     /// Active routing width for balanced `ts % routing_lanes` commit assignment (`1..=lanes.len()`).
-    routing_lanes: AtomicUsize,
+    routing_lanes: CachePadded<AtomicUsize>,
     /// Optional online demand-driven lane-adaptation controller (`W4-C2b`, zero overhead when unset).
     adaptive: OnceLock<Adaptive>,
     /// Lazily-created reusable thread pool for multi-lane parallel flushes (never initialized while
@@ -2136,10 +2272,21 @@ pub struct Redo {
     /// The bytes of the records each turn's files hold, flushed or pending: those appended since
     /// a checkpoint last cut the turn ([`Redo::cut`]), with what they held as the log was
     /// recovered ([`Redo::logged`]).
-    logged: [AtomicU64; 2],
+    logged: [CachePadded<AtomicU64>; 2],
     /// A flush failed, of the log or a checkpoint: what it held may be lost, so nothing more is
     /// logged or made durable (as the store's flusher, store.md decision 9).
-    failed: AtomicBool,
+    failed: CachePadded<AtomicBool>,
+    /// Per-slot in-flight commit timestamps for parallel off-`Clock::publish` redo appends
+    /// (`T-T1.3.1` prefix fence).
+    in_flight: Box<[InFlightSlot]>,
+    in_flight_overflow: parking_lot::Mutex<SmallVec<[u64; 16]>>,
+    in_flight_overflow_count: CachePadded<AtomicUsize>,
+    /// Highest commit timestamp currently awaited in [`Redo::wait_in_flight_through`] (`0` when no
+    /// flusher is waiting), so concurrent writers with `ts > target` skip `in_flight_wait_lock`.
+    in_flight_wait_target: CachePadded<AtomicU64>,
+    in_flight_waiters: AtomicUsize,
+    in_flight_wait_lock: parking_lot::Mutex<()>,
+    in_flight_cv: parking_lot::Condvar,
 }
 
 fn failed() -> LimboError {
@@ -2185,36 +2332,46 @@ impl Redo {
             }
         }
         let lane_count = ends.len();
+        let stripe_count = contention_shard_count();
+        let in_flight: Box<[InFlightSlot]> = (0..IN_FLIGHT_SLOTS)
+            .map(|_| InFlightSlot(AtomicU64::new(0)))
+            .collect();
         Ok(Self {
             lanes: ends
                 .into_iter()
-                .map(|e| Lane {
-                    pending: Mutex::new(Pending {
-                        bytes: [Vec::new(), Vec::new()],
-                        records: [0, 0],
-                        first_ts: [0, 0],
-                        last_ts: [0, 0],
-                    }),
-                    ends: Mutex::new(LaneEnds {
-                        offsets: e,
-                        scratch: Vec::new(),
-                    }),
-                    durable: AtomicU64::new(redo_durable),
-                    last_pushed_ts: AtomicU64::new(redo_durable),
-                    dirty_since_ts: AtomicU64::new(u64::MAX),
+                .map(|e| {
+                    let stripes: Box<[AppendStripe]> =
+                        (0..stripe_count).map(|_| AppendStripe::new()).collect();
+                    Lane {
+                        stripes,
+                        ends: Mutex::new(LaneEnds {
+                            offsets: e,
+                            scratch: Vec::new(),
+                            merge_entries: Vec::new(),
+                            reusable_stripes: Vec::with_capacity(stripe_count),
+                        }),
+                        durable: AtomicU64::new(redo_durable),
+                    }
                 })
                 .collect(),
-            turn: AtomicUsize::new(turn),
+            turn: CachePadded(AtomicUsize::new(turn)),
             checkpoint_durable: AtomicU64::new(checkpoint_durable),
-            appended: AtomicU64::new(redo_durable),
-            routing_lanes: AtomicUsize::new(lane_count),
+            appended: CachePadded(AtomicU64::new(redo_durable)),
+            routing_lanes: CachePadded(AtomicUsize::new(lane_count)),
             adaptive: OnceLock::new(),
             sync_pool: OnceLock::new(),
             handed: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
-            logged: logged.map(AtomicU64::new),
-            failed: AtomicBool::new(false),
+            logged: logged.map(|v| CachePadded(AtomicU64::new(v))),
+            failed: CachePadded(AtomicBool::new(false)),
+            in_flight,
+            in_flight_overflow: parking_lot::Mutex::new(SmallVec::new()),
+            in_flight_overflow_count: CachePadded(AtomicUsize::new(0)),
+            in_flight_wait_target: CachePadded(AtomicU64::new(0)),
+            in_flight_waiters: AtomicUsize::new(0),
+            in_flight_wait_lock: parking_lot::Mutex::new(()),
+            in_flight_cv: parking_lot::Condvar::new(),
         })
     }
 
@@ -2396,9 +2553,138 @@ impl Redo {
         })
     }
 
-    /// Appends a framed `MAGIC_V2` record directly into `lane.pending.bytes[turn]` (under the
-    /// same publish lock), avoiding any intermediate record `Vec<u8>`.
+    /// Active redo turn index (`0` or `1`).
+    #[inline]
+    pub(crate) fn current_turn(&self) -> usize {
+        self.turn.load(Ordering::Acquire)
+    }
+
+    /// Records the highest published commit timestamp once per combiner batch.
+    #[inline]
+    pub(crate) fn note_published(&self, ts: u64) {
+        self.appended.fetch_max(ts, Ordering::Release);
+    }
+
+    /// Stamps `ts` as in-flight before releasing `Clock::publish`, preventing any concurrent
+    /// `sync` from advancing durability past `ts - 1` until `end_in_flight` runs (`T-T1.3.1`).
+    #[inline]
+    pub(crate) fn begin_in_flight(&self, slot_idx: Option<usize>, ts: u64) -> Option<usize> {
+        if let Some(idx) = slot_idx {
+            if let Some(slot) = self.in_flight.get(idx) {
+                slot.0.store(ts, Ordering::Release);
+                return Some(idx);
+            }
+        }
+        let mut ov = self.in_flight_overflow.lock();
+        ov.push(ts);
+        self.in_flight_overflow_count
+            .fetch_add(1, Ordering::Release);
+        None
+    }
+
+    /// Clears the in-flight fence for `ts` once its bytes are appended (or the log is poisoned),
+    /// waking any flusher waiting on `wait_in_flight_through`.
+    #[inline]
+    pub(crate) fn end_in_flight(&self, slot_idx: Option<usize>, ts: u64) {
+        if let Some(idx) = slot_idx {
+            if let Some(slot) = self.in_flight.get(idx) {
+                slot.0.store(0, Ordering::Release);
+            }
+        } else {
+            let mut ov = self.in_flight_overflow.lock();
+            if let Some(pos) = ov.iter().position(|&v| v == ts) {
+                ov.swap_remove(pos);
+            }
+            let _ = self.in_flight_overflow_count.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |n| Some(n.saturating_sub(1)),
+            );
+        }
+        atomic::fence(Ordering::SeqCst);
+        let wait_target = self.in_flight_wait_target.load(Ordering::Relaxed);
+        if wait_target != 0 && ts <= wait_target {
+            let _g = self.in_flight_wait_lock.lock();
+            self.in_flight_cv.notify_all();
+        }
+    }
+
+    fn min_in_flight(&self) -> u64 {
+        let mut min_ts = u64::MAX;
+        for slot in &self.in_flight {
+            let v = slot.0.load(Ordering::Acquire);
+            if v != 0 && v < min_ts {
+                min_ts = v;
+            }
+        }
+        if self.in_flight_overflow_count.load(Ordering::Acquire) > 0 {
+            let ov = self.in_flight_overflow.lock();
+            for &v in ov.iter() {
+                if v != 0 && v < min_ts {
+                    min_ts = v;
+                }
+            }
+        }
+        min_ts
+    }
+
+    /// Event-driven prefix fence: ensures every parallel off-lock commit with `commit_ts <= ts`
+    /// has finished appending into its stripe before any lane is checked or flushed (`T-T1.3.1`).
+    fn wait_in_flight_through(&self, ts: u64) -> Result<()> {
+        for _ in 0..u32::BITS {
+            self.usable()?;
+            if self.min_in_flight() > ts {
+                return Ok(());
+            }
+            std::hint::spin_loop();
+        }
+        struct InFlightWaitGuard<'a> {
+            redo: &'a Redo,
+        }
+        impl Drop for InFlightWaitGuard<'_> {
+            fn drop(&mut self) {
+                let _lock = self.redo.in_flight_wait_lock.lock();
+                let prev = self.redo.in_flight_waiters.fetch_sub(1, Ordering::AcqRel);
+                if prev <= 1 {
+                    self.redo.in_flight_wait_target.store(0, Ordering::Release);
+                }
+            }
+        }
+        {
+            let _lock = self.in_flight_wait_lock.lock();
+            self.in_flight_waiters.fetch_add(1, Ordering::AcqRel);
+            self.in_flight_wait_target.fetch_max(ts, Ordering::SeqCst);
+        }
+        let _guard = InFlightWaitGuard { redo: self };
+        let mut lock = self.in_flight_wait_lock.lock();
+        loop {
+            self.usable()?;
+            if self.min_in_flight() > ts {
+                return Ok(());
+            }
+            self.in_flight_cv.wait(&mut lock);
+        }
+    }
+
+    /// Appends a framed `MAGIC_V2` record into the caller's thread-local stripe on `lane`
+    /// (called under `Clock::publish` for custom/DDL commits).
     pub fn push_framed(&self, ready: ReadyFrame<'_>) -> Result<()> {
+        let turn = self.turn.load(Ordering::Acquire);
+        self.push_framed_inner(ready, turn, true)
+    }
+
+    /// Parallel off-`Clock::publish` append for commits whose `ts` and `turn` were stamped under
+    /// `Clock::publish` + `begin_in_flight` while holding `gate.read()` (`T-T1.3.1`).
+    pub(crate) fn push_framed_parallel(&self, ready: ReadyFrame<'_>, turn: usize) -> Result<()> {
+        self.push_framed_inner(ready, turn, false)
+    }
+
+    fn push_framed_inner(
+        &self,
+        ready: ReadyFrame<'_>,
+        turn: usize,
+        update_appended: bool,
+    ) -> Result<()> {
         let ReadyFrame {
             lane,
             ts,
@@ -2410,36 +2696,72 @@ impl Redo {
             .checked_add(payload.len())
             .and_then(|n| n.checked_add(suffix.len()))
             .ok_or(LimboError::IntegerOverflow)?;
+        let total_u32 = u32::try_from(total).map_err(|_| LimboError::TooBig)?;
         let n = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
-        let turn = self.turn.load(Ordering::Acquire);
         let logged = self.logged.get(turn).ok_or_else(missing)?;
         let target = self.get(lane.0)?;
-        {
-            let mut p = target.pending.lock();
-            let dst = p.bytes.get_mut(turn).ok_or_else(missing)?;
-            dst.try_reserve(total)
+        let stripe_idx = thread_stripe_index(target.stripes.len());
+        let stripe = target.stripes.get(stripe_idx).ok_or_else(missing)?;
+        let fold_delta = {
+            let mut p = stripe.pending.lock();
+            let turn_buf = p.turns.get_mut(turn).ok_or_else(missing)?;
+            let off_u32 = u32::try_from(turn_buf.bytes.len()).map_err(|_| LimboError::TooBig)?;
+            turn_buf
+                .bytes
+                .try_reserve(total)
                 .map_err(|_| LimboError::OutOfMemory)?;
-            dst.extend_from_slice(&header);
-            dst.extend_from_slice(payload);
+            turn_buf
+                .index
+                .try_reserve(1)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            turn_buf.bytes.extend_from_slice(&header);
+            turn_buf.bytes.extend_from_slice(payload);
             if !suffix.is_empty() {
-                dst.extend_from_slice(suffix);
+                turn_buf.bytes.extend_from_slice(suffix);
             }
-            if let Some(count) = p.records.get_mut(turn) {
-                *count = count.saturating_add(1);
-            }
-            if let Some(first) = p.first_ts.get_mut(turn) {
-                if *first == 0 {
-                    *first = ts;
+            if turn_buf.index.is_empty() {
+                turn_buf.first_ts = ts;
+                turn_buf.last_ts = ts;
+                turn_buf.sorted = true;
+            } else {
+                if ts <= turn_buf.last_ts {
+                    turn_buf.sorted = false;
+                }
+                if ts < turn_buf.first_ts {
+                    turn_buf.first_ts = ts;
+                }
+                if ts > turn_buf.last_ts {
+                    turn_buf.last_ts = ts;
                 }
             }
-            if let Some(last) = p.last_ts.get_mut(turn) {
-                *last = ts;
+            turn_buf.index.push((ts, off_u32, total_u32));
+            if let Some(flag) = stripe.has_pending.get(turn) {
+                if !flag.load(Ordering::Relaxed) {
+                    flag.store(true, Ordering::Release);
+                }
             }
-            target.dirty_since_ts.fetch_min(ts, Ordering::AcqRel);
-            target.last_pushed_ts.store(ts, Ordering::Release);
+            if ts < stripe.dirty_since_ts.load(Ordering::Relaxed) {
+                stripe.dirty_since_ts.store(ts, Ordering::Release);
+            }
+            if let Some(unrep) = stripe.unreported_logged.get(turn) {
+                let next = unrep.load(Ordering::Relaxed).saturating_add(n);
+                if next >= LOGGED_FOLD_BYTES {
+                    unrep.store(0, Ordering::Release);
+                    next
+                } else {
+                    unrep.store(next, Ordering::Release);
+                    0
+                }
+            } else {
+                n
+            }
+        };
+        if fold_delta > 0 {
+            logged.fetch_add(fold_delta, Ordering::AcqRel);
         }
-        logged.fetch_add(n, Ordering::AcqRel);
-        self.appended.store(ts, Ordering::Release);
+        if update_appended {
+            self.appended.fetch_max(ts, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -2458,24 +2780,31 @@ impl Redo {
         from
     }
 
-    /// The bytes turn `turn`'s files hold, flushed or pending.
+    /// The bytes turn `turn`'s files hold, flushed or pending (exact across all stripes).
     fn held(&self, turn: usize) -> u64 {
-        self.logged
+        let mut total = self
+            .logged
             .get(turn)
-            .map_or(0, |n| n.load(Ordering::Acquire))
+            .map_or(0, |n| n.load(Ordering::Acquire));
+        for lane in &self.lanes {
+            for stripe in &lane.stripes {
+                if let Some(u) = stripe.unreported_logged.get(turn) {
+                    total = total.saturating_add(u.load(Ordering::Acquire));
+                }
+            }
+        }
+        total
     }
 
     /// Lock-free clean-lane skip predicate (`docs/design/engine.md §16.2`): zero mutexes and zero
     /// atomic writes whenever `lane` holds no un-durable commit with timestamp `<= ts`.
     fn is_clean_for(&self, lane: &Lane, ts: u64) -> bool {
-        let durable = lane.durable.load(Ordering::Acquire);
-        if durable >= ts {
+        if lane.durable.load(Ordering::Acquire) >= ts {
             return true;
         }
-        if lane.last_pushed_ts.load(Ordering::Acquire) <= durable {
-            return true;
-        }
-        lane.dirty_since_ts.load(Ordering::Acquire) > ts
+        lane.stripes
+            .iter()
+            .all(|s| s.dirty_since_ts.load(Ordering::Acquire) > ts)
     }
 
     /// Makes every commit through `ts` durable, skipping clean lanes lock-free and flushing all
@@ -2515,6 +2844,7 @@ impl Redo {
         if let Some(own) = own_lane {
             self.get(own)?;
         }
+        self.wait_in_flight_through(ts)?;
         let mut own_is_dirty = false;
         let mut first_dirty: Option<usize> = None;
         let mut extra_dirty: SmallVec<[usize; 16]> = SmallVec::new();
@@ -2596,6 +2926,7 @@ impl Redo {
         if let Some(own) = own_lane {
             self.get(own)?;
         }
+        self.wait_in_flight_through(ts)?;
         let mut own_is_dirty = false;
         let mut first_dirty: Option<usize> = None;
         let mut extra_dirty: SmallVec<[usize; 16]> = SmallVec::new();
@@ -2677,9 +3008,9 @@ impl Redo {
     }
 
     /// Makes lane `i` durable through `ts`: nothing to do if a flush did already; else, under its
-    /// flush lock, writes and syncs at most one non-empty turn per `SyncTicket` using the lane's
-    /// reusable flush scratch buffer and updates `durable` and `dirty_since_ts`
-    /// (`docs/design/engine.md §16.2`).
+    /// flush lock, drains all non-empty append stripes for the oldest non-empty turn, merges them
+    /// into strictly ascending `ts` order into the reusable scratch buffer, writes and syncs once,
+    /// and updates `durable` and stripe `dirty_since_ts` (`docs/design/engine.md §16.2`, `T-T1.3.1`).
     fn flush_through(&self, disk: &dyn Disk, i: usize, ts: u64) -> Result<()> {
         let lane = self.get(i)?;
         loop {
@@ -2692,15 +3023,15 @@ impl Redo {
                 return Ok(());
             }
             let current_turn = self.turn.load(Ordering::Acquire);
-            let chosen_turn = {
-                let p = lane.pending.lock();
-                oldest_non_empty_turn(&p, current_turn)
-            };
-            let Some(t) = chosen_turn else {
+            let Some(t) = oldest_non_empty_turn(lane, current_turn) else {
                 let d = lane.durable.load(Ordering::Acquire);
-                let mut p = lane.pending.lock();
-                let next_dirty = earliest_undurable(&mut p, d);
-                lane.dirty_since_ts.store(next_dirty, Ordering::Release);
+                for stripe in &lane.stripes {
+                    if stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
+                        let mut p = stripe.pending.lock();
+                        let next_dirty = p.earliest_undurable(d);
+                        stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                    }
+                }
                 return Ok(());
             };
 
@@ -2717,26 +3048,161 @@ impl Redo {
                 None
             };
 
-            let (records, through_t) = {
-                let mut p = lane.pending.lock();
-                ends.scratch.clear();
-                if let Some(buf) = p.bytes.get_mut(t) {
-                    std::mem::swap(buf, &mut ends.scratch);
+            // Advance the in-flight fence to cover commits already published up to `batch_ceiling`,
+            // then strictly cap drained records at `safe_ceiling = batch_ceiling` so commits
+            // published concurrently while scanning stripes (`ts > batch_ceiling`) are NEVER
+            // written ahead of a peer commit still in flight (`T-T1.3.1`).
+            let batch_ceiling = self.appended.load(Ordering::Acquire).max(ts);
+            if let Err(e) = self.wait_in_flight_through(batch_ceiling) {
+                drop(ends);
+                drop(ticket);
+                return Err(e);
+            }
+            let safe_ceiling = batch_ceiling;
+            let other_t = 1usize.saturating_sub(t);
+            let mut drained: SmallVec<[StripeTurn; 32]> = SmallVec::new();
+            let mut other_has_records = false;
+            let mut records = 0u64;
+            let mut drained_last = 0u64;
+            let mut total_bytes = 0usize;
+            let mut folded_logged = 0u64;
+
+            for stripe in &lane.stripes {
+                let has_t = stripe
+                    .has_pending
+                    .get(t)
+                    .is_some_and(|f| f.load(Ordering::Acquire));
+                let has_other = stripe
+                    .has_pending
+                    .get(other_t)
+                    .is_some_and(|f| f.load(Ordering::Acquire));
+                if has_other {
+                    other_has_records = true;
                 }
-                let records = p.records.get_mut(t).map_or(0, std::mem::take);
-                let drained_last = p.last_ts.get_mut(t).map_or(0, std::mem::take);
-                if let Some(first) = p.first_ts.get_mut(t) {
-                    *first = 0;
+                if !has_t {
+                    continue;
                 }
-                let other_t = 1usize.saturating_sub(t);
-                let other_has_records = p.records.get(other_t).copied().unwrap_or(0) > 0;
-                let through_t = if other_has_records {
-                    drained_last
-                } else {
-                    self.appended.load(Ordering::Acquire).max(drained_last)
+                let mut spare = ends.reusable_stripes.pop().unwrap_or_else(StripeTurn::new);
+                let taken_any = {
+                    let mut p = stripe.pending.lock();
+                    if let Some(unrep) = stripe.unreported_logged.get(t) {
+                        folded_logged =
+                            folded_logged.saturating_add(unrep.swap(0, Ordering::AcqRel));
+                    }
+                    let took = if let Some(turn_buf) = p.turns.get_mut(t) {
+                        let took = turn_buf.take_through_reusing(safe_ceiling, &mut spare);
+                        let still_has_t = !turn_buf.index.is_empty();
+                        if let Some(flag) = stripe.has_pending.get(t) {
+                            flag.store(still_has_t, Ordering::Release);
+                        }
+                        took
+                    } else {
+                        false
+                    };
+                    let rem_t_first = p
+                        .turns
+                        .get(t)
+                        .filter(|tb| !tb.index.is_empty())
+                        .map_or(u64::MAX, |tb| tb.first_ts);
+                    let other_first = p
+                        .turns
+                        .get(other_t)
+                        .filter(|ot| !ot.index.is_empty())
+                        .map_or(u64::MAX, |ot| {
+                            other_has_records = true;
+                            ot.first_ts
+                        });
+                    let next_dirty = rem_t_first.min(other_first);
+                    stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                    took
                 };
-                (records, through_t)
+                if taken_any {
+                    records = records
+                        .saturating_add(u64::try_from(spare.index.len()).unwrap_or(u64::MAX));
+                    drained_last = drained_last.max(spare.last_ts);
+                    total_bytes = total_bytes.saturating_add(spare.bytes.len());
+                    drained.push(spare);
+                } else {
+                    ends.reusable_stripes.push(spare);
+                }
+            }
+            if folded_logged > 0 {
+                if let Some(logged) = self.logged.get(t) {
+                    logged.fetch_add(folded_logged, Ordering::AcqRel);
+                }
+            }
+
+            let through_t = if other_has_records {
+                drained_last.min(safe_ceiling)
+            } else {
+                batch_ceiling.max(drained_last).min(safe_ceiling)
             };
+
+            ends.scratch.clear();
+            if drained.len() == 1 && drained.first().is_some_and(|s| s.sorted) {
+                if let Some(mut single) = drained.pop() {
+                    std::mem::swap(&mut ends.scratch, &mut single.bytes);
+                    single.clear_keep_cap();
+                    ends.reusable_stripes.push(single);
+                }
+            } else if !drained.is_empty() {
+                ends.merge_entries.clear();
+                let rec_usize = usize::try_from(records).unwrap_or(usize::MAX);
+                if ends.merge_entries.capacity() < rec_usize
+                    && ends.merge_entries.try_reserve(rec_usize).is_err()
+                {
+                    self.poison();
+                    drop(ends);
+                    drop(ticket);
+                    return Err(LimboError::OutOfMemory);
+                }
+                for (s_idx, st) in drained.iter().enumerate() {
+                    let s_u16 = match u16::try_from(s_idx) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            self.poison();
+                            drop(ends);
+                            drop(ticket);
+                            return Err(LimboError::IntegerOverflow);
+                        }
+                    };
+                    for &(rec_ts, off, len) in &st.index {
+                        ends.merge_entries.push((rec_ts, s_u16, off, len));
+                    }
+                }
+                ends.merge_entries.sort_unstable_by_key(|e| e.0);
+                if ends.scratch.capacity() < total_bytes
+                    && ends.scratch.try_reserve(total_bytes).is_err()
+                {
+                    self.poison();
+                    drop(ends);
+                    drop(ticket);
+                    return Err(LimboError::OutOfMemory);
+                }
+                let LaneEnds {
+                    scratch,
+                    merge_entries,
+                    reusable_stripes,
+                    ..
+                } = &mut *ends;
+                for &(_, s_u16, off, len) in merge_entries.iter() {
+                    let s_idx = usize::from(s_u16);
+                    let start = usize::try_from(off).unwrap_or(usize::MAX);
+                    let end_off = start
+                        .checked_add(usize::try_from(len).unwrap_or(usize::MAX))
+                        .unwrap_or(usize::MAX);
+                    if let Some(slice) = drained
+                        .get(s_idx)
+                        .and_then(|st| st.bytes.get(start..end_off))
+                    {
+                        scratch.extend_from_slice(slice);
+                    }
+                }
+                for mut st in drained {
+                    st.clear_keep_cap();
+                    reusable_stripes.push(st);
+                }
+            }
 
             let write_len = ends.scratch.len();
             if write_len > 0 {
@@ -2783,16 +3249,15 @@ impl Redo {
             if let Some(ticket) = ticket {
                 ticket.complete(records);
             }
-            {
-                // Update `dirty_since_ts` BEFORE publishing `lane.durable` under `pending` lock so
-                // any caller whose lock-free `is_clean_for` observes the new `durable` is
-                // happens-before guaranteed to observe the cleared `dirty_since_ts` in `durable()`.
-                let mut p = lane.pending.lock();
-                let d = lane.durable.load(Ordering::Acquire).max(through_t);
-                let next_dirty = earliest_undurable(&mut p, d);
-                lane.dirty_since_ts.store(next_dirty, Ordering::Release);
-                lane.durable.fetch_max(through_t, Ordering::AcqRel);
+            let d = lane.durable.load(Ordering::Acquire).max(through_t);
+            for stripe in &lane.stripes {
+                if stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
+                    let mut p = stripe.pending.lock();
+                    let next_dirty = p.earliest_undurable(d);
+                    stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                }
             }
+            lane.durable.fetch_max(d, Ordering::AcqRel);
             drop(ends);
         }
     }
@@ -2811,20 +3276,36 @@ impl Redo {
         self.held(0).saturating_add(self.held(1))
     }
 
+    /// Fast O(1) folded byte count for commit-path `checkpoint_when_due` checks (within at most
+    /// `stripes * PAGE_SIZE` of exact [`Redo::logged`]).
+    #[inline]
+    pub(crate) fn logged_fast(&self) -> u64 {
+        self.logged
+            .first()
+            .map_or(0, |n| n.load(Ordering::Relaxed))
+            .saturating_add(self.logged.get(1).map_or(0, |n| n.load(Ordering::Relaxed)))
+    }
+
     /// Commit timestamp durably covered by `File::Data` checkpoints.
     pub fn checkpoint_durable(&self) -> u64 {
         self.checkpoint_durable.load(Ordering::Acquire)
     }
 
-    /// Exact gap-free durable commit prefix across untouched lanes, recovery, and retried
-    /// checkpoints (`docs/design/engine.md §16.2`).
+    /// Exact gap-free durable commit prefix across untouched lanes, parallel in-flight appends,
+    /// recovery, and retried checkpoints (`docs/design/engine.md §16.2`, `T-T1.3.1`).
     pub fn durable(&self) -> u64 {
         let cp = self.checkpoint_durable.load(Ordering::Acquire);
-        let mut prefix = self.appended.load(Ordering::Acquire);
+        let min_inflight = self.min_in_flight();
+        let mut prefix = self
+            .appended
+            .load(Ordering::Acquire)
+            .min(min_inflight.saturating_sub(1));
         for lane in &self.lanes {
-            let ds = lane.dirty_since_ts.load(Ordering::Acquire);
-            if ds <= prefix {
-                prefix = ds.saturating_sub(1);
+            for stripe in &lane.stripes {
+                let ds = stripe.dirty_since_ts.load(Ordering::Acquire);
+                if ds <= prefix {
+                    prefix = ds.saturating_sub(1);
+                }
             }
         }
         prefix.max(cp)
@@ -2845,6 +3326,8 @@ impl Redo {
         if let Some(adaptive) = self.adaptive.get() {
             adaptive.notify_poisoned();
         }
+        let _g = self.in_flight_wait_lock.lock();
+        self.in_flight_cv.notify_all();
     }
 
     /// Cuts every lane's file of turn `turn` to nothing, with its records not yet flushed: a
@@ -2855,21 +3338,22 @@ impl Redo {
                 "versioned storage: invalid redo turn {turn}"
             )));
         }
+        let other = 1usize.saturating_sub(turn);
         for (i, lane) in self.lanes.iter().enumerate() {
             let mut ends = lane.ends.lock();
-            {
-                let mut p = lane.pending.lock();
-                if let Some(bytes) = p.bytes.get_mut(turn) {
-                    *bytes = Vec::new();
+            for stripe in &lane.stripes {
+                if let Some(unrep) = stripe.unreported_logged.get(turn) {
+                    unrep.store(0, Ordering::Release);
                 }
-                if let Some(n) = p.records.get_mut(turn) {
-                    *n = 0;
-                }
-                if let Some(first) = p.first_ts.get_mut(turn) {
-                    *first = 0;
-                }
-                if let Some(last) = p.last_ts.get_mut(turn) {
-                    *last = 0;
+                if stripe
+                    .has_pending
+                    .get(turn)
+                    .is_some_and(|f| f.swap(false, Ordering::AcqRel))
+                {
+                    let mut p = stripe.pending.lock();
+                    if let Some(tb) = p.turns.get_mut(turn) {
+                        tb.clear_reset();
+                    }
                 }
             }
             let file = File::Redo { lane: i, turn };
@@ -2894,13 +3378,19 @@ impl Redo {
                 *e = 0;
             }
             ends.scratch = Vec::new();
-            {
-                let mut p = lane.pending.lock();
-                let d = lane.durable.load(Ordering::Acquire).max(covered);
-                let next_dirty = earliest_undurable(&mut p, d);
-                lane.dirty_since_ts.store(next_dirty, Ordering::Release);
-                lane.durable.fetch_max(covered, Ordering::AcqRel);
+            let d = lane.durable.load(Ordering::Acquire).max(covered);
+            for stripe in &lane.stripes {
+                let has_other = stripe
+                    .has_pending
+                    .get(other)
+                    .is_some_and(|f| f.load(Ordering::Acquire));
+                if has_other || stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
+                    let mut p = stripe.pending.lock();
+                    let next_dirty = p.earliest_undurable(d);
+                    stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                }
             }
+            lane.durable.fetch_max(d, Ordering::AcqRel);
         }
         if let Some(n) = self.logged.get(turn) {
             n.store(0, Ordering::Release);
@@ -3333,10 +3823,18 @@ mod tests {
         redo.append(LaneId(2), 3, &ops(3)).unwrap();
         assert_eq!(redo.durable(), 1);
 
-        // Hold BOTH `ends` and `pending` locks on ALL clean lanes (1..8) while another thread
-        // syncs ts = 2 on lane 0: any mutex acquisition on lanes 1..8 would deadlock.
+        // Hold BOTH `ends` and every stripe `pending` lock on ALL clean lanes (1..8) while
+        // another thread syncs ts = 2 on lane 0: any mutex acquisition on lanes 1..8 would deadlock.
         let held_locks: Vec<_> = (1..8)
-            .map(|i| (redo.lanes[i].ends.lock(), redo.lanes[i].pending.lock()))
+            .map(|i| {
+                let ends = redo.lanes[i].ends.lock();
+                let stripes: Vec<_> = redo.lanes[i]
+                    .stripes
+                    .iter()
+                    .map(|s| s.pending.lock())
+                    .collect();
+                (ends, stripes)
+            })
             .collect();
         let (tx, rx) = std::sync::mpsc::channel();
         let (disk_t, redo_t) = (disk.clone(), redo.clone());
@@ -3367,13 +3865,20 @@ mod tests {
         assert_eq!(disk.syncs.load(Ordering::Relaxed), 2);
         assert_eq!(redo.durable(), 2);
         // Condition 1 explicit check: lane 0 holds `durable >= 2` even after pushing ts = 4 to
-        // lane 0 (so `last_pushed_ts = 4 > 2`), while `sync(lane 0, 2)` still skips lane 0 without
-        // locking `ends` or `pending`!
+        // lane 0, while `sync(lane 0, 2)` still skips lane 0 without locking `ends` or `pending`!
         redo.append(LaneId(0), 4, &ops(4)).unwrap();
         let _l0_ends = redo.lanes[0].ends.lock();
-        let _l0_pending = redo.lanes[0].pending.lock();
+        let _l0_stripes: Vec<_> = redo.lanes[0]
+            .stripes
+            .iter()
+            .map(|s| s.pending.lock())
+            .collect();
         let _l2_ends = redo.lanes[2].ends.lock();
-        let _l2_pending = redo.lanes[2].pending.lock();
+        let _l2_stripes: Vec<_> = redo.lanes[2]
+            .stripes
+            .iter()
+            .map(|s| s.pending.lock())
+            .collect();
         let (tx3, rx3) = std::sync::mpsc::channel();
         let (disk_t3, redo_t3) = (disk.clone(), redo.clone());
         let handle3 = std::thread::spawn(move || {
@@ -3385,5 +3890,57 @@ mod tests {
             .unwrap();
         handle3.join().unwrap();
         assert_eq!(disk.syncs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn w4_parallel_stripe_flush_preserves_monotonic_ts_across_boundaries() {
+        let disk = Simulated::new(11, 1).unwrap();
+        let redo = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
+        let lane = LaneId(0);
+        // Simulate ts=3 arriving after ts=5 on parallel stripes while ts=2 is still in-flight:
+        // flushing through ts=2 must NOT write ts=5 ahead of ts=3; then once ts=3 and ts=4
+        // complete, the second flush writes [3, 4, 5] in strict ascending order on disk.
+        let s2 = redo.begin_in_flight(Some(0), 2);
+        let s3 = redo.begin_in_flight(Some(1), 3);
+        let encode = |ts: u64| {
+            let mut raw = Vec::new();
+            let o = ops(u8::try_from(ts).unwrap());
+            for op in &o {
+                encode_op_into(&mut raw, op).unwrap();
+            }
+            let frame = PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap()).unwrap();
+            (raw, frame)
+        };
+        let (r1, f1) = encode(1);
+        redo.push_framed_parallel(redo.ready_framed(lane, 1, &f1, &r1).unwrap(), 0)
+            .unwrap();
+        let (r5, f5) = encode(5);
+        redo.push_framed_parallel(redo.ready_framed(lane, 5, &f5, &r5).unwrap(), 0)
+            .unwrap();
+        let (r2, f2) = encode(2);
+        redo.push_framed_parallel(redo.ready_framed(lane, 2, &f2, &r2).unwrap(), 0)
+            .unwrap();
+        redo.end_in_flight(s2, 2);
+        redo.note_published(2);
+        // Flush through ts=2 while ts=3 is still in-flight and ts=5 is already buffered.
+        redo.sync_all(&disk, 2).unwrap();
+        assert_eq!(redo.durable(), 2);
+        assert_eq!(held(&disk, 0, 0), vec![1, 2]);
+
+        let (r4, f4) = encode(4);
+        redo.push_framed_parallel(redo.ready_framed(lane, 4, &f4, &r4).unwrap(), 0)
+            .unwrap();
+        let (r3, f3) = encode(3);
+        redo.push_framed_parallel(redo.ready_framed(lane, 3, &f3, &r3).unwrap(), 0)
+            .unwrap();
+        redo.end_in_flight(s3, 3);
+        redo.note_published(5);
+        redo.sync_all(&disk, 5).unwrap();
+        assert_eq!(redo.durable(), 5);
+
+        assert_eq!(held(&disk, 0, 0), vec![1, 2, 3, 4, 5]);
+        let replay = merge(read(&disk).unwrap(), 1, 0).unwrap();
+        let got_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
+        assert_eq!(got_ts, vec![1, 2, 3, 4, 5]);
     }
 }
