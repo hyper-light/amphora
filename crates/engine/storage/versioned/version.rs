@@ -312,6 +312,11 @@ pub struct Clock {
     /// Earliest `epoch_base` of a sealed or active parallel epoch whose `Op::EpochSeal` has not
     /// yet been emitted into redo (`u64::MAX` when no parallel epoch seal is pending).
     pending_seal_from: CachePadded<AtomicU64>,
+    /// `seal_ts` of the one reserved `Op::EpochSeal` not yet durable (`0` when none): no new seal
+    /// is reserved and `durable_visible` never reaches it until [`Clock::settle_seal`].
+    seal_in_flight: CachePadded<AtomicU64>,
+    /// `from_ts` of the reserved seal; written with `seal_in_flight` under `publish_gate.write()`.
+    seal_in_flight_from: AtomicU64,
     /// True once at least one parallel commit has been stamped in the active parallel epoch and
     /// has not yet been folded into `visible`.
     epoch_dirty: CachePadded<AtomicBool>,
@@ -4252,6 +4257,8 @@ impl Clock {
             par_lane_shift,
             epoch_base: CachePadded(AtomicU64::new(0)),
             pending_seal_from: CachePadded(AtomicU64::new(u64::MAX)),
+            seal_in_flight: CachePadded(AtomicU64::new(0)),
+            seal_in_flight_from: AtomicU64::new(0),
             epoch_dirty: CachePadded(AtomicBool::new(false)),
             parallel_max_ts: CachePadded(AtomicU64::new(0)),
             any_parallel: CachePadded(AtomicBool::new(false)),
@@ -4308,10 +4315,15 @@ impl Clock {
         self.durable_bounded.store(true, Ordering::Release);
     }
 
-    /// Advances the durable published watermark up to `ts` (clamped to `visible`).
+    /// Advances the durable published watermark up to `ts`, clamped to `visible` and below a
+    /// reserved `Op::EpochSeal` that is not yet durable (recovery stops at its gap until then).
     #[inline]
     pub fn advance_durable(&self, ts: Ts) {
-        let clamped = ts.min(self.visible.load(Ordering::Acquire));
+        let mut clamped = ts.min(self.visible.load(Ordering::Acquire));
+        let unsettled = self.seal_in_flight.load(Ordering::Acquire);
+        if unsettled != 0 {
+            clamped = clamped.min(unsettled.saturating_sub(1));
+        }
         if self.durable_visible.load(Ordering::Acquire) < clamped {
             self.durable_visible.fetch_max(clamped, Ordering::Release);
         }
@@ -5020,6 +5032,26 @@ impl Clock {
             || self.pending_seal_from.load(Ordering::Acquire) != u64::MAX
     }
 
+    /// Whether a seal is pending emission or reserved and not yet durable: while true, no commit
+    /// past the parallel epoch may be acknowledged durable without the seal on disk first.
+    #[inline]
+    pub(crate) fn has_unsettled_seal(&self) -> bool {
+        self.has_reserved_seal() || self.has_pending_seal()
+    }
+
+    /// Whether a seal is reserved and not yet durable.
+    #[inline]
+    pub(crate) fn has_reserved_seal(&self) -> bool {
+        self.seal_in_flight.load(Ordering::Acquire) != 0
+    }
+
+    /// Marks the reserved seal `seal_ts` durable, letting `durable_visible` pass it.
+    pub(crate) fn settle_seal(&self, seal_ts: Ts) {
+        let _ =
+            self.seal_in_flight
+                .compare_exchange(seal_ts, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Highest commit timestamp published on the parallel path (valid under
     /// `publish_gate.write()` after sealing).
     #[inline]
@@ -5099,15 +5131,21 @@ impl Clock {
         self.seal_locked(&guard)
     }
 
-    /// Seals any active or pending parallel epoch and reserves one `Op::EpochSeal` timestamp
-    /// `(from_ts, seal_ts)` covering every parallel commit since the last emitted seal.
+    /// The `Op::EpochSeal` `(from_ts, seal_ts)` a durable flush must write next: the one already
+    /// reserved and not yet durable, else a fresh reservation covering every parallel commit since
+    /// the last emitted seal (which stays reserved until [`Clock::settle_seal`]).
     /// Returns `(published_ts, None)` when no parallel epochs occurred since the previous seal.
     pub(crate) fn seal_for_durable_flush(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
-        if !self.has_pending_seal() {
+        if !self.has_unsettled_seal() {
             return Ok((self.visible.load(Ordering::Acquire), None));
         }
         let guard = self.publish_gate.write();
         let last = self.seal_locked(&guard);
+        let reserved = self.seal_in_flight.load(Ordering::Acquire);
+        if reserved != 0 {
+            let reserved_from = self.seal_in_flight_from.load(Ordering::Acquire);
+            return Ok((reserved, Some((reserved_from, reserved))));
+        }
         let from_ts = self.pending_seal_from.load(Ordering::Acquire);
         if from_ts == u64::MAX {
             return Ok((last, None));
@@ -5116,6 +5154,8 @@ impl Clock {
         if seal_ts >= TX || seal_ts >= STATUS_PENDING_BIT {
             return Err(LimboError::IntegerOverflow);
         }
+        self.seal_in_flight_from.store(from_ts, Ordering::Release);
+        self.seal_in_flight.store(seal_ts, Ordering::Release);
         self.visible.store(seal_ts, Ordering::Release);
         self.epoch_base.store(seal_ts, Ordering::Release);
         if seal_ts > self.parallel_max_ts.load(Ordering::Relaxed) {

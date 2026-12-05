@@ -2126,6 +2126,9 @@ struct LaneEnds {
     /// Pool of pre-allocated empty [`StripeTurn`] buffers swapped back into stripes on drain so
     /// parallel stripe appends stay zero-reallocation after warmup.
     reusable_stripes: Vec<StripeTurn>,
+    /// Highest `Op::EpochSeal` timestamp this lane has written: a seal at or below it is already on
+    /// disk, so a second flush carrying the same reservation writes nothing more for it.
+    sealed_through: u64,
 }
 
 /// A 128-byte-aligned redo lane with cache-line-sharded append stripes (preventing false sharing
@@ -2451,6 +2454,7 @@ impl Redo {
                             scratch: Vec::new(),
                             merge_entries: Vec::new(),
                             reusable_stripes: Vec::with_capacity(stripe_count),
+                            sealed_through: 0,
                         }),
                         durable: AtomicU64::new(redo_durable),
                     }
@@ -3188,6 +3192,9 @@ impl Redo {
             }
             let mut ends = lane.ends.lock();
             self.usable()?;
+            if pending_seal.is_some_and(|(_, seal_ts)| seal_ts <= ends.sealed_through) {
+                pending_seal = None;
+            }
             if pending_seal.is_none() && self.is_clean_for(lane, ts) {
                 return Ok(());
             }
@@ -3219,6 +3226,7 @@ impl Redo {
                     if let Some(e) = ends.offsets.get_mut(current_turn) {
                         *e = next_end;
                     }
+                    ends.sealed_through = ends.sealed_through.max(seal_ts);
                     if let Some(logged) = self.logged.get(current_turn) {
                         logged.fetch_add(n, Ordering::AcqRel);
                     }
@@ -3258,7 +3266,14 @@ impl Redo {
                 self.appended.fetch_max(seal_ts, Ordering::AcqRel);
                 seal_ts
             } else {
-                self.appended.fetch_max(ts, Ordering::AcqRel).max(ts)
+                let published = self.appended.fetch_max(ts, Ordering::AcqRel).max(ts);
+                // Lane 0 carries the `Op::EpochSeal` fences, so a plain flush there stops at its
+                // own target: a seal reserved below later commits must reach disk before them.
+                if i == 0 {
+                    ts
+                } else {
+                    published
+                }
             };
             if let Err(e) = self.wait_in_flight_through(batch_ceiling) {
                 drop(ends);
@@ -3319,8 +3334,14 @@ impl Redo {
                             other_has_records = true;
                             ot.first_ts
                         });
-                    let next_dirty = rem_t_first.min(other_first);
-                    stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                    // Records just drained stay un-durable until `write_sync` returns, so a drain
+                    // never raises `dirty_since_ts` past them: `durable()` and `is_clean_for` read
+                    // it, and the post-write pass below lifts it once the bytes are on disk.
+                    if !took {
+                        stripe
+                            .dirty_since_ts
+                            .store(rem_t_first.min(other_first), Ordering::Release);
+                    }
                     took
                 };
                 if taken_any {
@@ -3462,6 +3483,9 @@ impl Redo {
                 }
                 if let Some(e) = ends.offsets.get_mut(t) {
                     *e = next_end;
+                }
+                if let Some((_, seal_ts)) = seal_to_append {
+                    ends.sealed_through = ends.sealed_through.max(seal_ts);
                 }
             }
             if ends.scratch.capacity() > write_len.saturating_mul(4) {
@@ -3755,18 +3779,27 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
         }
     }
     after.sort_unstable_by_key(|&(ts, _)| ts);
-    seals.sort_unstable_by_key(|&(from_ts, seal_ts)| (seal_ts, from_ts));
+    seals.sort_unstable_by_key(|&(from_ts, seal_ts)| (from_ts, seal_ts));
 
     let mut newest = t;
     let mut idx = 0usize;
+    // `newest` only grows, so a seal whose `from_ts` it has reached stays reachable: one cursor
+    // over seals by `from_ts` admits each seal once, and the furthest admitted seal is the bridge.
+    let mut admitted = 0usize;
+    let mut furthest_seal = t;
     loop {
         let mut progressed = false;
-        // 1. Advance across any complete EpochSeal bridging `newest`.
-        for &(from_ts, seal_ts) in &seals {
-            if from_ts <= newest && seal_ts > newest {
-                newest = seal_ts;
-                progressed = true;
+        // 1. Advance across every complete EpochSeal bridging `newest`.
+        while let Some(&(from_ts, seal_ts)) = seals.get(admitted) {
+            if from_ts > newest {
+                break;
             }
+            furthest_seal = furthest_seal.max(seal_ts);
+            admitted = admitted.saturating_add(1);
+        }
+        if furthest_seal > newest {
+            newest = furthest_seal;
+            progressed = true;
         }
         // Check duplicate timestamps within the newly bridged prefix `(prev..=newest]`.
         while let Some(&(ts, _)) = after.get(idx) {
