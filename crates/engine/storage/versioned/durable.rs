@@ -1007,6 +1007,10 @@ struct DurableFlusher {
     error: parking_lot::Mutex<Option<LimboError>>,
     sleeping: AtomicBool,
     sync_waiters: AtomicUsize,
+    /// The newest commit a waiter or a kick asked to make durable. The flusher flushes only to
+    /// meet it: a commit nobody waits on (`PRAGMA synchronous = OFF`, a deferred commit) stays
+    /// buffered until a durable commit or read, a checkpoint or a close needs it (AC-NS.2.1).
+    requested: AtomicU64,
     work: parking_lot::Mutex<FlusherWork>,
     work_cv: parking_lot::Condvar,
     done_cv: parking_lot::Condvar,
@@ -1027,6 +1031,7 @@ impl DurableFlusher {
             error: parking_lot::Mutex::new(None),
             sleeping: AtomicBool::new(false),
             sync_waiters: AtomicUsize::new(0),
+            requested: AtomicU64::new(0),
             work: parking_lot::Mutex::new(FlusherWork::default()),
             work_cv: parking_lot::Condvar::new(),
             done_cv: parking_lot::Condvar::new(),
@@ -1091,6 +1096,14 @@ impl DurableFlusher {
             .any(|s| s.has_waiters.load(Ordering::SeqCst))
     }
 
+    /// Whether a flush would make durable a commit someone asked for: one published past the
+    /// durable watermark, or one a parallel epoch's unsettled seal still holds back.
+    fn owes_flush(&self, db: &Database) -> bool {
+        let durable = db.v.clock.durable_published();
+        self.requested.load(Ordering::SeqCst) > durable
+            && (db.v.clock.has_unsettled_seal() || db.v.clock.published() > durable)
+    }
+
     fn wake_ready(&self, durable_ts: Ts, force_all: bool) -> bool {
         let mut ready: SmallVec<[Waker; 32]> = SmallVec::new();
         for shard in &self.waker_shards {
@@ -1143,6 +1156,7 @@ impl DurableFlusher {
             return Ok(true);
         }
         self.current_error(&db.redo)?;
+        self.requested.fetch_max(ts, Ordering::SeqCst);
         let idx = self.waker_shard_idx(waker);
         if let Some(shard) = self.waker_shards.get(idx) {
             let mut list = shard.wakers.lock();
@@ -1170,6 +1184,7 @@ impl DurableFlusher {
             return Ok(());
         }
         self.current_error(&db.redo)?;
+        self.requested.fetch_max(ts, Ordering::SeqCst);
         self.sync_waiters.fetch_add(1, Ordering::SeqCst);
         struct SyncWaitGuard<'a>(&'a AtomicUsize);
         impl Drop for SyncWaitGuard<'_> {
@@ -1207,9 +1222,8 @@ impl DurableFlusher {
                 break;
             };
             let errored = self.has_error.load(Ordering::Acquire);
-            let target = db.v.clock.published();
-            let durable = db.v.clock.durable_published();
-            if !errored && (db.v.clock.has_unsettled_seal() || target > durable) {
+            if !errored && self.owes_flush(&db) {
+                let target = db.v.clock.published();
                 let t0 = Instant::now();
                 let records_before = db.redo.counters().records;
                 let res = db.flush_durable_through(target);
@@ -1230,7 +1244,7 @@ impl DurableFlusher {
                 drop(db);
                 continue;
             }
-            let _ = self.wake_ready(durable, errored);
+            let _ = self.wake_ready(db.v.clock.durable_published(), errored);
             let should_stop = {
                 let mut work = self.work.lock();
                 if work.stop {
@@ -1239,8 +1253,7 @@ impl DurableFlusher {
                     self.sleeping.store(true, Ordering::SeqCst);
                     atomic::fence(Ordering::SeqCst);
                     let more_work = !self.has_error.load(Ordering::Acquire)
-                        && (db.v.clock.has_unsettled_seal()
-                            || db.v.clock.published() > db.v.clock.durable_published()
+                        && (self.owes_flush(&db)
                             || self.any_wakers_pending()
                             || self.sync_waiters.load(Ordering::SeqCst) > 0);
                     if more_work {
@@ -3032,11 +3045,15 @@ impl Database {
         self.durable_flusher().wait_blocking(self, ts)
     }
 
-    /// Lazily starts (if not yet started) and wakes the built-in event-driven group-commit
-    /// `F_FULLFSYNC` flusher if it is currently sleeping.
+    /// Lazily starts (if not yet started) the built-in event-driven group-commit `F_FULLFSYNC`
+    /// flusher, asks it to make every commit made so far durable, and wakes it if it sleeps.
     #[inline]
     pub fn kick_durable_flusher(self: &Arc<Self>) {
-        self.durable_flusher().kick_if_sleeping();
+        let flusher = self.durable_flusher();
+        flusher
+            .requested
+            .fetch_max(self.v.clock.newest_committed(), Ordering::SeqCst);
+        flusher.kick_if_sleeping();
     }
 
     /// The built-in group-commit flusher's counters; all zero before it starts.
@@ -7472,6 +7489,68 @@ mod tests {
                 "after concurrent workload finishes, lone rollback must still rewind cleanly"
             );
         }
+    }
+
+    /// AC-NS.2.1, T-T1.3.1: keep the group-commit flusher looping for a durable waiter it has
+    /// already served (the waiter still counted, as one waking from its wait is) while ten
+    /// commits that asked for no durability (`PRAGMA synchronous = OFF`) publish, then let the
+    /// waiter go. Expect the flusher to park without flushing them, and to flush them once a
+    /// waiter asks for the newest of them.
+    #[test]
+    fn flusher_looping_for_a_served_waiter_leaves_unrequested_commits_buffered() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let cmp = || -> Comparator { Box::new(|a: &[u8], b: &[u8]| a.cmp(b)) };
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        db.put(&mut d, &mut t, 0, b"served", b"v").unwrap();
+        let (served, _, _) = db
+            .commit_opt_with_routed_returning_scratch(
+                t,
+                &mut d,
+                CommitDurability::GroupFlusher,
+                None::<fn() -> Result<()>>,
+            )
+            .unwrap();
+        db.wait_durable(served).unwrap();
+        let flusher = Arc::clone(db.durable_flusher.get().unwrap());
+
+        flusher.sync_waiters.fetch_add(1, Ordering::SeqCst);
+        flusher.kick_if_sleeping();
+        let stats_before = db.durable_flusher_stats();
+        let log_before = db.log_counters();
+        let lane = db.lane();
+        let mut newest_off = served;
+        for k in 0..10u8 {
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, &[b'o', k], b"off").unwrap();
+            newest_off = db.commit(t, &mut d, lane, false).unwrap();
+        }
+        flusher.sync_waiters.fetch_sub(1, Ordering::SeqCst);
+        loop {
+            let parked = flusher.work.lock();
+            if flusher.sleeping.load(Ordering::SeqCst) {
+                break;
+            }
+            drop(parked);
+            std::thread::yield_now();
+        }
+
+        assert_eq!(
+            db.durable_flusher_stats(),
+            stats_before,
+            "the flusher flushed commits nobody asked to make durable"
+        );
+        assert_eq!(db.log_counters(), log_before, "the redo log was flushed");
+        assert!(db.v.clock.durable_published() < newest_off);
+
+        db.wait_durable(newest_off).unwrap();
+        assert_eq!(
+            db.durable_flusher_stats().flushes,
+            stats_before.flushes + 1,
+            "a waiter for the newest OFF commit took one flush"
+        );
+        assert!(db.v.clock.durable_published() >= newest_off);
     }
 }
 

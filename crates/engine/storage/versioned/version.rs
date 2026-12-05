@@ -5789,6 +5789,19 @@ impl Clock {
                 .compare_exchange(seal_ts, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// The newest timestamp a commit holds: `visible`, or past it a commit of the parallel epoch
+    /// not yet sealed into it. Reads the lanes before `visible`, so it misses a commit only while
+    /// a seal is folding that commit into `visible`.
+    pub(crate) fn newest_committed(&self) -> Ts {
+        let unsealed = self
+            .par_lanes
+            .iter()
+            .map(|lane| lane.max_ts.load(Ordering::Acquire))
+            .max()
+            .unwrap_or(0);
+        unsealed.max(self.visible.load(Ordering::Acquire))
+    }
+
     /// Highest commit timestamp published on the parallel path (valid under
     /// `publish_gate.write()` after sealing).
     #[inline]
