@@ -1,7 +1,8 @@
 //! Utility statements as the engine runs them: CREATE TABLE of plain columns (`transformCreateStmt`,
 //! REL_19_0 src/backend/parser/parse_utilcmd.c; `DefineRelation`, src/backend/commands/tablecmds.c),
-//! ALTER TABLE ADD PRIMARY KEY (`transformIndexConstraint`, parse_utilcmd.c), DROP TABLE IF EXISTS
-//! (`RemoveRelations`, tablecmds.c), TRUNCATE (`ExecuteTruncate`, tablecmds.c) and VACUUM (`ExecVacuum`,
+//! ALTER TABLE ADD PRIMARY KEY (`transformIndexConstraint`, parse_utilcmd.c), ALTER TABLE ADD FOREIGN
+//! KEY's checks (`ATAddForeignKeyConstraint`, tablecmds.c), DROP TABLE IF EXISTS (`RemoveRelations`,
+//! tablecmds.c), TRUNCATE (`ExecuteTruncate`, tablecmds.c) and VACUUM (`ExecVacuum`,
 //! src/backend/commands/vacuum.c). Every other clause of them refuses `0A000`.
 
 use amphora_pg_catalog::data::type_oid;
@@ -12,10 +13,11 @@ use crate::lower::quoted;
 use crate::reloptions;
 use crate::{Error, Session, sqlstate};
 
-/// parsenodes.h's CONSTR_NOTNULL and CONSTR_PRIMARY, AT_AddConstraint and OBJECT_TABLE, as the grammar
-/// numbers them.
+/// parsenodes.h's CONSTR_NOTNULL, CONSTR_PRIMARY and CONSTR_FOREIGN, AT_AddConstraint and
+/// OBJECT_TABLE, as the grammar numbers them.
 const NOT_NULL: i32 = 1;
 const PRIMARY: i32 = 6;
+const FOREIGN: i32 = 9;
 const ADD_CONSTRAINT: i32 = 16;
 const TABLE: i32 = 42;
 
@@ -76,7 +78,7 @@ pub fn utility(
             cmds,
             objtype: TABLE,
             missing_ok: false,
-        } => add_primary_key(tree, *relation, cmds, session).map(Some),
+        } => add_constraint(tree, *relation, cmds, session).map(Some),
         Node::DropStmt {
             objects,
             remove_type: TABLE,
@@ -269,7 +271,8 @@ fn type_text(tree: &Tree, id: NodeId) -> Result<String, Error> {
     }
 }
 
-fn add_primary_key(
+/// `ALTER TABLE <table> ADD [CONSTRAINT <name>] PRIMARY KEY | FOREIGN KEY ...`, one command of it.
+fn add_constraint(
     tree: &Tree,
     relation: Option<NodeId>,
     cmds: &[NodeId],
@@ -294,27 +297,50 @@ fn add_primary_key(
     let Node::Constraint(constraint) = tree.get(*def)? else {
         return Err(Error::unsupported("this ALTER TABLE"));
     };
+    let table = table_name(tree, relation)?;
+    // RangeVarGetRelidExtended (src/backend/catalog/namespace.c), and RangeVarCallbackForAlterRelation
+    // for a system catalog (tablecmds.c), refuse with no position.
+    let oid = user_table(session, None, table)?.ok_or_else(|| undefined_relation(table))?;
+    match constraint.contype {
+        PRIMARY => add_primary_key(tree, table, oid, constraint, session),
+        FOREIGN => add_foreign_key(tree, oid, constraint, session),
+        _ => Err(Error::unsupported("this constraint").at(constraint.location)),
+    }
+}
+
+fn add_primary_key(
+    tree: &Tree,
+    table: &str,
+    oid: u32,
+    constraint: &Constraint,
+    session: &Session<'_>,
+) -> Result<Utility, Error> {
     let plain = Constraint {
         contype: PRIMARY,
+        conname: constraint.conname.clone(),
         keys: constraint.keys.clone(),
         location: constraint.location,
         ..Constraint::default()
     };
-    if plain != **constraint {
+    if plain != *constraint {
         return Err(Error::unsupported("this constraint").at(constraint.location));
     }
-    let table = table_name(tree, relation)?;
-    let found = session
-        .path
-        .resolve(Kind::Relation, |ns| session.relations.relation(ns, table));
-    // RangeVarGetRelidExtended refuses with no position (src/backend/catalog/namespace.c).
-    let Some(oid) = found else {
-        return Err(Error::new(
-            sqlstate::UNDEFINED_TABLE,
-            format!("relation \"{table}\" does not exist"),
-        ));
-    };
-    // The parser's ported rules read one column of a key.
+    // ChooseIndexName: `<table>_pkey`, which 19 shortens or numbers where it doesn't fit or is taken.
+    // A named key's index takes the key's name (index_create); the engine knows a table's key by
+    // its index's name, so a key is named the default or not at all.
+    let index = format!("{table}_pkey");
+    if constraint
+        .conname
+        .as_ref()
+        .is_some_and(|name| *name != index)
+    {
+        return Err(
+            Error::unsupported("a primary key named other than its table's \"_pkey\"")
+                .at(constraint.location),
+        );
+    }
+    // The engine reads a table's key back as its index's one column (crates/amphora/src/postgres/
+    // execute.rs `primary_key`).
     let [key] = constraint.keys.as_slice() else {
         return Err(Error::unsupported("a primary key of several columns"));
     };
@@ -334,8 +360,6 @@ fn add_primary_key(
             "a primary key on a column without NOT NULL",
         ));
     }
-    // ChooseIndexName: `<table>_pkey`, which 19 shortens or numbers where it doesn't fit or is taken.
-    let index = format!("{table}_pkey");
     if index.len() > NAME_MAX {
         return Err(Error::unsupported("a primary key's name this long"));
     }
@@ -358,8 +382,127 @@ fn add_primary_key(
     ))
 }
 
+/// `ATAddForeignKeyConstraint`'s checks (REL_19_0 src/backend/commands/tablecmds.c) that need
+/// neither an operator family nor the constraint catalog, in its order: the referenced table (42P01;
+/// 42501 for a system catalog), the referencing columns (`transformColumnNameList`, 42703), ON DELETE
+/// SET's columns, every one the table's (42703) and then each one of the key's
+/// (`validateFkOnDeleteSetColumns`, 42P10), the referenced columns (42703) or else the referenced
+/// table's primary key (`transformFkeyGetPrimaryKey`, 42704), a unique key of exactly the referenced
+/// columns (`transformFkeyCheckAttrs`, 42830; the only unique key a table here has is its primary
+/// key), and as many referencing as referenced columns (42830). A key with PERIOD is refused 0A000
+/// once its tables are found: a period is a column of a range type, which no table here has. A
+/// foreign key that passes them all is refused 0A000: the engine neither keeps one in a table's
+/// schema nor enforces one on a PostgreSQL session's writes, and a key accepted but not enforced
+/// would let violating rows in unseen. 19's checks of the key's name against the table's constraints
+/// (42710, made before all of these) and of its columns' types against their operator families
+/// (42804, after) come with enforcement; until then a key only they would refuse is refused 0A000.
+fn add_foreign_key(
+    tree: &Tree,
+    oid: u32,
+    constraint: &Constraint,
+    session: &Session<'_>,
+) -> Result<Utility, Error> {
+    let referenced = table_name(tree, constraint.pktable)?;
+    let parent =
+        user_table(session, None, referenced)?.ok_or_else(|| undefined_relation(referenced))?;
+    if constraint.fk_with_period || constraint.pk_with_period {
+        return Err(Error::unsupported("a foreign key with PERIOD").at(constraint.location));
+    }
+    let columns = session.relations.columns(oid);
+    let referencing = attnums(&names(tree, &constraint.fk_attrs)?, &columns)?;
+    let set = names(tree, &constraint.fk_del_set_cols)?;
+    let set_attnums = attnums(&set, &columns)?;
+    if let Some((name, _)) = set
+        .iter()
+        .zip(&set_attnums)
+        .find(|(_, attnum)| !referencing.contains(attnum))
+    {
+        return Err(Error::new(
+            sqlstate::INVALID_COLUMN_REFERENCE,
+            format!(
+                "column \"{name}\" referenced in ON DELETE SET action must be part of foreign key"
+            ),
+        ));
+    }
+    let key = session.relations.primary_key(parent);
+    let referenced_keys = if constraint.pk_attrs.is_empty() {
+        if key.is_empty() {
+            return Err(Error::new(
+                sqlstate::UNDEFINED_OBJECT,
+                format!("there is no primary key for referenced table \"{referenced}\""),
+            ));
+        }
+        key
+    } else {
+        let named = attnums(
+            &names(tree, &constraint.pk_attrs)?,
+            &session.relations.columns(parent),
+        )?;
+        let mut sorted = named.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.len() != named.len() {
+            return Err(Error::new(
+                sqlstate::INVALID_FOREIGN_KEY,
+                "foreign key referenced-columns list must not contain duplicates".to_owned(),
+            ));
+        }
+        let mut unique = key;
+        unique.sort_unstable();
+        if sorted != unique {
+            return Err(Error::new(
+                sqlstate::INVALID_FOREIGN_KEY,
+                format!(
+                    "there is no unique constraint matching given keys for referenced table \"{referenced}\""
+                ),
+            ));
+        }
+        named
+    };
+    if referencing.len() != referenced_keys.len() {
+        return Err(Error::new(
+            sqlstate::INVALID_FOREIGN_KEY,
+            "number of referencing and referenced columns for foreign key disagree".to_owned(),
+        ));
+    }
+    Err(Error::unsupported("ALTER TABLE ADD FOREIGN KEY").at(constraint.location))
+}
+
+/// The column names a foreign key's list gives.
+fn names<'a>(tree: &'a Tree, ids: &[NodeId]) -> Result<Vec<&'a str>, Error> {
+    ids.iter()
+        .map(|id| match tree.get(*id)? {
+            Node::String(name) => Ok(name.as_str()),
+            _ => Err(Error::unsupported("this foreign key's column")),
+        })
+        .collect()
+}
+
+/// `transformColumnNameList` for a foreign key: each named column's `attnum`, refused 42703 at the
+/// first a table doesn't have.
+fn attnums(names: &[&str], columns: &[crate::Column]) -> Result<Vec<usize>, Error> {
+    names
+        .iter()
+        .map(|name| {
+            columns
+                .iter()
+                .position(|c| c.name == *name)
+                .and_then(|at| at.checked_add(1))
+                .ok_or_else(|| {
+                    Error::new(
+                        sqlstate::UNDEFINED_COLUMN,
+                        format!(
+                            "column \"{name}\" referenced in foreign key constraint does not exist"
+                        ),
+                    )
+                })
+        })
+        .collect()
+}
+
 /// A relation a statement names: the OID it resolves to, none where there is none. A catalog's refuses as 19's
-/// (`RangeVarCallbackForTruncate`, tablecmds.c; `CheckDropPermissions`).
+/// (`RangeVarCallbackForTruncate`, `RangeVarCallbackForAlterRelation` and `ATAddForeignKeyConstraint`'s
+/// check of the table a key references, tablecmds.c; `CheckDropPermissions`).
 pub(crate) fn user_table(
     session: &Session<'_>,
     schema: Option<&str>,
@@ -510,7 +653,7 @@ fn vacuum(
 mod tests {
     use super::*;
     use crate::{Column, Relations};
-    use amphora_pg_catalog::SearchPath;
+    use amphora_pg_catalog::{PG_CATALOG_NAMESPACE, SearchPath};
     use amphora_pg_parser::gram;
 
     struct Public;
@@ -518,6 +661,7 @@ mod tests {
     impl Relations for Public {
         fn namespace(&self, name: &str) -> Option<u32> {
             match name {
+                "pg_catalog" => Some(PG_CATALOG_NAMESPACE),
                 "public" => Some(2200),
                 _ => None,
             }
@@ -525,21 +669,37 @@ mod tests {
 
         fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
             match (namespace, name) {
+                (PG_CATALOG_NAMESPACE, "pg_class") => Some(1259),
                 (2200, "t") => Some(16384),
+                (2200, "p") => Some(16385),
                 _ => None,
             }
         }
 
         fn name(&self, oid: u32) -> Option<(u32, String)> {
-            (oid == 16384).then(|| (2200, "t".to_owned()))
+            match oid {
+                1259 => Some((PG_CATALOG_NAMESPACE, "pg_class".to_owned())),
+                16384 => Some((2200, "t".to_owned())),
+                16385 => Some((2200, "p".to_owned())),
+                _ => None,
+            }
         }
 
         fn namespace_name(&self, oid: u32) -> Option<String> {
-            (oid == 2200).then(|| "public".to_owned())
+            match oid {
+                PG_CATALOG_NAMESPACE => Some("pg_catalog".to_owned()),
+                2200 => Some("public".to_owned()),
+                _ => None,
+            }
         }
 
-        fn columns(&self, _oid: u32) -> Vec<Column> {
-            [("aid", true), ("bid", false)]
+        fn columns(&self, oid: u32) -> Vec<Column> {
+            let columns = match oid {
+                1259 => [("oid", true), ("relname", true)],
+                16385 => [("pid", true), ("other", false)],
+                _ => [("aid", true), ("bid", false)],
+            };
+            columns
                 .map(|(name, not_null)| Column {
                     name: name.to_owned(),
                     type_oid: type_oid::INT4,
@@ -547,6 +707,14 @@ mod tests {
                     not_null,
                 })
                 .to_vec()
+        }
+
+        /// `p`'s key is `pid`, and `pg_class`'s its `oid` (`pg_class_oid_index`); `t` has none.
+        fn primary_key(&self, relation: u32) -> Vec<usize> {
+            match relation {
+                1259 | 16385 => vec![1],
+                _ => Vec::new(),
+            }
         }
     }
 
@@ -628,6 +796,212 @@ mod tests {
         ] {
             let refused = lowered(sql).map_err(|e| e.sqlstate);
             assert_eq!(refused, Err(sqlstate), "{sql}");
+        }
+    }
+
+    /// T-PG.9.3: a primary key named as 19 names it by default lowers as the unnamed one does, and
+    /// one named otherwise, or DEFERRABLE, refuses 0A000 after its table is found.
+    #[test]
+    fn t_pg_9_3_named_primary_keys() {
+        assert_eq!(
+            lowered("alter table t add constraint t_pkey primary key (aid)").unwrap(),
+            lowered("alter table t add primary key (aid)").unwrap(),
+        );
+        for (sql, sqlstate) in [
+            (
+                "alter table t add constraint other primary key (aid)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "alter table t add primary key (aid) deferrable",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "alter table u add constraint k primary key (aid) deferrable",
+                sqlstate::UNDEFINED_TABLE,
+            ),
+        ] {
+            let refused = lowered(sql).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate), "{sql}");
+        }
+    }
+
+    /// T-PG.9.3: ALTER TABLE ADD FOREIGN KEY refuses a statement that fails one of
+    /// ATAddForeignKeyConstraint's checks `add_foreign_key` makes (the tables, the referencing and
+    /// referenced columns, the referenced key, the column counts) with the SQLSTATE a 19.0 server
+    /// answered, in 19's order; one that passes them is refused 0A000, never taken without the engine
+    /// enforcing it, as is one 19 would refuse only at a check that comes with enforcement (a
+    /// constraint name's 42710, an operator family's 42804).
+    #[test]
+    fn t_pg_9_3_foreign_keys_are_checked_as_19_checks_them() {
+        for (sql, sqlstate) in [
+            (
+                "alter table u add constraint k foreign key (bid) references p",
+                sqlstate::UNDEFINED_TABLE,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references nosuch",
+                sqlstate::UNDEFINED_TABLE,
+            ),
+            (
+                "alter table t add constraint k foreign key (nope) references p",
+                sqlstate::UNDEFINED_COLUMN,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p (nope)",
+                sqlstate::UNDEFINED_COLUMN,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references t",
+                sqlstate::UNDEFINED_OBJECT,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p (other)",
+                sqlstate::INVALID_FOREIGN_KEY,
+            ),
+            (
+                "alter table t add constraint k foreign key (aid, bid) references p (pid, pid)",
+                sqlstate::INVALID_FOREIGN_KEY,
+            ),
+            (
+                "alter table t add constraint k foreign key (aid, bid) references p",
+                sqlstate::INVALID_FOREIGN_KEY,
+            ),
+            (
+                "alter table t add constraint t_bid_fkey foreign key (bid) references p",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p (pid)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "alter table t add foreign key (bid) references p on delete cascade",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+        ] {
+            let refused = lowered(sql).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate), "{sql}");
+        }
+    }
+
+    /// T-PG.9.3: a system catalog, as the table altered (`RangeVarCallbackForAlterRelation`) or the
+    /// table a foreign key references (`ATAddForeignKeyConstraint`), refuses 42501 before any of its
+    /// columns or keys is looked at, the table altered first; each SQLSTATE a 19.0 server's.
+    #[test]
+    fn t_pg_9_3_system_catalogs_are_refused_before_their_columns() {
+        for (sql, sqlstate) in [
+            (
+                "alter table pg_class add primary key (oid)",
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+            ),
+            (
+                "alter table pg_class add primary key (nope)",
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+            ),
+            (
+                "alter table pg_class add constraint k foreign key (nope) references p",
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+            ),
+            (
+                "alter table pg_class add constraint k foreign key (bid) references nosuch",
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+            ),
+            (
+                "alter table nosuch add constraint k foreign key (bid) references pg_class",
+                sqlstate::UNDEFINED_TABLE,
+            ),
+            (
+                "alter table t add constraint k foreign key (nope) references pg_class",
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references pg_class (relname)",
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references pg_class",
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references pg_class on delete set null (nope)",
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+            ),
+        ] {
+            let refused = lowered(sql).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate), "{sql}");
+        }
+    }
+
+    /// T-PG.9.3: ON DELETE SET NULL and SET DEFAULT's columns are checked where 19 checks them, after
+    /// the referencing columns and before the referenced key: every one the table's (42703), then
+    /// each one of the foreign key's (`validateFkOnDeleteSetColumns`, 42P10); each SQLSTATE a 19.0
+    /// server's.
+    #[test]
+    fn t_pg_9_3_on_delete_set_columns_are_checked_as_19_checks_them() {
+        for (sql, sqlstate) in [
+            (
+                "alter table t add constraint k foreign key (bid) references p on delete set null (nope)",
+                sqlstate::UNDEFINED_COLUMN,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p on delete set null (aid)",
+                sqlstate::INVALID_COLUMN_REFERENCE,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p on delete set default (aid)",
+                sqlstate::INVALID_COLUMN_REFERENCE,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p on delete set null (aid, nope)",
+                sqlstate::UNDEFINED_COLUMN,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references t on delete set null (nope)",
+                sqlstate::UNDEFINED_COLUMN,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references t on delete set null (aid)",
+                sqlstate::INVALID_COLUMN_REFERENCE,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p (nope) on delete set null (aid)",
+                sqlstate::INVALID_COLUMN_REFERENCE,
+            ),
+            (
+                "alter table t add constraint k foreign key (aid, bid) references p on delete set null (nope)",
+                sqlstate::UNDEFINED_COLUMN,
+            ),
+            (
+                "alter table t add constraint k foreign key (aid, bid) references p on delete set null (aid)",
+                sqlstate::INVALID_FOREIGN_KEY,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p on delete set null (bid)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p on delete set null (bid, bid)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+        ] {
+            let refused = lowered(sql).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate), "{sql}");
+        }
+    }
+
+    /// T-PG.9.3: what isn't built is refused 0A000 whole, before any of it lowers: an ALTER TABLE of
+    /// several commands (19 runs the first; it refuses the second 42P16, for its second key) and a
+    /// foreign key with PERIOD (19 refuses this one 42830, its two columns against `p`'s one).
+    #[test]
+    fn t_pg_9_3_several_commands_and_period_keys_are_refused_0a000() {
+        for sql in [
+            "alter table t add primary key (aid), add foreign key (bid) references p",
+            "alter table t add primary key (aid), add primary key (bid)",
+            "alter table t add foreign key (aid, period bid) references p",
+        ] {
+            let refused = lowered(sql).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED), "{sql}");
         }
     }
 }
