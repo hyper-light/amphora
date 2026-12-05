@@ -5093,8 +5093,11 @@ impl Clock {
         })?;
         let base = self.epoch_base.load(Ordering::Acquire);
         let seq = lane.local_seq.fetch_add(1, Ordering::Relaxed);
-        let shifted = seq
-            .checked_shl(self.par_lane_shift)
+        // `checked_shl` only refuses shifts of 64 or more; a sequence whose high bits the shift
+        // would drop is refused too.
+        let shifted = (seq.leading_zeros() >= self.par_lane_shift)
+            .then(|| seq.checked_shl(self.par_lane_shift))
+            .flatten()
             .ok_or(LimboError::IntegerOverflow)?;
         let lane_u64 = u64::try_from(lane_idx).map_err(|_| LimboError::IntegerOverflow)?;
         let ts = base

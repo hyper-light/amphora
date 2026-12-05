@@ -969,7 +969,7 @@ struct DurableFlusher {
     flushes: AtomicU64,
     flush_us: AtomicU64,
     has_error: AtomicBool,
-    error: parking_lot::Mutex<Option<String>>,
+    error: parking_lot::Mutex<Option<LimboError>>,
     sleeping: AtomicBool,
     sync_waiters: AtomicUsize,
     work: parking_lot::Mutex<FlusherWork>,
@@ -998,13 +998,20 @@ impl DurableFlusher {
         });
         let worker_flusher = Arc::clone(&flusher);
         let weak_db = Arc::downgrade(db);
-        if let Ok(handle) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("amphora-vflush".into())
             .spawn(move || {
                 worker_flusher.run_loop(&weak_db);
-            })
-        {
-            *flusher.handle.lock() = Some(handle);
+            }) {
+            Ok(handle) => *flusher.handle.lock() = Some(handle),
+            // With no flusher thread nothing would ever wake a waiter: every wait is refused with
+            // the spawn failure instead.
+            Err(error) => {
+                flusher.record_error(&LimboError::from(crate::error::CompletionError::IOError(
+                    error.kind(),
+                    "versioned storage: starting the durable flusher thread",
+                )))
+            }
         }
         flusher
     }
@@ -1026,7 +1033,7 @@ impl DurableFlusher {
         {
             let mut slot = self.error.lock();
             if slot.is_none() {
-                *slot = Some(err.to_string());
+                *slot = Some(err.clone());
             }
         }
         self.has_error.store(true, Ordering::Release);
@@ -1037,12 +1044,9 @@ impl DurableFlusher {
             return Ok(());
         }
         redo.usable()?;
-        let msg = self
-            .error
-            .lock()
-            .clone()
-            .unwrap_or_else(|| "versioned storage: durable flush failed".to_owned());
-        Err(LimboError::InternalError(msg))
+        Err(self.error.lock().clone().unwrap_or_else(|| {
+            LimboError::InternalError("versioned storage: durable flush failed".to_owned())
+        }))
     }
 
     fn any_wakers_pending(&self) -> bool {
