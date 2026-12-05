@@ -916,18 +916,40 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                         "TLS upgrade requested on an already-encrypted stream".to_owned(),
                     );
                 };
-                if !direct && !out.is_empty() {
-                    if let Err(error) = plain.write_all(&out).await {
-                        return Ended::Socket(error);
-                    }
-                    out.clear();
-                }
                 input.drain(..start.min(input.len()));
                 start = 0;
-                // Bytes read past an `SSLRequest` came before the handshake, unencrypted, and
-                // may be a man-in-the-middle's: PostgreSQL ends the connection
-                // (`src/backend/tcop/backend_startup.c`, `ProcessSSLStartup`).
-                let unencrypted = !direct && !input.is_empty();
+                if !direct {
+                    // Bytes sent with an `SSLRequest` came before the handshake, unencrypted, and
+                    // may be a man-in-the-middle's: PostgreSQL ends the connection FATAL 08P01
+                    // (`src/backend/tcop/backend_startup.c`, `ProcessStartupPacket`). They are
+                    // refused before the answer, so nothing is ever handshaken over them.
+                    match sent_with_ssl_request(&plain, &input) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            out.clear();
+                            let error = PgError::fatal(
+                                SqlState::PROTOCOL_VIOLATION,
+                                "received unencrypted data after SSL request",
+                            )
+                            .with_detail(
+                                "This could be either a client-software bug or evidence of an \
+                                 attempted man-in-the-middle attack.",
+                            );
+                            if let Err(unwritable) = wire::error_response(&mut out, &error) {
+                                return Ended::Unwritable(unwritable);
+                            }
+                            let _ = plain.write_all(&out).await;
+                            return Ended::Logged(error);
+                        }
+                        Err(error) => return Ended::Socket(error),
+                    }
+                    if !out.is_empty() {
+                        if let Err(error) = plain.write_all(&out).await {
+                            return Ended::Socket(error);
+                        }
+                        out.clear();
+                    }
+                }
                 let initial = if direct {
                     std::mem::take(&mut input)
                 } else {
@@ -939,22 +961,6 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 )
                 .await
                 {
-                    Some(Ok((mut tls_stream, _))) if unencrypted => {
-                        let error = PgError::fatal(
-                            SqlState::PROTOCOL_VIOLATION,
-                            "received unencrypted data after SSL request",
-                        )
-                        .with_detail(
-                            "This could be either a client-software bug or evidence of an \
-                             attempted man-in-the-middle attack.",
-                        );
-                        if let Err(unwritable) = wire::error_response(&mut out, &error) {
-                            return Ended::Unwritable(unwritable);
-                        }
-                        let _ = tls_stream.write_all(&out).await;
-                        let _ = tls_stream.shutdown().await;
-                        return Ended::Logged(error);
-                    }
                     Some(Ok((tls_stream, trailing))) => {
                         input.extend_from_slice(&trailing);
                         transport = Some(PgTransport::Tls(Box::new(tls_stream)));
@@ -992,6 +998,17 @@ enum Drive {
     Step,
     ResumeWait,
     FinishCommit,
+}
+
+/// Whether the client sent bytes along with its `SSLRequest`: read ahead into `input`, or already
+/// waiting in the socket. A client sends nothing more until it reads the request's answer, so a
+/// byte there now came with the request.
+fn sent_with_ssl_request(plain: &TcpStream, input: &[u8]) -> Result<bool, hyper_rt::RtError> {
+    if !input.is_empty() {
+        return Ok(true);
+    }
+    let mut probe = [0u8; 1];
+    Ok(matches!(plain.try_read(&mut probe)?, Some(read) if read > 0))
 }
 
 /// Waits until the off-thread commit that returned [`Next::WaitCommit`] finishes. Never arms

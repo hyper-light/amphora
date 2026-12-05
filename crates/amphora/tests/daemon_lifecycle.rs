@@ -1246,6 +1246,47 @@ fn s11_2_2_live_pg_and_peer_tls_cert_rotation() {
     daemon.shutdown().unwrap();
 }
 
+/// Requirement citations: `AC-PG.1.4`, `T-PG.1.4`. PostgreSQL 19 `ProcessStartupPacket`
+/// (`src/backend/tcop/backend_startup.c`): bytes a client sends together with its `SSLRequest`
+/// precede the handshake unencrypted, so the connection ends FATAL 08P01 and they are never read
+/// as protocol; a client that waits for the answer still upgrades and logs in.
+#[test]
+fn pg_plaintext_pipelined_after_ssl_request_is_refused_08p01() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new();
+    let (tls, _) = ca.issue(dir.path(), "server");
+    let mut spec = base_spec(dir.path());
+    spec.tls = Some(tls);
+    let daemon = Daemon::start(spec).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+
+    let mut tcp = StdTcpStream::connect_timeout(&pg_addr, Duration::from_secs(5)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut sent = 8u32.to_be_bytes().to_vec();
+    sent.extend_from_slice(&80_877_103u32.to_be_bytes());
+    sent.extend_from_slice(&pg_startup_packet(PG_USER));
+    tcp.write_all(&sent).unwrap();
+    let mut answered = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tcp.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => answered.extend_from_slice(&chunk[..n]),
+        }
+    }
+    assert_eq!(answered.first(), Some(&b'E'), "answer: {answered:?}");
+    let len = usize::try_from(u32::from_be_bytes(answered[1..5].try_into().unwrap())).unwrap();
+    assert_eq!(answered.len(), len + 1, "nothing follows the refusal");
+    let fields = pg_error_fields(&answered[5..]);
+    assert!(fields.contains(&(b'S', "FATAL".to_owned())), "{fields:?}");
+    assert!(fields.contains(&(b'C', "08P01".to_owned())), "{fields:?}");
+
+    let mut waited = PgClient::connect_ssl_request(pg_addr, &ca.ca_pem);
+    waited.log_in();
+    drop(waited);
+    daemon.shutdown().unwrap();
+}
+
 // =============================================================================
 // S11.2.3 — Graceful Stop, Drain, /readyz 503, Leadership Transfer & Crash Drill
 // =============================================================================
