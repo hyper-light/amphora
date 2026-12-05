@@ -20,6 +20,23 @@ pub(super) const VERSION: u8 = 0xA0;
 pub(super) const EXTENSIONS: u8 = 0xA3;
 /// GeneralName `uniformResourceIdentifier [6] IMPLICIT IA5String` (RFC 5280 §4.2.1.6).
 pub(super) const URI_NAME: u8 = 0x86;
+/// Every GeneralName's tag (RFC 5280 §4.2.1.6): otherName `[0]`, rfc822Name `[1]`, dNSName `[2]`,
+/// x400Address `[3]`, directoryName `[4]`, ediPartyName `[5]`, uniformResourceIdentifier `[6]`,
+/// iPAddress `[7]`, registeredID `[8]`.
+const GENERAL_NAME_TAGS: [u8; 9] = [0xA0, 0x81, 0x82, 0xA3, 0xA4, 0xA5, URI_NAME, 0x87, 0x88];
+const OBJECT_IDENTIFIER: u8 = 0x06;
+/// TBSCertificate's `issuerUniqueID [1] IMPLICIT` and `subjectUniqueID [2] IMPLICIT`.
+const ISSUER_UNIQUE_ID: u8 = 0x81;
+const SUBJECT_UNIQUE_ID: u8 = 0x82;
+/// The fields a TBSCertificate may carry after its subjectPublicKeyInfo, each at most once and in
+/// this order (RFC 5280 §4.1).
+const TBS_TAIL: [u8; 3] = [ISSUER_UNIQUE_ID, SUBJECT_UNIQUE_ID, EXTENSIONS];
+/// X.690 §8.1.2.4: a tag octet whose number bits are all set announces the high-tag-number form.
+const HIGH_TAG_NUMBER: u8 = 0x1F;
+/// DER's only encoding of BOOLEAN TRUE (X.690 §11.1); FALSE, the `critical` DEFAULT, is omitted.
+const DER_TRUE: &[u8] = &[0xFF];
+/// RFC 5280 §4.1.2.5: validity dates through 2049 are UTCTime, so a GeneralizedTime starts here.
+const FIRST_GENERALIZED_YEAR: u64 = 2_050;
 
 /// id-ce-subjectAltName (2.5.29.17), as its DER OBJECT IDENTIFIER.
 pub(super) const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
@@ -29,21 +46,22 @@ pub(super) const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
 const MAX_LENGTH_OCTETS: usize = 3;
 
 /// Appends one TLV: `tag`, the definite length of `contents` (minimal, X.690 §10.1), `contents`.
+/// A length beyond three octets is refused with nothing appended.
 pub(super) fn push_tlv(out: &mut Vec<u8>, tag: u8, contents: &[u8]) -> Result<(), IdentityError> {
-    out.push(tag);
     let len = contents.len();
+    let octets = len.to_be_bytes();
+    let leading = octets.iter().take_while(|octet| **octet == 0).count();
+    let significant = octets.get(leading..).ok_or(IdentityError::Der)?;
+    if significant.len() > MAX_LENGTH_OCTETS {
+        return Err(IdentityError::Der);
+    }
+    let count = u8::try_from(significant.len()).map_err(|_| IdentityError::Der)?;
+    out.push(tag);
     if let Ok(short) = u8::try_from(len)
         && short < 0x80
     {
         out.push(short);
     } else {
-        let octets = len.to_be_bytes();
-        let leading = octets.iter().take_while(|octet| **octet == 0).count();
-        let significant = octets.get(leading..).ok_or(IdentityError::Der)?;
-        if significant.len() > MAX_LENGTH_OCTETS {
-            return Err(IdentityError::Der);
-        }
-        let count = u8::try_from(significant.len()).map_err(|_| IdentityError::Der)?;
         out.push(0x80 | count);
         out.extend_from_slice(significant);
     }
@@ -76,6 +94,9 @@ impl<'a> Reader<'a> {
     pub(super) fn read(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), IdentityError> {
         let start = self.rest;
         let (&tag, after_tag) = start.split_first().ok_or(IdentityError::Der)?;
+        if tag & HIGH_TAG_NUMBER == HIGH_TAG_NUMBER {
+            return Err(IdentityError::Der);
+        }
         let (&first, mut after_len) = after_tag.split_first().ok_or(IdentityError::Der)?;
         let len = if first < 0x80 {
             usize::from(first)
@@ -120,6 +141,23 @@ impl<'a> Reader<'a> {
             _ => Err(IdentityError::Der),
         }
     }
+
+    /// Refuses anything left: every structure read here ends where its last field does.
+    fn finish(&self) -> Result<(), IdentityError> {
+        if self.is_empty() {
+            Ok(())
+        } else {
+            Err(IdentityError::Der)
+        }
+    }
+}
+
+/// The contents of `bytes`, which must be exactly one TLV tagged `tag`.
+fn only(bytes: &[u8], tag: u8) -> Result<&[u8], IdentityError> {
+    let mut reader = Reader::new(bytes);
+    let contents = reader.expect(tag)?;
+    reader.finish()?;
+    Ok(contents)
 }
 
 /// Concatenated DER certificates (the Workload API's `x509_svid` and `bundle` fields) split into
@@ -144,9 +182,14 @@ struct Tbs<'a> {
     extensions: Option<&'a [u8]>,
 }
 
+/// `Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }` (RFC 5280
+/// §4.1), with nothing after any of its parts.
 fn tbs(certificate: &[u8]) -> Result<Tbs<'_>, IdentityError> {
-    let mut outer = Reader::new(Reader::new(certificate).expect(SEQUENCE)?);
+    let mut outer = Reader::new(only(certificate, SEQUENCE)?);
     let mut fields = Reader::new(outer.expect(SEQUENCE)?);
+    outer.expect(SEQUENCE)?;
+    outer.expect(BIT_STRING)?;
+    outer.finish()?;
     let (mut tag, _, _) = fields.read()?;
     if tag == VERSION {
         (tag, _, _) = fields.read()?;
@@ -160,9 +203,18 @@ fn tbs(certificate: &[u8]) -> Result<Tbs<'_>, IdentityError> {
     fields.expect(SEQUENCE)?;
     fields.expect(SEQUENCE)?;
     let mut extensions = None;
+    let mut tail: &[u8] = &TBS_TAIL;
     while !fields.is_empty() {
-        if let (EXTENSIONS, contents, _) = fields.read()? {
-            extensions = Some(Reader::new(contents).expect(SEQUENCE)?);
+        let (tag, contents, _) = fields.read()?;
+        let at = tail
+            .iter()
+            .position(|allowed| *allowed == tag)
+            .ok_or(IdentityError::Der)?;
+        tail = tail
+            .get(at.checked_add(1).ok_or(IdentityError::Der)?..)
+            .ok_or(IdentityError::Der)?;
+        if tag == EXTENSIONS {
+            extensions = Some(only(contents, SEQUENCE)?);
         }
     }
     Ok(Tbs {
@@ -171,30 +223,49 @@ fn tbs(certificate: &[u8]) -> Result<Tbs<'_>, IdentityError> {
     })
 }
 
+/// `Extension ::= SEQUENCE { extnID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }`
+/// (RFC 5280 §4.1): the extnID's whole TLV and the extnValue's contents.
+fn extension(bytes: &[u8]) -> Result<(&[u8], &[u8]), IdentityError> {
+    let mut fields = Reader::new(bytes);
+    let (tag, _, oid) = fields.read()?;
+    if tag != OBJECT_IDENTIFIER {
+        return Err(IdentityError::Der);
+    }
+    let (mut tag, mut value, _) = fields.read()?;
+    if tag == BOOLEAN {
+        if value != DER_TRUE {
+            return Err(IdentityError::Der);
+        }
+        (tag, value, _) = fields.read()?;
+    }
+    if tag != OCTET_STRING {
+        return Err(IdentityError::Der);
+    }
+    fields.finish()?;
+    Ok((oid, value))
+}
+
 /// The one URI SAN of an X.509 SVID (X509-SVID standard §2: exactly one URI SAN). Other SAN types
-/// are allowed beside it; a second URI or a second SAN extension is refused.
+/// are allowed beside it; a second URI or a second SAN extension is refused, and the extension's
+/// value is exactly one GeneralNames holding only GeneralName tags.
 pub(super) fn single_uri_san(certificate: &[u8]) -> Result<&str, IdentityError> {
     let mut extensions = Reader::new(tbs(certificate)?.extensions.unwrap_or_default());
     let mut uris = 0_usize;
     let mut found = None;
     let mut san_extensions = 0_usize;
     while !extensions.is_empty() {
-        let mut extension = Reader::new(extensions.expect(SEQUENCE)?);
-        let (_, _, oid) = extension.read()?;
+        let (oid, value) = extension(extensions.expect(SEQUENCE)?)?;
         if oid != OID_SUBJECT_ALT_NAME {
             continue;
         }
         san_extensions = san_extensions.checked_add(1).ok_or(IdentityError::Der)?;
-        let (mut tag, mut value, _) = extension.read()?;
-        if tag == BOOLEAN {
-            (tag, value, _) = extension.read()?;
-        }
-        if tag != OCTET_STRING {
-            return Err(IdentityError::Der);
-        }
-        let mut names = Reader::new(Reader::new(value).expect(SEQUENCE)?);
+        let mut names = Reader::new(only(value, SEQUENCE)?);
         while !names.is_empty() {
-            if let (URI_NAME, name, _) = names.read()? {
+            let (tag, name, _) = names.read()?;
+            if !GENERAL_NAME_TAGS.contains(&tag) {
+                return Err(IdentityError::Der);
+            }
+            if tag == URI_NAME {
                 uris = uris.checked_add(1).ok_or(IdentityError::Der)?;
                 found = Some(name);
             }
@@ -213,6 +284,7 @@ pub(super) fn validity_secs(certificate: &[u8]) -> Result<(u64, u64), IdentityEr
     let (tag, not_before, _) = validity.read()?;
     let not_before = parse_time(tag, not_before)?;
     let (tag, not_after, _) = validity.read()?;
+    validity.finish()?;
     Ok((not_before, parse_time(tag, not_after)?))
 }
 
@@ -361,8 +433,8 @@ fn read_digits(text: &[u8]) -> Result<u64, IdentityError> {
     Ok(value)
 }
 
-/// A UTCTime (`YYMMDDHHMMSSZ`, 1950 to 2049) or GeneralizedTime (`YYYYMMDDHHMMSSZ`) as Unix
-/// seconds: the forms RFC 5280 §4.1.2.5 allows.
+/// A UTCTime (`YYMMDDHHMMSSZ`, 1950 to 2049) or GeneralizedTime (`YYYYMMDDHHMMSSZ`, from 2050)
+/// naming a real calendar date, as Unix seconds: the forms RFC 5280 §4.1.2.5 allows.
 fn parse_time(tag: u8, text: &[u8]) -> Result<u64, IdentityError> {
     let (year, rest) = match (tag, text.len()) {
         (UTC_TIME, 13) => {
@@ -373,7 +445,11 @@ fn parse_time(tag: u8, text: &[u8]) -> Result<u64, IdentityError> {
         }
         (GENERALIZED_TIME, 15) => {
             let (yyyy, rest) = text.split_at_checked(4).ok_or(IdentityError::Der)?;
-            (read_digits(yyyy)?, rest)
+            let year = read_digits(yyyy)?;
+            if year < FIRST_GENERALIZED_YEAR {
+                return Err(IdentityError::Der);
+            }
+            (year, rest)
         }
         _ => return Err(IdentityError::Der),
     };
@@ -398,6 +474,9 @@ fn parse_time(tag: u8, text: &[u8]) -> Result<u64, IdentityError> {
         return Err(IdentityError::Der);
     }
     let days = days_from_civil(year, month, day)?;
+    if civil_from_days(days)? != (year, month, day) {
+        return Err(IdentityError::Der);
+    }
     time(
         days.checked_mul(SECS_PER_DAY)
             .and_then(|v| v.checked_add(hour.checked_mul(3_600)?))
@@ -452,5 +531,146 @@ mod tests {
         let long = tlv(OCTET_STRING, &[7; 300]).unwrap();
         assert_eq!(long.get(..4), Some(&[OCTET_STRING, 0x82, 0x01, 0x2C][..]));
         assert_eq!(Reader::new(&long).read().unwrap().1.len(), 300);
+    }
+
+    /// X.690 §8.1.2.4: a tag number of 31 or more takes the high-tag-number form, which no X.509
+    /// SVID field uses; reading it as a one-octet tag would misframe everything after it.
+    #[test]
+    fn reader_refuses_the_high_tag_number_form() {
+        assert_eq!(
+            Reader::new(&[0x9F, 0x1F, 0x00]).read().map(|r| r.0),
+            Err(IdentityError::Der)
+        );
+        assert_eq!(
+            Reader::new(&[0x1F, 0x01, 0x00]).read().map(|r| r.0),
+            Err(IdentityError::Der)
+        );
+    }
+
+    /// A length needing four octets is refused before anything is written.
+    #[test]
+    fn push_tlv_refuses_an_oversized_length_without_writing() {
+        let mut out = vec![1, 2];
+        assert_eq!(
+            push_tlv(&mut out, OCTET_STRING, &vec![0; 1 << 24]),
+            Err(IdentityError::Der)
+        );
+        assert_eq!(out, [1, 2]);
+    }
+
+    /// A certificate shell (unsigned) whose extensions are `extensions` (each a whole Extension),
+    /// wrapped in `blocks` `[3]` blocks: enough for `tbs` to walk.
+    fn certificate(extensions: &[Vec<u8>], blocks: usize) -> Vec<u8> {
+        let list = tlv(SEQUENCE, &extensions.concat()).unwrap();
+        let mut validity = encode_time(0).unwrap();
+        validity.extend(encode_time(1).unwrap());
+        let mut tbs = tlv(VERSION, &tlv(INTEGER, &[2]).unwrap()).unwrap();
+        tbs.extend(tlv(INTEGER, &[1]).unwrap());
+        for _ in 0..2 {
+            tbs.extend(tlv(SEQUENCE, &[]).unwrap());
+        }
+        tbs.extend(tlv(SEQUENCE, &validity).unwrap());
+        for _ in 0..2 {
+            tbs.extend(tlv(SEQUENCE, &[]).unwrap());
+        }
+        for _ in 0..blocks {
+            tbs.extend(tlv(EXTENSIONS, &list).unwrap());
+        }
+        let mut certificate = tlv(SEQUENCE, &tbs).unwrap();
+        certificate.extend(tlv(SEQUENCE, &[]).unwrap());
+        certificate.extend(tlv(BIT_STRING, &[0]).unwrap());
+        tlv(SEQUENCE, &certificate).unwrap()
+    }
+
+    fn san(critical: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut extension = OID_SUBJECT_ALT_NAME.to_vec();
+        extension.extend_from_slice(critical);
+        push_tlv(&mut extension, OCTET_STRING, value).unwrap();
+        tlv(SEQUENCE, &extension).unwrap()
+    }
+
+    const LOG: &[u8] = b"spiffe://amphora.test/cell/1/role/log/node/1";
+    const GATEWAY: &[u8] = b"spiffe://amphora.test/cell/1/role/gateway/node/1";
+
+    /// RFC 5280 §4.2.1.6 and X.690 §8.1.2.4 at the parser itself: one GeneralNames and nothing
+    /// after it, only the nine GeneralName tags, a critical flag only as DER's TRUE, and one `[3]`
+    /// block. Each smuggling shape is refused; the well-formed control yields its URI.
+    #[test]
+    fn san_smuggling_shapes_are_malformed_der() {
+        let log = tlv(URI_NAME, LOG).unwrap();
+        let gateway = tlv(URI_NAME, GATEWAY).unwrap();
+        let one = tlv(SEQUENCE, &gateway).unwrap();
+        assert_eq!(
+            single_uri_san(&certificate(&[san(&[], &one)], 1)),
+            Ok(std::str::from_utf8(GATEWAY).unwrap())
+        );
+        assert_eq!(
+            single_uri_san(&certificate(&[san(&[BOOLEAN, 1, 0xFF], &one)], 1)),
+            Ok(std::str::from_utf8(GATEWAY).unwrap())
+        );
+
+        let mut trailing = tlv(SEQUENCE, &log).unwrap();
+        trailing.extend(tlv(SEQUENCE, &gateway).unwrap());
+        let mut hidden = vec![0xAA; 30];
+        hidden.extend(&log);
+        hidden.extend([OCTET_STRING, u8::try_from(gateway.len()).unwrap()]);
+        let mut names = vec![0x9F, 0x1F, u8::try_from(hidden.len()).unwrap()];
+        names.extend(&hidden);
+        names.extend(&gateway);
+        let polyglot = tlv(SEQUENCE, &names).unwrap();
+        let mut foreign = tlv(OCTET_STRING, &[]).unwrap();
+        foreign.extend(&gateway);
+        let foreign = tlv(SEQUENCE, &foreign).unwrap();
+        for (case, certificate) in [
+            (
+                "trailing GeneralNames",
+                certificate(&[san(&[], &trailing)], 1),
+            ),
+            ("high-tag polyglot", certificate(&[san(&[], &polyglot)], 1)),
+            (
+                "foreign GeneralName tag",
+                certificate(&[san(&[], &foreign)], 1),
+            ),
+            (
+                "critical FALSE spelled out",
+                certificate(&[san(&[BOOLEAN, 1, 0x00], &one)], 1),
+            ),
+            (
+                "critical as a non-DER TRUE",
+                certificate(&[san(&[BOOLEAN, 1, 0x01], &one)], 1),
+            ),
+            (
+                "a second [3] block",
+                certificate(&[san(&[], &tlv(SEQUENCE, &log).unwrap())], 2),
+            ),
+        ] {
+            assert_eq!(
+                single_uri_san(&certificate),
+                Err(IdentityError::Der),
+                "{case}"
+            );
+        }
+    }
+
+    /// RFC 5280 §4.1.2.5: a time names a real calendar date, and dates through 2049 are UTCTime.
+    #[test]
+    fn times_that_name_no_date_or_misuse_generalized_time_are_refused() {
+        assert_eq!(
+            parse_time(UTC_TIME, b"260231000000Z"),
+            Err(IdentityError::Der)
+        );
+        assert_eq!(
+            parse_time(UTC_TIME, b"250229000000Z"),
+            Err(IdentityError::Der)
+        );
+        assert_eq!(
+            parse_time(GENERALIZED_TIME, b"20260528202640Z"),
+            Err(IdentityError::Der)
+        );
+        assert_eq!(parse_time(UTC_TIME, b"240229000000Z"), Ok(1_709_164_800));
+        assert_eq!(
+            parse_time(GENERALIZED_TIME, b"20500101000000Z"),
+            Ok(2_524_608_000)
+        );
     }
 }

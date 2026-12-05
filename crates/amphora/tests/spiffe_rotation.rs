@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use amphora::identity::embedded_ca::{CaConfig, EmbeddedCa, KeySeed};
-use amphora::identity::rbac::{AuthRefusal, ClusterOp, authorize};
+use amphora::identity::rbac::{AuthRefusal, ClusterOp, authorize, authorize_in_cell};
 use amphora::identity::rotator::Rotator;
 use amphora::identity::spiffe::{
     NodeRole, SpiffeId, SpiffeIdError, TrustBundle, TrustDomain, VerifiedSpiffePeer,
@@ -310,11 +310,12 @@ fn s14_7_2_gateway_svid_is_refused_raft_and_chunk_writes() {
 fn role_matrix_allows_exactly_the_least_privilege_table() {
     use ClusterOp::*;
     // Rows: All, Gateway, Resolver, Log, Cache, Chunk.
-    let table: [(ClusterOp, [bool; 6]); 9] = [
+    let table: [(ClusterOp, [bool; 6]); 10] = [
         (RaftAppendEntries, [true, false, false, true, false, false]),
         (RaftVote, [true, false, false, true, false, false]),
         (MetaRead, [true, true, true, true, true, true]),
-        (MetaWrite, [true, true, false, true, false, false]),
+        (MetaDdlWrite, [true, true, false, true, false, false]),
+        (MetaControlWrite, [true, false, false, true, false, false]),
         (ResolveConflicts, [true, true, false, false, false, false]),
         (LogRead, [true, false, true, true, false, false]),
         (ChunkRead, [true, false, false, true, true, true]),
@@ -352,7 +353,54 @@ fn role_matrix_allows_exactly_the_least_privilege_table() {
             }
         }
     }
-    assert_eq!(refusals, 26);
+    assert_eq!(refusals, 30);
+}
+
+/// Cell scope, written out by hand as the oracle: a peer whose role permits every operation is
+/// served Raft, log reads, chunk writes and cache reads only by its own cell, and Meta, conflict
+/// validation and chunk reads by any cell; a role refusal comes before the cell check.
+#[test]
+fn cell_scoped_operations_are_refused_to_other_cells() {
+    use ClusterOp::*;
+    let mut ca = ca(35);
+    let bundle = ca.trust_bundle().unwrap();
+    let all = bundle
+        .verify(&issue(&mut ca, &id("all", 1, 1), T0).chain, T0)
+        .unwrap();
+    for (op, scoped) in [
+        (RaftAppendEntries, true),
+        (RaftVote, true),
+        (MetaRead, false),
+        (MetaDdlWrite, false),
+        (MetaControlWrite, false),
+        (ResolveConflicts, false),
+        (LogRead, true),
+        (ChunkRead, false),
+        (ChunkWrite, true),
+        (CacheRead, true),
+    ] {
+        assert_eq!(authorize_in_cell(&all, 1, op), Ok(()), "{op:?}");
+        let expected = if scoped {
+            Err(AuthRefusal::CrossCellNotAuthorized {
+                peer: all.clone(),
+                local_cell_id: 2,
+                op,
+            })
+        } else {
+            Ok(())
+        };
+        assert_eq!(authorize_in_cell(&all, 2, op), expected, "{op:?}");
+    }
+    let gateway = bundle
+        .verify(&issue(&mut ca, &id("gateway", 1, 2), T0).chain, T0)
+        .unwrap();
+    assert_eq!(
+        authorize_in_cell(&gateway, 2, RaftVote),
+        Err(AuthRefusal::RoleNotAuthorized {
+            peer: gateway.clone(),
+            op: RaftVote
+        })
+    );
 }
 
 /// S14.7.3: a node partitioned past its SVID's not-after is refused by rustls-webpki's expiry
@@ -563,6 +611,335 @@ impl Forger {
     fn bundle(&self) -> TrustBundle {
         TrustBundle::new(domain(), std::slice::from_ref(&self.root)).unwrap()
     }
+
+    /// A leaf whose only subjectAltName extension carries `value` verbatim, so the SAN parser
+    /// itself can be fed hostile DER.
+    fn leaf_with_san_value(&self, value: Vec<u8>) -> Vec<CertificateDer<'static>> {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 17],
+                value,
+            ));
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        vec![params.signed_by(&key, &self.issuer).unwrap().der().clone()]
+    }
+
+    /// Leaf (valid to `leaf_not_after`) then an intermediate (valid to `intermediate_not_after`),
+    /// both from 2026-05-28, with the leaf's PKCS#8 key.
+    fn chain_through_intermediate(
+        &self,
+        san: &str,
+        intermediate_not_after: (i32, u8, u8),
+        leaf_not_after: (i32, u8, u8),
+    ) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
+        let (y, m, d) = intermediate_not_after;
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        ca_params.not_before = rcgen::date_time_ymd(2026, 5, 28);
+        ca_params.not_after = rcgen::date_time_ymd(y, m, d);
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let intermediate = ca_params.signed_by(&ca_key, &self.issuer).unwrap();
+        let intermediate_issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let (y, m, d) = leaf_not_after;
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![uri(san)];
+        params.not_before = rcgen::date_time_ymd(2026, 5, 28);
+        params.not_after = rcgen::date_time_ymd(y, m, d);
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let leaf = params.signed_by(&key, &intermediate_issuer).unwrap();
+        (
+            vec![leaf.der().clone(), intermediate.der().clone()],
+            key.serialize_der(),
+        )
+    }
+}
+
+/// One DER TLV with a definite length, written here independently of the crate's encoder.
+fn der_tlv(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let [high, low] = u16::try_from(contents.len()).unwrap().to_be_bytes();
+    match contents.len() {
+        0..0x80 => out.push(low),
+        0x80..0x100 => out.extend([0x81, low]),
+        _ => out.extend([0x82, high, low]),
+    }
+    out.extend_from_slice(contents);
+    out
+}
+
+const LOG_URI: &str = "spiffe://amphora.test/cell/1/role/log/node/1";
+const GATEWAY_URI: &str = "spiffe://amphora.test/cell/1/role/gateway/node/1";
+
+/// The `role/gateway` SAN with a `role/log` URI hidden where a reader that mistakes X.690's
+/// high-tag-number form (§8.1.2.4) for a one-octet tag would find it. A strict X.690 reader sees
+/// `[31] (78 octets)` then the gateway URI; a reader taking `0x9F` as the tag and `0x1F` as the
+/// length sees 31 octets, the log URI, then an OCTET STRING that swallows the gateway URI.
+fn high_tag_polyglot() -> Vec<u8> {
+    let log = der_tlv(0x86, LOG_URI.as_bytes());
+    let gateway = der_tlv(0x86, GATEWAY_URI.as_bytes());
+    let mut hidden = vec![0xAA; 30];
+    hidden.extend(&log);
+    hidden.extend([0x04, u8::try_from(gateway.len()).unwrap()]);
+    assert_eq!(hidden.len(), 78);
+    let mut names = vec![0x9F, 0x1F, 78];
+    names.extend(&hidden);
+    names.extend(&gateway);
+    assert_eq!(names.len(), 131);
+    der_tlv(0x30, &names)
+}
+
+/// RFC 5280 §4.2.1.6 and X.690 §8.1.2.4: a SAN whose GeneralNames is followed by a second
+/// GeneralNames, uses the high-tag-number form, or carries a tag no GeneralName has is refused as
+/// malformed DER, never read as whichever URI a lenient reader lands on. The well-formed control
+/// through the same custom-extension path verifies, so the refusals are the SAN's.
+#[test]
+fn smuggled_san_general_names_are_refused_as_malformed_der() {
+    let forger = Forger::new();
+    let control = forger.leaf_with_san_value(der_tlv(0x30, &der_tlv(0x86, GATEWAY_URI.as_bytes())));
+    assert_eq!(
+        forger.bundle().verify(&control, T0).map(|peer| peer.role()),
+        Ok(NodeRole::Gateway)
+    );
+
+    let mut foreign_tag = der_tlv(0x04, &[]);
+    foreign_tag.extend(der_tlv(0x86, GATEWAY_URI.as_bytes()));
+    let refused: Vec<_> = [
+        ("high-tag-number polyglot", high_tag_polyglot()),
+        (
+            "OCTET STRING inside GeneralNames",
+            der_tlv(0x30, &foreign_tag),
+        ),
+    ]
+    .into_iter()
+    .map(|(case, value)| {
+        let chain = forger.leaf_with_san_value(value);
+        (
+            case,
+            forger.bundle().verify(&chain, T0).map(|peer| peer.role()),
+        )
+    })
+    .collect();
+    assert_eq!(
+        refused,
+        [
+            ("high-tag-number polyglot", Err(IdentityError::Der)),
+            ("OCTET STRING inside GeneralNames", Err(IdentityError::Der)),
+        ]
+    );
+
+    // A second GeneralNames after the first is refused before the SAN parser sees it: rustls-webpki
+    // takes the extension's value as exactly one SEQUENCE (the parser's own refusal of it is
+    // `der::tests::san_smuggling_shapes_are_malformed_der`).
+    let mut trailing = der_tlv(0x30, &der_tlv(0x86, LOG_URI.as_bytes()));
+    trailing.extend(der_tlv(0x30, &der_tlv(0x86, GATEWAY_URI.as_bytes())));
+    assert_eq!(
+        forger
+            .bundle()
+            .verify(&forger.leaf_with_san_value(trailing), T0)
+            .map(|peer| peer.role()),
+        Err(IdentityError::CertificateRejected(
+            hyper_tls::Error::InvalidCertificate(hyper_tls::CertificateError::BadEncoding)
+        ))
+    );
+}
+
+/// Every rendering a derived `Debug` or a hex dump would give `secret`.
+fn assert_secret_not_rendered(debug: &str, secret: &[u8]) {
+    let list = format!("{secret:?}");
+    let inner = list
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap();
+    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    assert!(!debug.contains(inner), "secret bytes in {debug}");
+    assert!(
+        !debug.to_lowercase().contains(&hex),
+        "secret hex in {debug}"
+    );
+}
+
+/// `Debug` of every type holding private key material prints none of it: the Workload API update,
+/// the seeds, the CA's configuration and state, an SVID and the workload source holding one.
+#[test]
+fn debug_output_never_carries_private_key_bytes() {
+    let root_seed = [0xA5; 32];
+    let intermediate_seed = [0xA6; 32];
+    let leaf_key_secret = [0xA7; 32];
+    let config = CaConfig {
+        trust_domain: domain(),
+        root_seed: KeySeed::new(root_seed),
+        intermediate_seed: KeySeed::new(intermediate_seed),
+        leaf_key_secret: KeySeed::new(leaf_key_secret),
+        not_before_secs: T0,
+        root_not_after_secs: T0 + 86_400,
+        intermediate_not_after_secs: T0 + 3_600,
+        svid_ttl_secs: SVID_TTL_S,
+    };
+    let config_debug = format!("{config:?}");
+    let mut ca = EmbeddedCa::bootstrap(config).unwrap();
+    let ca_debug = format!("{ca:?}");
+    for seed in [root_seed, intermediate_seed, leaf_key_secret] {
+        assert_secret_not_rendered(&config_debug, &seed);
+        assert_secret_not_rendered(&ca_debug, &seed);
+        assert_secret_not_rendered(&format!("{:?}", KeySeed::new(seed)), &seed);
+    }
+
+    let node = id("log", 2, 3);
+    let svid = issue(&mut ca, &node, T0);
+    let key = svid.key.secret_pkcs8_der().to_vec();
+    let leaf_seed = &key[key.len() - 32..];
+    assert_secret_not_rendered(&format!("{svid:?}"), leaf_seed);
+
+    let chain = concat(&svid.chain);
+    let bundle = concat(&svid.bundle);
+    let uri = node.to_uri();
+    let update = WorkloadUpdate {
+        spiffe_id: &uri,
+        x509_svid: &chain,
+        x509_svid_key: &key,
+        bundle: &bundle,
+    };
+    let update_debug = format!("{update:?}");
+    assert_secret_not_rendered(&update_debug, leaf_seed);
+    assert!(update_debug.contains(&uri), "{update_debug}");
+
+    let mut source = SpiffeWorkloadSource::new(domain());
+    source.accept(&update, T0).unwrap();
+    assert_secret_not_rendered(&format!("{source:?}"), leaf_seed);
+}
+
+/// X509-SVID §4.3 binds the key to the leaf: generation 2's certificate offered with generation
+/// 1's key is refused with `KeyRejected`, the SVID already served stays served, and generation 2's
+/// own pair is then taken.
+#[test]
+fn workload_source_refuses_a_key_that_is_not_its_leafs_and_keeps_the_prior_svid() {
+    let mut ca = ca(95);
+    let node = id("log", 6, 14);
+    let first = issue(&mut ca, &node, T0);
+    let second = issue(&mut ca, &node, T0 + ROTATE_EVERY_S);
+    let bundle = concat(&first.bundle);
+    let uri = node.to_uri();
+    let (first_chain, second_chain) = (concat(&first.chain), concat(&second.chain));
+    let mut source = SpiffeWorkloadSource::new(domain());
+    source
+        .accept(
+            &WorkloadUpdate {
+                spiffe_id: &uri,
+                x509_svid: &first_chain,
+                x509_svid_key: first.key.secret_pkcs8_der(),
+                bundle: &bundle,
+            },
+            T0,
+        )
+        .unwrap();
+    let later = T0 + ROTATE_EVERY_S;
+    assert_eq!(
+        source.accept(
+            &WorkloadUpdate {
+                spiffe_id: &uri,
+                x509_svid: &second_chain,
+                x509_svid_key: first.key.secret_pkcs8_der(),
+                bundle: &bundle,
+            },
+            later
+        ),
+        Err(IdentityError::KeyRejected)
+    );
+    let request = SvidRequest {
+        id: node.clone(),
+        now_secs: later,
+    };
+    let served = source.svid(&request).unwrap();
+    assert_eq!(served.chain, first.chain);
+    assert_eq!(served.key.secret_pkcs8_der(), first.key.secret_pkcs8_der());
+
+    source
+        .accept(
+            &WorkloadUpdate {
+                spiffe_id: &uri,
+                x509_svid: &second_chain,
+                x509_svid_key: second.key.secret_pkcs8_der(),
+                bundle: &bundle,
+            },
+            later,
+        )
+        .unwrap();
+    assert_eq!(source.svid(&request).unwrap().chain, second.chain);
+}
+
+/// A served SVID is usable only inside every certificate's window: never before the latest
+/// not-before, never after the earliest not-after (here an intermediate that expires a day before
+/// its leaf), so a node never presents a chain its peers refuse.
+#[test]
+fn workload_source_serves_only_inside_every_certificates_window() {
+    let mut ca = ca(96);
+    let node = id("cache", 4, 8);
+    let svid = issue(&mut ca, &node, T0);
+    let (chain, bundle) = (concat(&svid.chain), concat(&svid.bundle));
+    let uri = node.to_uri();
+    let mut source = SpiffeWorkloadSource::new(domain());
+    source
+        .accept(
+            &WorkloadUpdate {
+                spiffe_id: &uri,
+                x509_svid: &chain,
+                x509_svid_key: svid.key.secret_pkcs8_der(),
+                bundle: &bundle,
+            },
+            T0,
+        )
+        .unwrap();
+    let mut at = |now_secs| {
+        source_svid_not_after(
+            &mut source,
+            &SvidRequest {
+                id: node.clone(),
+                now_secs,
+            },
+        )
+    };
+    assert_eq!(at(T0), Ok(T0 + SVID_TTL_S));
+    assert_eq!(at(T0 - 1), Err(IdentityError::NoCurrentSvid));
+
+    let forger = Forger::new();
+    let san = "spiffe://amphora.test/cell/4/role/cache/node/9";
+    let (chain, key) = forger.chain_through_intermediate(san, (2026, 5, 29), (2026, 5, 30));
+    let roots = forger.root.as_ref().to_vec();
+    let mut source = SpiffeWorkloadSource::new(domain());
+    source
+        .accept(
+            &WorkloadUpdate {
+                spiffe_id: san,
+                x509_svid: &concat(&chain),
+                x509_svid_key: &key,
+                bundle: &roots,
+            },
+            T0,
+        )
+        .unwrap();
+    // 2026-05-29T00:00:00Z: the intermediate's last second.
+    let intermediate_end = 1_780_012_800;
+    let node = SpiffeId::parse(san).unwrap();
+    let mut at = |now_secs| {
+        source_svid_not_after(
+            &mut source,
+            &SvidRequest {
+                id: node.clone(),
+                now_secs,
+            },
+        )
+    };
+    assert_eq!(at(intermediate_end), Ok(intermediate_end));
+    assert_eq!(at(intermediate_end + 1), Err(IdentityError::NoCurrentSvid));
+}
+
+fn source_svid_not_after(
+    source: &mut SpiffeWorkloadSource,
+    request: &SvidRequest,
+) -> Result<u64, IdentityError> {
+    source.svid(request).map(|svid| svid.not_after_secs)
 }
 
 fn uri(text: &str) -> rcgen::SanType {

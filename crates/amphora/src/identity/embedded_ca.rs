@@ -442,6 +442,7 @@ impl IdentitySource for EmbeddedCa {
             chain: vec![leaf, self.intermediate.certificate.clone()],
             key: pkcs8(&seed),
             bundle: vec![self.root.certificate.clone()],
+            not_before_secs: request.now_secs,
             not_after_secs,
         })
     }

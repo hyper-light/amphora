@@ -26,13 +26,15 @@ use hyper_tls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use spiffe::{SpiffeId, SpiffeIdError};
 
 /// An X.509 SVID and what a node needs to use it: the chain it presents (leaf first), the leaf's
-/// private key, the trust anchors it verifies peers against, and when the leaf stops being valid.
+/// private key, the trust anchors it verifies peers against, and the inclusive window in which
+/// every certificate of the chain is valid. `Debug` elides the key (`PrivatePkcs8KeyDer`'s own).
 #[derive(Debug)]
 pub struct Svid {
     pub id: SpiffeId,
     pub chain: Vec<CertificateDer<'static>>,
     pub key: PrivatePkcs8KeyDer<'static>,
     pub bundle: Vec<CertificateDer<'static>>,
+    pub not_before_secs: u64,
     pub not_after_secs: u64,
 }
 
@@ -45,6 +47,7 @@ impl Svid {
             chain: self.chain.clone(),
             key: self.key.clone_key(),
             bundle: self.bundle.clone(),
+            not_before_secs: self.not_before_secs,
             not_after_secs: self.not_after_secs,
         }
     }
