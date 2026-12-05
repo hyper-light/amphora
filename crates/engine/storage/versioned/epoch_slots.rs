@@ -2174,9 +2174,9 @@ impl TxnStatusTable {
     /// `txn_id` on [`LimboError::Busy`] never has its slot taken by a later generation.
     ///
     /// Returns [`LimboError::Busy`] when the target ring slab is still occupied by an unreclaimed
-    /// older slab, awaits another generation or holds a generation
-    /// [`TxnStatusTable::begin_advancing_or_skip`] poisoned, [`LimboError::Conflict`] if `txn_id` was already
-    /// begun, or [`LimboError::IntegerOverflow`] if `txn_id` maps past the representable slab range.
+    /// older slab, awaits another generation or holds one `begin_advancing_or_skip` poisoned,
+    /// [`LimboError::Conflict`] if `txn_id` was already begun, or [`LimboError::IntegerOverflow`]
+    /// if `txn_id` maps past the representable slab range.
     pub fn begin(&self, txn_id: u64) -> Result<()> {
         self.begin_inner(txn_id, false, false)
     }
