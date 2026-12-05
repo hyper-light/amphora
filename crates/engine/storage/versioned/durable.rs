@@ -963,11 +963,23 @@ struct FlusherWork {
 /// Wakers are registered in cache-line-isolated shards deduplicated via [`Waker::will_wake`], so
 /// 25,000+ concurrent in-flight statements sharing worker-thread wakers incur zero per-tx
 /// allocations, zero `Waker::clone` refcount churn, and O(active threads) wakes per `F_FULLFSYNC`.
+/// The built-in group-commit flusher's counters ([`Database::durable_flusher_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DurableFlusherStats {
+    /// Durable flushes the flusher ran.
+    pub flushes: u64,
+    /// Microseconds those flushes took, in all.
+    pub flush_us: u64,
+    /// Commit records the redo log made durable while those flushes ran.
+    pub commits_flushed: u64,
+}
+
 struct DurableFlusher {
     waker_shards: Box<[WakerShard]>,
     flush_epoch: AtomicU64,
     flushes: AtomicU64,
     flush_us: AtomicU64,
+    commits_flushed: AtomicU64,
     has_error: AtomicBool,
     error: parking_lot::Mutex<Option<LimboError>>,
     sleeping: AtomicBool,
@@ -987,6 +999,7 @@ impl DurableFlusher {
             flush_epoch: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
             flush_us: AtomicU64::new(0),
+            commits_flushed: AtomicU64::new(0),
             has_error: AtomicBool::new(false),
             error: parking_lot::Mutex::new(None),
             sleeping: AtomicBool::new(false),
@@ -1175,10 +1188,13 @@ impl DurableFlusher {
             let durable = db.v.clock.durable_published();
             if !errored && (db.v.clock.has_unsettled_seal() || target > durable) {
                 let t0 = Instant::now();
+                let records_before = db.redo.counters().records;
                 let res = db.flush_durable_through(target);
                 let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let records = db.redo.counters().records.saturating_sub(records_before);
                 self.flushes.fetch_add(1, Ordering::Relaxed);
                 self.flush_us.fetch_add(us, Ordering::Relaxed);
+                self.commits_flushed.fetch_add(records, Ordering::Relaxed);
                 if let Err(ref e) = res {
                     self.record_error(e);
                 }
@@ -3004,15 +3020,16 @@ impl Database {
         self.durable_flusher().kick_if_sleeping();
     }
 
-    /// Built-in group-commit flusher counters: `(flushes, total_flush_microseconds)`.
+    /// The built-in group-commit flusher's counters; all zero before it starts.
     #[must_use]
-    pub fn durable_flusher_stats(&self) -> (u64, u64) {
-        self.durable_flusher.get().map_or((0, 0), |f| {
-            (
-                f.flushes.load(Ordering::Relaxed),
-                f.flush_us.load(Ordering::Relaxed),
-            )
-        })
+    pub fn durable_flusher_stats(&self) -> DurableFlusherStats {
+        self.durable_flusher
+            .get()
+            .map_or_else(DurableFlusherStats::default, |f| DurableFlusherStats {
+                flushes: f.flushes.load(Ordering::Relaxed),
+                flush_us: f.flush_us.load(Ordering::Relaxed),
+                commits_flushed: f.commits_flushed.load(Ordering::Relaxed),
+            })
     }
 
     /// Starts the dedicated event-driven background checkpointer for this database so commits
@@ -3599,7 +3616,8 @@ impl Database {
         // `publish_gate.write()`, and comes back for the lock if it settled meanwhile.
         let mut target = requested_ts;
         while self.v.clock.has_unsettled_seal() {
-            let seal_guard = (!self.v.clock.has_reserved_seal()).then(|| self.seal_flush_lock.lock());
+            let seal_guard =
+                (!self.v.clock.has_reserved_seal()).then(|| self.seal_flush_lock.lock());
             // Hold `gate.read()` strictly across the reservation (nanoseconds, never across disk
             // I/O) so `EpochSeal` timestamp allocation never races `checkpoint_as`'s exclusive
             // `gate.write()` pause.
@@ -7659,7 +7677,10 @@ mod seal_settlement_tests {
             pts = parallel_commit(&db, &mut d, b"par");
             let seal_guard = db.seal_flush_lock.lock();
             let _ = reserve_seal(&db);
-            assert!(db.v.clock.has_reserved_seal(), "the flusher holds an unwritten seal");
+            assert!(
+                db.v.clock.has_reserved_seal(),
+                "the flusher holds an unwritten seal"
+            );
             let reader = db.begin().unwrap();
             assert!(db.end_unwritten(reader).unwrap().is_none());
             claimed = db.durable_published();
@@ -7703,7 +7724,10 @@ mod seal_settlement_tests {
             let mut t = db.begin().unwrap();
             db.put(&mut d, &mut t, 0, b"later", b"2").unwrap();
             let later = db.commit(t, &mut d, LaneId::zero(), false).unwrap();
-            assert!(later > sealed_ts, "non-vacuity: C is past the reserved seal");
+            assert!(
+                later > sealed_ts,
+                "non-vacuity: C is past the reserved seal"
+            );
             let reader = db.begin().unwrap();
             assert!(db.end_unwritten(reader).unwrap().is_none());
             db.redo
@@ -7736,8 +7760,14 @@ mod seal_settlement_tests {
             let mut d = Descender::new();
             pts = parallel_commit(&db, &mut d, b"par");
             let reader = db.begin().unwrap();
-            assert!(reader.max_seen_ts() >= pts, "non-vacuity: the snapshot covers the commit");
-            assert!(db.v.clock.has_unsettled_seal(), "non-vacuity: seal not on disk");
+            assert!(
+                reader.max_seen_ts() >= pts,
+                "non-vacuity: the snapshot covers the commit"
+            );
+            assert!(
+                db.v.clock.has_unsettled_seal(),
+                "non-vacuity: seal not on disk"
+            );
             let (left, _) = db.end_unwritten_durable_if(reader, true).unwrap();
             assert!(left.is_none());
             claimed = db.durable_published();
@@ -7758,7 +7788,10 @@ mod seal_settlement_tests {
             let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
             let mut d = Descender::new();
             pts = parallel_commit(&db, &mut d, b"par");
-            assert!(db.v.clock.has_unsettled_seal(), "non-vacuity: seal not on disk");
+            assert!(
+                db.v.clock.has_unsettled_seal(),
+                "non-vacuity: seal not on disk"
+            );
             tree = db.make_tree(&mut d, cmp()).unwrap();
             claimed = db.durable_published();
             disk.power_cut().unwrap();

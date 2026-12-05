@@ -326,8 +326,8 @@ impl Storage {
         self.db.wait_durable(ts)
     }
 
-    /// `(flush_count, commits_flushed)` telemetry from the built-in group-commit flusher.
-    pub fn durable_flusher_stats(&self) -> (u64, u64) {
+    /// The built-in group-commit flusher's counters ([`Database::durable_flusher_stats`]).
+    pub fn durable_flusher_stats(&self) -> super::durable::DurableFlusherStats {
         self.db.durable_flusher_stats()
     }
 

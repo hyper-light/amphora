@@ -1399,7 +1399,9 @@ fn ac_ns_2_1_blind_writes_see_their_deferred_commit_across_a_concurrent_seal() {
         .unwrap();
     conn.set_versioned_deferred_sync(true);
     let mut ins = conn.prepare("INSERT INTO kv VALUES (?, ?)").unwrap();
-    let mut ign = conn.prepare("INSERT OR IGNORE INTO kv VALUES (?, ?)").unwrap();
+    let mut ign = conn
+        .prepare("INSERT OR IGNORE INTO kv VALUES (?, ?)")
+        .unwrap();
     let (p1, p2) = (NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap());
     let mut failure = None;
     for k in 1..=2_000i64 {
@@ -1474,4 +1476,38 @@ fn ac_ns_2_1_pg_new_rowid_after_deferred_commits_overwrites_nothing() {
             "index lookup of {v}"
         );
     }
+}
+
+/// T-T1.3.1 (rev2-v3-codex `flusher_window.rs`): twelve one-row inserts, each waited durable on
+/// its own. Expect: the flusher's stats count twelve flushes carrying twelve commits, so a
+/// commits-per-flush reading gives one, never the flushes' microseconds.
+#[test]
+fn t_t1_3_1_flusher_stats_count_the_commits_its_flushes_carried() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_dialect_db(&dir.path().join("stats.db"), false);
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    storage.sync_through(storage.newest()).unwrap();
+    let start = storage.durable_flusher_stats();
+    for id in 1..=12 {
+        conn.execute(format!("INSERT INTO items VALUES ({id})"))
+            .unwrap();
+        storage
+            .wait_durable(conn.last_versioned_commit_ts())
+            .unwrap();
+    }
+    let end = storage.durable_flusher_stats();
+    assert_eq!(int_column(&conn, "SELECT count(*) FROM items"), [12]);
+    assert_eq!(
+        (
+            end.flushes - start.flushes,
+            end.commits_flushed - start.commits_flushed
+        ),
+        (12, 12),
+        "{start:?} -> {end:?}"
+    );
 }
