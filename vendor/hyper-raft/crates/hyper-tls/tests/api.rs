@@ -803,6 +803,134 @@ fn server_can_get_client_cert_after_resumption() {
     }
 }
 
+/// A clock a test sets: one side's `TimeProvider`.
+#[derive(Clone, Debug, Default)]
+struct SetClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl SetClock {
+    fn set(&self, secs: u64) {
+        self.0.store(secs, Ordering::SeqCst);
+    }
+}
+
+impl hyper_tls::time_provider::TimeProvider for SetClock {
+    fn current_time(&self) -> Option<UnixTime> {
+        Some(UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+            self.0.load(Ordering::SeqCst),
+        )))
+    }
+}
+
+/// A TLS 1.3 server requiring client certificates and a client presenting one valid from a day
+/// before `start` to `not_after`, both issued by one authority, each side on its own clock.
+fn lapsing_client_pair(
+    start: u64,
+    not_after: u64,
+    (server_clock, client_clock): (&SetClock, &SetClock),
+) -> (Shared<ServerConfig>, Shared<ClientConfig>) {
+    let at = |secs: u64| {
+        time::OffsetDateTime::from_unix_timestamp(i64::try_from(secs).unwrap()).unwrap()
+    };
+    let provider = static_provider(provider::default_provider());
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyCertSign,
+    ];
+    ca_params.not_before = at(start - 86_400);
+    ca_params.not_after = at(start + 365 * 86_400);
+    let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+    let leaf = |name: &str, usage, until| {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(vec![name.into()]).unwrap();
+        params.extended_key_usages = vec![usage];
+        params.not_before = at(start - 86_400);
+        params.not_after = at(until);
+        let certificate = params.signed_by(&key, &issuer).unwrap();
+        (
+            vec![certificate.der().clone()],
+            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+    };
+    let (server_chain, server_key) = leaf(
+        "localhost",
+        ExtendedKeyUsagePurpose::ServerAuth,
+        start + 365 * 86_400,
+    );
+    let (client_chain, client_key) = leaf("client", ExtendedKeyUsagePurpose::ClientAuth, not_after);
+    let mut roots = RootCertStore::empty();
+    roots.add(issuer.der().clone()).unwrap();
+    let verifier = webpki_client_verifier_builder(roots.clone(), provider)
+        .build()
+        .unwrap();
+    let server = ServerConfig::builder_with_details(provider, Box::new(server_clock.clone()))
+        .with_protocol_versions(&[&hyper_tls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_chain, server_key)
+        .unwrap();
+    let client = ClientConfig::builder_with_details(provider, Box::new(client_clock.clone()))
+        .with_protocol_versions(&[&hyper_tls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_chain, client_key)
+        .unwrap();
+    (Shared::new(server), Shared::new(client))
+}
+
+/// RFC 8446 §4.6.1 (a server may hold a ticket valid for less than its stated lifetime) and
+/// Amphora's lane P14-5-fix-r2, do: a client whose certificate lapses ten minutes after `start`
+/// connects to a server requiring client certificates, reconnects with the ticket it was given,
+/// then, the server's clock past the certificate's `not_after` and the ticket well within its
+/// lifetime, reconnects again. Expect: full, then resumed, then not resumed: the server verifies
+/// the session's client certificate again, finds it expired, and the full handshake refuses the
+/// certificate the client presents, expired. And, do: a client whose certificate stays valid
+/// offers a ticket the server's clock holds past the lifetime it was issued with (the client's
+/// clock behind). Expect: not resumed; the full handshake succeeds.
+#[test]
+fn a_session_is_not_resumed_past_its_client_certificate_or_its_ticket_lifetime() {
+    let start = 1_800_000_000;
+    let handshake = |pair: &(Shared<ServerConfig>, Shared<ClientConfig>)| {
+        let (mut client, mut server) = make_pair_for_configs(pair.1.clone(), pair.0.clone());
+        let result = do_handshake_until_error(&mut client, &mut server);
+        (result, server.handshake_kind())
+    };
+    let (server_clock, client_clock) = (SetClock::default(), SetClock::default());
+    server_clock.set(start);
+    client_clock.set(start);
+    let lapsing = lapsing_client_pair(start, start + 600, (&server_clock, &client_clock));
+    assert!(matches!(handshake(&lapsing), (Ok(()), Some(HandshakeKind::Full))));
+    server_clock.set(start + 1);
+    client_clock.set(start + 1);
+    assert!(matches!(
+        handshake(&lapsing),
+        (Ok(()), Some(HandshakeKind::Resumed))
+    ));
+    server_clock.set(start + 601);
+    let (result, kind) = handshake(&lapsing);
+    assert_eq!(kind, Some(HandshakeKind::Full));
+    assert!(
+        matches!(
+            result,
+            Err(ErrorFromPeer::Server(Error::InvalidCertificate(
+                CertificateError::Expired | CertificateError::ExpiredContext { .. }
+            )))
+        ),
+        "{result:?}"
+    );
+
+    server_clock.set(start);
+    client_clock.set(start);
+    let lasting = lapsing_client_pair(start, start + 30 * 86_400, (&server_clock, &client_clock));
+    assert!(matches!(handshake(&lasting), (Ok(()), Some(HandshakeKind::Full))));
+    server_clock.set(start + 1 + 86_400 + 1);
+    let (result, kind) = handshake(&lasting);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(kind, Some(HandshakeKind::Full));
+}
+
 #[test]
 fn resumption_combinations() {
     let provider = provider::default_provider();
