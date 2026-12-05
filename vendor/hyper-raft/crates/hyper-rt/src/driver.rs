@@ -191,7 +191,9 @@ pub trait Driver {
     /// that fired (`result`, as [`crate::interests::Readiness`] bits) arrives on a following `wait`. The loop
     /// keeps the waiters per handle and arms the union (`crate::interests`). `raw` is the OS handle (a `RawFd`
     /// on Unix, a `SOCKET` on Windows): epoll `EPOLLIN`/`EPOLLOUT`, kqueue `EVFILT_READ`/`EVFILT_WRITE`, IOCP
-    /// one AFD poll per socket.
+    /// one AFD poll per socket. `tag` names the handle and its kind ([`crate::interests::socket_tag_of`]). A
+    /// driver may make the registration in its next `wait` (kqueue on macOS); one the OS refuses there
+    /// arrives as a completion carrying `tag` and the negated OS error code, which refuses the handle's waits.
     fn arm(&mut self, raw: i32, want: crate::interests::Readiness, tag: u64)
     -> Result<(), RtError>;
 

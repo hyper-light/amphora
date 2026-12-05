@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::RtError;
 use crate::netsys::{Family, Io};
-use crate::readiness::{readable, writable};
+use crate::readiness::{socket_readable as readable, socket_writable as writable};
 use crate::sync::cell::{CellRef, claim};
 use crate::tcpsys::{self, Stream};
 
@@ -375,12 +375,12 @@ impl TcpStream {
 
     /// Awaits read readiness once (or a spurious wake).
     pub fn readable(&self) -> crate::readiness::Ready {
-        crate::readiness::ready(crate::readiness::Target::Os(self.stream.raw_id()), false)
+        crate::readiness::ready(crate::readiness::Target::Socket(self.stream.raw_id()), false)
     }
 
     /// Awaits write readiness once (or a spurious wake).
     pub fn writable(&self) -> crate::readiness::Ready {
-        crate::readiness::ready(crate::readiness::Target::Os(self.stream.raw_id()), true)
+        crate::readiness::ready(crate::readiness::Target::Socket(self.stream.raw_id()), true)
     }
 
     /// Reads into `buf` without waiting: the byte count (zero at end of stream), or `None` when nothing is

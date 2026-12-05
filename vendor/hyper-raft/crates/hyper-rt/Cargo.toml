@@ -67,3 +67,7 @@ harness = false
 [[bench]]
 name = "stamped_receive"
 harness = false
+
+[[bench]]
+name = "socket_pingpong"
+harness = false

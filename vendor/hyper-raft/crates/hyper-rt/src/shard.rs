@@ -142,6 +142,8 @@ pub(crate) struct TimerCell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Interest {
     pub(crate) raw: i32,
+    /// The tag the driver arms `raw` with: its kind with its name ([`crate::interests::socket_tag_of`]).
+    pub(crate) tag: u64,
     pub(crate) writable: bool,
     pub(crate) word: Encoded,
     /// The wait's own slot: two waits of one task on one handle and direction are two waits.
@@ -1102,10 +1104,13 @@ impl ShardContext {
 
     /// Registers one-shot interest in `raw`'s readability (or writability) for the task `word` names: the
     /// wait's ticket. When the handle fires in that direction the loop marks the wait fired and wakes the
-    /// task. Refused `Capacity` when every wait slot is taken.
+    /// task. `tag` is the handle's tag the driver arms it with ([`crate::interests::tag_of`], or
+    /// [`crate::interests::socket_tag_of`] for a socket this crate opened). Refused `Capacity` when every
+    /// wait slot is taken.
     pub fn register_interest(
         &self,
         raw: i32,
+        tag: u64,
         writable: bool,
         word: Encoded,
     ) -> Result<Ticket, RtError> {
@@ -1113,20 +1118,22 @@ impl ShardContext {
             return Err(RtError::DriverLost);
         }
         let ticket = self.take_wait(Some(raw), writable, word)?;
-        self.push_interest(raw, writable, word, ticket)
+        self.push_interest(raw, tag, writable, word, ticket)
     }
 
-    /// Queues the wait `ticket` names for the loop to arm on `raw`: its ticket, or `Capacity` (its slot
-    /// given back) were the registrations' ring full.
+    /// Queues the wait `ticket` names for the loop to arm on `raw` with `tag`: its ticket, or `Capacity`
+    /// (its slot given back) were the registrations' ring full.
     fn push_interest(
         &self,
         raw: i32,
+        tag: u64,
         writable: bool,
         word: Encoded,
         ticket: Ticket,
     ) -> Result<Ticket, RtError> {
         let pushed = self.interests.push(Interest {
             raw,
+            tag,
             writable,
             word,
             ticket,
@@ -1193,6 +1200,7 @@ impl ShardContext {
                 cell.phase.set(WaitPhase::Abandoned);
                 let pushed = self.interests.push(Interest {
                     raw,
+                    tag: crate::interests::tag_of(raw),
                     writable,
                     word,
                     ticket,
@@ -1284,14 +1292,15 @@ impl ShardContext {
             .is_some_and(|cell| cell.phase.get() == WaitPhase::Group)
     }
 
-    /// Arms a member of `group`: a one-shot wait on `raw` (`None`: a simulated socket, which its caller
-    /// registers) for the task `word` names, keyed `key`, which joins the group's list when it fires or
-    /// is refused. Its ticket; `Capacity` when every slot is taken, `NotOnShardThread` for a group that
-    /// is not open here.
+    /// Arms a member of `group`: a one-shot wait on `handle`, a descriptor and the tag the driver arms it
+    /// with ([`ShardContext::register_interest`]; `None`: a simulated socket, which its caller registers),
+    /// for the task `word` names, keyed `key`, which joins the group's list when it fires or is refused.
+    /// Its ticket; `Capacity` when every slot is taken, `NotOnShardThread` for a group that is not open
+    /// here.
     pub(crate) fn group_member(
         &self,
         group: Ticket,
-        raw: Option<i32>,
+        handle: Option<(i32, u64)>,
         writable: bool,
         word: Encoded,
         key: u64,
@@ -1302,13 +1311,13 @@ impl ShardContext {
         if !self.group_live(group) {
             return Err(RtError::NotOnShardThread);
         }
-        let ticket = self.take_wait(raw, writable, word)?;
+        let ticket = self.take_wait(handle.map(|(raw, _)| raw), writable, word)?;
         if let Some(cell) = self.wait_of(ticket) {
             cell.group.set(Some((group.slot, group.generation)));
             cell.key.set(key);
         }
-        match raw {
-            Some(raw) => self.push_interest(raw, writable, word, ticket),
+        match handle {
+            Some((raw, tag)) => self.push_interest(raw, tag, writable, word, ticket),
             None => Ok(ticket),
         }
     }

@@ -29,9 +29,25 @@ use crate::shard::Ticket;
 /// bit is never set.
 pub const HANDLE_TAG: u64 = 1 << 63;
 
+/// Format: the bit that marks a handle's tag as a socket's, a handle this crate opened as one. A driver
+/// watches it as a socket without asking the OS what it is (kqueue's FIFO check, `KqueueDriver::arm`); the
+/// handle's completions carry the tag back, so the loop arms it again as the same kind. Below the handle
+/// tag's bit and above every descriptor's 32 bits.
+pub const SOCKET_TAG: u64 = 1 << 62;
+
 /// The tag a handle's readiness completions carry.
 pub fn tag_of(raw: i32) -> u64 {
     HANDLE_TAG | u64::from(u32::from_ne_bytes(raw.to_ne_bytes()))
+}
+
+/// The tag of a handle this crate opened as a socket: [`tag_of`] with [`SOCKET_TAG`].
+pub fn socket_tag_of(raw: i32) -> u64 {
+    tag_of(raw) | SOCKET_TAG
+}
+
+/// Whether a handle's tag says it is a socket.
+pub fn is_socket_tag(tag: u64) -> bool {
+    tag & (HANDLE_TAG | SOCKET_TAG) == HANDLE_TAG | SOCKET_TAG
 }
 
 /// The handle a completion's tag names, if it is one.

@@ -1030,7 +1030,7 @@ impl Semaphore {
             return None;
         }
         cell.state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
                 free.checked_sub(1)
             })
             .ok()
@@ -1133,7 +1133,7 @@ impl<'a> Future for Acquire<'a> {
         if let Some(cell) = semaphore.cell.cell()
             && cell
                 .state
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
                     free.checked_sub(1)
                 })
                 .is_ok()

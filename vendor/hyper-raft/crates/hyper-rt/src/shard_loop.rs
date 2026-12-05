@@ -961,7 +961,7 @@ impl Shard {
             .and_then(|wanted| {
                 self.core
                     .driver
-                    .arm(interest.raw, wanted, interests::tag_of(interest.raw))
+                    .arm(interest.raw, wanted, interest.tag)
                     .inspect_err(|_| {
                         let _ = self.core.waiting.remove(
                             interest.raw,
@@ -993,12 +993,27 @@ impl Shard {
                 continue;
             };
             let desk = &self.desk;
+            if completion.result < 0 {
+                // The OS refused the registration the driver made for this handle (`Driver::arm`).
+                count(&self.desk.live.interests_refused, 1);
+                let refusal = RtError::DriverRefused {
+                    call: "readiness registration",
+                    code: completion.result.checked_neg(),
+                };
+                self.core
+                    .waiting
+                    .fire(raw, Readiness::READ.union(Readiness::WRITE), |word, ticket| {
+                        desk.refuse_wait(ticket, Encoded::from_word(word), refusal.clone());
+                    });
+                continue;
+            }
             let fired = Readiness::from_bits(completion.result);
             let left = self.core.waiting.fire(raw, fired, |word, ticket| {
                 desk.fire_wait(ticket, Encoded::from_word(word));
             });
+            // Armed again with the tag it fired with, which names its kind as its registration did.
             if !left.is_empty()
-                && let Err(refusal) = self.core.driver.arm(raw, left, interests::tag_of(raw))
+                && let Err(refusal) = self.core.driver.arm(raw, left, completion.user_data)
             {
                 count(&self.desk.live.interests_refused, 1);
                 if refusal == RtError::DriverLost {
