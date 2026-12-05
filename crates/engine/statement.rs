@@ -2493,8 +2493,8 @@ impl Statement {
             }
         }
 
-        let had_durable_wait = !matches!(self.durable_wait, DurableWaitState::None);
-        self.durable_wait = DurableWaitState::None;
+        let durable_wait = std::mem::replace(&mut self.durable_wait, DurableWaitState::None);
+        let had_durable_wait = !matches!(durable_wait, DurableWaitState::None);
         if had_durable_wait {
             // Amphora (PL.9): the statement committed before it waited for durability, so its
             // rows count once here, where no later step reaches `complete_statement_done`.
@@ -2504,6 +2504,23 @@ impl Statement {
         }
         self.release_wait = None;
         let mut reset_error: Option<LimboError> = None;
+        if let DurableWaitState::Pending {
+            switch, commit_ts, ..
+        } = durable_wait
+        {
+            // Amphora (T-T1.3.1): a returned row reported the commit, so it is durable before the
+            // reset returns, as it is when the statement is reset at that row.
+            if self.has_returned_row {
+                match switch.db().wait_durable(commit_ts) {
+                    Ok(()) => switch.clear_owed_through(commit_ts),
+                    Err(err) => capture_reset_error(
+                        &mut reset_error,
+                        err,
+                        "A RETURNING statement's commit was not made durable during reset",
+                    ),
+                }
+            }
+        }
         // Amphora (PL.7): a run reset before its end is not timed.
         self.cost_sample = None;
 

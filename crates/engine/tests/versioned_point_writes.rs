@@ -1751,3 +1751,69 @@ fn t_t1_3_1_fail_statements_stepped_with_a_waker_are_durable_when_the_error_retu
         assert_durable_run(name, &run, expected);
     }
 }
+
+/// T-T1.3.1 (rev3-v3-agy `run_repro2_returning_io_reset.sh`): under `SyncMode::Full`, an `INSERT`,
+/// `UPDATE` or `DELETE ... RETURNING` stepped with a waker past its row to the durable wait
+/// (`StepResult::IO`), then reset or dropped. Expect: when the call returns, the change its row
+/// reported is durable, and a power cut right after keeps it.
+#[test]
+fn t_t1_3_1_returning_statements_reset_or_dropped_in_their_durable_wait_are_durable() {
+    let cases = [
+        DurableCase {
+            name: "insert-returning",
+            setup: &["CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)"],
+            sql: "INSERT INTO items VALUES (1, 20) RETURNING id",
+            check: "SELECT id, qty FROM items ORDER BY id",
+            expected: &[(1, 20)],
+        },
+        DurableCase {
+            name: "update-returning",
+            setup: &[
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)",
+                "INSERT INTO items VALUES (1, 20)",
+            ],
+            sql: "UPDATE items SET qty = 99 WHERE id = 1 RETURNING id, qty",
+            check: "SELECT id, qty FROM items ORDER BY id",
+            expected: &[(1, 99)],
+        },
+        DurableCase {
+            name: "delete-returning",
+            setup: &[
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)",
+                "INSERT INTO items VALUES (1, 20), (2, 30)",
+            ],
+            sql: "DELETE FROM items WHERE id = 1 RETURNING id",
+            check: "SELECT id, qty FROM items ORDER BY id",
+            expected: &[(2, 30)],
+        },
+    ];
+    for reset in [true, false] {
+        for DurableCase {
+            name,
+            setup,
+            sql,
+            check,
+            expected,
+        } in &cases
+        {
+            let run = run_and_cut(setup, sql, check, |stmt| {
+                let waker = Waker::noop();
+                let first = stmt.step_with_waker(waker).unwrap();
+                assert!(matches!(first, StepResult::Row), "{name}: {first:?}");
+                let waited = loop {
+                    match stmt.step_with_waker(waker).unwrap() {
+                        StepResult::Row => {}
+                        StepResult::IO => break true,
+                        StepResult::Done => break false,
+                        other => panic!("{name}: {other:?}"),
+                    }
+                };
+                assert!(waited, "{name}: non-vacuity: the durable wait was reached");
+                if reset {
+                    stmt.reset().unwrap();
+                }
+            });
+            assert_durable_run(&format!("{name} reset={reset}"), &run, expected);
+        }
+    }
+}
