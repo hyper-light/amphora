@@ -3874,12 +3874,6 @@ impl Program {
             self.commit_txn_wal(pager, program_state, rollback)
         }?;
         if !res.is_io() {
-            if self.change_cnt_on {
-                self.connection
-                    .set_changes(program_state.n_change.load(Ordering::SeqCst));
-                self.connection
-                    .add_total_changes(program_state.n_total_change.load(Ordering::SeqCst));
-            }
             let transaction_finished = self.connection.auto_commit.load(Ordering::SeqCst)
                 && self.connection.get_tx_state() == TransactionState::None;
             if transaction_finished {
@@ -3935,6 +3929,13 @@ impl Program {
                         self.connection.commit_temp_schema();
                     }
                 }
+            }
+            // Counted once the storage's verdict is in: a refused commit changed no row.
+            if self.change_cnt_on {
+                self.connection
+                    .set_changes(program_state.n_change.load(Ordering::SeqCst));
+                self.connection
+                    .add_total_changes(program_state.n_total_change.load(Ordering::SeqCst));
             }
         }
         Ok(res)
@@ -4639,7 +4640,11 @@ impl Program {
                 // Schema updated errors do not cause a rollback; the statement will be reprepared and retried,
                 // and the caller is expected to handle transaction cleanup explicitly if needed.
                 Some(LimboError::SchemaUpdated) => {}
-                Some(LimboError::WriteWriteConflict | LimboError::SchemaConflict) => {
+                Some(
+                    LimboError::WriteWriteConflict
+                    | LimboError::SchemaConflict
+                    | LimboError::SerializationFailure,
+                ) => {
                     // These MVCC errors mean the current transaction cannot
                     // commit. Roll it back even if this statement opened a
                     // statement savepoint, as DDL does.
@@ -4679,6 +4684,7 @@ impl Program {
                         Some(ResolveType::Fail) => {
                             // FAIL: Don't rollback the transaction.
                             // Changes made before the error persist.
+                            let mut committable = true;
                             if let Err(end_stmt_err) = state.end_statement(
                                 &self.connection,
                                 pager,
@@ -4689,8 +4695,33 @@ impl Program {
                                     end_stmt_err,
                                     "Failed to release statement savepoint during abort",
                                 );
+                                committable = false;
                             }
-                            if can_autocommit_now {
+                            if committable && can_autocommit_now {
+                                if let Err(e) = execute::vtab_commit_all(&self.connection) {
+                                    capture_abort_error(
+                                        &mut abort_error,
+                                        e,
+                                        "vtab_commit_all failed during FAIL abort",
+                                    );
+                                    committable = false;
+                                }
+                            }
+                            if can_autocommit_now && !committable {
+                                // The statement's savepoint could not be released or its virtual
+                                // tables committed: its transaction is not committed, and keeps
+                                // no row, as an ABORT keeps none.
+                                execute::index_method_abort_statement_all(state);
+                                if let Err(e) = execute::vtab_rollback_all(&self.connection) {
+                                    capture_abort_error(
+                                        &mut abort_error,
+                                        e,
+                                        "vtab_rollback_all failed during FAIL abort",
+                                    );
+                                }
+                                self.rollback_current_txn(pager);
+                                0
+                            } else if can_autocommit_now {
                                 // Autocommit FAIL: commit partial changes.
                                 // This matches halt()'s FAIL+autocommit path.
                                 // Index-method writes were already staged by
@@ -4698,13 +4729,6 @@ impl Program {
                                 // (the resumable path) before abort() ran, so
                                 // there is nothing left to stage here.
                                 let mv_store = self.connection.mv_store();
-                                if let Err(e) = execute::vtab_commit_all(&self.connection) {
-                                    capture_abort_error(
-                                        &mut abort_error,
-                                        e,
-                                        "vtab_commit_all failed during FAIL abort",
-                                    );
-                                }
                                 // A plain FAIL constraint reaches here after halt() committed
                                 // and delivered it, leaving no transaction for this commit; a
                                 // trigger's FAIL (RAISE(FAIL), or an OR FAIL statement in its
@@ -4755,10 +4779,25 @@ impl Program {
                                 } else {
                                     // As halt()'s FAIL commit does when it fails: the error
                                     // aborts the statement's transaction and keeps no row.
+                                    execute::index_method_abort_statement_all(state);
                                     self.rollback_current_txn(pager);
                                     0
                                 }
                             } else {
+                                // As halt() does for a statement that does not end its
+                                // transaction: the transaction delivers the rows kept at its end.
+                                if committable {
+                                    if let Err(e) = execute::index_method_register_transaction_all(
+                                        state,
+                                        &self.connection,
+                                    ) {
+                                        capture_abort_error(
+                                            &mut abort_error,
+                                            e,
+                                            "Failed to register index-method transaction during FAIL abort",
+                                        );
+                                    }
+                                }
                                 state.n_change.load(Ordering::SeqCst)
                             }
                         }

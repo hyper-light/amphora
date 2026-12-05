@@ -2067,3 +2067,410 @@ fn t_t1_3_1_a_read_stopped_at_its_connections_owed_row_leaves_it_durable() {
         );
     }
 }
+
+/// A `FULL` read that returned a row of commit `committed`, and what a power cut right after the
+/// read keeps.
+struct FullRead {
+    seen: Vec<(i64, i64)>,
+    committed: u64,
+    durable_at_read: u64,
+    after_cut: Vec<(i64, i64)>,
+}
+
+fn reopen_pairs(
+    live: &std::path::Path,
+    cut: &std::path::Path,
+    pg: bool,
+    sql: &str,
+) -> Vec<(i64, i64)> {
+    crash_copy(live, cut);
+    let db = open_dialect_db(&cut.join("t.db"), pg);
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    int_pairs(&conn, sql)
+}
+
+/// Runs one `FULL` reader scenario on a fresh database: `scenario` gets the reader's connection,
+/// another connection, and the live directory, and returns its `FullRead`.
+fn full_read(
+    pg: bool,
+    setup: &[&str],
+    scenario: impl FnOnce(
+        &Arc<amphora_engine::Connection>,
+        &Arc<amphora_engine::Connection>,
+        &std::path::Path,
+        &std::path::Path,
+    ) -> FullRead,
+) -> FullRead {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let db = open_dialect_db(&live.join("t.db"), pg);
+    let reader = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let other = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    for each in setup {
+        reader.execute(*each).unwrap();
+    }
+    let storage = reader.versioned_storage().unwrap();
+    storage.sync_through(storage.newest()).unwrap();
+    scenario(&reader, &other, &live, &dir.path().join("cut"))
+}
+
+fn first_pair(stmt: &mut amphora_engine::Statement) -> Vec<(i64, i64)> {
+    assert!(matches!(stmt.step().unwrap(), StepResult::Row));
+    let row = stmt.row().unwrap();
+    vec![(
+        row.get_value(0).as_int().unwrap(),
+        row.get_value(1).as_int().unwrap(),
+    )]
+}
+
+/// T-T1.3.1, AC-NS.2.1 (rev5 v1-agy `run_repro_full_read_undurable_gaps.sh`, v1-claude
+/// `run_repro_write_txn_owed_read.sh`): under `SyncMode::Full`, a read returns a row of a commit
+/// acknowledged undurable (the connection's own made at `OFF` or reset in its durable wait,
+/// another connection's made at `OFF`) from a transaction begun by a write, from a savepoint,
+/// stopped at its row, and from a READ COMMITTED statement's renewed snapshot. Expect: the row is
+/// durable when the read returns it, and a power cut right after the read keeps it.
+#[test]
+fn t_t1_3_1_full_reads_return_only_durable_rows_however_their_snapshot_begins() {
+    const ITEMS: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)";
+    const OTHER: &str = "CREATE TABLE other(id INTEGER PRIMARY KEY)";
+    const READ: &str = "SELECT id, qty FROM items WHERE id = 55";
+    let own_off = |conn: &Arc<amphora_engine::Connection>| {
+        conn.execute("PRAGMA synchronous = OFF").unwrap();
+        conn.execute("INSERT INTO items VALUES (55, 550)").unwrap();
+        conn.execute("PRAGMA synchronous = FULL").unwrap();
+        conn.last_versioned_commit_ts()
+    };
+    let own_reset = |conn: &Arc<amphora_engine::Connection>| {
+        let mut ins = conn.prepare("INSERT INTO items VALUES (55, 550)").unwrap();
+        let first = ins.step_with_waker(Waker::noop()).unwrap();
+        assert!(matches!(first, StepResult::IO), "non-vacuity: {first:?}");
+        ins.reset().unwrap();
+        conn.last_versioned_commit_ts()
+    };
+    type Owe<'a> = &'a dyn Fn(&Arc<amphora_engine::Connection>) -> u64;
+    let mut runs: Vec<(String, FullRead)> = Vec::new();
+    for (name, owe) in [
+        ("own-off", &own_off as Owe),
+        ("own-reset", &own_reset as Owe),
+    ] {
+        runs.push((
+            format!("{name} begin-write-select-rollback"),
+            full_read(false, &[ITEMS, OTHER], |r, _, live, cut| {
+                let committed = owe(r);
+                r.execute("BEGIN").unwrap();
+                r.execute("INSERT INTO other VALUES (1)").unwrap();
+                let seen = int_pairs(r, READ);
+                let durable_at_read = r.versioned_storage().unwrap().durable_published();
+                let after_cut = reopen_pairs(live, cut, false, READ);
+                r.execute("ROLLBACK").unwrap();
+                FullRead {
+                    seen,
+                    committed,
+                    durable_at_read,
+                    after_cut,
+                }
+            }),
+        ));
+    }
+    runs.push((
+        "own-off savepoint-select".to_string(),
+        full_read(false, &[ITEMS], |r, _, live, cut| {
+            let committed = own_off(r);
+            r.execute("SAVEPOINT s").unwrap();
+            let seen = int_pairs(r, READ);
+            let durable_at_read = r.versioned_storage().unwrap().durable_published();
+            let after_cut = reopen_pairs(live, cut, false, READ);
+            r.execute("RELEASE s").unwrap();
+            FullRead {
+                seen,
+                committed,
+                durable_at_read,
+                after_cut,
+            }
+        }),
+    ));
+    runs.push((
+        "other-off row-reset".to_string(),
+        full_read(false, &[ITEMS], |r, w, live, cut| {
+            let committed = own_off_other(w);
+            let mut sel = r.prepare(READ).unwrap();
+            let seen = first_pair(&mut sel);
+            let durable_at_read = r.versioned_storage().unwrap().durable_published();
+            sel.reset().unwrap();
+            let after_cut = reopen_pairs(live, cut, false, READ);
+            FullRead {
+                seen,
+                committed,
+                durable_at_read,
+                after_cut,
+            }
+        }),
+    ));
+    runs.push((
+        "other-off begin-select-rollback".to_string(),
+        full_read(false, &[ITEMS], |r, w, live, cut| {
+            let committed = own_off_other(w);
+            r.execute("BEGIN").unwrap();
+            let seen = int_pairs(r, READ);
+            let durable_at_read = r.versioned_storage().unwrap().durable_published();
+            let after_cut = reopen_pairs(live, cut, false, READ);
+            r.execute("ROLLBACK").unwrap();
+            FullRead {
+                seen,
+                committed,
+                durable_at_read,
+                after_cut,
+            }
+        }),
+    ));
+    runs.push((
+        "other-off postgres-read-committed-renew".to_string(),
+        full_read(
+            true,
+            &["CREATE TABLE items(id BIGINT PRIMARY KEY, qty BIGINT)"],
+            |r, w, live, cut| {
+                r.set_isolation(amphora_engine::storage::versioned::switch::Level::ReadCommitted);
+                r.execute("BEGIN").unwrap();
+                assert_eq!(int_column(r, "SELECT COUNT(*) FROM items"), [0]);
+                w.set_sync_mode(amphora_engine::SyncMode::Off);
+                w.execute("INSERT INTO items VALUES (55, 550)").unwrap();
+                let committed = w.last_versioned_commit_ts();
+                r.renew_snapshot().unwrap();
+                let seen = int_pairs(r, READ);
+                let durable_at_read = r.versioned_storage().unwrap().durable_published();
+                let after_cut = reopen_pairs(live, cut, true, READ);
+                r.execute("ROLLBACK").unwrap();
+                FullRead {
+                    seen,
+                    committed,
+                    durable_at_read,
+                    after_cut,
+                }
+            },
+        ),
+    ));
+    for (name, run) in &runs {
+        assert_eq!(
+            run.seen,
+            [(55, 550)],
+            "{name}: the read sees the acknowledged commit"
+        );
+        assert!(
+            run.durable_at_read >= run.committed,
+            "{name}: a row of commit {} returned before it was durable ({})",
+            run.committed,
+            run.durable_at_read
+        );
+        assert_eq!(
+            run.after_cut, run.seen,
+            "{name}: the row returned was lost to a power cut"
+        );
+    }
+}
+
+fn own_off_other(w: &Arc<amphora_engine::Connection>) -> u64 {
+    w.execute("PRAGMA synchronous = OFF").unwrap();
+    w.execute("INSERT INTO items VALUES (55, 550)").unwrap();
+    w.last_versioned_commit_ts()
+}
+
+/// T-T1.3.1, AC-NS.2.1, AC-CB.4.7 (rev5 v1-agy `run_repro_columnar_copy_bypasses_full_durability.sh`):
+/// under `SyncMode::Full`, an autocommit aggregate a `COLUMNAR` table's column copy answers, after
+/// a commit acknowledged undurable (the reader's own at `OFF` or reset in its durable wait,
+/// another connection's at `OFF`) or one not yet acknowledged (another connection's deferred
+/// group commit). Expect: the acknowledged commit is counted and durable when the aggregate
+/// returns, a power cut keeps it; the unacknowledged one is not counted.
+#[test]
+fn t_t1_3_1_a_full_column_copy_aggregate_counts_durable_commits_and_no_unacknowledged_one() {
+    for case in ["own-off", "own-reset", "other-off", "other-deferred"] {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let db = open_dialect_db(&live.join("t.db"), false);
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER) COLUMNAR")
+            .unwrap();
+        w.execute("INSERT INTO items SELECT value, 1 FROM generate_series(1, 3000)")
+            .unwrap();
+        let storage = w.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        const AGG: &str = "SELECT SUM(qty), COUNT(*) FROM items";
+        for _ in 0..10 {
+            r.prepare(AGG).unwrap().run_collect_rows().unwrap();
+            if storage.copy_counts().copy > 0 {
+                break;
+            }
+        }
+        let copied = storage.copy_counts().copy;
+        assert!(copied > 0, "{case}: non-vacuity: the column copy answers");
+        let committed = match case {
+            "own-off" => {
+                r.execute("PRAGMA synchronous = OFF").unwrap();
+                r.execute("INSERT INTO items VALUES (99999, 550)").unwrap();
+                r.execute("PRAGMA synchronous = FULL").unwrap();
+                r.last_versioned_commit_ts()
+            }
+            "own-reset" => {
+                let mut ins = r.prepare("INSERT INTO items VALUES (99999, 550)").unwrap();
+                let first = ins.step_with_waker(Waker::noop()).unwrap();
+                assert!(
+                    matches!(first, StepResult::IO),
+                    "{case}: non-vacuity: {first:?}"
+                );
+                ins.reset().unwrap();
+                r.last_versioned_commit_ts()
+            }
+            "other-off" => {
+                w.execute("PRAGMA synchronous = OFF").unwrap();
+                w.execute("INSERT INTO items VALUES (99999, 550)").unwrap();
+                w.last_versioned_commit_ts()
+            }
+            _ => {
+                w.set_versioned_deferred_sync(true);
+                w.execute("INSERT INTO items VALUES (99999, 550)").unwrap();
+                w.last_versioned_commit_ts()
+            }
+        };
+        let seen = int_pairs(&r, AGG);
+        let durable = storage.durable_published();
+        assert!(
+            storage.copy_counts().copy > copied,
+            "{case}: non-vacuity: the column copy answered the aggregate"
+        );
+        let after_cut = reopen_pairs(&live, &dir.path().join("cut"), false, AGG);
+        if case == "other-deferred" {
+            assert_eq!(
+                seen,
+                [(3000, 3000)],
+                "{case}: an unacknowledged commit was counted"
+            );
+        } else {
+            assert_eq!(
+                seen,
+                [(3550, 3001)],
+                "{case}: the acknowledged commit is counted"
+            );
+            assert!(
+                durable >= committed,
+                "{case}: commit {committed} counted before it was durable ({durable})"
+            );
+            assert_eq!(
+                after_cut, seen,
+                "{case}: the rows counted were lost to a power cut"
+            );
+        }
+    }
+}
+
+/// AC-NS.2.1 (rev5 v1-agy `run_repro_fail_refusal_changes_corruption.sh`): a FAIL statement whose
+/// commit the storage refuses (`SchemaConflict` after a trigger's `RAISE(FAIL)`; SSI's
+/// `SerializationFailure` after a plain `INSERT OR FAIL`). Expect: `changes()` is 0 and
+/// `total_changes()` is unchanged: a refused commit changed no row.
+#[test]
+fn ac_ns_2_1_a_refused_fail_commit_counts_no_change() {
+    let cases = [
+        RefusedFailCase {
+            name: "trigger-raise-fail-schema-conflict",
+            setup: &[
+                "CREATE TABLE t1(id INTEGER PRIMARY KEY, v INTEGER)",
+                "CREATE TRIGGER tr BEFORE INSERT ON t1 WHEN NEW.id = 2 \
+                     BEGIN SELECT RAISE(FAIL, 'boom'); END",
+            ],
+            reader: None,
+            interfere: &["CREATE TABLE unrelated(x INTEGER)"],
+            at_tick: 30,
+            sql: "INSERT INTO t1 VALUES (1, 10), (2, 20)",
+            refusal: |e| matches!(e, LimboError::SchemaConflict),
+            check: "SELECT id, v FROM t1 ORDER BY id",
+            follow_up: "",
+            after_follow_up: &[],
+        },
+        RefusedFailCase {
+            name: "plain-insert-or-fail-ssi",
+            setup: &[
+                "CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER)",
+                "CREATE TABLE b(id INTEGER PRIMARY KEY, v INTEGER)",
+                "CREATE TABLE dummy(id INTEGER PRIMARY KEY)",
+                "INSERT INTO a VALUES (1, 10)",
+                "INSERT INTO b VALUES (1, 10), (2, 20)",
+                "INSERT INTO dummy VALUES (1), (2), (3), (4), (5)",
+            ],
+            reader: Some("SELECT v FROM b WHERE id = 1"),
+            interfere: &["UPDATE a SET v = 999 WHERE id = 1", "COMMIT"],
+            at_tick: 25,
+            sql: "INSERT OR FAIL INTO b SELECT 100, v FROM a UNION ALL SELECT 2, 999",
+            refusal: |e| matches!(e, LimboError::SerializationFailure),
+            check: "SELECT id, v FROM b ORDER BY id",
+            follow_up: "",
+            after_follow_up: &[],
+        },
+    ];
+    for case in &cases {
+        let name = case.name;
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_dialect_db(&dir.path().join("t.db"), false);
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let other = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        for each in case.setup {
+            conn.execute(*each).unwrap();
+        }
+        let before = int_pairs(&other, case.check);
+        let total_before = conn.total_changes();
+        if let Some(reader) = case.reader {
+            other.execute("BEGIN").unwrap();
+            other.prepare(reader).unwrap().run_collect_rows().unwrap();
+        }
+        let fired = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let (fired_in, ticks_in, other_in) =
+            (Arc::clone(&fired), Arc::clone(&ticks), Arc::clone(&other));
+        let (interfere, at_tick) = (case.interfere, case.at_tick);
+        conn.set_progress_handler(
+            1,
+            Some(Box::new(move || {
+                let n = ticks_in.fetch_add(1, Ordering::SeqCst);
+                if n >= at_tick && !fired_in.swap(true, Ordering::SeqCst) {
+                    for each in interfere {
+                        other_in.execute(*each).unwrap();
+                    }
+                }
+                false
+            })),
+        );
+        let res = conn.execute(case.sql);
+        conn.set_progress_handler(0, None);
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "{name}: non-vacuity: the other connection ran inside the statement"
+        );
+        let err = res.expect_err(name);
+        assert!((case.refusal)(&err), "{name}: returned {err:?}");
+        assert_eq!(
+            int_pairs(&other, case.check),
+            before,
+            "{name}: a row was kept"
+        );
+        assert_eq!(conn.changes(), 0, "{name}: changes() counts a row not kept");
+        assert_eq!(
+            conn.total_changes(),
+            total_before,
+            "{name}: total_changes() counts a row not kept"
+        );
+    }
+}

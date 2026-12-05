@@ -616,6 +616,29 @@ pub(crate) enum FastRowidOutcome {
     Fallback,
 }
 
+/// What an analytic statement answered by a column copy reads at ([`Switch::reading`]).
+pub(crate) enum Reading {
+    /// The connection's transaction.
+    Txn(SharedTxn),
+    /// An autocommit statement's own snapshot, closed by [`Switch::close_reading`].
+    Own(OwnSnapshot),
+}
+
+pub(crate) struct OwnSnapshot {
+    pub(crate) snap: Snapshot,
+    pin: OwnPin,
+}
+
+enum OwnPin {
+    /// A durable snapshot pinned in a worker slot, with the SSI sequence its close checks.
+    Slot {
+        slot: usize,
+        ssi_seq_before: Option<u64>,
+    },
+    /// A snapshot of every commit published.
+    Visible,
+}
+
 /// How a statement opening a cursor stands to the transaction the open begins when none is open
 /// (`AC-NS.2.1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -791,9 +814,16 @@ impl std::ops::DerefMut for SwitchStateGuard<'_> {
     }
 }
 
-impl Drop for SwitchStateGuard<'_> {
+impl SwitchStateGuard<'_> {
+    /// Runs `f` with the state's lock released, as a release would leave it, and retaken after:
+    /// how a wait for durability (an `F_FULLFSYNC`) runs without holding the connection's state.
+    fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        self.publish_fast_flags();
+        parking_lot::MutexGuard::unlocked(&mut self.guard, f)
+    }
+
     #[inline]
-    fn drop(&mut self) {
+    fn publish_fast_flags(&self) {
         let state = &*self.guard;
         let idle_clean = matches!(state.tx, ActiveTx::None)
             && state.failed.is_none()
@@ -808,6 +838,13 @@ impl Drop for SwitchStateGuard<'_> {
         let bits = (if idle_clean { FAST_FLAG_IDLE_CLEAN } else { 0 })
             | (if is_ssi { FAST_FLAG_IS_SSI } else { 0 });
         self.fast_flags.store(bits, Ordering::Release);
+    }
+}
+
+impl Drop for SwitchStateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.publish_fast_flags();
     }
 }
 
@@ -973,6 +1010,32 @@ impl Switch {
             || self.db.header_content_ts() > durable_ts
     }
 
+    /// The commit a `FULL` snapshot begun at `start` must wait to be durable before it is read,
+    /// or `None` (T-T1.3.1): the newest commit it shows that was acknowledged undurable (this
+    /// connection's owed ones, another's at `OFF`) or that its snapshot was begun past
+    /// `durable_published` to read (a schema, catalog or header change), up to `start`, so commits
+    /// made after the snapshot never extend the wait. A snapshot at or below `durable_published`,
+    /// every clean read's, costs one load past the mode.
+    #[inline]
+    fn owed_by_snapshot(&self, start: Ts) -> Option<Ts> {
+        if self.sync_mode() != SyncMode::Full {
+            return None;
+        }
+        let durable = self.db.durable_published();
+        if start <= durable {
+            return None;
+        }
+        let shown = self
+            .owes
+            .load(Ordering::Acquire)
+            .max(self.reparse_at.load(Ordering::Acquire))
+            .max(self.db.unflushed_external_ts())
+            .max(self.db.v.catalog_changed_at())
+            .max(self.db.header_content_ts())
+            .min(start);
+        (shown > durable).then_some(shown)
+    }
+
     /// Clears `owes` when every unsynced commit this connection made is covered by `durable_ts`,
     /// leaving `owes` intact if a newer unsynced commit raced ahead.
     pub(crate) fn clear_owed_through(&self, durable_ts: Ts) {
@@ -1043,7 +1106,8 @@ impl Switch {
     }
 
     /// A READ COMMITTED transaction's next statement's snapshot: every durable commit published
-    /// now (or latest `visible` when `synchronous = OFF` or this connection owes unsynced writes);
+    /// now (or latest `visible` when `synchronous = OFF` or this connection owes unsynced writes,
+    /// made durable first at `FULL` as far as the statement reads it: [`Switch::owed_by_snapshot`]);
     /// any other level keeps its own (docs/design/postgres.md section 8).
     pub(crate) fn renew(&self) -> Result<()> {
         let shared = {
@@ -1058,21 +1122,25 @@ impl Switch {
         };
         let mode = self.sync_mode();
         let durable_ts = self.db.durable_published();
-        let mut guard = shared.lock();
-        match guard.as_mut() {
-            Some(txn) => {
-                let needs_latest =
-                    self.needs_latest_snapshot(durable_ts, false) || txn.max_seen_ts() > durable_ts;
-                if needs_latest {
-                    self.db.v.clock.renew(txn)?;
-                } else {
-                    self.db.v.clock.renew_durable(txn)?;
-                }
-                if mode == SyncMode::Off {
-                    self.db.record_unflushed_external(txn.start);
-                }
-                Ok(())
+        let start = {
+            let mut guard = shared.lock();
+            let Some(txn) = guard.as_mut() else {
+                return Ok(());
+            };
+            let needs_latest =
+                self.needs_latest_snapshot(durable_ts, false) || txn.max_seen_ts() > durable_ts;
+            if needs_latest {
+                self.db.v.clock.renew(txn)?;
+            } else {
+                self.db.v.clock.renew_durable(txn)?;
             }
+            if mode == SyncMode::Off {
+                self.db.record_unflushed_external(txn.start);
+            }
+            txn.start
+        };
+        match self.owed_by_snapshot(start) {
+            Some(owed) => self.settle_durable(owed),
             None => Ok(()),
         }
     }
@@ -1232,12 +1300,72 @@ impl Switch {
     /// transaction one begun now, as the statement's first cursor would begin it, so its later
     /// statements read the same snapshot; in autocommit none (the statement reads at a snapshot
     /// of its own).
-    pub(crate) fn reading(&self, autocommit: bool) -> Result<Option<SharedTxn>> {
-        let open = self.state.lock().shared_txn().cloned();
+    pub(crate) fn reading(&self, autocommit: bool) -> Result<Reading> {
+        let (open, is_ssi) = {
+            let state = self.state.lock();
+            (state.shared_txn().cloned(), self.is_ssi(&state))
+        };
         match open {
-            Some(txn) => Ok(Some(txn)),
-            None if autocommit => Ok(None),
-            None => self.txn().map(Some),
+            Some(txn) => Ok(Reading::Txn(txn)),
+            None if autocommit => self.own_snapshot(is_ssi).map(Reading::Own),
+            None => self.txn().map(Reading::Txn),
+        }
+    }
+
+    /// An autocommit statement's own snapshot, taken as its first cursor's would be
+    /// ([`Switch::access_for_open`]): at `FULL`, a safe durable one when there is one, else every
+    /// commit published, made durable first as far as it is read ([`Switch::owed_by_snapshot`]);
+    /// at `OFF`, every commit published, marked externally visible.
+    fn own_snapshot(&self, is_ssi: bool) -> Result<OwnSnapshot> {
+        let mode = self.sync_mode();
+        if mode == SyncMode::Full {
+            if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable(is_ssi)? {
+                return Ok(OwnSnapshot {
+                    snap,
+                    pin: OwnPin::Slot {
+                        slot,
+                        ssi_seq_before,
+                    },
+                });
+            }
+        }
+        let snap = self.db.snapshot()?;
+        if mode == SyncMode::Off {
+            self.db.record_unflushed_external(snap.start);
+        }
+        if let Some(owed) = self.owed_by_snapshot(snap.start) {
+            if let Err(e) = self.settle_durable(owed) {
+                self.db.close_snapshot(snap);
+                return Err(e);
+            }
+        }
+        Ok(OwnSnapshot {
+            snap,
+            pin: OwnPin::Visible,
+        })
+    }
+
+    /// Closes an autocommit statement's own snapshot ([`Switch::reading`]). A durable one read
+    /// under SSI is refused, typed, when a transaction with an rw-antidependency out committed
+    /// while it was read, as [`Switch::end`] refuses a cursor's.
+    pub(crate) fn close_reading(&self, own: OwnSnapshot) -> Result<()> {
+        match own.pin {
+            OwnPin::Slot {
+                slot,
+                ssi_seq_before,
+            } => {
+                self.db.v.clock.close_snapshot_slot(slot);
+                match ssi_seq_before {
+                    Some(seq) if self.db.v.clock.out_first_seq() != seq => {
+                        Err(LimboError::SerializationFailure)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            OwnPin::Visible => {
+                self.db.close_snapshot(own.snap);
+                Ok(())
+            }
         }
     }
 
@@ -1372,10 +1500,12 @@ impl Switch {
     /// when available to avoid per-statement `Arc<Mutex<_>>` heap allocations). Write statements
     /// (`for_write == true`) always begin at `visible`, sealed first unless the statement is an
     /// [`Opening::AutocommitBlindWrite`]; clean read-only `FULL` statements begin at
-    /// `durable_visible` whenever no external undurable state or schema change exists.
+    /// `durable_visible` whenever no external undurable state or schema change exists. At `FULL`,
+    /// what a snapshot begun past `durable_published` shows acknowledged is durable before it is
+    /// returned ([`Switch::settle_snapshot`]), whether it begins with a read or a write.
     fn txn_locked(
         &self,
-        state: &mut SwitchState,
+        state: &mut SwitchStateGuard<'_>,
         for_write: bool,
         opening: Opening,
     ) -> Result<SharedTxn> {
@@ -1392,22 +1522,13 @@ impl Switch {
             return Err(error);
         }
         let mode = self.sync_mode();
-        // A `FULL` read sees this connection's own commits, and a read can stop at any row and
-        // end without the durability a transaction's end gives: a commit still owed (its
-        // statement reset in its durable wait, or made at OFF) is durable before the read begins.
-        if !for_write && mode == SyncMode::Full {
-            let owed = self.owes.load(Ordering::Acquire);
-            if owed != 0 {
-                self.settle_durable(owed)?;
-            }
-        }
         let durable_ts = self.db.durable_published();
         let needs_latest = self.needs_latest_snapshot(durable_ts, for_write);
         let header_at = self.header_at.load(Ordering::Acquire);
 
         let spare_empty = match state.spare_txn.take() {
             Some(SpareTxn::Warm(mut warm)) => {
-                let mut rebegun = false;
+                let mut rebegun_at: Option<Ts> = None;
                 let mut rebegin_err: Option<LimboError> = None;
                 if let Some(slot_opt) = Arc::get_mut(&mut warm).map(Mutex::get_mut) {
                     if let Some(txn) = slot_opt.as_mut() {
@@ -1427,7 +1548,7 @@ impl Switch {
                                     if header_at != u64::MAX {
                                         txn.schema_seen_by(header_at);
                                     }
-                                    rebegun = true;
+                                    rebegun_at = Some(txn.start);
                                 }
                                 Err(e) => {
                                     rebegin_err = Some(e);
@@ -1440,8 +1561,9 @@ impl Switch {
                     state.spare_txn = Some(SpareTxn::Warm(warm));
                     return Err(err);
                 }
-                if rebegun {
+                if let Some(start) = rebegun_at {
                     state.tx = ActiveTx::Txn(warm.clone());
+                    self.settle_snapshot(state, start)?;
                     return Ok(warm);
                 }
                 *warm.lock() = None;
@@ -1476,6 +1598,7 @@ impl Switch {
         if header_at != u64::MAX {
             began.schema_seen_by(header_at);
         }
+        let start = began.start;
         let txn = match spare_empty {
             Some(spare) if Arc::strong_count(&spare) == 1 => {
                 *spare.lock() = Some(began);
@@ -1484,7 +1607,57 @@ impl Switch {
             _ => Arc::new(Mutex::new(Some(began))),
         };
         state.tx = ActiveTx::Txn(txn.clone());
+        self.settle_snapshot(state, start)?;
         Ok(txn)
+    }
+
+    /// Makes durable what the connection's `FULL` snapshot begun at `start` would show undurable
+    /// ([`Switch::owed_by_snapshot`]) before its first read, the connection's state unlocked for
+    /// the wait (T-T1.3.1).
+    fn settle_snapshot(&self, state: &mut SwitchStateGuard<'_>, start: Ts) -> Result<()> {
+        match self.owed_by_snapshot(start) {
+            Some(owed) => state.unlocked(|| self.settle_durable(owed)),
+            None => Ok(()),
+        }
+    }
+
+    fn is_ssi(&self, state: &SwitchState) -> bool {
+        state.level.map_or_else(
+            || self.db.v.validation() == Validation::Ssi,
+            |lvl| lvl == Level::Serializable,
+        )
+    }
+
+    /// A durable snapshot pinned in a worker slot that a clean read-only `FULL` read may take with
+    /// no `Txn`, with the SSI sequence its end checks; `None` when it is not safe: when the read
+    /// must see past it (strict serializability), or under SSI when it is not a safe snapshot
+    /// (Ports & Grittner §4.3).
+    #[inline]
+    fn pin_safe_durable(&self, is_ssi: bool) -> Result<Option<(usize, Snapshot, Option<u64>)>> {
+        let seq_before = if is_ssi {
+            Some(self.db.v.clock.out_first_seq())
+        } else {
+            None
+        };
+        let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
+        let hint = if raw_hint == usize::MAX {
+            None
+        } else {
+            Some(raw_hint)
+        };
+        let Some((slot, snap)) = self.db.v.clock.pin_durable_read_snapshot_slot(hint)? else {
+            return Ok(None);
+        };
+        self.last_snap_slot.store(slot, Ordering::Relaxed);
+        let safe = !self.needs_latest_snapshot(snap.start, false)
+            && (!is_ssi
+                || (self.db.v.clock.max_out_first_commit_ts() <= snap.start
+                    && self.db.v.clock.has_no_older_open_txn(snap.start)));
+        if safe {
+            return Ok(Some((slot, snap, seq_before)));
+        }
+        self.db.v.clock.close_snapshot_slot(slot);
+        Ok(None)
     }
 
     /// Resolves cursor [`Access`] for a statement opening a tree: clean read-only autocommit
@@ -1493,7 +1666,7 @@ impl Switch {
     /// per-row `txn.lock()` and read-set tracking (`AC-NS.2.1`).
     fn access_for_open(
         &self,
-        state: &mut SwitchState,
+        state: &mut SwitchStateGuard<'_>,
         for_write: bool,
         opening: Opening,
     ) -> Result<Access> {
@@ -1514,36 +1687,14 @@ impl Switch {
             && state.named.is_empty()
             && self.sync_mode() == SyncMode::Full
         {
-            let is_ssi = state.level.map_or_else(
-                || self.db.v.validation() == Validation::Ssi,
-                |lvl| lvl == Level::Serializable,
-            );
-            let seq_before = if is_ssi {
-                Some(self.db.v.clock.out_first_seq())
-            } else {
-                None
-            };
-            let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
-            let hint = if raw_hint == usize::MAX {
-                None
-            } else {
-                Some(raw_hint)
-            };
-            if let Some((slot, snap)) = self.db.v.clock.pin_durable_read_snapshot_slot(hint)? {
-                self.last_snap_slot.store(slot, Ordering::Relaxed);
-                let safe = !self.needs_latest_snapshot(snap.start, false)
-                    && (!is_ssi
-                        || (self.db.v.clock.max_out_first_commit_ts() <= snap.start
-                            && self.db.v.clock.has_no_older_open_txn(snap.start)));
-                if safe {
-                    state.tx = ActiveTx::ReadOnlySnap {
-                        slot,
-                        snap,
-                        ssi_seq_before: seq_before,
-                    };
-                    return Ok(Access::Read(snap));
-                }
-                self.db.v.clock.close_snapshot_slot(slot);
+            let is_ssi = self.is_ssi(state);
+            if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable(is_ssi)? {
+                state.tx = ActiveTx::ReadOnlySnap {
+                    slot,
+                    snap,
+                    ssi_seq_before,
+                };
+                return Ok(Access::Read(snap));
             }
         }
         self.txn_locked(state, for_write, opening)
