@@ -170,6 +170,11 @@ struct Catalog {
 /// function of the schema alone, since `pg_class` and `pg_attribute` are the built-in rows and the
 /// schema's tables, and [`Connection::schema_generation`] changes with every mutation, replacement
 /// and rollback of the schema and never repeats, so the answers hold exactly while it is unchanged.
+///
+/// Each answer of something the schema has is kept, so those are bounded by the schema. An answer
+/// that a name or oid is not there is kept only while fewer are kept than answers of what is, so
+/// lookups of names that are not there never grow what a session keeps past twice what its schema
+/// answers.
 #[derive(Default)]
 struct Answers {
     generation: Option<u64>,
@@ -178,7 +183,42 @@ struct Answers {
     names: BTreeMap<u32, Option<(u32, String)>>,
     namespace_names: BTreeMap<u32, Option<String>>,
     columns: BTreeMap<u32, Vec<Column>>,
-    _held: Vec<Charge>,
+    found: usize,
+    absent: usize,
+    held: Kept,
+}
+
+/// The bytes of a session's kept answers held of the caches' budget as one charge, grown as an
+/// answer is kept ([`Budget::hold`]) and given back whole as the answers go ([`Budget::give`]).
+#[derive(Default)]
+struct Kept {
+    budget: Option<Arc<Budget>>,
+    bytes: u64,
+}
+
+impl Kept {
+    /// `bytes` more held of `budget`'s caches: false, nothing held, when there is no room.
+    fn grow(&mut self, budget: &Arc<Budget>, bytes: u64) -> bool {
+        let Some(after) = self.bytes.checked_add(bytes) else {
+            return false;
+        };
+        if budget.hold(Use::Caches, bytes).is_err() {
+            return false;
+        }
+        if self.budget.is_none() {
+            self.budget = Some(Arc::clone(budget));
+        }
+        self.bytes = after;
+        true
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.give(Use::Caches, self.bytes);
+        }
+    }
 }
 
 impl Catalog {
@@ -210,27 +250,46 @@ impl Catalog {
     }
 
     /// Keeps an answer read at schema generation `of`, `bytes` of the caches', when that is still
-    /// the connection's and the budget has room: an answer it has no room for is read again.
-    fn keep(&self, of: Option<u64>, bytes: usize, keep: impl FnOnce(&mut Answers)) {
+    /// the connection's, the budget has room, and, for an answer that something is not there
+    /// (`found` false), fewer such are kept than answers of what is: one not kept is read again.
+    fn keep(&self, of: Option<u64>, bytes: usize, found: bool, keep: impl FnOnce(&mut Answers)) {
         let Some(mut answers) = self.answers() else {
             return;
         };
         if of.is_none() || answers.generation != of {
             return;
         }
-        if let Some(budget) = &self.budget {
-            match budget.take(Use::Caches, u64::try_from(bytes).unwrap_or(u64::MAX)) {
-                Ok(charge) => answers._held.push(charge),
-                Err(_) => return,
-            }
+        if !found && answers.absent >= answers.found {
+            return;
+        }
+        if let Some(budget) = &self.budget
+            && !answers
+                .held
+                .grow(budget, u64::try_from(bytes).unwrap_or(u64::MAX))
+        {
+            return;
+        }
+        if found {
+            answers.found = answers.found.saturating_add(1);
+        } else {
+            answers.absent = answers.absent.saturating_add(1);
         }
         keep(&mut answers);
     }
 }
 
-/// A kept answer's bytes: its entry and the text it holds.
+/// The entries a node of std's `BTreeMap` holds at most, `2 * B - 1` with `B = 6`, and at least
+/// once split, `B - 1` (`CAPACITY`, `MIN_LEN_AFTER_SPLIT`, library/alloc/src/collections/btree/
+/// node.rs): a kept entry takes at most `CAPACITY / MIN_LEN_AFTER_SPLIT` of its slot's bytes.
+const BTREE_CAPACITY: usize = 11;
+const BTREE_MIN_LEN: usize = 5;
+
+/// A kept answer's bytes: its entry's share of the map's nodes and the text it holds.
 fn kept_bytes<T>(text: usize) -> usize {
-    std::mem::size_of::<T>().saturating_add(text)
+    std::mem::size_of::<T>()
+        .saturating_mul(BTREE_CAPACITY)
+        .div_ceil(BTREE_MIN_LEN)
+        .saturating_add(text)
 }
 
 fn oid_of(value: Option<&Value>) -> Option<u32> {
@@ -266,7 +325,7 @@ impl Relations for Catalog {
         )?;
         let found = rows.first().and_then(|row| oid_of(row.first()));
         let bytes = kept_bytes::<(String, Option<u32>)>(name.len());
-        self.keep(of, bytes, |answers| {
+        self.keep(of, bytes, found.is_some(), |answers| {
             answers.namespaces.insert(name.to_owned(), found);
         });
         found
@@ -297,7 +356,7 @@ impl Relations for Catalog {
         )?;
         let found = rows.first().and_then(|row| oid_of(row.first()));
         let bytes = kept_bytes::<(u32, String, Option<u32>)>(name.len());
-        self.keep(of, bytes, |answers| {
+        self.keep(of, bytes, found.is_some(), |answers| {
             answers
                 .relations
                 .entry(namespace)
@@ -329,6 +388,7 @@ impl Relations for Catalog {
         self.keep(
             of,
             kept_bytes::<(u32, Option<(u32, String)>)>(text),
+            found.is_some(),
             |answers| {
                 answers.names.insert(oid, found.clone());
             },
@@ -350,7 +410,8 @@ impl Relations for Catalog {
         )?;
         let found = rows.first().and_then(|row| text_of(row.first()));
         let text = found.as_ref().map_or(0, String::len);
-        self.keep(of, kept_bytes::<(u32, Option<String>)>(text), |answers| {
+        let bytes = kept_bytes::<(u32, Option<String>)>(text);
+        self.keep(of, bytes, found.is_some(), |answers| {
             answers.namespace_names.insert(oid, found.clone());
         });
         found
@@ -384,7 +445,7 @@ impl Relations for Catalog {
             .iter()
             .map(|column| kept_bytes::<Column>(column.name.len()))
             .fold(kept_bytes::<(u32, Vec<Column>)>(0), usize::saturating_add);
-        self.keep(of, bytes, |answers| {
+        self.keep(of, bytes, !columns.is_empty(), |answers| {
             answers.columns.insert(oid, columns.clone());
         });
         columns
@@ -1410,6 +1471,8 @@ impl Executor {
     /// The executor whose prepared statements and portals are charged to `budget`, as its session is.
     #[must_use]
     pub fn charged_to(mut self, budget: Arc<Budget>) -> Self {
+        // What was kept before, uncharged (the search path's schemas, read as it was made), goes.
+        self.catalog.answers = RefCell::default();
         self.catalog.budget = Some(Arc::clone(&budget));
         self.budget = Some(budget);
         self
@@ -5027,6 +5090,63 @@ mod tests {
         assert_eq!(sqlstates(&out), vec!["53200".to_owned()]);
         executor.sync(&mut out).unwrap();
         assert_eq!(budget.held(Use::Sessions), before);
+    }
+
+    /// CLAUDE.md section 2 (every cache has a bound) and AC-MB.1.2: what a session keeps of the
+    /// catalog is bounded by its schema, whatever names it looks up, so it never takes a budget
+    /// another session needs. Do: under a 2 MiB budget, SELECT from 50,000 distinct tables that
+    /// are not there. Expect: each `42P01`, the caches' charge after the last no more than after
+    /// the first thousand, and another session's SELECT answers its row.
+    #[test]
+    fn lookups_of_missing_tables_keep_a_bounded_catalog_and_starve_no_session() {
+        use super::super::session::Statements;
+        use crate::memory::Use;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.db");
+        let database = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = SessionRole {
+            name: "ada",
+            superuser: true,
+        };
+        let limit = Arc::new(std::sync::atomic::AtomicU64::new(2 << 20));
+        let budget = Budget::new(Box::new(Limit(limit)));
+        let mut a = database
+            .session(role, "UTC", 1)
+            .unwrap()
+            .charged_to(Arc::clone(&budget));
+        let mut b = database
+            .session(role, "UTC", 2)
+            .unwrap()
+            .charged_to(Arc::clone(&budget));
+        let mut out = Vec::new();
+        for sql in ["CREATE TABLE t (a int4)", "INSERT INTO t (a) VALUES (1)"] {
+            b.simple_query(sql, &mut out).unwrap();
+        }
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+        let mut after_first = None;
+        for n in 0..50_000 {
+            out.clear();
+            a.simple_query(&format!("SELECT a FROM missing_{n}"), &mut out)
+                .unwrap();
+            assert_eq!(sqlstates(&out), vec!["42P01".to_owned()], "missing_{n}");
+            if n == 999 {
+                after_first = Some(budget.held(Use::Caches));
+            }
+        }
+        let after_first = after_first.unwrap();
+        assert!(
+            budget.held(Use::Caches) <= after_first,
+            "{} after 50,000 lookups, {after_first} after 1,000",
+            budget.held(Use::Caches)
+        );
+        out.clear();
+        b.simple_query("SELECT a FROM t", &mut out).unwrap();
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+        assert_eq!(first_columns(&out), vec![Some("1".to_owned())]);
     }
 
     /// AC-PG.1.4 (READ COMMITTED: each statement sees what committed before it began, 19's
