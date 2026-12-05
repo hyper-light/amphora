@@ -174,6 +174,12 @@ fn journal_file(seq: u64) -> File {
 }
 
 /// The bytes `pages` pages take in the data file.
+/// The redo bytes that make a checkpoint due after one left `checkpointed` data bytes: as many as
+/// the data file held, a page at least ([`Database::checkpoint_when_due`]).
+fn checkpoint_threshold(checkpointed: u64) -> u64 {
+    checkpointed.max(u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX))
+}
+
 fn data_bytes(pages: u64) -> Result<u64> {
     to_u64(PAGE_SIZE)?
         .checked_mul(pages)
@@ -1563,6 +1569,7 @@ impl Database {
         // ([`Redo::switch`]).
         let turn = usize::from(!stamp.seq.is_multiple_of(2));
         let redo = Arc::new(Redo::new(replay.ends, turn, stamp.ts, replay.newest)?);
+        redo.bound_logged_lag(checkpoint_threshold(data_bytes(stamp.allocated)?));
         let lz4_scratch = Lz4ScratchInner::new(
             v.pool.source().map(|_| v.clock.budget().credit_source()),
             redo.lane_count(),
@@ -1708,6 +1715,7 @@ impl Database {
         v.pool.settle(epoch, allocated)?;
         v.clock.enable_durable_snapshots(0);
         let redo = Arc::new(Redo::new(ends, 0, 0, 0)?);
+        redo.bound_logged_lag(checkpoint_threshold(data_bytes(allocated)?));
         let lz4_scratch = Lz4ScratchInner::new(
             v.pool.source().map(|_| v.clock.budget().credit_source()),
             redo.lane_count(),
@@ -3105,8 +3113,7 @@ impl Database {
 
     #[inline]
     fn checkpoint_threshold(&self) -> u64 {
-        let at_least = u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX);
-        self.checkpointed.load(Ordering::Acquire).max(at_least)
+        checkpoint_threshold(self.checkpointed.load(Ordering::Acquire))
     }
 
     #[inline]
@@ -3739,8 +3746,10 @@ impl Database {
             // Commits up to T are in the file now; the redo file switched from holds no others.
             self.redo.cut(&*self.disk, from, stamp.ts)?;
             self.v.clock.advance_durable(stamp.ts);
-            self.checkpointed
-                .store(data_bytes(stamp.allocated)?, Ordering::Release);
+            let checkpointed = data_bytes(stamp.allocated)?;
+            self.checkpointed.store(checkpointed, Ordering::Release);
+            self.redo
+                .bound_logged_lag(checkpoint_threshold(checkpointed));
             self.settled_catalog.store(catalog, Ordering::Release);
             self.settled_header_epoch
                 .store(header_ep, Ordering::Release);

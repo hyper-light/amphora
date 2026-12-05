@@ -30,7 +30,6 @@
 //! only `val_len` (`u32`) + `value`.
 
 use super::disk::{Disk, File};
-use super::page::PAGE_SIZE;
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{contention_shard_count, CachePadded};
 use crate::error::LimboError;
@@ -1149,11 +1148,6 @@ struct InFlightSlot(AtomicU64);
 
 /// Number of fixed cache-line-padded in-flight slots, matching `CommitCombiner`'s 64-bit mask.
 const IN_FLIGHT_SLOTS: usize = u64::BITS as usize;
-
-/// Per-stripe byte batch threshold before folding stripe-local logged bytes into `Redo::logged`
-/// (`16 * PAGE_SIZE` = 64 KiB, keeping `Redo::logged_fast()` cache-line writes infrequent while
-/// exact [`Redo::logged`] sums all stripes' unreported bytes).
-const LOGGED_FOLD_BYTES: u64 = (PAGE_SIZE as u64).saturating_mul(16);
 
 /// What the log's flushes have done: their count and the records they carried. Records over
 /// flushes is the group size, which no constant sets: each flush carries what arrived while the
@@ -2378,6 +2372,10 @@ pub struct Redo {
     /// a checkpoint last cut the turn ([`Redo::cut`]), with what they held as the log was
     /// recovered ([`Redo::logged`]).
     logged: [CachePadded<AtomicU64>; 2],
+    /// Stripe-local logged bytes each stripe holds back before folding them into `logged`: the
+    /// checkpoint threshold split across every stripe ([`Redo::bound_logged_lag`]), so
+    /// [`Redo::logged_fast`] trails the exact count by at most one threshold.
+    fold_bytes: CachePadded<AtomicU64>,
     /// A flush failed, of the log or a checkpoint: what it held may be lost, so nothing more is
     /// logged or made durable (as the store's flusher, store.md decision 9).
     failed: CachePadded<AtomicBool>,
@@ -2470,6 +2468,7 @@ impl Redo {
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
             logged: logged.map(|v| CachePadded(AtomicU64::new(v))),
+            fold_bytes: CachePadded(AtomicU64::new(1)),
             failed: CachePadded(AtomicBool::new(false)),
             in_flight,
             in_flight_overflow: parking_lot::Mutex::new(SmallVec::new()),
@@ -2875,7 +2874,7 @@ impl Redo {
             }
             if let Some(unrep) = stripe.unreported_logged.get(turn) {
                 let next = unrep.load(Ordering::Relaxed).saturating_add(n);
-                if next >= LOGGED_FOLD_BYTES {
+                if next >= self.fold_bytes.load(Ordering::Relaxed) {
                     unrep.store(0, Ordering::Release);
                     next
                 } else {
@@ -3533,8 +3532,22 @@ impl Redo {
         self.held(0).saturating_add(self.held(1))
     }
 
-    /// Fast O(1) folded byte count for commit-path `checkpoint_when_due` checks (within at most
-    /// `stripes * PAGE_SIZE` of exact [`Redo::logged`]).
+    /// Splits `checkpoint_threshold` redo bytes across every append stripe as the bytes each holds
+    /// back before folding them into [`Redo::logged_fast`], which then trails the exact
+    /// [`Redo::logged`] by less than one threshold: a due checkpoint is seen by twice it at most.
+    pub(crate) fn bound_logged_lag(&self, checkpoint_threshold: u64) {
+        let stripes = self
+            .lanes
+            .iter()
+            .map(|lane| lane.stripes.len())
+            .sum::<usize>()
+            .max(1);
+        let per_stripe = checkpoint_threshold / u64::try_from(stripes).unwrap_or(u64::MAX);
+        self.fold_bytes.store(per_stripe.max(1), Ordering::Relaxed);
+    }
+
+    /// Fast O(1) folded byte count for commit-path `checkpoint_when_due` checks (less than one
+    /// checkpoint threshold below exact [`Redo::logged`], [`Redo::bound_logged_lag`]).
     #[inline]
     pub(crate) fn logged_fast(&self) -> u64 {
         self.logged

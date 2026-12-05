@@ -2621,3 +2621,62 @@ fn merge_bridges_through_a_seal_reached_only_after_another() {
     let replayed: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
     assert_eq!(replayed, [1, 2, 3, 4, 5, 7, 12, 25, 31]);
 }
+
+/// T-T1.3.1 (recovery replay budget): commits that are logged but not yet flushed still make a
+/// checkpoint due once the redo log a recovery would replay passes twice the data file's size.
+#[test]
+fn unflushed_commits_past_the_redo_budget_run_a_checkpoint() {
+    let disk = Arc::new(Simulated::new(41, 1).unwrap());
+    let db = Database::open(disk.clone(), 256, 1, cmp).unwrap();
+    let initial_data = disk.len(File::Data).unwrap();
+    let lane = db.lane();
+    let mut d = Descender::new();
+    for i in 0u64..400 {
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"key", &i.to_be_bytes())
+            .unwrap();
+        db.commit(txn, &mut d, lane, false).unwrap();
+    }
+    let checkpoint = db.checkpoint_durable();
+    db.sync().unwrap();
+    assert!(
+        checkpoint > 0,
+        "no checkpoint ran though the redo log grew past the data file ({initial_data} bytes)"
+    );
+}
+
+/// The version budget charged for one committed row under a key of `width` bytes, a snapshot
+/// pinning its head.
+fn head_charge(width: usize) -> u64 {
+    let v = Versioned::new(64, 1, |_| cmp())
+        .unwrap()
+        .with_validation(Validation::Snapshot);
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+    let pin = v.clock.snapshot().unwrap();
+    let key = [7u8; 64];
+    let before = v.budget_held();
+    let mut tx = v.clock.begin().unwrap();
+    t.put(&v.pool, &mut d, &v.clock, &mut tx, &key[..width], b"x")
+        .unwrap();
+    v.commit(tx, &mut d).unwrap();
+    let charged = v.budget_held() - before;
+    assert_eq!(v.versioned_rows(), 1);
+    v.clock.close(pin.start);
+    charged
+}
+
+/// CLAUDE.md §2 (memory charged to budgets): a head key one byte past the 24 bytes a head keeps
+/// inline moves all of its bytes to the heap, so the budget grows by the whole key, not one byte.
+#[test]
+fn a_head_key_spilled_past_inline_storage_is_charged_in_full() {
+    let inline = head_charge(24);
+    assert_eq!(head_charge(24), inline, "charges are deterministic");
+    assert!(head_charge(25) - inline >= 25);
+    assert!(head_charge(64) - inline >= 64);
+    assert_eq!(
+        head_charge(23),
+        inline,
+        "inline keys cost the map entry only"
+    );
+}

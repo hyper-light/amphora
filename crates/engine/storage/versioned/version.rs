@@ -5777,10 +5777,15 @@ impl Head {
 }
 
 /// The bytes a head under a key of `key_len` bytes holds, with no older versions: its map entry
-/// and any spilled key bytes past [`ReadKey`]'s 24-byte inline storage.
+/// and, for a key longer than [`ReadKey`]'s inline storage, the whole key, which
+/// `ReadKey::from_slice` then moves to an exact-length heap allocation.
 fn head_entry_bytes(key_len: usize) -> usize {
-    let spill = key_len.saturating_sub(24);
-    size_of::<(ReadKey, Head)>().saturating_add(spill)
+    let heap = if key_len > ReadKey::new().inline_size() {
+        key_len
+    } else {
+        0
+    };
+    size_of::<(ReadKey, Head)>().saturating_add(heap)
 }
 
 /// Per-tree segmented undo slab bank paired with per-lane OS-parked write locks (acquired via
