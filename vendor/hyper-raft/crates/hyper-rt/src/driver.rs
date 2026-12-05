@@ -342,9 +342,84 @@ pub(crate) fn refused(call: &'static str, e: rustix::io::Errno) -> RtError {
     }
 }
 
+/// Spent records a driver lent the kernel (an IOCP driver's AFD poll blocks), kept to lend again instead
+/// of allocating: at most `bound`, the handles the driver may watch at once, each with at most one record
+/// lent; a record spent past the bound is freed. The keeping never allocates once the stack has grown to
+/// its peak, and a growth the allocator refuses frees the record instead.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug)]
+pub(crate) struct Spares<T> {
+    kept: Vec<Box<T>>,
+    bound: usize,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl<T> Spares<T> {
+    /// None kept, none to keep until [`Spares::bound`] says how many.
+    pub(crate) const fn new() -> Self {
+        Self {
+            kept: Vec::new(),
+            bound: 0,
+        }
+    }
+
+    /// Keeps at most `bound` from now on, freeing what is kept past it.
+    pub(crate) fn bound(&mut self, bound: usize) {
+        self.kept.truncate(bound);
+        self.bound = bound;
+    }
+
+    /// A kept record to lend again, the last one kept first.
+    pub(crate) fn take(&mut self) -> Option<Box<T>> {
+        self.kept.pop()
+    }
+
+    /// Keeps `spent` to lend again, or frees it when the bound is reached.
+    pub(crate) fn keep(&mut self, spent: Box<T>) {
+        if self.kept.len() < self.bound && self.kept.try_reserve(1).is_ok() {
+            self.kept.push(spent);
+        }
+    }
+
+    /// The records kept now.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.kept.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T-T1-RT-SPARES-1. Do: bound the spares at two, keep three spent records, take them all back, then
+    /// lower the bound to one with two kept. Expect: the third record past the bound is freed (two kept);
+    /// each taken record is one kept, the same allocation, last kept first, the records lent again with no
+    /// allocation; nothing is lent once they are gone; and a lowered bound frees what is past it.
+    #[test]
+    fn spares_lend_back_the_same_records_up_to_their_bound() {
+        let mut spares = Spares::<[u64; 4]>::new();
+        spares.keep(Box::new([0; 4]));
+        assert_eq!(spares.len(), 0, "nothing is kept before a bound");
+        spares.bound(2);
+        let first = Box::new([1; 4]);
+        let second = Box::new([2; 4]);
+        let (first_at, second_at) = (std::ptr::from_ref(&*first), std::ptr::from_ref(&*second));
+        spares.keep(first);
+        spares.keep(second);
+        spares.keep(Box::new([3; 4]));
+        assert_eq!(spares.len(), 2, "the record past the bound is freed");
+        let taken = spares.take().unwrap();
+        assert!(std::ptr::eq(&*taken, second_at), "the last kept is lent first");
+        assert_eq!(*taken, [2; 4]);
+        let again = spares.take().unwrap();
+        assert!(std::ptr::eq(&*again, first_at), "the same allocation is lent again");
+        assert!(spares.take().is_none(), "nothing is lent once the kept are gone");
+        spares.keep(taken);
+        spares.keep(again);
+        spares.bound(1);
+        assert_eq!(spares.len(), 1, "a lowered bound frees what is past it");
+    }
 
     /// AC-0.6: the real driver wakes for a kick, delivers a no-op, and supports a timed wait
     /// despite another kick arriving before its deadline. All registered resources are retired.
