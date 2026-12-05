@@ -988,6 +988,15 @@ impl Switch {
         }
     }
 
+    /// Waits until this connection's commit at `ts` is durable, then stops owing it and wakes
+    /// version collection if it is due: how every wait for a commit's durability ends (T-T1.3.1).
+    pub(crate) fn settle_durable(&self, ts: Ts) -> Result<()> {
+        self.db.wait_durable(ts)?;
+        self.clear_owed_through(ts);
+        self.db.wake_background_collect_if_due();
+        Ok(())
+    }
+
     /// Makes the commits this connection made at `PRAGMA synchronous = OFF` durable, if one may not
     /// be yet ([`VDatabase::sync`]): run on `DETACH`, `close()`, and `Drop` so clean teardown loses
     /// no committed OFF writes. A connection that owes nothing does a single `Acquire` load with
@@ -1383,6 +1392,15 @@ impl Switch {
             return Err(error);
         }
         let mode = self.sync_mode();
+        // A `FULL` read sees this connection's own commits, and a read can stop at any row and
+        // end without the durability a transaction's end gives: a commit still owed (its
+        // statement reset in its durable wait, or made at OFF) is durable before the read begins.
+        if !for_write && mode == SyncMode::Full {
+            let owed = self.owes.load(Ordering::Acquire);
+            if owed != 0 {
+                self.settle_durable(owed)?;
+            }
+        }
         let durable_ts = self.db.durable_published();
         let needs_latest = self.needs_latest_snapshot(durable_ts, for_write);
         let header_at = self.header_at.load(Ordering::Acquire);

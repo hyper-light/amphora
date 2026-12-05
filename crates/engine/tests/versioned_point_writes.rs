@@ -1985,3 +1985,72 @@ fn t_t1_3_1_a_trigger_fail_whose_commit_is_refused_returns_the_refusal() {
         }
     }
 }
+
+/// T-T1.3.1, AC-NS.2.1 (rev4-v2-agy `run_repro_ryow_select_reset_undurable.sh`): under
+/// `SyncMode::Full`, an `INSERT` stepped with a waker into its durable wait and reset there, then a
+/// `SELECT` on the same connection stepped to the row the `INSERT` wrote and reset or dropped at
+/// that row. Expect: the row is durable when the `SELECT` returns it, and a power cut right after
+/// the reset or drop keeps it.
+#[test]
+fn t_t1_3_1_a_read_stopped_at_its_connections_owed_row_leaves_it_durable() {
+    for reset in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let live_dir = dir.path().join("live");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let db = open_dialect_db(&live_dir.join("t.db"), false);
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)")
+            .unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        let records_before = storage.log_counters().records;
+
+        let mut ins = conn.prepare("INSERT INTO items VALUES (55, 550)").unwrap();
+        let first = ins.step_with_waker(Waker::noop()).unwrap();
+        assert!(
+            matches!(first, StepResult::IO),
+            "reset={reset}: non-vacuity: the INSERT reached its durable wait: {first:?}"
+        );
+        ins.reset().unwrap();
+        drop(ins);
+
+        let mut sel = conn
+            .prepare("SELECT id, qty FROM items WHERE id = 55")
+            .unwrap();
+        assert!(matches!(sel.step().unwrap(), StepResult::Row));
+        let row = sel.row().unwrap();
+        assert_eq!(
+            (row.get_value(0).as_int(), row.get_value(1).as_int()),
+            (Some(55), Some(550)),
+            "reset={reset}: the read sees its connection's commit"
+        );
+        let committed = conn.last_versioned_commit_ts();
+        let durable = storage.durable_published();
+        assert!(
+            durable >= committed,
+            "reset={reset}: a row of commit {committed} returned before it was durable ({durable})"
+        );
+        if reset {
+            sel.reset().unwrap();
+        }
+        drop(sel);
+        assert!(
+            storage.log_counters().records > records_before,
+            "reset={reset}: no redo record flushed"
+        );
+
+        let cut_dir = dir.path().join("cut");
+        crash_copy(&live_dir, &cut_dir);
+        let cut_db = open_dialect_db(&cut_dir.join("t.db"), false);
+        let cut_conn = cut_db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        assert_eq!(
+            int_pairs(&cut_conn, "SELECT id, qty FROM items ORDER BY id"),
+            [(55, 550)],
+            "reset={reset}: the row returned was lost to a power cut"
+        );
+    }
+}
