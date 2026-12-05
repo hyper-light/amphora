@@ -150,8 +150,8 @@ impl Credentials {
 /// (hyper-tls drives each with its configuration borrowed mutably and keeps its session store in
 /// it), so the next connection takes it and resumes in one round trip, its handshake without the
 /// certificate chain, where one built afresh knows no session (hyper-tls resumes a session only
-/// under the configuration that made it, `ClientConfig::resumption`). A refused handshake hands
-/// its configuration back too. It holds one: a connection made while another holds it builds its
+/// under the configuration that made it, `ClientConfig::resumption`). A connection refused, at its
+/// handshake or after it, hands its configuration back too. It holds one: a connection made while another holds it builds its
 /// own, and the configuration handed back last is kept, the other's sessions dropped, which costs
 /// a later connection only a full handshake. Early data stays
 /// off in every configuration kept (`max_early_data_size` 0), so a resumed session replays nothing.
@@ -411,9 +411,17 @@ pub(super) fn listen(
             let started = Instant::now();
             let greeting_until = started.checked_add(GREETING_MAX).ok_or(Refusal::Timeout)?;
             let config = spare.take(|| credentials.server(ALPN))?;
-            let connection = ServerConnection::new(&config).map_err(unavailable)?;
+            let connection = match ServerConnection::new(&config) {
+                Ok(connection) => connection,
+                Err(error) => return spare.kept(config, unavailable(error)),
+            };
             let mut stream = StreamOwned::new(connection, config, socket);
-            let token = handshake!(&mut stream, greeting_until);
+            let token = match (|| -> Result<[u8; 32], Refusal> {
+                Ok(handshake!(&mut stream, greeting_until))
+            })() {
+                Ok(token) => token,
+                Err(refusal) => return spare.kept(stream.config, refusal),
+            };
             // The greeting's clock starts once the handshake is done: the client asks for its
             // lifetime after its own handshake, so counted from the accept the owner's deadline
             // would fall a handshake before the client's, and the owner would drop a connection
@@ -485,11 +493,26 @@ pub(super) fn request(
         Stream::connect_timeout(&address, remaining(auth_until)?).map_err(handshake_error)?;
     socket.set_nodelay(true).map_err(unavailable)?;
     let mut config = dial.spare.take(|| dial.credentials.client(ALPN))?;
-    let connection = ClientConnection::new(&mut config, name.clone()).map_err(unavailable)?;
+    let connection = match ClientConnection::new(&mut config, name.clone()) {
+        Ok(connection) => connection,
+        Err(error) => {
+            return dial
+                .spare
+                .kept(config, unavailable(error))
+                .map_err(Error::from);
+        }
+    };
     let mut stream = StreamOwned::new(connection, config, socket);
-    let token = (|| -> Result<[u8; 32], Refusal> { Ok(handshake!(&mut stream, auth_until)) })()?;
-    let version = common::greet_client(&mut stream, &token, until, auth_until)?;
-    heard(version)?;
+    let greeted = (|| -> Result<u32, Refusal> {
+        let token = handshake!(&mut stream, auth_until);
+        let version = common::greet_client(&mut stream, &token, until, auth_until)?;
+        heard(version)?;
+        Ok(version)
+    })();
+    let version = match greeted {
+        Ok(version) => version,
+        Err(refusal) => return dial.spare.kept(stream.config, refusal).map_err(Error::from),
+    };
     let answer = common::exchange(&mut stream, request, version, until);
     dial.spare.keep(stream.config)?;
     answer
@@ -815,5 +838,40 @@ mod tests {
             ),
             Err(Error::Refused(_))
         ));
+    }
+
+    /// Lane P14-5-fix-r2, do: a node asks a peer twice through one dial; the peer completes each
+    /// TLS handshake and closes before the greeting. Expect: each request is refused; the first
+    /// handshake is full, and the refusal costs the dial none of its sessions, so the second
+    /// resumes, as the peer's side says.
+    #[test]
+    fn a_request_refused_after_its_handshake_keeps_the_dials_sessions() {
+        let pki = Pki::new();
+        let listener = pki.credentials("node-1").listener(ALPN).unwrap();
+        let socket = std::net::TcpListener::bind(any()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let accepted = std::thread::spawn(move || {
+            (0..2)
+                .map(|_| {
+                    let (accepted, _) = socket.accept().unwrap();
+                    let stream = listener.accept(accepted, until()).unwrap();
+                    let kind = stream.conn.handshake_kind();
+                    listener.finish(stream).unwrap();
+                    kind
+                })
+                .collect::<Vec<_>>()
+        });
+        let dial = Dial::new(&pki.credentials("node-0")).unwrap();
+        let named = name("node-1").unwrap();
+        for _ in 0..2 {
+            assert!(request(&dial, address, &named, Request::Probe, until(), |_| Ok(())).is_err());
+        }
+        assert_eq!(
+            accepted.join().unwrap(),
+            vec![
+                Some(hyper_tls::HandshakeKind::Full),
+                Some(hyper_tls::HandshakeKind::Resumed)
+            ]
+        );
     }
 }
