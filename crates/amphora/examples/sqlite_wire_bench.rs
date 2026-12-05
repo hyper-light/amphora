@@ -1,6 +1,8 @@
 //! pgbench over Amphora's SQLite wire (SQLITE-W1): pgbench's schema and its `select_only`,
 //! `simple_update` and `tpcb` workloads, each client on its own connection, over TCP
 //! ([`SqlClient`]) or the local socket ([`LocalOwnerClient`]), against a spawned `amphora start`.
+//! Each client prepares the workload's statements once and runs them by id (protocol 4), `P`
+//! requests sent in one write before their answers are read (`--pipeline P`, default 1).
 //! Every acknowledged write enters a ledger. After the runs the ledger is checked against the
 //! database; then the server is killed (`SIGKILL` on Unix), restarted on its files and checked
 //! again: no acknowledged write may be lost (T-T1.3.1). The server's resident set is read from its
@@ -10,7 +12,8 @@
 //!
 //! `cargo run --release -p amphora --example sqlite_wire_bench -- --amphora-bin <amphora>
 //! --data <empty folder> (--duration-s S | --ops N) [--clients 1,8,32,64] [--scale 1]
-//! [--transport tcp,uds] [--workloads select_only,simple_update,tpcb] [--protocol v2] [--seed 1]`
+//! [--transport tcp,uds] [--workloads select_only,simple_update,tpcb] [--protocol v4]
+//! [--pipeline 1] [--seed 1]`
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead as _, BufReader, Read, Write};
@@ -22,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use amphora::daemon::{LocalOwnerClient, ServerSpec};
 use amphora::database::AnswerBytes as _;
-use amphora::serve::{Keys, SqlClient, Table};
+use amphora::serve::{Keys, SqlAnswer, SqlClient, SqlPipe, SqlRequest, Table};
 use amphora_api::{Statement, Value};
 use anyhow::{Context as _, anyhow, bail, ensure};
 
@@ -627,6 +630,14 @@ impl Client {
             Self::Uds(c) => c.read(statement),
         }
     }
+
+    /// The connection's protocol 4 requests: prepared statements and pipelines.
+    pub fn pipe(&mut self) -> &mut dyn SqlPipe {
+        match self {
+            Self::Tcp(c) => c.as_mut(),
+            Self::Uds(c) => c.as_mut(),
+        }
+    }
 }
 
 pub fn statement(sql: &str, params: Vec<Value>) -> Statement {
@@ -994,6 +1005,8 @@ pub struct RunSpec {
     pub workload: Workload,
     pub transport: Transport,
     pub clients: usize,
+    /// The requests a client sends in one write before reading their answers (at least 1).
+    pub pipeline: usize,
     pub stop: Stop,
     pub scale: Scale,
     pub seed: u64,
@@ -1068,66 +1081,146 @@ fn affected_one(tables: &[Table], index: usize, what: &str) -> anyhow::Result<()
     Ok(())
 }
 
-/// One operation of `workload`; `Ok(balance read)` once acknowledged, its writes entered in
-/// `ledger`.
-fn operate(
-    client: &mut Client,
+/// The workloads' statements, prepared once on a connection (protocol 4).
+struct Prepared {
+    select: u32,
+    update_account: u32,
+    update_teller: u32,
+    update_branch: u32,
+    insert_history: u32,
+}
+
+impl Prepared {
+    fn on(client: &mut Client) -> anyhow::Result<Self> {
+        let pipe = client.pipe();
+        Ok(Self {
+            select: pipe.prepare(SELECT_ONLY)?.0,
+            update_account: pipe.prepare(UPDATE_ACCOUNT)?.0,
+            update_teller: pipe.prepare(UPDATE_TELLER)?.0,
+            update_branch: pipe.prepare(UPDATE_BRANCH)?.0,
+            insert_history: pipe.prepare(INSERT_HISTORY)?.0,
+        })
+    }
+}
+
+/// One operation drawn: what its acknowledgement enters in the ledger.
+#[derive(Clone, Copy)]
+struct Drawn {
+    aid: i64,
+    tid: i64,
+    bid: i64,
+    delta: i64,
+}
+
+/// One operation of `workload`, drawn from `rng`: its request by prepared id.
+fn draw(
     workload: Workload,
     scale: Scale,
     rng: &mut SplitMix64,
+    ids: &Prepared,
+) -> anyhow::Result<(SqlRequest, Drawn)> {
+    let aid = rng.one_to(scale.accounts)?;
+    let read = Drawn {
+        aid,
+        tid: 0,
+        bid: 0,
+        delta: 0,
+    };
+    Ok(match workload {
+        Workload::SelectOnly => (
+            SqlRequest::ExecRead {
+                id: ids.select,
+                params: vec![Value::Integer(aid)],
+            },
+            read,
+        ),
+        Workload::SimpleUpdate => {
+            let delta = rng.delta()?;
+            (
+                SqlRequest::ExecWrite {
+                    id: ids.update_account,
+                    params: vec![Value::Integer(delta), Value::Integer(aid)],
+                },
+                Drawn { delta, ..read },
+            )
+        }
+        Workload::Tpcb => {
+            let bid = rng.one_to(scale.branches)?;
+            let tid = rng.one_to(scale.tellers)?;
+            let delta = rng.delta()?;
+            (
+                SqlRequest::ExecWriteTx {
+                    ops: vec![
+                        (
+                            ids.update_account,
+                            vec![Value::Integer(delta), Value::Integer(aid)],
+                        ),
+                        (ids.select, vec![Value::Integer(aid)]),
+                        (
+                            ids.update_teller,
+                            vec![Value::Integer(delta), Value::Integer(tid)],
+                        ),
+                        (
+                            ids.update_branch,
+                            vec![Value::Integer(delta), Value::Integer(bid)],
+                        ),
+                        (
+                            ids.insert_history,
+                            vec![
+                                Value::Integer(tid),
+                                Value::Integer(bid),
+                                Value::Integer(aid),
+                                Value::Integer(delta),
+                                Value::Integer(now_micros()),
+                            ],
+                        ),
+                    ],
+                },
+                Drawn {
+                    aid,
+                    tid,
+                    bid,
+                    delta,
+                },
+            )
+        }
+    })
+}
+
+/// `answer` to the operation `drawn` checked: `Ok(balance read)` once acknowledged, its writes
+/// entered in `ledger`.
+fn settle(
+    workload: Workload,
+    drawn: Drawn,
+    answer: SqlAnswer,
     ledger: &mut Ledger,
 ) -> anyhow::Result<i64> {
-    let aid = rng.one_to(scale.accounts)?;
+    let Drawn {
+        aid,
+        tid,
+        bid,
+        delta,
+    } = drawn;
+    let tables = answer.into_tables()?;
     match workload {
         Workload::SelectOnly => {
-            let table = client.read(statement(SELECT_ONLY, vec![Value::Integer(aid)]))?;
+            let table = tables
+                .first()
+                .ok_or_else(|| anyhow!("account {aid}: no table"))?;
             ensure!(
                 table.rows.len() == 1,
                 "account {aid}: {} rows",
                 table.rows.len()
             );
-            integer(&table, 0, 0)
+            integer(table, 0, 0)
         }
         Workload::SimpleUpdate => {
-            let delta = rng.delta()?;
-            let tables = client.write(vec![statement(
-                UPDATE_ACCOUNT,
-                vec![Value::Integer(delta), Value::Integer(aid)],
-            )])?;
             affected_one(&tables, 0, "the account update")?;
             credit(&mut ledger.accounts, aid, delta)?;
             ledger.acked_writes = ledger.acked_writes.saturating_add(1);
             Ok(0)
         }
         Workload::Tpcb => {
-            let bid = rng.one_to(scale.branches)?;
-            let tid = rng.one_to(scale.tellers)?;
-            let delta = rng.delta()?;
-            let tables = client.write(vec![
-                statement(
-                    UPDATE_ACCOUNT,
-                    vec![Value::Integer(delta), Value::Integer(aid)],
-                ),
-                statement(SELECT_ONLY, vec![Value::Integer(aid)]),
-                statement(
-                    UPDATE_TELLER,
-                    vec![Value::Integer(delta), Value::Integer(tid)],
-                ),
-                statement(
-                    UPDATE_BRANCH,
-                    vec![Value::Integer(delta), Value::Integer(bid)],
-                ),
-                statement(
-                    INSERT_HISTORY,
-                    vec![
-                        Value::Integer(tid),
-                        Value::Integer(bid),
-                        Value::Integer(aid),
-                        Value::Integer(delta),
-                        Value::Integer(now_micros()),
-                    ],
-                ),
-            ])?;
             affected_one(&tables, 0, "the account update")?;
             affected_one(&tables, 2, "the teller update")?;
             affected_one(&tables, 3, "the branch update")?;
@@ -1150,47 +1243,87 @@ fn operate(
     }
 }
 
-/// One client's operations until `spec.stop`.
+/// One client's operations until `spec.stop`, `spec.pipeline` requests sent in each write. Each
+/// operation's latency is its pipeline's round trip.
 fn client_loop(mut client: Client, spec: RunSpec, index: usize) -> ClientOutcome {
     let mut rng = SplitMix64::new(SplitMix64::seed_of(spec.seed, index));
     let mut out = ClientOutcome::new();
+    let ids = match Prepared::on(&mut client) {
+        Ok(ids) => ids,
+        Err(why) => {
+            out.errors = 1;
+            out.first_error = Some(format!("preparing the workload: {why:#}"));
+            out.finished = Instant::now();
+            return out;
+        }
+    };
+    let depth = u64::try_from(spec.pipeline.max(1)).unwrap_or(1);
     let began = Instant::now();
     let end = match spec.stop {
         Stop::For(span) => began.checked_add(span),
         Stop::Ops(_) => None,
     };
-    loop {
-        let done = match spec.stop {
-            Stop::Ops(n) => out.ops >= n,
-            Stop::For(_) => end.is_none_or(|end| Instant::now() >= end),
+    let mut requests = Vec::new();
+    let mut drawn = Vec::new();
+    'run: loop {
+        let want = match spec.stop {
+            Stop::Ops(n) => n.saturating_sub(out.ops).min(depth),
+            Stop::For(_) if end.is_none_or(|end| Instant::now() >= end) => 0,
+            Stop::For(_) => depth,
         };
-        if done {
+        if want == 0 {
             break;
         }
-        let sent = Instant::now();
-        match operate(
-            &mut client,
-            spec.workload,
-            spec.scale,
-            &mut rng,
-            &mut out.ledger,
-        ) {
-            Ok(balance) => {
-                let nanos = u64::try_from(sent.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                out.latency.record(nanos);
-                out.ops = out.ops.saturating_add(1);
-                out.read_sum = out.read_sum.wrapping_add(balance);
+        requests.clear();
+        drawn.clear();
+        for _ in 0..want {
+            match draw(spec.workload, spec.scale, &mut rng, &ids) {
+                Ok((request, op)) => {
+                    requests.push(request);
+                    drawn.push(op);
+                }
+                Err(why) => {
+                    out.errors = out.errors.saturating_add(1);
+                    out.first_error = Some(format!("{why:#}"));
+                    break 'run;
+                }
             }
+        }
+        let sent = Instant::now();
+        let answers = match client.pipe().pipeline(&requests) {
+            Ok(answers) => answers,
             Err(why) => {
-                // A failed exchange leaves its connection unusable, and a failed write's outcome
+                // A failed exchange leaves its connection unusable, and its writes' outcomes
                 // unknown: the client stops, and the ledger can no longer be exact.
-                out.errors = out.errors.saturating_add(1);
+                out.errors = out.errors.saturating_add(want);
                 if spec.workload != Workload::SelectOnly {
-                    out.ledger.uncertain = out.ledger.uncertain.saturating_add(1);
+                    out.ledger.uncertain = out.ledger.uncertain.saturating_add(want);
                 }
                 out.first_error = Some(format!("{why:#}"));
                 break;
             }
+        };
+        let nanos = u64::try_from(sent.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let mut failed = false;
+        for (answer, op) in answers.into_iter().zip(drawn.iter().copied()) {
+            match settle(spec.workload, op, answer, &mut out.ledger) {
+                Ok(balance) => {
+                    out.latency.record(nanos);
+                    out.ops = out.ops.saturating_add(1);
+                    out.read_sum = out.read_sum.wrapping_add(balance);
+                }
+                Err(why) => {
+                    out.errors = out.errors.saturating_add(1);
+                    if spec.workload != Workload::SelectOnly {
+                        out.ledger.uncertain = out.ledger.uncertain.saturating_add(1);
+                    }
+                    out.first_error.get_or_insert(format!("{why:#}"));
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            break;
         }
     }
     out.finished = Instant::now();
@@ -1322,6 +1455,7 @@ pub struct Config {
     pub stop: Stop,
     pub transports: Vec<Transport>,
     pub workloads: Vec<Workload>,
+    pub pipeline: usize,
     pub seed: u64,
 }
 
@@ -1352,6 +1486,7 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
                     | "--transport"
                     | "--workloads"
                     | "--protocol"
+                    | "--pipeline"
                     | "--seed"
             ),
             "unknown argument {name:?}"
@@ -1368,12 +1503,19 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             .copied()
             .ok_or_else(|| anyhow!("{name} is required"))
     };
-    let protocol = flags.get("--protocol").copied().unwrap_or("v2");
+    let protocol = flags.get("--protocol").copied().unwrap_or("v4");
     ensure!(
-        protocol == "v2",
-        "--protocol {protocol}: only v2 (one request in flight a connection) is served; \
-         prepared, pipelined v3 is SQLITE-W3's"
+        protocol == "v4",
+        "--protocol {protocol}: only v4 (statements prepared once and run by id, `--pipeline` \
+         requests sent a write) is served"
     );
+    let pipeline: usize = flags
+        .get("--pipeline")
+        .copied()
+        .unwrap_or("1")
+        .parse()
+        .context("--pipeline")?;
+    ensure!(pipeline >= 1, "--pipeline is at least 1, got {pipeline}");
     let stop = match (flags.get("--duration-s"), flags.get("--ops")) {
         (Some(secs), None) => {
             let secs: f64 = secs.parse().context("--duration-s")?;
@@ -1420,6 +1562,7 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
                 .unwrap_or("select_only,simple_update,tpcb"),
             Workload::parse,
         )?,
+        pipeline,
         seed: flags
             .get("--seed")
             .copied()
@@ -1475,12 +1618,13 @@ pub fn json_string(text: &str) -> String {
 pub fn run_json(r: &RunResult) -> String {
     let us = |ns: u64| ns as f64 / 1_000.0;
     format!(
-        "{{\"bench\":\"sqlite_wire\",\"workload\":\"{}\",\"transport\":\"{}\",\"protocol\":\"v2\",\
-         \"clients\":{},\"scale\":{},\"stop\":\"{}\",\"ops\":{},\"errors\":{},\"elapsed_s\":{:.6},\
+        "{{\"bench\":\"sqlite_wire\",\"workload\":\"{}\",\"transport\":\"{}\",\"protocol\":\"v4\",\
+         \"pipeline\":{},\"clients\":{},\"scale\":{},\"stop\":\"{}\",\"ops\":{},\"errors\":{},\"elapsed_s\":{:.6},\
          \"per_second\":{:.1},\"p50_us\":{:.1},\"p95_us\":{:.1},\"p99_us\":{:.1},\"p999_us\":{:.1},\
          \"max_us\":{:.1},\"acked_writes\":{},\"read_sum\":{},\"server_rss_bytes\":{}}}",
         r.spec.workload.name(),
         r.spec.transport.name(),
+        r.spec.pipeline,
         r.spec.clients,
         r.spec.scale.branches,
         stop_text(r.spec.stop),
@@ -1573,6 +1717,7 @@ pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
                         workload,
                         transport,
                         clients,
+                        pipeline: config.pipeline,
                         stop: config.stop,
                         scale: config.scale,
                         seed: SplitMix64::seed_of(config.seed, runs.len()),

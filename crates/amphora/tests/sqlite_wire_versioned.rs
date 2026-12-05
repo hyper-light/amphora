@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use amphora::daemon::{ClusterMode, Daemon, LocalEndpoint, PgTlsMode, ServerSpec};
-use amphora::serve::{Keys, SqlClient};
+use amphora::serve::{Keys, SqlAnswer, SqlClient, SqlRequest};
 use amphora::sqlite_wire::SqliteVersionedDb;
 use amphora_api::{Refusal, Statement, Value};
 use wire::{Client, Server, Transport};
@@ -520,4 +520,255 @@ fn without_rowid_tables_work_over_the_versioned_wire() {
             vec![Value::Text("b".into()), Value::Integer(2)],
         ]
     );
+}
+
+/// A server on a fresh folder whose `state.db` is on the versioned storage, with `t (id INTEGER
+/// PRIMARY KEY, v INTEGER NOT NULL)` made.
+fn versioned_server(data: &Path) -> Server {
+    std::fs::create_dir_all(data).unwrap();
+    drop(SqliteVersionedDb::open(&data.join("state.db"), amphora::memory::process()).unwrap());
+    let server = Server::start(&amphora_bin(), data).unwrap();
+    server
+        .connect(Transport::Tcp)
+        .unwrap()
+        .write(vec![st(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    server
+}
+
+/// The one table an answer holds.
+fn table_of(answer: SqlAnswer) -> amphora::serve::Table {
+    answer.into_table().unwrap()
+}
+
+/// Protocol 4 (SQLITE-W3B, T-T1.3.1): 64 prepared reads and 2 reads by SQL sent in one write over
+/// TCP and over the local socket, before any answer is read, keys in a scattered order. Expect 66
+/// answers, each in the order asked and each with exactly its key's row.
+#[test]
+fn pipelined_reads_over_tcp_and_uds_answer_each_in_the_order_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = versioned_server(&data);
+    let mut setup = server.connect(Transport::Tcp).unwrap();
+    let rows: Vec<Statement> = (1..=200)
+        .map(|id| {
+            st(
+                "INSERT INTO t (id, v) VALUES (?1, ?2)",
+                vec![Value::Integer(id), Value::Integer(id * 7)],
+            )
+        })
+        .collect();
+    for chunk in rows.chunks(50) {
+        setup.write(chunk.to_vec()).unwrap();
+    }
+    for transport in [Transport::Tcp, Transport::Uds] {
+        let mut conn = server.connect(transport).unwrap();
+        let (select, columns) = conn
+            .pipe()
+            .prepare("SELECT id, v FROM t WHERE id = ?1")
+            .unwrap();
+        assert_eq!(columns, ["id", "v"]);
+        let keys: Vec<i64> = (0..64).map(|i| (i * 37) % 200 + 1).collect();
+        let mut requests: Vec<SqlRequest> = keys
+            .iter()
+            .map(|&id| SqlRequest::ExecRead {
+                id: select,
+                params: vec![Value::Integer(id)],
+            })
+            .collect();
+        requests.insert(
+            10,
+            SqlRequest::Read(st("SELECT v FROM t WHERE id = ?1", vec![Value::Integer(3)])),
+        );
+        requests.push(SqlRequest::Read(st("SELECT count(*) FROM t", vec![])));
+        let answers = conn.pipe().pipeline(&requests).unwrap();
+        assert_eq!(answers.len(), 66, "{transport:?}");
+        let mut answers = answers.into_iter();
+        for (i, id) in keys.iter().enumerate() {
+            if i == 10 {
+                let by_sql = table_of(answers.next().unwrap());
+                assert_eq!(by_sql.rows, [[Value::Integer(21)]], "{transport:?}");
+            }
+            let table = table_of(answers.next().unwrap());
+            assert_eq!(table.columns, ["id", "v"]);
+            assert_eq!(
+                table.rows,
+                [[Value::Integer(*id), Value::Integer(id * 7)]],
+                "{transport:?}: answer {i} is key {id}'s"
+            );
+        }
+        let count = table_of(answers.next().unwrap());
+        assert_eq!(count.rows, [[Value::Integer(200)]]);
+        conn.pipe().close_prepared(select).unwrap();
+    }
+}
+
+/// Protocol 4 (SQLITE-W3B, T-T1.3.1): 8 clients (4 TCP, 4 local socket) each send 4 pipelines of
+/// 64 prepared inserts (`P = 64`), each pipeline in one write, then the server is killed
+/// (`SIGKILL`) the moment the last answer is read, and restarted. Expect every insert answered
+/// with one row changed, and after the restart exactly the acknowledged rows, each with its value:
+/// no acknowledged write lost, no row mismatched.
+#[test]
+fn pipelined_writes_from_tcp_and_uds_clients_keep_every_acknowledged_row_across_a_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = versioned_server(&data);
+    const CLIENTS: i64 = 8;
+    const PIPELINES: i64 = 4;
+    const DEPTH: i64 = 64;
+    let acknowledged: BTreeMap<i64, i64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                let server = &server;
+                scope.spawn(move || {
+                    let transport = if client % 2 == 0 {
+                        Transport::Tcp
+                    } else {
+                        Transport::Uds
+                    };
+                    let mut conn = server.connect(transport).unwrap();
+                    let (insert, _) = conn
+                        .pipe()
+                        .prepare("INSERT INTO t (id, v) VALUES (?1, ?2)")
+                        .unwrap();
+                    let mut mine = BTreeMap::new();
+                    for pipeline in 0..PIPELINES {
+                        let ids: Vec<i64> = (0..DEPTH)
+                            .map(|k| (client * PIPELINES + pipeline) * DEPTH + k + 1)
+                            .collect();
+                        let requests: Vec<SqlRequest> = ids
+                            .iter()
+                            .map(|&id| SqlRequest::ExecWrite {
+                                id: insert,
+                                params: vec![Value::Integer(id), Value::Integer(id * 3 + client)],
+                            })
+                            .collect();
+                        let answers = conn.pipe().pipeline(&requests).unwrap();
+                        assert_eq!(answers.len(), ids.len());
+                        for (id, answer) in ids.iter().zip(answers) {
+                            assert_eq!(table_of(answer).affected, 1, "{transport:?} id {id}");
+                            mine.insert(*id, id * 3 + client);
+                        }
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert_eq!(
+        acknowledged.len(),
+        usize::try_from(CLIENTS * PIPELINES * DEPTH).unwrap()
+    );
+    let server = server.kill_and_restart().unwrap();
+    let mut check = server.connect(Transport::Tcp).unwrap();
+    let all = check
+        .read(st("SELECT id, v FROM t ORDER BY id", vec![]))
+        .unwrap();
+    let after: BTreeMap<i64, i64> = all
+        .rows
+        .iter()
+        .map(|row| match row.as_slice() {
+            [Value::Integer(id), Value::Integer(v)] => (*id, *v),
+            other => panic!("a row of other shape: {other:?}"),
+        })
+        .collect();
+    let lost = acknowledged
+        .keys()
+        .filter(|id| !after.contains_key(id))
+        .count();
+    let mismatched = acknowledged
+        .iter()
+        .filter(|(id, v)| after.get(id).is_some_and(|got| got != *v))
+        .count();
+    assert_eq!(
+        (lost, mismatched),
+        (0, 0),
+        "lost and mismatched acknowledged rows"
+    );
+    assert_eq!(
+        after.len(),
+        acknowledged.len(),
+        "no row that was not acknowledged"
+    );
+}
+
+/// Protocol 4 (SQLITE-W3B, T-T1.3.1): over TCP and the local socket, one pipeline of 32 pairs, a
+/// prepared insert then a prepared read of the row it inserts, sent in one write; the server is
+/// killed the moment the last answer is read and restarted. Expect each read answered after its
+/// insert with exactly the inserted row (the read runs behind the undurable write, its answer
+/// held behind the write's), and every row a read showed still there after the kill.
+#[test]
+fn a_pipelined_read_behind_a_write_is_answered_only_once_the_write_is_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut server = versioned_server(&data);
+    let mut shown = BTreeMap::new();
+    for (round, transport) in [Transport::Tcp, Transport::Uds].into_iter().enumerate() {
+        let mut conn = server.connect(transport).unwrap();
+        let (insert, _) = conn
+            .pipe()
+            .prepare("INSERT INTO t (id, v) VALUES (?1, ?2)")
+            .unwrap();
+        let (select, _) = conn
+            .pipe()
+            .prepare("SELECT v FROM t WHERE id = ?1")
+            .unwrap();
+        let base = i64::try_from(round).unwrap() * 1000;
+        let requests: Vec<SqlRequest> = (1..=32)
+            .flat_map(|k| {
+                let id = base + k;
+                [
+                    SqlRequest::ExecWrite {
+                        id: insert,
+                        params: vec![Value::Integer(id), Value::Integer(id * 11)],
+                    },
+                    SqlRequest::ExecRead {
+                        id: select,
+                        params: vec![Value::Integer(id)],
+                    },
+                ]
+            })
+            .collect();
+        let answers = conn.pipe().pipeline(&requests).unwrap();
+        assert_eq!(answers.len(), 64);
+        let mut answers = answers.into_iter();
+        for k in 1..=32 {
+            let id = base + k;
+            assert_eq!(
+                table_of(answers.next().unwrap()).affected,
+                1,
+                "{transport:?}"
+            );
+            let read = table_of(answers.next().unwrap());
+            assert_eq!(
+                read.rows,
+                [[Value::Integer(id * 11)]],
+                "{transport:?}: read {id} after its write"
+            );
+            shown.insert(id, id * 11);
+        }
+        drop(conn);
+        server = server.kill_and_restart().unwrap();
+        let mut check = server.connect(Transport::Tcp).unwrap();
+        for (id, v) in &shown {
+            let got = check
+                .read(st(
+                    "SELECT v FROM t WHERE id = ?1",
+                    vec![Value::Integer(*id)],
+                ))
+                .unwrap();
+            assert_eq!(
+                got.rows,
+                [[Value::Integer(*v)]],
+                "row {id} a read showed survives the kill"
+            );
+        }
+    }
 }

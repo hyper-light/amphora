@@ -13,4 +13,4 @@ mod session;
 
 pub use db::SqliteVersionedDb;
 pub(crate) use frames::{FrameReader, FrameWriter, Next};
-pub(crate) use session::Session;
+pub(crate) use session::{Op, Session};

@@ -84,11 +84,11 @@ use crate::replication::ReplicaHandle;
 #[cfg(feature = "cli")]
 use crate::serve;
 use crate::serve::{
-    ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PeerQueue, RECORDS,
-    SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer,
-    SqlRequest, TAG, Table, TlsFiles, per_peer_bound, to_peer,
+    ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PeerQueue, PreparedSql,
+    RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer,
+    SqlPipe, SqlRequest, TAG, Table, TlsFiles, per_peer_bound, to_peer,
 };
-use crate::sqlite_wire::{FrameReader, FrameWriter, Next, Session, SqliteVersionedDb};
+use crate::sqlite_wire::{FrameReader, FrameWriter, Next, Op, Session, SqliteVersionedDb};
 
 const TARGET: &str = "amphora.daemon";
 
@@ -1396,7 +1396,9 @@ fn run_native_sql_tables(
 
 /// The engine a `Q` connection's requests run on.
 enum SqlEngine {
-    Records,
+    /// The store's: each request compiled from its SQL, the connection's prepared statements kept
+    /// as their SQL.
+    Records(PreparedSql),
     /// The connection's own session, or why it could not be opened (sent for every request).
     Sqlite(Result<Session, Refusal>),
 }
@@ -1404,41 +1406,146 @@ enum SqlEngine {
 impl SqlEngine {
     fn for_connection(ctx: &DaemonContext) -> Self {
         match &ctx.storage {
-            DaemonStorage::Records(_) => Self::Records,
+            DaemonStorage::Records(_) => Self::Records(PreparedSql::default()),
             DaemonStorage::Sqlite(db) => Self::Sqlite(Session::new(db, Arc::clone(&ctx.budget))),
         }
     }
 
+    /// Taken before a request: what [`Self::fence`] compares against.
+    fn mark(&self) -> u64 {
+        match self {
+            Self::Sqlite(Ok(session)) => session.mark(),
+            Self::Records(_) | Self::Sqlite(Err(_)) => 0,
+        }
+    }
+
+    /// The commit a request's answer waits on before it may be sent. The store answers a write
+    /// once it is durable, so none of its answers waits.
+    fn fence(&self, mark: u64) -> Option<u64> {
+        match self {
+            Self::Sqlite(Ok(session)) => session.fence(mark),
+            Self::Records(_) | Self::Sqlite(Err(_)) => None,
+        }
+    }
+
+    /// The newest commit durable: every answer fenced on one at or below it may be sent.
+    fn durable(&self) -> u64 {
+        match self {
+            Self::Sqlite(Ok(session)) => session.durable(),
+            Self::Records(_) | Self::Sqlite(Err(_)) => u64::MAX,
+        }
+    }
+
+    /// Ready once commit `ts` is durable, or with the refusal its answers get instead.
+    async fn durable_through(&self, ts: u64) -> Result<(), Refusal> {
+        match self {
+            Self::Sqlite(Ok(session)) => {
+                std::future::poll_fn(|cx| session.poll_durable(ts, cx)).await
+            }
+            Self::Records(_) | Self::Sqlite(Err(_)) => Ok(()),
+        }
+    }
+
+    /// `sql` prepared for this connection: its id and columns.
+    async fn prepare(
+        &mut self,
+        ctx: &Arc<DaemonContext>,
+        sql: String,
+    ) -> Result<(u32, Vec<String>), Refusal> {
+        match self {
+            Self::Records(prepared) => {
+                crate::sql::validate(&sql, false).map_err(crate::serve::sql_refusal)?;
+                let columns = if crate::sql::selects(&sql).map_err(crate::serve::sql_refusal)? {
+                    native_columns(ctx, sql.clone()).await?
+                } else {
+                    Vec::new()
+                };
+                let id = prepared.hold(&ctx.budget, sql)?;
+                Ok((id, columns))
+            }
+            Self::Sqlite(Err(refusal)) => Err(refusal.clone()),
+            Self::Sqlite(Ok(session)) => session.prepare(&sql),
+        }
+    }
+
+    fn close(&mut self, id: u32) -> Result<(), Refusal> {
+        match self {
+            Self::Records(prepared) => prepared.close(id),
+            Self::Sqlite(Err(refusal)) => Err(refusal.clone()),
+            Self::Sqlite(Ok(session)) => session.close(id),
+        }
+    }
+
+    /// Prepared read `id`'s answer encoded into `writer` as its rows are stepped: `false`,
+    /// nothing encoded, when this engine answers it as a table instead ([`Self::answer`]).
+    async fn read_into(
+        &mut self,
+        ctx: &Arc<DaemonContext>,
+        id: u32,
+        params: &[Value],
+        writer: &mut FrameWriter,
+    ) -> Result<bool, Refusal> {
+        let Self::Sqlite(Ok(session)) = self else {
+            return Ok(false);
+        };
+        let _guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
+        with_deadline(ctx.deadline, session.read_into(id, params, writer))
+            .await
+            .unwrap_or(Err(Refusal::Timeout))
+    }
+
+    /// A request of statements' tables: `Read`, `Write` and the prepared `Exec*`.
     async fn answer(
         &mut self,
         ctx: &Arc<DaemonContext>,
-        is_write: bool,
-        statements: Vec<Statement>,
+        request: SqlRequest,
     ) -> Result<Vec<Table>, Refusal> {
         match self {
-            Self::Records => execute_native_async(ctx, is_write, statements).await,
+            Self::Records(prepared) => match prepared.resolve(request)? {
+                SqlRequest::Write(statements) => execute_native_async(ctx, true, statements).await,
+                SqlRequest::Read(statement) => {
+                    execute_native_async(ctx, false, vec![statement]).await
+                }
+                _ => Err(amphora_api::invalid(
+                    "SQL request",
+                    "not a request of statements",
+                )),
+            },
             Self::Sqlite(Err(refusal)) => Err(refusal.clone()),
             Self::Sqlite(Ok(session)) => {
                 let _guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
                 let until = Instant::now()
                     .checked_add(ctx.deadline)
                     .unwrap_or_else(Instant::now);
-                let answered = if is_write {
-                    with_deadline(ctx.deadline, session.write(statements, until)).await
-                } else {
-                    let mut statements = statements.into_iter();
-                    match (statements.next(), statements.next()) {
-                        (Some(statement), None) => {
-                            with_deadline(ctx.deadline, async {
-                                session.read(statement).await.map(|table| vec![table])
-                            })
-                            .await
-                        }
-                        _ => Some(Err(amphora_api::invalid(
-                            "SQL read",
-                            "a read is one statement",
-                        ))),
+                let answered = match request {
+                    SqlRequest::Write(statements) => {
+                        with_deadline(ctx.deadline, session.write(&statements, until)).await
                     }
+                    SqlRequest::ExecWrite { id, params } => {
+                        with_deadline(ctx.deadline, session.write(&[(id, params)], until)).await
+                    }
+                    SqlRequest::ExecWriteTx { ops } => {
+                        with_deadline(ctx.deadline, session.write(&ops, until)).await
+                    }
+                    SqlRequest::Read(statement) => {
+                        with_deadline(ctx.deadline, async {
+                            session.read(Op::Sql(&statement)).await.map(|t| vec![t])
+                        })
+                        .await
+                    }
+                    SqlRequest::ExecRead { id, params } => {
+                        with_deadline(ctx.deadline, async {
+                            session
+                                .read(Op::Prepared(id, &params))
+                                .await
+                                .map(|t| vec![t])
+                        })
+                        .await
+                    }
+                    _ => Some(Err(amphora_api::invalid(
+                        "SQL request",
+                        "not a request of statements",
+                    ))),
                 };
                 answered.unwrap_or(Err(Refusal::Timeout))
             }
@@ -1446,6 +1553,43 @@ impl SqlEngine {
     }
 }
 
+/// `sql`'s columns' names on the store, read on its reader pool.
+async fn native_columns(ctx: &Arc<DaemonContext>, sql: String) -> Result<Vec<String>, Refusal> {
+    let DaemonStorage::Records(db) = &ctx.storage else {
+        return Err(Refusal::Unavailable(
+            "this daemon's SQL runs on its connections' sessions".to_owned(),
+        ));
+    };
+    let guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
+    let db = Arc::clone(db);
+    let deadline = ctx.deadline;
+    let rx = ctx
+        .pool
+        .run_async(move || {
+            let _guard = guard;
+            let until = Instant::now()
+                .checked_add(deadline)
+                .unwrap_or_else(Instant::now);
+            db.query(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
+                c.column_names(&sql)
+                    .map_err(|e| anyhow::Error::from(crate::serve::sql_refusal(e)))
+            })
+        })
+        .map_err(Refusal::from)?;
+    match rx.await {
+        Ok(res) => res,
+        Err(_) => Err(Refusal::Unavailable("database worker closed".to_owned())),
+    }
+}
+
+/// Serves one `Q` connection, its requests pipelined: every whole request buffered is run and
+/// answered into one buffer before the connection writes, and those answers leave in one write.
+/// A request runs behind a write whose commit is not yet durable, but its answer waits behind the
+/// write's ([`FrameWriter`]'s fences), so no answer is sent before a commit it may show is durable
+/// nor before an answer asked earlier. While answers wait and no request is buffered, the
+/// connection waits on the commit's durability, then sends what it made sendable in one write;
+/// past the request deadline, or once a flush fails, every held answer is refused (`Timeout`,
+/// `UnknownOutcome`: its write may have committed) and the connection ends.
 async fn run_native_q_loop(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
@@ -1454,70 +1598,157 @@ async fn run_native_q_loop(
 ) -> anyhow::Result<()> {
     let mut agreed: Option<u32> = None;
     let mut reader = FrameReader::new(amphora_api::REQUEST_MAX);
-    let mut writer = FrameWriter::new();
+    let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
     let mut engine = SqlEngine::for_connection(ctx);
+    let mut ended = false;
     loop {
-        let range = match reader.next()? {
-            Next::Frame(range) => range,
-            Next::More => {
-                let room = reader.room();
-                let room_len = room.len();
-                let read = stream.read(room).await?;
-                reader.filled(room_len, read);
-                if read == 0 {
-                    ensure!(!reader.holds_partial(), "connection ended inside frame");
-                    return Ok(());
-                }
-                continue;
+        while !writer.full() {
+            let Next::Frame(range) = reader.next()? else {
+                break;
+            };
+            if let Some(refused) = &refused_admission {
+                writer.push(&SqlAnswer::Refused(Refusal::from(refused.clone())))?;
+                stream.write_all(writer.bytes()).await?;
+                return Ok(());
             }
-        };
-        writer.clear();
-        if let Some(refused) = &refused_admission {
-            writer.push(&SqlAnswer::Refused(Refusal::from(refused.clone())))?;
-            stream.write_all(writer.bytes()).await?;
+            let at = writer.len();
+            let mark = engine.mark();
+            answer_frame(
+                &mut engine,
+                ctx,
+                protocol,
+                &mut agreed,
+                &mut writer,
+                reader.payload(range),
+            )
+            .await?;
+            writer.answered(at, engine.fence(mark));
+        }
+        let ready = writer.ready(engine.durable());
+        if ready > 0 {
+            stream
+                .write_all(writer.bytes().get(..ready).unwrap_or_default())
+                .await?;
+            writer.sent(ready);
+        }
+        if let Some(ts) = writer.waiting_on() {
+            let durable = with_deadline(ctx.deadline, engine.durable_through(ts))
+                .await
+                .unwrap_or(Err(Refusal::Timeout));
+            if let Err(refusal) = durable {
+                writer.refuse_held(&SqlAnswer::Refused(refusal))?;
+                stream.write_all(writer.bytes()).await?;
+                return Ok(());
+            }
+            continue;
+        }
+        if ended {
             return Ok(());
         }
-        match postcard::from_bytes::<SqlRequest>(reader.payload(range)) {
-            Err(err) => {
-                let refusal = amphora_api::invalid("SQL request", &err.to_string());
+        if writer.full() {
+            continue;
+        }
+        let room = reader.room();
+        let room_len = room.len();
+        let read = stream.read(room).await?;
+        reader.filled(room_len, read);
+        if read == 0 {
+            ensure!(!reader.holds_partial(), "connection ended inside frame");
+            ended = true;
+        }
+    }
+}
+
+/// One request's answer, encoded into `writer`.
+async fn answer_frame(
+    engine: &mut SqlEngine,
+    ctx: &Arc<DaemonContext>,
+    protocol: Protocol,
+    agreed: &mut Option<u32>,
+    writer: &mut FrameWriter,
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    let request = match postcard::from_bytes::<SqlRequest>(payload) {
+        Ok(request) => request,
+        Err(err) => {
+            let refusal = amphora_api::invalid("SQL request", &err.to_string());
+            writer.push(&SqlAnswer::Refused(refusal))?;
+            return Ok(());
+        }
+    };
+    let (request, version) = match (request, *agreed) {
+        (SqlRequest::Hello { oldest, newest }, _) => {
+            let both = newest.min(SQL_VERSION);
+            if both < oldest.max(SQL_VERSION_MIN) {
+                let refusal = amphora_api::invalid(
+                    "SQL versions",
+                    &format!(
+                        "client speaks {oldest}..={newest}, server speaks {SQL_VERSION_MIN}..={SQL_VERSION}"
+                    ),
+                );
                 writer.push(&SqlAnswer::Refused(refusal))?;
+            } else {
+                *agreed = Some(both);
+                writer.push(&SqlAnswer::Agreed(both))?;
             }
-            Ok(SqlRequest::Hello { oldest, newest }) => {
-                let both = newest.min(SQL_VERSION);
-                if both < oldest.max(SQL_VERSION_MIN) {
-                    let refusal = amphora_api::invalid(
-                        "SQL versions",
-                        &format!(
-                            "client speaks {oldest}..={newest}, server speaks {SQL_VERSION_MIN}..={SQL_VERSION}"
-                        ),
-                    );
-                    writer.push(&SqlAnswer::Refused(refusal))?;
-                } else {
-                    agreed = Some(both);
-                    writer.push(&SqlAnswer::Agreed(both))?;
+            return Ok(());
+        }
+        (_, None) => {
+            let refusal = amphora_api::invalid("SQL request", "asked before Hello");
+            writer.push(&SqlAnswer::Refused(refusal))?;
+            return Ok(());
+        }
+        (request, Some(version)) if version < request.version() => {
+            writer.push(&SqlAnswer::Refused(crate::serve::unagreed(&request)))?;
+            return Ok(());
+        }
+        (request, Some(version)) => (request, version),
+    };
+    match request {
+        SqlRequest::Prepare { sql } => {
+            let answer = match engine.prepare(ctx, sql).await {
+                Ok((id, columns)) => SqlAnswer::Prepared { id, columns },
+                Err(refusal) => SqlAnswer::Refused(refusal),
+            };
+            writer.push(&answer)?;
+        }
+        SqlRequest::ClosePrepared { id } => {
+            let answer = match engine.close(id) {
+                Ok(()) => SqlAnswer::Closed,
+                Err(refusal) => SqlAnswer::Refused(refusal),
+            };
+            writer.push(&answer)?;
+        }
+        SqlRequest::ExecRead { id, params } => {
+            let started = Instant::now();
+            match engine.read_into(ctx, id, &params, writer).await {
+                Ok(true) => ctx
+                    .metrics
+                    .query_finished(protocol, true, started.elapsed()),
+                Ok(false) => {
+                    let res = engine
+                        .answer(ctx, SqlRequest::ExecRead { id, params })
+                        .await;
+                    ctx.metrics
+                        .query_finished(protocol, res.is_ok(), started.elapsed());
+                    encode_sql_answer(writer, res, version)?;
+                }
+                Err(refusal) => {
+                    ctx.metrics
+                        .query_finished(protocol, false, started.elapsed());
+                    encode_sql_answer(writer, Err(refusal), version)?;
                 }
             }
-            Ok(_) if agreed.is_none() => {
-                let refusal = amphora_api::invalid("SQL request", "asked before Hello");
-                writer.push(&SqlAnswer::Refused(refusal))?;
-            }
-            Ok(SqlRequest::Write(statements)) => {
-                let started = Instant::now();
-                let res = engine.answer(ctx, true, statements).await;
-                ctx.metrics
-                    .query_finished(protocol, res.is_ok(), started.elapsed());
-                encode_sql_answer(&mut writer, res, agreed.unwrap_or(SQL_VERSION))?;
-            }
-            Ok(SqlRequest::Read(statement)) => {
-                let started = Instant::now();
-                let res = engine.answer(ctx, false, vec![statement]).await;
-                ctx.metrics
-                    .query_finished(protocol, res.is_ok(), started.elapsed());
-                encode_sql_answer(&mut writer, res, agreed.unwrap_or(SQL_VERSION))?;
-            }
         }
-        stream.write_all(writer.bytes()).await?;
+        request => {
+            let started = Instant::now();
+            let res = engine.answer(ctx, request).await;
+            ctx.metrics
+                .query_finished(protocol, res.is_ok(), started.elapsed());
+            encode_sql_answer(writer, res, version)?;
+        }
     }
+    Ok(())
 }
 
 async fn execute_native_async(
@@ -2738,12 +2969,11 @@ pub struct LocalOwnerClient {
     stream: Option<LocalStream>,
     runtime: LocalRuntime,
     path: PathBuf,
-    deadline: Duration,
 }
 
 impl LocalOwnerClient {
     /// Connects to the local owner socket at `path` and negotiates the `Q` protocol version.
-    pub fn connect(path: &Path, deadline: Duration) -> anyhow::Result<Self> {
+    pub fn connect(path: &Path, _deadline: Duration) -> anyhow::Result<Self> {
         let cfg = build_runtime_config(1, 16)?;
         let mut runtime =
             LocalRuntime::new(&cfg).map_err(|e| anyhow!("starting local client runtime: {e}"))?;
@@ -2782,7 +3012,6 @@ impl LocalOwnerClient {
             stream: Some(stream),
             runtime,
             path: path.to_path_buf(),
-            deadline,
         })
     }
 
@@ -2840,68 +3069,76 @@ impl LocalOwnerClient {
     }
 
     fn request(&mut self, req: &SqlRequest) -> anyhow::Result<Vec<Table>> {
+        self.ask(req)?.into_tables()
+    }
+}
+
+impl SqlPipe for LocalOwnerClient {
+    fn pipeline(&mut self, requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
         let Some(stream) = self.stream.take() else {
             bail!("local owner connection {} is closed", self.path.display());
         };
-        let encoded = postcard::to_allocvec(req)?;
-        amphora_api::bound("SQL request", encoded.len(), amphora_api::REQUEST_MAX)?;
-        let expected_stmts = match req {
-            SqlRequest::Hello { .. } => 0,
-            SqlRequest::Write(s) => s.len(),
-            SqlRequest::Read(_) => 1,
-        };
-        let _ = self.deadline;
+        let bytes = crate::serve::pipelined(requests)?;
+        let tables: Vec<usize> = requests.iter().map(SqlRequest::tables).collect();
         let (returned_stream, outcome) = self
             .runtime
             .block_on(async move {
                 let mut wrapped = AsyncStream::Local(stream);
                 let result = async {
-                    write_u32_frame(&mut wrapped, &encoded).await?;
-                    let mut early: Vec<Vec<Vec<Value>>> = Vec::new();
-                    loop {
-                        let Some(bytes) =
-                            read_u32_frame(&mut wrapped, amphora_api::RESULT_MAX).await?
-                        else {
-                            bail!("local owner closed connection");
-                        };
-                        match postcard::from_bytes::<SqlAnswer>(&bytes)? {
-                            SqlAnswer::Rows {
-                                statement,
-                                mut rows,
-                            } => {
-                                let idx = usize::try_from(statement)?;
-                                ensure!(
-                                    idx < expected_stmts,
-                                    "rows for statement {idx} out of range {expected_stmts}"
-                                );
-                                if early.len() <= idx {
-                                    early.resize_with(idx.saturating_add(1), Vec::new);
-                                }
-                                if let Some(slot) = early.get_mut(idx) {
-                                    slot.append(&mut rows);
-                                }
-                            }
-                            SqlAnswer::Tables(mut tables) => {
-                                for (table, mut ahead) in tables.iter_mut().zip(early) {
-                                    ahead.append(&mut table.rows);
-                                    table.rows = ahead;
-                                }
-                                return Ok::<Vec<Table>, anyhow::Error>(tables);
-                            }
-                            SqlAnswer::Refused(refusal) => return Err(refusal.into()),
-                            SqlAnswer::Agreed(_) => bail!("unexpected Agreed mid-session"),
-                        }
+                    wrapped.write_all(&bytes).await?;
+                    let mut answers = Vec::with_capacity(tables.len());
+                    for expected in tables {
+                        answers.push(read_local_answer(&mut wrapped, expected).await?);
                     }
+                    Ok::<Vec<SqlAnswer>, anyhow::Error>(answers)
                 }
                 .await;
-                let AsyncStream::Local(stream) = wrapped else {
-                    return (None, Err(anyhow!("unexpected stream state")));
-                };
-                (Some(stream), result)
+                // An exchange cut partway leaves answers no later request may read as its own.
+                match (wrapped, result.is_ok()) {
+                    (AsyncStream::Local(stream), true) => (Some(stream), result),
+                    _ => (None, result),
+                }
             })
             .map_err(|e| anyhow!("local client runtime error: {e}"))?;
         self.stream = returned_stream;
         outcome
+    }
+}
+
+/// One answer of `tables` tables read from `stream`: its last frame, the rows of the frames
+/// before it put ahead of each table's own.
+async fn read_local_answer(stream: &mut AsyncStream, tables: usize) -> anyhow::Result<SqlAnswer> {
+    let mut early: Vec<Vec<Vec<Value>>> = Vec::new();
+    loop {
+        let Some(bytes) = read_u32_frame(stream, amphora_api::RESULT_MAX).await? else {
+            bail!("local owner closed connection");
+        };
+        match postcard::from_bytes::<SqlAnswer>(&bytes)? {
+            SqlAnswer::Rows {
+                statement,
+                mut rows,
+            } => {
+                let idx = usize::try_from(statement)?;
+                ensure!(
+                    idx < tables,
+                    "rows for statement {idx} out of range {tables}"
+                );
+                if early.len() <= idx {
+                    early.resize_with(idx.saturating_add(1), Vec::new);
+                }
+                if let Some(slot) = early.get_mut(idx) {
+                    slot.append(&mut rows);
+                }
+            }
+            SqlAnswer::Tables(mut answered) => {
+                for (table, mut ahead) in answered.iter_mut().zip(early) {
+                    ahead.append(&mut table.rows);
+                    table.rows = ahead;
+                }
+                return Ok(SqlAnswer::Tables(answered));
+            }
+            other => return Ok(other),
+        }
     }
 }
 
@@ -3628,7 +3865,8 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
 #[cfg(feature = "cli")]
 enum Embedded {
     Records(Database),
-    Sqlite(Session),
+    /// The session, then its database: dropped in that order.
+    Sqlite(Box<(Session, SqliteVersionedDb)>),
 }
 
 #[cfg(feature = "cli")]
@@ -3655,7 +3893,7 @@ impl Embedded {
         let db = SqliteVersionedDb::open(&db_path, crate::memory::process())
             .with_context(|| format!("opening {}", db_path.display()))?;
         let session = Session::new(&db, crate::memory::process())?;
-        Ok(Self::Sqlite(session))
+        Ok(Self::Sqlite(Box::new((session, db))))
     }
 
     fn run(
@@ -3673,18 +3911,21 @@ impl Embedded {
                     run_native_sql_tables(c, stmts)
                 })
                 .map_err(|e| anyhow!("{e:?}")),
-            Self::Sqlite(session) => {
-                let mut stmts = stmts.into_iter();
-                let answered = match (all_read, stmts.next(), stmts.next()) {
-                    (true, Some(statement), None) => {
-                        block_on(session.read(statement)).map(|table| vec![table])
+            Self::Sqlite(held) => {
+                let session = &mut held.0;
+                let mark = session.mark();
+                let answered = match (all_read, stmts.as_slice()) {
+                    (true, [statement]) => {
+                        block_on(session.read(Op::Sql(statement))).map(|table| vec![table])
                     }
-                    (_, first, second) => block_on(session.write(
-                        first.into_iter().chain(second).chain(stmts).collect(),
-                        until,
-                    )),
+                    _ => block_on(session.write(&stmts, until)),
                 };
-                answered.map_err(|e| anyhow!("{e:?}"))
+                let tables = answered.map_err(|e| anyhow!("{e:?}"))?;
+                if let Some(ts) = session.fence(mark) {
+                    block_on(std::future::poll_fn(|cx| session.poll_durable(ts, cx)))
+                        .map_err(|e| anyhow!("{e:?}"))?;
+                }
+                Ok(tables)
             }
         }
     }

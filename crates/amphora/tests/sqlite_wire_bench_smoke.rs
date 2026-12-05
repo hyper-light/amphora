@@ -63,6 +63,7 @@ fn every_workload_over_tcp_and_uds_keeps_every_acknowledged_write_across_a_kill(
         stop: Stop::Ops(OPS),
         transports: vec![Transport::Tcp, Transport::Uds],
         workloads: Workload::ALL.to_vec(),
+        pipeline: 4,
         seed: 7,
     };
     let mut jsonl = Vec::new();
@@ -132,6 +133,7 @@ fn the_check_reports_an_acknowledged_update_the_database_lost() {
             workload: Workload::SimpleUpdate,
             transport: Transport::Tcp,
             clients: 2,
+            pipeline: 1,
             stop: Stop::Ops(10),
             scale,
             seed: 3,
@@ -180,6 +182,7 @@ fn the_check_reports_an_acknowledged_history_row_the_database_lost() {
             workload: Workload::Tpcb,
             transport: Transport::Uds,
             clients: 1,
+            pipeline: 1,
             stop: Stop::Ops(10),
             scale,
             seed: 5,

@@ -35,6 +35,16 @@ pub(crate) fn owned(value: &Native) -> Value {
     }
 }
 
+/// Whether `sql`'s one statement is a `SELECT`: the only kind whose columns the store's read-only
+/// connections can name before it runs (they refuse to compile a write).
+pub(crate) fn selects(sql: &str) -> Result<bool> {
+    let mut parser = Parser::new(sql.as_bytes());
+    Ok(matches!(
+        parser.next_cmd().map_err(failed)?,
+        Some(Cmd::Stmt(Stmt::Select(_)))
+    ))
+}
+
 /// Reserve product metadata names at the public SQL boundary. Using the parsed token
 /// stream distinguishes single-quoted names from string values, including inside triggers.
 /// Private Db SQL deliberately does not pass through this check.
