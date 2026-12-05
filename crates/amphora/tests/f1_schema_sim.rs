@@ -789,7 +789,7 @@ fn chaos(seed: u64, cycles: u64, max_uncertainty: u64) -> Stats {
             sim.stats.cancels += 1;
         }
         if sim.rng.chance(30) {
-            let after = sim.rng.below(3);
+            let after = sim.rng.below(2);
             sim.store.inject_unavailable(after, 1).unwrap();
         }
         if sim.rng.chance(30) {
@@ -953,6 +953,7 @@ fn s14_6_3_a_replacement_coordinator_resumes_from_every_step_boundary() {
         sim.tick(1);
         sim.stats.advanced + sim.stats.waits + sim.stats.installed
     };
+    let (mut total_store_faults, mut total_rerun_rows, mut unsaved_batches) = (0, 0, 0);
     for crash_after in 0..reference {
         let mut sim = Sim::new(0x3, 3, 2, TERM / 4);
         sim.seed_rows(KEYS / 2);
@@ -974,9 +975,14 @@ fn s14_6_3_a_replacement_coordinator_resumes_from_every_step_boundary() {
                 .and_then(|j| j.cursor)
                 .is_some()
             {
-                sim.store.inject_unavailable(2, 1).unwrap();
+                sim.store.inject_unavailable(1, 1).unwrap();
             }
-            let _ = sim.step(0, pressure);
+            let entries = sim.world.entries.clone();
+            if sim.step(0, pressure) == Err(SchemaRefusal::StoreUnavailable)
+                && sim.world.entries != entries
+            {
+                unsaved_batches += 1;
+            }
             sim.store.inject_unavailable(0, 0).unwrap();
         }
         sim.run_job(1, 4_000);
@@ -984,7 +990,14 @@ fn s14_6_3_a_replacement_coordinator_resumes_from_every_step_boundary() {
         assert_eq!(end.state_of(ELEMENT), SchemaElementState::Public);
         assert_eq!(end.version, start + 3, "each step committed once");
         sim.assert_clean(&format!("crash after {crash_after}"));
+        total_store_faults += sim.stats.store_faults;
+        total_rerun_rows += sim.stats.rerun_rows;
     }
+    assert!(
+        total_store_faults > 0 && total_rerun_rows > 0 && unsaved_batches > 0,
+        "store faults: {total_store_faults}, batches installed whose cursor never saved: \
+         {unsaved_batches}, rows found already present: {total_rerun_rows}"
+    );
 }
 
 /// S14.6.3: two coordinators racing on one job commit each step once.

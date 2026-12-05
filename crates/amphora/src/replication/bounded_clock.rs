@@ -328,7 +328,7 @@ impl ShmBoundedClock {
                 let prev_floor = self.hlc_floor_ns.load(Ordering::Acquire);
                 if sample.seq == state.seq
                     && !Self::invalid(&sample, prev_floor)
-                    && !Self::backward(&state, &sample, prev_floor)
+                    && !Self::backward(&state, &sample)
                 {
                     return self.reading_on(&state, &sample);
                 }
@@ -405,10 +405,12 @@ impl ShmBoundedClock {
             || prev_floor >= sample.lease_expiry_ns
     }
 
-    /// A sample behind the floor or the record's safe `earliest`.
-    fn backward(state: &Judged, sample: &ShmClockSample, prev_floor: u64) -> bool {
+    /// A physical step back: a sample behind the record's `latest` or its safe `earliest`. The
+    /// HLC floor is not physical time: issuing a timestamp or observing a remote one raises it
+    /// past `latest` without any step.
+    fn backward(state: &Judged, sample: &ShmClockSample) -> bool {
         state.seq != UNINITIALIZED_SEQ
-            && (sample.latest_ns < prev_floor || sample.earliest_ns < state.safe_earliest_ns)
+            && (sample.latest_ns < state.latest_ns || sample.earliest_ns < state.safe_earliest_ns)
     }
 
     /// The reading `state` gives `sample` without changing: a disrupted record keeps `earliest`
@@ -447,12 +449,11 @@ impl ShmBoundedClock {
                 disrupted: true,
                 ..state
             };
-            if fresh {
+            // A disrupted sample may be a seqlock read's contention fallback carrying the seq of
+            // a healthy publication; recording that seq would pin the publication as disrupted.
+            if fresh && sample.status == ShmClockStatus::Synchronized {
                 next.seq = sample.seq;
-                if initialized
-                    && sample.status == ShmClockStatus::Synchronized
-                    && sample.latest_ns < prev_floor
-                {
+                if initialized && sample.latest_ns < state.latest_ns {
                     self.detected_steps.fetch_add(1, Ordering::AcqRel);
                 }
             }
@@ -478,7 +479,7 @@ impl ShmBoundedClock {
             && fresh
             && state.lease_expiry_ns > 0
             && sample.latest_ns > state.lease_expiry_ns;
-        let backward_step = Self::backward(&state, sample, prev_floor);
+        let backward_step = Self::backward(&state, sample);
 
         if past_prior_lease {
             let prev_lease_len = state.lease_expiry_ns.saturating_sub(state.latest_ns);
@@ -522,6 +523,8 @@ impl ShmBoundedClock {
             );
         }
 
+        // The record keeps its pre-step `latest` and lease, so every publication behind them is
+        // judged a step until the clock regains them.
         if backward_step {
             let mut next = Judged {
                 disrupted: true,
@@ -529,8 +532,8 @@ impl ShmBoundedClock {
             };
             if fresh {
                 next.seq = sample.seq;
-                next.latest_ns = sample.latest_ns;
-                next.lease_expiry_ns = sample.lease_expiry_ns;
+                next.latest_ns = state.latest_ns.max(sample.latest_ns);
+                next.lease_expiry_ns = state.lease_expiry_ns.max(sample.lease_expiry_ns);
                 self.detected_steps.fetch_add(1, Ordering::AcqRel);
             }
             let latest_ns = atomic_next_strict(&self.hlc_floor_ns, prev_floor);
@@ -1148,6 +1151,97 @@ mod tests {
         let recovered = clock.now_bounds_checked().unwrap();
         assert!(recovered.latest_ns >= synchronized.latest_ns);
         assert!(!clock.is_disrupted());
+    }
+
+    /// Repro 1B of REV-P14-6-F1-SCHEMA-R3 P1: a remote timestamp observed inside the lease, ahead
+    /// of the physical `latest`, raises the floor without making the clock unsynchronized; one at
+    /// the lease's expiry still fails it closed.
+    #[test]
+    fn a_remote_timestamp_ahead_of_the_physical_clock_leaves_it_synchronized() {
+        let clock = SimulatedBoundedClock::new(1_000, 10, 1_000_000).unwrap();
+        assert_eq!(
+            clock.now_bounds_checked(),
+            Some(TimeInterval {
+                earliest_ns: 995,
+                latest_ns: 1_005
+            })
+        );
+        assert_eq!(clock.observe_remote_ns(1_006).unwrap(), 1_006);
+        for call in 1..=2 {
+            assert_eq!(
+                clock.now_bounds_checked(),
+                Some(TimeInterval {
+                    earliest_ns: 995,
+                    latest_ns: 1_006
+                }),
+                "call {call}"
+            );
+        }
+        assert!(!clock.is_disrupted());
+        assert_eq!(clock.detected_steps(), 0);
+        assert_eq!(clock.observe_remote_ns(1_001_005).unwrap(), 1_001_005);
+        assert_eq!(
+            clock.now_bounds_checked(),
+            None,
+            "a floor at the lease's expiry fails closed"
+        );
+    }
+
+    /// REV-P14-6-F1-SCHEMA-R3 P1: a physical step back from `latest == 1005` to `505` is refused
+    /// on every publication behind the pre-step `latest`, and accepted again once a publication
+    /// reaches it.
+    #[test]
+    fn a_backward_step_is_refused_until_the_clock_regains_its_pre_step_latest() {
+        let clock = SimulatedBoundedClock::new(1_000, 10, 1_000_000).unwrap();
+        assert_eq!(clock.now_bounds_checked().map(|b| b.latest_ns), Some(1_005));
+        clock.inject_clock_jump_ns(-500);
+        assert_eq!(clock.now_bounds_checked(), None, "latest 505");
+        assert_eq!(clock.now_bounds_checked(), None, "latest 505, read again");
+        assert_eq!(clock.detected_steps(), 1);
+        for latest in 506..1_005u64 {
+            clock.advance_ns(1);
+            assert_eq!(clock.now_bounds_checked(), None, "latest {latest}");
+        }
+        clock.advance_ns(1);
+        let regained = clock.now_bounds_checked().expect("latest 1005 is accepted");
+        assert_eq!(regained.earliest_ns, 995);
+        assert!(regained.latest_ns >= 1_005, "{regained:?}");
+        assert!(!clock.is_disrupted());
+    }
+
+    /// REV-P14-6-F1-SCHEMA-R3 P3: the conservative sample a seqlock read falls back to when it
+    /// runs out of attempts carries whatever sequence the writer left, which can be the very
+    /// publication it was writing. Judging it fails closed and leaves that healthy publication
+    /// to be accepted by the next reading.
+    #[test]
+    fn a_contended_read_never_pins_a_healthy_publication_as_disrupted() {
+        let start = 1u64 << 34;
+        let cell = Arc::new(ShmClockCell::new_local(
+            start - 4,
+            start,
+            start + LEASE,
+            ShmClockStatus::Synchronized,
+        ));
+        let clock = ShmBoundedClock::from_cell(Arc::clone(&cell));
+        assert!(clock.now_bounds_checked().is_some());
+        let next = start + TICK;
+        let healthy = cell
+            .publish(next - 4, next, next + LEASE, ShmClockStatus::Synchronized)
+            .unwrap();
+        let (generation, state) = clock.try_read_state().unwrap();
+        assert!(clock.claim(generation));
+        let floor = clock.hlc_floor_ns.load(Ordering::Acquire);
+        let (judged, (_, synchronized)) =
+            clock.judge(state, &ShmClockSample::disrupted(healthy), floor);
+        clock.publish_state(generation, judged);
+        assert!(!synchronized, "the contended reading fails closed");
+        assert_eq!(
+            clock.now_bounds_checked(),
+            Some(TimeInterval {
+                earliest_ns: next - 4,
+                latest_ns: next
+            })
+        );
     }
 
     /// The simulated daemon's lease and one in-lease tick, in simulated nanoseconds.

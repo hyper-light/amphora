@@ -417,7 +417,9 @@ impl SchemaLeaseCache {
         fence(Ordering::Release);
         slot.version.store(lease.version, Ordering::Relaxed);
         slot.expiry.store(lease.lease_expiry_hlc, Ordering::Relaxed);
-        slot.seq.store(before.wrapping_add(2), Ordering::Release);
+        // Zero marks a slot never written, so a wrapping sequence skips it.
+        slot.seq
+            .store(before.wrapping_add(2).max(2), Ordering::Release);
         Ok(LeaseInstall::Installed)
     }
 }
@@ -466,6 +468,43 @@ mod tests {
         clock.set_disrupted(false);
         clock.advance_ns(100);
         assert_eq!(lease.assert_valid_with_clock(&clock), Ok(()));
+    }
+
+    /// Repro 1A of REV-P14-6-F1-SCHEMA-R3 P1: issuing a commit timestamp inside the lease leaves
+    /// the next statement's lease check valid.
+    #[test]
+    fn a_commit_timestamp_issued_inside_the_lease_leaves_the_next_check_valid() {
+        let clock = SimulatedBoundedClock::new(1_000, 10, 1_000_000).unwrap();
+        let leases = cache(1);
+        let lease = SchemaLease {
+            table_id: 1,
+            version: 1,
+            lease_expiry_hlc: 1_000_000,
+        };
+        assert_eq!(leases.install(lease), Ok(LeaseInstall::Installed));
+        assert_eq!(leases.check(1, &clock), Ok(lease));
+        assert_eq!(clock.next_monotonic_ts(), 1_006);
+        assert_eq!(leases.check(1, &clock), Ok(lease));
+    }
+
+    /// A slot's sequence wrapping past `u64::MAX` keeps the lease just written: zero marks a slot
+    /// never written.
+    #[test]
+    fn a_lease_written_as_the_slot_sequence_wraps_is_still_held() {
+        let leases = cache(1);
+        let first = SchemaLease {
+            table_id: 2,
+            version: 1,
+            lease_expiry_hlc: 10,
+        };
+        assert_eq!(leases.install(first), Ok(LeaseInstall::Installed));
+        leases.slots[0].seq.store(u64::MAX - 1, Ordering::Relaxed);
+        let renewed = SchemaLease {
+            lease_expiry_hlc: 20,
+            ..first
+        };
+        assert_eq!(leases.install(renewed), Ok(LeaseInstall::Installed));
+        assert_eq!(leases.lease(2), Ok(renewed));
     }
 
     /// A late grant never moves a node back to an older version or a shorter lease.
