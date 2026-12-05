@@ -79,7 +79,6 @@ const TRANSPORTS: &[Transport] = &[
 ];
 
 /// Where a row's server listens: its loopback port, or its local stream's socket file.
-#[derive(Clone)]
 enum Endpoint {
     Tcp(SocketAddr),
     #[cfg(unix)]
@@ -208,37 +207,38 @@ fn row(transport: Transport, clients: usize, depth: usize) -> (f64, Vec<u64>) {
     .unwrap();
     let endpoint = at_rx.recv().unwrap();
     let per_client = TRIPS.div_ceil(clients);
-    let start = std::sync::Arc::new(std::sync::Barrier::new(clients + 1));
-    let threads: Vec<_> = (0..clients)
-        .map(|_| {
-            let start = start.clone();
-            let endpoint = endpoint.clone();
-            std::thread::spawn(move || {
-                let mut client = endpoint.connect();
-                let out = vec![7u8; REQUEST * depth];
-                let mut back = vec![0u8; REQUEST * depth];
-                for _ in 0..WARM {
-                    client.exchange(&out, &mut back);
-                }
-                start.wait();
-                let mut latencies = Vec::with_capacity(per_client);
-                for _ in 0..per_client {
-                    let began = Instant::now();
-                    client.exchange(&out, &mut back);
-                    latencies.push(began.elapsed().as_nanos() as u64);
-                    assert_eq!(back, out, "the echo");
-                }
-                latencies
+    let start = std::sync::Barrier::new(clients + 1);
+    let (elapsed, mut latencies) = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..clients)
+            .map(|_| {
+                let (start, endpoint) = (&start, &endpoint);
+                scope.spawn(move || {
+                    let mut client = endpoint.connect();
+                    let out = vec![7u8; REQUEST * depth];
+                    let mut back = vec![0u8; REQUEST * depth];
+                    for _ in 0..WARM {
+                        client.exchange(&out, &mut back);
+                    }
+                    start.wait();
+                    let mut latencies = Vec::with_capacity(per_client);
+                    for _ in 0..per_client {
+                        let began = Instant::now();
+                        client.exchange(&out, &mut back);
+                        latencies.push(began.elapsed().as_nanos() as u64);
+                        assert_eq!(back, out, "the echo");
+                    }
+                    latencies
+                })
             })
-        })
-        .collect();
-    start.wait();
-    let began = Instant::now();
-    let mut latencies: Vec<u64> = threads
-        .into_iter()
-        .flat_map(|t| t.join().unwrap())
-        .collect();
-    let elapsed = began.elapsed().as_secs_f64();
+            .collect();
+        start.wait();
+        let began = Instant::now();
+        let latencies: Vec<u64> = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        (began.elapsed().as_secs_f64(), latencies)
+    });
     drop(rt);
     endpoint.remove();
     latencies.sort_unstable();

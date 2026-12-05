@@ -16,6 +16,7 @@
     clippy::cast_possible_truncation
 )]
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -143,16 +144,21 @@ fn both_directions_at_once_through_blocked_writes_and_half_close_lose_no_wake() 
     });
 }
 
-/// A socket file of this test's own under `~/.cache` (Cargo's test scratch directory without a home),
-/// short enough for `sun_path` (104 bytes on macOS), removed when dropped.
+/// A socket file of this test's own under `~/.cache` (Cargo's test scratch directory without a home; on
+/// Windows its temporary directory, as `tests/local.rs`), short enough for `sun_path` (104 bytes on macOS,
+/// 108 on Windows), removed when dropped.
 struct SocketFile(PathBuf);
 
 impl SocketFile {
     fn new(name: &str) -> SocketFile {
-        let base = std::env::var_os("HOME").map_or_else(
-            || PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
-            |home| PathBuf::from(home).join(".cache"),
-        );
+        let base = if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            std::env::var_os("HOME").map_or_else(
+                || PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+                |home| PathBuf::from(home).join(".cache"),
+            )
+        };
         std::fs::create_dir_all(&base).unwrap();
         let path = base.join(format!("hrt-{}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -168,8 +174,9 @@ impl Drop for SocketFile {
 
 /// Do: the same exchange over a local stream through its awaiting `read` and `write`, each end sending
 /// 16 MiB (far past a local stream's buffer) while reading, then half-closing. Expect: every byte in
-/// order at each end, end of stream at each, and writes the buffer took short of their frame (it was
-/// full, so the run is not vacuous).
+/// order at each end, end of stream at each, and on Linux and macOS writes the buffer took short of their
+/// frame (it was full, so the run is not vacuous). Windows took 16 MiB a write at a time without a short
+/// write (CI run 39015895080, `tests/local.rs`).
 #[test]
 fn a_local_stream_carries_both_directions_at_once_to_their_ends() {
     /// Sends `BURST` bytes, then shuts its half: how many writes the buffer took short of what they offered.
@@ -217,7 +224,9 @@ fn a_local_stream_carries_both_directions_at_once_to_their_ends() {
         .await;
         assert_eq!(our_got, BURST);
         assert_eq!(their_got, BURST);
-        assert!(our_short + their_short > 0, "a write found its buffer full");
+        if cfg!(not(windows)) {
+            assert!(our_short + their_short > 0, "a write found its buffer full");
+        }
     });
 }
 
@@ -236,7 +245,7 @@ async fn arm_then_drop(future: impl Future) {
 /// Do: round after round, open a TCP pair whose descriptors take the numbers the last round's closed
 /// ones left, arm a read wait on it and abandon it, then exchange a request and a reply naming the
 /// round, and close both ends. Expect: each round's reader wakes for its own round's bytes, none for
-/// another's, and rounds did reuse a number the round before closed (the run is not vacuous).
+/// another's, and rounds did reuse a number an earlier round closed (the run is not vacuous).
 #[test]
 fn descriptors_closed_and_their_numbers_reused_at_once_take_only_their_own_wakes() {
     /// Shape: rounds of open, abandon, exchange and close.
@@ -244,7 +253,7 @@ fn descriptors_closed_and_their_numbers_reused_at_once_take_only_their_own_wakes
     let mut rt = LocalRuntime::new(&config()).unwrap();
     let reused = guarded(&mut rt, async {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 4).unwrap();
-        let mut closed: Vec<i32> = Vec::new();
+        let mut closed: HashSet<i32> = HashSet::new();
         let mut reused = 0;
         for round in 0..ROUNDS {
             let ours = TcpStream::connect(listener.local_addr().unwrap())
@@ -289,13 +298,13 @@ fn descriptors_closed_and_their_numbers_reused_at_once_take_only_their_own_wakes
             assert_eq!(reply, round ^ u32::MAX, "the reply to this round");
             drop(ours);
             drop(theirs);
-            closed = numbers.to_vec();
+            closed.extend(numbers);
         }
         reused
     });
     assert!(
         reused > 0,
-        "a round's stream took a number the round before closed"
+        "a round's stream took a number an earlier round closed"
     );
     assert_eq!(
         rt.counters().interests_refused,

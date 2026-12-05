@@ -96,12 +96,8 @@ impl Future for Ready {
         }
         let writable = matches!(self.interest, Interest::Writable);
         let registered = registry::with_current(|ctx| match self.target {
-            Target::Os(raw) => {
-                ctx.register_interest(raw, crate::interests::tag_of(raw), writable, word)
-            }
-            Target::Socket(raw) => {
-                ctx.register_interest(raw, crate::interests::socket_tag_of(raw), writable, word)
-            }
+            Target::Os(raw) => ctx.register_interest(raw, writable, word),
+            Target::Socket(raw) => ctx.register_socket_interest(raw, writable, word),
             Target::Sim(index) => ctx.take_wait(None, writable, word).and_then(|ticket| {
                 crate::sim::sim_register(index, writable, word, ticket)
                     .map(|()| ticket)

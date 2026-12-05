@@ -1104,10 +1104,28 @@ impl ShardContext {
 
     /// Registers one-shot interest in `raw`'s readability (or writability) for the task `word` names: the
     /// wait's ticket. When the handle fires in that direction the loop marks the wait fired and wakes the
-    /// task. `tag` is the handle's tag the driver arms it with ([`crate::interests::tag_of`], or
-    /// [`crate::interests::socket_tag_of`] for a socket this crate opened). Refused `Capacity` when every
-    /// wait slot is taken.
+    /// task. Refused `Capacity` when every wait slot is taken.
     pub fn register_interest(
+        &self,
+        raw: i32,
+        writable: bool,
+        word: Encoded,
+    ) -> Result<Ticket, RtError> {
+        self.register_tagged(raw, crate::interests::tag_of(raw), writable, word)
+    }
+
+    /// [`ShardContext::register_interest`] on a socket this crate opened, which the driver arms as one
+    /// ([`crate::interests::socket_tag_of`]).
+    pub(crate) fn register_socket_interest(
+        &self,
+        raw: i32,
+        writable: bool,
+        word: Encoded,
+    ) -> Result<Ticket, RtError> {
+        self.register_tagged(raw, crate::interests::socket_tag_of(raw), writable, word)
+    }
+
+    fn register_tagged(
         &self,
         raw: i32,
         tag: u64,

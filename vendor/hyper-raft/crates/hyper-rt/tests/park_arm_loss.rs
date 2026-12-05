@@ -98,8 +98,8 @@ fn initial_arm_loss_during_park_cancels_the_task_without_another_device_operatio
             pending::<()>().await;
         })
         .unwrap();
-    rt.context().register_interest(0, hyper_rt::interests::tag_of(0), false, task.0).unwrap();
-    rt.context().register_interest(1, hyper_rt::interests::tag_of(1), true, task.0).unwrap();
+    rt.context().register_interest(0, false, task.0).unwrap();
+    rt.context().register_interest(1, true, task.0).unwrap();
     rt.park(None);
     // These are the public device adapter's operations and a captured object's destruction,
     // observed before owner Drop could hide a still-live task or a dead-driver operation.

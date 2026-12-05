@@ -84,10 +84,10 @@ pub struct KqueueDriver {
     /// Readiness changes the next wait's `kevent` call makes (macOS), at most [`KqueueDriver::change_room`].
     #[cfg(target_os = "macos")]
     changes: Vec<libc::kevent>,
-    /// The refusals of changes made early (`flush_changes`), one a handle, which the next wait returns
-    /// (macOS); at most `handle_bound`.
+    /// The refusals of changes made early (`flush_changes`), one a descriptor whatever its tag, which the
+    /// next wait returns (macOS); at most `handle_bound`.
     #[cfg(target_os = "macos")]
-    held: Vec<Completion>,
+    held: Vec<Held>,
     /// The system calls the driver made (macOS).
     #[cfg(target_os = "macos")]
     syscalls: Syscalls,
@@ -107,6 +107,22 @@ struct Fifo {
     want: Readiness,
     tag: u64,
     fired: Readiness,
+}
+
+/// A refusal held for the next wait: the descriptor whose registration the OS refused (its receipt's
+/// `ident`), so a disarm of it takes the refusal back whatever its tag, and the completion that reports it.
+#[cfg(target_os = "macos")]
+struct Held {
+    raw: i32,
+    completion: Completion,
+}
+
+/// Where an arm's waits go (macOS): a named FIFO's select path, or the queue's one-shot filters on `ident`.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum Path {
+    Fifo,
+    Queue { ident: usize },
 }
 
 /// A timed wait's one-shot timer: whether one a wait armed has not yet fired.
@@ -215,40 +231,68 @@ impl KqueueDriver {
             .saturating_sub(1)
     }
 
-    /// Queues `raw`'s one-shot registration in each direction `want` names for the next wait's call;
-    /// with the changes at their room, a wait that takes nothing longer than it must makes them first.
+    /// Where an arm of `raw` in `want` (not empty) goes, checked so the arm can no longer fail: a named FIFO
+    /// (`fstat`, unless `tag` says a socket) with a record free for it, or the queue with room for a change
+    /// in each direction, the changes queued before made early when it has none. Nothing waited on `raw`
+    /// changes, so a refused arm leaves the waits before it as they were.
     #[cfg(target_os = "macos")]
-    fn queue_changes(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
+    fn path(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<Path, RtError> {
+        if !crate::interests::is_socket_tag(tag) && self.is_fifo(raw)? {
+            let recorded = self.fifos.binary_search_by_key(&raw, |f| f.raw).is_ok();
+            if !recorded && self.fifos.len() >= self.handle_bound {
+                return Err(RtError::Capacity {
+                    what: "FIFO readiness handles",
+                    bound: self.handle_bound,
+                });
+            }
+            return Ok(Path::Fifo);
+        }
         let ident =
             usize::try_from(raw).map_err(|_| refused("kevent(EV_ADD)", rustix::io::Errno::BADF))?;
+        let needed = [Readiness::READ, Readiness::WRITE]
+            .into_iter()
+            .filter(|direction| want.contains(*direction))
+            .count();
+        let room = self.change_room();
+        if needed > room {
+            return Err(RtError::Capacity {
+                what: "kevent changes",
+                bound: room,
+            });
+        }
+        if self.changes.len().saturating_add(needed) > room {
+            self.flush_changes()?;
+        }
+        Ok(Path::Queue { ident })
+    }
+
+    /// Queues `ident`'s one-shot registration in each direction `want` names for the next wait's call, in
+    /// the room [`KqueueDriver::path`] made.
+    #[cfg(target_os = "macos")]
+    fn queue_changes(&mut self, ident: usize, want: Readiness, tag: u64) {
         let udata = core::ptr::without_provenance_mut(usize::try_from(tag).unwrap_or(usize::MAX));
         for (direction, filter) in [
             (Readiness::READ, libc::EVFILT_READ),
             (Readiness::WRITE, libc::EVFILT_WRITE),
         ] {
-            if !want.contains(direction) {
-                continue;
+            if want.contains(direction) {
+                self.changes.push(libc::kevent {
+                    ident,
+                    filter,
+                    flags: libc::EV_ADD | libc::EV_ONESHOT,
+                    fflags: 0,
+                    data: 0,
+                    udata,
+                });
             }
-            if self.changes.len() >= self.change_room() {
-                self.flush_changes()?;
-            }
-            self.changes.push(libc::kevent {
-                ident,
-                filter,
-                flags: libc::EV_ADD | libc::EV_ONESHOT,
-                fflags: 0,
-                data: 0,
-                udata,
-            });
         }
-        Ok(())
     }
 
     /// Makes the queued changes now, each asking for its receipt (`EV_RECEIPT`) into a buffer with room for
     /// no more, so the call drains nothing the next wait is owed, neither a kick nor any readiness
     /// (kevent(2): `EV_RECEIPT` "is useful for making bulk changes to a kqueue without draining any pending
-    /// events"). A change the OS refused is held, its handle's refusal, for the next wait. A call that fails
-    /// leaves every change queued: each is an `EV_ADD` safe to make twice.
+    /// events"). A change the OS refused is held, its descriptor's refusal, for the next wait. A call that
+    /// fails leaves every change queued: each is an `EV_ADD` safe to make twice.
     #[cfg(target_os = "macos")]
     fn flush_changes(&mut self) -> Result<(), RtError> {
         use std::os::fd::AsRawFd;
@@ -314,8 +358,19 @@ impl KqueueDriver {
             if receipt.flags & libc::EV_ERROR == 0 || code == 0 {
                 continue;
             }
-            if let Err(overflow) = hold(&mut self.held, self.handle_bound, refusal(receipt, code)) {
-                kept = Err(overflow);
+            // Each change names a descriptor taken from an `i32` (`path`).
+            let held = i32::try_from(receipt.ident)
+                .map_err(|_| refused("kevent(EV_RECEIPT)", rustix::io::Errno::INVAL))
+                .and_then(|raw| {
+                    hold(
+                        &mut self.held,
+                        self.handle_bound,
+                        raw,
+                        refusal(receipt, code),
+                    )
+                });
+            if let Err(error) = held {
+                kept = Err(error);
             }
         }
         kept
@@ -586,9 +641,9 @@ impl KqueueDriver {
         Ok(nfds)
     }
 
-    /// Records `raw` for the select path when it is a named FIFO (`fstat`): whether it is.
+    /// Whether `raw` is a named FIFO (`fstat`), which waits on the select path.
     #[cfg(target_os = "macos")]
-    fn arm_fifo(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<bool, RtError> {
+    fn is_fifo(&mut self, raw: i32) -> Result<bool, RtError> {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         self.syscalls.fstat = self.syscalls.fstat.saturating_add(1);
         // SAFETY: the output pointer is valid and sized for stat. fstat accepts invalid raw
@@ -605,32 +660,7 @@ impl KqueueDriver {
         }
         // SAFETY: a successful fstat initialized every field of the output structure.
         let stat = unsafe { stat.assume_init() };
-        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Fifo {
-            return Ok(false);
-        }
-        let fifo = Fifo {
-            raw,
-            want,
-            tag,
-            fired: Readiness::NONE,
-        };
-        match self.fifos.binary_search_by_key(&raw, |f| f.raw) {
-            Ok(index) => {
-                if let Some(saved) = self.fifos.get_mut(index) {
-                    *saved = fifo;
-                }
-            }
-            Err(index) => {
-                if self.fifos.len() >= self.handle_bound {
-                    return Err(RtError::Capacity {
-                        what: "FIFO readiness handles",
-                        bound: self.handle_bound,
-                    });
-                }
-                self.fifos.insert(index, fifo);
-            }
-        }
-        Ok(true)
+        Ok(rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Fifo)
     }
 }
 
@@ -646,7 +676,9 @@ fn report(out: &mut Vec<Completion>, from: usize, completion: Completion) {
 /// Merges `completion` into the completion `reported` holds for its handle: `None` when it did, else the
 /// completion back, the first for its handle (or not a handle's).
 fn merge(reported: &mut [Completion], completion: Completion) -> Option<Completion> {
-    let raw = crate::interests::handle_of(completion.user_data)?;
+    let Some(raw) = crate::interests::handle_of(completion.user_data) else {
+        return Some(completion);
+    };
     let Some(same) = reported
         .iter_mut()
         .find(|done| crate::interests::handle_of(done.user_data) == Some(raw))
@@ -659,21 +691,29 @@ fn merge(reported: &mut [Completion], completion: Completion) -> Option<Completi
     None
 }
 
-/// Holds a refusal for the next wait, merged into the one held for its handle. `Capacity` past `bound`
-/// handles: each refusal held is for a handle the loop waits on, which its table bounds
+/// Holds `raw`'s refusal for the next wait, merged into the one held for that descriptor. `Capacity` past
+/// `bound` descriptors: each refusal held is for a handle the loop waits on, which its table bounds
 /// (`reserve_handles`), so only a caller arming past that bound meets it, and its arm is refused.
 #[cfg(target_os = "macos")]
-fn hold(held: &mut Vec<Completion>, bound: usize, completion: Completion) -> Result<(), RtError> {
-    let Some(first) = merge(held, completion) else {
+fn hold(
+    held: &mut Vec<Held>,
+    bound: usize,
+    raw: i32,
+    completion: Completion,
+) -> Result<(), RtError> {
+    if let Some(same) = held.iter_mut().find(|same| same.raw == raw) {
+        same.completion.result = HandleNews::of(same.completion.result)
+            .merge(HandleNews::of(completion.result))
+            .result();
         return Ok(());
-    };
+    }
     if held.len() >= bound {
         return Err(RtError::Capacity {
             what: "held readiness refusals",
             bound,
         });
     }
-    held.push(first);
+    held.push(Held { raw, completion });
     Ok(())
 }
 
@@ -753,7 +793,7 @@ impl Driver for KqueueDriver {
         }
         #[cfg(target_os = "macos")]
         if !self.held.is_empty() {
-            out.append(&mut self.held);
+            out.extend(self.held.drain(..).map(|held| held.completion));
             timeout_ns = Some(0);
         }
         self.collect(timeout_ns, out, from)
@@ -766,20 +806,33 @@ impl Driver for KqueueDriver {
 
     #[cfg(target_os = "macos")]
     fn arm(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
+        if want.is_empty() {
+            self.disarm(raw);
+            return Ok(());
+        }
+        let path = self.path(raw, want, tag)?;
         // This arm names every direction waited on `raw`, and the next wait reports its registration's
         // outcome: what an earlier arm left under the number (a FIFO record, queued changes, a held
         // refusal) is stale, so a descriptor closed and its number reused takes none of it.
         self.disarm(raw);
-        if want.is_empty() {
-            return Ok(());
+        match path {
+            Path::Fifo => {
+                let index = self.fifos.partition_point(|fifo| fifo.raw < raw);
+                self.fifos.insert(
+                    index,
+                    Fifo {
+                        raw,
+                        want,
+                        tag,
+                        fired: Readiness::NONE,
+                    },
+                );
+            }
+            // One filter per direction, each its own registration (ident and filter), so arming one never
+            // touches the other; a filter armed earlier and no longer wanted fires once, to no waiter.
+            Path::Queue { ident } => self.queue_changes(ident, want, tag),
         }
-        // A socket, never a FIFO, takes the queue without asking the OS what it is.
-        if !crate::interests::is_socket_tag(tag) && self.arm_fifo(raw, want, tag)? {
-            return Ok(());
-        }
-        // One filter per direction, each its own registration (ident and filter), so arming one never
-        // touches the other; a filter armed earlier and no longer wanted fires once, to no waiter.
-        self.queue_changes(raw, want, tag)
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -823,8 +876,7 @@ impl Driver for KqueueDriver {
         if let Ok(ident) = usize::try_from(raw) {
             self.changes.retain(|change| change.ident != ident);
         }
-        self.held
-            .retain(|done| crate::interests::handle_of(done.user_data) != Some(raw));
+        self.held.retain(|held| held.raw != raw);
     }
 
     #[cfg(target_os = "macos")]
@@ -1463,6 +1515,149 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(driver.held.len(), 1, "one handle's refusal held");
+        drop(driver);
+        drop(registration);
+        Ok(())
+    }
+
+    /// Format: a tag that names no handle (its `HANDLE_TAG` bit clear), as a caller of the driver may arm with.
+    const PLAIN_TAG: u64 = 0x5EAD;
+
+    /// Hand-packed: -(EBADF 9 << 4 | both directions 0b11 << 2 | none fired).
+    const REFUSED_BADF: i32 = -(9 << 4 | 0b11 << 2);
+
+    /// A wait's room of socket pairs, whose arms make every change queued before them early.
+    fn decoys(
+        driver: &KqueueDriver,
+    ) -> Result<
+        Vec<(
+            std::os::unix::net::UnixStream,
+            std::os::unix::net::UnixStream,
+        )>,
+        std::io::Error,
+    > {
+        (0..driver.change_room())
+            .map(|_| std::os::unix::net::UnixStream::pair())
+            .collect()
+    }
+
+    fn arm_decoys(
+        driver: &mut KqueueDriver,
+        decoys: &[(
+            std::os::unix::net::UnixStream,
+            std::os::unix::net::UnixStream,
+        )],
+    ) -> Result<(), RtError> {
+        use std::os::fd::AsRawFd as _;
+        for (ours, _) in decoys {
+            let raw = ours.as_raw_fd();
+            driver.arm(raw, Readiness::READ, crate::interests::socket_tag_of(raw))?;
+        }
+        Ok(())
+    }
+
+    /// Do: arm, under a tag that names no handle, a readable socket; then a socket closed before its queued
+    /// change is made early, so the OS refuses it; then another so refused, disarmed before the next wait.
+    /// Expect: the first wait reports the readability under the tag, the second the refusal held for the
+    /// closed socket, and the third nothing: no completion or refusal is dropped for its tag, and a disarm
+    /// takes back the refusal held for its descriptor whatever the tag (REV-1000X-HYPER-RT-R2 P1).
+    #[test]
+    fn a_tag_that_names_no_handle_keeps_its_readiness_and_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        let (mut driver, registration, _kick) = fixture()?;
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair()?;
+        peer.write_all(b"x")?;
+        driver.arm(ours.as_raw_fd(), Readiness::READ, PLAIN_TAG)?;
+        let mut out = Vec::new();
+        driver.wait(Some(LONG_NS), &mut out)?;
+        assert_eq!(
+            out,
+            [Completion {
+                user_data: PLAIN_TAG,
+                result: Readiness::READ.bits()
+            }],
+            "the readability under its tag"
+        );
+        let decoys = decoys(&driver)?;
+        for (slot, disarmed) in [(2, false), (3, true)] {
+            let number = spare_number(slot)?;
+            let (closed, _closed_peer) = pair_at(number)?;
+            driver.arm(number, Readiness::READ, PLAIN_TAG)?;
+            drop(closed);
+            arm_decoys(&mut driver, &decoys)?;
+            assert_eq!(driver.held.len(), 1, "the closed socket's refusal held");
+            if disarmed {
+                driver.disarm(number);
+            }
+            out.clear();
+            driver.wait(Some(0), &mut out)?;
+            let expected: &[Completion] = if disarmed {
+                &[]
+            } else {
+                &[Completion {
+                    user_data: PLAIN_TAG,
+                    result: REFUSED_BADF,
+                }]
+            };
+            assert_eq!(out, expected, "disarmed: {disarmed}");
+        }
+        drop(driver);
+        drop(registration);
+        Ok(())
+    }
+
+    /// Do: arm a socket and close it before its queued change is made early, so its refusal is held; arm
+    /// another and close it with its change still queued; then arm each number again as a descriptor of
+    /// unknown kind, which the OS refuses at once (`fstat`: no such descriptor). Expect: both arms refused,
+    /// and the next wait still reports both sockets' refusals: a refused arm leaves what the arms before it
+    /// left under the number, so their waiters still hear (REV-1000X-HYPER-RT-R2 P3).
+    #[test]
+    fn a_refused_arm_leaves_the_registrations_and_refusals_before_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut driver, registration, _kick) = fixture()?;
+        let decoys = decoys(&driver)?;
+        let held = spare_number(4)?;
+        let (closed, _held_peer) = pair_at(held)?;
+        driver.arm(held, Readiness::READ, crate::interests::socket_tag_of(held))?;
+        drop(closed);
+        arm_decoys(&mut driver, &decoys)?;
+        assert_eq!(driver.held.len(), 1, "the first socket's refusal held");
+        let queued = spare_number(5)?;
+        let (closed, _queued_peer) = pair_at(queued)?;
+        driver.arm(
+            queued,
+            Readiness::READ,
+            crate::interests::socket_tag_of(queued),
+        )?;
+        drop(closed);
+        for number in [held, queued] {
+            let again = driver.arm(
+                number,
+                Readiness::READ.union(Readiness::WRITE),
+                crate::interests::tag_of(number),
+            );
+            assert!(
+                matches!(
+                    again,
+                    Err(RtError::DriverRefused {
+                        code: Some(libc::EBADF),
+                        ..
+                    })
+                ),
+                "{again:?}"
+            );
+        }
+        let mut out = Vec::new();
+        driver.wait(Some(0), &mut out)?;
+        out.sort_unstable_by_key(|done| done.user_data);
+        let mut expected = [held, queued].map(|number| Completion {
+            user_data: crate::interests::socket_tag_of(number),
+            result: REFUSED_BADF,
+        });
+        expected.sort_unstable_by_key(|done| done.user_data);
+        assert_eq!(out, expected, "both earlier arms' refusals");
         drop(driver);
         drop(registration);
         Ok(())

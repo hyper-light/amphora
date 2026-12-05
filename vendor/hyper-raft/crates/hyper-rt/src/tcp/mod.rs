@@ -375,7 +375,10 @@ impl TcpStream {
 
     /// Awaits read readiness once (or a spurious wake).
     pub fn readable(&self) -> crate::readiness::Ready {
-        crate::readiness::ready(crate::readiness::Target::Socket(self.stream.raw_id()), false)
+        crate::readiness::ready(
+            crate::readiness::Target::Socket(self.stream.raw_id()),
+            false,
+        )
     }
 
     /// Awaits write readiness once (or a spurious wake).

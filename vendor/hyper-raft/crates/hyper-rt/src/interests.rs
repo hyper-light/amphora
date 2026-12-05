@@ -540,6 +540,122 @@ mod tests {
         Ticket::for_test(slot)
     }
 
+    /// Do: carry a refusal of both directions beside a fired write, its code at and past the format's
+    /// edges. Expect: the hand-packed `result`, negative; a code at or below zero carried as 1 and one past
+    /// `i32::MAX >> 4` as that, the directions intact (REV-1000X-HYPER-RT-R2 P5).
+    #[test]
+    fn a_refusals_code_past_the_format_is_carried_as_its_nearest_edge() {
+        let both = Readiness::READ.union(Readiness::WRITE);
+        let top = 0x07FF_FFFF;
+        for (code, carried, result) in [
+            (0, 1, -(1 << 4 | 0b11 << 2 | 0b10)),
+            (-9, 1, -(1 << 4 | 0b11 << 2 | 0b10)),
+            (i32::MIN, 1, -(1 << 4 | 0b11 << 2 | 0b10)),
+            (top, top, -0x7FFF_FFFE),
+            (top + 1, top, -0x7FFF_FFFE),
+            (i32::MAX, top, -0x7FFF_FFFE),
+        ] {
+            let news = HandleNews {
+                fired: Readiness::WRITE,
+                refused: Some(Refusal {
+                    directions: both,
+                    code,
+                }),
+            };
+            assert_eq!(news.result(), result, "code {code}");
+            assert_eq!(
+                HandleNews::of(result),
+                HandleNews {
+                    fired: Readiness::WRITE,
+                    refused: Some(Refusal {
+                        directions: both,
+                        code: carried,
+                    }),
+                },
+                "code {code}"
+            );
+        }
+    }
+
+    /// Do: read the most negative `result`, whose negation overflows. Expect: a refusal of both directions
+    /// under the largest code, both fired: never news of readiness alone (REV-1000X-HYPER-RT-R2 P5).
+    #[test]
+    fn the_most_negative_result_reads_as_a_refusal() {
+        let both = Readiness::READ.union(Readiness::WRITE);
+        assert_eq!(
+            HandleNews::of(i32::MIN),
+            HandleNews {
+                fired: both,
+                refused: Some(Refusal {
+                    directions: both,
+                    code: 0x07FF_FFFF,
+                }),
+            }
+        );
+    }
+
+    /// Do: merge two refusals of one handle each way round, and a refusal with readiness alone. Expect: the
+    /// directions of both, under the first refusal's code (REV-1000X-HYPER-RT-R2 P5).
+    #[test]
+    fn a_merge_keeps_the_first_refusals_code_and_every_direction() {
+        let both = Readiness::READ.union(Readiness::WRITE);
+        let read_badf = HandleNews {
+            fired: Readiness::READ,
+            refused: Some(Refusal {
+                directions: Readiness::READ,
+                code: 9,
+            }),
+        };
+        let write_inval = HandleNews {
+            fired: Readiness::NONE,
+            refused: Some(Refusal {
+                directions: Readiness::WRITE,
+                code: 22,
+            }),
+        };
+        for (first, second, code) in [(read_badf, write_inval, 9), (write_inval, read_badf, 22)] {
+            assert_eq!(
+                first.merge(second),
+                HandleNews {
+                    fired: Readiness::READ,
+                    refused: Some(Refusal {
+                        directions: both,
+                        code,
+                    }),
+                }
+            );
+        }
+        let written = HandleNews {
+            fired: Readiness::WRITE,
+            refused: None,
+        };
+        let merged = HandleNews {
+            fired: both,
+            refused: read_badf.refused,
+        };
+        assert_eq!(written.merge(read_badf), merged);
+        assert_eq!(read_badf.merge(written), merged);
+    }
+
+    /// Do: tag negative descriptors, as a socket and not, and read the tags back. Expect: the hand-packed
+    /// tags, each naming its descriptor, a socket's alone a socket's, and a word without the handle bit
+    /// naming none (REV-1000X-HYPER-RT-R2 P5).
+    #[test]
+    fn negative_descriptors_tag_and_read_back_whole() {
+        assert_eq!(tag_of(-1), 0x8000_0000_FFFF_FFFF);
+        assert_eq!(socket_tag_of(-1), 0xC000_0000_FFFF_FFFF);
+        assert_eq!(tag_of(i32::MIN), 0x8000_0000_8000_0000);
+        for raw in [-1, i32::MIN] {
+            assert_eq!(handle_of(tag_of(raw)), Some(raw));
+            assert_eq!(handle_of(socket_tag_of(raw)), Some(raw));
+            assert!(is_socket_tag(socket_tag_of(raw)));
+            assert!(!is_socket_tag(tag_of(raw)));
+        }
+        assert_eq!(handle_of(0x5EAD), None);
+        assert_eq!(handle_of(SOCKET_TAG | 0x5EAD), None);
+        assert!(!is_socket_tag(SOCKET_TAG | 0x5EAD));
+    }
+
     #[test]
     fn a_reader_and_a_writer_of_one_handle_each_get_their_wake() {
         let mut table = Interests::new(8).unwrap();
