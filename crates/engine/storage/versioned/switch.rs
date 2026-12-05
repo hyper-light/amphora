@@ -1126,16 +1126,17 @@ impl Switch {
     /// A READ COMMITTED transaction's next statement's snapshot: every durable commit published
     /// now (or latest `visible` when `synchronous = OFF` or this connection must read past
     /// `durable_published`, settled durable first at `FULL` via [`Switch::settle_read_ts`]);
-    /// any other level keeps its own (docs/design/postgres.md section 8).
-    pub(crate) fn renew(&self) -> Result<()> {
+    /// any other level keeps its own (docs/design/postgres.md section 8). `true` when it took a new
+    /// snapshot.
+    pub(crate) fn renew(&self) -> Result<bool> {
         let shared = {
             let state = self.state.lock();
             if !state.level.is_some_and(Level::statement_snapshots) {
-                return Ok(());
+                return Ok(false);
             }
             match state.shared_txn() {
                 Some(t) => t.clone(),
-                None => return Ok(()),
+                None => return Ok(false),
             }
         };
         let mode = self.sync_mode();
@@ -1143,7 +1144,7 @@ impl Switch {
         let start = {
             let mut guard = shared.lock();
             let Some(txn) = guard.as_mut() else {
-                return Ok(());
+                return Ok(false);
             };
             let needs_latest =
                 self.needs_latest_snapshot(durable_ts, false) || txn.max_seen_ts() > durable_ts;
@@ -1157,7 +1158,8 @@ impl Switch {
             }
             txn.start
         };
-        self.settle_read_ts(start)
+        self.settle_read_ts(start)?;
+        Ok(true)
     }
 
     /// The connection's open transaction is validated by the database's validation from here on

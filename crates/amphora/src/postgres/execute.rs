@@ -5026,6 +5026,101 @@ mod tests {
         assert_eq!(&asked[1..], &[0, 0, 0], "asks per query: {asked:?}");
     }
 
+    /// AC-PG.1.4 (READ COMMITTED: each statement sees what committed before it began, 19's
+    /// catalog snapshot taken again per statement, `GetCatalogSnapshot` in
+    /// src/backend/utils/time/snapmgr.c): a transaction's statements see the DDL another session
+    /// committed beside it, whatever the session kept of the catalog. Do: A looks up `u`, not made
+    /// yet (`42P01`), reads `v` and `w`, then BEGINs and reads `t`; B makes `u`, replaces `w` with a
+    /// table of two columns and drops `v` (none of them locked by A's transaction, so none waits in
+    /// 19). Expect: A's next statements see `u`, `w`'s second column, `t` still, and `v` gone
+    /// (`42P01`). Do: A BEGINs, makes `x` and fills it while B commits a row. Expect: A reads its
+    /// own `x`, then, rolled back, `x` is gone (`42P01`).
+    #[test]
+    fn a_read_committed_transaction_sees_ddl_committed_beside_it() {
+        use super::super::session::Statements;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ddl.db");
+        let database = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = SessionRole {
+            name: "ada",
+            superuser: true,
+        };
+        let mut a = database.session(role, "UTC", 1).unwrap();
+        let mut b = database.session(role, "UTC", 2).unwrap();
+        let run = |executor: &mut Executor, sql: &str| {
+            let mut out = Vec::new();
+            executor.simple_query(sql, &mut out).unwrap();
+            (first_columns(&out), sqlstates(&out))
+        };
+        let ok = |sql: &str, answer: (Vec<Option<String>>, Vec<String>)| {
+            assert_eq!(answer.1, Vec::<String>::new(), "{sql}");
+        };
+        for sql in [
+            "CREATE TABLE t (a int4)",
+            "INSERT INTO t (a) VALUES (1)",
+            "CREATE TABLE v (a int4)",
+            "CREATE TABLE w (a int4)",
+            "INSERT INTO w (a) VALUES (1)",
+        ] {
+            ok(sql, run(&mut b, sql));
+        }
+        assert_eq!(run(&mut a, "SELECT a FROM u").1, vec!["42P01".to_owned()]);
+        ok("SELECT a FROM v", run(&mut a, "SELECT a FROM v"));
+        ok("SELECT a FROM w", run(&mut a, "SELECT a FROM w"));
+        ok("BEGIN", run(&mut a, "BEGIN"));
+        let one = (vec![Some("1".to_owned())], Vec::new());
+        assert_eq!(run(&mut a, "SELECT a FROM t"), one);
+        for sql in [
+            "CREATE TABLE u (a int4)",
+            "INSERT INTO u (a) VALUES (2)",
+            "DROP TABLE IF EXISTS w",
+            "CREATE TABLE w (a int4, b int4)",
+            "INSERT INTO w (a, b) VALUES (1, 3)",
+            "DROP TABLE IF EXISTS v",
+        ] {
+            ok(sql, run(&mut b, sql));
+        }
+        assert_eq!(
+            run(&mut a, "SELECT a FROM u"),
+            (vec![Some("2".to_owned())], Vec::new()),
+            "a table made beside the transaction"
+        );
+        assert_eq!(
+            run(&mut a, "SELECT b FROM w"),
+            (vec![Some("3".to_owned())], Vec::new()),
+            "a table replaced beside the transaction"
+        );
+        assert_eq!(run(&mut a, "SELECT a FROM t"), one);
+        assert_eq!(
+            run(&mut a, "SELECT a FROM v").1,
+            vec!["42P01".to_owned()],
+            "a table dropped beside the transaction"
+        );
+        ok("ROLLBACK", run(&mut a, "ROLLBACK"));
+
+        ok("BEGIN", run(&mut a, "BEGIN"));
+        for sql in ["CREATE TABLE x (a int4)", "INSERT INTO x (a) VALUES (5)"] {
+            ok(sql, run(&mut a, sql));
+        }
+        let commit = "INSERT INTO t (a) VALUES (9)";
+        ok(commit, run(&mut b, commit));
+        assert_eq!(
+            run(&mut a, "SELECT a FROM x"),
+            (vec![Some("5".to_owned())], Vec::new()),
+            "the transaction's own table, beside another's commit"
+        );
+        ok("ROLLBACK", run(&mut a, "ROLLBACK"));
+        assert_eq!(
+            run(&mut a, "SELECT a FROM x").1,
+            vec!["42P01".to_owned()],
+            "a table its rolled-back transaction made"
+        );
+    }
+
     /// Item 2.2 (`docs/CONCURRENCY_DESIGN.md`): a row lock's refusals and the engine's write
     /// conflicts reach the client as 19's SQLSTATEs (`src/backend/utils/errcodes.txt`): a lock
     /// timeout `55P03`, a deadlock `40P01`, a serialization failure `40001`.

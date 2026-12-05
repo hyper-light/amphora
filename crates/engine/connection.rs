@@ -5101,6 +5101,12 @@ impl Connection {
         if !self.has_no_open_transaction_state() {
             return;
         }
+        self.adopt_database_schema();
+    }
+
+    /// Takes the database's schema as the connection's when it has changed since the connection's
+    /// was taken.
+    fn adopt_database_schema(&self) {
         let current_schema = self.schema.read().clone();
         let schema = self.db.schema.lock();
         // MVCC checkpoint can publish physical btree roots into the shared
@@ -8204,12 +8210,37 @@ impl Connection {
     }
 
     /// Amphora (docs/design/postgres.md section 8): the snapshot of a READ COMMITTED transaction's
-    /// next statement, every commit published now.
+    /// next statement, every commit published now, and the schema those commits made, as 19 takes
+    /// its catalog snapshot again for each statement (`GetCatalogSnapshot`,
+    /// src/backend/utils/time/snapmgr.c). The header the statement's schema is checked against is
+    /// the pager's read, so that read begins again too (`Switch::pager_read_begins`). A transaction
+    /// that changed the schema, or writes the header, keeps its own.
     pub fn renew_snapshot(&self) -> Result<()> {
-        match &self.versioned {
-            Some(switch) => switch.renew(),
-            None => Ok(()),
+        let Some(switch) = &self.versioned else {
+            return Ok(());
+        };
+        if !switch.renew()?
+            || self.schema_reparse_in_progress()
+            || matches!(
+                self.get_tx_state(),
+                TransactionState::Write {
+                    schema_did_change: true
+                }
+            )
+        {
+            return Ok(());
         }
+        let pager = self.pager.load();
+        if pager.holds_write_lock() {
+            return Ok(());
+        }
+        if pager.holds_read_lock() {
+            pager.end_read_tx();
+            switch.pager_read_begins();
+            pager.begin_read_tx()?;
+        }
+        self.adopt_database_schema();
+        Ok(())
     }
 
     /// Amphora (docs/design/postgres.md section 8): the connection's open transaction is validated by
