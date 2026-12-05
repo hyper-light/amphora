@@ -4797,8 +4797,15 @@ impl Program {
                                             "Failed to register index-method transaction during FAIL abort",
                                         );
                                     }
+                                    if self.change_cnt_on {
+                                        self.connection.add_total_changes(
+                                            state.n_total_change.load(Ordering::SeqCst),
+                                        );
+                                    }
+                                    state.n_change.load(Ordering::SeqCst)
+                                } else {
+                                    0
                                 }
-                                state.n_change.load(Ordering::SeqCst)
                             }
                         }
                         _ => {

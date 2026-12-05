@@ -1106,8 +1106,8 @@ impl Switch {
     }
 
     /// A READ COMMITTED transaction's next statement's snapshot: every durable commit published
-    /// now (or latest `visible` when `synchronous = OFF` or this connection owes unsynced writes,
-    /// made durable first at `FULL` as far as the statement reads it: [`Switch::owed_by_snapshot`]);
+    /// now (or latest `visible` when `synchronous = OFF` or this connection must read past
+    /// `durable_published`, settled durable first at `FULL` via [`Switch::settle_read_ts`]);
     /// any other level keeps its own (docs/design/postgres.md section 8).
     pub(crate) fn renew(&self) -> Result<()> {
         let shared = {
@@ -1139,10 +1139,7 @@ impl Switch {
             }
             txn.start
         };
-        match self.owed_by_snapshot(start) {
-            Some(owed) => self.settle_durable(owed),
-            None => Ok(()),
-        }
+        self.settle_read_ts(start)
     }
 
     /// The connection's open transaction is validated by the database's validation from here on
@@ -1306,16 +1303,26 @@ impl Switch {
             (state.shared_txn().cloned(), self.is_ssi(&state))
         };
         match open {
-            Some(txn) => Ok(Reading::Txn(txn)),
+            Some(txn) => {
+                let start = txn.lock().as_ref().map(|txn| txn.start);
+                if let Some(start) = start {
+                    self.settle_read_ts(start)?;
+                }
+                Ok(Reading::Txn(txn))
+            }
             None if autocommit => self.own_snapshot(is_ssi).map(Reading::Own),
-            None => self.txn().map(Reading::Txn),
+            None => {
+                let mut state = self.state.lock();
+                self.txn_locked(&mut state, false, Opening::InTransaction)
+                    .map(Reading::Txn)
+            }
         }
     }
 
     /// An autocommit statement's own snapshot, taken as its first cursor's would be
     /// ([`Switch::access_for_open`]): at `FULL`, a safe durable one when there is one, else every
-    /// commit published, made durable first as far as it is read ([`Switch::owed_by_snapshot`]);
-    /// at `OFF`, every commit published, marked externally visible.
+    /// commit published, settled durable first via [`Switch::settle_read_ts`]; at `OFF`, every
+    /// commit published, marked externally visible.
     fn own_snapshot(&self, is_ssi: bool) -> Result<OwnSnapshot> {
         let mode = self.sync_mode();
         if mode == SyncMode::Full {
@@ -1333,11 +1340,9 @@ impl Switch {
         if mode == SyncMode::Off {
             self.db.record_unflushed_external(snap.start);
         }
-        if let Some(owed) = self.owed_by_snapshot(snap.start) {
-            if let Err(e) = self.settle_durable(owed) {
-                self.db.close_snapshot(snap);
-                return Err(e);
-            }
+        if let Err(e) = self.settle_read_ts(snap.start) {
+            self.db.close_snapshot(snap);
+            return Err(e);
         }
         Ok(OwnSnapshot {
             snap,
@@ -1501,8 +1506,9 @@ impl Switch {
     /// (`for_write == true`) always begin at `visible`, sealed first unless the statement is an
     /// [`Opening::AutocommitBlindWrite`]; clean read-only `FULL` statements begin at
     /// `durable_visible` whenever no external undurable state or schema change exists. At `FULL`,
-    /// what a snapshot begun past `durable_published` shows acknowledged is durable before it is
-    /// returned ([`Switch::settle_snapshot`]), whether it begins with a read or a write.
+    /// reads settle their full snapshot start ([`Switch::settle_read_unlocked`]) while writes
+    /// settle only externally owed commits ([`Switch::settle_snapshot`]) so concurrent group-commit
+    /// writers pipeline freely and settle via their own `F_FULLFSYNC` at commit.
     fn txn_locked(
         &self,
         state: &mut SwitchStateGuard<'_>,
@@ -1513,7 +1519,10 @@ impl Switch {
             ActiveTx::Txn(txn) => {
                 let txn = txn.clone();
                 if !for_write {
-                    self.settle_open_read(state, &txn)?;
+                    let start = txn.lock().as_ref().map(|txn| txn.start);
+                    if let Some(start) = start {
+                        self.settle_read_unlocked(state, start)?;
+                    }
                 }
                 return Ok(txn);
             }
@@ -1569,7 +1578,11 @@ impl Switch {
                 }
                 if let Some(start) = rebegun_at {
                     state.tx = ActiveTx::Txn(warm.clone());
-                    self.settle_snapshot(state, start)?;
+                    if for_write {
+                        self.settle_snapshot(state, start)?;
+                    } else {
+                        self.settle_read_unlocked(state, start)?;
+                    }
                     return Ok(warm);
                 }
                 *warm.lock() = None;
@@ -1613,7 +1626,11 @@ impl Switch {
             _ => Arc::new(Mutex::new(Some(began))),
         };
         state.tx = ActiveTx::Txn(txn.clone());
-        self.settle_snapshot(state, start)?;
+        if for_write {
+            self.settle_snapshot(state, start)?;
+        } else {
+            self.settle_read_unlocked(state, start)?;
+        }
         Ok(txn)
     }
 
@@ -1627,18 +1644,22 @@ impl Switch {
         }
     }
 
-    /// A `FULL` read in a transaction already open, which a write began at `visible`, shows no
-    /// commit acknowledged to no one yet (another connection's group commit): its snapshot's start
-    /// is durable before the read, the connection's state unlocked for the wait (AC-NS.2.1). A
-    /// snapshot at or below `durable_published` costs one load past the mode; writes never reach it.
-    fn settle_open_read(&self, state: &mut SwitchStateGuard<'_>, txn: &SharedTxn) -> Result<()> {
-        if self.sync_mode() != SyncMode::Full {
+    /// Ensures a `FULL` read at `start` exposes no commit until it is durable on disk
+    /// (`AC-NS.2.1`, `T-T1.3.1`). Clean reads at or below `durable_published` return after one
+    /// `Acquire` load past the mode check.
+    #[inline]
+    fn settle_read_ts(&self, start: Ts) -> Result<()> {
+        if self.sync_mode() != SyncMode::Full || start <= self.db.durable_published() {
             return Ok(());
         }
-        let Some(start) = txn.lock().as_ref().map(|txn| txn.start) else {
-            return Ok(());
-        };
-        if start <= self.db.durable_published() {
+        self.settle_durable(start)
+    }
+
+    /// [`Switch::settle_read_ts`] with the connection's state lock released across any durability
+    /// wait.
+    #[inline]
+    fn settle_read_unlocked(&self, state: &mut SwitchStateGuard<'_>, start: Ts) -> Result<()> {
+        if self.sync_mode() != SyncMode::Full || start <= self.db.durable_published() {
             return Ok(());
         }
         state.unlocked(|| self.settle_durable(start))

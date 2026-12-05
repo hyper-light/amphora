@@ -2492,3 +2492,391 @@ fn ac_ns_2_1_a_refused_fail_commit_counts_no_change() {
         );
     }
 }
+
+/// AC-NS.2.1: in an explicit transaction, a `FAIL` statement (`INSERT OR FAIL` with or without
+/// an `AFTER INSERT` trigger, a trigger's `INSERT OR FAIL`, or a trigger's `RAISE(FAIL)`) keeps
+/// rows written before the failure and adds both kept parent and trigger rows to `total_changes()`,
+/// matching SQLite 3.54.1.
+#[test]
+fn ac_ns_2_1_explicit_txn_fail_counts_kept_parent_and_trigger_rows_in_total_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_dialect_db(&dir.path().join("explicit_fail_changes.db"), false);
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+
+    // Case 1: explicit-txn INSERT OR FAIL with AFTER INSERT trigger (SQLite 3.54.1: (1, 2) -> (1, 4)).
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE log(x INTEGER)").unwrap();
+    conn.execute("CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.id); END")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    assert_eq!(
+        int_pairs(&conn, "SELECT changes(), total_changes()"),
+        [(1, 2)]
+    );
+    conn.execute("BEGIN").unwrap();
+    let err = conn
+        .execute("INSERT OR FAIL INTO t VALUES (2), (1)")
+        .expect_err("duplicate id 1 must fail");
+    assert!(matches!(err, LimboError::Constraint(_)), "{err:?}");
+    assert_eq!(
+        (conn.changes(), conn.total_changes()),
+        (1, 4),
+        "explicit-txn INSERT OR FAIL with trigger must count both kept parent and trigger rows"
+    );
+    assert_eq!(
+        int_pairs(&conn, "SELECT changes(), total_changes()"),
+        [(1, 4)]
+    );
+    assert_eq!(int_column(&conn, "SELECT id FROM t ORDER BY id"), [1, 2]);
+    assert_eq!(int_column(&conn, "SELECT x FROM log ORDER BY x"), [1, 2]);
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        int_pairs(&conn, "SELECT changes(), total_changes()"),
+        [(1, 4)]
+    );
+
+    // Case 2: explicit-txn INSERT OR FAIL without trigger (SQLite 3.54.1: +1 -> total 6).
+    conn.execute("CREATE TABLE t2(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t2 VALUES (1)").unwrap();
+    assert_eq!((conn.changes(), conn.total_changes()), (1, 5));
+    conn.execute("BEGIN").unwrap();
+    let err = conn
+        .execute("INSERT OR FAIL INTO t2 VALUES (2), (1)")
+        .expect_err("duplicate id 1 must fail");
+    assert!(matches!(err, LimboError::Constraint(_)), "{err:?}");
+    assert_eq!(
+        (conn.changes(), conn.total_changes()),
+        (1, 6),
+        "explicit-txn INSERT OR FAIL without trigger must count kept row"
+    );
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(int_column(&conn, "SELECT id FROM t2 ORDER BY id"), [1]);
+
+    // Case 3: explicit-txn trigger INSERT OR FAIL (SQLite 3.54.1: p inserts 1,2 + c inserts 1 -> +3).
+    conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE c(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO c VALUES (2)").unwrap();
+    conn.execute(
+        "CREATE TRIGGER tr_p AFTER INSERT ON p BEGIN INSERT OR FAIL INTO c VALUES (NEW.id); END",
+    )
+    .unwrap();
+    assert_eq!((conn.changes(), conn.total_changes()), (1, 7));
+    conn.execute("BEGIN").unwrap();
+    let err = conn
+        .execute("INSERT INTO p VALUES (1), (2)")
+        .expect_err("trigger INSERT OR FAIL must fail on c.id=2");
+    assert!(matches!(err, LimboError::Constraint(_)), "{err:?}");
+    assert_eq!(
+        (conn.changes(), conn.total_changes()),
+        (2, 10),
+        "explicit-txn trigger INSERT OR FAIL must count kept parent and trigger rows"
+    );
+    conn.execute("ROLLBACK").unwrap();
+
+    // Case 4: explicit-txn trigger RAISE(FAIL) (SQLite 3.54.1: row 1 kept -> +1 -> total 11).
+    conn.execute("CREATE TABLE t3(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute(
+        "CREATE TRIGGER tr3 BEFORE INSERT ON t3 WHEN NEW.id = 2 \
+         BEGIN SELECT RAISE(FAIL, 'boom'); END",
+    )
+    .unwrap();
+    conn.execute("BEGIN").unwrap();
+    let err = conn
+        .execute("INSERT INTO t3 VALUES (1), (2)")
+        .expect_err("trigger RAISE(FAIL) must fail on id=2");
+    assert!(matches!(err, LimboError::Raise(_, _)), "{err:?}");
+    assert_eq!(
+        (conn.changes(), conn.total_changes()),
+        (1, 11),
+        "explicit-txn trigger RAISE(FAIL) must count kept row"
+    );
+    conn.execute("ROLLBACK").unwrap();
+}
+
+/// T-T1.3.1, AC-NS.2.1, AC-CB.4.7: under `SyncMode::Full`, every read entry point (`txn_locked`
+/// brand-new read, `own_snapshot` autocommit `COLUMNAR` fallback, `Switch::reading` open write
+/// txn and explicit-txn first read, and `READ COMMITTED` `Switch::renew`) must settle any
+/// unacknowledged peer deferred commit visible in its snapshot before exposing it, so no returned
+/// row can vanish across a power cut.
+#[test]
+fn t_t1_3_1_full_reads_settle_unacknowledged_peer_deferred_commits_across_all_entry_points() {
+    const AGG: &str = "SELECT SUM(qty), COUNT(*) FROM items";
+    let setup_columnar = |live: &std::path::Path| {
+        std::fs::create_dir_all(live).unwrap();
+        let db = open_dialect_db(&live.join("t.db"), false);
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let other = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER) COLUMNAR")
+            .unwrap();
+        w.execute("CREATE TABLE side(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        w.execute("INSERT INTO items SELECT value, 1 FROM generate_series(1, 3000)")
+            .unwrap();
+        let storage = w.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        for _ in 0..10 {
+            r.prepare(AGG).unwrap().run_collect_rows().unwrap();
+            if storage.copy_counts().copy > 0 {
+                break;
+            }
+        }
+        assert!(storage.copy_counts().copy > 0, "column copy must be built");
+        (db, w, r, other, storage)
+    };
+
+    // (a) Brand-new FULL read txn (fresh and warm rebegin_in_place) after own OFF (ts1) + peer
+    // Deferred (ts2 > ts1): must settle through ts2 and survive crash copy.
+    for warm in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let db = open_dialect_db(&live.join("t.db"), false);
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let w_def = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        r.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)")
+            .unwrap();
+        let storage = r.versioned_storage().unwrap();
+        if warm {
+            r.execute("INSERT INTO items VALUES (0, 0)").unwrap();
+        }
+        storage.sync_through(storage.newest()).unwrap();
+
+        r.execute("PRAGMA synchronous = OFF").unwrap();
+        r.execute("INSERT INTO items VALUES (1, 10)").unwrap();
+        let ts_off = r.last_versioned_commit_ts();
+        r.execute("PRAGMA synchronous = FULL").unwrap();
+
+        w_def.set_versioned_deferred_sync(true);
+        w_def.execute("INSERT INTO items VALUES (2, 20)").unwrap();
+        let ts_def = w_def.last_versioned_commit_ts();
+        assert!(ts_def > ts_off);
+        assert!(
+            storage.durable_published() < ts_def,
+            "warm={warm}: non-vacuity: deferred peer commit starts undurable"
+        );
+
+        r.execute("BEGIN").unwrap();
+        let seen = int_pairs(
+            &r,
+            "SELECT id, qty FROM items WHERE id IN (1, 2) ORDER BY id",
+        );
+        let durable_at_read = storage.durable_published();
+        let after_cut = reopen_pairs(
+            &live,
+            &dir.path().join("cut"),
+            false,
+            "SELECT id, qty FROM items WHERE id IN (1, 2) ORDER BY id",
+        );
+        r.execute("ROLLBACK").unwrap();
+        assert_eq!(seen, [(1, 10), (2, 20)], "warm={warm}: brand-new read");
+        assert!(
+            durable_at_read >= ts_def,
+            "warm={warm}: brand-new read exposed commit {ts_def} before durable ({durable_at_read})"
+        );
+        assert_eq!(after_cut, seen, "warm={warm}: brand-new read lost on cut");
+    }
+
+    // (b) Switch::reading(false) reusing an open txn begun for write at visible (SAVEPOINT opens
+    // a txn with for_write=true while switch.wrote() stays false, so the column copy answers).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let (_db, w_def, r, _other, storage) = setup_columnar(&live);
+        let copied = storage.copy_counts().copy;
+
+        w_def.set_versioned_deferred_sync(true);
+        w_def
+            .execute("INSERT INTO items VALUES (99999, 550)")
+            .unwrap();
+        let ts_def = w_def.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < ts_def,
+            "open-write-columnar: non-vacuity: deferred commit starts undurable"
+        );
+
+        r.execute("SAVEPOINT s").unwrap();
+        let seen = int_pairs(&r, AGG);
+        let durable_at_read = storage.durable_published();
+        assert!(
+            storage.copy_counts().copy > copied,
+            "open-write-columnar: non-vacuity: column copy answered"
+        );
+        let after_cut = reopen_pairs(&live, &dir.path().join("cut"), false, AGG);
+        r.execute("RELEASE s").unwrap();
+
+        assert_eq!(seen, [(3550, 3001)], "open-write-columnar: saw peer row");
+        assert!(
+            durable_at_read >= ts_def,
+            "open-write-columnar: exposed commit {ts_def} before durable ({durable_at_read})"
+        );
+        assert_eq!(after_cut, seen, "open-write-columnar: lost on power cut");
+    }
+
+    // (c) own_snapshot autocommit COLUMNAR fallback when pin_safe_durable returns None under SSI.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let (_db, w_def, r, other, storage) = setup_columnar(&live);
+        let copied = storage.copy_counts().copy;
+
+        // An open transaction strictly older than durable_published makes pin_safe_durable return
+        // None under SSI so own_snapshot falls back to visible with zero OFF/catalog watermarks.
+        r.set_isolation(amphora_engine::storage::versioned::switch::Level::Serializable);
+        other.execute("BEGIN").unwrap();
+        assert_eq!(int_column(&other, "SELECT COUNT(*) FROM side"), [0]);
+        r.execute("INSERT INTO side VALUES (0)").unwrap();
+
+        w_def.set_versioned_deferred_sync(true);
+        w_def
+            .execute("INSERT INTO items VALUES (99999, 550)")
+            .unwrap();
+        let ts_def = w_def.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < ts_def,
+            "own-snapshot-ssi-fallback: non-vacuity: deferred commit starts undurable"
+        );
+
+        let seen = int_pairs(&r, AGG);
+        let durable_at_read = storage.durable_published();
+        assert!(
+            storage.copy_counts().copy > copied,
+            "own-snapshot-ssi-fallback: non-vacuity: column copy answered"
+        );
+        let after_cut = reopen_pairs(&live, &dir.path().join("cut"), false, AGG);
+        other.execute("ROLLBACK").unwrap();
+
+        assert_eq!(
+            seen,
+            [(3550, 3001)],
+            "own-snapshot-ssi-fallback: saw peer row"
+        );
+        assert!(
+            durable_at_read >= ts_def,
+            "own-snapshot-ssi-fallback: exposed commit {ts_def} before durable ({durable_at_read})"
+        );
+        assert_eq!(
+            after_cut, seen,
+            "own-snapshot-ssi-fallback: lost on power cut"
+        );
+    }
+
+    // (c2) Switch::reading(false) as first statement in an explicit txn (None -> txn_locked(false)).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let (_db, w_def, r, _other, storage) = setup_columnar(&live);
+        let copied = storage.copy_counts().copy;
+
+        w_def.set_versioned_deferred_sync(true);
+        w_def
+            .execute("INSERT INTO items VALUES (99999, 550)")
+            .unwrap();
+        let ts_def = w_def.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < ts_def,
+            "explicit-first-columnar: non-vacuity: deferred commit starts undurable"
+        );
+
+        r.execute("BEGIN").unwrap();
+        let seen = int_pairs(&r, AGG);
+        let durable_at_read = storage.durable_published();
+        assert!(
+            storage.copy_counts().copy > copied,
+            "explicit-first-columnar: non-vacuity: column copy answered"
+        );
+        let after_cut = reopen_pairs(&live, &dir.path().join("cut"), false, AGG);
+        r.execute("ROLLBACK").unwrap();
+
+        if seen == [(3550, 3001)] {
+            assert!(
+                durable_at_read >= ts_def,
+                "explicit-first-columnar: exposed commit {ts_def} before durable ({durable_at_read})"
+            );
+        }
+        assert_eq!(
+            after_cut, seen,
+            "explicit-first-columnar: returned rows must survive power cut"
+        );
+    }
+
+    // (d) Switch::renew() in READ COMMITTED renewing past durable_published onto an unacknowledged
+    // peer Deferred commit without any OFF/catalog watermark.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let db = open_dialect_db(&live.join("t.db"), true);
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let w_def = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        r.execute("CREATE TABLE items(id BIGINT PRIMARY KEY, qty BIGINT)")
+            .unwrap();
+        r.execute("CREATE TABLE side(id BIGINT PRIMARY KEY)")
+            .unwrap();
+        let storage = r.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+
+        w_def.set_versioned_deferred_sync(true);
+        w_def.execute("INSERT INTO items VALUES (1, 10)").unwrap();
+        let ts_def1 = w_def.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < ts_def1,
+            "rc-renew: non-vacuity: first deferred commit starts undurable"
+        );
+
+        r.set_isolation(amphora_engine::storage::versioned::switch::Level::ReadCommitted);
+        r.execute("BEGIN").unwrap();
+        // Write begins at visible = ts_def1 so txn.max_seen_ts() > durable_published.
+        r.execute("INSERT INTO side VALUES (1)").unwrap();
+
+        w_def.execute("INSERT INTO items VALUES (55, 550)").unwrap();
+        let ts_def2 = w_def.last_versioned_commit_ts();
+        assert!(ts_def2 > ts_def1);
+        assert!(
+            storage.durable_published() < ts_def2,
+            "rc-renew: non-vacuity: second deferred commit starts undurable"
+        );
+
+        r.renew_snapshot().unwrap();
+        let durable_after_renew = storage.durable_published();
+        let after_cut_at_renew = reopen_pairs(
+            &live,
+            &dir.path().join("cut_renew"),
+            true,
+            "SELECT id, qty FROM items WHERE id = 55",
+        );
+        let seen = int_pairs(&r, "SELECT id, qty FROM items WHERE id = 55");
+        r.execute("ROLLBACK").unwrap();
+
+        assert_eq!(seen, [(55, 550)], "rc-renew: saw peer commit");
+        assert!(
+            durable_after_renew >= ts_def2,
+            "rc-renew: renew() returned with commit {ts_def2} undurable ({durable_after_renew})"
+        );
+        assert_eq!(
+            after_cut_at_renew, seen,
+            "rc-renew: commit exposed by renew() lost on power cut"
+        );
+    }
+}
