@@ -1214,3 +1214,92 @@ fn a_statement_reset_during_its_durable_wait_counts_its_row_once() {
     assert_eq!(ids, [1]);
     assert_eq!(conn.changes_since_analyze("kv"), 1);
 }
+
+fn open_dialect_db(path: &std::path::Path, pg: bool) -> Arc<Database> {
+    let dialect: Arc<dyn amphora_engine::Dialect> = if pg {
+        Arc::new(amphora_engine::PostgresDialect::new())
+    } else {
+        Arc::new(SqliteDialect)
+    };
+    Database::open(
+        Arc::new(PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        OpenOptions::new(dialect).db_opts(DatabaseOpts::new().with_without_rowid(true)),
+    )
+    .unwrap()
+}
+
+fn int_column(conn: &Arc<amphora_engine::Connection>, sql: &str) -> Vec<i64> {
+    conn.prepare(sql)
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|r| r[0].as_int().unwrap())
+        .collect()
+}
+
+/// AC-NS.2.1 (REPEATABLE READ): a transaction's later reads see its first snapshot even after
+/// another connection commits a row through the deferred (unsealed parallel epoch) path.
+fn repeatable_read_keeps_its_first_snapshot(pg: bool, sql: &str, before: &[i64]) {
+    use amphora_engine::storage::versioned::switch::Level;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_dialect_db(&dir.path().join("rr.db"), pg);
+    let reader = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let writer = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    writer
+        .execute("CREATE TABLE inventory (id INTEGER PRIMARY KEY, qty INTEGER)")
+        .unwrap();
+    writer
+        .execute("INSERT INTO inventory VALUES (1, 100)")
+        .unwrap();
+    reader.set_isolation(Level::RepeatableRead);
+    reader.execute("BEGIN").unwrap();
+    assert_eq!(int_column(&reader, sql), before);
+    writer
+        .execute("INSERT INTO inventory VALUES (2, 200)")
+        .unwrap();
+    writer.set_versioned_deferred_sync(true);
+    writer
+        .execute("INSERT INTO inventory VALUES (3, 300)")
+        .unwrap();
+    assert_eq!(
+        int_column(&reader, sql),
+        before,
+        "REPEATABLE READ moved its established snapshot"
+    );
+    reader.execute("ROLLBACK").unwrap();
+    writer.set_versioned_deferred_sync(false);
+    assert_eq!(
+        int_column(&writer, "SELECT id FROM inventory ORDER BY id"),
+        [1, 2, 3]
+    );
+}
+
+#[test]
+fn repeatable_read_scan_keeps_its_snapshot_sqlite() {
+    repeatable_read_keeps_its_first_snapshot(false, "SELECT count(*) FROM inventory", &[1]);
+}
+
+#[test]
+fn repeatable_read_point_keeps_its_snapshot_sqlite() {
+    repeatable_read_keeps_its_first_snapshot(
+        false,
+        "SELECT count(*) FROM inventory WHERE id = 2",
+        &[0],
+    );
+}
+
+#[test]
+fn repeatable_read_scan_keeps_its_snapshot_postgres() {
+    repeatable_read_keeps_its_first_snapshot(true, "SELECT id FROM inventory ORDER BY id", &[1]);
+}
+
+#[test]
+fn repeatable_read_point_keeps_its_snapshot_postgres() {
+    repeatable_read_keeps_its_first_snapshot(true, "SELECT id FROM inventory WHERE id = 2", &[]);
+}

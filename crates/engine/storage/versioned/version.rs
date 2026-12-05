@@ -2054,6 +2054,11 @@ pub struct Txn {
     /// Monotonic per-transaction counter bumped on every mutation (`put`, `remove`, `rollback_to`)
     /// or snapshot shift (`renew`, `follow`) so cursors can detect self-writes in O(1).
     mutation_seq: u64,
+    /// Its snapshot was pinned at `visible` without sealing the active parallel epoch (an
+    /// autocommit write statement's, [`Clock::begin_with_scratch_unsealed`]): only such a snapshot
+    /// may move forward before its first read or write ([`Txn::takes_unsealed_renewal`]); any
+    /// other is fixed for the transaction's life, as REPEATABLE READ and SERIALIZABLE require.
+    seal_deferred: bool,
     /// The newest commit the schema its statements were checked against can hold (lane
     /// g7s2-19, `AC-NS.2.1`): its start, or earlier, the newest commit published before its
     /// connection's pager began the read whose header its schema checks read
@@ -3250,6 +3255,13 @@ impl Txn {
     #[inline]
     pub(crate) fn reads_empty(&self) -> bool {
         self.reads.is_empty() && !self.reads.lost
+    }
+
+    /// Whether its snapshot may still move up to commits sealed since it began: it deferred the
+    /// seal at begin and has neither read nor written since (`AC-NS.2.1`).
+    #[inline]
+    pub(crate) fn takes_unsealed_renewal(&self) -> bool {
+        self.seal_deferred && !self.wrote() && self.reads_empty()
     }
 
     /// Whether it has changed a row of tree `tree`, in place or buffered in its arena (G7 step 2,
@@ -4494,13 +4506,20 @@ impl Clock {
     /// [`TxnScratch`] (`TxnArena` + `CreditLease`) with zero upfront heap allocations.
     pub fn begin_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
         let _ = self.seal_if_dirty();
-        self.begin_with_scratch_unsealed(scratch)
+        self.begin_with_scratch_at_visible(scratch)
     }
 
     /// Like [`Clock::begin_with_scratch`], without sealing the active parallel write epoch first:
     /// used strictly for autocommit write statements (`Switch::txn_locked`), which seal and renew
     /// lazily if they scan or encounter a key committed in the active unsealed epoch.
     pub(crate) fn begin_with_scratch_unsealed(&self, scratch: TxnScratch) -> Result<Txn> {
+        let mut txn = self.begin_with_scratch_at_visible(scratch)?;
+        txn.seal_deferred = self.has_unsealed_epoch();
+        Ok(txn)
+    }
+
+    /// A transaction on a snapshot pinned at `visible` as it stands, reusing `scratch`.
+    fn begin_with_scratch_at_visible(&self, scratch: TxnScratch) -> Result<Txn> {
         if !scratch
             .budget
             .as_ref()
@@ -4675,6 +4694,7 @@ impl Clock {
         txn.id = TX | n;
         txn.start = start;
         txn.max_seen = start;
+        txn.seal_deferred = !durable_only && skip_seal && self.has_unsealed_epoch();
         txn.mutation_seq = 0;
         txn.schema_seen = start;
         txn.snap_slot = snap_slot;
@@ -4929,6 +4949,7 @@ impl Clock {
             id,
             start,
             max_seen: start,
+            seal_deferred: false,
             mutation_seq: 0,
             schema_seen: start,
             snap_slot,
@@ -4985,6 +5006,7 @@ impl Clock {
         let start = self
             .snap_workers
             .renew_txn_snapshot(txn.snap_slot, &self.visible)?;
+        txn.seal_deferred = false;
         txn.reading = None;
         txn.start = start;
         txn.max_seen = txn.max_seen.max(start);

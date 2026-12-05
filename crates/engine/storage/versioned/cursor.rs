@@ -806,9 +806,10 @@ impl VersionedCursor {
         Ok(self.db.v.pool.version(self.rows.leaf)? == self.rows.version)
     }
 
-    /// Seals any active unsealed parallel epoch and renews a fresh autocommit write transaction's
-    /// snapshot (zero writes and zero reads so far) so read-your-writes on scans or duplicate keys
-    /// sees immediately prior unsealed commits (`AC-NS.2.1`).
+    /// Seals any active unsealed parallel epoch and renews the snapshot of an autocommit write
+    /// transaction that deferred its seal at begin and has neither read nor written since, so
+    /// read-your-writes on scans or duplicate keys sees immediately prior unsealed commits; any
+    /// other transaction's snapshot stays where it began (`AC-NS.2.1`).
     fn ensure_unsealed_visible_if_fresh(&mut self) -> Result<bool> {
         let Some(ref shared) = self.txn else {
             return Ok(false);
@@ -820,7 +821,7 @@ impl VersionedCursor {
         let Some(txn) = guard.as_mut() else {
             return Ok(false);
         };
-        if txn.wrote() || !txn.reads_empty() {
+        if !txn.takes_unsealed_renewal() {
             return Ok(false);
         }
         self.db.v.clock.renew(txn)?;
