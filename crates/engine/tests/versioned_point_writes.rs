@@ -1362,3 +1362,76 @@ fn a_join_reaching_a_deferred_commit_after_another_row_sees_it() {
         20,
     );
 }
+
+/// AC-NS.2.1 (read-your-writes): a connection's autocommit blind writes after its own deferred
+/// commit see that commit even when another connection seals the parallel epoch between the
+/// blind write's snapshot and its key probe. Do: insert key k deferred, then `INSERT OR IGNORE`
+/// k and a plain duplicate `INSERT` of k while a second thread keeps sealing. Expect: the first
+/// is ignored (k keeps its value), the second refused as a constraint violation, never a
+/// write-write conflict.
+#[test]
+fn ac_ns_2_1_blind_writes_see_their_deferred_commit_across_a_concurrent_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_dialect_db(&dir.path().join("toctou.db"), false);
+    let setup = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    setup
+        .execute("CREATE TABLE kv(id INTEGER PRIMARY KEY, v INT)")
+        .unwrap();
+    drop(setup);
+    let stop = Arc::new(AtomicBool::new(false));
+    let sealer = {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let store = conn.versioned_storage().unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                let _ = store.newest();
+            }
+        })
+    };
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    conn.set_versioned_deferred_sync(true);
+    let mut ins = conn.prepare("INSERT INTO kv VALUES (?, ?)").unwrap();
+    let mut ign = conn.prepare("INSERT OR IGNORE INTO kv VALUES (?, ?)").unwrap();
+    let (p1, p2) = (NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap());
+    let mut failure = None;
+    for k in 1..=2_000i64 {
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(k)).unwrap();
+        ins.bind_at(p2, Value::from_i64(k)).unwrap();
+        ins.run_ignore_rows().unwrap();
+        ign.reset().unwrap();
+        ign.bind_at(p1, Value::from_i64(k)).unwrap();
+        ign.bind_at(p2, Value::from_i64(-1)).unwrap();
+        if let Err(e) = ign.run_ignore_rows() {
+            failure = Some(format!("INSERT OR IGNORE of key {k}: {e:?}"));
+            break;
+        }
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(k)).unwrap();
+        ins.bind_at(p2, Value::from_i64(-2)).unwrap();
+        match ins.run_ignore_rows() {
+            Err(LimboError::Constraint(_)) => {}
+            other => {
+                failure = Some(format!("duplicate INSERT of key {k}: {other:?}"));
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    sealer.join().unwrap();
+    assert_eq!(failure, None);
+    assert_eq!(
+        int_column(&conn, "SELECT count(*) FROM kv WHERE v < 0"),
+        [0],
+        "an ignored or refused write changed a row"
+    );
+}
+

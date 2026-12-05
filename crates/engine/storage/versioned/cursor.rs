@@ -814,7 +814,11 @@ impl VersionedCursor {
         let Some(ref shared) = self.txn else {
             return Ok(false);
         };
-        if !self.db.v.clock.has_unsealed_epoch() {
+        // Nothing to renew to: no commit is unsealed and none was sealed past the snapshot. The
+        // epoch is read first: a seal stores `visible` before it clears `epoch_dirty`, so a seal
+        // between the snapshot and here shows as `published() > start`.
+        let clock = &self.db.v.clock;
+        if !clock.has_unsealed_epoch() && clock.published() <= self.snap.start {
             return Ok(false);
         }
         let mut guard = shared.lock();

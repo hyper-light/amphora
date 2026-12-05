@@ -4522,10 +4522,12 @@ impl Clock {
 
     /// Like [`Clock::begin_with_scratch`], without sealing the active parallel write epoch first:
     /// used strictly for autocommit blind writes (`switch::Opening::AutocommitBlindWrite`), whose
-    /// one probe seals and renews lazily if it meets a key committed in the active unsealed epoch.
+    /// one probe seals and renews lazily if it meets a key committed past its snapshot. The
+    /// renewal is owed whatever the epoch looks like now: another thread may seal it between this
+    /// snapshot and the probe.
     pub(crate) fn begin_with_scratch_unsealed(&self, scratch: TxnScratch) -> Result<Txn> {
         let mut txn = self.begin_with_scratch_at_visible(scratch)?;
-        txn.seal_deferred = self.has_unsealed_epoch();
+        txn.seal_deferred = true;
         Ok(txn)
     }
 
@@ -4705,7 +4707,7 @@ impl Clock {
         txn.id = TX | n;
         txn.start = start;
         txn.max_seen = start;
-        txn.seal_deferred = !durable_only && skip_seal && self.has_unsealed_epoch();
+        txn.seal_deferred = !durable_only && skip_seal;
         txn.mutation_seq = 0;
         txn.schema_seen = start;
         txn.snap_slot = snap_slot;
@@ -7330,9 +7332,9 @@ impl VTree {
     }
 
     /// Like [`VTree::get_into`], optionally reporting [`GetIntoState::NewerCommitted`] when
-    /// `ctx.check_unsealed` is true, an unsealed parallel commit epoch is active, and the probed
-    /// key carries a committed head newer than `ctx.snap.start` so autocommit writes can seal &
-    /// renew lazily for exact read-your-writes semantics without penalizing disjoint inserts.
+    /// `ctx.check_unsealed` is true and the probed key carries a committed head newer than
+    /// `ctx.snap.start` (sealed or not by now), so autocommit writes can seal & renew lazily for
+    /// exact read-your-writes semantics without penalizing disjoint inserts.
     #[inline]
     pub(crate) fn get_into_checked(
         &self,
@@ -7393,7 +7395,6 @@ impl VTree {
                         ));
                     };
                     if check_unsealed
-                        && clock.has_unsealed_epoch()
                         && matches!(
                             clock.resolve(head.writer_id())?,
                             Writer::Committed(ts) if ts > snap.start
