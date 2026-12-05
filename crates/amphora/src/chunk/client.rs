@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use amphora_api::{Records, Rev};
+use amphora_api::{Records, Refusal, Rev};
 use amphora_erasure::{ShardDigests, ShardMask};
 use hyper_seal::keys::{KeyId, WrappingKey};
 use hyper_seal::stream::VersionKey;
@@ -171,8 +171,11 @@ pub fn stage<T: ChunkTransport>(
     Ok(Staged { manifest })
 }
 
-/// Publishes a staged stripe if its segment's manifest is still at `read` (absent for `None`). The
-/// writer that loses the race takes its own shards back before returning.
+/// Publishes a staged stripe if its segment's manifest is still at `read` (absent for `None`). A
+/// writer whose manifest certainly did not land (it lost the race, or Meta refused the commit
+/// outright) takes its own shards back before returning; one whose outcome is unknown (a timeout,
+/// an unavailable or unknown-outcome Meta) keeps them, since the manifest may have landed, and a
+/// stripe that did not is collected once a later generation publishes.
 ///
 /// # Errors
 /// [`ChunkError::ManifestRaced`] when another writer published first, or Meta's refusal.
@@ -188,12 +191,27 @@ pub fn publish<T: ChunkTransport, R: Records + ?Sized>(
             manifest: staged.manifest,
             rev,
         }),
-        Err(error) => {
+        Err(error) if certainly_unpublished(&error) => {
             let all: Vec<usize> = (0..staged.manifest.codec.total_shards()).collect();
             take_back(transport, &staged.manifest, &all);
             Err(error)
         }
+        Err(error) => Err(error),
     }
+}
+
+/// Whether a failed publish left Meta without its manifest for certain: the manifest never
+/// encoded, the condition failed, or Meta refused the transaction itself. Any other refusal may
+/// follow a commit that landed.
+fn certainly_unpublished(error: &ChunkError) -> bool {
+    matches!(
+        error,
+        ChunkError::ManifestRaced { .. }
+            | ChunkError::MalformedManifest { .. }
+            | ChunkError::Meta(
+                Refusal::TooLarge { .. } | Refusal::Invalid { .. } | Refusal::Full { .. }
+            )
+    )
 }
 
 /// Reads segment `segment`: its data shards, each checked against the manifest's digest; any

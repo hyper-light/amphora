@@ -32,6 +32,7 @@ use amphora::identity::{IdentitySource, SvidRequest};
 use amphora::placement::copyset::{CopysetSpec, Copysets, DomainKind, FailureDomain};
 use amphora::reshard::NodeId;
 use amphora_api::sim::{SimLimits, SimRecords};
+use amphora_api::{Changes, Consistency, Page, Records, Refusal, Rev, Row, Scan, Tx};
 use amphora_erasure::{ShardMask, crc32c};
 use hyper_seal::keys::WrappingKey;
 
@@ -41,9 +42,9 @@ const DOMAIN: &str = "amphora.test";
 const CELL: u32 = 7;
 /// Room for every stripe a scenario writes on one node.
 const NODE_CAPACITY: u64 = 1 << 24;
-/// Keys this test process holds at once: each of its six tests, run in parallel, holds its cell
+/// Keys this test process holds at once: each of its seven tests, run in parallel, holds its cell
 /// key and one segment key.
-const KEYS_HELD: usize = 6 * 2;
+const KEYS_HELD: usize = 7 * 2;
 
 fn until() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -832,4 +833,89 @@ fn archival_clay_14_10_reads_through_four_losses_and_repairs_clean() {
         ShardMask::from_indices([0, 4, 9, 13]).unwrap()
     );
     assert_eq!(shards_of(&mut transport, &manifest), original);
+}
+
+/// Meta that commits a transaction and then answers `Timeout`, as a deadline that lapses after the
+/// commit landed does ("a submitted transaction may still commit").
+struct CommitsThenTimesOut(SimRecords);
+
+impl Records for CommitsThenTimesOut {
+    fn get(
+        &self,
+        family: &str,
+        key: &[u8],
+        at: Consistency,
+        until: Instant,
+    ) -> Result<Option<Row>, Refusal> {
+        self.0.get(family, key, at, until)
+    }
+    fn scan(&self, family: &str, scan: Scan, until: Instant) -> Result<Page, Refusal> {
+        self.0.scan(family, scan, until)
+    }
+    fn commit(&self, tx: Tx, until: Instant) -> Result<Rev, Refusal> {
+        self.0.commit(tx, until)?;
+        Err(Refusal::Timeout)
+    }
+    fn changes(
+        &self,
+        family: &str,
+        after: Rev,
+        limit: usize,
+        until: Instant,
+    ) -> Result<Changes, Refusal> {
+        self.0.changes(family, after, limit, until)
+    }
+    fn wait(&self, family: &str, after: Rev, until: Instant) -> Result<Rev, Refusal> {
+        self.0.wait(family, after, until)
+    }
+    fn changed(&self, family: &str, after: Rev, until: Instant) -> Result<Option<Rev>, Refusal> {
+        self.0.changed(family, after, until)
+    }
+    fn head(&self, until: Instant) -> Result<Rev, Refusal> {
+        self.0.head(until)
+    }
+    fn compact(&self, before: Rev, until: Instant) -> Result<(), Refusal> {
+        self.0.compact(before, until)
+    }
+}
+
+/// S14.4.3's ambiguous end: publish a stripe whose manifest commit lands but whose answer is a
+/// timeout; expect the timeout returned, every shard kept, and the segment reading back
+/// bit-identical from the manifest that landed.
+#[test]
+fn publish_with_unknown_outcome_keeps_its_shards() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(16);
+    let records = CommitsThenTimesOut(SimRecords::new(SimLimits {
+        rows: 64,
+        versions: 256,
+    }));
+    let meta = ManifestStore::new(&records);
+    let codec = CodecKind::for_domains(16, Tier::Hot).unwrap();
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let bytes = payload(21, 2_000);
+    let id = segment(21);
+    let mut transport = cell.mesh.session(writer.clone());
+    let staged = client::stage(
+        &mut transport,
+        &cell.cell_key,
+        SegmentWrite {
+            segment: id,
+            generation: 0,
+            payload: &bytes,
+            codec,
+            placement,
+        },
+    )
+    .unwrap();
+    let outcome = client::publish(&mut transport, &meta, staged, None, until());
+    assert_eq!(outcome, Err(ChunkError::Meta(Refusal::Timeout)));
+    assert_eq!(
+        chunks(&mut transport, &cell.nodes, id).len(),
+        16,
+        "an unknown outcome takes nothing back"
+    );
+    let read = client::read(&mut transport, &meta, &cell.cell_key, id, until()).unwrap();
+    assert_eq!(read.payload, bytes);
 }
