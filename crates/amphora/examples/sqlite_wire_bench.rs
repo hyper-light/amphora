@@ -887,20 +887,11 @@ fn operate(
     }
 }
 
-/// One client's operations, begun once `gate` opens; none if it opens closed.
-fn client_loop(
-    mut client: Client,
-    spec: RunSpec,
-    index: usize,
-    gate: &RwLock<bool>,
-) -> ClientOutcome {
+/// One client's operations until `spec.stop`.
+fn client_loop(mut client: Client, spec: RunSpec, index: usize) -> ClientOutcome {
     let index = u64::try_from(index).unwrap_or(u64::MAX);
     let mut rng = SplitMix64::new(spec.seed ^ index.wrapping_mul(0xA24B_AED4_963E_E407));
     let mut out = ClientOutcome::new();
-    let open = gate.read().map(|go| *go).unwrap_or(false);
-    if !open {
-        return out;
-    }
     let began = Instant::now();
     let end = match spec.stop {
         Stop::For(span) => began.checked_add(span),
@@ -944,51 +935,47 @@ fn client_loop(
     out
 }
 
-/// A client's thread: it connects (a local-socket client keeps its runtime on the thread that
-/// made it), says so on `connected`, and operates once the gate opens.
-fn client_thread(
+/// Runs `work` on `clients` threads, each with its own connection made on its thread (a
+/// local-socket client keeps its runtime on the thread that made it). The gate is held shut until
+/// every client has connected, so all begin together and no connecting is timed; a client that
+/// can't connect, or a thread that can't spawn, opens it shut and no client works. Returns when
+/// the gate opened and each client's result, in client order.
+pub fn gated<T: Send>(
     server: &Server,
-    spec: RunSpec,
-    index: usize,
-    gate: &RwLock<bool>,
-    connected: mpsc::Sender<anyhow::Result<()>>,
-) -> ClientOutcome {
-    match server.connect(spec.transport) {
-        Ok(client) => {
-            let _ = connected.send(Ok(()));
-            drop(connected);
-            client_loop(client, spec, index, gate)
-        }
-        Err(why) => {
-            let _ = connected.send(Err(why.context(format!(
-                "connecting client {index} over {}",
-                spec.transport.name()
-            ))));
-            ClientOutcome::new()
-        }
-    }
-}
-
-/// Runs `spec` against `server`. The gate is held shut until every client has connected, so all
-/// begin together and no connecting is timed; a client that can't connect, or a thread that
-/// can't spawn, opens it shut and no client operates.
-pub fn run_one(server: &Server, spec: RunSpec) -> anyhow::Result<RunResult> {
-    ensure!(spec.clients >= 1, "a run needs at least one client");
+    transport: Transport,
+    clients: usize,
+    work: impl Fn(usize, Client) -> T + Sync,
+) -> anyhow::Result<(Instant, Vec<T>)> {
+    ensure!(clients >= 1, "a run needs at least one client");
     let gate = RwLock::new(false);
-    let (connected_tx, connected_rx) = mpsc::channel();
-    let outcomes = std::thread::scope(|scope| -> anyhow::Result<(Instant, Vec<ClientOutcome>)> {
+    let (connected_tx, connected_rx) = mpsc::channel::<anyhow::Result<()>>();
+    let work = &work;
+    std::thread::scope(|scope| {
         let mut held = gate
             .write()
             .map_err(|_| anyhow!("the start gate is poisoned"))?;
-        let mut handles = Vec::with_capacity(spec.clients);
+        let mut handles = Vec::with_capacity(clients);
         let mut refused: Option<anyhow::Error> = None;
-        for i in 0..spec.clients {
+        for i in 0..clients {
             let (gate, connected) = (&gate, connected_tx.clone());
+            let body = move || match server.connect(transport) {
+                Ok(client) => {
+                    let _ = connected.send(Ok(()));
+                    drop(connected);
+                    let open = gate.read().map(|go| *go).unwrap_or(false);
+                    open.then(|| work(i, client))
+                }
+                Err(why) => {
+                    let _ = connected.send(Err(
+                        why.context(format!("connecting client {i} over {}", transport.name()))
+                    ));
+                    None
+                }
+            };
             match std::thread::Builder::new()
                 .name(format!("bench-client-{i}"))
-                .spawn_scoped(scope, move || {
-                    client_thread(server, spec, i, gate, connected)
-                }) {
+                .spawn_scoped(scope, body)
+            {
                 Ok(handle) => handles.push(handle),
                 Err(why) => {
                     refused = Some(anyhow::Error::new(why).context("spawning a client thread"));
@@ -1012,18 +999,28 @@ pub fn run_one(server: &Server, spec: RunSpec) -> anyhow::Result<RunResult> {
         *held = refused.is_none();
         drop(held);
         let began = Instant::now();
-        let mut outcomes = Vec::with_capacity(handles.len());
+        let mut results = Vec::with_capacity(handles.len());
         for handle in handles {
-            outcomes.push(
-                handle
-                    .join()
-                    .map_err(|_| anyhow!("a client thread panicked"))?,
-            );
+            let result = handle
+                .join()
+                .map_err(|_| anyhow!("a client thread panicked"))?;
+            results.push(result);
         }
         if let Some(why) = refused {
             return Err(why);
         }
-        Ok((began, outcomes))
+        let results = results
+            .into_iter()
+            .collect::<Option<Vec<T>>>()
+            .ok_or_else(|| anyhow!("a connected client never ran"))?;
+        Ok((began, results))
+    })
+}
+
+/// Runs `spec` against `server`, every client released together once all have connected.
+pub fn run_one(server: &Server, spec: RunSpec) -> anyhow::Result<RunResult> {
+    let outcomes = gated(server, spec.transport, spec.clients, |i, client| {
+        client_loop(client, spec, i)
     })?;
     let (began, outcomes) = outcomes;
     let mut result = RunResult {
