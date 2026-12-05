@@ -19,6 +19,7 @@ use super::blink::{Comparator, Descender};
 use super::cursor::{rowid_key, Access, KeyOrder, SharedTxn, VersionedCursor};
 use super::disk::{Disk, Files, Simulated};
 use super::durable::Database as VDatabase;
+use super::epoch_slots::WorkerTable;
 use super::memory::Source;
 use super::overflow;
 use super::pool::Room;
@@ -592,9 +593,10 @@ impl Level {
     }
 }
 
-/// Per-statement cached tree handle, [`Descender`], and scratch buffer for
-/// [`Switch::read_rowid_point_fast`], avoiding per-query `Arc<VTree>` refcount churn and
-/// `Descender` inner-page cache rebuilds across `Statement::reset()`.
+/// Per-statement cached tree handle, [`Descender`], leased read snapshot slot, and scratch buffer
+/// for [`Switch::read_rowid_point_fast`], avoiding per-query `Arc<VTree>` refcount churn,
+/// `WorkerSlot::in_use` CAS churn, and `Descender` inner-page cache rebuilds across
+/// `Statement::reset()`.
 #[derive(Default)]
 pub(crate) struct FastRowidCache {
     epoch: u64,
@@ -602,6 +604,15 @@ pub(crate) struct FastRowidCache {
     vtree: Option<Arc<VTree>>,
     descender: Descender,
     scratch: Vec<u8>,
+    leased_slot: Option<(Arc<WorkerTable>, usize)>,
+}
+
+impl Drop for FastRowidCache {
+    fn drop(&mut self) {
+        if let Some((workers, slot)) = self.leased_slot.take() {
+            workers.release_read_snapshot_slot(slot);
+        }
+    }
 }
 
 /// Outcome of [`Switch::read_rowid_point_fast`].
@@ -1576,25 +1587,39 @@ impl Switch {
         } else {
             None
         };
-        let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
-        let hint = if raw_hint == usize::MAX {
-            None
-        } else {
-            Some(raw_hint)
+        let workers = self.db.v.clock.snap_workers();
+        let slot = match cache.leased_slot.as_ref() {
+            Some((held_workers, slot)) if Arc::ptr_eq(held_workers, workers) => *slot,
+            _ => {
+                if let Some((old_workers, old_slot)) = cache.leased_slot.take() {
+                    old_workers.release_read_snapshot_slot(old_slot);
+                }
+                let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
+                let hint = if raw_hint == usize::MAX {
+                    None
+                } else {
+                    Some(raw_hint)
+                };
+                let Ok(acquired) = self.db.v.clock.acquire_leased_read_slot(hint) else {
+                    return Ok(FastRowidOutcome::Fallback);
+                };
+                self.last_snap_slot.store(acquired, Ordering::Relaxed);
+                cache.leased_slot = Some((Arc::clone(workers), acquired));
+                acquired
+            }
         };
-        let Some((slot, snap)) = self.db.v.clock.pin_durable_read_snapshot_slot(hint)? else {
+        let Some(snap) = self.db.v.clock.pin_leased_durable_read_snapshot(slot)? else {
             return Ok(FastRowidOutcome::Fallback);
         };
-        self.last_snap_slot.store(slot, Ordering::Relaxed);
 
-        struct SlotReleaseGuard<'a>(&'a Clock, usize);
-        impl Drop for SlotReleaseGuard<'_> {
+        struct LeasedUnpinGuard<'a>(&'a Clock, usize);
+        impl Drop for LeasedUnpinGuard<'_> {
             #[inline]
             fn drop(&mut self) {
-                self.0.close_snapshot_slot(self.1);
+                self.0.unpin_leased_read_snapshot(self.1);
             }
         }
-        let guard = SlotReleaseGuard(&self.db.v.clock, slot);
+        let guard = LeasedUnpinGuard(&self.db.v.clock, slot);
 
         let safe = !self.needs_latest_snapshot(snap.start, false)
             && (!is_ssi

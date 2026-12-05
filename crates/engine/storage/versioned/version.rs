@@ -4467,6 +4467,42 @@ impl Clock {
         self.snap_workers.close_read_snapshot(start);
     }
 
+    /// Shared handle to this clock's snapshot worker table for per-statement leased read slots.
+    #[inline]
+    pub(crate) fn snap_workers(&self) -> &Arc<WorkerTable> {
+        &self.snap_workers
+    }
+
+    /// Leases a dedicated read-only snapshot slot (`in_use = true`, `snap_ts = TS_UNPINNED`) so
+    /// repeated point reads avoid per-query `in_use` CAS while preserving exact GC watermarks.
+    pub(crate) fn acquire_leased_read_slot(&self, hint: Option<usize>) -> Result<usize> {
+        self.snap_workers.acquire_leased_read_slot(hint)
+    }
+
+    /// Pins a durable read-only snapshot into a caller-leased slot returned by
+    /// [`Clock::acquire_leased_read_slot`]. Returns `Ok(None)` if GC advanced `gc_floor` past the
+    /// pinned durable watermark (caller falls back to a standard `visible` transaction).
+    #[inline]
+    pub(crate) fn pin_leased_durable_read_snapshot(&self, slot: usize) -> Result<Option<Snapshot>> {
+        let start = self
+            .snap_workers
+            .pin_leased_read_snapshot(slot, self.snapshot_floor())?;
+        // `publish_snapshot` already executed `fence(SeqCst)` after publishing `slot.snap_ts`, so
+        // `Acquire` orders this load strictly after the Dekker fence.
+        if start < self.gc_floor.load(Ordering::Acquire) {
+            self.snap_workers.unpin_leased_read_snapshot(slot);
+            return Ok(None);
+        }
+        Ok(Some(Snapshot { start, own: None }))
+    }
+
+    /// Unpins a snapshot on a caller-leased slot without releasing the slot lease (`1` `Release`
+    /// store).
+    #[inline]
+    pub(crate) fn unpin_leased_read_snapshot(&self, slot: usize) {
+        self.snap_workers.unpin_leased_read_snapshot(slot);
+    }
+
     /// Releases a read-only snapshot slot pinned via [`Clock::pin_durable_read_snapshot_slot`] in
     /// O(1) without scanning the worker table.
     #[inline]
@@ -5134,9 +5170,14 @@ impl Clock {
     }
 
     /// Seals any active or pending parallel epoch and reserves one `Op::EpochSeal` timestamp
-    /// `(from_ts, seal_ts)` covering every parallel commit since the last emitted seal.
-    /// Returns `(published_ts, None)` when no parallel epochs occurred since the previous seal.
-    pub(crate) fn seal_for_durable_flush(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
+    /// `(from_ts, seal_ts)` covering every parallel commit since the last emitted seal, invoking
+    /// `on_seal` while still holding `publish_gate.write()` whenever a seal is emitted so the
+    /// caller can atomically flip redo double-buffer parity before post-seal writers resume
+    /// (`no-shared-writes`, `T-T1.3.1`).
+    pub(crate) fn seal_for_durable_flush_with(
+        &self,
+        on_seal: impl FnOnce(),
+    ) -> Result<(Ts, Option<(Ts, Ts)>)> {
         if !self.epoch_dirty.load(Ordering::Acquire)
             && self.pending_seal_from.load(Ordering::Acquire) == u64::MAX
         {
@@ -5164,6 +5205,7 @@ impl Clock {
         if seal_ts > self.parallel_max_ts.load(Ordering::Relaxed) {
             self.parallel_max_ts.store(seal_ts, Ordering::Release);
         }
+        on_seal();
         Ok((seal_ts, Some((from_ts, seal_ts))))
     }
 
@@ -10507,6 +10549,7 @@ impl Versioned {
                             return Ok(());
                         }
                         let turn = redo.current_turn();
+                        let parity = redo.current_parity();
                         if !self.clock.epoch_dirty.load(Ordering::Relaxed) {
                             self.clock.epoch_dirty.store(true, Ordering::Release);
                         }
@@ -10514,9 +10557,11 @@ impl Versioned {
                             self.clock.any_parallel.store(true, Ordering::Release);
                         }
                         let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                        let append_res = redo
-                            .ready_framed(lane, ts, &epoch_frame, slice)
-                            .and_then(|ready| redo.push_framed_parallel(ready, turn));
+                        let append_res =
+                            redo.ready_framed(lane, ts, &epoch_frame, slice)
+                                .and_then(|ready| {
+                                    redo.push_framed_parallel_parity(ready, turn, parity)
+                                });
                         if append_res.is_ok() {
                             if let Some(max_touched) = track.max_touched {
                                 vtree.note_committed_rowid_on_shard(track.shard, max_touched);
@@ -10626,6 +10671,7 @@ impl Versioned {
                             }
                             Ok(()) => {
                                 let turn = redo.current_turn();
+                                let parity = redo.current_parity();
                                 if !self.clock.epoch_dirty.load(Ordering::Relaxed) {
                                     self.clock.epoch_dirty.store(true, Ordering::Release);
                                 }
@@ -10639,7 +10685,9 @@ impl Versioned {
                                 };
                                 let append_res = redo
                                     .ready_framed(lane, ts, &epoch_frame, slice)
-                                    .and_then(|ready| redo.push_framed_parallel(ready, turn));
+                                    .and_then(|ready| {
+                                        redo.push_framed_parallel_parity(ready, turn, parity)
+                                    });
                                 if append_res.is_ok() {
                                     for tr in &txn.rowid_trees {
                                         if let Some(max_touched) = tr.max_touched {
@@ -16345,7 +16393,7 @@ mod tests {
         }
         assert!(clock.has_pending_seal());
         // Reserve the `Op::EpochSeal` timestamp (before disk write/fsync finishes).
-        let (seal_ts, seal) = clock.seal_for_durable_flush().unwrap();
+        let (seal_ts, seal) = clock.seal_for_durable_flush_with(|| {}).unwrap();
         assert_eq!(seal, Some((0, seal_ts)));
         assert!(
             clock.has_pending_seal(),

@@ -47,6 +47,10 @@ fn thread_stripe() -> usize {
 #[derive(Debug)]
 pub(crate) struct ShardedCounter {
     shards: Box<[CachePaddedI64]>,
+    /// Bitmask of shards written since last reset (`shards.len() <= 64`): steady-state writers
+    /// check with a single relaxed load and never bounce this line once their bit is set, while
+    /// readers skip unwritten shards instead of scanning every cache-line shard.
+    dirty_mask: CachePaddedU64,
 }
 
 impl ShardedCounter {
@@ -55,23 +59,42 @@ impl ShardedCounter {
         let shards: Box<[CachePaddedI64]> = (0..count)
             .map(|_| CachePaddedI64(AtomicI64::new(0)))
             .collect();
-        Self { shards }
+        Self {
+            shards,
+            dirty_mask: CachePaddedU64(AtomicU64::new(0)),
+        }
     }
 
     #[inline]
     fn add_on_stripe(&self, stripe: usize, delta: i64) {
         let mask = self.shards.len().saturating_sub(1);
-        if let Some(slot) = self
-            .shards
-            .get(stripe & mask)
-            .or_else(|| self.shards.first())
-        {
+        let idx = stripe & mask;
+        if let Some(slot) = self.shards.get(idx).or_else(|| self.shards.first()) {
             slot.0.fetch_add(delta, Ordering::Release);
+            if self.shards.len() <= u64::BITS as usize {
+                let bit = 1u64.wrapping_shl(u32::try_from(idx).unwrap_or(0));
+                if (self.dirty_mask.0.load(Ordering::Relaxed) & bit) == 0 {
+                    self.dirty_mask.0.fetch_or(bit, Ordering::Release);
+                }
+            }
         }
     }
 
     /// Exact sum of row changes across all writer stripes.
+    #[inline]
     pub(crate) fn load(&self, ordering: Ordering) -> i64 {
+        if self.shards.len() <= u64::BITS as usize {
+            let mut active = self.dirty_mask.0.load(ordering);
+            let mut sum = 0i64;
+            while active != 0 {
+                let idx = usize::try_from(active.trailing_zeros()).unwrap_or(0);
+                active &= active.wrapping_sub(1);
+                if let Some(slot) = self.shards.get(idx) {
+                    sum = sum.saturating_add(slot.0.load(ordering));
+                }
+            }
+            return sum;
+        }
         self.shards
             .iter()
             .fold(0i64, |acc, s| acc.saturating_add(s.0.load(ordering)))
@@ -85,6 +108,8 @@ impl ShardedCounter {
         for slot in self.shards.iter().skip(1) {
             slot.0.store(0, ordering);
         }
+        let mask = if val == 0 { 0u64 } else { 1u64 };
+        self.dirty_mask.0.store(mask, ordering);
     }
 }
 

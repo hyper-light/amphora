@@ -1178,23 +1178,38 @@ impl StripePending {
     }
 }
 
-/// Cache-line-isolated append stripe on a [`Lane`] eliminating cross-core mutex and atomic
-/// contention during parallel off-`Clock::publish` redo appends (`no-shared-writes`).
+/// One epoch-parity bucket (`0` or `1`) of a stripe's pending `MAGIC_V2` records, isolated on its
+/// own cache line and mutex so parallel writers appending to the new epoch parity never contend
+/// with the durable flusher draining the frozen prior epoch parity (`no-shared-writes`, `T-T1.3.1`).
 #[repr(align(128))]
-struct AppendStripe {
+struct ParityBucket {
     pending: Mutex<StripePending>,
     dirty_since_ts: AtomicU64,
     unreported_logged: [AtomicU64; 2],
     has_pending: [AtomicBool; 2],
 }
 
-impl AppendStripe {
+impl ParityBucket {
     fn new() -> Self {
         Self {
             pending: Mutex::new(StripePending::new()),
             dirty_since_ts: AtomicU64::new(u64::MAX),
             unreported_logged: [AtomicU64::new(0), AtomicU64::new(0)],
             has_pending: [AtomicBool::new(false), AtomicBool::new(false)],
+        }
+    }
+}
+
+/// Cache-line-isolated double-buffered append stripe on a [`Lane`] eliminating cross-core mutex
+/// contention and tail-copy memmoves between concurrent writers and `amphora-vflush`.
+struct AppendStripe {
+    buckets: [ParityBucket; 2],
+}
+
+impl AppendStripe {
+    fn new() -> Self {
+        Self {
+            buckets: [ParityBucket::new(), ParityBucket::new()],
         }
     }
 }
@@ -2166,9 +2181,11 @@ fn oldest_non_empty_turn(lane: &Lane, current_turn: usize) -> Option<usize> {
     let other = 1usize.saturating_sub(current_turn);
     [other, current_turn].into_iter().find(|&t| {
         lane.stripes.iter().any(|s| {
-            s.has_pending
-                .get(t)
-                .is_some_and(|f| f.load(Ordering::Acquire))
+            s.buckets.iter().any(|b| {
+                b.has_pending
+                    .get(t)
+                    .is_some_and(|f| f.load(Ordering::Acquire))
+            })
         })
     })
 }
@@ -2417,6 +2434,10 @@ pub struct Redo {
     lanes: Vec<Lane>,
     /// The turn appends go to; switched by a checkpoint, under the clock's publish lock as appends.
     turn: CachePadded<AtomicUsize>,
+    /// Active double-buffer parity (`0` or `1`) flipped exclusively under `publish_gate.write()`
+    /// when sealing an epoch for durable flush so new-epoch writers never contend on closing-epoch
+    /// stripe buffers (`no-shared-writes`, `T-T1.3.1`).
+    epoch_parity: CachePadded<AtomicUsize>,
     /// Commit timestamp durably covered by `File::Data` checkpoints (`<= redo_durable`).
     checkpoint_durable: AtomicU64,
     /// The newest commit appended to any lane: set after its record is in its lane's pending bytes,
@@ -2519,6 +2540,7 @@ impl Redo {
                 })
                 .collect(),
             turn: CachePadded(AtomicUsize::new(turn)),
+            epoch_parity: CachePadded(AtomicUsize::new(0)),
             checkpoint_durable: AtomicU64::new(checkpoint_durable),
             appended: CachePadded(AtomicU64::new(redo_durable)),
             routing_lanes: CachePadded(AtomicUsize::new(lane_count)),
@@ -2833,23 +2855,52 @@ impl Redo {
         }
     }
 
+    /// Active double-buffer epoch parity (`0` or `1`) for stripe appends.
+    #[inline]
+    pub(crate) fn current_parity(&self) -> usize {
+        self.epoch_parity.load(Ordering::Acquire) & 1
+    }
+
+    /// Flips the active double-buffer epoch parity (`0 <-> 1`) and returns the newly closed parity.
+    /// Must be invoked exclusively under `Clock::publish_gate.write()` inside
+    /// `seal_for_durable_flush` so all closing-epoch writers have exited before the flip and all
+    /// subsequent writers target the opposite parity (`T-T1.3.1`, `no-shared-writes`).
+    #[inline]
+    pub(crate) fn flip_epoch_parity(&self) -> usize {
+        self.epoch_parity.fetch_xor(1, Ordering::AcqRel) & 1
+    }
+
     /// Appends a framed `MAGIC_V2` record into the caller's thread-local stripe on `lane`
     /// (called under `Clock::publish` for custom/DDL commits).
     pub fn push_framed(&self, ready: ReadyFrame<'_>) -> Result<()> {
         let turn = self.turn.load(Ordering::Acquire);
-        self.push_framed_inner(ready, turn, true)
+        let parity = self.current_parity();
+        self.push_framed_inner(ready, turn, parity, true)
     }
 
     /// Parallel off-`Clock::publish` append for commits whose `ts` and `turn` were stamped under
     /// `Clock::publish` + `begin_in_flight` while holding `gate.read()` (`T-T1.3.1`).
     pub(crate) fn push_framed_parallel(&self, ready: ReadyFrame<'_>, turn: usize) -> Result<()> {
-        self.push_framed_inner(ready, turn, false)
+        let parity = self.current_parity();
+        self.push_framed_inner(ready, turn, parity, false)
+    }
+
+    /// Parallel append targeting an explicit double-buffer `parity` (`0` or `1`) captured under
+    /// `Clock::publish_gate` (`no-shared-writes`, `T-T1.3.1`).
+    pub(crate) fn push_framed_parallel_parity(
+        &self,
+        ready: ReadyFrame<'_>,
+        turn: usize,
+        parity: usize,
+    ) -> Result<()> {
+        self.push_framed_inner(ready, turn, parity, false)
     }
 
     fn push_framed_inner(
         &self,
         ready: ReadyFrame<'_>,
         turn: usize,
+        parity: usize,
         update_appended: bool,
     ) -> Result<()> {
         let ReadyFrame {
@@ -2890,8 +2941,9 @@ impl Redo {
             }
         };
         let stripe = target.stripes.get(stripe_idx).ok_or_else(missing)?;
+        let bucket = stripe.buckets.get(parity & 1).ok_or_else(missing)?;
         let fold_delta = {
-            let mut p = stripe.pending.lock();
+            let mut p = bucket.pending.lock();
             let turn_buf = p.turns.get_mut(turn).ok_or_else(missing)?;
             let off_u32 = u32::try_from(turn_buf.bytes.len()).map_err(|_| LimboError::TooBig)?;
             turn_buf
@@ -2928,15 +2980,15 @@ impl Redo {
                 }
             }
             turn_buf.index.push((ts, off_u32, total_u32));
-            if let Some(flag) = stripe.has_pending.get(turn) {
+            if let Some(flag) = bucket.has_pending.get(turn) {
                 if !flag.load(Ordering::Relaxed) {
                     flag.store(true, Ordering::Release);
                 }
             }
-            if ts < stripe.dirty_since_ts.load(Ordering::Relaxed) {
-                stripe.dirty_since_ts.store(ts, Ordering::Release);
+            if ts < bucket.dirty_since_ts.load(Ordering::Relaxed) {
+                bucket.dirty_since_ts.store(ts, Ordering::Release);
             }
-            if let Some(unrep) = stripe.unreported_logged.get(turn) {
+            if let Some(unrep) = bucket.unreported_logged.get(turn) {
                 let next = unrep.load(Ordering::Relaxed).saturating_add(n);
                 if next >= LOGGED_FOLD_BYTES {
                     unrep.store(0, Ordering::Release);
@@ -2981,8 +3033,10 @@ impl Redo {
             .map_or(0, |n| n.load(Ordering::Acquire));
         for lane in &self.lanes {
             for stripe in &lane.stripes {
-                if let Some(u) = stripe.unreported_logged.get(turn) {
-                    total = total.saturating_add(u.load(Ordering::Acquire));
+                for bucket in &stripe.buckets {
+                    if let Some(u) = bucket.unreported_logged.get(turn) {
+                        total = total.saturating_add(u.load(Ordering::Acquire));
+                    }
                 }
             }
         }
@@ -2995,9 +3049,11 @@ impl Redo {
         if lane.durable.load(Ordering::Acquire) >= ts {
             return true;
         }
-        lane.stripes
-            .iter()
-            .all(|s| s.dirty_since_ts.load(Ordering::Acquire) > ts)
+        lane.stripes.iter().all(|s| {
+            s.buckets
+                .iter()
+                .all(|b| b.dirty_since_ts.load(Ordering::Acquire) > ts)
+        })
     }
 
     /// Makes every commit through `ts` durable, skipping clean lanes lock-free and flushing all
@@ -3320,10 +3376,12 @@ impl Redo {
                 }
                 let d = lane.durable.load(Ordering::Acquire);
                 for stripe in &lane.stripes {
-                    if stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
-                        let mut p = stripe.pending.lock();
-                        let next_dirty = p.earliest_undurable(d);
-                        stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                    for bucket in &stripe.buckets {
+                        if bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
+                            let mut p = bucket.pending.lock();
+                            let next_dirty = p.earliest_undurable(d);
+                            bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
+                        }
                     }
                 }
                 return Ok(());
@@ -3362,70 +3420,80 @@ impl Redo {
             }
             let safe_ceiling = batch_ceiling;
             let other_t = 1usize.saturating_sub(t);
-            let mut drained: SmallVec<[StripeTurn; 32]> = SmallVec::new();
+            let mut drained: SmallVec<[StripeTurn; 64]> = SmallVec::new();
             let mut other_has_records = false;
             let mut records = 0u64;
             let mut drained_last = 0u64;
             let mut total_bytes = 0usize;
             let mut folded_logged = 0u64;
+            // Probe the frozen opposite parity first, then the active parity; any bucket whose
+            // `dirty_since_ts > safe_ceiling` holds exclusively post-seal records and is skipped
+            // lock-free without ever contending with concurrent new-epoch writers.
+            let closed_parity = self.current_parity() ^ 1;
+            let parity_order = [closed_parity, closed_parity ^ 1];
 
             for stripe in &lane.stripes {
-                let has_t = stripe
-                    .has_pending
-                    .get(t)
-                    .is_some_and(|f| f.load(Ordering::Acquire));
-                let has_other = stripe
-                    .has_pending
-                    .get(other_t)
-                    .is_some_and(|f| f.load(Ordering::Acquire));
-                if has_other {
-                    other_has_records = true;
-                }
-                if !has_t {
-                    continue;
-                }
-                let mut spare = ends.reusable_stripes.pop().unwrap_or_else(StripeTurn::new);
-                let taken_any = {
-                    let mut p = stripe.pending.lock();
-                    if let Some(unrep) = stripe.unreported_logged.get(t) {
-                        folded_logged =
-                            folded_logged.saturating_add(unrep.swap(0, Ordering::AcqRel));
-                    }
-                    let took = if let Some(turn_buf) = p.turns.get_mut(t) {
-                        let took = turn_buf.take_through_reusing(safe_ceiling, &mut spare);
-                        let still_has_t = !turn_buf.index.is_empty();
-                        if let Some(flag) = stripe.has_pending.get(t) {
-                            flag.store(still_has_t, Ordering::Release);
-                        }
-                        took
-                    } else {
-                        false
+                for parity in parity_order {
+                    let Some(bucket) = stripe.buckets.get(parity) else {
+                        continue;
                     };
-                    let rem_t_first = p
-                        .turns
-                        .get(t)
-                        .filter(|tb| !tb.index.is_empty())
-                        .map_or(u64::MAX, |tb| tb.first_ts);
-                    let other_first = p
-                        .turns
+                    let has_other = bucket
+                        .has_pending
                         .get(other_t)
-                        .filter(|ot| !ot.index.is_empty())
-                        .map_or(u64::MAX, |ot| {
-                            other_has_records = true;
-                            ot.first_ts
-                        });
-                    let next_dirty = rem_t_first.min(other_first);
-                    stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
-                    took
-                };
-                if taken_any {
-                    records = records
-                        .saturating_add(u64::try_from(spare.index.len()).unwrap_or(u64::MAX));
-                    drained_last = drained_last.max(spare.last_ts);
-                    total_bytes = total_bytes.saturating_add(spare.bytes.len());
-                    drained.push(spare);
-                } else {
-                    ends.reusable_stripes.push(spare);
+                        .is_some_and(|f| f.load(Ordering::Acquire));
+                    if has_other {
+                        other_has_records = true;
+                    }
+                    let has_t = bucket
+                        .has_pending
+                        .get(t)
+                        .is_some_and(|f| f.load(Ordering::Acquire));
+                    if !has_t || bucket.dirty_since_ts.load(Ordering::Acquire) > safe_ceiling {
+                        continue;
+                    }
+                    let mut spare = ends.reusable_stripes.pop().unwrap_or_else(StripeTurn::new);
+                    let taken_any = {
+                        let mut p = bucket.pending.lock();
+                        if let Some(unrep) = bucket.unreported_logged.get(t) {
+                            folded_logged =
+                                folded_logged.saturating_add(unrep.swap(0, Ordering::AcqRel));
+                        }
+                        let took = if let Some(turn_buf) = p.turns.get_mut(t) {
+                            let took = turn_buf.take_through_reusing(safe_ceiling, &mut spare);
+                            let still_has_t = !turn_buf.index.is_empty();
+                            if let Some(flag) = bucket.has_pending.get(t) {
+                                flag.store(still_has_t, Ordering::Release);
+                            }
+                            took
+                        } else {
+                            false
+                        };
+                        let rem_t_first = p
+                            .turns
+                            .get(t)
+                            .filter(|tb| !tb.index.is_empty())
+                            .map_or(u64::MAX, |tb| tb.first_ts);
+                        let other_first = p
+                            .turns
+                            .get(other_t)
+                            .filter(|ot| !ot.index.is_empty())
+                            .map_or(u64::MAX, |ot| {
+                                other_has_records = true;
+                                ot.first_ts
+                            });
+                        let next_dirty = rem_t_first.min(other_first);
+                        bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
+                        took
+                    };
+                    if taken_any {
+                        records = records
+                            .saturating_add(u64::try_from(spare.index.len()).unwrap_or(u64::MAX));
+                        drained_last = drained_last.max(spare.last_ts);
+                        total_bytes = total_bytes.saturating_add(spare.bytes.len());
+                        drained.push(spare);
+                    } else {
+                        ends.reusable_stripes.push(spare);
+                    }
                 }
             }
             if folded_logged > 0 {
@@ -3513,7 +3581,9 @@ impl Redo {
                     } else {
                         st.clear_keep_cap();
                     }
-                    ends.reusable_stripes.push(st);
+                    if ends.reusable_stripes.len() < lane.stripes.len() {
+                        ends.reusable_stripes.push(st);
+                    }
                 }
             } else {
                 ends.scratch.clear();
@@ -3648,10 +3718,12 @@ impl Redo {
             }
             let d = lane.durable.load(Ordering::Acquire).max(through_t);
             for stripe in &lane.stripes {
-                if stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
-                    let mut p = stripe.pending.lock();
-                    let next_dirty = p.earliest_undurable(d);
-                    stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                for bucket in &stripe.buckets {
+                    if bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
+                        let mut p = bucket.pending.lock();
+                        let next_dirty = p.earliest_undurable(d);
+                        bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
+                    }
                 }
             }
             lane.durable.fetch_max(d, Ordering::AcqRel);
@@ -3699,9 +3771,11 @@ impl Redo {
             .min(min_inflight.saturating_sub(1));
         for lane in &self.lanes {
             for stripe in &lane.stripes {
-                let ds = stripe.dirty_since_ts.load(Ordering::Acquire);
-                if ds <= prefix {
-                    prefix = ds.saturating_sub(1);
+                for bucket in &stripe.buckets {
+                    let ds = bucket.dirty_since_ts.load(Ordering::Acquire);
+                    if ds <= prefix {
+                        prefix = ds.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -3739,17 +3813,19 @@ impl Redo {
         for (i, lane) in self.lanes.iter().enumerate() {
             let mut ends = lane.ends.lock();
             for stripe in &lane.stripes {
-                if let Some(unrep) = stripe.unreported_logged.get(turn) {
-                    unrep.store(0, Ordering::Release);
-                }
-                if stripe
-                    .has_pending
-                    .get(turn)
-                    .is_some_and(|f| f.swap(false, Ordering::AcqRel))
-                {
-                    let mut p = stripe.pending.lock();
-                    if let Some(tb) = p.turns.get_mut(turn) {
-                        tb.clear_reset();
+                for bucket in &stripe.buckets {
+                    if let Some(unrep) = bucket.unreported_logged.get(turn) {
+                        unrep.store(0, Ordering::Release);
+                    }
+                    if bucket
+                        .has_pending
+                        .get(turn)
+                        .is_some_and(|f| f.swap(false, Ordering::AcqRel))
+                    {
+                        let mut p = bucket.pending.lock();
+                        if let Some(tb) = p.turns.get_mut(turn) {
+                            tb.clear_reset();
+                        }
                     }
                 }
             }
@@ -3777,14 +3853,16 @@ impl Redo {
             ends.scratch = Vec::new();
             let d = lane.durable.load(Ordering::Acquire).max(covered);
             for stripe in &lane.stripes {
-                let has_other = stripe
-                    .has_pending
-                    .get(other)
-                    .is_some_and(|f| f.load(Ordering::Acquire));
-                if has_other || stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
-                    let mut p = stripe.pending.lock();
-                    let next_dirty = p.earliest_undurable(d);
-                    stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                for bucket in &stripe.buckets {
+                    let has_other = bucket
+                        .has_pending
+                        .get(other)
+                        .is_some_and(|f| f.load(Ordering::Acquire));
+                    if has_other || bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
+                        let mut p = bucket.pending.lock();
+                        let next_dirty = p.earliest_undurable(d);
+                        bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
+                    }
                 }
             }
             lane.durable.fetch_max(d, Ordering::AcqRel);
@@ -4393,7 +4471,7 @@ mod tests {
                 let stripes: Vec<_> = redo.lanes[i]
                     .stripes
                     .iter()
-                    .map(|s| s.pending.lock())
+                    .flat_map(|s| s.buckets.iter().map(|b| b.pending.lock()))
                     .collect();
                 (ends, stripes)
             })
@@ -4433,13 +4511,13 @@ mod tests {
         let _l0_stripes: Vec<_> = redo.lanes[0]
             .stripes
             .iter()
-            .map(|s| s.pending.lock())
+            .flat_map(|s| s.buckets.iter().map(|b| b.pending.lock()))
             .collect();
         let _l2_ends = redo.lanes[2].ends.lock();
         let _l2_stripes: Vec<_> = redo.lanes[2]
             .stripes
             .iter()
-            .map(|s| s.pending.lock())
+            .flat_map(|s| s.buckets.iter().map(|b| b.pending.lock()))
             .collect();
         let (tx3, rx3) = std::sync::mpsc::channel();
         let (disk_t3, redo_t3) = (disk.clone(), redo.clone());
@@ -4542,5 +4620,78 @@ mod tests {
         assert_eq!(replay.newest, 4);
         let got_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
         assert_eq!(got_ts, vec![2, 3]);
+    }
+
+    #[test]
+    fn epoch_parity_double_buffer_flushes_closed_epoch_without_locking_active_parity() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(29, 1).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0]], 0, 0, 0).unwrap());
+        let encode_epoch = |ts: u64| {
+            let o = ops(u8::try_from(ts).unwrap());
+            let mut raw = Vec::new();
+            for op in &o {
+                encode_op_into(&mut raw, op).unwrap();
+            }
+            let frame = PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap())
+                .unwrap()
+                .with_epoch_member();
+            (raw, frame)
+        };
+        let p0 = redo.current_parity();
+        let (r2, f2) = encode_epoch(2);
+        let (r3, f3) = encode_epoch(3);
+        redo.push_framed_parallel_parity(redo.ready_framed(LaneId(0), 2, &f2, &r2).unwrap(), 0, p0)
+            .unwrap();
+        redo.push_framed_parallel_parity(redo.ready_framed(LaneId(0), 3, &f3, &r3).unwrap(), 0, p0)
+            .unwrap();
+
+        // Simulate `seal_for_durable_flush` flipping parity before releasing `publish_gate.write()`.
+        let closed = redo.flip_epoch_parity();
+        assert_eq!(closed, p0);
+        let p1 = redo.current_parity();
+        assert_ne!(p0, p1);
+
+        // Concurrent next-epoch writers append to `p1` with `ts > seal_ts (4)`.
+        let (r6, f6) = encode_epoch(6);
+        redo.push_framed_parallel_parity(redo.ready_framed(LaneId(0), 6, &f6, &r6).unwrap(), 0, p1)
+            .unwrap();
+
+        // Hold EVERY stripe mutex on the active parity `p1`: flushing the closed epoch + seal at
+        // `ts = 4` MUST NEVER touch `p1`'s mutexes (zero writer contention / zero tail copy).
+        let active_locks: Vec<_> = redo.lanes[0]
+            .stripes
+            .iter()
+            .map(|s| s.buckets[p1].pending.lock())
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (disk_t, redo_t) = (disk.clone(), redo.clone());
+        let handle = std::thread::spawn(move || {
+            let res = redo_t.sync_all_arc_with_seal(&disk_t, 4, Some((0, 4)));
+            tx.send(res).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("flushing closed parity must never lock active parity buckets")
+            .unwrap();
+        handle.join().unwrap();
+        drop(active_locks);
+
+        assert_eq!(held(&*disk, 0, 0), vec![2, 3, 4]);
+        let replay = merge(read(&*disk).unwrap(), 1, 0).unwrap();
+        assert_eq!(replay.newest, 4);
+        assert_eq!(
+            replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+
+        // Subsequent flush drains `p1` cleanly and seals at `ts = 7`.
+        let _ = redo.flip_epoch_parity();
+        redo.sync_all_arc_with_seal(&disk, 7, Some((4, 7))).unwrap();
+        assert_eq!(held(&*disk, 0, 0), vec![2, 3, 4, 6, 7]);
+        let replay2 = merge(read(&*disk).unwrap(), 1, 0).unwrap();
+        assert_eq!(replay2.newest, 7);
+        assert_eq!(
+            replay2.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![2, 3, 6]
+        );
     }
 }

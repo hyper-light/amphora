@@ -777,6 +777,7 @@ impl Statement {
         self.state.query_deadline = Some(self.pager.io.current_time_monotonic() + timeout);
     }
 
+    #[inline]
     fn release_active_root_if_counted(&mut self) {
         if self.counted_as_active_root {
             // Blob count drops before the root count so a concurrent

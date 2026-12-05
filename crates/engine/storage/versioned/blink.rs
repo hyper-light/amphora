@@ -18,7 +18,7 @@ use super::coro_sched::{
 };
 use super::page::{self, Compare, Kind, Tail};
 use super::pool::{DirectErr, DirectPageWrite, Pool};
-use super::seqlock_pool::{ReadRefused, ReadSnapshot};
+use super::seqlock_pool::{FrameId, ReadRefused, ReadSnapshot};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::Result;
@@ -91,17 +91,34 @@ struct Pause {
     release: std::sync::mpsc::Receiver<()>,
 }
 
-/// Parsed 8-byte byte-order inner page stored in flat sorted `(separator_u64_be, child_page)`
-/// layout for zero-lock, zero-fence inner routing in [`Descender`], reusing its `seps` buffer in
-/// place across version refreshes (`ZERO` heap allocation on leaf splits).
+/// Sentinel marking an unpopulated route-embedded [`FrameId`] hint (valid `FrameId`s lie strictly
+/// in `0..u32::MAX`).
+const UNHINTED_FRAME: u32 = u32::MAX;
+
+#[inline]
+fn decode_hint(raw: u32) -> Option<FrameId> {
+    if raw == UNHINTED_FRAME {
+        None
+    } else {
+        Some(FrameId::from_index(raw))
+    }
+}
+
+/// Parsed 8-byte byte-order inner page stored in cache-dense Structure-of-Arrays layout
+/// (`sep_keys` separate from `sep_children` and route-embedded `FrameId` hints) for zero-lock,
+/// zero-fence inner routing in [`Descender`], reusing buffers in place across version refreshes.
 struct FastInnerPage {
     version: u64,
     validated_gen: u64,
     level: u8,
+    page_hint: u32,
     first: u64,
+    first_hint: u32,
     high: Option<u64>,
     right: Option<u64>,
-    seps: Vec<(u64, u64)>,
+    sep_keys: Vec<u64>,
+    sep_children: Vec<u64>,
+    sep_hints: Vec<u32>,
 }
 
 enum BoundedStep {
@@ -111,7 +128,20 @@ enum BoundedStep {
         level: u8,
         low_be: Option<u64>,
         high_be: Option<u64>,
+        slot_idx: Option<usize>,
+        hint: Option<FrameId>,
     },
+}
+
+/// Location inside [`FastInnerCache`] of the route entry that yielded a leaf page, allowing
+/// `Tree::read_cell` to populate the route-embedded [`FrameId`] hint on cold miss in O(1).
+#[derive(Clone, Copy)]
+enum LeafHintLoc {
+    RootFirst,
+    RootSep(usize),
+    InnerFirst(u64),
+    InnerSep(u64, usize),
+    None,
 }
 
 /// Where `target` should sit among `n` strictly ascending 8-byte keys bounded by
@@ -205,16 +235,19 @@ impl FastInnerPage {
             version: u64::MAX,
             validated_gen: 0,
             level: 0,
+            page_hint: UNHINTED_FRAME,
             first: 0,
+            first_hint: UNHINTED_FRAME,
             high: None,
             right: None,
-            seps: Vec::new(),
+            sep_keys: Vec::new(),
+            sep_children: Vec::new(),
+            sep_hints: Vec::new(),
         }
     }
 
-    /// The child covering `target_be`, with its key bounds, found by [`guided_search`] from an
-    /// interpolated guess between this page's fences (its first and last separators where a
-    /// fence is open).
+    /// The child covering `target_be`, with its key bounds and cached [`FrameId`] hint, found by
+    /// [`guided_search`] over dense 8-byte `sep_keys`.
     #[inline]
     fn route_with_bounds(
         &self,
@@ -226,43 +259,71 @@ impl FastInnerPage {
                 return Ok(BoundedStep::MoveRight(self.right));
             }
         }
-        let n = self.seps.len();
-        let lo_key = parent_low.or_else(|| self.seps.first().map(|&(sep, _)| sep));
-        let hi_key = self
-            .high
-            .or_else(|| self.seps.last().and_then(|&(sep, _)| sep.checked_add(1)));
-        let guess = lo_key
-            .zip(hi_key)
-            .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, n));
+        let n = self.sep_keys.len();
+        let guess = if n > 1 {
+            let lo_key = parent_low.or_else(|| self.sep_keys.first().copied());
+            let hi_key = self
+                .high
+                .or_else(|| self.sep_keys.last().and_then(|&sep| sep.checked_add(1)));
+            lo_key
+                .zip(hi_key)
+                .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, n))
+        } else {
+            None
+        };
         let found = guided_search(n, guess, |i| {
-            self.seps
+            self.sep_keys
                 .get(i)
-                .map(|&(sep, _)| sep.cmp(&target_be))
+                .map(|&sep| sep.cmp(&target_be))
                 .ok_or(ReadRefused::OutOfFrame)
         })?;
-        let (child, low_be, next) = match found {
+        let (child, low_be, next, slot_idx, hint_raw) = match found {
             Ok(at) => {
-                let &(sep, child) = self.seps.get(at).ok_or(ReadRefused::OutOfFrame)?;
+                let &sep = self.sep_keys.get(at).ok_or(ReadRefused::OutOfFrame)?;
+                let &child = self.sep_children.get(at).ok_or(ReadRefused::OutOfFrame)?;
+                let hint_raw = self.sep_hints.get(at).copied().unwrap_or(UNHINTED_FRAME);
                 (
                     child,
                     Some(sep),
                     at.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+                    Some(at),
+                    hint_raw,
                 )
             }
             Err(below) => match below.checked_sub(1) {
                 Some(prev) => {
-                    let &(sep, child) = self.seps.get(prev).ok_or(ReadRefused::OutOfFrame)?;
-                    (child, Some(sep), below)
+                    let &sep = self.sep_keys.get(prev).ok_or(ReadRefused::OutOfFrame)?;
+                    let &child = self.sep_children.get(prev).ok_or(ReadRefused::OutOfFrame)?;
+                    let hint_raw = self.sep_hints.get(prev).copied().unwrap_or(UNHINTED_FRAME);
+                    (child, Some(sep), below, Some(prev), hint_raw)
                 }
-                None => (self.first, parent_low, 0),
+                None => (self.first, parent_low, 0, None, self.first_hint),
             },
         };
         Ok(BoundedStep::Child {
             child,
             level: self.level,
             low_be,
-            high_be: self.seps.get(next).map(|&(sep, _)| sep).or(self.high),
+            high_be: self.sep_keys.get(next).copied().or(self.high),
+            slot_idx,
+            hint: decode_hint(hint_raw),
         })
+    }
+}
+
+/// Lean last-visited leaf cache for read-only descents (32 bytes, zero `Path` copy).
+#[derive(Clone, Copy)]
+struct CachedReadLeaf {
+    leaf_page: u64,
+    low_be: Option<u64>,
+    high_be: Option<u64>,
+    frame_hint: Option<FrameId>,
+}
+
+impl CachedReadLeaf {
+    #[inline]
+    fn contains_bounds(&self, target_be: u64) -> bool {
+        self.low_be.is_none_or(|lo| target_be >= lo) && self.high_be.is_none_or(|hi| target_be < hi)
     }
 }
 
@@ -293,6 +354,9 @@ impl CachedLeaf {
     }
 }
 
+/// Result of a lean read-only [`Tree::descend_leaf_u64`] traversal.
+type LeafDescent = (u64, Fences, Option<FrameId>, LeafHintLoc);
+
 /// A leaf's key bounds as its parent's separators gave them on the way down: every key in the
 /// leaf is at least `low` and below `high` (`None`: open, a tree's leftmost or rightmost leaves).
 #[derive(Clone, Copy, Default)]
@@ -311,6 +375,7 @@ struct FastInnerCache {
     root_entry: Option<FastInnerPage>,
     pages: FxHashMap<u64, FastInnerPage>,
     last_leaf: Option<CachedLeaf>,
+    last_read_leaf: Option<CachedReadLeaf>,
 }
 
 impl FastInnerCache {
@@ -323,6 +388,7 @@ impl FastInnerCache {
             root_entry: None,
             pages: FxHashMap::default(),
             last_leaf: None,
+            last_read_leaf: None,
         }
     }
 
@@ -336,11 +402,13 @@ impl FastInnerCache {
             self.root_entry = None;
             self.pages.clear();
             self.last_leaf = None;
+            self.last_read_leaf = None;
             return;
         }
         if self.root_page != root_page {
             self.root_entry = None;
             self.last_leaf = None;
+            self.last_read_leaf = None;
             self.root_page = root_page;
             self.epoch = epoch;
             self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
@@ -349,6 +417,51 @@ impl FastInnerCache {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
+        }
+    }
+
+    #[inline]
+    fn update_leaf_hint(&mut self, loc: LeafHintLoc, leaf_page: u64, fid: FrameId) {
+        let raw = fid.index();
+        match loc {
+            LeafHintLoc::RootFirst => {
+                if let Some(root) = self.root_entry.as_mut() {
+                    if root.first == leaf_page {
+                        root.first_hint = raw;
+                    }
+                }
+            }
+            LeafHintLoc::RootSep(idx) => {
+                if let Some(root) = self.root_entry.as_mut() {
+                    if root.sep_children.get(idx).copied() == Some(leaf_page) {
+                        if let Some(slot) = root.sep_hints.get_mut(idx) {
+                            *slot = raw;
+                        }
+                    }
+                }
+            }
+            LeafHintLoc::InnerFirst(parent) => {
+                if let Some(inner) = self.pages.get_mut(&parent) {
+                    if inner.first == leaf_page {
+                        inner.first_hint = raw;
+                    }
+                }
+            }
+            LeafHintLoc::InnerSep(parent, idx) => {
+                if let Some(inner) = self.pages.get_mut(&parent) {
+                    if inner.sep_children.get(idx).copied() == Some(leaf_page) {
+                        if let Some(slot) = inner.sep_hints.get_mut(idx) {
+                            *slot = raw;
+                        }
+                    }
+                }
+            }
+            LeafHintLoc::None => {}
+        }
+        if let Some(ref mut cached) = self.last_read_leaf {
+            if cached.leaf_page == leaf_page {
+                cached.frame_hint = Some(fid);
+            }
         }
     }
 }
@@ -392,6 +505,29 @@ impl Descender {
     fn clear_last_leaf(&mut self) {
         if let Some(cache) = self.fast_inner.as_mut() {
             cache.last_leaf = None;
+            cache.last_read_leaf = None;
+        }
+    }
+
+    #[inline]
+    fn update_leaf_hint(&mut self, loc: LeafHintLoc, leaf_page: u64, fid: FrameId) {
+        if let Some(cache) = self.fast_inner.as_mut() {
+            cache.update_leaf_hint(loc, leaf_page, fid);
+        }
+    }
+
+    #[inline]
+    fn update_cached_path_level(&mut self, tree_uid: u64, lvl: usize, page: u64) {
+        if let Some(cache) = self.fast_inner.as_mut() {
+            if cache.tree_uid == tree_uid {
+                if let Some(ref mut cached) = cache.last_leaf {
+                    if lvl < cached.path_len {
+                        if let Some(slot) = cached.path_pages.get_mut(lvl) {
+                            *slot = page;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -412,6 +548,17 @@ impl Descender {
                         if target_be >= sep_be {
                             cached.leaf_page = right_page;
                             cached.low_be = Some(sep_be);
+                        } else {
+                            cached.high_be = Some(sep_be);
+                        }
+                    }
+                }
+                if let Some(ref mut cached) = cache.last_read_leaf {
+                    if cached.leaf_page == left_page {
+                        if target_be >= sep_be {
+                            cached.leaf_page = right_page;
+                            cached.low_be = Some(sep_be);
+                            cached.frame_hint = None;
                         } else {
                             cached.high_be = Some(sep_be);
                         }
@@ -577,12 +724,24 @@ fn parse_fast_inner_snap_into(
     } else {
         None
     };
-    dst.seps.clear();
-    if dst.seps.capacity() < hdr.count
+    dst.sep_keys.clear();
+    dst.sep_children.clear();
+    dst.sep_hints.clear();
+    if (dst.sep_keys.capacity() < hdr.count
         && dst
-            .seps
-            .try_reserve(hdr.count.saturating_sub(dst.seps.len()))
-            .is_err()
+            .sep_keys
+            .try_reserve(hdr.count.saturating_sub(dst.sep_keys.len()))
+            .is_err())
+        || (dst.sep_children.capacity() < hdr.count
+            && dst
+                .sep_children
+                .try_reserve(hdr.count.saturating_sub(dst.sep_children.len()))
+                .is_err())
+        || (dst.sep_hints.capacity() < hdr.count
+            && dst
+                .sep_hints
+                .try_reserve(hdr.count.saturating_sub(dst.sep_hints.len()))
+                .is_err())
     {
         return Err(ReadRefused::Changed);
     }
@@ -596,10 +755,13 @@ fn parse_fast_inner_snap_into(
         let kend = kstart.checked_add(8).ok_or(ReadRefused::OutOfFrame)?;
         let sep = snap.read_u64_be(kstart)?;
         let child = snap.read_u64_le(kend)?;
-        dst.seps.push((sep, child));
+        dst.sep_keys.push(sep);
+        dst.sep_children.push(child);
+        dst.sep_hints.push(UNHINTED_FRAME);
     }
     dst.level = hdr.level;
     dst.first = hdr.first;
+    dst.first_hint = UNHINTED_FRAME;
     dst.high = high;
     dst.right = hdr.right;
     Ok(true)
@@ -623,10 +785,22 @@ fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool
         None => None,
     };
     let count = page::count(p)?;
-    dst.seps.clear();
-    if dst.seps.capacity() < count {
-        dst.seps
-            .try_reserve(count.saturating_sub(dst.seps.len()))
+    dst.sep_keys.clear();
+    dst.sep_children.clear();
+    dst.sep_hints.clear();
+    if dst.sep_keys.capacity() < count {
+        dst.sep_keys
+            .try_reserve(count.saturating_sub(dst.sep_keys.len()))
+            .map_err(|_| LimboError::OutOfMemory)?;
+    }
+    if dst.sep_children.capacity() < count {
+        dst.sep_children
+            .try_reserve(count.saturating_sub(dst.sep_children.len()))
+            .map_err(|_| LimboError::OutOfMemory)?;
+    }
+    if dst.sep_hints.capacity() < count {
+        dst.sep_hints
+            .try_reserve(count.saturating_sub(dst.sep_hints.len()))
             .map_err(|_| LimboError::OutOfMemory)?;
     }
     for i in 0..count {
@@ -634,16 +808,19 @@ fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool
         let Ok(arr) = <[u8; 8]>::try_from(k) else {
             return Ok(false);
         };
-        dst.seps.push((u64::from_be_bytes(arr), page::child(p, i)?));
+        dst.sep_keys.push(u64::from_be_bytes(arr));
+        dst.sep_children.push(page::child(p, i)?);
+        dst.sep_hints.push(UNHINTED_FRAME);
     }
     dst.level = level;
     dst.first = page::first(p)?;
+    dst.first_hint = UNHINTED_FRAME;
     dst.high = high;
     dst.right = page::right(p)?;
     Ok(true)
 }
 
-/// Refreshes `dst` in place (reusing `dst.seps` with zero heap allocation) only when `page`'s
+/// Refreshes `dst` in place (reusing SoA buffers with zero heap allocation) only when `page`'s
 /// own frame version changed since `dst.version`. Returns `Ok(true)` if `dst` holds a valid
 /// 8-byte inner page for `validation_gen`, `Ok(false)` if `page` is a leaf or non-8-byte inner.
 #[inline]
@@ -663,24 +840,29 @@ fn ensure_fast_inner_page(
             return Ok(true);
         }
     }
-    if let Some((ok, ver)) =
-        pool.try_read_optimistic(page, |snap| parse_fast_inner_snap_into(snap, dst))?
-    {
+    let page_hint = decode_hint(dst.page_hint);
+    if let Some((ok, ver, fid)) = pool.try_read_optimistic_hinted(page, page_hint, |snap| {
+        parse_fast_inner_snap_into(snap, dst)
+    })? {
         if ok {
+            dst.page_hint = fid.index();
             dst.version = ver;
             dst.validated_gen = validation_gen;
             return Ok(true);
         }
+        dst.page_hint = UNHINTED_FRAME;
         dst.version = u64::MAX;
         dst.validated_gen = 0;
         return Ok(false);
     }
     let r = pool.read(page)?;
     if parse_fast_inner_slice_into(&r, dst)? {
+        dst.page_hint = UNHINTED_FRAME;
         dst.version = r.version();
         dst.validated_gen = validation_gen;
         Ok(true)
     } else {
+        dst.page_hint = UNHINTED_FRAME;
         dst.version = u64::MAX;
         dst.validated_gen = 0;
         Ok(false)
@@ -1096,15 +1278,16 @@ fn optimistic_leaf_lookup_bytes_u64(
         .low
         .zip(fences.high)
         .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, hdr.count));
-    let mut high_fence = None;
-    if hdr.high_off != 0 {
+    let check_high_key = |key_buf: &mut [u8; page::MAX_CELL]| -> std::result::Result<(bool, Option<u64>), ReadRefused> {
+        if hdr.high_off == 0 {
+            return Ok((false, None));
+        }
         let ch = snap.read_u16(hdr.high_off)?;
         let klen = usize::from(ch & KEY_LEN_MASK);
         let start = hdr.high_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
-        let ord = if klen == 8 {
+        let (ord, high_fence) = if klen == 8 {
             let high = snap.read_u64_be(start)?;
-            high_fence = Some(high);
-            high.cmp(&target_be)
+            (high.cmp(&target_be), Some(high))
         } else {
             let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
             if klen > page::MAX_CELL || end > page::PAGE_SIZE {
@@ -1112,18 +1295,27 @@ fn optimistic_leaf_lookup_bytes_u64(
             }
             snap.read_bytes(start..end, key_buf)?;
             let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
-            cell_key.cmp(&target_be.to_be_bytes())
+            (cell_key.cmp(&target_be.to_be_bytes()), None)
         };
-        if ord != Order::Greater {
+        Ok((ord != Order::Greater, high_fence))
+    };
+    // When parent route fences already bracket `target_be`, defer reading the in-page high key
+    // (a separate cache line at the page's end): if the key is found in this leaf under a valid
+    // seqlock snapshot, B-link invariants guarantee `target_be < high_key`; only on miss do we
+    // check `high_off` to drive `MoveRight`.
+    let (checked_high, guess) = if routed_guess.is_some() {
+        (false, routed_guess)
+    } else {
+        let (move_right, high_fence) = check_high_key(key_buf)?;
+        if move_right {
             return Ok(LeafProbe::MoveRight(hdr.right));
         }
-    }
-    let guess = routed_guess.or_else(|| {
-        fences
+        let guess = fences
             .low
             .zip(high_fence)
-            .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, hdr.count))
-    });
+            .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, hdr.count));
+        (true, guess)
+    };
     let mut hit = None;
     let found = guided_search(hdr.count, guess, |i| {
         let cell_off = snap_slot_offset(snap, i)?;
@@ -1147,6 +1339,12 @@ fn optimistic_leaf_lookup_bytes_u64(
         Ok(ord)
     })?;
     if found.is_err() {
+        if !checked_high {
+            let (move_right, _) = check_high_key(key_buf)?;
+            if move_right {
+                return Ok(LeafProbe::MoveRight(hdr.right));
+            }
+        }
         return Ok(LeafProbe::Absent);
     }
     let (ch, key_end) = hit.ok_or(ReadRefused::Changed)?;
@@ -1880,23 +2078,113 @@ impl Tree {
         }
     }
 
-    /// Fast flat-array inner routing for 8-byte keys on byte-order trees with per-page version
-    /// reuse (zero heap allocations across leaf splits) and O(1) last-leaf caching so
-    /// `op_not_exists` -> `op_insert` and sequential runs avoid double inner descents.
+    /// Lean read-only flat-array inner routing for 8-byte keys on byte-order trees with zero
+    /// `Path` construction/copying and route-embedded [`FrameId`] hints so steady-state point
+    /// reads skip `Pool::slot` page-table lookups completely.
     #[inline]
     fn descend_leaf_u64(
         &self,
         pool: &Pool,
         d: &mut Descender,
         target_be: u64,
-    ) -> Result<Option<(u64, Fences)>> {
-        self.descend_fast_u64(pool, d, target_be)
-            .map(|opt| opt.map(|(leaf, _, fences)| (leaf, fences)))
+    ) -> Result<Option<LeafDescent>> {
+        let root = self.root();
+        if let Some(cache) = d.fast_inner.as_ref() {
+            if cache.tree_uid == self.uid && cache.root_page == root {
+                if let Some(cached) = cache.last_read_leaf {
+                    if cached.contains_bounds(target_be) {
+                        let fences = Fences {
+                            low: cached.low_be,
+                            high: cached.high_be,
+                        };
+                        return Ok(Some((
+                            cached.leaf_page,
+                            fences,
+                            cached.frame_hint,
+                            LeafHintLoc::None,
+                        )));
+                    }
+                }
+            }
+        }
+        let epoch = self.inner_epoch.load(Ordering::Acquire);
+        let cache = d
+            .fast_inner
+            .get_or_insert_with(|| Box::new(FastInnerCache::new(self.uid, epoch, root)));
+        cache.sync_epoch(self.uid, epoch, root);
+        let vgen = cache.validation_gen;
+        let mut page = root;
+        let mut cur_low: Option<u64> = None;
+        for _ in 0..MAX_LEVELS {
+            let mut moves = 0u64;
+            let (child, level, next_low, next_high, slot_idx, hint, from_root, parent_page) = loop {
+                let is_root = page == cache.root_page;
+                let step = if is_root {
+                    let entry = cache.root_entry.get_or_insert_with(FastInnerPage::empty);
+                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                        cache.root_entry = None;
+                        return Ok(None);
+                    }
+                    entry.route_with_bounds(target_be, cur_low)
+                } else {
+                    let entry = if let Some(existing) = cache.pages.get_mut(&page) {
+                        existing
+                    } else {
+                        if cache.pages.len() >= COPIES {
+                            cache.pages.clear();
+                        }
+                        cache.pages.entry(page).or_insert_with(FastInnerPage::empty)
+                    };
+                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                        cache.pages.remove(&page);
+                        return Ok(None);
+                    }
+                    entry.route_with_bounds(target_be, cur_low)
+                }
+                .map_err(|_| corrupt_page("inner route past its separators"))?;
+                match step {
+                    BoundedStep::MoveRight(next) => {
+                        page = step_right(pool, &mut moves, page, next)?;
+                        cur_low = None;
+                    }
+                    BoundedStep::Child {
+                        child,
+                        level,
+                        low_be,
+                        high_be,
+                        slot_idx,
+                        hint,
+                    } => break (child, level, low_be, high_be, slot_idx, hint, is_root, page),
+                }
+            };
+            if level == 1 {
+                let loc = match (from_root, slot_idx) {
+                    (true, None) => LeafHintLoc::RootFirst,
+                    (true, Some(idx)) => LeafHintLoc::RootSep(idx),
+                    (false, None) => LeafHintLoc::InnerFirst(parent_page),
+                    (false, Some(idx)) => LeafHintLoc::InnerSep(parent_page, idx),
+                };
+                cache.last_read_leaf = Some(CachedReadLeaf {
+                    leaf_page: child,
+                    low_be: next_low,
+                    high_be: next_high,
+                    frame_hint: hint,
+                });
+                let fences = Fences {
+                    low: next_low,
+                    high: next_high,
+                };
+                return Ok(Some((child, fences, hint, loc)));
+            }
+            page = child;
+            cur_low = next_low;
+        }
+        Err(too_tall())
     }
 
-    /// Same as [`Tree::descend_leaf_u64`], also returning the recorded inner descent [`Path`] for
-    /// writers (reusing the cached leaf + path on hit with zero inner-page routing), and the
-    /// leaf's [`Fences`] from its parent's separators.
+    /// Writer flat-array inner routing for 8-byte keys, returning the recorded inner descent
+    /// [`Path`] for splits (reusing the cached leaf + path on hit with zero inner-page routing),
+    /// and the leaf's [`Fences`] from its parent's separators.
     #[inline]
     fn descend_fast_u64(
         &self,
@@ -1942,10 +2230,14 @@ impl Tree {
                     }
                     entry.route_with_bounds(target_be, cur_low)
                 } else {
-                    if cache.pages.len() >= COPIES && !cache.pages.contains_key(&page) {
-                        cache.pages.clear();
-                    }
-                    let entry = cache.pages.entry(page).or_insert_with(FastInnerPage::empty);
+                    let entry = if let Some(existing) = cache.pages.get_mut(&page) {
+                        existing
+                    } else {
+                        if cache.pages.len() >= COPIES {
+                            cache.pages.clear();
+                        }
+                        cache.pages.entry(page).or_insert_with(FastInnerPage::empty)
+                    };
                     if !ensure_fast_inner_page(pool, page, vgen, entry)? {
                         cache.pages.remove(&page);
                         return Ok(None);
@@ -1963,6 +2255,7 @@ impl Tree {
                         level,
                         low_be,
                         high_be,
+                        ..
                     } => break (child, level, low_be, high_be),
                 }
             };
@@ -2053,7 +2346,7 @@ impl Tree {
         let leaf = if self.is_byte_order() {
             if let Ok(arr) = <[u8; 8]>::try_from(key) {
                 match self.descend_leaf_u64(pool, d, u64::from_be_bytes(arr))? {
-                    Some((leaf, _)) => leaf,
+                    Some((leaf, _, _, _)) => leaf,
                     None => self.descend(pool, d, key)?.0,
                 }
             } else {
@@ -2139,34 +2432,56 @@ impl Tree {
         } else {
             None
         };
-        let (mut leaf, mut fences) = match target_u64 {
+        let (mut leaf, mut fences, mut leaf_hint, hint_loc) = match target_u64 {
             Some(be) => match self.descend_leaf_u64(pool, d, be)? {
                 Some(found) => found,
-                None => (self.descend(pool, d, key)?.0, Fences::default()),
+                None => (
+                    self.descend(pool, d, key)?.0,
+                    Fences::default(),
+                    None,
+                    LeafHintLoc::None,
+                ),
             },
-            None => (self.descend(pool, d, key)?.0, Fences::default()),
+            None => (
+                self.descend(pool, d, key)?.0,
+                Fences::default(),
+                None,
+                LeafHintLoc::None,
+            ),
         };
         let cmp = self.compare();
         let mut moves = 0u64;
+        let mut refreshed_hint: Option<FrameId> = None;
         let out = {
             let (key_buf, val_buf) = d.scratch_mut();
             loop {
                 let probed = match target_u64 {
-                    Some(be) => pool.try_read_optimistic(leaf, |snap| {
+                    Some(be) => pool.try_read_optimistic_hinted(leaf, leaf_hint, |snap| {
                         optimistic_leaf_lookup_bytes_u64(snap, be, fences, key_buf, val_buf)
                     })?,
-                    None if byte_order => pool.try_read_optimistic(leaf, |snap| {
-                        optimistic_leaf_lookup_bytes(snap, key, key_buf, val_buf)
-                    })?,
-                    None => pool.try_read_optimistic(leaf, |snap| {
-                        optimistic_leaf_lookup(snap, key, cmp, key_buf, val_buf)
-                    })?,
+                    None if byte_order => pool
+                        .try_read_optimistic(leaf, |snap| {
+                            optimistic_leaf_lookup_bytes(snap, key, key_buf, val_buf)
+                        })?
+                        .map(|(p, v)| (p, v, FrameId::from_index(UNHINTED_FRAME))),
+                    None => pool
+                        .try_read_optimistic(leaf, |snap| {
+                            optimistic_leaf_lookup(snap, key, cmp, key_buf, val_buf)
+                        })?
+                        .map(|(p, v)| (p, v, FrameId::from_index(UNHINTED_FRAME))),
                 };
-                if let Some((probe, ver)) = probed {
+                if let Some((probe, ver, actual_fid)) = probed {
+                    if moves == 0
+                        && actual_fid.index() != UNHINTED_FRAME
+                        && leaf_hint != Some(actual_fid)
+                    {
+                        refreshed_hint = Some(actual_fid);
+                    }
                     match probe {
                         LeafProbe::MoveRight(next) => {
                             leaf = step_right(pool, &mut moves, leaf, next)?;
                             fences = Fences::default();
+                            leaf_hint = None;
                             continue;
                         }
                         LeafProbe::Absent => {
@@ -2199,6 +2514,7 @@ impl Tree {
                 if page::beyond(&r, key, cmp)? {
                     leaf = step_right(pool, &mut moves, leaf, page::right(&r)?)?;
                     fences = Fences::default();
+                    leaf_hint = None;
                     continue;
                 }
                 let cell = match page::search(&r, key, cmp)? {
@@ -2217,6 +2533,8 @@ impl Tree {
         };
         if moves > 0 {
             d.clear_last_leaf();
+        } else if let Some(fid) = refreshed_hint {
+            d.update_leaf_hint(hint_loc, leaf, fid);
         }
         Ok(out)
     }
@@ -2829,12 +3147,15 @@ impl Tree {
         let mut levels = path.iter();
         let mut key_buf = [0u8; page::MAX_CELL];
         let mut shift_buf = [0u8; page::MAX_CELL];
-        for _ in 0..MAX_LEVELS {
+        for lvl in 0..MAX_LEVELS {
             let parent = match levels.next() {
                 Some(&p) => p,
                 // The tree grew since the descent: the parent is found from the root, which is
                 // above this split's page (a split root grows before its latch goes).
-                None => self.parent_of(pool, d, &split)?,
+                None => {
+                    d.clear_last_leaf();
+                    self.parent_of(pool, d, &split)?
+                }
             };
             let mut node = parent;
             let mut moves = 0u64;
@@ -2865,24 +3186,32 @@ impl Tree {
                 {
                     drop(dw);
                     self.inner_epoch.fetch_add(1, Ordering::Release);
+                    if moves > 0 {
+                        d.update_cached_path_level(self.uid, lvl, node);
+                    }
                     return Ok(());
                 }
                 let mut w = dw.materialize();
                 if page::insert(&mut w, at, &split.separator, Tail::Child(split.right))? {
                     drop(w);
                     self.inner_epoch.fetch_add(1, Ordering::Release);
+                    if moves > 0 {
+                        d.update_cached_path_level(self.uid, lvl, node);
+                    }
                     return Ok(());
                 }
                 let next = self.split_inner(pool, &mut w, node, &split)?;
                 if self.grow(pool, &next)? {
                     drop(w);
                     self.inner_epoch.fetch_add(1, Ordering::Release);
+                    d.clear_last_leaf();
                     #[cfg(test)]
                     self.pause_after_root_split();
                     return Ok(());
                 }
                 drop(w);
                 self.inner_epoch.fetch_add(1, Ordering::Release);
+                d.clear_last_leaf();
                 break next;
             };
             split = next;
@@ -4143,5 +4472,35 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn sequential_splits_past_inner_split_keep_cached_path_fresh() {
+        let pool = Pool::new(2_048);
+        let tree = Tree::create(&pool, bytes()).unwrap();
+        tree.mark_byte_order();
+        let mut d = Descender::new();
+        let val = [0xABu8; 320];
+        // ~11 cells per leaf * ~220 children per inner page => ~2,500 inserts forces >1 inner split.
+        for i in 1u64..=3_200 {
+            let k = i.to_be_bytes();
+            tree.put(&pool, &mut d, &k, &val).unwrap();
+        }
+        // After the last insert, the cached leaf's parent (`path_pages[0]`) must cover the
+        // current rightmost leaf directly (its right link must be None, not an old left sibling
+        // from before the inner split).
+        let cached = d
+            .fast_inner
+            .as_ref()
+            .and_then(|c| c.last_leaf)
+            .expect("sequential puts cache last_leaf");
+        assert!(cached.path_len >= 2, "tree must reach at least height 2");
+        let cached_parent = cached.path_pages[0];
+        let parent_img = pool.read(cached_parent).unwrap();
+        assert_eq!(
+            page::right(&parent_img).unwrap(),
+            None,
+            "cached parent inner page must advance past inner splits instead of staying stale"
+        );
     }
 }

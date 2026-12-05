@@ -740,10 +740,11 @@ fn split_from_image(
         .filter(|&l| l >= 1)
         .ok_or(PageErr::Corrupt("a split of fewer than two cells"))?;
     let mut mid_opt: Option<usize> = None;
-    if kind == Kind::Leaf && at == last {
-        // Right-edge sequential leaf split: keep existing cells packed on the left page and place
-        // the newly appended rightmost cell on `right`, backing off only when `left + separator`
-        // or `right + old_high` exceeds `PAGE_SIZE` (`AC-NS.2.4`).
+    if kind == Kind::Leaf && at >= last.saturating_sub(1) {
+        // Right-edge sequential leaf split (`at == last`) and partitioned-key sequential append
+        // directly before a trailing next-partition sentinel (`at == last - 1`): keep existing
+        // cells packed on the left page and eject the rightmost cell onto `right`, backing off
+        // only when `left + separator` or `right + old_high` exceeds `PAGE_SIZE` (`AC-NS.2.4`).
         let usable = PAGE_SIZE.saturating_sub(HEADER);
         let old_high_bytes = match high_raw(image)? {
             Some(h) => cell_len(h, Tail::Bound)?,
@@ -1162,5 +1163,46 @@ mod tests {
         assert!(left.len() > existing / 2, "must still pack far past half");
         assert_eq!(sep, right_cells[0].0);
         assert_eq!(high(&p).unwrap(), Some(sep.as_slice()));
+    }
+
+    #[test]
+    fn penultimate_leaf_split_ejects_trailing_partition_sentinel() {
+        let cmp: Compare = &|a: &[u8], b: &[u8]| a.cmp(b);
+        let mut p = leaf();
+        let sentinel = 1_000_000_001u64.to_be_bytes().to_vec();
+        let val = [7u8; 40];
+        assert!(insert(&mut p, 0, &sentinel, Tail::Value(&val)).unwrap());
+        let mut seq = 1u64;
+        loop {
+            let k = seq.to_be_bytes();
+            let pos = count(&p).unwrap() - 1;
+            if !insert(&mut p, pos, &k, Tail::Value(&val)).unwrap() {
+                break;
+            }
+            seq += 1;
+        }
+        let existing = count(&p).unwrap();
+        let new_k = seq.to_be_bytes().to_vec();
+        let mut expected = cells(&p);
+        expected.insert(existing - 1, (new_k.clone(), val.to_vec()));
+        let mut r = vec![0u8; PAGE_SIZE];
+        let sep = split(
+            &mut p,
+            &mut r,
+            19,
+            (&new_k, Tail::Value(&val), Flags::default()),
+            cmp,
+        )
+        .unwrap();
+        let (left, right_cells) = (cells(&p), cells(&r));
+        assert_eq!([left.clone(), right_cells.clone()].concat(), expected);
+        assert_eq!(
+            right_cells,
+            vec![(sentinel.clone(), val.to_vec())],
+            "trailing partition sentinel must be ejected alone onto right leaf"
+        );
+        assert_eq!(left.len(), existing);
+        assert_eq!(sep, sentinel);
+        assert_eq!(high(&p).unwrap(), Some(sentinel.as_slice()));
     }
 }

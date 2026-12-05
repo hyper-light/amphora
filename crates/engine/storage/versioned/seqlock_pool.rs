@@ -327,6 +327,11 @@ impl OptimisticFrame {
         self.referenced.store(false, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(crate) fn take_referenced(&self) -> bool {
+        self.referenced.swap(false, Ordering::Relaxed)
+    }
+
     #[must_use]
     pub(crate) fn freq(&self) -> u8 {
         self.freq.load(Ordering::Relaxed)
@@ -869,24 +874,72 @@ pub struct PoolStats {
     pub resident_pages: usize,
 }
 
-/// Doubling contiguous slab segments of [`OptimisticFrame`]s, sized from a machine's slab unit
-/// (`MachineProfile::slab_align_bytes`). Published via [`OnceLock`], so lookups are lock-free and
-/// frames never move while the pool lives.
+/// Doubling levels in [`FrameSegments::tail_dirs`], covering up to `2^32 - 1` uniform tail
+/// chunks lazily with zero upfront heap allocation even when `capacity == u32::MAX`.
+const TAIL_DIR_LEVELS: usize = u32::BITS as usize;
+
+/// Located position of a [`FrameId`] inside [`FrameSegments`]: either inside the doubling prefix
+/// (`id < prefix_frames`) or inside the uniform bounded-chunk tail directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentPos {
+    Prefix {
+        seg: usize,
+        offset: usize,
+    },
+    Tail {
+        dir: usize,
+        dir_off: usize,
+        offset: usize,
+    },
+}
+
+/// Hardware-derived maximum segment size in frames: the largest power-of-two frame count fitting
+/// within one OS page-table span (`os_page_size * PAGE_WORDS`: 2 MiB on 4 KiB kernels, 8 MiB on
+/// 16 KiB Apple Silicon, 32 MiB on 64 KiB arm64 Linux), never smaller than `first_segment_frames`
+/// (`no-picked-constants`, `CLAUDE.md §5`). Bounds every growth allocation and fault pause to a
+/// few milliseconds instead of multi-gigabyte doubling cliffs.
+fn max_segment_shift(first_shift: u32) -> u32 {
+    let os_page = super::memory::os_page_size().unwrap_or(PAGE_SIZE);
+    let span_bytes = os_page.saturating_mul(PAGE_WORDS);
+    let fit =
+        u32::try_from(span_bytes.checked_div(FRAME_BYTES).unwrap_or(0).max(1)).unwrap_or(u32::MAX);
+    fit.checked_ilog2().unwrap_or(0).max(first_shift)
+}
+
+/// Lazily initialized contiguous frame segment slot.
+type SegmentSlot = OnceLock<Box<[OptimisticFrame]>>;
+/// Lazily initialized directory level of uniform tail [`SegmentSlot`]s.
+type TailDirSlot = OnceLock<Box<[SegmentSlot]>>;
+
+/// Contiguous slab segments of [`OptimisticFrame`]s that double from `first_segment_frames`
+/// (derived from `MachineProfile::slab_align_bytes`) up to a hardware-bounded chunk size
+/// (`max_segment_frames`), then grow in uniform bounded chunks through a lazy two-level
+/// [`OnceLock`] directory so lookups remain lock-free O(1), frames never move, and RSS/fault
+/// pauses never jump by gigabytes.
 pub(crate) struct FrameSegments {
     first_segment_frames: u32,
     first_shift: u32,
+    max_segment_frames: u32,
+    max_shift: u32,
+    prefix_frames: u32,
     capacity: u32,
-    segments: Box<[OnceLock<Box<[OptimisticFrame]>>]>,
+    prefix_segs: Box<[SegmentSlot]>,
+    tail_dirs: [TailDirSlot; TAIL_DIR_LEVELS],
 }
 
 impl FrameSegments {
     pub(crate) fn new(slab_align_bytes: usize, capacity: u32) -> Self {
+        let empty_dirs = || std::array::from_fn(|_| OnceLock::new());
         if capacity == 0 {
             return Self {
                 first_segment_frames: 1,
                 first_shift: 0,
+                max_segment_frames: 1,
+                max_shift: 0,
+                prefix_frames: 0,
                 capacity: 0,
-                segments: Box::new([]),
+                prefix_segs: Box::new([]),
+                tail_dirs: empty_dirs(),
             };
         }
         let per_slab = slab_align_bytes
@@ -896,12 +949,20 @@ impl FrameSegments {
         let fit = u32::try_from(per_slab).unwrap_or(u32::MAX).min(capacity);
         let first_shift = fit.checked_ilog2().unwrap_or(0);
         let first_segment_frames = 1u32.checked_shl(first_shift).unwrap_or(1);
-        let segments = segment_count(first_segment_frames, capacity);
+        let max_shift = max_segment_shift(first_shift);
+        let max_segment_frames = 1u32.checked_shl(max_shift).unwrap_or(first_segment_frames);
+        let prefix_frames = max_segment_frames.saturating_sub(first_segment_frames);
+        let prefix_cap = capacity.min(prefix_frames);
+        let prefix_count = segment_count(first_segment_frames, prefix_cap);
         Self {
             first_segment_frames,
             first_shift,
+            max_segment_frames,
+            max_shift,
+            prefix_frames,
             capacity,
-            segments: (0..segments).map(|_| OnceLock::new()).collect(),
+            prefix_segs: (0..prefix_count).map(|_| OnceLock::new()).collect(),
+            tail_dirs: empty_dirs(),
         }
     }
 
@@ -909,80 +970,159 @@ impl FrameSegments {
         self.capacity
     }
 
-    /// Segment and offset of frame `id`: segment `s` begins at frame `first * (2^s - 1)`, so
-    /// `id + first` has its top bit at `s + log2(first)` and its offset below it.
-    fn locate(&self, id: FrameId) -> Option<(usize, usize)> {
+    /// O(1) lock-free location of frame `id`: doubling prefix while `id < prefix_frames`, else
+    /// uniform `max_segment_frames` chunks indexed via doubling `tail_dirs`.
+    #[inline]
+    fn locate(&self, id: FrameId) -> Option<SegmentPos> {
         if id.0 >= self.capacity {
             return None;
         }
-        let shifted = u64::from(id.0).checked_add(u64::from(self.first_segment_frames))?;
-        let top = shifted.checked_ilog2()?;
-        let segment = top.checked_sub(self.first_shift)?;
-        let offset = shifted.checked_sub(1u64.checked_shl(top)?)?;
-        Some((
-            usize::try_from(segment).ok()?,
-            usize::try_from(offset).ok()?,
-        ))
+        if id.0 < self.prefix_frames {
+            let shifted = u64::from(id.0).checked_add(u64::from(self.first_segment_frames))?;
+            let top = shifted.checked_ilog2()?;
+            let seg = top.checked_sub(self.first_shift)?;
+            let offset = shifted.checked_sub(1u64.checked_shl(top)?)?;
+            Some(SegmentPos::Prefix {
+                seg: usize::try_from(seg).ok()?,
+                offset: usize::try_from(offset).ok()?,
+            })
+        } else {
+            let tail = u64::from(id.0.checked_sub(self.prefix_frames)?);
+            let chunk = tail.checked_shr(self.max_shift)?;
+            let mask = u64::from(self.max_segment_frames.saturating_sub(1));
+            let offset = tail & mask;
+            let c1 = chunk.checked_add(1)?;
+            let dir = c1.checked_ilog2()?;
+            let dir_off = c1.checked_sub(1u64.checked_shl(dir)?)?;
+            Some(SegmentPos::Tail {
+                dir: usize::try_from(dir).ok()?,
+                dir_off: usize::try_from(dir_off).ok()?,
+                offset: usize::try_from(offset).ok()?,
+            })
+        }
     }
 
     /// Lock-free lookup of a frame whose segment has already been made.
     #[inline]
     pub(crate) fn get(&self, id: FrameId) -> Option<&OptimisticFrame> {
-        let (segment, offset) = self.locate(id)?;
-        self.segments.get(segment)?.get()?.get(offset)
+        match self.locate(id)? {
+            SegmentPos::Prefix { seg, offset } => self.prefix_segs.get(seg)?.get()?.get(offset),
+            SegmentPos::Tail {
+                dir,
+                dir_off,
+                offset,
+            } => self
+                .tail_dirs
+                .get(dir)?
+                .get()?
+                .get(dir_off)?
+                .get()?
+                .get(offset),
+        }
     }
 
-    /// Frames segment `segment` holds: `first << segment`, but the last holds the capacity's rest.
-    fn segment_len(&self, segment: u32) -> Option<usize> {
-        let first = u64::from(self.first_segment_frames);
-        let start = first.checked_mul(1u64.checked_shl(segment)?.checked_sub(1)?)?;
-        let full = first.checked_shl(segment)?;
-        let rest = u64::from(self.capacity).checked_sub(start)?;
-        usize::try_from(full.min(rest)).ok()
-    }
-
-    /// Frame count of the segment containing `id`.
+    /// Frame count of the segment containing `id`, clamped at `capacity`.
     pub(crate) fn segment_len_for(&self, id: FrameId) -> Option<usize> {
-        let (segment, _) = self.locate(id)?;
-        let seg_u32 = u32::try_from(segment).ok()?;
-        self.segment_len(seg_u32)
+        match self.locate(id)? {
+            SegmentPos::Prefix { seg, .. } => {
+                let seg_u32 = u32::try_from(seg).ok()?;
+                let first = u64::from(self.first_segment_frames);
+                let start = first.checked_mul(1u64.checked_shl(seg_u32)?.checked_sub(1)?)?;
+                let full = first.checked_shl(seg_u32)?;
+                let rest = u64::from(self.capacity).checked_sub(start)?;
+                usize::try_from(full.min(rest)).ok()
+            }
+            SegmentPos::Tail { dir, dir_off, .. } => {
+                let dir_u32 = u32::try_from(dir).ok()?;
+                let chunk = 1u64
+                    .checked_shl(dir_u32)?
+                    .checked_sub(1)?
+                    .checked_add(u64::try_from(dir_off).ok()?)?;
+                let start = u64::from(self.prefix_frames)
+                    .checked_add(chunk.checked_shl(self.max_shift)?)?;
+                let rest = u64::from(self.capacity).checked_sub(start)?;
+                usize::try_from(u64::from(self.max_segment_frames).min(rest)).ok()
+            }
+        }
     }
 
-    /// Ensures the segment holding `id` is allocated and pre-faulted.
-    pub(crate) fn ensure_segment(&self, id: FrameId) -> crate::Result<()> {
-        let (segment, _) = self.locate(id).ok_or_else(|| lost(id))?;
-        let slot = self.segments.get(segment).ok_or_else(|| lost(id))?;
-        if slot.get().is_none() {
-            let len = u32::try_from(segment)
-                .ok()
-                .and_then(|segment| self.segment_len(segment))
-                .ok_or_else(|| lost(id))?;
-            let mut frames = Vec::new();
-            frames
-                .try_reserve_exact(len)
-                .map_err(|_| LimboError::OutOfMemory)?;
-            // Every word stored as the segment is made: its pages faulted in now, not on a read.
-            frames.extend((0..len).map(|_| OptimisticFrame::empty()));
-            if slot.set(frames.into_boxed_slice()).is_err() {
-                return Err(lost(id));
+    /// Allocates and pre-faults the backing frame slice for the segment containing `id` without
+    /// installing it into the directory (safe to run outside any lock).
+    pub(crate) fn allocate_segment(&self, id: FrameId) -> crate::Result<Box<[OptimisticFrame]>> {
+        let len = self.segment_len_for(id).ok_or_else(|| lost(id))?;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(len)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        // Every word stored as the segment is made: its pages faulted in now, not on a read.
+        frames.extend((0..len).map(|_| OptimisticFrame::empty()));
+        Ok(frames.into_boxed_slice())
+    }
+
+    /// Publishes a pre-allocated segment into the slot for `id`.
+    pub(crate) fn install_segment(
+        &self,
+        id: FrameId,
+        frames: Box<[OptimisticFrame]>,
+    ) -> crate::Result<()> {
+        let pos = self.locate(id).ok_or_else(|| lost(id))?;
+        let slot = match pos {
+            SegmentPos::Prefix { seg, .. } => self.prefix_segs.get(seg).ok_or_else(|| lost(id))?,
+            SegmentPos::Tail { dir, dir_off, .. } => {
+                let dir_cell = self.tail_dirs.get(dir).ok_or_else(|| lost(id))?;
+                if dir_cell.get().is_none() {
+                    let dir_u32 = u32::try_from(dir).map_err(|_| lost(id))?;
+                    let dir_len = 1usize.checked_shl(dir_u32).ok_or_else(|| lost(id))?;
+                    let mut cells = Vec::new();
+                    cells
+                        .try_reserve_exact(dir_len)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                    cells.resize_with(dir_len, OnceLock::new);
+                    let _ = dir_cell.set(cells.into_boxed_slice());
+                }
+                dir_cell
+                    .get()
+                    .and_then(|d| d.get(dir_off))
+                    .ok_or_else(|| lost(id))?
             }
+        };
+        if slot.get().is_none() && slot.set(frames).is_err() {
+            return Err(lost(id));
         }
         Ok(())
     }
 
+    /// Ensures the segment holding `id` is allocated and pre-faulted.
+    pub(crate) fn ensure_segment(&self, id: FrameId) -> crate::Result<()> {
+        if self.get(id).is_some() {
+            return Ok(());
+        }
+        let frames = self.allocate_segment(id)?;
+        self.install_segment(id, frames)
+    }
+
     pub(crate) fn stats(&self) -> (usize, usize) {
-        let made = self.segments.iter().filter_map(OnceLock::get);
-        made.fold((0usize, 0usize), |(count, frames), segment| {
-            (
-                count.saturating_add(1),
-                frames.saturating_add(segment.len()),
-            )
-        })
+        let mut count = 0usize;
+        let mut frames = 0usize;
+        for seg in self.prefix_segs.iter().filter_map(OnceLock::get) {
+            count = count.saturating_add(1);
+            frames = frames.saturating_add(seg.len());
+        }
+        for dir in self.tail_dirs.iter().filter_map(OnceLock::get) {
+            for seg in dir.iter().filter_map(OnceLock::get) {
+                count = count.saturating_add(1);
+                frames = frames.saturating_add(seg.len());
+            }
+        }
+        (count, frames)
     }
 
     pub(crate) fn clear(&mut self) {
-        for cell in self.segments.iter_mut() {
+        for cell in self.prefix_segs.iter_mut() {
             drop(cell.take());
+        }
+        for dir in self.tail_dirs.iter_mut() {
+            drop(dir.take());
         }
     }
 }
@@ -1046,6 +1186,7 @@ pub(crate) struct FrameSlab {
     grow_lock: Mutex<()>,
     grown: AtomicU32,
     prepared: AtomicU32,
+    prefetching: AtomicBool,
     free_total: PaddedAtomicUsize,
     free_shards: Box<[FreeShard]>,
     free_mask: usize,
@@ -1061,6 +1202,7 @@ impl FrameSlab {
             grow_lock: Mutex::new(()),
             grown: AtomicU32::new(0),
             prepared: AtomicU32::new(0),
+            prefetching: AtomicBool::new(false),
             free_total: PaddedAtomicUsize(AtomicUsize::new(0)),
             free_shards,
             free_mask: shard_count.saturating_sub(1),
@@ -1100,6 +1242,67 @@ impl FrameSlab {
         None
     }
 
+    /// Pre-reserves each deterministic `id.0 & free_mask` shard before publishing `prepared`
+    /// so `release(id)` never allocates or fails. Caller must hold `self.grow_lock`.
+    fn reserve_free_shards_locked(&self, new_prep: u32) -> crate::Result<()> {
+        let new_prep_usize = usize::try_from(new_prep).map_err(|_| LimboError::OutOfMemory)?;
+        for (s_idx, shard) in self.free_shards.iter().enumerate() {
+            let target_cap = if new_prep_usize <= s_idx {
+                0
+            } else {
+                new_prep_usize
+                    .saturating_sub(1)
+                    .saturating_sub(s_idx)
+                    .checked_shr(self.free_shift)
+                    .unwrap_or(0)
+                    .saturating_add(1)
+            };
+            if target_cap > 0 {
+                let mut list = shard.list.lock();
+                if list.capacity() < target_cap {
+                    let extra = target_cap.saturating_sub(list.len());
+                    list.try_reserve(extra)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocates and pre-faults the next uniform tail segment strictly outside `self.grow_lock`
+    /// while peer threads consume the remaining half of the active segment lock-free.
+    #[cold]
+    #[inline(never)]
+    fn prefetch_next_segment(&self, prep: u32) {
+        struct PrefetchGuard<'a>(&'a AtomicBool);
+        impl Drop for PrefetchGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = PrefetchGuard(&self.prefetching);
+        let next_id = FrameId(prep);
+        let Ok(boxed) = self.segments.allocate_segment(next_id) else {
+            return;
+        };
+        let Ok(seg_len_u32) = u32::try_from(boxed.len()) else {
+            return;
+        };
+        let Some(new_prep) = prep.checked_add(seg_len_u32) else {
+            return;
+        };
+        let _grow = self.grow_lock.lock();
+        if self.prepared.load(Ordering::Acquire) != prep {
+            return;
+        }
+        if self.reserve_free_shards_locked(new_prep).is_err() {
+            return;
+        }
+        if self.segments.install_segment(next_id, boxed).is_ok() {
+            self.prepared.store(new_prep, Ordering::Release);
+        }
+    }
+
     /// Checks out a free or newly grown [`OptimisticFrame`] from the slab without touching any
     /// pool `Source`. Lock-free in steady-state growth once the current segment is prepared.
     pub(crate) fn acquire(&self) -> crate::Result<Option<FrameId>> {
@@ -1123,6 +1326,18 @@ impl FrameSlab {
                     )
                     .is_ok()
                 {
+                    let half = self.segments.max_segment_frames.checked_shr(1).unwrap_or(0);
+                    if half > 0
+                        && prep >= self.segments.prefix_frames
+                        && prep < self.segments.capacity()
+                        && cur == prep.saturating_sub(half)
+                        && self
+                            .prefetching
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        self.prefetch_next_segment(prep);
+                    }
                     return Ok(Some(FrameId(cur)));
                 }
                 continue;
@@ -1147,29 +1362,7 @@ impl FrameSlab {
             let new_prep = prep_now
                 .checked_add(seg_len_u32)
                 .ok_or_else(|| lost(next_id))?;
-            // Pre-reserve each deterministic `id.0 & free_mask` shard before publishing `prepared`
-            // so `release(id)` never allocates or fails.
-            let new_prep_usize = usize::try_from(new_prep).map_err(|_| LimboError::OutOfMemory)?;
-            for (s_idx, shard) in self.free_shards.iter().enumerate() {
-                let target_cap = if new_prep_usize <= s_idx {
-                    0
-                } else {
-                    new_prep_usize
-                        .saturating_sub(1)
-                        .saturating_sub(s_idx)
-                        .checked_shr(self.free_shift)
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                };
-                if target_cap > 0 {
-                    let mut list = shard.list.lock();
-                    if list.capacity() < target_cap {
-                        let extra = target_cap.saturating_sub(list.len());
-                        list.try_reserve(extra)
-                            .map_err(|_| LimboError::OutOfMemory)?;
-                    }
-                }
-            }
+            self.reserve_free_shards_locked(new_prep)?;
             self.segments.ensure_segment(next_id)?;
             self.prepared.store(new_prep, Ordering::Release);
         }
@@ -1197,6 +1390,7 @@ impl FrameSlab {
         self.free_total.0.store(0, Ordering::Release);
         self.grown.store(0, Ordering::Release);
         self.prepared.store(0, Ordering::Release);
+        self.prefetching.store(false, Ordering::Release);
     }
 }
 
@@ -2006,4 +2200,47 @@ fn lost(id: FrameId) -> LimboError {
         "seqlock pool: frame {} is not where it was made",
         id.0
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_segments_caps_chunk_growth_and_maps_prefix_and_tail_bijectively() {
+        // Huge `u32::MAX` capacity must allocate zero frames while idle and cap every tail chunk.
+        let huge = FrameSegments::new(16 << 10, u32::MAX);
+        assert_eq!(huge.stats(), (0, 0));
+        let cap_frames = huge.max_segment_frames as usize;
+        assert!(cap_frames >= 1 && cap_frames.is_power_of_two());
+        let tail_id = FrameId(
+            huge.prefix_frames
+                .saturating_add(huge.max_segment_frames * 5),
+        );
+        assert_eq!(huge.segment_len_for(tail_id), Some(cap_frames));
+
+        // Grow through the entire doubling prefix plus 4 uniform tail chunks and a partial final
+        // chunk via `FrameSlab::acquire`, proving every boundary aligns and every frame is distinct.
+        let total = huge.prefix_frames + huge.max_segment_frames * 4 + 17;
+        let slab = FrameSlab::new(16 << 10, total);
+        let mut seen = Vec::with_capacity(total as usize);
+        for expected in 0..total {
+            let id = slab.acquire().unwrap().expect("frame within capacity");
+            assert_eq!(id.index(), expected);
+            let seg_len = slab.segments.segment_len_for(id).unwrap();
+            assert!(seg_len <= cap_frames);
+            let frame = slab.get(id).expect("acquired frame must resolve");
+            let latch = frame.try_write_lock().expect("fresh frame unlatched");
+            latch.retag_page(PageId::new(u64::from(expected) + 1));
+            seen.push(id);
+        }
+        assert!(slab.acquire().unwrap().is_none());
+        let (_seg_count, made_frames) = slab.segments.stats();
+        assert_eq!(made_frames, total as usize);
+        for (idx, id) in seen.iter().enumerate() {
+            let pid = PageId::new(idx as u64 + 1).unwrap();
+            let frame = slab.get(*id).unwrap();
+            assert!(frame.begin_read(pid).is_ok());
+        }
+    }
 }

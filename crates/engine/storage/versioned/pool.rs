@@ -1276,7 +1276,17 @@ impl Pool {
         })
     }
 
+    #[inline]
     fn frame(&self, i: usize) -> Result<&Frame> {
+        if let Some(fr) = self.frame_loaded(i) {
+            return Ok(fr);
+        }
+        self.frame_slow(i)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn frame_slow(&self, i: usize) -> Result<&Frame> {
         self.frame_at(i)?.ok_or_else(|| {
             LimboError::InternalError(format!(
                 "versioned storage: frame {i} past the pool's {}",
@@ -1438,6 +1448,7 @@ impl Pool {
     }
 
     /// Lock-free lookup of frame `i` if its run has already been created.
+    #[inline]
     fn frame_loaded(&self, i: usize) -> Option<&Frame> {
         if i >= self.capacity {
             return None;
@@ -1449,13 +1460,21 @@ impl Pool {
         cell.get()?.get(at)
     }
 
+    #[inline]
     fn slab_frame(&self, fid: FrameId) -> Result<&OptimisticFrame> {
-        self.slab.get(fid).ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "versioned storage: slab frame {} missing",
-                fid.index()
-            ))
-        })
+        match self.slab.get(fid) {
+            Some(opt) => Ok(opt),
+            None => Err(Self::missing_slab_frame(fid)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn missing_slab_frame(fid: FrameId) -> LimboError {
+        LimboError::InternalError(format!(
+            "versioned storage: slab frame {} missing",
+            fid.index()
+        ))
     }
 
     /// The refusal of a page that left its frame as often as there are frames while it was asked
@@ -1742,7 +1761,10 @@ impl Pool {
                 continue;
             }
             if fr.tag.load(Ordering::Acquire) != 0 {
-                if fr.referenced.swap(false, Ordering::Relaxed) {
+                let opt_ref = g
+                    .and_then(|fid| self.slab.get(fid))
+                    .is_some_and(OptimisticFrame::take_referenced);
+                if fr.referenced.swap(false, Ordering::Relaxed) || opt_ref {
                     continue;
                 }
                 self.evict(i, fr, &g, false)?;
@@ -1800,6 +1822,7 @@ impl Pool {
     /// Like [`Pool::try_read_optimistic`], probing an optional cached [`FrameId`] hint first to
     /// bypass the `Slots` page-table and `Frame` directory lookups on hot hits, and returning the
     /// verified `(result, version, FrameId)` so callers can refresh route-embedded hints.
+    #[inline]
     pub fn try_read_optimistic_hinted<R>(
         &self,
         page: u64,
@@ -1943,9 +1966,7 @@ impl Pool {
                     && self.owes(slot.written.load(Ordering::Acquire), copying)
                     && slot.copied.load(Ordering::Acquire) != low(copying)
                 {
-                    let mut copy_buf = [0u8; PAGE_SIZE];
-                    opt.read_bytes_locked(&mut copy_buf);
-                    self.keep(page, slot, &copy_buf, copying);
+                    self.keep_cow_image(page, slot, opt, copying);
                 }
                 let wl = opt.write_lock_exclusive().ok_or_else(|| {
                     LimboError::InternalError(format!(
@@ -1978,6 +1999,14 @@ impl Pool {
     /// in first if it isn't resident.
     pub fn write(&self, page: u64) -> Result<PageWrite<'_>> {
         Ok(self.write_direct(page)?.materialize())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keep_cow_image(&self, page: u64, slot: &Slot, opt: &OptimisticFrame, copying: u64) {
+        let mut copy_buf = [0u8; PAGE_SIZE];
+        opt.read_bytes_locked(&mut copy_buf);
+        self.keep(page, slot, &copy_buf, copying);
     }
 
     /// Keeps `bytes`, page `page`'s at the pause of the checkpoint copying epoch `copying`, for
@@ -2672,7 +2701,17 @@ impl Pool {
             if fr.dirty.load(Ordering::Relaxed) || fr.tag.load(Ordering::Acquire) == 0 {
                 continue;
             }
-            if fr.referenced.load(Ordering::Relaxed) {
+            let opt_ref = fr
+                .slab_id()
+                .and_then(|fid| self.slab.get(fid))
+                .is_some_and(|opt| {
+                    if age {
+                        opt.take_referenced()
+                    } else {
+                        opt.is_referenced()
+                    }
+                });
+            if fr.referenced.load(Ordering::Relaxed) || opt_ref {
                 hot = true;
                 if age {
                     fr.referenced.store(false, Ordering::Relaxed);
@@ -2721,6 +2760,9 @@ impl Pool {
                 dirty_seen = dirty_seen.saturating_add(1);
             } else if fr.tag.load(Ordering::Acquire) != 0 {
                 fr.referenced.store(false, Ordering::Relaxed);
+                if let Some(opt) = fr.slab_id().and_then(|fid| self.slab.get(fid)) {
+                    let _ = opt.take_referenced();
+                }
             }
         }
         if dirty_seen > 0 {

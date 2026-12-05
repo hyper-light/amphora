@@ -2275,6 +2275,7 @@ impl Connection {
 
     /// Amphora (PL.8, lane pl8-17): this connection's last statement in progress ended: it runs
     /// the exact searches waiting for it (`BackgroundSearch::Idle`).
+    #[inline]
     pub(crate) fn went_idle(&self) {
         self.idle_searches.run(self.db.planner.counters());
     }
@@ -7893,6 +7894,9 @@ impl Connection {
     /// Clear the connection interrupt once no root statements remain active.
     #[inline]
     pub(crate) fn clear_interrupt_if_idle(&self) {
+        if !self.interrupt_requested.load(Ordering::Acquire) {
+            return;
+        }
         if self.n_active_root_statements.load(Ordering::SeqCst) == 0
             && self.interrupt_requested.load(Ordering::SeqCst)
         {
@@ -7900,6 +7904,7 @@ impl Connection {
         }
     }
 
+    #[inline]
     pub(crate) fn start_root_statement(&self) -> Result<()> {
         self.n_active_root_statements.fetch_add(1, Ordering::SeqCst);
         if !self.explicit_checkpoint_active.load(Ordering::SeqCst) {

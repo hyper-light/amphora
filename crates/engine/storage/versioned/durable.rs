@@ -3587,7 +3587,9 @@ impl Database {
         // `gate.write()` pause.
         let (sealed_ts, seal) = {
             let _gate_shared = self.gate.read();
-            self.v.clock.seal_for_durable_flush()?
+            self.v.clock.seal_for_durable_flush_with(|| {
+                let _ = self.redo.flip_epoch_parity();
+            })?
         };
         let target = sealed_ts.max(requested_ts);
         if seal.is_some() || target > self.v.clock.durable_published() {

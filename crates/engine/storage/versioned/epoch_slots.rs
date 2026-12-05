@@ -706,8 +706,56 @@ impl WorkerTable {
         Ok((slot_index, v1))
     }
 
+    /// Leases a dedicated read-only [`WorkerSlot`] (`in_use = true`, `is_txn = false`,
+    /// `snap_ts = TS_UNPINNED`) so hot repeated autocommit reads pin/unpin their snapshot without
+    /// per-query `in_use` CAS or `is_txn`/`read_closable` stores. Caller MUST release via
+    /// [`WorkerTable::release_read_snapshot_slot`] on drop.
+    pub fn acquire_leased_read_slot(&self, hint: Option<usize>) -> Result<usize> {
+        let slot_index = self.acquire_slot_index_hinted(hint)?;
+        let Some(slot) = self.slot(slot_index) else {
+            return Err(LimboError::InternalError(
+                "epoch_slots: missing acquired leased read slot".into(),
+            ));
+        };
+        slot.is_txn.store(false, Ordering::Release);
+        slot.read_closable.store(TS_UNPINNED, Ordering::Release);
+        slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+        Ok(slot_index)
+    }
+
+    /// Pins a read-only snapshot against `visible` into a caller-leased [`WorkerSlot`] returned by
+    /// [`WorkerTable::acquire_leased_read_slot`]. Paired with
+    /// [`WorkerTable::unpin_leased_read_snapshot`].
+    #[inline]
+    pub fn pin_leased_read_snapshot(&self, slot_index: usize, visible: &AtomicU64) -> Result<u64> {
+        let Some(slot) = self.slot(slot_index) else {
+            return Err(LimboError::InternalError(
+                "epoch_slots: missing leased read snapshot slot".into(),
+            ));
+        };
+        let v0 = visible.load(Ordering::Acquire);
+        if v0 == TS_UNPINNED {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam_epoch.0, v0) else {
+            slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+            return Err(LimboError::IntegerOverflow);
+        };
+        Ok(v1)
+    }
+
+    /// Unpins a snapshot on a caller-leased [`WorkerSlot`] while keeping the slot leased for
+    /// subsequent queries (`1` `Release` store, zero `in_use` churn).
+    #[inline]
+    pub fn unpin_leased_read_snapshot(&self, slot_index: usize) {
+        if let Some(slot) = self.slot(slot_index) {
+            slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
+        }
+    }
+
     /// Releases a read-only snapshot slot previously returned by
-    /// [`WorkerTable::pin_read_snapshot_slot`] in O(1) with zero table scanning.
+    /// [`WorkerTable::pin_read_snapshot_slot`] or [`WorkerTable::acquire_leased_read_slot`] in
+    /// O(1) with zero table scanning.
     #[inline]
     pub fn release_read_snapshot_slot(&self, slot_index: usize) {
         if let Some(slot) = self.slot(slot_index) {
