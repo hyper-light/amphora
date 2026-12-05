@@ -100,7 +100,20 @@ slab allocation via `mmap`/`VirtualAlloc`, OS page reclamation via
 `madvise`/`DiscardVirtualMemory`/`MEM_RESET`, unmapping via `munmap`/`VirtualFree`, and pooled
 slot slice access); `crates/engine/storage/machine_profile.rs` (the machine's cache topology,
 which macOS and Windows give only through their C interfaces: `sysctlbyname` on macOS,
-`GetLogicalProcessorInformation`/`GetLargePageMinimum` on Windows; Linux reads files).
+`GetLogicalProcessorInformation`/`GetLargePageMinimum` on Windows; Linux reads files);
+`crates/engine/storage/versioned/shm_clock.rs` (`mod os_map`: a read-only mapping of the shared
+clock cell's file, `mmap`/`munmap` on Unix and `CreateFileMappingW`/`MapViewOfFile`/
+`UnmapViewOfFile` on Windows, with a safe fallback when the file is missing or unsupported);
+`crates/engine/storage/versioned/prefetch.rs` (the read-prefetch hint, reachable only through
+`asm!` for `PRFM` on 64-bit aarch64 and the `_mm_prefetch` intrinsic on x86_64 with SSE; other
+targets and Miri compile it to nothing); `crates/engine/vdbe/jit_mem.rs` (the W^X code arena of
+Tier-1 copy-and-patch kernels: executable mappings via `mmap`/`mprotect`/`munmap` and
+`VirtualAlloc`/`VirtualProtect`/`VirtualFree`, `pthread_jit_write_protect_np` on macOS,
+instruction-cache invalidation via `sys_icache_invalidate`/`FlushInstructionCache`, and calls
+into the code it holds); `crates/amphora-ffi/src/arrow_c.rs` (the Apache Arrow C Data and
+Stream Interfaces: `extern "C"` release and stream callbacks over raw pointers the consumer
+holds, `Box::into_raw`/`Box::from_raw` for exported private data, `CStr::from_ptr` and
+`slice::from_raw_parts` on what the interface hands back).
 
 ## 13. Lean code
 
