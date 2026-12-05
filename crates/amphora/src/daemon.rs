@@ -7,8 +7,13 @@
 //! `/readyz` on one shared `hyper-rt` multi-shard runtime and shared process memory budget.
 //!
 //! Storage & dialect separation (`s0_3_2_a_second_dialect_on_an_open_database_is_refused`):
-//! - `<data_dir>/state.db` (`SqliteDialect`) backs native `Q`/`C`, `AF_UNIX` local owner handoff,
-//!   Records, embedded `Database::open`, and Raft replication (`ClusterMode::Replicated`).
+//! - `<data_dir>/state.db` (`SqliteDialect`) backs native `Q`/`C` and `AF_UNIX` local owner
+//!   handoff, on one of two engines ([`DaemonStorage`]). [`Daemon::start`] opens it on the store's
+//!   [`Database`] (Records, embedded `Database::open`, Raft replication). [`Daemon::start_versioned`]
+//!   opens a standalone node's on the versioned engine ([`SqliteVersionedDb`], `state.db` +
+//!   `state.db-versioned/`), one [`Session`] per `Q` connection on the shard that accepted it.
+//!   `amphora start` serves the store unless asked `--sqlite-engine versioned` (for a new folder)
+//!   or the folder's `state.db` is already on the versioned storage.
 //! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs single-node
 //!   PostgreSQL 19 wire sessions through the real [`crate::postgres::execute::Executor`] +
 //!   [`Committer`] + [`Coalescer`] stack (the exact same code path as `amphora postgres`), and is
@@ -3059,21 +3064,45 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         };
     }
 
-    if matches!(spec.cluster, ClusterMode::SingleVoterLocal) && !holds_store_state(&data_dir) {
-        serve_until_stopping(Daemon::start_versioned(spec)?, ready)
-    } else {
-        serve_until_stopping(Daemon::start(spec)?, ready)
+    match SqliteEngine::for_folder(flag_value(rest, "--sqlite-engine")?, &data_dir)? {
+        SqliteEngine::Store => serve_until_stopping(Daemon::start(spec)?, ready),
+        SqliteEngine::Versioned => serve_until_stopping(Daemon::start_versioned(spec)?, ready),
     }
 }
 
-/// Whether `data_dir` holds state only the store reads: a Raft log, or a `state.db` written by the
-/// store (one with no versioned storage beside it). A data directory without either is a standalone
-/// node's, served on the versioned engine.
+/// The engine `amphora start` serves `<data>/state.db` on (`--sqlite-engine store|versioned`,
+/// default `store`). A folder whose `state.db` is already on the versioned storage
+/// (`state.db-versioned/`) is served on it whatever is asked, and one holding the store's state (a
+/// Raft log, or a `state.db` with no versioned storage beside it) is never opened versioned: a file
+/// is read by the engine that wrote it.
+///
+/// The store stays the default because the versioned engine, measured over the wire (SQLITE-W2),
+/// answers a contended row's writers one flush apart: `tpcb` at scale 1 fell from 1,300-2,900 to
+/// about 195 transactions/s at 8-64 clients, every writer updating the one branch row.
 #[cfg(feature = "cli")]
-fn holds_store_state(data_dir: &Path) -> bool {
-    let state_db = data_dir.join("state.db");
-    let versioned = PathBuf::from(format!("{}-versioned", state_db.display()));
-    data_dir.join("raft.log").exists() || (state_db.exists() && !versioned.is_dir())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqliteEngine {
+    Store,
+    Versioned,
+}
+
+#[cfg(feature = "cli")]
+impl SqliteEngine {
+    fn for_folder(asked: Option<&str>, data_dir: &Path) -> anyhow::Result<Self> {
+        let state_db = data_dir.join("state.db");
+        let versioned = PathBuf::from(format!("{}-versioned", state_db.display())).is_dir();
+        let store = data_dir.join("raft.log").exists() || (state_db.exists() && !versioned);
+        match asked {
+            None | Some("store") if versioned => Ok(Self::Versioned),
+            None | Some("store") => Ok(Self::Store),
+            Some("versioned") if store => bail!(
+                "{} holds the store's state; --sqlite-engine versioned serves only a new folder or one already on the versioned storage",
+                data_dir.display()
+            ),
+            Some("versioned") => Ok(Self::Versioned),
+            Some(other) => bail!("unknown --sqlite-engine {other:?}: expected store or versioned"),
+        }
+    }
 }
 
 #[cfg(feature = "cli")]
@@ -3594,8 +3623,8 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
     Ok(String::new())
 }
 
-/// `amphora sql`'s embedded database, open for the whole command: the store's [`Database`] for a
-/// file the store wrote (or `:memory:`), else the versioned engine.
+/// `amphora sql`'s embedded database, open for the whole command: the versioned engine for a file
+/// already on the versioned storage (`<file>-versioned/`), else the store's [`Database`].
 #[cfg(feature = "cli")]
 enum Embedded {
     Records(Database),
@@ -3617,7 +3646,7 @@ impl Embedded {
             target_path.to_path_buf()
         };
         let versioned = PathBuf::from(format!("{}-versioned", db_path.display()));
-        if db_path.exists() && !versioned.is_dir() {
+        if !versioned.is_dir() {
             return Ok(Self::Records(
                 Database::open(&db_path, until)
                     .map_err(|e| anyhow!("opening {}: {e:?}", db_path.display()))?,

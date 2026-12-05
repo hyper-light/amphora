@@ -91,8 +91,12 @@ impl Session {
     }
 
     async fn transact(&mut self, statements: &[WireStatement]) -> Result<Vec<Table>, Failed> {
-        if statements.len() == 1 {
-            return self.run(statements).await.map_err(Failed::Refused);
+        if let [only] = statements {
+            return match self.one(only).await {
+                Ok(table) => Ok(vec![table]),
+                Err(Ran::Engine(error)) if conflicts(&error) => Err(Failed::Conflict(error)),
+                Err(ran) => Err(Failed::Refused(ran.refusal(0))),
+            };
         }
         self.control("BEGIN").await.map_err(Failed::Refused)?;
         let ran = self.run_in_transaction(statements).await;

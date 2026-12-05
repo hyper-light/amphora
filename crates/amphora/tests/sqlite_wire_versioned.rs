@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use amphora::daemon::{ClusterMode, Daemon, LocalEndpoint, PgTlsMode, ServerSpec};
 use amphora::serve::{Keys, SqlClient};
+use amphora::sqlite_wire::SqliteVersionedDb;
 use amphora_api::{Refusal, Statement, Value};
 use wire::{Client, Server, Transport};
 
@@ -62,7 +63,7 @@ fn spec(dir: &Path) -> ServerSpec {
     }
 }
 
-fn tcp(daemon: &Daemon<std::sync::Arc<amphora::sqlite_wire::SqliteVersionedDb>>) -> SqlClient {
+fn tcp(daemon: &Daemon<std::sync::Arc<SqliteVersionedDb>>) -> SqlClient {
     SqlClient::connect(
         &daemon.native_addr().unwrap().to_string(),
         &Keys::plain(SECRET.to_vec()),
@@ -71,14 +72,17 @@ fn tcp(daemon: &Daemon<std::sync::Arc<amphora::sqlite_wire::SqliteVersionedDb>>)
     .unwrap()
 }
 
-/// T-T1.3.1: 8 TCP and 8 local-socket clients of a real `amphora start` each insert 25 rows of
-/// their own and read each back while the others write; then the server is killed (`SIGKILL` on
-/// Unix) and restarted. Expect every acknowledged row, with exactly its value, before and after the
-/// kill, and no row that was not acknowledged.
+/// T-T1.3.1: a folder whose `state.db` is on the versioned storage, served by a real
+/// `amphora start` (which serves such a folder on the versioned engine); 8 TCP and 8 local-socket
+/// clients each insert 25 rows of their own and read each back while the others write; then the
+/// server is killed (`SIGKILL` on Unix) and restarted. Expect every acknowledged row, with exactly
+/// its value, before and after the kill, and no row that was not acknowledged.
 #[test]
 fn sixteen_tcp_and_uds_clients_keep_every_acknowledged_write_across_a_kill() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    drop(SqliteVersionedDb::open(&data.join("state.db"), amphora::memory::process()).unwrap());
     let server = Server::start(&amphora_bin(), &data).unwrap();
     let mut setup = server.connect(Transport::Tcp).unwrap();
     setup
@@ -270,14 +274,15 @@ fn connection_control_stays_refused_typed_and_a_refused_write_writes_nothing() {
     assert_eq!(count.rows, vec![vec![Value::Integer(0)]]);
 }
 
-/// B1: `amphora sql FILE` reading statements from stdin. A `TEMP` table lives only as long as the
-/// connection that made it, so expect the temp table made on one line to be read on a later one
-/// (one database opened for the whole command), and the persistent rows to be there on a later
-/// command.
+/// B1: `amphora sql FILE` reading statements from stdin, `FILE` on the versioned storage (one
+/// session, one connection). A `TEMP` table lives only as long as the connection that made it, so
+/// expect the temp table made on one line to be read on a later one (one database opened for the
+/// whole command), and the persistent rows to be there on a later command.
 #[test]
 fn cli_sql_runs_every_stdin_line_on_one_opened_database() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("cli.db");
+    drop(SqliteVersionedDb::open(&db, amphora::memory::process()).unwrap());
     let mut child = Command::new(amphora_bin())
         .args(["sql", db.to_str().unwrap(), "--dialect", "sqlite"])
         .stdin(Stdio::piped())
@@ -324,4 +329,48 @@ fn cli_sql_runs_every_stdin_line_on_one_opened_database() {
         String::from_utf8_lossy(&again.stderr)
     );
     assert!(String::from_utf8(again.stdout).unwrap().contains("1041"));
+}
+
+/// `amphora start --sqlite-engine`: `versioned` on a new folder serves it on the versioned storage
+/// (`state.db-versioned/` made); `versioned` on a folder whose `state.db` the store wrote, and an
+/// unknown engine, are refused before anything is served, the store's file left as it was.
+#[test]
+fn sqlite_engine_versioned_serves_a_new_folder_and_refuses_a_store_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |data: &Path, engine: &str| {
+        Command::new(amphora_bin())
+            .arg("start")
+            .arg("--data")
+            .arg(data)
+            .args(["--pg", "off", "--listen", "127.0.0.1:0", "--local", "off"])
+            .args(["--sqlite-engine", engine])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let fresh = dir.path().join("fresh");
+    let mut child = start(&fresh, "versioned");
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stderr.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    assert!(line.contains("amphora: serving"), "{line}");
+    assert!(fresh.join("state.db-versioned").is_dir());
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    drop(amphora::database::Database::open(&store.join("state.db"), until).unwrap());
+    for engine in ["versioned", "bogus"] {
+        let out = start(&store, engine).wait_with_output().unwrap();
+        assert_ne!(out.status.code(), Some(0), "{engine}");
+        assert!(!store.join("state.db-versioned").exists(), "{engine}");
+    }
 }
