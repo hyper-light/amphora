@@ -225,14 +225,185 @@ const STATUS_SLAB_LEN: usize = page::PAGE_SIZE / size_of::<AtomicU64>();
 /// Status slab ring count derived from one database page of 128-byte cache-line slab headers.
 const STATUS_MAX_SLABS: usize = page::PAGE_SIZE / 128;
 
+/// Buckets hashbrown's `capacity_to_buckets` (`src/raw/mod.rs`, the table behind `std`'s
+/// `HashMap`) gives a table that must hold `cap` entries.
+fn swiss_buckets(cap: usize) -> Option<usize> {
+    match cap {
+        0 => Some(0),
+        1..=3 => Some(4),
+        4..=7 => Some(8),
+        _ => cap
+            .checked_mul(8)?
+            .checked_div(7)?
+            .checked_next_power_of_two(),
+    }
+}
+
+/// Entries a table of `buckets` holds before it grows (hashbrown's `bucket_mask_to_capacity`).
+fn swiss_capacity(buckets: usize) -> usize {
+    if buckets < 8 {
+        buckets.saturating_sub(1)
+    } else {
+        buckets
+            .checked_div(8)
+            .map_or(0, |eighth| buckets.saturating_sub(eighth))
+    }
+}
+
+/// Bytes hashbrown allocates for `buckets` `(u64, u64)` slots: the slots, one control byte each and
+/// one trailing control group (`Group::WIDTH`, at most the 128-bit SSE2 group).
+fn swiss_bytes(buckets: usize) -> Option<u64> {
+    if buckets == 0 {
+        return Some(0);
+    }
+    let slot = size_of::<(u64, u64)>().checked_add(1)?;
+    let bytes = buckets.checked_mul(slot)?.checked_add(size_of::<u128>())?;
+    u64::try_from(bytes).ok()
+}
+
+fn deque_bytes(cap: usize) -> Option<u64> {
+    u64::try_from(cap.checked_mul(size_of::<(u64, u64)>())?).ok()
+}
+
+const OVERFLOW_WHAT: &str = "overflow transaction statuses";
+
 struct OverflowInner {
     states: FxHashMap<u64, u64>,
     retired: VecDeque<(u64, u64)>,
+    /// Buckets in `states`' allocation: `capacity()` reports only its free room, which tombstones
+    /// left by removals lower below the allocation's.
+    buckets: usize,
+    /// Bytes charged to the budget: what `states` and `retired` hold, at least.
+    charged: u64,
+}
+
+impl OverflowInner {
+    fn held(&self) -> Result<u64> {
+        swiss_bytes(self.buckets)
+            .zip(deque_bytes(self.retired.capacity()))
+            .and_then(|(table, deque)| table.checked_add(deque))
+            .ok_or(LimboError::IntegerOverflow)
+    }
+
+    /// Brings `charged` to what the allocations hold now, giving back any surplus.
+    fn settle(&mut self, budget: &HierarchicalBudget) -> Result<()> {
+        let held = self.held()?;
+        match self.charged.checked_sub(held) {
+            Some(0) => {}
+            Some(surplus) => budget.give(surplus),
+            None => {
+                let deficit = held
+                    .checked_sub(self.charged)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                budget.take(OVERFLOW_WHAT, deficit)?;
+            }
+        }
+        self.charged = held;
+        Ok(())
+    }
+
+    /// Makes room for one more entry in `states` and for every entry in `retired`, so neither an
+    /// insert nor a later retirement allocates; the larger allocations are charged before they are
+    /// made, and a refusal leaves both as they were.
+    fn reserve_one(&mut self, budget: &HierarchicalBudget) -> Result<()> {
+        let len = self
+            .states
+            .len()
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let full = swiss_capacity(self.buckets);
+        let buckets = if self.states.capacity() >= len {
+            self.buckets
+        } else {
+            full.checked_add(1)
+                .and_then(|grown| swiss_buckets(len.max(grown)))
+                .ok_or(LimboError::IntegerOverflow)?
+        };
+        let deque_cap = self.retired.capacity();
+        let deque = if deque_cap >= len {
+            deque_cap
+        } else {
+            deque_cap
+                .checked_mul(2)
+                .map(|doubled| doubled.max(len))
+                .ok_or(LimboError::IntegerOverflow)?
+        };
+        let want = swiss_bytes(buckets)
+            .zip(deque_bytes(deque))
+            .and_then(|(table, deque)| table.checked_add(deque))
+            .ok_or(LimboError::IntegerOverflow)?;
+        if let Some(grow) = want.checked_sub(self.charged).filter(|&grow| grow > 0) {
+            budget.take(OVERFLOW_WHAT, grow)?;
+            self.charged = want;
+        }
+        let reserved = self.states.try_reserve(1).is_ok()
+            && self
+                .retired
+                .try_reserve_exact(deque.saturating_sub(self.retired.len()))
+                .is_ok();
+        if self.states.capacity() > full {
+            self.buckets =
+                swiss_buckets(self.states.capacity()).ok_or(LimboError::IntegerOverflow)?;
+        }
+        self.settle(budget)?;
+        if reserved {
+            Ok(())
+        } else {
+            Err(LimboError::OutOfMemory)
+        }
+    }
+
+    /// CLRS §17.4 contraction: once the live entries fill a quarter of an allocation or less, it
+    /// shrinks to twice them (to nothing when none are left). The new allocation is charged before
+    /// the copy into it; a refusal keeps the larger, already charged one.
+    fn contract(&mut self, budget: &HierarchicalBudget) -> Result<()> {
+        let live = self.states.len();
+        let (Some(target), Some(quarter)) = (live.checked_mul(2), live.checked_mul(4)) else {
+            return Err(LimboError::IntegerOverflow);
+        };
+        if quarter <= swiss_capacity(self.buckets) {
+            let buckets = swiss_buckets(target).ok_or(LimboError::IntegerOverflow)?;
+            if buckets < self.buckets && self.charge_copy(budget, swiss_bytes(buckets))? {
+                self.states.shrink_to(target);
+                self.buckets = buckets;
+                self.settle(budget)?;
+            }
+        }
+        let deque_cap = self.retired.capacity();
+        if quarter <= deque_cap
+            && target < deque_cap
+            && self.charge_copy(budget, deque_bytes(target))?
+        {
+            self.retired.shrink_to(target);
+            self.settle(budget)?;
+        }
+        Ok(())
+    }
+
+    /// Charges `bytes` for an allocation a shrink copies into; `false` when the budget refuses.
+    fn charge_copy(&mut self, budget: &HierarchicalBudget, bytes: Option<u64>) -> Result<bool> {
+        let bytes = bytes.ok_or(LimboError::IntegerOverflow)?;
+        let charged = self
+            .charged
+            .checked_add(bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if bytes > 0 && budget.take(OVERFLOW_WHAT, bytes).is_err() {
+            return Ok(false);
+        }
+        self.charged = charged;
+        Ok(true)
+    }
 }
 
 /// Cold overflow transaction status map shared by `Clock` and any [`Txn`] begun while the bounded
 /// [`TxnStatusTable`] ring is full. Removed entries are retired behind `op_workers` reclamation
 /// epochs so concurrent readers holding an [`EpochGuard`] never lose a status mid-resolution.
+///
+/// Bounded by the clock's budget (`CLAUDE.md` §2): every byte `states` and `retired` allocate is
+/// charged to it before the allocation, and [`OverflowStates::insert_open`] refuses a transaction
+/// the budget has no room for with its typed error. An open entry reserves its own retirement
+/// slot, so ending a transaction never allocates. Drained retirements contract both allocations
+/// (CLRS §17.4) and give their bytes back; an empty map holds and charges nothing.
 struct OverflowStates {
     /// Exact count of entries currently resolvable in `inner.states` (live + retired awaiting
     /// epoch drain).
@@ -241,34 +412,64 @@ struct OverflowStates {
     /// when empty.
     retired_count: AtomicUsize,
     op_workers: Arc<WorkerTable>,
+    budget: Arc<HierarchicalBudget>,
     inner: Mutex<OverflowInner>,
 }
 
+impl Drop for OverflowStates {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock();
+        inner.states = FxHashMap::default();
+        inner.retired = VecDeque::new();
+        let charged = std::mem::take(&mut inner.charged);
+        drop(inner);
+        self.budget.give(charged);
+    }
+}
+
 impl OverflowStates {
-    fn new(op_workers: Arc<WorkerTable>) -> Self {
+    fn new(op_workers: Arc<WorkerTable>, budget: Arc<HierarchicalBudget>) -> Self {
         Self {
             count: AtomicUsize::new(0),
             retired_count: AtomicUsize::new(0),
             op_workers,
+            budget,
             inner: Mutex::new(OverflowInner {
                 states: FxHashMap::default(),
                 retired: VecDeque::new(),
+                buckets: 0,
+                charged: 0,
             }),
         }
     }
 
-    fn insert_open(&self, raw: u64) {
+    /// Opens `raw`, first reusing the room of retirements every operation guard has passed.
+    fn insert_open(&self, raw: u64) -> Result<()> {
+        let min_active_epoch = self.op_workers.min_active_epoch();
         let mut inner = self.inner.lock();
-        if inner.states.insert(raw, STATUS_OPEN).is_none() {
-            self.count.fetch_add(1, Ordering::AcqRel);
+        self.drain(&mut inner, min_active_epoch)?;
+        if inner.states.contains_key(&raw) {
+            return Err(LimboError::InternalError(
+                "versioned storage: overflow transaction opened twice".into(),
+            ));
         }
+        inner.reserve_one(&self.budget)?;
+        inner.states.insert(raw, STATUS_OPEN);
+        self.count.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
-    fn set_status(&self, raw: u64, word: u64) {
+    /// Records `word` for `raw`, which [`OverflowStates::insert_open`] opened; in place, so it
+    /// never allocates.
+    fn set_status(&self, raw: u64, word: u64) -> Result<()> {
         let mut inner = self.inner.lock();
-        if inner.states.insert(raw, word).is_none() {
-            self.count.fetch_add(1, Ordering::AcqRel);
-        }
+        let status = inner.states.get_mut(&raw).ok_or_else(|| {
+            LimboError::InternalError(
+                "versioned storage: status of an overflow transaction never opened".into(),
+            )
+        })?;
+        *status = word;
+        Ok(())
     }
 
     fn get(&self, raw: u64) -> Option<u64> {
@@ -288,7 +489,7 @@ impl OverflowStates {
         let retire_epoch = new_epoch.saturating_sub(1);
         {
             let mut inner = self.inner.lock();
-            if !inner.states.contains_key(&raw) {
+            if !inner.states.contains_key(&raw) || inner.retired.len() >= inner.retired.capacity() {
                 return;
             }
             let ordered_epoch = inner
@@ -304,8 +505,18 @@ impl OverflowStates {
     /// Marks an unfinalized overflow transaction aborted on premature `Txn::drop`, then
     /// epoch-retires it so concurrent readers resolve `Writer::Aborted` cleanly.
     fn abort_and_retire(&self, raw: u64) {
-        self.set_status(raw, STATUS_ABORTED);
-        self.retire_and_reclaim(raw);
+        if self.set_status(raw, STATUS_ABORTED).is_ok() {
+            self.retire_and_reclaim(raw);
+        }
+    }
+
+    /// Forgets `raw` at once: no row ever named it, so no reader can be resolving it.
+    fn forget_unnamed(&self, raw: u64) {
+        let mut inner = self.inner.lock();
+        if inner.states.remove(&raw).is_some() {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            let _ = inner.contract(&self.budget);
+        }
     }
 
     /// Removes retired entries whose retirement epoch is strictly below `min_active_epoch`.
@@ -314,6 +525,11 @@ impl OverflowStates {
             return;
         }
         let mut inner = self.inner.lock();
+        let _ = self.drain(&mut inner, min_active_epoch);
+    }
+
+    /// Drains retired entries `min_active_epoch` has passed, then contracts what they held.
+    fn drain(&self, inner: &mut OverflowInner, min_active_epoch: u64) -> Result<()> {
         let mut drained = 0usize;
         let mut removed = 0usize;
         while let Some(&(retire_epoch, raw)) = inner.retired.front() {
@@ -332,6 +548,10 @@ impl OverflowStates {
         if removed > 0 {
             self.count.fetch_sub(removed, Ordering::AcqRel);
         }
+        if drained > 0 {
+            inner.contract(&self.budget)?;
+        }
+        Ok(())
     }
 }
 
@@ -4322,11 +4542,14 @@ impl Drop for Txn {
             if let Some(overflow) = self.overflow.take() {
                 // A row this transaction wrote still names `raw` until collection stamps it, so
                 // the id stays resolvable (as `Writer::Aborted`) rather than retired, as
-                // `Versioned::commit` keeps it when stamping is cut short.
-                if self.changed.is_empty() {
+                // `Versioned::commit` keeps it when stamping is cut short. One that never wrote
+                // was never named by a row, so no reader can be resolving it.
+                if self.changed.is_empty() && self.mutation_seq == 0 {
+                    overflow.forget_unnamed(raw);
+                } else if self.changed.is_empty() {
                     overflow.abort_and_retire(raw);
                 } else {
-                    overflow.set_status(raw, STATUS_ABORTED);
+                    let _ = overflow.set_status(raw, STATUS_ABORTED);
                 }
             } else if let Some(ref statuses) = self.statuses {
                 let _ = statuses.abort(raw);
@@ -4830,9 +5053,15 @@ impl Clock {
                             tx_end = 0;
                         }
                         let overflow = Arc::clone(self.overflow.get_or_init(|| {
-                            Arc::new(OverflowStates::new(Arc::clone(&self.op_workers)))
+                            Arc::new(OverflowStates::new(
+                                Arc::clone(&self.op_workers),
+                                Arc::clone(self.budget.credit_budget()),
+                            ))
                         }));
-                        overflow.insert_open(n);
+                        if let Err(e) = overflow.insert_open(n) {
+                            self.snap_workers.release_txn_slot(snap_slot);
+                            return Err(e);
+                        }
                         Some(overflow)
                     }
                     Err(e) => {
@@ -4983,9 +5212,15 @@ impl Clock {
                             tx_end = 0;
                         }
                         let overflow = Arc::clone(self.overflow.get_or_init(|| {
-                            Arc::new(OverflowStates::new(Arc::clone(&self.op_workers)))
+                            Arc::new(OverflowStates::new(
+                                Arc::clone(&self.op_workers),
+                                Arc::clone(self.budget.credit_budget()),
+                            ))
                         }));
-                        overflow.insert_open(n);
+                        if let Err(e) = overflow.insert_open(n) {
+                            self.snap_workers.release_txn_slot(snap_slot);
+                            return Err(e);
+                        }
                         Some(overflow)
                     }
                     Err(e) => {
@@ -5557,7 +5792,7 @@ impl Clock {
     ) -> Result<()> {
         let raw = txn_id ^ TX;
         if let Some(overflow) = overflow {
-            overflow.set_status(raw, ts);
+            overflow.set_status(raw, ts)?;
         } else {
             self.statuses.commit_pending(raw, ts)?;
         }
@@ -5613,7 +5848,7 @@ impl Clock {
         }
         let raw = txn.id ^ TX;
         if let Some(ref overflow) = txn.overflow {
-            overflow.set_status(raw, STATUS_ABORTED);
+            overflow.set_status(raw, STATUS_ABORTED)?;
         } else {
             self.statuses.abort(raw)?;
         }

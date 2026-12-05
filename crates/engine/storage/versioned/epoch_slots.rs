@@ -164,6 +164,10 @@ const TREE_RECLAIMED: u8 = 5;
 const SLAB_FREE_BIT: u64 = 1u64 << 63;
 /// Transient exclusive claim tag held for two atomic ops while checking `min_claimable_slab`.
 const SLAB_CLAIMING: u64 = u64::MAX.saturating_sub(1);
+/// Spins a waiter on a [`SLAB_CLAIMING`] slab takes before yielding its core to a preempted
+/// claimer: the `1 << SPIN_LIMIT` (`SPIN_LIMIT = 6`) ceiling of crossbeam-utils' `Backoff`.
+#[cfg(not(shuttle))]
+const CLAIMING_SPIN_LIMIT: u32 = 1 << 6;
 const SLAB_RECYCLING: u64 = u64::MAX;
 
 /// Low bit of `WorkerSlot::lease_state`: `1` while leased, `0` while free.
@@ -2170,7 +2174,8 @@ impl TxnStatusTable {
     /// `txn_id` on [`LimboError::Busy`] never has its slot taken by a later generation.
     ///
     /// Returns [`LimboError::Busy`] when the target ring slab is still occupied by an unreclaimed
-    /// older slab or awaits another generation, [`LimboError::Conflict`] if `txn_id` was already
+    /// older slab, awaits another generation or holds a generation
+    /// [`TxnStatusTable::begin_advancing_or_skip`] poisoned, [`LimboError::Conflict`] if `txn_id` was already
     /// begun, or [`LimboError::IntegerOverflow`] if `txn_id` maps past the representable slab range.
     pub fn begin(&self, txn_id: u64) -> Result<()> {
         self.begin_inner(txn_id, false, false)
@@ -2200,6 +2205,8 @@ impl TxnStatusTable {
         let entries = slab.ensure_entries(self.slab_len)?;
 
         let mut poisoned_retry = false;
+        #[cfg(not(shuttle))]
+        let mut claiming_spins = 0u32;
         loop {
             // After poisoning, this load is the second half of the Dekker handshake with a
             // claimer's `SeqCst` CAS then `min_claimable_slab` load, so it must be `SeqCst` too.
@@ -2212,54 +2219,46 @@ impl TxnStatusTable {
                 #[cfg(shuttle)]
                 shuttle::thread::yield_now();
                 #[cfg(not(shuttle))]
-                std::hint::spin_loop();
+                {
+                    if claiming_spins < CLAIMING_SPIN_LIMIT {
+                        claiming_spins = claiming_spins.saturating_add(1);
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
                 continue;
             }
             let awaited = cur & !SLAB_FREE_BIT;
             let claimable = awaited == slab_id || (allow_skip && awaited < slab_id);
             if cur >= SLAB_FREE_BIT && cur != SLAB_RECYCLING && claimable {
-                if allow_skip {
-                    if slab_id < slab.min_claimable_slab.load(Ordering::Acquire) {
-                        return Err(LimboError::Busy);
-                    }
-                    match slab.slab_id.compare_exchange(
-                        cur,
-                        SLAB_CLAIMING,
-                        Ordering::SeqCst,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            if slab_id < slab.min_claimable_slab.load(Ordering::SeqCst) {
-                                slab.slab_id.store(cur, Ordering::Release);
-                                return Err(LimboError::Busy);
-                            }
-                            slab.slab_id.store(slab_id, Ordering::SeqCst);
-                            self.occupied_slabs.fetch_add(1, Ordering::AcqRel);
-                        }
-                        Err(observed) if observed == slab_id => {}
-                        Err(observed) if observed == SLAB_CLAIMING => continue,
-                        Err(_) => {
-                            if poison_on_busy && !poisoned_retry {
-                                slab.min_claimable_slab
-                                    .fetch_max(slab_id.saturating_add(1), Ordering::SeqCst);
-                                poisoned_retry = true;
-                                continue;
-                            }
+                if slab_id < slab.min_claimable_slab.load(Ordering::Acquire) {
+                    return Err(LimboError::Busy);
+                }
+                match slab.slab_id.compare_exchange(
+                    cur,
+                    SLAB_CLAIMING,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if slab_id < slab.min_claimable_slab.load(Ordering::SeqCst) {
+                            slab.slab_id.store(cur, Ordering::Release);
                             return Err(LimboError::Busy);
                         }
+                        slab.slab_id.store(slab_id, Ordering::SeqCst);
+                        self.occupied_slabs.fetch_add(1, Ordering::AcqRel);
                     }
-                } else {
-                    match slab.slab_id.compare_exchange(
-                        cur,
-                        slab_id,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            self.occupied_slabs.fetch_add(1, Ordering::AcqRel);
+                    Err(observed) if observed == slab_id => {}
+                    Err(observed) if observed == SLAB_CLAIMING => continue,
+                    Err(_) => {
+                        if poison_on_busy && !poisoned_retry {
+                            slab.min_claimable_slab
+                                .fetch_max(slab_id.saturating_add(1), Ordering::SeqCst);
+                            poisoned_retry = true;
+                            continue;
                         }
-                        Err(observed) if observed == slab_id => {}
-                        Err(_) => return Err(LimboError::Busy),
+                        return Err(LimboError::Busy);
                     }
                 }
             } else if cur != slab_id {
