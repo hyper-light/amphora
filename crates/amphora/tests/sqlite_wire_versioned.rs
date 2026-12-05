@@ -699,11 +699,12 @@ fn pipelined_writes_from_tcp_and_uds_clients_keep_every_acknowledged_row_across_
     );
 }
 
-/// V2 P1 #3 (protocol 4, T-T1.3.1): 64 prepared reads over the local socket, each sent with a
-/// 256-byte text parameter and answered with a 256-byte text row, sent in one pipeline: together
-/// more than an `AF_UNIX` socket buffers either way (8 KiB on macOS), so a client that writes every
-/// request before reading any answer waits on a server that waits on it. Expect all 64 answers,
-/// each with exactly its key's row; the 120 s receive only guards the test against that hang.
+/// V2 P1 #3 (protocol 4, T-T1.3.1): 256 prepared reads over the local socket, each sent with a
+/// 256-byte text parameter and answered with a 256-byte text row, sent in one pipeline: about
+/// 70 KiB each way, several times what an `AF_UNIX` socket buffers either way (8 KiB on macOS), so
+/// a client that writes every request before reading any answer waits on a server that waits on
+/// it. Expect all 256 answers in order, each with exactly its key's row; the 60 s receive only
+/// guards the test against that hang.
 #[test]
 fn a_local_pipeline_larger_than_the_socket_buffers_is_answered_whole() {
     let dir = tempfile::tempdir().unwrap();
@@ -734,10 +735,10 @@ fn a_local_pipeline_larger_than_the_socket_buffers_is_answered_whole() {
                 amphora::daemon::LocalOwnerClient::connect(&socket, Duration::from_secs(30))?;
             let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
             let (select, _) = pipe.prepare("SELECT v FROM wide WHERE id = ?1 AND v = ?2")?;
-            let requests: Vec<SqlRequest> = (1..=64)
-                .map(|id| SqlRequest::ExecRead {
+            let requests: Vec<SqlRequest> = (0..256)
+                .map(|i| SqlRequest::ExecRead {
                     id: select,
-                    params: vec![Value::Integer(id), Value::Text(pad(id))],
+                    params: vec![Value::Integer(i % 64 + 1), Value::Text(pad(i % 64 + 1))],
                 })
                 .collect();
             pipe.pipeline(&requests)
@@ -745,15 +746,16 @@ fn a_local_pipeline_larger_than_the_socket_buffers_is_answered_whole() {
         let _ = sent.send(run());
     });
     let answers = answered
-        .recv_timeout(Duration::from_secs(120))
+        .recv_timeout(Duration::from_secs(60))
         .expect("the pipeline was never answered")
         .unwrap();
-    assert_eq!(answers.len(), 64);
-    for (id, answer) in (1..=64).zip(answers) {
+    assert_eq!(answers.len(), 256);
+    for (i, answer) in (0..256).zip(answers) {
+        let id = i % 64 + 1;
         assert_eq!(
             table_of(answer).rows,
             [[Value::Text(pad(id))]],
-            "answer {id} is its key's row"
+            "answer {i} is key {id}'s row"
         );
     }
 }
