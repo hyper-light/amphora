@@ -47,6 +47,7 @@ pub mod identity;
 #[cfg(feature = "server")]
 pub mod lifecycle;
 pub mod memory;
+pub mod meta;
 pub mod meter;
 #[cfg(feature = "server")]
 pub mod metrics_http;

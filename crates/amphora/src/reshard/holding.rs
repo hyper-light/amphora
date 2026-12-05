@@ -8,6 +8,7 @@
 //! grow, so one number, the last operation that ended here, tells a stale action from a live one.
 
 use super::{OpId, Pos, Refused, Seq, Span};
+use crate::meta::{RangeDescriptor, RouteRefusal};
 
 /// Why a group doesn't answer a position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +113,39 @@ impl Holding {
         } else {
             Err(Away::Elsewhere)
         }
+    }
+
+    /// Whether a request for `pos`, routed by `seen` (the descriptor a gateway cached for it), is
+    /// taken here (docs/design/DISTRIBUTED.md, item 14.2). A position fenced or still being taken
+    /// in is held for the cutover. One this group doesn't hold, or a descriptor whose span is none
+    /// of this holding's views of itself, is a stale route: the span held, the span left once the
+    /// fenced part goes, or the span held joined with the one taken in. Each view is the
+    /// directory's at some moment of a cutover, and in each this group alone answers `pos`.
+    pub fn admit(&self, pos: Pos, seen: &RangeDescriptor) -> Result<(), RouteRefusal> {
+        let holding = RouteRefusal::RangeHolding {
+            range_id: seen.range_id,
+        };
+        if self.incoming.is_some_and(|i| i.span.contains(pos)) {
+            return Err(holding);
+        }
+        match self.answers(pos) {
+            Err(Away::Fenced(_)) => return Err(holding),
+            Err(Away::Elsewhere) => {}
+            Ok(()) => {
+                let owned = self.owned;
+                let left = self
+                    .fenced
+                    .and_then(|f| owned?.without(&f.span).ok().flatten());
+                let joined = self.incoming.and_then(|i| owned?.join(&i.span));
+                if [owned, left, joined].contains(&Some(seen.span)) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(RouteRefusal::StaleRange {
+            expected: self.ended.0,
+            got: seen.epoch.version,
+        })
     }
 
     /// Whether a row at `pos` is no longer this group's: neither held nor being taken in. Only
