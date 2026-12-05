@@ -4865,7 +4865,7 @@ pub fn halt(
     // If pending_fail_error is set, we were in the middle of committing partial changes
     // for FAIL mode and need to continue the commit, then return the stored error.
     if let Some(pending_error) = state.pending_fail_error.take() {
-        match program.commit_txn(pager.clone(), state, mv_store.as_ref(), false)? {
+        match program.commit_txn(pager.clone(), state, mv_store.as_ref(), false, false)? {
             IOResult::Done(_) => {
                 index_method_on_transaction_committed_all(state, &program.connection);
                 return Err(pending_error.into());
@@ -4979,8 +4979,8 @@ pub fn halt(
             return_if_io!(state, index_method_stage_statement_all(state));
             state.end_statement(&program.connection, pager, EndStatement::ReleaseSavepoint)?;
 
-            // Commit the transaction with partial changes
-            match program.commit_txn(pager.clone(), state, mv_store.as_ref(), false)? {
+            // Commit the transaction with partial changes, durable before the error returns.
+            match program.commit_txn(pager.clone(), state, mv_store.as_ref(), false, false)? {
                 IOResult::Done(_) => {
                     index_method_on_transaction_committed_all(state, &program.connection);
                     return Err(error.into());
@@ -5070,7 +5070,14 @@ pub fn halt(
             // `sqlite_sequence` is already in sync, so the commit does
             // not invoke a sequence flush — keeping op_halt within the
             // vdbe async contract.
-            let result = program.commit_txn(pager.clone(), state, mv_store.as_ref(), false);
+            let async_durable = state.async_commit_durability;
+            let result = program.commit_txn(
+                pager.clone(),
+                state,
+                mv_store.as_ref(),
+                false,
+                async_durable,
+            );
             let result = state.done_or_suspend(result);
             // Apply deferred CDC state and reset CDC txn ID after successful commit
             if matches!(result, Ok(InsnFunctionStepResult::Done)) {
@@ -6498,7 +6505,14 @@ pub fn op_auto_commit(
     // (CommittingAttached), MVCC commits (CommittingMvcc), and attached
     // MVCC commits (CommittingAttachedMvcc) that yielded on IO and need re-entry.
     if !matches!(state.commit_state, CommitState::Ready) {
-        let res = program.commit_txn(pager.clone(), state, mv_store.as_ref(), *rollback);
+        let async_durable = state.async_commit_durability;
+        let res = program.commit_txn(
+            pager.clone(),
+            state,
+            mv_store.as_ref(),
+            *rollback,
+            async_durable,
+        );
         let res = state.done_or_suspend(res);
         // Only clear after a final, successful non-rollback COMMIT.
         if fk_on
@@ -6648,7 +6662,14 @@ pub fn op_auto_commit(
     // an IO yield would then fail `valid_transition` with a torn-down
     // transaction.
 
-    let res = match program.commit_txn(pager.clone(), state, mv_store.as_ref(), *rollback)? {
+    let async_durable = state.async_commit_durability;
+    let res = match program.commit_txn(
+        pager.clone(),
+        state,
+        mv_store.as_ref(),
+        *rollback,
+        async_durable,
+    )? {
         IOResult::Done(_) => InsnFunctionStepResult::Done,
         IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
     };

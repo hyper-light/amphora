@@ -1136,8 +1136,9 @@ pub struct ProgramState {
     pub(crate) jit_loops: HashMap<usize, copy_patch::vdbe_loop::VdbeJitLoopState>,
     /// Active streaming copy-and-patch JIT scan state (cleared on completion, bailout, or reset).
     pub(crate) jit_active: Option<Box<copy_patch::vdbe_loop::ActiveVdbeJitScan>>,
-    /// True during a `step_with_waker` invocation so `Program::commit_txn` yields durability
-    /// back to `Statement` (`StepResult::IO` -> `StepResult::Done`) instead of blocking.
+    /// True during a `step_with_waker` invocation, so a commit the step ends with `Done` may
+    /// yield its durability back to `Statement` (`StepResult::IO` -> `StepResult::Done`) instead
+    /// of blocking (the `async_durable` [`Program::commit_txn`] is passed).
     pub(crate) async_commit_durability: bool,
     /// Committed versioned transaction awaiting built-in group-commit `F_FULLFSYNC` before
     /// `Statement` may acknowledge `StepResult::Done`.
@@ -3783,12 +3784,17 @@ impl Program {
         }
     }
 
+    /// Commits (or rolls back) the connection's transaction. With `async_durable`, a versioned
+    /// commit hands its durability wait to the `Statement` (`ProgramState::pending_durable`),
+    /// which waits for it before returning `StepResult::Done`: pass it only from a step that ends
+    /// with `Done`, never from one returning an error after it commits (`FAIL`).
     pub fn commit_txn(
         &self,
         pager: Arc<Pager>,
         program_state: &mut ProgramState,
         mv_store: Option<&Arc<MvStore>>,
         rollback: bool,
+        async_durable: bool,
     ) -> IOResultOr<()> {
         if !rollback {
             turso_assert!(
@@ -3873,7 +3879,7 @@ impl Program {
                 // database, MVCC commit finishes immediately and durability is handed off to
                 // `Statement` (`StepResult::IO` -> `StepResult::Done` post-`F_FULLFSYNC`).
                 let ended = if !rollback
-                    && program_state.async_commit_durability
+                    && async_durable
                     && !self.connection.has_non_main_pagers.load(Ordering::Acquire)
                 {
                     if let Some(main) = self.connection.versioned.as_ref() {
@@ -4694,6 +4700,7 @@ impl Program {
                                         pager.clone(),
                                         state,
                                         mv_store.as_ref(),
+                                        false,
                                         false,
                                     ) {
                                         Ok(IOResult::Done(_)) => {

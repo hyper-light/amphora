@@ -1561,3 +1561,193 @@ fn t_t1_3_1_returning_insert_is_durable_when_reset_drop_or_finish_returns() {
         );
     }
 }
+
+/// Copies the files of a live database's directory, as a power cut at this instant leaves them:
+/// only what was written survives.
+fn crash_copy(src: &std::path::Path, dst: &std::path::Path) {
+    let mut dirs = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((from, to)) = dirs.pop() {
+        std::fs::create_dir_all(&to).unwrap();
+        for entry in std::fs::read_dir(&from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                dirs.push((entry.path(), target));
+            } else if kind.is_file() {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+}
+
+fn int_pairs(conn: &Arc<amphora_engine::Connection>, sql: &str) -> Vec<(i64, i64)> {
+    conn.prepare(sql)
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|r| (r[0].as_int().unwrap(), r[1].as_int().unwrap()))
+        .collect()
+}
+
+/// One statement's run under `SyncMode::Full` and what a power cut right after it keeps.
+struct DurableRun {
+    committed: u64,
+    durable: u64,
+    records_before: u64,
+    records_after: u64,
+    live: Vec<(i64, i64)>,
+    after_cut: Vec<(i64, i64)>,
+}
+
+/// Runs `setup`, then `drive`s a statement on `sql`, then reads `check` live and from a copy of
+/// the files taken before anything closes.
+fn run_and_cut(
+    setup: &[&str],
+    sql: &str,
+    check: &str,
+    drive: impl FnOnce(&mut amphora_engine::Statement),
+) -> DurableRun {
+    let dir = tempfile::tempdir().unwrap();
+    let live_dir = dir.path().join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let db = open_dialect_db(&live_dir.join("t.db"), false);
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    for each in setup {
+        conn.execute(*each).unwrap();
+    }
+    let storage = conn.versioned_storage().unwrap();
+    storage.sync_through(storage.newest()).unwrap();
+    let records_before = storage.log_counters().records;
+    let mut stmt = conn.prepare(sql).unwrap();
+    drive(&mut stmt);
+    drop(stmt);
+    let (committed, durable) = (conn.last_versioned_commit_ts(), storage.durable_published());
+    let records_after = storage.log_counters().records;
+    let cut_dir = dir.path().join("cut");
+    crash_copy(&live_dir, &cut_dir);
+    let live = int_pairs(&conn, check);
+    let cut_db = open_dialect_db(&cut_dir.join("t.db"), false);
+    let cut_conn = cut_db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let after_cut = int_pairs(&cut_conn, check);
+    DurableRun {
+        committed,
+        durable,
+        records_before,
+        records_after,
+        live,
+        after_cut,
+    }
+}
+
+fn assert_durable_run(name: &str, run: &DurableRun, expected: &[(i64, i64)]) {
+    assert_eq!(run.live, expected, "{name}: non-vacuity: the live rows");
+    assert!(run.committed > 0, "{name}: nothing committed");
+    assert!(
+        run.durable >= run.committed,
+        "{name}: returned with commit {} not durable ({})",
+        run.committed,
+        run.durable
+    );
+    assert!(
+        run.records_after > run.records_before,
+        "{name}: no redo record flushed"
+    );
+    assert_eq!(run.after_cut, expected, "{name}: rows lost to a power cut");
+}
+
+/// A statement [`run_and_cut`] runs: its tables, its SQL, the query reading what it changed, and
+/// the rows that query returns live and after a power cut.
+struct DurableCase {
+    name: &'static str,
+    setup: &'static [&'static str],
+    sql: &'static str,
+    check: &'static str,
+    expected: &'static [(i64, i64)],
+}
+
+/// T-T1.3.1, AC-NS.2.1 (rev3-v3-agy `run_repro1_fail_undurable.sh`): under `SyncMode::Full`, a
+/// statement whose `FAIL` (`OR FAIL` conflict or a trigger's `RAISE(FAIL)`) commits the rows it
+/// changed before the failure, stepped with a waker. Expect: when the error returns, those rows
+/// are committed and durable, and a power cut right after keeps them.
+#[test]
+fn t_t1_3_1_fail_statements_stepped_with_a_waker_are_durable_when_the_error_returns() {
+    let cases = [
+        DurableCase {
+            name: "insert-or-fail",
+            setup: &[
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)",
+                "INSERT INTO items VALUES (2, 99)",
+            ],
+            sql: "INSERT OR FAIL INTO items VALUES (1, 10), (2, 20)",
+            check: "SELECT id, qty FROM items ORDER BY id",
+            expected: &[(1, 10), (2, 99)],
+        },
+        DurableCase {
+            name: "update-or-fail",
+            setup: &[
+                "CREATE TABLE u(id INTEGER PRIMARY KEY, k INTEGER UNIQUE)",
+                "INSERT INTO u VALUES (1, 10), (2, 20)",
+            ],
+            sql: "UPDATE OR FAIL u SET k = 15",
+            check: "SELECT id, k FROM u ORDER BY id",
+            expected: &[(1, 15), (2, 20)],
+        },
+        DurableCase {
+            name: "trigger-raise-fail",
+            setup: &[
+                "CREATE TABLE t1(id INTEGER PRIMARY KEY, v INTEGER)",
+                "CREATE TRIGGER tr BEFORE INSERT ON t1 WHEN NEW.id = 2 \
+                     BEGIN SELECT RAISE(FAIL, 'boom'); END",
+            ],
+            sql: "INSERT INTO t1 VALUES (1, 10), (2, 20)",
+            check: "SELECT id, v FROM t1 ORDER BY id",
+            expected: &[(1, 10)],
+        },
+        DurableCase {
+            name: "insert-or-fail-returning",
+            setup: &[
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)",
+                "INSERT INTO items VALUES (2, 99)",
+            ],
+            sql: "INSERT OR FAIL INTO items VALUES (1, 10), (2, 20) RETURNING id",
+            check: "SELECT id, qty FROM items ORDER BY id",
+            expected: &[(1, 10), (2, 99)],
+        },
+    ];
+    for DurableCase {
+        name,
+        setup,
+        sql,
+        check,
+        expected,
+    } in cases
+    {
+        let run = run_and_cut(setup, sql, check, |stmt| {
+            let sig = Arc::new(SignalWaker::default());
+            let waker = Waker::from(Arc::clone(&sig));
+            let err = loop {
+                sig.reset();
+                match stmt.step_with_waker(&waker) {
+                    Ok(StepResult::IO) => {
+                        // Hang guard only: the flusher wakes the waker once durable.
+                        assert!(sig.wait(Duration::from_secs(30)), "{name}: never woken");
+                    }
+                    Ok(StepResult::Row) => {}
+                    Ok(other) => panic!("{name}: expected the FAIL error, got {other:?}"),
+                    Err(err) => break err,
+                }
+            };
+            assert!(
+                matches!(err, LimboError::Constraint(_) | LimboError::Raise(..)),
+                "{name}: {err:?}"
+            );
+        });
+        assert_durable_run(name, &run, expected);
+    }
+}

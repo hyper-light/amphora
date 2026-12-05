@@ -1429,6 +1429,27 @@ impl Statement {
                 .step(&mut self.state, &self.pager, self.query_mode, waker);
         }
 
+        // Amphora (T-T1.3.1): a step that committed and then failed has no `Done` to wait behind,
+        // so its commit is made durable before the error returns.
+        if res.is_err() {
+            if let Some((switch, commit_ts)) = self.state.pending_durable.take() {
+                match switch.db().wait_durable(commit_ts) {
+                    Ok(()) => switch.clear_owed_through(commit_ts),
+                    Err(durable_err) => {
+                        if let Err(step_err) = &res {
+                            tracing::error!(
+                                target: "amphora.versioned",
+                                event = "failed_step_commit_not_durable",
+                                %step_err,
+                                "a step that committed before failing could not make its commit durable"
+                            );
+                        }
+                        res = Err(Box::new(durable_err));
+                    }
+                }
+            }
+        }
+
         // Aggregate metrics when statement completes
         if matches!(res, Ok(StepResult::Done)) {
             if let Some((switch, commit_ts)) = self.state.pending_durable.take() {
