@@ -7710,17 +7710,21 @@ impl VTree {
                 } else {
                     let need = head_bytes.saturating_sub(pruned_bytes);
                     let cb = clock.budget.credit_budget();
-                    if let Some(lease) = txn.credit_lease.as_mut() {
-                        if before.is_none() || lease.available() >= need {
-                            lease.reserve("a row's version", need)?;
-                        } else {
-                            cb.take("a row's version", need)?;
+                    let reserved = match txn.credit_lease.as_mut() {
+                        Some(lease) if before.is_none() || lease.available() >= need => {
+                            lease.reserve("a row's version", need)
                         }
-                    } else {
-                        cb.take("a row's version", need)?;
+                        _ => cb.take("a row's version", need),
+                    };
+                    if let Err(e) = reserved {
+                        // The pruned heads' credit is the transaction's from the prune on; with
+                        // the rest refused, none of it is held for the head never made.
+                        if pruned_bytes > 0 {
+                            txn.release_credit(pruned_bytes);
+                        }
+                        return Err(e);
                     }
                 }
-                txn.head_bytes_charged = txn.head_bytes_charged.saturating_add(head_bytes);
                 let noted_key = match txn.prepare_changed_push(key) {
                     Ok(k) => k,
                     Err(e) => {
@@ -7758,6 +7762,7 @@ impl VTree {
                         removed: cell.is_some_and(|c| c.flags.removed),
                     },
                 );
+                txn.head_bytes_charged = txn.head_bytes_charged.saturating_add(head_bytes);
                 shard.len.store(heads.len(), Ordering::Release);
                 self.mark_has_heads();
                 shard.open_writers.fetch_add(1, Ordering::Release);
@@ -12573,6 +12578,73 @@ mod tests {
 
     fn db() -> Versioned {
         Versioned::new(20_000, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap()
+    }
+
+    /// AC-NS.2.1, CLAUDE.md §2 (from rev2-v2-agy `take-inline-prune-budget-leak`): a head shard
+    /// full of ripe committed heads, a budget nearly spent, and a put of a large new key into that
+    /// shard: its inline prune frees the ripe heads' credit, then the rest of the new head's
+    /// credit is refused. Expect: the put refused with `MemoryBudget`, and once every
+    /// transaction has ended and versions are collected, the budget holds what it held at the
+    /// start (no credit kept for the head never made).
+    #[test]
+    fn a_refused_put_after_an_inline_prune_keeps_no_credit() {
+        let v = Versioned::new(64, 2, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Snapshot)
+            .with_budget(16 * 1024);
+        let tree0 = v.tree(0).unwrap();
+        let tree1 = v.tree(1).unwrap();
+        let mut d = Descender::new();
+        let baseline = v.budget_held();
+        let warm = {
+            let mut t = v
+                .clock
+                .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                .unwrap();
+            tree1
+                .put(&v.pool, &mut d, &v.clock, &mut t, &[b'w'; 800], b"v")
+                .unwrap();
+            v.abort_returning_scratch(t, &mut d).unwrap().unwrap()
+        };
+        for last in 0u8..3 {
+            let mut t = v.clock.begin().unwrap();
+            tree0
+                .put(&v.pool, &mut d, &v.clock, &mut t, &[0, last], b"v")
+                .unwrap();
+            v.commit(t, &mut d).unwrap();
+        }
+        let shards = 4096;
+        let bucket = shard_of_len(&[0, 0], shards);
+        let mut big = vec![b'X'; 800];
+        let nonce = (0u64..1_000_000)
+            .find(|n| {
+                big[..8].copy_from_slice(&n.to_be_bytes());
+                shard_of_len(&big, shards) == bucket
+            })
+            .expect("an 800-byte key in the ripe heads' shard");
+        big[..8].copy_from_slice(&nonce.to_be_bytes());
+        let mut filler = v.clock.begin().unwrap();
+        for f in 0..500u64 {
+            let mut fk = vec![b'f'; 64];
+            fk[..8].copy_from_slice(&f.to_be_bytes());
+            if tree1
+                .put(&v.pool, &mut d, &v.clock, &mut filler, &fk, b"v")
+                .is_err()
+            {
+                break;
+            }
+        }
+        let mut probe = v.clock.begin_with_scratch(warm).unwrap();
+        let refused = tree0.put(&v.pool, &mut d, &v.clock, &mut probe, &big, b"v");
+        assert!(
+            matches!(refused, Err(LimboError::MemoryBudget(_))),
+            "{refused:?}"
+        );
+        v.abort(probe, &mut d).unwrap();
+        v.abort(filler, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        assert_eq!(v.versioned_rows(), 0);
+        assert_eq!(v.budget_held(), baseline, "credit kept after every transaction ended");
     }
 
     /// S1.5.4 (v1-gemini P1 #5b): buffer a header with OID 100, take a savepoint, buffer one with
