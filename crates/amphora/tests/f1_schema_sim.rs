@@ -815,8 +815,7 @@ fn s14_6_2_ten_thousand_chaos_cycles_keep_index_and_table_equivalent() {
 }
 
 /// Clock-uncertainty boundary: uncertainty from zero up to a whole lease term, over seeds, never
-/// lets three versions be in use; and a slow gateway beside a fast coordinator, the adversarial
-/// pair, stays inside the fence at every tick.
+/// lets three versions be in use.
 #[test]
 fn clock_uncertainty_up_to_a_lease_term_never_breaks_the_two_version_fence() {
     let mut runs = 0;
@@ -828,7 +827,13 @@ fn clock_uncertainty_up_to_a_lease_term_never_breaks_the_two_version_fence() {
         }
     }
     assert_eq!(runs, 12);
+}
 
+/// The adversarial pair at a whole lease term of uncertainty: a gateway whose clock reads as
+/// slow as its interval allows, partitioned on the first version, beside a coordinator reading
+/// as fast as its own allows. The coordinator waits the stale lease out at every step.
+#[test]
+fn a_slow_partitioned_gateway_beside_a_fast_coordinator_stays_inside_the_fence() {
     let u = TERM;
     let half = i64::try_from(u / 2).unwrap();
     let mut sim = Sim::new(0xB0B, 2, 1, 0);
@@ -841,9 +846,9 @@ fn clock_uncertainty_up_to_a_lease_term_never_breaks_the_two_version_fence() {
         .add(TABLE, ELEMENT, SchemaElementKind::Index)
         .unwrap();
     sim.run_job(0, 4_000);
+    sim.assert_clean("slow gateway, fast coordinator");
     assert_eq!(sim.stats.publics, 1);
     assert!(sim.stats.waits > 0);
-    sim.assert_clean("slow gateway, fast coordinator");
 }
 
 /// A disrupted coordinator clock never advances: the wait can't be proven over.
