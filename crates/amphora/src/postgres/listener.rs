@@ -872,9 +872,18 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 }
                 input.drain(..start.min(input.len()));
                 start = 0;
+                // While the connection opens, a read takes what PostgreSQL's one read of a startup
+                // packet takes (`PQ_RECV_BUFFER_SIZE`), so bytes a client sent together with an
+                // encryption request are read with it and refused FATAL 08P01 whatever the answer
+                // (`ProcessStartupPacket`, src/backend/tcop/backend_startup.c).
+                let wanted = if session.startup().is_none() {
+                    total.max(PQ_RECV_BUFFER_SIZE)
+                } else {
+                    total
+                };
                 // The frame waited for is charged before it is held; a charge already that size
                 // (the next message's header, query after query) is kept rather than taken again.
-                let charge = u64::try_from(total).unwrap_or(u64::MAX);
+                let charge = u64::try_from(wanted).unwrap_or(u64::MAX);
                 if policy.charge_frames && held.as_ref().is_none_or(|c| c.bytes() != charge) {
                     drop(held.take());
                     match budget.take(Use::Sessions, charge) {
@@ -892,7 +901,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                         }
                     }
                 }
-                let window = read_window(total, input.capacity());
+                let window = read_window(wanted, input.capacity());
                 match race_auth_deadline(conn.fill(&mut input, total, window), &mut auth_timer)
                     .await
                 {
@@ -939,6 +948,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                                 return Ended::Unwritable(unwritable);
                             }
                             let _ = plain.write_all(&out).await;
+                            let _ = plain.shutdown(hyper_rt::tcp::Shutdown::Write);
                             return Ended::Logged(error);
                         }
                         Err(error) => return Ended::Socket(error),
@@ -1006,15 +1016,22 @@ const PQ_RECV_BUFFER_SIZE: usize = 8192;
 
 /// Whether the client sent bytes along with its `SSLRequest`: read ahead into `input`, or already
 /// waiting in the socket. A client sends nothing more until it reads the request's answer, so a
-/// byte there now came with the request. They are taken as PostgreSQL's one read takes them, so
-/// the refusal's close is not a reset (RFC 1122 4.2.2.13) that a client may answer by dropping
-/// the refusal unread.
+/// byte there now came with the request. Those waiting are taken, up to what PostgreSQL's one read
+/// takes (`PQ_RECV_BUFFER_SIZE`), so the refusal's close is not a reset (RFC 1122 4.2.2.13) that a
+/// client may answer by dropping the refusal unread.
 fn sent_with_ssl_request(plain: &TcpStream, input: &[u8]) -> Result<bool, hyper_rt::RtError> {
-    if !input.is_empty() {
-        return Ok(true);
-    }
     let mut sent = [0u8; PQ_RECV_BUFFER_SIZE];
-    Ok(matches!(plain.try_read(&mut sent)?, Some(read) if read > 0))
+    let mut taken = 0usize;
+    while taken < PQ_RECV_BUFFER_SIZE {
+        let room = sent
+            .get_mut(..PQ_RECV_BUFFER_SIZE.saturating_sub(taken))
+            .unwrap_or_default();
+        match plain.try_read(room)? {
+            Some(read) if read > 0 => taken = taken.saturating_add(read),
+            _ => break,
+        }
+    }
+    Ok(!input.is_empty() || taken > 0)
 }
 
 /// Waits until the off-thread commit that returned [`Next::WaitCommit`] finishes. Never arms

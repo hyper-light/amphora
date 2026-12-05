@@ -1289,6 +1289,99 @@ fn pg_plaintext_pipelined_after_ssl_request_is_refused_08p01() {
     daemon.shutdown().unwrap();
 }
 
+/// What a daemon at `pg_addr` answers an encryption request (`code`: 80877103 `SSLRequest`, 80877104
+/// `GSSENCRequest`) sent together with a StartupMessage and a Query: every byte it wrote, and how
+/// the connection ended.
+fn answer_to_pipelined_negotiation(
+    pg_addr: SocketAddr,
+    code: u32,
+) -> (Vec<u8>, Result<(), std::io::ErrorKind>) {
+    let mut tcp = StdTcpStream::connect_timeout(&pg_addr, Duration::from_secs(5)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut sent = 8u32.to_be_bytes().to_vec();
+    sent.extend_from_slice(&code.to_be_bytes());
+    sent.extend_from_slice(&pg_startup_packet(PG_USER));
+    let query = b"SELECT 1\0";
+    sent.push(b'Q');
+    sent.extend_from_slice(&u32::try_from(4 + query.len()).unwrap().to_be_bytes());
+    sent.extend_from_slice(query);
+    tcp.write_all(&sent).unwrap();
+    let mut answered = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let ended = loop {
+        match tcp.read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(n) => answered.extend_from_slice(&chunk[..n]),
+            Err(error) => break Err(error.kind()),
+        }
+    };
+    (answered, ended)
+}
+
+/// The answer of [`answer_to_pipelined_negotiation`] is PostgreSQL 19's refusal alone: one FATAL
+/// 08P01 ErrorResponse (never `N`, `S` or `G`, nothing of the StartupMessage or the Query), then a
+/// close, not a reset.
+fn assert_refused_08p01(answered: &[u8], ended: Result<(), std::io::ErrorKind>) {
+    assert_eq!(answered.first(), Some(&b'E'), "answer: {answered:?}");
+    assert_eq!(ended, Ok(()), "the refusal ends in a close, not a reset");
+    let len = usize::try_from(u32::from_be_bytes(answered[1..5].try_into().unwrap())).unwrap();
+    assert_eq!(answered.len(), len + 1, "nothing follows the refusal");
+    let fields = pg_error_fields(&answered[5..]);
+    assert!(fields.contains(&(b'S', "FATAL".to_owned())), "{fields:?}");
+    assert!(fields.contains(&(b'C', "08P01".to_owned())), "{fields:?}");
+}
+
+/// Requirement citations: `AC-PG.1.4`, `T-PG.1.4`. PostgreSQL 19 `ProcessStartupPacket`
+/// (`src/backend/tcop/backend_startup.c`) refuses bytes that came with an encryption request
+/// FATAL 08P01 whatever it answers the request: `N` to an `SSLRequest` on a server without TLS
+/// too, and to every `GSSENCRequest` (no GSSAPI here). Do: on a daemon without TLS, send each
+/// request pipelined with a StartupMessage and `SELECT 1`. Expect: the refusal alone. Do: send
+/// the `SSLRequest` alone, wait for its `N`, then log in. Expect: a session.
+#[test]
+fn pg_plaintext_pipelined_after_ssl_or_gssenc_request_without_tls_is_refused_08p01() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(base_spec(dir.path())).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+    for code in [80_877_103u32, 80_877_104] {
+        let (answered, ended) = answer_to_pipelined_negotiation(pg_addr, code);
+        assert_refused_08p01(&answered, ended);
+    }
+
+    let mut waited = StdTcpStream::connect_timeout(&pg_addr, Duration::from_secs(5)).unwrap();
+    waited
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut request = 8u32.to_be_bytes().to_vec();
+    request.extend_from_slice(&80_877_103u32.to_be_bytes());
+    waited.write_all(&request).unwrap();
+    let mut answer = [0u8; 1];
+    waited.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, [b'N']);
+    drop(waited);
+    let mut plain = PgClient::connect_plain(pg_addr);
+    plain.log_in();
+    drop(plain);
+    daemon.shutdown().unwrap();
+}
+
+/// Requirement citations: `AC-PG.1.4`, `T-PG.1.4`. As
+/// [`pg_plaintext_pipelined_after_ssl_or_gssenc_request_without_tls_is_refused_08p01`], on a
+/// daemon with TLS: a `GSSENCRequest` is answered `N` there too, and bytes that came with it are
+/// refused FATAL 08P01.
+#[test]
+fn pg_plaintext_pipelined_after_gssenc_request_with_tls_is_refused_08p01() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new();
+    let (tls, _) = ca.issue(dir.path(), "server");
+    let mut spec = base_spec(dir.path());
+    spec.tls = Some(tls);
+    let daemon = Daemon::start(spec).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+    let (answered, ended) = answer_to_pipelined_negotiation(pg_addr, 80_877_104);
+    assert_refused_08p01(&answered, ended);
+    daemon.shutdown().unwrap();
+}
+
 // =============================================================================
 // S11.2.3 — Graceful Stop, Drain, /readyz 503, Leadership Transfer & Crash Drill
 // =============================================================================
