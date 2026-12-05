@@ -2522,6 +2522,15 @@ impl Schema {
                     table.propagate_domain_constraints(self)?;
                     let has_autoinc = table.has_autoincrement;
                     let tbl_name = table.name.clone();
+                    // ALTER TABLE ADD CONSTRAINT rewrites its table's row and reads it back: a
+                    // row for a table held at the same root is that table's new definition. A
+                    // row naming a held table at another root is still a conflict.
+                    if self
+                        .get_btree_table(&tbl_name)
+                        .is_some_and(|held| held.root_page == root_page)
+                    {
+                        self.tables.remove(&normalize_ident(&tbl_name));
+                    }
                     self.add_btree_table(Arc::new(table))?;
 
                     // Create the hidden sequence object owned by this
@@ -2792,6 +2801,20 @@ impl Schema {
             .expect("resolved FK vector was preallocated to child.foreign_keys.len()");
         }
         Ok(out)
+    }
+
+    /// Resolve `fk`, which ALTER TABLE ADD CONSTRAINT is about to add to `child`, as
+    /// `resolved_fks_for_child` will once it is added: its parent must exist and its parent key
+    /// must be the parent's rowid or a non-partial UNIQUE key.
+    pub fn resolve_fk_to_add(
+        &self,
+        fk: &Arc<ForeignKey>,
+        child: &Arc<BTreeTable>,
+    ) -> Result<ResolvedFkRef> {
+        let parent_tbl = self
+            .get_btree_table(&fk.parent_table)
+            .ok_or_else(|| LimboError::ParseError(format!("no such table: {}", fk.parent_table)))?;
+        self.resolve_fk(fk, child, &parent_tbl, /*require_unique=*/ true)
     }
 
     /// Resolve a single FK declared on `child` referencing `parent_tbl`.
@@ -5369,67 +5392,13 @@ pub fn create_table_with_layout(
                     defer_clause,
                 } = &c.constraint
                 {
-                    let child_columns: Box<[String]> = columns
-                        .iter()
-                        .map(|ic| normalize_ident(ic.col_name.as_str()))
-                        .try_collect()?;
-                    // derive parent columns: explicit or default to parent PK
-                    let parent_table = normalize_ident(clause.tbl_name.as_str());
-                    let parent_columns: Box<[String]> = clause
-                        .columns
-                        .iter()
-                        .map(|ic| normalize_ident(ic.col_name.as_str()))
-                        .try_collect()?;
-
-                    // Only check arity if parent columns were explicitly listed
-                    if !parent_columns.is_empty() && child_columns.len() != parent_columns.len() {
-                        crate::bail_parse_error!(
-                            "foreign key on \"{}\" has {} child column(s) but {} parent column(s)",
-                            tbl_name,
-                            child_columns.len(),
-                            parent_columns.len()
-                        );
-                    }
-                    // deferrable semantics
-                    let deferred = match defer_clause {
-                        Some(d) => {
-                            d.deferrable
-                                && matches!(
-                                    d.init_deferred,
-                                    Some(InitDeferredPred::InitiallyDeferred)
-                                )
-                        }
-                        None => false, // NOT DEFERRABLE INITIALLY IMMEDIATE by default
-                    };
-                    let fk = ForeignKey {
-                        parent_table,
-                        parent_columns,
-                        child_columns,
-                        on_delete: clause
-                            .args
-                            .iter()
-                            .find_map(|a| {
-                                if let ast::RefArg::OnDelete(x) = a {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(RefAct::NoAction),
-                        on_update: clause
-                            .args
-                            .iter()
-                            .find_map(|a| {
-                                if let ast::RefArg::OnUpdate(x) = a {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(RefAct::NoAction),
-                        deferred,
-                        decl_order: table_fk_order,
-                    };
+                    let fk = ForeignKey::from_table_constraint(
+                        tbl_name,
+                        columns,
+                        clause,
+                        defer_clause.as_ref(),
+                        table_fk_order,
+                    )?;
                     foreign_keys.try_push(Arc::new(fk))?;
                     table_fk_order += 1;
                 } else if let ast::TableConstraint::Check { expr, source } = &c.constraint {
@@ -5957,6 +5926,60 @@ fn fk_mismatch_err(child: &str, parent: &str) -> crate::LimboError {
 }
 
 impl ForeignKey {
+    /// The key a table-level `FOREIGN KEY (columns) REFERENCES ...` of `table_name` declares,
+    /// `decl_order`th among its table's keys: CREATE TABLE and ALTER TABLE ADD CONSTRAINT build
+    /// it alike. A clause without columns references the parent's PRIMARY KEY.
+    pub fn from_table_constraint(
+        table_name: &str,
+        columns: &[ast::IndexedColumn],
+        clause: &ast::ForeignKeyClause,
+        defer_clause: Option<&ast::DeferSubclause>,
+        decl_order: usize,
+    ) -> Result<Self> {
+        let child_columns: Box<[String]> = columns
+            .iter()
+            .map(|ic| normalize_ident(ic.col_name.as_str()))
+            .try_collect()?;
+        let parent_columns: Box<[String]> = clause
+            .columns
+            .iter()
+            .map(|ic| normalize_ident(ic.col_name.as_str()))
+            .try_collect()?;
+        if !parent_columns.is_empty() && child_columns.len() != parent_columns.len() {
+            crate::bail_parse_error!(
+                "foreign key on \"{}\" has {} child column(s) but {} parent column(s)",
+                table_name,
+                child_columns.len(),
+                parent_columns.len()
+            );
+        }
+        let action = |pick: fn(&ast::RefArg) -> Option<RefAct>| {
+            clause
+                .args
+                .iter()
+                .find_map(pick)
+                .unwrap_or(RefAct::NoAction)
+        };
+        Ok(Self {
+            parent_table: normalize_ident(clause.tbl_name.as_str()),
+            parent_columns,
+            child_columns,
+            on_delete: action(|arg| match arg {
+                ast::RefArg::OnDelete(act) => Some(*act),
+                _ => None,
+            }),
+            on_update: action(|arg| match arg {
+                ast::RefArg::OnUpdate(act) => Some(*act),
+                _ => None,
+            }),
+            // NOT DEFERRABLE INITIALLY IMMEDIATE unless the clause says otherwise.
+            deferred: defer_clause.is_some_and(|d| {
+                d.deferrable && matches!(d.init_deferred, Some(InitDeferredPred::InitiallyDeferred))
+            }),
+            decl_order,
+        })
+    }
+
     fn validate(&self) -> Result<()> {
         if self
             .parent_columns
