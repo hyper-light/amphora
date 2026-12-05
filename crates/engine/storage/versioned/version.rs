@@ -3234,11 +3234,6 @@ struct Committed {
 
 impl Txn {
     #[inline]
-    pub(super) fn redo_len(&self) -> usize {
-        self.redo.len()
-    }
-
-    #[inline]
     pub(super) fn has_buffered_writes(&self) -> bool {
         self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
     }

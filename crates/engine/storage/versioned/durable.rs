@@ -518,6 +518,11 @@ impl Journal {
     }
 }
 
+/// Stack scratch for one parallel commit's compressed redo: LZ4's worst-case output for the
+/// largest cell a page holds (`page::MAX_CELL`), so a point commit whose row fits a page
+/// compresses without a lock or the credit budget.
+const INLINE_LZ4_BYTES: usize = lz4_flex::block::get_maximum_output_size(super::page::MAX_CELL);
+
 /// Backing budget for off-lock `MAGIC_V2` LZ4 compression scratch buffers
 /// (`docs/design/engine.md §16.1`).
 enum ScratchBudget {
@@ -676,15 +681,21 @@ impl Lz4ScratchInner {
         self.release(buf_charged.saturating_add(table_credit));
     }
 
-    /// Lock-free, allocation-free stack-buffer LZ4 probe for small single-row redo payloads
-    /// (`raw.len() <= 256`): skips LZ4 below one hardware cache line (where zeroing LZ4's 8 KiB
-    /// hash table dominates) and emits bit-for-bit identical `FLAG_LZ4` / `FLAG_RAW` frames
-    /// without acquiring `self.cached` or touching the global credit budget. Borrows caller stack
-    /// scratch lazily so `< 128 B` payloads pay zero stack zero-fill and zero enum `memmove`.
-    fn prepare_frame_fast_inline<'b>(
+    /// The parallel commit path's frame for a redo of any size, in the `FLAG_LZ4` / `FLAG_RAW`
+    /// format [`Self::prepare_frame`] writes. LZ4 is skipped below one hardware cache line, where
+    /// zeroing its 8 KiB hash table dominates. A payload whose LZ4 worst case fits `stack`
+    /// compresses there without `self.cached`; a larger one compresses into budgeted heap scratch
+    /// that `heap` holds until the commit has appended it. Either way LZ4's hash table, which
+    /// `lz4_flex` allocates on every call, is charged to the budget while it lives, and a budget
+    /// without room for it gets `FLAG_RAW`. `stack` is filled lazily, so a payload below a cache
+    /// line pays no zero-fill.
+    fn prepare_frame_fast<'b, 'g: 'b>(
+        &'g self,
         raw: &[u8],
         op_count: u32,
-        buf_slot: &'b mut Option<[u8; 300]>,
+        local_budget: &Budget,
+        stack: &'b mut Option<[u8; INLINE_LZ4_BYTES]>,
+        heap: &'b mut Option<Lz4ScratchGuard<'g>>,
     ) -> Result<(PreparedFrame, FastRedoPayload<'b>)> {
         let min_lz4_bytes = core::mem::size_of::<super::version::CachePadded<u8>>();
         if raw.len() < min_lz4_bytes || op_count == 0 {
@@ -693,31 +704,43 @@ impl Lz4ScratchInner {
                 FastRedoPayload::Raw,
             ));
         }
-        // LZ4 worst-case bound for 256B input is `256 + 256/255 + 16 = 273 <= 300`.
-        let stack_buf = buf_slot.insert([0u8; 300]);
         let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
-        let Some(dst) = stack_buf.get_mut(..max_out) else {
-            return Ok((
+        if max_out > INLINE_LZ4_BYTES {
+            let (frame, compressed) = self.prepare_frame(raw, op_count, local_budget)?;
+            return Ok(match compressed {
+                Some(guard) => (frame, FastRedoPayload::Slice(heap.insert(guard).as_slice())),
+                None => (frame, FastRedoPayload::Raw),
+            });
+        }
+        let raw_frame = || -> Result<(PreparedFrame, FastRedoPayload<'b>)> {
+            Ok((
                 PreparedFrame::prepare_raw(raw, op_count)?,
                 FastRedoPayload::Raw,
-            ));
+            ))
         };
-        match lz4_flex::block::compress_into(raw, dst) {
+        let Ok(table) = u64::try_from(redo::lz4_table_bytes(raw.len())) else {
+            return raw_frame();
+        };
+        if !self.try_reserve(table, local_budget) {
+            return raw_frame();
+        }
+        let stack_buf = stack.insert([0u8; INLINE_LZ4_BYTES]);
+        let Some(dst) = stack_buf.get_mut(..max_out) else {
+            self.release(table);
+            return raw_frame();
+        };
+        let compressed = lz4_flex::block::compress_into(raw, dst);
+        self.release(table);
+        match compressed {
             Ok(n) if n > 0 && n < raw.len() => {
                 if let Some(comp) = dst.get(..n) {
                     if let Ok(frame) = PreparedFrame::prepare_lz4(raw.len(), comp, op_count) {
                         return Ok((frame, FastRedoPayload::Slice(comp)));
                     }
                 }
-                Ok((
-                    PreparedFrame::prepare_raw(raw, op_count)?,
-                    FastRedoPayload::Raw,
-                ))
+                raw_frame()
             }
-            _ => Ok((
-                PreparedFrame::prepare_raw(raw, op_count)?,
-                FastRedoPayload::Raw,
-            )),
+            _ => raw_frame(),
         }
     }
 
@@ -2771,14 +2794,14 @@ impl Database {
                 && !txn_has_header
                 && oid_floor <= self.committed_pg_next_oid.load(Ordering::Acquire)
                 && !self.has_columns.load(Ordering::Acquire)
-                && !txn.has_buffered_writes()
-                && txn.redo_len() <= 256;
+                && !txn.has_buffered_writes();
             if fast_eligible {
                 let defer_visible = matches!(
                     opts.durability,
                     CommitDurability::GroupFlusher | CommitDurability::Deferred
                 );
-                let mut lz4_buf: Option<[u8; 300]> = None;
+                let mut lz4_stack: Option<[u8; INLINE_LZ4_BYTES]> = None;
+                let mut lz4_heap: Option<Lz4ScratchGuard<'_>> = None;
                 let (ts, lane, scratch) = self.v.commit_logged_fast_in_place(
                     txn,
                     d,
@@ -2790,10 +2813,12 @@ impl Database {
                     &self.redo,
                     |redo| {
                         changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
-                        Lz4ScratchInner::prepare_frame_fast_inline(
+                        self.lz4_scratch.prepare_frame_fast(
                             redo.as_bytes(),
                             redo.op_count(),
-                            &mut lz4_buf,
+                            self.v.clock.budget(),
+                            &mut lz4_stack,
+                            &mut lz4_heap,
                         )
                     },
                 )?;
@@ -7530,6 +7555,65 @@ mod seal_settlement_tests {
             got.get(b"par".as_slice()).map(Vec::as_slice),
             Some(b"1".as_slice())
         );
+    }
+
+    /// T-T1.3.1, T-NS.2.4: a point commit takes the parallel epoch path whatever its row's size (a
+    /// row LZ4 compresses on the stack, one it compresses in heap scratch, one it can't compress),
+    /// and the row is recovered intact after a power cut and again after a clean reopen.
+    #[test]
+    fn point_commits_of_any_row_size_take_the_parallel_path_and_recover() {
+        let noise = |len: usize| -> Vec<u8> {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x.to_le_bytes()[0]
+                })
+                .collect()
+        };
+        let cases: [(&[u8], Vec<u8>); 3] = [
+            (b"stack", noise(600)),
+            (b"heap-lz4", b"amphora ".repeat(512)),
+            (b"heap-raw", noise(4096)),
+        ];
+        for (key, value) in cases {
+            let disk = Arc::new(Simulated::new(5, 2).unwrap());
+            {
+                let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+                let mut d = Descender::new();
+                let mut p = db.begin().unwrap();
+                db.put(&mut d, &mut p, 0, key, &value).unwrap();
+                db.commit_opt_with_routed_returning_scratch(
+                    p,
+                    &mut d,
+                    CommitDurability::GroupFlusher,
+                    None::<fn() -> Result<()>>,
+                )
+                .unwrap();
+                assert!(
+                    db.v.clock.has_unsealed_epoch(),
+                    "a {}-byte row left the parallel epoch path",
+                    value.len()
+                );
+                let lane = non_zero_lane(&db);
+                let mut t = db.begin().unwrap();
+                db.put(&mut d, &mut t, 0, b"sync", b"1").unwrap();
+                db.commit(t, &mut d, lane, true).unwrap();
+                disk.power_cut().unwrap();
+                std::mem::forget(db);
+            }
+            for open in ["after the power cut", "after a clean reopen"] {
+                let got = rows(&Database::open(disk.clone(), 2_000, 1, cmp).unwrap());
+                assert_eq!(
+                    got.get(key).map(Vec::as_slice),
+                    Some(value.as_slice()),
+                    "{}-byte row lost {open}",
+                    value.len()
+                );
+            }
+        }
     }
 
     /// T-T1.3.1: `sync_through` past a parallel commit whose seal another flush reserved returns only
