@@ -1,0 +1,246 @@
+Subject: hyper-transport's least urgent class leaves a stream for each class above it
+Why: 16 snapshots on a connection granted 16 streams took every stream, and a vote and a query asked after them waited until the last snapshot ended (Amphora lane P14-5-fix-r2, REV-P14-5-QUIC P1 #5). The connection credit already left one packet's bytes for each class above; the streams did not. The least urgent class now leaves one stream for each class above it, of a grant larger than those; an exchange its reserve holds back says it wants another stream (STREAMS_BLOCKED, RFC 9000 section 4.6) so a peer granting streams as wanted grants one
+
+diff --git a/crates/hyper-quic/src/connection/streams/mod.rs b/crates/hyper-quic/src/connection/streams/mod.rs
+index f8799eeecd5223dbb88aff33919ed2822c101201..b8f2250d712c327ec263bc403942b927d8f732dd 100644
+--- a/crates/hyper-quic/src/connection/streams/mod.rs
++++ b/crates/hyper-quic/src/connection/streams/mod.rs
+@@ -58,15 +58,8 @@ impl<'a> Streams<'a> {
+             return None;
+         }
+ 
+-        // At the peer's limit: it is told so once for each limit (RFC 9000 §4.6: a sender SHOULD
+-        // send STREAMS_BLOCKED when it wishes to open a stream but cannot), which says to a peer
+-        // that grants streams as they are wanted that this side wants another.
+-        let max = *self.state.max.get(dir);
+-        if *self.state.next.get(dir) >= max {
+-            if *self.state.streams_blocked_limit.get(dir) != Some(max) {
+-                *self.state.streams_blocked_limit.get_mut(dir) = Some(max);
+-                *self.pending.streams_blocked.get_mut(dir) = true;
+-            }
++        if *self.state.next.get(dir) >= *self.state.max.get(dir) {
++            self.want(dir);
+             return None;
+         }
+ 
+@@ -80,6 +73,19 @@ impl<'a> Streams<'a> {
+         Some(id)
+     }
+ 
++    /// Tells the peer this side wants another stream of `dir` than its limit lets it open, or than
++    /// this side holds itself to below that limit (an application keeping streams for its more
++    /// urgent exchanges): STREAMS_BLOCKED at the limit, once for each limit (RFC 9000 §4.6: a
++    /// sender SHOULD send it when it wishes to open a stream but cannot), which says to a peer
++    /// that grants streams as they are wanted that this side wants another.
++    pub fn want(&mut self, dir: Dir) {
++        let max = *self.state.max.get(dir);
++        if *self.state.streams_blocked_limit.get(dir) != Some(max) {
++            *self.state.streams_blocked_limit.get_mut(dir) = Some(max);
++            *self.pending.streams_blocked.get_mut(dir) = true;
++        }
++    }
++
+     /// Accept a remotely initiated stream of a certain directionality, if possible
+     ///
+     /// Returns `None` if there are no new incoming streams for this connection.
+diff --git a/crates/hyper-transport/src/endpoint.rs b/crates/hyper-transport/src/endpoint.rs
+index 0939b4dde8cbe8a28b552c0e4236a56ea4c91a88..9e03447371090ee1535b1b4617628d5bda6b684c 100644
+--- a/crates/hyper-transport/src/endpoint.rs
++++ b/crates/hyper-transport/src/endpoint.rs
+@@ -76,7 +76,9 @@ pub struct Limits {
+     /// Admission of connections by identity.
+     pub admission: AdmissionLimits,
+     /// The exchanges a peer may have open on one connection at once (QUIC's bidirectional stream
+-    /// limit, RFC 9000 §4.6). An exchange this side opens past the peer's limit waits its turn.
++    /// limit, RFC 9000 §4.6). An exchange this side opens past the peer's limit waits its turn, as
++    /// does one of the least urgent class past what that class may hold of it: it leaves a stream
++    /// unopened for each class more urgent than it, of a grant larger than those (`stream_reserve`).
+     pub streams_per_connection: u32,
+     /// How a connection is given the exchanges its peer may open at once: every one from its
+     /// handshake, or as its peer wants them from a pool the owner sizes.
+@@ -3801,6 +3803,34 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+         queued >= credit.max(1)
+     }
+ 
++    /// Whether an exchange of `rank` this side asked may open a stream on `conn` now: the peer's
++    /// grant has one left past those its class leaves for the classes above ([`stream_reserve`]).
++    /// A class its reserve holds back is blocked at the peer's grant as surely as one past it, and
++    /// says so (`Streams::want`), so a peer that grants streams as they are wanted
++    /// ([`StreamCredit::Pooled`]) grants more; with none left, `open` is refused and says so.
++    fn stream_room(&mut self, conn: &mut Conn<C::Role>, rank: u8) -> bool {
++        let (streamed, _) = self
++            .exchanges
++            .tally(conn.key)
++            .map_or((0, 0), crate::tally::Tally::asked);
++        #[cfg(feature = "oracle")]
++        self.check(streamed, |core| {
++            conn.exchanges
++                .iter()
++                .filter_map(|id| core.exchanges.get(*id))
++                .filter(|exchange| exchange.opened && exchange.stream.is_some())
++                .fold(0u64, |held, _| held.saturating_add(1))
++        });
++        let remaining = conn.quic.streams().remaining(Dir::Bi);
++        if remaining == 0
++            || remaining > stream_reserve::<C>(rank, streamed.saturating_add(remaining))
++        {
++            return true;
++        }
++        conn.quic.streams().want(Dir::Bi);
++        false
++    }
++
+     /// What the exchanges on `conn` have to send.
+     fn held(&mut self, conn: &Conn<C::Role>) -> u64 {
+         let held = self.exchanges.tally(conn.key).map_or(0, Tally::held);
+@@ -3896,8 +3926,16 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+         }
+     }
+ 
+-    /// Give exchange `id` a stream if it has none and one is free, then write what it can.
++    /// Give exchange `id` a stream if it has none and one is free for its class, then write what it
++    /// can.
+     fn start(&mut self, conn: &mut Conn<C::Role>, id: u64) {
++        let queued = match self.exchanges.get(id) {
++            None => return,
++            Some(exchange) => exchange.stream.is_none().then_some(exchange.rank),
++        };
++        if queued.is_some_and(|rank| !self.stream_room(conn, rank)) {
++            return;
++        }
+         let Some(exchange) = self.exchanges.get_mut(id) else {
+             return;
+         };
+@@ -4310,20 +4348,26 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+         self.exchanges.active(conn.key, &mut ids);
+         #[cfg(feature = "oracle")]
+         self.check_visits(conn, &ids);
+-        // Streams are given in that order: once one is refused, every later one would be.
+-        let mut streams_left = true;
++        // Streams are given in that order: once one is refused an exchange of a class, every later
++        // one of that class or a less urgent one would be, its reserve no smaller
++        // (`stream_reserve`); a more urgent one may still take a stream kept for it.
++        let mut refused_from: Option<u8> = None;
+         for id in &ids {
+             let queued = |core: &Self| {
+                 core.exchanges
+                     .get(*id)
+-                    .is_some_and(|exchange| exchange.stream.is_none())
++                    .filter(|exchange| exchange.stream.is_none())
++                    .map(|exchange| exchange.rank)
+             };
+-            if !streams_left && queued(self) {
++            if queued(self)
++                .zip(refused_from)
++                .is_some_and(|(rank, from)| rank >= from)
++            {
+                 continue;
+             }
+             self.start(conn, *id);
+-            if queued(self) {
+-                streams_left = false;
++            if let Some(rank) = queued(self) {
++                refused_from = Some(refused_from.map_or(rank, |from| from.min(rank)));
+             }
+             self.wake(conn, *id);
+         }
+@@ -5599,6 +5643,22 @@ fn credit(connection: &mut Connection, rank: u8) -> u64 {
+         .saturating_sub(class_reserve(rank))
+ }
+ 
++/// The streams a class of `rank` leaves unopened, of the `granted` its peer grants a connection,
++/// for the classes more urgent than it. The least urgent class, whose exchanges are the long
++/// transfers (snapshots, repair), leaves one for each class above it, as the connection credit
++/// leaves one packet's bytes for each ([`class_reserve`]), so its flood never holds every stream a
++/// more urgent exchange needs to open (16 snapshots on a connection granted 16 streams held a vote
++/// and a query until the last snapshot ended: Amphora's lane P14-5-fix-r2). A grant no larger
++/// than those has no stream to keep for each class above beside one of its own, and the class
++/// takes what is free, as the classes above it always do.
++fn stream_reserve<C: Classes>(rank: u8, granted: u64) -> u64 {
++    let above = u64::from(C::RANKS.saturating_sub(1));
++    if u64::from(rank) < above || granted <= above {
++        return 0;
++    }
++    above
++}
++
+ /// QUIC's stream priority for a class of `rank`: higher is sent first, so the most urgent class
+ /// is the highest (quinn's `set_priority`).
+ fn priority<C: Classes>(rank: u8) -> i32 {
+diff --git a/crates/hyper-transport/tests/exchange.rs b/crates/hyper-transport/tests/exchange.rs
+index 2eac4d456c60461e65cbefc1642796806d1dcf6d..229555c0f33125b9879828c3e5abb76a7fb1deb3 100644
+--- a/crates/hyper-transport/tests/exchange.rs
++++ b/crates/hyper-transport/tests/exchange.rs
+@@ -364,6 +364,72 @@ fn a_class_reserve_keeps_control_moving_under_bulk_load() {
+     );
+ }
+ 
++/// The stream reserve: bulk exchanges asked for every stream the connection is granted, their
++/// bodies held unread by the peer, leave a stream for each more urgent class, so a vote and a get
++/// asked after them each open one and are answered while every bulk exchange is held; released,
++/// the bulk completes. Without it the bulk took every stream and the vote and the get waited for
++/// one to end (Amphora's lane P14-5-fix-r2).
++#[test]
++fn bulk_asked_for_every_stream_leaves_one_for_each_more_urgent_class() {
++    let pair = Pair::new();
++    let mut net = connected::<Mantle, Mantle>(&pair, limits(), 256 << 20);
++    let (mut asker, mut server) = (Asker::new(), Server::new());
++    server.hold_bulk = true;
++    let now = net.now;
++    for seed in 0..u8::try_from(limits().streams_per_connection).unwrap() {
++        asker
++            .ask(
++                &mut net.a,
++                now,
++                2,
++                (Kind::Snapshot, Class::Bulk),
++                seed,
++                Some(1 << 20),
++                Duration::from_secs(60),
++            )
++            .unwrap();
++    }
++    for _ in 0..50 {
++        net.exchange();
++        asker.drive(&mut net.a);
++        server.serve(&mut net.b);
++    }
++    let asked = [
++        (Kind::Vote, Class::Control, 100),
++        (Kind::Get, Class::Request, 101),
++    ]
++    .map(|(kind, class, seed)| {
++        asker
++            .ask(&mut net.a, net.now, 2, (kind, class), seed, None, PERIOD)
++            .unwrap()
++    });
++    net.until(TURNS, |net| {
++        asker.drive(&mut net.a);
++        server.serve(&mut net.b);
++        asker.drive(&mut net.a);
++        asked.iter().all(|at| asker.asked[*at].done)
++    });
++    for at in asked {
++        assert_eq!(asker.asked[at].refused, None);
++    }
++    assert!(
++        asker
++            .asked
++            .iter()
++            .filter(|asked| asked.class == Class::Bulk)
++            .all(|asked| !asked.done),
++        "every bulk exchange was still held"
++    );
++    server.hold_bulk = false;
++    run(&mut net, &mut asker, &mut server);
++    assert!(
++        asker
++            .asked
++            .iter()
++            .all(|asked| asked.refused.is_none() && asked.read == asked.body)
++    );
++}
++
+ /// The frame bound is checked from the prefix, before any byte of the body: a receiver whose
+ /// bound is below the sender's refuses, and the sender hears which bound.
+ #[test]

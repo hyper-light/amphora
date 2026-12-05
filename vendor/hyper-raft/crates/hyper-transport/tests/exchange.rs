@@ -364,6 +364,72 @@ fn a_class_reserve_keeps_control_moving_under_bulk_load() {
     );
 }
 
+/// The stream reserve: bulk exchanges asked for every stream the connection is granted, their
+/// bodies held unread by the peer, leave a stream for each more urgent class, so a vote and a get
+/// asked after them each open one and are answered while every bulk exchange is held; released,
+/// the bulk completes. Without it the bulk took every stream and the vote and the get waited for
+/// one to end (Amphora's lane P14-5-fix-r2).
+#[test]
+fn bulk_asked_for_every_stream_leaves_one_for_each_more_urgent_class() {
+    let pair = Pair::new();
+    let mut net = connected::<Mantle, Mantle>(&pair, limits(), 256 << 20);
+    let (mut asker, mut server) = (Asker::new(), Server::new());
+    server.hold_bulk = true;
+    let now = net.now;
+    for seed in 0..u8::try_from(limits().streams_per_connection).unwrap() {
+        asker
+            .ask(
+                &mut net.a,
+                now,
+                2,
+                (Kind::Snapshot, Class::Bulk),
+                seed,
+                Some(1 << 20),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+    }
+    for _ in 0..50 {
+        net.exchange();
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+    }
+    let asked = [
+        (Kind::Vote, Class::Control, 100),
+        (Kind::Get, Class::Request, 101),
+    ]
+    .map(|(kind, class, seed)| {
+        asker
+            .ask(&mut net.a, net.now, 2, (kind, class), seed, None, PERIOD)
+            .unwrap()
+    });
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        asker.drive(&mut net.a);
+        asked.iter().all(|at| asker.asked[*at].done)
+    });
+    for at in asked {
+        assert_eq!(asker.asked[at].refused, None);
+    }
+    assert!(
+        asker
+            .asked
+            .iter()
+            .filter(|asked| asked.class == Class::Bulk)
+            .all(|asked| !asked.done),
+        "every bulk exchange was still held"
+    );
+    server.hold_bulk = false;
+    run(&mut net, &mut asker, &mut server);
+    assert!(
+        asker
+            .asked
+            .iter()
+            .all(|asked| asked.refused.is_none() && asked.read == asked.body)
+    );
+}
+
 /// The frame bound is checked from the prefix, before any byte of the body: a receiver whose
 /// bound is below the sender's refuses, and the sender hears which bound.
 #[test]

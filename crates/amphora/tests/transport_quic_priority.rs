@@ -134,8 +134,9 @@ mod sim {
             Self::with_links(now, a, b, 0)
         }
 
-        /// `a`'s datagrams to `b` through a bottleneck that serializes `rate_bits_per_second`
-        /// and holds `queue_bytes` (drop-tail), `one_way` beyond it; `b`'s to `a` in `one_way`.
+        /// `a`'s datagrams to `b`, and `b`'s to `a`, each way through a bottleneck of its own that
+        /// serializes `rate_bits_per_second` and holds `queue_bytes` (drop-tail), `one_way` beyond
+        /// it: a link shaped both ways, so replies and acknowledgements queue as requests do.
         pub fn shaped(
             now: Instant,
             a: Node,
@@ -146,23 +147,22 @@ mod sim {
         ) -> Self {
             let mut net = Self::with_links(now, a, b, 2);
             let one_way = u64::try_from(one_way.as_nanos()).unwrap();
-            let link = net
-                .wire
-                .add_link(hyper_sim::net::Link::drop_tail(
-                    rate_bits_per_second,
-                    queue_bytes,
-                ))
-                .unwrap();
-            net.wire
-                .set_pair_path(
-                    A,
-                    B,
-                    hyper_sim::net::Path::in_order(one_way, 0).through(link),
-                )
-                .unwrap();
-            net.wire
-                .set_pair_path(B, A, hyper_sim::net::Path::in_order(one_way, 0))
-                .unwrap();
+            for pair in [(A, B), (B, A)] {
+                let link = net
+                    .wire
+                    .add_link(hyper_sim::net::Link::drop_tail(
+                        rate_bits_per_second,
+                        queue_bytes,
+                    ))
+                    .unwrap();
+                net.wire
+                    .set_pair_path(
+                        pair.0,
+                        pair.1,
+                        hyper_sim::net::Path::in_order(one_way, 0).through(link),
+                    )
+                    .unwrap();
+            }
             net
         }
 
@@ -397,7 +397,19 @@ impl Two {
 
     /// Node `which`, configured as `claims`, whose directory names node 1 `one_as`.
     fn node(&self, which: PeerId, claims: Role, one_as: Role, now: Instant, seed: u64) -> Node {
-        let config = quic::config(self.tls(which), claims, limits());
+        self.node_limited(which, (claims, one_as), now, seed, limits())
+    }
+
+    /// [`Two::node`] under `limits`.
+    fn node_limited(
+        &self,
+        which: PeerId,
+        (claims, one_as): (Role, Role),
+        now: Instant,
+        seed: u64,
+        limits: hyper_transport::Limits,
+    ) -> Node {
+        let config = quic::config(self.tls(which), claims, limits);
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&which.to_le_bytes());
         bytes[8..16].copy_from_slice(&seed.to_le_bytes());
@@ -437,13 +449,16 @@ struct Asked {
     refused: Option<(Refusal, bool)>,
 }
 
-/// Node 1's side: opens exchanges, writes their bodies as credit allows, and takes the replies.
+/// Node 1's side: opens exchanges, writes their bodies a piece each in turn as credit allows, and
+/// takes the replies.
 #[derive(Default)]
 struct Asker {
     asked: Vec<Asked>,
     connected: bool,
     piece: Vec<u8>,
     paths: Vec<(PeerId, Path)>,
+    /// The exchange whose turn to write is next.
+    turn: usize,
 }
 
 impl Asker {
@@ -464,20 +479,44 @@ impl Asker {
             refused: None,
         });
         let at = self.asked.len() - 1;
-        self.write(node, at);
+        self.write_piece(node, at);
         Ok(at)
     }
 
-    fn write(&mut self, node: &mut Node, at: usize) {
+    /// Writes one piece of exchange `at`'s body, or what is left of it; whether the transport took
+    /// any.
+    fn write_piece(&mut self, node: &mut Node, at: usize) -> bool {
         if self.piece.is_empty() {
             self.piece = vec![0x5a; PIECE];
         }
         let asked = &mut self.asked[at];
-        while !asked.done && asked.written < asked.body {
-            let length = usize::try_from((asked.body - asked.written).min(PIECE as u64)).unwrap();
-            match node.write_body(asked.exchange, &self.piece[..length]) {
-                Ok(0) | Err(_) => break,
-                Ok(took) => asked.written += took as u64,
+        if asked.done || asked.written >= asked.body {
+            return false;
+        }
+        let length = usize::try_from((asked.body - asked.written).min(PIECE as u64)).unwrap();
+        match node.write_body(asked.exchange, &self.piece[..length]) {
+            Ok(0) | Err(_) => false,
+            Ok(took) => {
+                asked.written += took as u64;
+                true
+            }
+        }
+    }
+
+    /// Writes every body a piece at a time, one exchange after another in turn, until a whole
+    /// round takes nothing, the next call going on from the turn this one stopped at: each exchange
+    /// holding a stream stays in flight beside the others, as a node's concurrent snapshots do,
+    /// rather than the first written until it is whole, or given each credit the peer returns.
+    fn write_all(&mut self, node: &mut Node) {
+        let count = self.asked.len();
+        let mut refused = 0;
+        while refused < count {
+            let at = self.turn % count;
+            self.turn = (at + 1) % count;
+            if self.write_piece(node, at) {
+                refused = 0;
+            } else {
+                refused += 1;
             }
         }
     }
@@ -508,9 +547,7 @@ impl Asker {
                 _ => {}
             }
         }
-        for at in 0..self.asked.len() {
-            self.write(node, at);
-        }
+        self.write_all(node);
     }
 
     fn written(&self) -> u64 {
@@ -566,25 +603,35 @@ impl Server {
                 _ => {}
             }
         }
-        for serving in &mut self.serving {
-            while serving.read < serving.body {
+        // Every body a piece at a time, one exchange after another in turn, round after round until
+        // none has more arrived: each request's credit goes back as its peer sent it, none drained
+        // whole before the others are read.
+        loop {
+            let mut got_any = false;
+            for serving in &mut self.serving {
+                if serving.replied || serving.read >= serving.body {
+                    continue;
+                }
                 let Ok(mut into) = node.reserve(serving.class, PIECE as u64) else {
-                    break;
+                    continue;
                 };
                 let got = node.read_body(serving.exchange, &mut into);
                 node.release(into);
                 match got {
-                    Ok(0) => break,
+                    Ok(0) => {}
                     Ok(got) => {
                         serving.read += got as u64;
                         self.read += got as u64;
+                        got_any = true;
                     }
-                    Err(_) => {
-                        serving.replied = true;
-                        break;
-                    }
+                    Err(_) => serving.replied = true,
                 }
             }
+            if !got_any {
+                break;
+            }
+        }
+        for serving in &mut self.serving {
             if serving.replied || serving.read < serving.body {
                 continue;
             }
@@ -808,6 +855,73 @@ fn p0_votes_pass_load_shedding_and_overtake_a_32_mib_append() {
     assert!(
         !asker.asked[append].done,
         "the P0 exchanges were answered before the 32 MiB append was whole"
+    );
+}
+
+/// DISTRIBUTED.md item 14.5, P3 below P0 and P1, do: node 1 asks as many 8 MiB snapshots as its
+/// connection to node 2 has streams, and writes them a piece each in turn, so every one holding a
+/// stream stays in flight; with the flood under way, it asks a vote and a query. Expect: the vote,
+/// P0, and the query, P1, each open a stream and are answered, unrefused, while every snapshot is
+/// still in flight: the bulk class never holds every stream a more urgent exchange needs to open
+/// (hyper-transport's stream reserve, vendor patch 0013).
+#[test]
+fn p0_and_p1_open_beside_bulk_streams_asked_for_every_stream() {
+    let two = Two::new();
+    let now = start();
+    let mut net = Net::new(
+        now,
+        two.node(1, Role::Member, Role::Member, now, 0),
+        two.node(2, Role::Member, Role::Member, now, 0),
+    );
+    let (mut asker, mut server) = (Asker::default(), Server::default());
+    connect(&mut net, &mut asker, &mut server);
+    let bulk: Vec<usize> = (0..limits().streams_per_connection)
+        .map(|_| {
+            asker
+                .ask(
+                    &mut net.a,
+                    net.now,
+                    Kind::Snapshot,
+                    Some(8 << 20),
+                    Duration::from_secs(600),
+                )
+                .unwrap()
+        })
+        .collect();
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        server.read > 0
+    });
+    let vote = asker
+        .ask(
+            &mut net.a,
+            net.now,
+            Kind::Vote,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let query = asker
+        .ask(
+            &mut net.a,
+            net.now,
+            Kind::Query,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        asker.asked[vote].done && asker.asked[query].done
+    });
+    assert_eq!(asker.asked[vote].refused, None);
+    assert_eq!(asker.asked[query].refused, None);
+    let ended = bulk.iter().filter(|at| asker.asked[**at].done).count();
+    assert_eq!(
+        ended, 0,
+        "{ended} snapshots ended before the vote and the query were answered"
     );
 }
 
@@ -1197,15 +1311,36 @@ fn p99(mut rtts: Vec<Duration>) -> Duration {
 /// The shaped link S14.5.1 floods: 1 Gbps
 const FLOODED_LINK_BITS_PER_SECOND: u64 = 1_000_000_000;
 
-/// Vote round trips, in virtual time, on a 1 Gbps link with a 1 MiB drop-tail queue and 1 ms each
-/// way, while `flows` snapshot exchanges of `body` bytes each run from the same node; and the
-/// bodies' goodput while the votes ran, in bits a second: the body bytes node 2 read from the first
-/// vote asked to the last answered, over that time.
-fn votes(seed: u64, flows: u64, body: u64, count: usize) -> (Vec<Duration>, f64) {
+/// S14.5.1's flood: 16 snapshot flows.
+const FLOOD_FLOWS: u64 = 16;
+
+/// The limits of S14.5.1's nodes: a connection granted a stream for each of the flood's snapshots,
+/// so every one is in flight at once, and the one the bulk class leaves for each class above it
+/// (hyper-transport's stream reserve), which the votes and the queries open.
+fn flood_limits() -> hyper_transport::Limits {
+    hyper_transport::Limits {
+        streams_per_connection: u32::try_from(FLOOD_FLOWS).unwrap() + u32::from(Amphora::RANKS - 1),
+        ..limits()
+    }
+}
+
+/// Vote round trips, in virtual time, on a 1 Gbps link shaped both ways with a 1 MiB drop-tail
+/// queue and 1 ms each way, while `flows` snapshot exchanges of `body` bytes each run from the same
+/// node, written a piece each in turn, every one in flight at once; each vote is asked alone, or
+/// beside an exchange of the kind `beside`, and every one is answered, unrefused. Returns the votes'
+/// round trips and the bodies' goodput while the votes ran, in bits a second: the body bytes node
+/// 2 read from the first vote asked to the last answered, over that time.
+fn votes(
+    seed: u64,
+    (flows, body): (u64, u64),
+    count: usize,
+    beside: Option<Kind>,
+) -> (Vec<Duration>, f64) {
     let two = Two::new();
     let now = start();
-    let a = two.node(1, Role::Member, Role::Member, now, seed);
-    let b = two.node(2, Role::Member, Role::Member, now, seed);
+    let member = (Role::Member, Role::Member);
+    let a = two.node_limited(1, member, now, seed, flood_limits());
+    let b = two.node_limited(2, member, now, seed, flood_limits());
     let mut net = Net::shaped(
         now,
         a,
@@ -1216,49 +1351,78 @@ fn votes(seed: u64, flows: u64, body: u64, count: usize) -> (Vec<Duration>, f64)
     );
     let (mut asker, mut server) = (Asker::default(), Server::default());
     connect(&mut net, &mut asker, &mut server);
-    for _ in 0..flows {
-        asker
-            .ask(
-                &mut net.a,
-                net.now,
-                Kind::Snapshot,
-                Some(body),
-                Duration::from_secs(600),
-            )
-            .unwrap();
-    }
+    let bulk: Vec<usize> = (0..flows)
+        .map(|_| {
+            asker
+                .ask(
+                    &mut net.a,
+                    net.now,
+                    Kind::Snapshot,
+                    Some(body),
+                    Duration::from_secs(600),
+                )
+                .unwrap()
+        })
+        .collect();
     let total = flows * body;
     net.until(TURNS, |net| {
         asker.drive(&mut net.a);
         server.serve(&mut net.b);
         asker.written() >= total / 4
     });
+    let snapshots = |server: &Server| {
+        server
+            .asked
+            .iter()
+            .filter(|(_, kind, _)| *kind == Kind::Snapshot)
+            .count()
+    };
+    assert_eq!(
+        snapshots(&server),
+        bulk.len(),
+        "node 2 holds every snapshot's stream before the first vote"
+    );
     let mut rtts = Vec::with_capacity(count);
     let (first_asked, read_before) = (net.now, server.read);
     for _ in 0..count {
         let started = net.now;
-        let vote = asker
-            .ask(
-                &mut net.a,
-                net.now,
-                Kind::Vote,
-                None,
-                Duration::from_secs(60),
-            )
-            .unwrap();
+        let mut ask = |kind| {
+            asker
+                .ask(&mut net.a, net.now, kind, None, Duration::from_secs(60))
+                .unwrap()
+        };
+        let vote = ask(Kind::Vote);
+        let beside = beside.map(&mut ask);
+        let mut voted = None;
         net.until(TURNS, |net| {
             asker.drive(&mut net.a);
             server.serve(&mut net.b);
             asker.drive(&mut net.a);
-            asker.asked[vote].done
+            if voted.is_none() && asker.asked[vote].done {
+                voted = Some(net.now);
+            }
+            asker.asked[vote].done && beside.is_none_or(|at| asker.asked[at].done)
         });
         assert_eq!(asker.asked[vote].refused, None);
-        rtts.push(net.now.duration_since(started));
+        if let Some(at) = beside {
+            assert_eq!(asker.asked[at].refused, None);
+        }
+        rtts.push(voted.unwrap().duration_since(started));
     }
     if flows > 0 {
         assert!(
             asker.written() < total,
             "the flood still ran as the last vote was asked"
+        );
+        let ended: Vec<_> = bulk
+            .iter()
+            .filter(|at| asker.asked[**at].done)
+            .map(|at| (asker.asked[*at].written, asker.asked[*at].refused))
+            .collect();
+        assert!(
+            ended.is_empty(),
+            "snapshots ended before the last vote, {:?} after the first: {ended:?}",
+            net.now.duration_since(first_asked)
         );
     }
     let read = (server.read - read_before) as f64;
@@ -1268,17 +1432,19 @@ fn votes(seed: u64, flows: u64, body: u64, count: usize) -> (Vec<Duration>, f64)
     )
 }
 
-/// S14.5.1, do: from five seeds, 16 snapshot flows of 8 MiB flood a shaped 1 Gbps link while
-/// node 1 asks 100 votes. Expect: every vote is answered, none refused (no election a lost vote
-/// would start, no suspicion a late one would), and the votes' p99 round trip stays within 1.20×
-/// of the idle link's, on every seed; and the flood's goodput while the votes ran is at least 80%
-/// of the link's rate, so the votes' tail isn't bought by starving the bulk.
+/// S14.5.1, do: from five seeds, 16 snapshot flows of 8 MiB, all in flight at once and written a
+/// piece each in turn, flood a 1 Gbps link shaped both ways while node 1 asks 100 votes, each
+/// beside a P1 query. Expect: every vote and every query is answered, none refused (no election a
+/// lost vote would start, no suspicion a late one would), and the votes' p99 round trip stays
+/// within 1.20× of the idle link's, votes alone on it, on every seed; and the flood's goodput while
+/// the votes ran is at least 80% of the link's rate, so the votes' tail isn't bought by starving
+/// the bulk.
 #[test]
 fn s14_5_1_votes_keep_their_idle_tail_under_a_bulk_flood() {
     let runs: Vec<(u64, Duration, Duration, f64, f64)> = (0..5)
         .map(|seed| {
-            let idle = p99(votes(seed, 0, 8 << 20, 100).0);
-            let (flood, goodput) = votes(seed, 16, 8 << 20, 100);
+            let idle = p99(votes(seed, (0, 8 << 20), 100, None).0);
+            let (flood, goodput) = votes(seed, (FLOOD_FLOWS, 8 << 20), 100, Some(Kind::Query));
             let flood = p99(flood);
             let ratio = flood.as_secs_f64() / idle.as_secs_f64();
             println!(

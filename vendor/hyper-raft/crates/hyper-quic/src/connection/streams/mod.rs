@@ -58,15 +58,8 @@ impl<'a> Streams<'a> {
             return None;
         }
 
-        // At the peer's limit: it is told so once for each limit (RFC 9000 §4.6: a sender SHOULD
-        // send STREAMS_BLOCKED when it wishes to open a stream but cannot), which says to a peer
-        // that grants streams as they are wanted that this side wants another.
-        let max = *self.state.max.get(dir);
-        if *self.state.next.get(dir) >= max {
-            if *self.state.streams_blocked_limit.get(dir) != Some(max) {
-                *self.state.streams_blocked_limit.get_mut(dir) = Some(max);
-                *self.pending.streams_blocked.get_mut(dir) = true;
-            }
+        if *self.state.next.get(dir) >= *self.state.max.get(dir) {
+            self.want(dir);
             return None;
         }
 
@@ -78,6 +71,19 @@ impl<'a> Streams<'a> {
         // A count of streams held in memory.
         self.state.send_streams = self.state.send_streams.saturating_add(1);
         Some(id)
+    }
+
+    /// Tells the peer this side wants another stream of `dir` than its limit lets it open, or than
+    /// this side holds itself to below that limit (an application keeping streams for its more
+    /// urgent exchanges): STREAMS_BLOCKED at the limit, once for each limit (RFC 9000 §4.6: a
+    /// sender SHOULD send it when it wishes to open a stream but cannot), which says to a peer
+    /// that grants streams as they are wanted that this side wants another.
+    pub fn want(&mut self, dir: Dir) {
+        let max = *self.state.max.get(dir);
+        if *self.state.streams_blocked_limit.get(dir) != Some(max) {
+            *self.state.streams_blocked_limit.get_mut(dir) = Some(max);
+            *self.pending.streams_blocked.get_mut(dir) = true;
+        }
     }
 
     /// Accept a remotely initiated stream of a certain directionality, if possible
