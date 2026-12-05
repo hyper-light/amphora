@@ -239,8 +239,10 @@ pub const IDLE_TIMEOUT: Duration = INITIAL_RTT
 
 /// The congestion controller between nodes: BBR, which keeps a bulk flood's standing queue off a
 /// vote's path where CUBIC fills the bottleneck's buffer (S14.5.1, measured in hyper-sim on a
-/// shaped 1 Gbps link under 16 bulk flows of 8 MiB: vote p99 1.28× idle under BBR, 3.97× under
-/// CUBIC, 1,006× under Copa; reports/swarm-p14-0b-5-quic).
+/// shaped 1 Gbps link under 16 bulk flows of 8 MiB: vote p99 1.12–1.13× idle under BBR with
+/// BBRv3's ProbeBW, hyper-raft's vendor patch 0011, the flood's goodput 977 Mbit/s; 1.24–1.29×
+/// under BBRv1's, 3.97× under CUBIC, 1,006× under Copa; reports/swarm-p14-0b-5-quic,
+/// reports/swarm-p14-5-bbrv3-s1451).
 pub fn congestion() -> Congestion {
     Congestion::Bbr(BbrConfig::default())
 }
