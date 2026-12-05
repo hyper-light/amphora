@@ -2398,6 +2398,24 @@ fn ac_ns_2_1_a_refused_fail_commit_counts_no_change() {
             after_follow_up: &[],
         },
         RefusedFailCase {
+            name: "trigger-insert-or-fail-schema-conflict",
+            setup: &[
+                "CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER)",
+                "CREATE TABLE c(id INTEGER PRIMARY KEY, v INTEGER)",
+                "INSERT INTO c VALUES (2, 99)",
+                "CREATE TRIGGER tr AFTER INSERT ON p \
+                     BEGIN INSERT OR FAIL INTO c VALUES (NEW.id, NEW.v); END",
+            ],
+            reader: None,
+            interfere: &["CREATE TABLE unrelated(x INTEGER)"],
+            at_tick: 30,
+            sql: "INSERT INTO p VALUES (1, 10), (2, 20)",
+            refusal: |e| matches!(e, LimboError::SchemaConflict),
+            check: "SELECT id, v FROM p UNION ALL SELECT 100 + id, v FROM c ORDER BY 1",
+            follow_up: "",
+            after_follow_up: &[],
+        },
+        RefusedFailCase {
             name: "plain-insert-or-fail-ssi",
             setup: &[
                 "CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER)",

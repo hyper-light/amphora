@@ -1510,7 +1510,13 @@ impl Switch {
         opening: Opening,
     ) -> Result<SharedTxn> {
         match &state.tx {
-            ActiveTx::Txn(txn) => return Ok(txn.clone()),
+            ActiveTx::Txn(txn) => {
+                let txn = txn.clone();
+                if !for_write {
+                    self.settle_open_read(state, &txn)?;
+                }
+                return Ok(txn);
+            }
             ActiveTx::ReadOnlySnap { slot, .. } => {
                 let slot = *slot;
                 state.tx = ActiveTx::None;
@@ -1621,6 +1627,23 @@ impl Switch {
         }
     }
 
+    /// A `FULL` read in a transaction already open, which a write began at `visible`, shows no
+    /// commit acknowledged to no one yet (another connection's group commit): its snapshot's start
+    /// is durable before the read, the connection's state unlocked for the wait (AC-NS.2.1). A
+    /// snapshot at or below `durable_published` costs one load past the mode; writes never reach it.
+    fn settle_open_read(&self, state: &mut SwitchStateGuard<'_>, txn: &SharedTxn) -> Result<()> {
+        if self.sync_mode() != SyncMode::Full {
+            return Ok(());
+        }
+        let Some(start) = txn.lock().as_ref().map(|txn| txn.start) else {
+            return Ok(());
+        };
+        if start <= self.db.durable_published() {
+            return Ok(());
+        }
+        state.unlocked(|| self.settle_durable(start))
+    }
+
     fn is_ssi(&self, state: &SwitchState) -> bool {
         state.level.map_or_else(
             || self.db.v.validation() == Validation::Ssi,
@@ -1671,7 +1694,11 @@ impl Switch {
         opening: Opening,
     ) -> Result<Access> {
         match &state.tx {
-            ActiveTx::Txn(txn) => return Ok(Access::Write(txn.clone())),
+            ActiveTx::Txn(_) => {
+                return self
+                    .txn_locked(state, for_write, opening)
+                    .map(Access::Write)
+            }
             ActiveTx::ReadOnlySnap { snap, .. } if !for_write => return Ok(Access::Read(*snap)),
             ActiveTx::ReadOnlySnap { slot, .. } => {
                 let slot = *slot;

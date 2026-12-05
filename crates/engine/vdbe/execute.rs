@@ -7126,16 +7126,16 @@ pub enum OpProgramState {
 
 fn finish_subprogram(
     program: &Program,
+    caller: &ProgramState,
     statement: &Statement,
     is_trigger: bool,
     subprogram_aborted: bool,
     saved_last_insert_rowid: Option<i64>,
     saved_changes_value: Option<i64>,
 ) {
-    let pending_changes = statement.n_total_change();
-    if pending_changes != 0 {
-        program.connection.add_total_changes(pending_changes);
-    }
+    // Its rows reach `total_changes()` with its caller's: when the statement that ran it ends and
+    // its transaction keeps them, never before a commit's verdict (AC-NS.2.1).
+    super::add_to_change_count(&caller.n_total_change, statement.n_total_change());
 
     // Only end trigger execution for normal completion. Error paths
     // already called end_trigger_execution() via abort() in the subprogram.
@@ -7165,10 +7165,9 @@ pub fn op_reset_count(
         panic!("Expected Insn::ResetCount, got {insn:?}");
     }
 
+    // A trigger step's rows stay in `n_total_change` until the trigger ends (`finish_subprogram`).
     let nchange = state.n_change.swap(0, Ordering::SeqCst);
-    let ntotal_change = state.n_total_change.swap(0, Ordering::SeqCst);
     program.connection.set_changes(nchange);
-    program.connection.add_total_changes(ntotal_change);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -7313,6 +7312,7 @@ fn end_program<'a>(
     let aborted = end != ProgramEnd::Done;
     finish_subprogram(
         program,
+        caller,
         &ended.statement,
         ended.is_trigger,
         aborted,
@@ -7427,8 +7427,13 @@ pub(super) fn abort_active_subprogram(
     let mut result = Ok(());
     while let Some(mut ended) = running.pop() {
         let aborted = ended.statement.abort_subprogram(err);
+        let caller: &ProgramState = match running.last_mut() {
+            Some(caller) => caller.statement.subprogram_state(),
+            None => &*state,
+        };
         finish_subprogram(
             program,
+            caller,
             &ended.statement,
             ended.is_trigger,
             true,
