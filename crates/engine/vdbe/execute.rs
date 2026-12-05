@@ -14842,6 +14842,28 @@ fn program_has_dependent_views(
     has_dependent_views
 }
 
+/// How a row inserted into a table ends, the same for `op_insert` and `NotExists`'s fused insert:
+/// the row's `rowid` (when its table has one) becomes the connection's last unless `flag` skips
+/// it, and the change counts are recorded as `flag` asks.
+#[inline]
+fn record_inserted_row(
+    program: &Program,
+    state: &mut ProgramState,
+    flag: &InsertFlags,
+    rowid: Option<i64>,
+) {
+    if let Some(rowid) = rowid.filter(|_| !flag.has(InsertFlags::SKIP_LAST_ROWID)) {
+        program.connection.update_last_rowid(rowid);
+    }
+    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
+        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
+            state.record_total_change();
+        } else {
+            state.record_statement_change();
+        }
+    }
+}
+
 pub fn op_insert(
     program: &Program,
     state: &mut ProgramState,
@@ -15110,28 +15132,15 @@ pub fn op_insert(
                     let cursor = cursor.as_btree_mut();
                     cursor.has_rowid()
                 };
-                if has_rowid {
-                    if !flag.has(InsertFlags::SKIP_LAST_ROWID) {
-                        let rowid = match &state.registers[*key_reg].get_value() {
-                            Value::Numeric(Numeric::Integer(i)) => *i,
-                            _ => unreachable!("expected integer key"),
-                        };
-                        program.connection.update_last_rowid(rowid);
+                let rowid = if has_rowid {
+                    match &state.registers[*key_reg].get_value() {
+                        Value::Numeric(Numeric::Integer(i)) => Some(*i),
+                        _ => unreachable!("expected integer key"),
                     }
-                    if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                        if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                            state.record_total_change();
-                        } else {
-                            state.record_statement_change();
-                        }
-                    }
-                } else if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                    if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                        state.record_total_change();
-                    } else {
-                        state.record_statement_change();
-                    }
-                }
+                } else {
+                    None
+                };
+                record_inserted_row(program, state, flag, rowid);
                 if state.active_op_state.insert().has_dependent_views {
                     if !has_rowid {
                         return Err(LimboError::ParseError(
@@ -16389,14 +16398,7 @@ pub fn op_not_exists(
                                             skip_installs,
                                         );
                                         state.record_rows_written(1);
-                                        program.connection.update_last_rowid(rowid);
-                                        if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
-                                            if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
-                                                state.record_total_change();
-                                            } else {
-                                                state.record_statement_change();
-                                            }
-                                        }
+                                        record_inserted_row(program, state, flag, Some(rowid));
                                         state.pc = target_pc.as_offset_int().saturating_add(2);
                                         return Ok(InsnFunctionStepResult::Step);
                                     }
