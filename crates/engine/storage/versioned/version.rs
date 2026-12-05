@@ -4849,8 +4849,30 @@ fn no_tree(id: u64) -> LimboError {
     LimboError::InternalError(format!("versioned storage: no tree {id}"))
 }
 
+fn unknown_writer(writer: u64) -> LimboError {
+    LimboError::InternalError(format!(
+        "versioned storage: a version written by transaction {} the clock no longer knows",
+        writer ^ TX
+    ))
+}
+
 /// A row: its tree and its key.
 type Row<'a> = (u64, &'a [u8]);
+
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once on its thread after a cell's writer word was read and before the clock pins the
+    /// reclaim epoch to resolve it: the window in which the word's status can be retired.
+    static BEFORE_RESOLVE_PIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_resolve_pin() {
+    if let Some(hook) = BEFORE_RESOLVE_PIN.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
 
 impl Clock {
     /// A clock whose versions and records may hold `budget` bytes.
@@ -6022,28 +6044,29 @@ impl Clock {
     }
 
     fn resolve_pinned(&self, writer: u64, guard: &EpochGuard<'_>) -> Result<Writer> {
+        self.known_pinned(writer, guard)
+            .ok_or_else(|| unknown_writer(writer))
+    }
+
+    /// `writer` as the clock knows it under `guard`'s pin: `None` once its status is retired.
+    fn known_pinned(&self, writer: u64, guard: &EpochGuard<'_>) -> Option<Writer> {
         if writer < TX {
-            return Ok(Writer::Committed(writer));
+            return Some(Writer::Committed(writer));
         }
         let raw = writer ^ TX;
         match self.statuses.resolve_pinned(raw, guard) {
-            TxnStatus::Open => Ok(Writer::Open(writer)),
-            TxnStatus::Committed(ts) => Ok(Writer::Committed(ts)),
-            TxnStatus::Aborted => Ok(Writer::Aborted),
-            TxnStatus::Unknown => {
-                if let Some(overflow) = self.overflow.get() {
-                    if let Some(word) = overflow.get(raw) {
-                        return Ok(match word {
-                            STATUS_OPEN => Writer::Open(writer),
-                            STATUS_ABORTED => Writer::Aborted,
-                            ts => Writer::Committed(ts),
-                        });
-                    }
-                }
-                Err(LimboError::InternalError(format!(
-                    "versioned storage: a version written by transaction {raw} the clock no longer knows",
-                )))
-            }
+            TxnStatus::Open => Some(Writer::Open(writer)),
+            TxnStatus::Committed(ts) => Some(Writer::Committed(ts)),
+            TxnStatus::Aborted => Some(Writer::Aborted),
+            TxnStatus::Unknown => self
+                .overflow
+                .get()
+                .and_then(|overflow| overflow.get(raw))
+                .map(|word| match word {
+                    STATUS_OPEN => Writer::Open(writer),
+                    STATUS_ABORTED => Writer::Aborted,
+                    ts => Writer::Committed(ts),
+                }),
         }
     }
 
@@ -6066,16 +6089,26 @@ impl Clock {
         self.resolve_pinned(writer, &guard)
     }
 
-    /// Resolves the writer word of an `INLINE_WRITER` cell. Stamping the cell and rolling it back
-    /// both take the leaf's write latch and come before the writer's status is retired, so a word
-    /// read under the leaf's latch always resolves; a word read optimistically under the leaf's
-    /// seqlock can name a status retired since, which is refused here as an unknown writer.
+    /// Resolves the writer word of an `INLINE_WRITER` cell read under the leaf's latch, which
+    /// always resolves (see [`Clock::resolve_cell`]): an unknown writer is refused.
     fn resolve(&self, writer: u64) -> Result<Writer> {
+        self.resolve_cell(writer)?
+            .ok_or_else(|| unknown_writer(writer))
+    }
+
+    /// Resolves the writer word of an `INLINE_WRITER` cell, `None` once its status is retired.
+    /// Stamping the cell and rolling it back both take the leaf's write latch and come before the
+    /// writer's status is retired, so a word read under the leaf's latch always resolves; a word
+    /// read optimistically under the leaf's seqlock can name a status retired since, and `None`
+    /// for it means the read is stale, for [`Tree::read_cell`] to retry under the latch.
+    fn resolve_cell(&self, writer: u64) -> Result<Option<Writer>> {
         if writer < TX {
-            return Ok(Writer::Committed(writer));
+            return Ok(Some(Writer::Committed(writer)));
         }
+        #[cfg(test)]
+        before_resolve_pin();
         let guard = self.op_workers.enter_reclaim_epoch()?;
-        self.resolve_pinned(writer, &guard)
+        Ok(self.known_pinned(writer, &guard))
     }
 
     /// Records a commit status word under the caller-held `Clock::publish` lock.
@@ -7288,18 +7321,31 @@ impl VTree {
         }
     }
 
-    /// Lock-free visibility check for an `INLINE_WRITER` cell (zero `HeadShard` touches).
+    /// Lock-free visibility check for an `INLINE_WRITER` cell read under its leaf's latch (zero
+    /// `HeadShard` touches).
     #[inline]
     fn inline_writer_seen(&self, clock: &Clock, snap: &Snapshot, writer: u64) -> Result<bool> {
+        self.inline_writer_seen_cell(clock, snap, writer)?
+            .ok_or_else(|| unknown_writer(writer))
+    }
+
+    /// [`VTree::inline_writer_seen`] for a cell however it was read: `None` when its word names a
+    /// status retired since it was read ([`Clock::resolve_cell`]).
+    #[inline]
+    fn inline_writer_seen_cell(
+        &self,
+        clock: &Clock,
+        snap: &Snapshot,
+        writer: u64,
+    ) -> Result<Option<bool>> {
         if (writer & TX) == 0 {
-            Ok(writer <= snap.start)
-        } else {
-            Ok(match clock.resolve(writer)? {
-                Writer::Open(id) => snap.own == Some(id),
-                Writer::Committed(ts) => ts <= snap.start,
-                Writer::Aborted => false,
-            })
+            return Ok(Some(writer <= snap.start));
         }
+        Ok(clock.resolve_cell(writer)?.map(|w| match w {
+            Writer::Open(id) => snap.own == Some(id),
+            Writer::Committed(ts) => ts <= snap.start,
+            Writer::Aborted => false,
+        }))
     }
 
     /// Returns `true` if `key` currently has an entry in its [`HeadShard`], bypassing the shard
@@ -8069,8 +8115,11 @@ impl VTree {
                 Some(c) if !c.flags.versioned => Ok(Some((row_of(Some(c)), false))),
                 Some(c) if c.inline_writer.is_some() => {
                     if let Some(w) = c.inline_writer {
-                        if self.inline_writer_seen(clock, snap, w)? {
-                            return Ok(Some((row_of(Some(c)), false)));
+                        match self.inline_writer_seen_cell(clock, snap, w)? {
+                            Some(true) => return Ok(Some((row_of(Some(c)), false))),
+                            Some(false) => {}
+                            None if optimistic => return Ok(None),
+                            None => return Err(unknown_writer(w)),
                         }
                     }
                     self.lookup_graveyard_as_of(key, snap.start)
@@ -8142,12 +8191,17 @@ impl VTree {
                 }
                 Some(c) if c.inline_writer.is_some() => {
                     if let Some(w) = c.inline_writer {
-                        if self.inline_writer_seen(clock, snap, w)? {
-                            return if c.flags.removed {
-                                Ok(Some((None, false)))
-                            } else {
-                                on_found(c.value).map(|r| Some((Some(r), false)))
-                            };
+                        match self.inline_writer_seen_cell(clock, snap, w)? {
+                            Some(true) => {
+                                return if c.flags.removed {
+                                    Ok(Some((None, false)))
+                                } else {
+                                    on_found(c.value).map(|r| Some((Some(r), false)))
+                                };
+                            }
+                            Some(false) => {}
+                            None if optimistic => return Ok(None),
+                            None => return Err(unknown_writer(w)),
                         }
                     }
                     scratch.clear();
@@ -8294,7 +8348,13 @@ impl VTree {
                                 return Ok(Some((GetIntoState::NewerCommitted, false)));
                             }
                         } else {
-                            match clock.resolve(w)? {
+                            let Some(writer) = clock.resolve_cell(w)? else {
+                                if optimistic {
+                                    return Ok(None);
+                                }
+                                return Err(unknown_writer(w));
+                            };
+                            match writer {
                                 Writer::Open(id) if snap.own == Some(id) => {
                                     if c.flags.removed {
                                         return Ok(Some((GetIntoState::Absent, false)));
@@ -14493,6 +14553,153 @@ mod tests {
 
     fn db() -> Versioned {
         Versioned::new(20_000, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap()
+    }
+
+    /// The rowid key [`read_across_an_inline_writers_retirement`] inserts.
+    const RETIRED_KEY: [u8; 8] = 7u64.to_be_bytes();
+
+    /// Inserts [`RETIRED_KEY`] fresh into a rowid (byte-order) tree, as an `INLINE_WRITER` cell,
+    /// in a transaction left open, then runs `read` at a snapshot taken before that transaction
+    /// commits. `read` is paused once it holds the cell's writer word and before the clock pins
+    /// the reclaim epoch to resolve it, while another thread commits the insert (stamping the
+    /// cell), ends the rest of its status slab and reclaims the slab. Returns what `read` returned,
+    /// whether the pause happened with the writer's status retired by its end, and the database.
+    fn read_across_an_inline_writers_retirement<R>(
+        read: impl FnOnce(&Versioned, &VTree, &mut Descender, &Snapshot) -> Result<R>,
+    ) -> (Result<R>, bool, Versioned) {
+        let v = db().with_validation(Validation::Snapshot);
+        v.mark_tree_byte_order(0);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut w = v.clock.begin().unwrap();
+        let raw = w.id ^ TX;
+        let inserted = t
+            .put_sorted_fresh_batch(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut w,
+                &[(&RETIRED_KEY[..], &b"v"[..])],
+            )
+            .unwrap();
+        assert!(matches!(inserted, BatchInsertOutcome::AllInserted));
+        let word = t
+            .tree
+            .read_cell(&v.pool, &mut d, &RETIRED_KEY, |cell, _| {
+                Ok(Some((cell.and_then(|c| c.inline_writer), false)))
+            })
+            .unwrap();
+        assert_eq!(
+            word,
+            Some(w.id),
+            "a fresh insert keeps its writer's id inline"
+        );
+        let before = w.snapshot().committed_only();
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        BEFORE_RESOLVE_PIN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                paused_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            }));
+        });
+        let (got, retired) = std::thread::scope(|s| {
+            let shared = &v;
+            let retire = s.spawn(move || {
+                let v = shared;
+                // Disconnected when `read` resolved no inline writer's word.
+                paused_rx.recv().ok().map(|()| {
+                    let mut d = Descender::new();
+                    v.commit(w, &mut d).unwrap();
+                    for _ in 1..STATUS_SLAB_LEN {
+                        let filler = v.clock.begin().unwrap();
+                        v.abort(filler, &mut d).unwrap();
+                    }
+                    v.clock.try_reclaim_status_slabs();
+                    let retired = v.clock.statuses.resolve(raw) == TxnStatus::Unknown;
+                    go_tx.send(()).unwrap();
+                    retired
+                })
+            });
+            let got = read(&v, &t, &mut d, &before);
+            BEFORE_RESOLVE_PIN.with(|h| h.borrow_mut().take());
+            (got, retire.join().unwrap())
+        });
+        (got, retired == Some(true), v)
+    }
+
+    /// AC-NS.2.1, CLAUDE.md §3 (swarm-n0-100m-10m LOSS #2): each lock-free point read (`get`,
+    /// `read_value_fast`, `get_into_checked` with and without the unsealed check) reads an
+    /// `INLINE_WRITER` cell's word under the leaf's seqlock, and before it resolves the word the
+    /// writer commits, the cell is stamped and the writer's status slab is retired and reclaimed.
+    /// Expect: the read retries under the leaf's latch and answers as its snapshot sees the row
+    /// (absent; committed past it for the unsealed check), never an unknown-writer error; and a
+    /// snapshot taken after the commit sees the row.
+    #[test]
+    fn n0_an_optimistic_read_whose_inline_writer_retires_before_it_resolves_retries_latched() {
+        let (got, retired, _) = read_across_an_inline_writers_retirement(|v, t, d, snap| {
+            t.get(&v.pool, d, &v.clock, snap, &RETIRED_KEY)
+        });
+        assert!(retired, "get: paused with the writer's status retired");
+        assert_eq!(
+            got.unwrap(),
+            None,
+            "get: the insert committed past the snapshot"
+        );
+
+        let (got, retired, _) = read_across_an_inline_writers_retirement(|v, t, d, snap| {
+            let mut scratch = Vec::new();
+            let ctx = FastReadCtx {
+                pool: &v.pool,
+                descender: d,
+                clock: &v.clock,
+                snap,
+                scratch: &mut scratch,
+            };
+            t.read_value_fast(ctx, &RETIRED_KEY, |row| Ok(row.to_vec()))
+        });
+        assert!(
+            retired,
+            "read_value_fast: paused with the writer's status retired"
+        );
+        assert_eq!(
+            got.unwrap(),
+            None,
+            "read_value_fast: committed past the snapshot"
+        );
+
+        for check_unsealed in [false, true] {
+            let (got, retired, v) = read_across_an_inline_writers_retirement(|v, t, d, snap| {
+                let ctx = GetIntoCtx {
+                    pool: &v.pool,
+                    clock: &v.clock,
+                    snap,
+                    check_unsealed,
+                };
+                t.get_into_checked(ctx, d, &RETIRED_KEY, &mut Vec::new())
+            });
+            assert!(
+                retired,
+                "get_into_checked: paused with the writer's status retired"
+            );
+            let want = if check_unsealed {
+                GetIntoState::NewerCommitted
+            } else {
+                GetIntoState::Absent
+            };
+            assert_eq!(got.unwrap(), want, "get_into_checked({check_unsealed})");
+
+            let t = v.tree(0).unwrap();
+            let mut d = Descender::new();
+            let after = v.clock.begin().unwrap();
+            assert_eq!(
+                t.get(&v.pool, &mut d, &v.clock, &after.snapshot(), &RETIRED_KEY)
+                    .unwrap(),
+                Some(b"v".to_vec()),
+                "a snapshot after the commit sees the row"
+            );
+            v.abort(after, &mut d).unwrap();
+        }
     }
 
     /// AC-NS.2.1, CLAUDE.md §2 (from rev2-v2-agy `take-inline-prune-budget-leak`): a head shard
