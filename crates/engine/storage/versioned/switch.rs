@@ -1510,7 +1510,9 @@ impl Switch {
     /// settle only externally owed commits ([`Switch::settle_snapshot`]) so concurrent group-commit
     /// writers pipeline freely: an autocommit write's own `F_FULLFSYNC` covers its snapshot before
     /// it returns, and whatever a write shows before its commit is durable settles the snapshot
-    /// first ([`Switch::settle_open_snapshot`]).
+    /// first ([`Switch::settle_open_snapshot`]). A transaction is installed only once its snapshot
+    /// settles: one that cannot settle is dropped with its worker slot, and the connection is left
+    /// with none ([`Switch::settle_before_install`]).
     fn txn_locked(
         &self,
         state: &mut SwitchStateGuard<'_>,
@@ -1521,9 +1523,18 @@ impl Switch {
             ActiveTx::Txn(txn) => {
                 let txn = txn.clone();
                 if !for_write {
-                    let start = txn.lock().as_ref().map(|txn| txn.start);
-                    if let Some(start) = start {
-                        self.settle_read_unlocked(state, start)?;
+                    let begun = txn.lock().as_ref().map(|txn| (txn.id, txn.start));
+                    if let Some((id, start)) = begun {
+                        if self.read_waits(start) {
+                            state.unlocked(|| self.settle_durable(start))?;
+                            let still_open = matches!(&state.tx, ActiveTx::Txn(cur) if Arc::ptr_eq(cur, &txn))
+                                && txn.lock().as_ref().is_some_and(|txn| txn.id == id);
+                            if !still_open {
+                                return Err(LimboError::TxError(
+                                    "versioned storage: the connection's transaction ended while a read waited for its snapshot to be durable".into(),
+                                ));
+                            }
+                        }
                     }
                 }
                 return Ok(txn);
@@ -1579,12 +1590,14 @@ impl Switch {
                     return Err(err);
                 }
                 if let Some(start) = rebegun_at {
-                    state.tx = ActiveTx::Txn(warm.clone());
-                    if for_write {
-                        self.settle_snapshot(state, start)?;
-                    } else {
-                        self.settle_read_unlocked(state, start)?;
+                    if let Err(e) = self.settle_before_install(state, for_write, start) {
+                        *warm.lock() = None;
+                        if state.spare_txn.is_none() {
+                            state.spare_txn = Some(SpareTxn::Empty(warm));
+                        }
+                        return Err(e);
                     }
+                    state.tx = ActiveTx::Txn(warm.clone());
                     return Ok(warm);
                 }
                 *warm.lock() = None;
@@ -1619,7 +1632,15 @@ impl Switch {
         if header_at != u64::MAX {
             began.schema_seen_by(header_at);
         }
-        let start = began.start;
+        if let Err(e) = self.settle_before_install(state, for_write, began.start) {
+            drop(began);
+            if let Some(spare) = spare_empty {
+                if state.spare_txn.is_none() {
+                    state.spare_txn = Some(SpareTxn::Empty(spare));
+                }
+            }
+            return Err(e);
+        }
         let txn = match spare_empty {
             Some(spare) if Arc::strong_count(&spare) == 1 => {
                 *spare.lock() = Some(began);
@@ -1628,12 +1649,31 @@ impl Switch {
             _ => Arc::new(Mutex::new(Some(began))),
         };
         state.tx = ActiveTx::Txn(txn.clone());
+        Ok(txn)
+    }
+
+    /// Settles a transaction begun at `start` before the connection's state takes it: at `FULL`, a
+    /// write's externally owed commits ([`Switch::settle_snapshot`]), a read's whole snapshot
+    /// ([`Switch::settle_read_unlocked`]). The state is unlocked across any wait, so a statement
+    /// that began the connection's transaction meanwhile refuses this one rather than be replaced.
+    fn settle_before_install(
+        &self,
+        state: &mut SwitchStateGuard<'_>,
+        for_write: bool,
+        start: Ts,
+    ) -> Result<()> {
         if for_write {
             self.settle_snapshot(state, start)?;
         } else {
             self.settle_read_unlocked(state, start)?;
         }
-        Ok(txn)
+        if matches!(state.tx, ActiveTx::None) {
+            Ok(())
+        } else {
+            Err(LimboError::TxError(
+                "versioned storage: another statement began the connection's transaction while this one's snapshot settled".into(),
+            ))
+        }
     }
 
     /// Makes durable what the connection's `FULL` snapshot begun at `start` would show undurable
@@ -1668,7 +1708,7 @@ impl Switch {
     /// `Acquire` load past the mode check.
     #[inline]
     fn settle_read_ts(&self, start: Ts) -> Result<()> {
-        if self.sync_mode() != SyncMode::Full || start <= self.db.durable_published() {
+        if !self.read_waits(start) {
             return Ok(());
         }
         self.settle_durable(start)
@@ -1678,10 +1718,17 @@ impl Switch {
     /// wait.
     #[inline]
     fn settle_read_unlocked(&self, state: &mut SwitchStateGuard<'_>, start: Ts) -> Result<()> {
-        if self.sync_mode() != SyncMode::Full || start <= self.db.durable_published() {
+        if !self.read_waits(start) {
             return Ok(());
         }
         state.unlocked(|| self.settle_durable(start))
+    }
+
+    /// Whether a `FULL` read at `start` must wait for durability before it reads: its snapshot
+    /// holds a commit past `durable_published`.
+    #[inline]
+    fn read_waits(&self, start: Ts) -> bool {
+        self.sync_mode() == SyncMode::Full && start > self.db.durable_published()
     }
 
     fn is_ssi(&self, state: &SwitchState) -> bool {
@@ -4108,5 +4155,81 @@ mod tests {
             sync_res.is_err(),
             "synchronous write after poisoned flush must return Err, got {sync_res:?}"
         );
+    }
+
+    /// T-T1.3.1 (rev6 v1-agy P3 #1): a `FULL` read whose snapshot cannot be made durable is
+    /// refused and leaves its connection no transaction, whether it began fresh or rebegan a warm
+    /// spare: do a read past another connection's unflushed `OFF` commit while the next sync
+    /// barrier fails, expect `Err`, no transaction installed, and no live one kept as the spare
+    /// (so no worker slot stays pinned).
+    #[test]
+    fn a_read_whose_snapshot_cannot_settle_leaves_no_transaction() {
+        use super::{ActiveTx, SpareTxn};
+
+        for warm in [false, true] {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+            let open = || {
+                db.connect(ConnectOpts::new().with_versioned_storage())
+                    .unwrap()
+            };
+            let (setup, r, off) = (open(), open(), open());
+            setup
+                .execute("CREATE TABLE kv (id INTEGER PRIMARY KEY)")
+                .unwrap();
+            if warm {
+                r.execute("INSERT INTO kv VALUES (1)").unwrap();
+            }
+            let storage = r.versioned_storage().unwrap();
+            storage.sync_through(storage.newest()).unwrap();
+            off.execute("PRAGMA synchronous = OFF").unwrap();
+            off.execute("INSERT INTO kv VALUES (2)").unwrap();
+            assert!(
+                storage.durable_published() < off.last_versioned_commit_ts(),
+                "warm={warm}: non-vacuity: the OFF commit starts unflushed"
+            );
+            storage
+                .sim
+                .as_ref()
+                .expect("in-memory simulated disk")
+                .inject_fault_after(0, super::super::io_ring::FaultStage::SyncBarrier);
+
+            let mut seen = None;
+            r.each_versioned(|switch| {
+                let spare_was_warm =
+                    matches!(switch.state.lock().spare_txn, Some(SpareTxn::Warm(_)));
+                let read = switch.reading(false).map(|_| ());
+                let state = switch.state.lock();
+                let installed = !matches!(state.tx, ActiveTx::None);
+                let spare_live = match &state.spare_txn {
+                    Some(SpareTxn::Warm(shell) | SpareTxn::Empty(shell)) => shell
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|txn| !txn.can_rebegin_in_place()),
+                    None => false,
+                };
+                seen = Some((spare_was_warm, read, installed, spare_live));
+                Ok(())
+            })
+            .unwrap();
+            let (spare_was_warm, read, installed, spare_live) =
+                seen.expect("the connection's main versioned storage");
+            assert_eq!(
+                spare_was_warm, warm,
+                "warm={warm}: non-vacuity: the begin takes the arm under test"
+            );
+            assert!(
+                read.is_err(),
+                "warm={warm}: a read whose snapshot cannot settle is refused"
+            );
+            assert!(
+                !installed,
+                "warm={warm}: the refused read leaves no transaction installed"
+            );
+            assert!(
+                !spare_live,
+                "warm={warm}: the refused read keeps no live transaction as the spare"
+            );
+        }
     }
 }

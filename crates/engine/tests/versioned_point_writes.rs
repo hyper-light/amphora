@@ -2867,7 +2867,9 @@ fn t_t1_3_1_full_reads_settle_unacknowledged_peer_deferred_commits_across_all_en
     }
 
     // (d) Switch::renew() in READ COMMITTED renewing past durable_published onto an unacknowledged
-    // peer Deferred commit without any OFF/catalog watermark.
+    // peer Deferred commit: r's explicit write settles its own snapshot as it halts, so a third
+    // connection's later commit at `synchronous = OFF` (unflushed_external_ts > durable_published)
+    // is what sends the renewal to `visible`, where the Deferred commit made after it waits.
     {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("live");
@@ -2877,6 +2879,9 @@ fn t_t1_3_1_full_reads_settle_unacknowledged_peer_deferred_commits_across_all_en
             .connect(ConnectOpts::new().with_versioned_storage())
             .unwrap();
         let w_def = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let w_off = db
             .connect(ConnectOpts::new().with_versioned_storage())
             .unwrap();
         r.execute("CREATE TABLE items(id BIGINT PRIMARY KEY, qty BIGINT)")
@@ -2896,12 +2901,20 @@ fn t_t1_3_1_full_reads_settle_unacknowledged_peer_deferred_commits_across_all_en
 
         r.set_isolation(amphora_engine::storage::versioned::switch::Level::ReadCommitted);
         r.execute("BEGIN").unwrap();
-        // Write begins at visible = ts_def1 so txn.max_seen_ts() > durable_published.
         r.execute("INSERT INTO side VALUES (1)").unwrap();
+
+        w_off.execute("PRAGMA synchronous = OFF").unwrap();
+        w_off.execute("INSERT INTO items VALUES (2, 20)").unwrap();
+        let ts_off = w_off.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < ts_off,
+            "rc-renew: non-vacuity: the OFF commit starts unflushed"
+        );
 
         w_def.execute("INSERT INTO items VALUES (55, 550)").unwrap();
         let ts_def2 = w_def.last_versioned_commit_ts();
         assert!(ts_def2 > ts_def1);
+        assert!(ts_def2 > ts_off);
         assert!(
             storage.durable_published() < ts_def2,
             "rc-renew: non-vacuity: second deferred commit starts undurable"

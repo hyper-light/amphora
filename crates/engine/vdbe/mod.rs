@@ -1119,6 +1119,10 @@ pub struct ProgramState {
     /// The connection's `total_changes()` when this statement began: what a refused commit puts
     /// it back to, its triggers' rows (counted as each of their steps ends) included (AC-NS.2.1).
     total_changes_before: i64,
+    /// Whether this statement's first `RETURNING` row made durable the snapshot its rows show
+    /// ([`Program::settle_shown_snapshot`]); the rest show that same snapshot, or one a READ
+    /// COMMITTED renewal settled as it began, so they skip the wait (T-T1.3.1).
+    full_row_settled: bool,
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
@@ -1548,6 +1552,7 @@ impl ProgramState {
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
             total_changes_before: 0,
+            full_row_settled: false,
             explain_state: RwLock::new(ExplainState::default()),
             pending_fail_error: None,
             pending_fail_prepare_error: None,
@@ -3211,6 +3216,7 @@ impl Program {
         state.async_commit_durability = waker.is_some();
         if self.change_cnt_on && state.execution_state == ProgramExecutionState::Init {
             state.total_changes_before = self.connection.total_changes();
+            state.full_row_settled = false;
         }
         state.execution_state = ProgramExecutionState::Running;
         let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
@@ -3226,10 +3232,15 @@ impl Program {
         }
         // A write's `RETURNING` row shows its snapshot before its own commit is durable.
         let result = match result {
-            ProgramStep::Row if self.change_cnt_on => match self.settle_shown_snapshot() {
-                Ok(()) => ProgramStep::Row,
-                Err(e) => ProgramStep::Error(Box::new(e)),
-            },
+            ProgramStep::Row if self.change_cnt_on && !state.full_row_settled => {
+                match self.settle_shown_snapshot() {
+                    Ok(()) => {
+                        state.full_row_settled = true;
+                        ProgramStep::Row
+                    }
+                    Err(e) => ProgramStep::Error(Box::new(e)),
+                }
+            }
             other => other,
         };
         match &result {
