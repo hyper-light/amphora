@@ -6986,3 +6986,85 @@ fn w4b3_r11_temp_target_function_and_pg_quoted_statement_cte() {
         }
     }
 }
+
+/// Peak and final thread-live heap bytes, relative to the start, while `work` runs.
+fn count_thread_peak_and_end_live_bytes<T>(work: impl FnOnce() -> T) -> (T, i64, i64) {
+    ALLOC_COUNT.with(|n| n.set(0));
+    ALLOC_BYTES.with(|b| b.set(0));
+    DEALLOC_BYTES.with(|b| b.set(0));
+    LIVE_BYTES.with(|l| l.set(0));
+    PEAK_LIVE_BYTES.with(|p| p.set(0));
+    ALLOC_COUNTING.with(|on| on.set(true));
+    let out = work();
+    ALLOC_COUNTING.with(|on| on.set(false));
+    (
+        out,
+        PEAK_LIVE_BYTES.with(Cell::get),
+        LIVE_BYTES.with(Cell::get),
+    )
+}
+
+/// `AC-T1.1.1`, `AC-MB.1.2` (wide-row `COPY` within its memory budget): a sorted fresh batch of
+/// `rows` rows, each with a `pad`-byte text that fits a leaf cell, put by `bulk_insert_rows` on the
+/// versioned storage inside an open transaction. Returns the statement's transient heap: its
+/// peak less what it kept.
+fn versioned_leaf_batch_transient_bytes(rows: i64, pad: usize) -> i64 {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open(io, ":memory:", OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    conn.execute("CREATE TABLE wide (id INTEGER PRIMARY KEY, pad TEXT NOT NULL)")
+        .unwrap();
+    let text = "p".repeat(pad);
+    let batch: Vec<Vec<Value>> = (1..=rows)
+        .map(|id| vec![Value::from_i64(id), Value::build_text(text.clone())])
+        .collect();
+    conn.execute("BEGIN").unwrap();
+    let (out, peak, kept) = count_thread_peak_and_end_live_bytes(|| {
+        conn.bulk_insert_rows(
+            "wide",
+            None,
+            &batch,
+            amphora_engine::BulkInsertOpts::default(),
+        )
+        .unwrap()
+    });
+    conn.execute("COMMIT").unwrap();
+    assert!(out.used_fast_path, "the batch must run the bulk fast path");
+    assert_eq!(out.rows_inserted, u64::try_from(rows).unwrap());
+    let count = conn
+        .prepare("SELECT count(*), sum(length(pad)) FROM wide")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        count,
+        vec![vec![
+            Value::from_i64(rows),
+            Value::from_i64(rows * i64::try_from(pad).unwrap()),
+        ]]
+    );
+    peak - kept
+}
+
+/// `AC-T1.1.1`, `AC-MB.1.2`: the leaf-batched sorted insert on the versioned storage holds its
+/// records a leaf page at a time, never a second copy of the whole batch's payloads: doubling the
+/// batch grows the statement's transient heap by less than two payload copies per added row (the
+/// one staged copy of each row's values `bulk_insert_rows` clones, plus their slots).
+#[test]
+fn versioned_leaf_batch_transient_heap_grows_by_one_payload_copy_per_row() {
+    const PAD: usize = 600;
+    const ROWS: i64 = 512;
+    let once = versioned_leaf_batch_transient_bytes(ROWS, PAD);
+    let twice = versioned_leaf_batch_transient_bytes(2 * ROWS, PAD);
+    let per_row = (twice - once) / ROWS;
+    println!(
+        "leaf batch transient: {ROWS} rows {once} B, {} rows {twice} B, {per_row} B/row",
+        2 * ROWS
+    );
+    assert!(
+        per_row < 2 * i64::try_from(PAD).unwrap(),
+        "transient heap grew {per_row} B per {PAD} B row ({once} B -> {twice} B)"
+    );
+}
