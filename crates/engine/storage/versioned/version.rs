@@ -10436,10 +10436,10 @@ impl Versioned {
                             }
                             Ok(()) => {
                                 let turn = redo.current_turn();
-                                if !self.clock.epoch_dirty.load(Ordering::Relaxed) {
+                                if !self.clock.epoch_dirty.load(Ordering::Acquire) {
                                     self.clock.epoch_dirty.store(true, Ordering::Release);
                                 }
-                                if !self.clock.any_parallel.load(Ordering::Relaxed) {
+                                if !self.clock.any_parallel.load(Ordering::Acquire) {
                                     self.clock.any_parallel.store(true, Ordering::Release);
                                 }
                                 let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
