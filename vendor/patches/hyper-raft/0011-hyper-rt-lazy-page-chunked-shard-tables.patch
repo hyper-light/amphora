@@ -1,11 +1,11 @@
 Subject: hyper-rt: lazy page-chunked shard tables
-Why: SWARM-HYPER-RT-LAZY-SLABS: amphora start idle at ulimit -n 1,048,576 held 686.4 MiB resident, 97% of it hyper-rt's per-shard tables built whole and initialized at the build (tasks, timers, waits, their free stacks and rings, the run queue, the loop's task slots, the wheel, the readiness handle table). They now grow a base page (RuntimeConfig::page_bytes) at a time as their slots are first handed out, the configured counts kept as the exact refusal ceiling, growth refused with a typed error where a task asked, never in the loop.
+Why: SWARM-HYPER-RT-LAZY-SLABS and REV-HYPER-RT-SLABS: amphora start idle at ulimit -n 1,048,576 held 686.4 MiB resident, 97% of it hyper-rt's per-shard tables built whole and initialized at the build (tasks, timers, waits, their free stacks and rings, the run queue, the loop's task slots, the wheel, the readiness handle table). They now grow a base page (RuntimeConfig::page_bytes, refused when zero) at a time as their slots are first handed out, a growth at a slot growing every chunk below it, rooms doubling, the configured counts kept as the exact refusal ceiling, growth refused with a typed error where a task asked, never in the loop; the loop takes the chunks the desk grew when it builds its tables and before it cancels anything, so a shard dropped or stopped cancels every task its desk took (the public LocalQueue::new takes the base page, and LocalQueue::reserve makes room for a slot and every slot below it).
 
 diff --git a/crates/hyper-rt/src/cells.rs b/crates/hyper-rt/src/cells.rs
-index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47cad0cc281 100644
+index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..047a729d2aa122da0a3452d3d71a92db57041b5b 100644
 --- a/crates/hyper-rt/src/cells.rs
 +++ b/crates/hyper-rt/src/cells.rs
-@@ -1,11 +1,465 @@
+@@ -1,11 +1,491 @@
 -//! The two shapes a shard's desk is built from (docs/runtime.md §3.4): a bounded first-in-first-out
 -//! ring and a bounded stack, both of `Cell`s, both sized once at the shard's build and never grown.
 +//! The shapes a shard's desk is built from (docs/runtime.md §3.4): a bounded first-in-first-out ring, a
@@ -41,6 +41,21 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +    slots.saturating_mul(std::mem::size_of::<T>())
 +}
 +
++/// The room a buffer of `room` values grows to so it holds `at_least` (at most `bound`): `None` when it
++/// already does, else double its room, at least `step` values and `at_least`, never past `bound`. Doubling
++/// moves a buffer filled one value at a time `log2` times rather than once a step.
++fn grow_room(room: usize, at_least: usize, step: usize, bound: usize) -> Option<usize> {
++    (room < at_least.min(bound)).then(|| room.saturating_mul(2).max(step).max(at_least).min(bound))
++}
++
++/// The refusal of a buffer grown to `want` values of `T`: the bytes it asked the allocator for.
++fn refused_room<T>(want: usize) -> RtError {
++    RtError::Mem(MemError::RegionRefused {
++        len: chunk_bytes::<T>(want),
++        code: None,
++    })
++}
++
 +/// `slots` values made by `make`, or the allocator's refusal: a chunk is reserved before it is filled.
 +fn try_chunk<T>(slots: usize, mut make: impl FnMut() -> T) -> Result<Box<[T]>, RtError> {
 +    let mut values = Vec::new();
@@ -54,13 +69,25 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +    Ok(values.into_boxed_slice())
 +}
 +
-+/// A table of at most `capacity` values, grown a chunk at a time as its slots are first used. Index `i` is
-+/// in chunk `i >> shift`, at `i & mask`; the chunk directory is sized once, at the build, one pointer a
-+/// chunk, and a grown chunk never moves or shrinks, so a reference into it lives as long as the table.
++/// The slots of chunk `chunk` of a table of `capacity` slots in chunks of `1 << shift`: a whole chunk, or
++/// what is left of the capacity for the last.
++fn chunk_len(capacity: usize, shift: u32, chunk: usize) -> usize {
++    let start = chunk.checked_shl(shift).unwrap_or(usize::MAX);
++    capacity
++        .saturating_sub(start)
++        .min(1usize.checked_shl(shift).unwrap_or(usize::MAX))
++}
++
++/// A table of at most `capacity` values, grown a chunk at a time as its slots are first used, every chunk
++/// below the highest grown one grown too. Index `i` is in chunk `i >> shift`, at `i & mask`; the chunk
++/// directory is sized once, at the build, two words a chunk, and a grown chunk never moves or shrinks, so a
++/// reference into it lives as long as the table.
 +pub(crate) struct Slab<T> {
 +    chunks: Box<[OnceCell<Box<[T]>>]>,
 +    shift: u32,
 +    capacity: usize,
++    /// Chunks grown: `0..grown`.
++    grown: Cell<usize>,
 +}
 +
 +impl<T> std::fmt::Debug for Slab<T> {
@@ -84,6 +111,7 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +                .collect(),
 +            shift,
 +            capacity,
++            grown: Cell::new(0),
 +        }
 +    }
 +
@@ -100,6 +128,7 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +            chunks: Box::new([chunk]),
 +            shift,
 +            capacity,
++            grown: Cell::new(1),
 +        }
 +    }
 +
@@ -115,20 +144,11 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +
 +    /// Chunks grown so far.
 +    pub(crate) fn grown_chunks(&self) -> usize {
-+        self.chunks
-+            .iter()
-+            .filter(|chunk| chunk.get().is_some())
-+            .count()
++        self.grown.get()
 +    }
 +
 +    fn mask(&self) -> usize {
 +        self.chunk_slots().wrapping_sub(1)
-+    }
-+
-+    /// Slots chunk `chunk` holds: a whole chunk, or what is left of the capacity for the last.
-+    fn chunk_len(&self, chunk: usize) -> usize {
-+        let start = chunk.checked_shl(self.shift).unwrap_or(usize::MAX);
-+        self.capacity.saturating_sub(start).min(self.chunk_slots())
 +    }
 +
 +    /// The value at `index`, if its chunk is grown.
@@ -150,27 +170,32 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +            .get_mut(index & mask)
 +    }
 +
-+    /// Grows the chunk holding `index`, its values made by `make`, unless it is grown: `Capacity` past the
-+    /// table's bound, `Mem` when the allocator refuses the chunk.
-+    pub(crate) fn grow(&self, index: usize, make: impl FnMut() -> T) -> Result<&T, RtError> {
-+        let refused = RtError::Capacity {
++    /// Grows the chunk holding `index` and every chunk below it not yet grown, their values made by `make`:
++    /// `Capacity` past the table's bound, `Mem` when the allocator refuses a chunk (the chunks below it kept).
++    pub(crate) fn grow(&self, index: usize, mut make: impl FnMut() -> T) -> Result<&T, RtError> {
++        let refused = || RtError::Capacity {
 +            what: "slab slots",
 +            bound: self.capacity,
 +        };
 +        if index >= self.capacity {
-+            return Err(refused);
++            return Err(refused());
 +        }
-+        let chunk = index.checked_shr(self.shift).unwrap_or(usize::MAX);
-+        let cell = self.chunks.get(chunk).ok_or(refused)?;
-+        if cell.get().is_none() {
-+            let _ = cell.set(try_chunk(self.chunk_len(chunk), make)?);
++        let target = index.checked_shr(self.shift).unwrap_or(usize::MAX);
++        for chunk in self.grown.get()..=target {
++            let cell = self.chunks.get(chunk).ok_or_else(refused)?;
++            if cell.get().is_none() {
++                let _ = cell.set(try_chunk(
++                    chunk_len(self.capacity, self.shift, chunk),
++                    &mut make,
++                )?);
++            }
++            self.grown.set(chunk.saturating_add(1));
 +        }
-+        cell.get()
++        self.chunks
++            .get(target)
++            .and_then(OnceCell::get)
 +            .and_then(|values| values.get(index & self.mask()))
-+            .ok_or(RtError::Capacity {
-+                what: "slab slots",
-+                bound: self.capacity,
-+            })
++            .ok_or_else(refused)
 +    }
 +
 +    /// The grown values with their indices, in index order.
@@ -178,6 +203,7 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +        let shift = self.shift;
 +        self.chunks
 +            .iter()
++            .take(self.grown.get())
 +            .enumerate()
 +            .filter_map(|(chunk, values)| Some((chunk, values.get()?)))
 +            .flat_map(move |(chunk, values)| {
@@ -192,8 +218,10 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +    /// The grown values with their indices, in index order.
 +    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut T)> {
 +        let shift = self.shift;
++        let grown = self.grown.get();
 +        self.chunks
 +            .iter_mut()
++            .take(grown)
 +            .enumerate()
 +            .filter_map(|(chunk, values)| Some((chunk, values.get_mut()?)))
 +            .flat_map(move |(chunk, values)| {
@@ -225,8 +253,7 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +            .finish()
 +    }
 +}
- 
--use std::cell::Cell;
++
 +impl<T> SlotTable<T> {
 +    /// A table of at most `capacity` slots in chunks of one base page of `page_bytes`; nothing grown.
 +    pub(crate) fn new(capacity: usize, page_bytes: usize) -> Self {
@@ -249,7 +276,8 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +        self.returned.set(returned);
 +        held
 +    }
-+
+ 
+-use std::cell::Cell;
 +    /// Slots ever handed out: every slot below it has its chunk grown.
 +    pub(crate) fn high_water(&self) -> usize {
 +        self.fresh.get()
@@ -283,25 +311,21 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +        fresh(next)
 +    }
 +
-+    /// Room on the given-back stack for every slot of the chunk holding `next`.
++    /// Room on the given-back stack for slot `next` and every slot below it: doubled when it runs out, from a
++    /// chunk's slots, up to the capacity, so `n` fresh slots move the stack `log2(n)` times.
 +    fn reserve_returned(&self, next: usize) -> Result<(), RtError> {
 +        let mut returned = self.returned.take();
-+        let room = returned.capacity();
-+        let grown = if room <= next {
-+            let want = next
-+                .saturating_add(self.slots.chunk_slots())
-+                .min(self.slots.capacity());
++        let grown = grow_room(
++            returned.capacity(),
++            next.saturating_add(1),
++            self.slots.chunk_slots(),
++            self.slots.capacity(),
++        )
++        .map_or(Ok(()), |want| {
 +            returned
 +                .try_reserve_exact(want.saturating_sub(returned.len()))
-+                .map_err(|_| {
-+                    RtError::Mem(MemError::RegionRefused {
-+                        len: chunk_bytes::<u32>(want.saturating_sub(room)),
-+                        code: None,
-+                    })
-+                })
-+        } else {
-+            Ok(())
-+        };
++                .map_err(|_| refused_room::<u32>(want))
++        });
 +        self.returned.set(returned);
 +        grown
 +    }
@@ -364,10 +388,10 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +    chunks: Box<[StagedChunk<T>]>,
 +    shift: u32,
 +    capacity: usize,
-+    /// Chunks grown so far, in order: slots are handed out in order, so chunk `n` is grown after `n - 1`.
++    /// Chunks grown: `0..grown`, each with every chunk below it.
 +    grown: Cell<usize>,
-+    /// Whether a grown chunk waits to be adopted.
-+    pending: Cell<bool>,
++    /// Chunks the loop's table took: `0..adopted`; `adopted..grown` wait for its next look.
++    adopted: Cell<usize>,
 +    make: fn() -> T,
 +}
 +
@@ -393,90 +417,92 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +            shift,
 +            capacity,
 +            grown: Cell::new(0),
-+            pending: Cell::new(false),
++            adopted: Cell::new(0),
 +            make,
 +        }
 +    }
 +
-+    /// A table the loop owns with this stage's chunks: empty until it adopts them.
++    /// The table the loop owns with this stage's chunks: those grown so far, and the later ones as it adopts
++    /// them ([`Stage::adopt_into`]). A stage has one table.
 +    pub(crate) fn table(&self) -> Slab<T> {
-+        Slab {
++        let mut table = Slab {
 +            chunks: (0..self.chunks.len()).map(|_| OnceCell::new()).collect(),
 +            shift: self.shift,
 +            capacity: self.capacity,
-+        }
++            grown: Cell::new(0),
++        };
++        self.adopt_into(&mut table);
++        table
 +    }
 +
-+    /// Grows the chunk holding `index`, unless it was grown: `Capacity` past the bound, `Mem` when the
-+    /// allocator refuses the chunk.
++    /// Grows the chunk holding `index` and every chunk below it not yet grown: `Capacity` past the bound,
++    /// `Mem` when the allocator refuses a chunk (the chunks below it kept).
 +    pub(crate) fn grow(&self, index: usize) -> Result<(), RtError> {
-+        let refused = RtError::Capacity {
++        let refused = || RtError::Capacity {
 +            what: "slab slots",
 +            bound: self.capacity,
 +        };
 +        if index >= self.capacity {
-+            return Err(refused);
++            return Err(refused());
 +        }
-+        let chunk = index.checked_shr(self.shift).unwrap_or(usize::MAX);
-+        if chunk < self.grown.get() {
-+            return Ok(());
++        let target = index.checked_shr(self.shift).unwrap_or(usize::MAX);
++        for chunk in self.grown.get()..=target {
++            let cell = self.chunks.get(chunk).ok_or_else(refused)?;
++            cell.set(Some(try_chunk(
++                chunk_len(self.capacity, self.shift, chunk),
++                self.make,
++            )?));
++            self.grown.set(chunk.saturating_add(1));
 +        }
-+        let cell = self.chunks.get(chunk).ok_or(refused)?;
-+        let start = chunk.checked_shl(self.shift).unwrap_or(usize::MAX);
-+        let slots = self
-+            .capacity
-+            .saturating_sub(start)
-+            .min(1usize.checked_shl(self.shift).unwrap_or(usize::MAX));
-+        cell.set(Some(try_chunk(slots, self.make)?));
-+        self.grown.set(chunk.saturating_add(1));
-+        self.pending.set(true);
 +        Ok(())
 +    }
 +
-+    /// Moves every chunk grown since the last look into `table`, which [`Stage::table`] made: one load when
-+    /// none was.
++    /// Moves every chunk grown since the last look into `table`, which [`Stage::table`] made: two loads when
++    /// none was, and one move a chunk when some were.
 +    #[inline]
 +    pub(crate) fn adopt_into(&self, table: &mut Slab<T>) {
-+        if !self.pending.replace(false) {
++        let (adopted, grown) = (self.adopted.get(), self.grown.get());
++        if adopted >= grown {
 +            return;
 +        }
-+        for (staged, owned) in self.chunks.iter().zip(table.chunks.iter_mut()) {
++        for (staged, owned) in self
++            .chunks
++            .iter()
++            .zip(table.chunks.iter_mut())
++            .take(grown)
++            .skip(adopted)
++        {
 +            if let Some(values) = staged.take() {
 +                let _ = owned.set(values);
 +            }
 +        }
++        self.adopted.set(grown);
++        table.grown.set(grown);
 +    }
 +}
 +
-+/// Room for `slots` more values in `deque`, grown to at least one base page of values past `at_least`
-+/// and at most `bound`: the step a desk's ring grows by when a fresh slot raises what it may hold.
++/// Room in `deque` for at least `at_least` values, at most `bound`: its room doubled when it runs out, from
++/// a base page of `page_bytes` of values. The step a desk's ring grows by when a fresh slot raises what it
++/// may hold; `n` fresh slots move the ring `log2(n)` times.
 +pub(crate) fn reserve_ring<T>(
 +    deque: &mut VecDeque<T>,
 +    at_least: usize,
 +    bound: usize,
 +    page_bytes: usize,
 +) -> Result<(), RtError> {
-+    let room = deque.capacity();
-+    if room >= at_least.min(bound) {
-+        return Ok(());
-+    }
 +    let step = 1usize
 +        .checked_shl(chunk_shift(page_bytes, std::mem::size_of::<T>()))
 +        .unwrap_or(1);
-+    let want = at_least.max(room.saturating_add(step)).min(bound);
-+    deque
-+        .try_reserve_exact(want.saturating_sub(deque.len()))
-+        .map_err(|_| {
-+            RtError::Mem(MemError::RegionRefused {
-+                len: chunk_bytes::<T>(want.saturating_sub(room)),
-+                code: None,
-+            })
-+        })
++    grow_room(deque.capacity(), at_least, step, bound).map_or(Ok(()), |want| {
++        deque
++            .try_reserve_exact(want.saturating_sub(deque.len()))
++            .map_err(|_| refused_room::<T>(want))
++    })
 +}
  
  /// A value alone on its cache line: the largest line the runtime targets, Apple silicon's 128 bytes (64 on
  /// the x86_64 and other aarch64 cores it runs on). A word one set of threads writes, kept off a line another
-@@ -14,78 +468,76 @@ use std::cell::Cell;
+@@ -14,78 +494,89 @@ use std::cell::Cell;
  #[derive(Debug, Default)]
  pub(crate) struct Padded<T>(pub(crate) T);
  
@@ -491,8 +517,10 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 -    /// The index of the oldest value.
 -    head: Cell<usize>,
 -    /// Values held.
--    len: Cell<usize>,
 +    values: Cell<VecDeque<T>>,
++    /// `values.len()`, kept by `push` and `pop`: the loop's idle checks read one word rather than moving the
++    /// ring out of its cell and back.
+     len: Cell<usize>,
 +    bound: usize,
 +    page_bytes: usize,
  }
@@ -517,8 +545,8 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
          Self {
 -            slots: (0..capacity).map(|_| Cell::new(None)).collect(),
 -            head: Cell::new(0),
--            len: Cell::new(0),
 +            values: Cell::new(VecDeque::new()),
+             len: Cell::new(0),
 +            bound,
 +            page_bytes,
          }
@@ -532,11 +560,15 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +    }
 +
 +    /// Values held now.
++    #[inline]
 +    pub(crate) fn len(&self) -> usize {
-+        let values = self.values.take();
-+        let len = values.len();
-+        self.values.set(values);
-+        len
++        self.len.get()
++    }
++
++    /// Whether it holds nothing.
++    #[inline]
++    pub(crate) fn is_empty(&self) -> bool {
++        self.len.get() == 0
 +    }
 +
 +    /// Room for at least `at_least` values (at most the bound): `Mem` when the allocator refuses it.
@@ -575,6 +607,7 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 -        slot.set(Some(value));
 -        self.len.set(len.saturating_add(1));
 -        Ok(())
++        self.len.set(values.len());
 +        self.values.set(values);
 +        pushed
      }
@@ -584,8 +617,9 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
      pub(crate) fn pop(&self) -> Option<T> {
 -        let len = self.len.get();
 -        if len == 0 {
--            return None;
--        }
++        if self.is_empty() {
+             return None;
+         }
 -        let head = self.head.get();
 -        let value = self.slots.get(head)?.get();
 -        // `head` is below the capacity, so the next index is at most the capacity: it wraps by a comparison.
@@ -595,11 +629,12 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 -        self.len.set(len.wrapping_sub(1));
 +        let mut values = self.values.take();
 +        let value = values.pop_front();
++        self.len.set(values.len());
 +        self.values.set(values);
          value
      }
  }
-@@ -116,11 +568,6 @@ impl<T: Copy> CellStack<T> {
+@@ -116,11 +607,6 @@ impl<T: Copy> CellStack<T> {
          }
      }
  
@@ -611,7 +646,7 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
      /// Takes the most recently pushed value.
      pub(crate) fn pop(&self) -> Option<T> {
          let len = self.len.get().checked_sub(1)?;
-@@ -147,7 +594,8 @@ mod tests {
+@@ -147,7 +633,8 @@ mod tests {
  
      #[test]
      fn a_ring_is_first_in_first_out_and_refuses_past_its_capacity() {
@@ -621,7 +656,7 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
          for value in 0..3 {
              ring.push(value).unwrap();
          }
-@@ -158,17 +606,186 @@ mod tests {
+@@ -158,17 +645,279 @@ mod tests {
              std::iter::from_fn(|| ring.pop()).collect::<Vec<_>>(),
              [1, 2, 3]
          );
@@ -639,14 +674,16 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
          assert_eq!(ring.pop(), None);
      }
  
-+    /// The two base pages the tests grow across: 4 KiB (x86_64, most aarch64 Linux) and 64 KiB (aarch64
-+    /// Linux built for 64 KiB pages).
-+    const PAGES: [usize; 2] = [4096, 65536];
++    /// The base pages the tests grow across: 4 KiB (x86_64, most aarch64 Linux), 16 KiB (Apple silicon) and
++    /// 64 KiB (aarch64 Linux built for 64 KiB pages).
++    const PAGES: [usize; 3] = [4096, 16384, 65536];
 +
-+    /// T-T1-RT-SLAB-1: do grow a table of `u64` across three whole chunks and a partial fourth, one index at
-+    /// a time; expect each chunk to hold one base page of values (4096 / 8 = 512, 65536 / 8 = 8192), only
-+    /// the chunks touched to be grown, every index below the capacity readable once its chunk is, and the
-+    /// first index past the capacity refused as `Capacity` naming the bound.
++    /// T-T1-RT-SLAB-1: do grow a table of `u64` across three whole chunks and a partial fourth, first its
++    /// first index, then its last; expect each chunk to hold one base page of values (4096 / 8 = 512,
++    /// 16384 / 8 = 2048, 65536 / 8 = 8192), the first growth to grow the first chunk alone, the growth of
++    /// the last index to grow every chunk below it too (REV-HYPER-RT-SLABS P2: a slot's room is room for
++    /// every slot below it), every index below the capacity readable, and the first index past the capacity
++    /// refused as `Capacity` naming the bound.
 +    #[test]
 +    fn a_slab_grows_a_page_of_slots_at_a_time_and_refuses_past_its_capacity() {
 +        for page in PAGES {
@@ -661,12 +698,9 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +            assert!(slab.get(chunk - 1).is_some(), "the whole first chunk");
 +            assert!(slab.get(chunk).is_none(), "and nothing past it");
 +            assert_eq!(*slab.grow(capacity - 1, || 9).unwrap(), 9);
-+            assert_eq!(
-+                slab.grown_chunks(),
-+                2,
-+                "the last chunk alone, not those between"
-+            );
-+            assert!(slab.get(2 * chunk).is_none());
++            assert_eq!(slab.grown_chunks(), 4, "the last chunk and those between");
++            assert_eq!(slab.get(chunk - 1), Some(&7), "a grown chunk is kept");
++            assert_eq!(slab.get(2 * chunk), Some(&9));
 +            assert!(slab.get(capacity - 1).is_some());
 +            assert!(slab.get(capacity).is_none());
 +            assert_eq!(
@@ -678,9 +712,76 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +            );
 +            assert_eq!(
 +                slab.iter().map(|(index, _)| index).collect::<Vec<_>>(),
-+                (0..chunk).chain(3 * chunk..capacity).collect::<Vec<_>>(),
++                (0..capacity).collect::<Vec<_>>(),
 +                "the grown slots, in order"
 +            );
++        }
++    }
++
++    /// T-T1-RT-SLAB-11: do build tables of no slot and of one, and a table whose slot is larger than a base
++    /// page. Expect the empty table to refuse its first growth and hand out nothing, the one-slot table to
++    /// hand out slot 0 once and again after it is given back, and the large slots to take a chunk each,
++    /// every chunk below the last grown with it.
++    #[test]
++    fn tables_of_no_slot_one_slot_and_slots_past_a_page_hold_their_bounds() {
++        for page in PAGES {
++            let empty: SlotTable<u64> = SlotTable::new(0, page);
++            assert_eq!(empty.take(|| 0, |_| Ok(())).unwrap(), None);
++            assert!(Slab::<u64>::new(0, page).grow(0, || 0).is_err());
++            let one: SlotTable<u64> = SlotTable::new(1, page);
++            assert_eq!(one.take(|| 0, |_| Ok(())).unwrap(), Some(0));
++            assert_eq!(one.take(|| 0, |_| Ok(())).unwrap(), None);
++            one.give_back(0).unwrap();
++            assert_eq!(one.take(|| 0, |_| Ok(())).unwrap(), Some(0));
++            let large: Slab<[u8; 65537]> = Slab::new(3, page);
++            assert_eq!(large.chunk_slots(), 1, "one slot a chunk past a page");
++            assert_eq!(large.grow(2, || [5; 65537]).unwrap()[0], 5);
++            assert_eq!(large.grown_chunks(), 3);
++            assert!(large.get(0).is_some() && large.get(1).is_some());
++        }
++    }
++
++    /// T-T1-RT-SLAB-12 (REV-HYPER-RT-SLABS P2): do take every slot of a table of 100,000 one at a time,
++    /// and reserve a ring of 100,000 one value at a time, counting the times each one's room changes. Expect
++    /// at most `log2(100,000 / chunk) + 2` moves each (doubling), not one a chunk, and room for every slot
++    /// at the end, never past the bound.
++    #[test]
++    fn fresh_slots_move_the_given_back_stack_and_rings_a_logarithmic_number_of_times() {
++        const SLOTS: usize = 100_000;
++        for page in PAGES {
++            let table: SlotTable<u64> = SlotTable::new(SLOTS, page);
++            let ring: CellRing<u32> = CellRing::new(SLOTS, page);
++            let (mut stack_moves, mut ring_moves) = (0usize, 0usize);
++            let (mut stack_room, mut ring_room) = (0usize, 0usize);
++            for slot in 0..SLOTS {
++                table.take(|| 0, |_| Ok(())).unwrap();
++                ring.reserve(slot + 1).unwrap();
++                let returned = table.returned.take();
++                if returned.capacity() != stack_room {
++                    stack_room = returned.capacity();
++                    stack_moves += 1;
++                }
++                table.returned.set(returned);
++                let values = ring.values.take();
++                if values.capacity() != ring_room {
++                    ring_room = values.capacity();
++                    ring_moves += 1;
++                }
++                ring.values.set(values);
++            }
++            let chunk = table.slots.chunk_slots();
++            let most = usize::try_from((SLOTS / chunk).max(1).ilog2()).unwrap() + 2;
++            assert!(stack_moves <= most, "{stack_moves} > {most}, page {page}");
++            assert!(ring_moves <= most + 2, "{ring_moves} > {most}, page {page}");
++            assert!(stack_room >= SLOTS && ring_room >= SLOTS);
++            for slot in 0..SLOTS {
++                table.give_back(u32::try_from(slot).unwrap()).unwrap();
++            }
++            for value in 0..SLOTS {
++                ring.push(u32::try_from(value).unwrap()).unwrap();
++            }
++            assert_eq!(ring.push(0), Err(0), "never past its bound");
++            assert_eq!(ring.len(), SLOTS);
 +        }
 +    }
 +
@@ -807,14 +908,51 @@ index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47c
 +        assert!(stage.grow(1500).is_err(), "past the bound");
 +    }
 +
++    /// T-T1-RT-SLAB-13 (REV-HYPER-RT-SLABS P2/P3): do grow a stage at its first slot, adopt, then grow it at
++    /// a slot several chunks on, skipping those between, and adopt again; also make a table from a stage
++    /// already grown. Expect every chunk up to the far slot grown and readable in the loop's table after the
++    /// second adoption, and a table made after a growth to read that growth with no adoption.
++    #[test]
++    fn a_stage_grown_past_its_next_chunk_grows_those_between_and_a_new_table_holds_what_was_grown()
++    {
++        for page in PAGES {
++            let chunk = page / 8;
++            let stage: Stage<u64> = Stage::new(5 * chunk, page, || 3);
++            let mut table = stage.table();
++            stage.grow(0).unwrap();
++            stage.adopt_into(&mut table);
++            stage.grow(4 * chunk).unwrap();
++            stage.adopt_into(&mut table);
++            assert_eq!(table.grown_chunks(), 5);
++            for index in [chunk, 2 * chunk + 1, 3 * chunk, 5 * chunk - 1] {
++                assert_eq!(table.get(index), Some(&3), "slot {index}, page {page}");
++            }
++            let grown_first: Stage<u64> = Stage::new(chunk + 1, page, || 4);
++            grown_first.grow(0).unwrap();
++            let table = grown_first.table();
++            assert_eq!(table.get(chunk - 1), Some(&4), "no adoption, page {page}");
++            assert!(table.get(chunk).is_none());
++        }
++    }
++
      #[test]
      fn a_stack_hands_back_what_was_pushed_last_and_refuses_past_its_capacity() {
          let stack = CellStack::full_of([1u32, 2, 3].into_iter());
 diff --git a/crates/hyper-rt/src/futures.rs b/crates/hyper-rt/src/futures.rs
-index c5d783cea4d56b935d9d4435393fb64ed747320a..f9538240d3098813155a432bff994627ce610d6b 100644
+index c5d783cea4d56b935d9d4435393fb64ed747320a..40f86143ab33c76fd6827fe36480f58bc839c529 100644
 --- a/crates/hyper-rt/src/futures.rs
 +++ b/crates/hyper-rt/src/futures.rs
-@@ -327,8 +327,9 @@ impl Future for Sleep {
+@@ -282,7 +282,8 @@ pub fn sleep(ns: u64) -> Sleep {
+ /// The sleep future: completes, `Ok`, no earlier than its deadline — the shard's clock at the first poll
+ /// plus the span. When every timer of the shard is taken it does not end early: the task waits for a timer
+ /// to free (counted) and arms then, or completes if its deadline passed meanwhile. It is refused only where
+-/// no wait can succeed: polled off a shard, or with a waker that is not a task's (`NotOnShardThread`).
++/// no wait can succeed: polled off a shard, or with a waker that is not a task's (`NotOnShardThread`), or
++/// when the allocator refuses the growth of the shard's timer tables that its timer would take (`Mem`).
+ /// The timer it takes is let go when it drops (slates' AUD-29-39 behaviour, through the desk's intents).
+ #[derive(Debug)]
+ pub struct Sleep {
+@@ -327,8 +328,9 @@ impl Future for Sleep {
              return Poll::Pending;
          }
          let taken = registry::with_current(|ctx| match ctx.arm_timer(deadline, word.word()) {
@@ -826,11 +964,42 @@ index c5d783cea4d56b935d9d4435393fb64ed747320a..f9538240d3098813155a432bff994627
          });
          match taken {
              Some(Ok(id)) => {
+@@ -343,7 +345,8 @@ impl Future for Sleep {
+ 
+ /// Races `work` against a deadline `ns` from now on the shard's wheel: `Ok(Some(output))` when the work
+ /// finishes first (preferred when both are ready), `Ok(None)` once the deadline has passed, and the sleep's
+-/// refusal when no deadline can be kept (polled off a shard) — never a deadline that did not pass
++/// refusal when no deadline can be kept (polled off a shard, or its timer's growth refused) — never a
++/// deadline that did not pass
+ /// (AUD-29-39). On a wheel with no free timer the deadline, like any sleep, arms once a timer frees (counted,
+ /// `Counters::timer_waits`), so under timer exhaustion it is enforced late, never early; the shard's timer
+ /// bound is derived to cover its tasks' concurrent waits, which makes that count an overload tripwire. The one race every timed wait in the workspace uses; before 2026-09-30 each call site raced
 diff --git a/crates/hyper-rt/src/interests.rs b/crates/hyper-rt/src/interests.rs
-index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5d049e234 100644
+index 5c6d338df4c3333096a217588c23d76f82653829..a5bc9152783d544910a3c8750f57537e90603c8e 100644
 --- a/crates/hyper-rt/src/interests.rs
 +++ b/crates/hyper-rt/src/interests.rs
-@@ -256,12 +256,29 @@ const VACANT: Entry = Entry {
+@@ -14,12 +14,14 @@
+ //! its wait's ticket, so the race's loser withdraws its own node and the join's still fires. A task's word
+ //! used to be the node's identity, and the loser's withdrawal stranded the survivor.
+ //!
+-//! **Bounded, and allocation-free after the build**: at most `bound` waiters (the shard's
+-//! `interests_per_shard`, which also bounds the desk's wait slots, so the table is never the first to
+-//! refuse), in an arena of that many nodes with a free list, indexed by an open-addressed table of
+-//! handles this module owns: a power of two at least twice `bound`, linear probing, and deletion by
+-//! backward shift, so no tombstone accumulates and nothing is reallocated after the build (a std map may
+-//! resize when its tombstones use up its growth room, which the earlier claim missed).
++//! **Bounded, and grown only to its bound**: at most `bound` waiters (the shard's `interests_per_shard`,
++//! which also bounds the desk's wait slots, so the table is never the first to refuse), in an arena of that
++//! many nodes with a free list reserved at the build, indexed by an open-addressed table of handles this
++//! module owns: linear probing, and deletion by backward shift, so no tombstone accumulates (a std map may
++//! resize when its tombstones use up its growth room). The handle table starts at a base page of entries
++//! and doubles when one more handle would load it past a half, up to a power of two at least twice `bound`;
++//! a doubling the allocator refuses is the registration's typed refusal (`Mem`), and past the largest size
++//! nothing is reallocated.
+ 
+ use crate::error::RtError;
+ use crate::shard::Ticket;
+@@ -256,12 +258,29 @@ const VACANT: Entry = Entry {
  pub(crate) struct Interests {
      nodes: Vec<Node>,
      free: Vec<u32>,
@@ -860,7 +1029,7 @@ index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5
  /// The table's home slot for `raw` among `slots` (a power of two): Fibonacci hashing of the handle's
  /// bits (Knuth, TAOCP vol. 3 §6.4), so consecutive descriptors spread instead of clustering.
  fn home(raw: i32, slots: usize) -> usize {
-@@ -272,8 +289,9 @@ fn home(raw: i32, slots: usize) -> usize {
+@@ -272,8 +291,9 @@ fn home(raw: i32, slots: usize) -> usize {
  }
  
  impl Interests {
@@ -872,7 +1041,7 @@ index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5
          let refused = || RtError::Capacity {
              what: "readiness waiters",
              bound,
-@@ -283,23 +301,53 @@ impl Interests {
+@@ -283,23 +303,56 @@ impl Interests {
          let mut free = Vec::new();
          free.try_reserve_exact(bound).map_err(|_| refused())?;
          // At most `bound` handles at a load of a half or less: probes stay short and one is always vacant.
@@ -889,7 +1058,10 @@ index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5
 +            .checked_div(std::mem::size_of::<Entry>())
 +            .unwrap_or(1)
 +            .max(2);
-+        let slots = (1usize << page_slots.ilog2()).min(max_slots);
++        let slots = 1usize
++            .checked_shl(page_slots.ilog2())
++            .unwrap_or(max_slots)
++            .min(max_slots);
          Ok(Interests {
              nodes,
              free,
@@ -931,7 +1103,7 @@ index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5
      /// Whether no task waits on any handle: then nothing is armed in the driver for this table, and the
      /// driver has no readiness to report but a fire to no one (`remove`'s note).
      pub(crate) fn is_empty(&self) -> bool {
-@@ -361,6 +409,7 @@ impl Interests {
+@@ -361,6 +414,7 @@ impl Interests {
          if self.used >= self.bound {
              return Err(refused);
          }
@@ -939,7 +1111,7 @@ index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5
          let slots = self.handles.len();
          let mask = slots.checked_sub(1).ok_or(refused.clone())?;
          let mut at = home(raw, slots);
-@@ -658,7 +707,7 @@ mod tests {
+@@ -658,7 +712,7 @@ mod tests {
  
      #[test]
      fn a_reader_and_a_writer_of_one_handle_each_get_their_wake() {
@@ -948,7 +1120,7 @@ index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5
          assert_eq!(table.add(5, false, 100, t(0)).unwrap(), Readiness::READ);
          assert_eq!(
              table.add(5, true, 200, t(1)).unwrap(),
-@@ -678,7 +727,7 @@ mod tests {
+@@ -678,7 +732,7 @@ mod tests {
      /// nodes; withdrawing one leaves the other to fire.
      #[test]
      fn one_tasks_two_waits_on_a_handle_are_two_nodes() {
@@ -957,7 +1129,7 @@ index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5
          table.add(3, false, 1, t(0)).unwrap();
          table.add(3, false, 1, t(1)).unwrap();
          assert_eq!(table.len(), 2);
-@@ -696,7 +745,7 @@ mod tests {
+@@ -696,7 +750,7 @@ mod tests {
  
      #[test]
      fn a_dropped_wait_leaves_and_the_bound_holds() {
@@ -966,7 +1138,54 @@ index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5
          table.add(1, false, 10, t(0)).unwrap();
          table.add(2, true, 20, t(1)).unwrap();
          assert!(matches!(
-@@ -719,7 +768,7 @@ mod tests {
+@@ -714,12 +768,54 @@ mod tests {
+         assert!(woken.is_empty(), "the dropped wait is not woken");
+     }
+ 
++    /// T-T1-RT-SLAB-15: do add a wait on each of 5,000 handles, one at a time, to a table bounded at 5,000
++    /// on 4, 16 and 64 KiB pages, then fire each. Expect the handle table to start at a page of entries or
++    /// less, double as it loads past a half and end at twice the bound rounded up to a power of two, every
++    /// handle found after the growth, the 5,001st wait refused `Capacity`, and each fire to wake its own wait.
++    #[test]
++    fn the_handle_table_doubles_from_a_page_to_its_bound_keeping_every_handle() {
++        const BOUND: usize = 5_000;
++        for page in [4096, 16384, 65536] {
++            let mut table = Interests::new(BOUND, page).unwrap();
++            let mut sizes = vec![table.handles.len()];
++            assert!(sizes[0] * std::mem::size_of::<Entry>() <= page);
++            for raw in 0..BOUND {
++                let word = u64::try_from(raw).unwrap();
++                let raw = i32::try_from(raw).unwrap();
++                table
++                    .add(raw, false, word, t(u32::try_from(raw).unwrap()))
++                    .unwrap();
++                if sizes.last() != Some(&table.handles.len()) {
++                    sizes.push(table.handles.len());
++                }
++            }
++            assert!(
++                sizes.windows(2).all(|pair| pair[1] == 2 * pair[0]),
++                "doubling, page {page}: {sizes:?}"
++            );
++            assert_eq!(sizes.last(), Some(&(2 * BOUND).next_power_of_two()));
++            let past = i32::try_from(BOUND).unwrap();
++            assert!(matches!(
++                table.add(past, false, 0, t(0)),
++                Err(RtError::Capacity { .. })
++            ));
++            for raw in 0..BOUND {
++                let word = u64::try_from(raw).unwrap();
++                let raw = i32::try_from(raw).unwrap();
++                assert!(table.find(raw).is_some(), "handle {raw}, page {page}");
++                let mut woken = Vec::new();
++                table.fire(raw, Readiness::READ, |word, _| woken.push(word));
++                assert_eq!(woken, vec![word], "page {page}");
++            }
++        }
++    }
++
+     /// The handle table against a model: handles added and removed in a churning order (deletion by
+     /// backward shift must keep every remaining handle findable), with no growth past the bound.
      #[test]
      fn the_handle_table_agrees_with_a_model_under_churn() {
          const BOUND: usize = 64;
@@ -976,10 +1195,10 @@ index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5
          let mut state: u64 = 0x2545_F491_4F6C_DD1D;
          for round in 0..20_000u32 {
 diff --git a/crates/hyper-rt/src/queue.rs b/crates/hyper-rt/src/queue.rs
-index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58c6be11d5 100644
+index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..067698504f6fa5727c000feeaa0c052c5094c07f 100644
 --- a/crates/hyper-rt/src/queue.rs
 +++ b/crates/hyper-rt/src/queue.rs
-@@ -21,79 +21,22 @@
+@@ -21,79 +21,16 @@
  
  use std::cell::Cell;
  
@@ -993,9 +1212,7 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
 -    /// Numbers held.
 -    len: Cell<usize>,
 -}
-+use crate::cells::{CellRing, Slab};
-+use crate::error::RtError;
- 
+-
 -impl SlotRing {
 -    /// A ring that holds at most `capacity` numbers.
 -    fn new(capacity: usize) -> Self {
@@ -1009,11 +1226,10 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
 -    fn len(&self) -> usize {
 -        self.len.get()
 -    }
-+/// A first-in-first-out ring of slot numbers, one entry per slot at most.
-+type SlotRing = CellRing<u32>;
++use crate::cells::{CellRing, Slab};
++use crate::error::RtError;
  
-+impl SlotRing {
-     fn is_empty(&self) -> bool {
+-    fn is_empty(&self) -> bool {
 -        self.len.get() == 0
 -    }
 -
@@ -1055,9 +1271,10 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
 -            .set(if next >= self.slots.len() { 0 } else { next });
 -        self.len.set(len.wrapping_sub(1));
 -        Some(slot)
-+        self.len() == 0
-     }
- }
+-    }
+-}
++/// A first-in-first-out ring of slot numbers, one entry per slot at most.
++type SlotRing = CellRing<u32>;
  
  /// The queue.
  pub struct LocalQueue {
@@ -1067,7 +1284,7 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
      /// The two lists, each holding one entry per slot: `lists[ready]` the ready FIFO, the other the slots
      /// that woke themselves since the loop last released them. A release onto an empty ready FIFO swaps the
      /// lists' roles rather than moving each entry, the case of a round of yields whose batch drained the FIFO
-@@ -109,7 +52,7 @@ pub struct LocalQueue {
+@@ -109,7 +46,7 @@ pub struct LocalQueue {
  impl std::fmt::Debug for LocalQueue {
      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
          f.debug_struct("LocalQueue")
@@ -1076,7 +1293,7 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
              .field("ready", &self.ready_list().len())
              .field("yielded", &self.yielded_list().len())
              .finish()
-@@ -117,17 +60,31 @@ impl std::fmt::Debug for LocalQueue {
+@@ -117,17 +54,31 @@ impl std::fmt::Debug for LocalQueue {
  }
  
  impl LocalQueue {
@@ -1099,8 +1316,8 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
          }
      }
  
-+    /// Room for slot `slot` and every slot below it: its pending flag, and an entry in each list. `Mem` when
-+    /// the allocator refuses; the queue is unchanged for the slots it had room for.
++    /// Room for slot `slot` and every slot below it: their pending flags, and an entry each in both lists.
++    /// `Mem` when the allocator refuses; the queue is unchanged for the slots it had room for.
 +    pub fn reserve(&self, slot: usize) -> Result<(), RtError> {
 +        self.pending.grow(slot, || Cell::new(false))?;
 +        let room = slot.saturating_add(1);
@@ -1112,7 +1329,7 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
      /// The ready FIFO.
      #[inline]
      fn ready_list(&self) -> &SlotRing {
-@@ -270,7 +227,8 @@ mod tests {
+@@ -270,7 +221,8 @@ mod tests {
  
      #[test]
      fn duplicates_collapse_and_drain_returns_in_order() {
@@ -1122,7 +1339,7 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
          q.push(2);
          q.push(0);
          q.push(2);
-@@ -284,7 +242,8 @@ mod tests {
+@@ -284,7 +236,8 @@ mod tests {
  
      #[test]
      fn a_slot_beyond_the_arena_is_counted_not_listed() {
@@ -1132,7 +1349,7 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
          q.push(9);
          assert_eq!(q.overflow(), 1);
          assert!(q.is_empty());
-@@ -292,7 +251,8 @@ mod tests {
+@@ -292,7 +245,8 @@ mod tests {
  
      #[test]
      fn a_wake_during_a_drain_lands_in_the_next_batch() {
@@ -1142,7 +1359,7 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
          q.push(1);
          let n = q.batch(usize::MAX);
          assert_eq!(n, 1);
-@@ -305,7 +265,8 @@ mod tests {
+@@ -305,7 +259,8 @@ mod tests {
      /// waits does not list it twice. Do: yield 1, wake 2 and 1, release, wake 3. Expect: 2, 1, 3.
      #[test]
      fn a_yielded_slot_goes_behind_what_was_ready_at_its_release() {
@@ -1152,7 +1369,27 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
          q.defer(1);
          assert!(!q.is_empty(), "a yielded slot is work");
          assert_eq!(q.pop(), None, "but not before its release");
-@@ -324,7 +285,8 @@ mod tests {
+@@ -318,13 +273,28 @@ mod tests {
+         assert!(q.is_empty());
+     }
+ 
++    /// T-T1-RT-SLAB-10 (REV-HYPER-RT-SLABS P2): do reserve the last slot of a queue whose pending flags span
++    /// two 4 KiB chunks, without reserving any slot below it, then wake the first slot and the last. Expect
++    /// neither counted as overflow and both popped in the order woken: room for a slot is room for every
++    /// slot below it.
++    #[test]
++    fn reserving_a_slot_makes_room_for_every_slot_below_it() {
++        let q = LocalQueue::new(5000, 4096);
++        q.reserve(4999).unwrap();
++        q.push(0);
++        q.push(4999);
++        assert_eq!(q.overflow(), 0);
++        assert_eq!(take(&q, usize::MAX), vec![0, 4999]);
++    }
++
+     /// §4.3 bounded work: a drain hands out at most its batch, oldest first; the slots left behind keep
+     /// their places ahead of any wake that arrives while the batch runs, and a wake for one of them is
+     /// still collapsed. Do: queue five, take two, wake one of the left behind and a new one. Expect:
      /// the first two, then the other three in order, then the new one.
      #[test]
      fn a_drain_takes_at_most_its_batch_and_the_rest_keep_their_places() {
@@ -1162,6 +1399,23 @@ index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58
          for slot in 0..5 {
              q.push(slot);
          }
+diff --git a/crates/hyper-rt/src/runtime.rs b/crates/hyper-rt/src/runtime.rs
+index a2dd1ad6a358ba9d55a043ed70447316c92c0bba..4de7807e5e41d73f609d25247f3f4864635179e2 100644
+--- a/crates/hyper-rt/src/runtime.rs
++++ b/crates/hyper-rt/src/runtime.rs
+@@ -155,6 +155,12 @@ impl RuntimeConfig {
+                 return Err(RtError::BadConfig { what });
+             }
+         }
++        // A shard's tables grow a base page at a time: no page, and every slot would be a chunk of its own.
++        if self.page_bytes == 0 {
++            return Err(RtError::BadConfig {
++                what: "base page size is zero",
++            });
++        }
+         Ok(())
+     }
+ 
 diff --git a/crates/hyper-rt/src/shard.rs b/crates/hyper-rt/src/shard.rs
 index 8ab40b86ebbffa8babfbf971baa884a01783a39d..612ec4321619efcb0cdb2f3089ff7c1696f980f0 100644
 --- a/crates/hyper-rt/src/shard.rs
@@ -1619,7 +1873,7 @@ index 8ab40b86ebbffa8babfbf971baa884a01783a39d..612ec4321619efcb0cdb2f3089ff7c16
  
      /// The slot of a live or terminal task `id` names, or its refusal.
 diff --git a/crates/hyper-rt/src/shard_loop.rs b/crates/hyper-rt/src/shard_loop.rs
-index dc304a893395aae8b21303c20a7b8d490fec23bb..7c1010d54b4240ead9035ace7b3ddfc03b2d98d5 100644
+index dc304a893395aae8b21303c20a7b8d490fec23bb..9b7b0006fbe1fe588551e966ac6ea00fd93d34aa 100644
 --- a/crates/hyper-rt/src/shard_loop.rs
 +++ b/crates/hyper-rt/src/shard_loop.rs
 @@ -248,7 +248,7 @@ struct Poller {
@@ -1761,16 +2015,20 @@ index dc304a893395aae8b21303c20a7b8d490fec23bb..7c1010d54b4240ead9035ace7b3ddfc0
          while child != NO_LINK && budget > 0 {
              budget = budget.saturating_sub(1);
              let Some(next) = self.task_mut(child).map(|task| task.next_sibling) else {
-@@ -2192,7 +2194,7 @@ impl Shard {
+@@ -2191,8 +2193,11 @@ impl Shard {
+         }
      }
  
++    /// Marks every live task cancelled, those on chunks the desk grew since the loop last looked included: a
++    /// task spawned on the desk between runs has a slot of the loop's only once its chunk is adopted.
      fn cancel_all(&mut self) {
 -        for (slot, task) in self.core.tasks.iter_mut().enumerate() {
++        self.desk.core_tasks.adopt_into(&mut self.core.tasks);
 +        for (slot, task) in self.core.tasks.iter_mut() {
              let Ok(slot) = u32::try_from(slot) else {
                  continue;
              };
-@@ -2218,8 +2220,13 @@ impl Shard {
+@@ -2218,8 +2223,13 @@ impl Shard {
              .is_some_and(|cell| cell.phase.get() == Phase::Live)
      }
  
@@ -1785,7 +2043,7 @@ index dc304a893395aae8b21303c20a7b8d490fec23bb..7c1010d54b4240ead9035ace7b3ddfc0
      }
  }
  
-@@ -2249,11 +2256,11 @@ fn count(counter: &std::cell::Cell<u64>, by: u64) {
+@@ -2249,11 +2259,11 @@ fn count(counter: &std::cell::Cell<u64>, by: u64) {
      counter.set(counter.get().saturating_add(by));
  }
  
@@ -1799,7 +2057,7 @@ index dc304a893395aae8b21303c20a7b8d490fec23bb..7c1010d54b4240ead9035ace7b3ddfc0
      let old_first = match slot_mut(tasks, parent) {
          Some(p) => {
              let old = p.first_child;
-@@ -2274,7 +2281,7 @@ fn link_child(tasks: &mut [TaskSlot], parent: u32, child: u32) {
+@@ -2274,7 +2284,7 @@ fn link_child(tasks: &mut [TaskSlot], parent: u32, child: u32) {
      }
  }
  
@@ -1907,27 +2165,45 @@ index 68bab7e9c5741224af0e7416bfbe0101d4a54c67..ae98d71bed2af2daaab359542cbcde31
      /// Arms timer `id` to report `word` at `deadline_ns` (no earlier than the next tick). Refused for an id
 diff --git a/crates/hyper-rt/tests/lazy_slabs.rs b/crates/hyper-rt/tests/lazy_slabs.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d78d0c224d86f50d9db79887427b0b01829278b7
+index 0000000000000000000000000000000000000000..c887cd6a7f5a7ef08dc9ebd416ced7a411fd9a5c
 --- /dev/null
 +++ b/crates/hyper-rt/tests/lazy_slabs.rs
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,261 @@
 +//! A shard's tables grow a base page at a time as their slots are first handed out, and keep the
 +//! configured counts as their exact refusal ceiling (`idle_rss_hyper_rt_slabs.md`: the eager tables cost
-+//! 686 MiB idle at `ulimit -n` 1,048,576). T-T1-RT-SLAB-6.
++//! 686 MiB idle at `ulimit -n` 1,048,576). T-T1-RT-SLAB-6..9.
 +#![allow(
 +    clippy::unwrap_used,
 +    clippy::expect_used,
 +    clippy::panic,
 +    clippy::indexing_slicing,
-+    clippy::arithmetic_side_effects
++    clippy::arithmetic_side_effects,
++    clippy::disallowed_macros,
++    clippy::disallowed_methods,
++    clippy::disallowed_types,
++    clippy::missing_panics_doc
 +)]
 +
 +use std::cell::Cell;
++use std::future::pending;
 +use std::rc::Rc;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::mpsc::channel;
++use std::time::Duration;
 +
 +use hyper_rt::RtError;
-+use hyper_rt::futures::sleep;
-+use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
++use hyper_rt::futures::{sleep, spawn_detached};
++use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig, submit_to_holder};
++use hyper_rt::shard::boxed;
++
++/// The base pages the tests grow across: 4 KiB (x86_64, most aarch64 Linux), 16 KiB (Apple silicon) and
++/// 64 KiB (aarch64 Linux built for 64 KiB pages).
++const PAGES: [usize; 3] = [4096, 16384, 65536];
++
++/// Shape: how long a shard may take to cancel and drop its tasks before the case counts it as hung. It
++/// bounds a red run, which otherwise never returns; no outcome is judged by it.
++const STOP_WAIT: Duration = Duration::from_secs(30);
 +
 +/// A one-shard configuration of `tasks` task slots and timers, on base pages of `page_bytes`.
 +fn config(tasks: usize, page_bytes: usize) -> RuntimeConfig {
@@ -1936,10 +2212,10 @@ index 0000000000000000000000000000000000000000..d78d0c224d86f50d9db79887427b0b01
 +        tasks_per_shard: tasks,
 +        timers_per_shard: tasks,
 +        interests_per_shard: 64,
-+        ring_entries: 64,
++        ring_entries: tasks.saturating_mul(2).max(64),
 +        step_budget_ns: 1_000_000_000,
 +        timer_tick_ns: 100_000,
-+        batch: 64,
++        batch: tasks.max(64),
 +        pin: false,
 +        cores: Vec::new(),
 +        page_bytes,
@@ -1947,6 +2223,42 @@ index 0000000000000000000000000000000000000000..d78d0c224d86f50d9db79887427b0b01
 +        wake_tracking: None,
 +        latency_objective_ns: None,
 +    }
++}
++
++/// Task slots that span several chunks of every shard table at `page_bytes`: a slot is at least 16 bytes, so
++/// a chunk holds at most `page_bytes / 16` of them, and this is twice that.
++fn tasks_spanning_chunks(page_bytes: usize) -> usize {
++    page_bytes / 8
++}
++
++/// Counts its drops: a task future holding one is dropped exactly when its task is cancelled and retired.
++struct Dropped(Arc<AtomicUsize>);
++
++impl Drop for Dropped {
++    fn drop(&mut self) {
++        self.0.fetch_add(1, Ordering::SeqCst);
++    }
++}
++
++/// A task that never finishes on its own and counts its drop.
++fn forever(dropped: &Arc<AtomicUsize>) -> impl Future<Output = ()> + Send + 'static {
++    let guard = Dropped(Arc::clone(dropped));
++    async move {
++        let _guard = guard;
++        pending::<()>().await;
++    }
++}
++
++/// Runs `case` on its own thread and returns what it sends, or fails naming `what` when it is not back
++/// within [`STOP_WAIT`] (a shard that never stops).
++fn bounded<T: Send + 'static>(what: &str, case: impl FnOnce() -> T + Send + 'static) -> T {
++    let (told, answer) = channel();
++    std::thread::spawn(move || {
++        let _ = told.send(case());
++    });
++    answer
++        .recv_timeout(STOP_WAIT)
++        .unwrap_or_else(|_| panic!("{what}: the shard never stopped"))
 +}
 +
 +/// Do fill a shard of 2,000 task slots (dozens of 4 KiB or several 64 KiB chunks of each table) with
@@ -1957,7 +2269,7 @@ index 0000000000000000000000000000000000000000..d78d0c224d86f50d9db79887427b0b01
 +#[test]
 +fn a_shard_grows_to_its_configured_tasks_and_timers_and_refuses_exactly_past_them() {
 +    const TASKS: usize = 2_000;
-+    for page_bytes in [4096, 65536] {
++    for page_bytes in PAGES {
 +        let mut rt = LocalRuntime::new(&config(TASKS, page_bytes)).unwrap();
 +        for round in 0..2 {
 +            let woken = Rc::new(Cell::new(0usize));
@@ -1985,5 +2297,136 @@ index 0000000000000000000000000000000000000000..d78d0c224d86f50d9db79887427b0b01
 +                "every sleep woke, page {page_bytes} round {round}"
 +            );
 +        }
++    }
++}
++
++/// T-T1-RT-SLAB-7 (REV-HYPER-RT-SLABS P1, repro A): do run a root under `block_on` that spawns detached
++/// tasks that never finish into every other slot of the shard, past its first chunks, and returns. Expect
++/// `block_on` to hand back the root's output and every task it left to have been cancelled and dropped
++/// before the call returns, the tasks on chunks grown during the root's own poll included.
++#[test]
++fn block_on_cancels_what_its_root_left_on_chunks_grown_in_the_roots_poll() {
++    for page_bytes in PAGES {
++        let tasks = tasks_spanning_chunks(page_bytes);
++        let (output, dropped) = bounded("block_on", move || {
++            let mut rt = LocalRuntime::new(&config(tasks, page_bytes)).unwrap();
++            let dropped = Arc::new(AtomicUsize::new(0));
++            let left = Arc::clone(&dropped);
++            let output = rt.block_on(async move {
++                for _ in 1..tasks {
++                    spawn_detached(forever(&left)).unwrap();
++                }
++                7u32
++            });
++            (output, dropped.load(Ordering::SeqCst))
++        });
++        assert_eq!(output, Ok(7), "page {page_bytes}");
++        assert_eq!(
++            dropped,
++            tasks - 1,
++            "every task left behind, page {page_bytes}"
++        );
++    }
++}
++
++/// T-T1-RT-SLAB-8 (REV-HYPER-RT-SLABS P1, repro B): do spawn one detached task that never finishes on a
++/// fresh shard and drop the runtime before any step. Expect the drop to return with the task's future
++/// dropped: the first chunk, grown at the build, is the loop's from the build on.
++#[test]
++fn a_shard_dropped_before_its_first_step_cancels_the_task_on_its_first_chunk() {
++    for page_bytes in PAGES {
++        let dropped = bounded("drop", move || {
++            let rt = LocalRuntime::new(&config(64, page_bytes)).unwrap();
++            let dropped = Arc::new(AtomicUsize::new(0));
++            rt.context()
++                .spawn_detached(boxed(forever(&dropped)))
++                .unwrap();
++            drop(rt);
++            dropped.load(Ordering::SeqCst)
++        });
++        assert_eq!(dropped, 1, "page {page_bytes}");
++    }
++}
++
++/// T-T1-RT-SLAB-8b (REV-HYPER-RT-SLABS P1): do spawn detached tasks that never finish on the desk of a
++/// fresh shard, between runs, into every slot, past its first chunks, and drop the runtime before any step.
++/// Expect the drop to return with every task's future dropped: the chunks the desk grew for them, after
++/// the build's, are cancelled with the first.
++#[test]
++fn a_shard_dropped_before_its_first_step_cancels_tasks_on_every_chunk_its_desk_grew() {
++    for page_bytes in PAGES {
++        let tasks = tasks_spanning_chunks(page_bytes);
++        let dropped = bounded("drop", move || {
++            let rt = LocalRuntime::new(&config(tasks, page_bytes)).unwrap();
++            let dropped = Arc::new(AtomicUsize::new(0));
++            for _ in 0..tasks {
++                rt.context()
++                    .spawn_detached(boxed(forever(&dropped)))
++                    .unwrap();
++            }
++            drop(rt);
++            dropped.load(Ordering::SeqCst)
++        });
++        assert_eq!(dropped, tasks, "page {page_bytes}");
++    }
++}
++
++/// T-T1-RT-SLAB-14: do build a shard whose base page is zero bytes. Expect the build refused `BadConfig`
++/// before any table is sized.
++#[test]
++fn a_shard_of_no_base_page_is_refused() {
++    assert!(matches!(
++        LocalRuntime::new(&config(64, 0)),
++        Err(RtError::BadConfig { .. })
++    ));
++}
++
++/// T-T1-RT-SLAB-9 (REV-HYPER-RT-SLABS P1, repro C): do hold a threaded shard inside a task's poll while
++/// spawns that fill every other slot, past its first chunks, are queued to it and its stop is requested,
++/// then let it go. Expect the stop to apply in the same drain as the spawns (its chunks grown there, never
++/// yet adopted by its loop), `shutdown` to return, and every spawned task to have been cancelled and
++/// dropped.
++#[test]
++fn shutdown_cancels_tasks_on_chunks_grown_in_the_drain_that_stops_the_shard() {
++    for page_bytes in PAGES {
++        let tasks = tasks_spanning_chunks(page_bytes);
++        let runtime = Runtime::start(&config(tasks, page_bytes)).unwrap();
++        let shard = runtime.shard_ids()[0];
++        let holder = runtime.holder_of(shard).unwrap();
++        let (running, is_running) = channel();
++        let (go, wait_go) = channel::<()>();
++        runtime
++            .spawn_on(shard, async move {
++                running.send(()).unwrap();
++                wait_go.recv().unwrap();
++            })
++            .unwrap();
++        is_running.recv_timeout(STOP_WAIT).unwrap();
++        let dropped = Arc::new(AtomicUsize::new(0));
++        for _ in 1..tasks {
++            runtime.spawn_on(shard, forever(&dropped)).unwrap();
++        }
++        let (stopped, is_stopped) = channel();
++        std::thread::spawn(move || {
++            let _ = stopped.send(runtime.shutdown().map(|counters| counters.len()));
++        });
++        // The stop is requested once a submission to the shard is refused `ShardGone`.
++        loop {
++            match submit_to_holder(holder, async {}) {
++                Err(RtError::ShardGone { .. }) => break,
++                Ok(_) | Err(RtError::ControlFull { .. }) => std::thread::yield_now(),
++                Err(other) => panic!("unexpected refusal {other:?}"),
++            }
++        }
++        go.send(()).unwrap();
++        let stopped = is_stopped
++            .recv_timeout(STOP_WAIT)
++            .unwrap_or_else(|_| panic!("shutdown never returned, page {page_bytes}"));
++        assert_eq!(stopped, Ok(1), "page {page_bytes}");
++        assert_eq!(
++            dropped.load(Ordering::SeqCst),
++            tasks - 1,
++            "every spawned task, page {page_bytes}"
++        );
 +    }
 +}

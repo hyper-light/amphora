@@ -29,6 +29,21 @@ fn chunk_bytes<T>(slots: usize) -> usize {
     slots.saturating_mul(std::mem::size_of::<T>())
 }
 
+/// The room a buffer of `room` values grows to so it holds `at_least` (at most `bound`): `None` when it
+/// already does, else double its room, at least `step` values and `at_least`, never past `bound`. Doubling
+/// moves a buffer filled one value at a time `log2` times rather than once a step.
+fn grow_room(room: usize, at_least: usize, step: usize, bound: usize) -> Option<usize> {
+    (room < at_least.min(bound)).then(|| room.saturating_mul(2).max(step).max(at_least).min(bound))
+}
+
+/// The refusal of a buffer grown to `want` values of `T`: the bytes it asked the allocator for.
+fn refused_room<T>(want: usize) -> RtError {
+    RtError::Mem(MemError::RegionRefused {
+        len: chunk_bytes::<T>(want),
+        code: None,
+    })
+}
+
 /// `slots` values made by `make`, or the allocator's refusal: a chunk is reserved before it is filled.
 fn try_chunk<T>(slots: usize, mut make: impl FnMut() -> T) -> Result<Box<[T]>, RtError> {
     let mut values = Vec::new();
@@ -42,13 +57,25 @@ fn try_chunk<T>(slots: usize, mut make: impl FnMut() -> T) -> Result<Box<[T]>, R
     Ok(values.into_boxed_slice())
 }
 
-/// A table of at most `capacity` values, grown a chunk at a time as its slots are first used. Index `i` is
-/// in chunk `i >> shift`, at `i & mask`; the chunk directory is sized once, at the build, one pointer a
-/// chunk, and a grown chunk never moves or shrinks, so a reference into it lives as long as the table.
+/// The slots of chunk `chunk` of a table of `capacity` slots in chunks of `1 << shift`: a whole chunk, or
+/// what is left of the capacity for the last.
+fn chunk_len(capacity: usize, shift: u32, chunk: usize) -> usize {
+    let start = chunk.checked_shl(shift).unwrap_or(usize::MAX);
+    capacity
+        .saturating_sub(start)
+        .min(1usize.checked_shl(shift).unwrap_or(usize::MAX))
+}
+
+/// A table of at most `capacity` values, grown a chunk at a time as its slots are first used, every chunk
+/// below the highest grown one grown too. Index `i` is in chunk `i >> shift`, at `i & mask`; the chunk
+/// directory is sized once, at the build, two words a chunk, and a grown chunk never moves or shrinks, so a
+/// reference into it lives as long as the table.
 pub(crate) struct Slab<T> {
     chunks: Box<[OnceCell<Box<[T]>>]>,
     shift: u32,
     capacity: usize,
+    /// Chunks grown: `0..grown`.
+    grown: Cell<usize>,
 }
 
 impl<T> std::fmt::Debug for Slab<T> {
@@ -72,6 +99,7 @@ impl<T> Slab<T> {
                 .collect(),
             shift,
             capacity,
+            grown: Cell::new(0),
         }
     }
 
@@ -88,6 +116,7 @@ impl<T> Slab<T> {
             chunks: Box::new([chunk]),
             shift,
             capacity,
+            grown: Cell::new(1),
         }
     }
 
@@ -103,20 +132,11 @@ impl<T> Slab<T> {
 
     /// Chunks grown so far.
     pub(crate) fn grown_chunks(&self) -> usize {
-        self.chunks
-            .iter()
-            .filter(|chunk| chunk.get().is_some())
-            .count()
+        self.grown.get()
     }
 
     fn mask(&self) -> usize {
         self.chunk_slots().wrapping_sub(1)
-    }
-
-    /// Slots chunk `chunk` holds: a whole chunk, or what is left of the capacity for the last.
-    fn chunk_len(&self, chunk: usize) -> usize {
-        let start = chunk.checked_shl(self.shift).unwrap_or(usize::MAX);
-        self.capacity.saturating_sub(start).min(self.chunk_slots())
     }
 
     /// The value at `index`, if its chunk is grown.
@@ -138,27 +158,32 @@ impl<T> Slab<T> {
             .get_mut(index & mask)
     }
 
-    /// Grows the chunk holding `index`, its values made by `make`, unless it is grown: `Capacity` past the
-    /// table's bound, `Mem` when the allocator refuses the chunk.
-    pub(crate) fn grow(&self, index: usize, make: impl FnMut() -> T) -> Result<&T, RtError> {
-        let refused = RtError::Capacity {
+    /// Grows the chunk holding `index` and every chunk below it not yet grown, their values made by `make`:
+    /// `Capacity` past the table's bound, `Mem` when the allocator refuses a chunk (the chunks below it kept).
+    pub(crate) fn grow(&self, index: usize, mut make: impl FnMut() -> T) -> Result<&T, RtError> {
+        let refused = || RtError::Capacity {
             what: "slab slots",
             bound: self.capacity,
         };
         if index >= self.capacity {
-            return Err(refused);
+            return Err(refused());
         }
-        let chunk = index.checked_shr(self.shift).unwrap_or(usize::MAX);
-        let cell = self.chunks.get(chunk).ok_or(refused)?;
-        if cell.get().is_none() {
-            let _ = cell.set(try_chunk(self.chunk_len(chunk), make)?);
+        let target = index.checked_shr(self.shift).unwrap_or(usize::MAX);
+        for chunk in self.grown.get()..=target {
+            let cell = self.chunks.get(chunk).ok_or_else(refused)?;
+            if cell.get().is_none() {
+                let _ = cell.set(try_chunk(
+                    chunk_len(self.capacity, self.shift, chunk),
+                    &mut make,
+                )?);
+            }
+            self.grown.set(chunk.saturating_add(1));
         }
-        cell.get()
+        self.chunks
+            .get(target)
+            .and_then(OnceCell::get)
             .and_then(|values| values.get(index & self.mask()))
-            .ok_or(RtError::Capacity {
-                what: "slab slots",
-                bound: self.capacity,
-            })
+            .ok_or_else(refused)
     }
 
     /// The grown values with their indices, in index order.
@@ -166,6 +191,7 @@ impl<T> Slab<T> {
         let shift = self.shift;
         self.chunks
             .iter()
+            .take(self.grown.get())
             .enumerate()
             .filter_map(|(chunk, values)| Some((chunk, values.get()?)))
             .flat_map(move |(chunk, values)| {
@@ -180,8 +206,10 @@ impl<T> Slab<T> {
     /// The grown values with their indices, in index order.
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut T)> {
         let shift = self.shift;
+        let grown = self.grown.get();
         self.chunks
             .iter_mut()
+            .take(grown)
             .enumerate()
             .filter_map(|(chunk, values)| Some((chunk, values.get_mut()?)))
             .flat_map(move |(chunk, values)| {
@@ -270,25 +298,21 @@ impl<T> SlotTable<T> {
         fresh(next)
     }
 
-    /// Room on the given-back stack for every slot of the chunk holding `next`.
+    /// Room on the given-back stack for slot `next` and every slot below it: doubled when it runs out, from a
+    /// chunk's slots, up to the capacity, so `n` fresh slots move the stack `log2(n)` times.
     fn reserve_returned(&self, next: usize) -> Result<(), RtError> {
         let mut returned = self.returned.take();
-        let room = returned.capacity();
-        let grown = if room <= next {
-            let want = next
-                .saturating_add(self.slots.chunk_slots())
-                .min(self.slots.capacity());
+        let grown = grow_room(
+            returned.capacity(),
+            next.saturating_add(1),
+            self.slots.chunk_slots(),
+            self.slots.capacity(),
+        )
+        .map_or(Ok(()), |want| {
             returned
                 .try_reserve_exact(want.saturating_sub(returned.len()))
-                .map_err(|_| {
-                    RtError::Mem(MemError::RegionRefused {
-                        len: chunk_bytes::<u32>(want.saturating_sub(room)),
-                        code: None,
-                    })
-                })
-        } else {
-            Ok(())
-        };
+                .map_err(|_| refused_room::<u32>(want))
+        });
         self.returned.set(returned);
         grown
     }
@@ -351,10 +375,10 @@ pub(crate) struct Stage<T> {
     chunks: Box<[StagedChunk<T>]>,
     shift: u32,
     capacity: usize,
-    /// Chunks grown so far, in order: slots are handed out in order, so chunk `n` is grown after `n - 1`.
+    /// Chunks grown: `0..grown`, each with every chunk below it.
     grown: Cell<usize>,
-    /// Whether a grown chunk waits to be adopted.
-    pending: Cell<bool>,
+    /// Chunks the loop's table took: `0..adopted`; `adopted..grown` wait for its next look.
+    adopted: Cell<usize>,
     make: fn() -> T,
 }
 
@@ -380,85 +404,87 @@ impl<T> Stage<T> {
             shift,
             capacity,
             grown: Cell::new(0),
-            pending: Cell::new(false),
+            adopted: Cell::new(0),
             make,
         }
     }
 
-    /// A table the loop owns with this stage's chunks: empty until it adopts them.
+    /// The table the loop owns with this stage's chunks: those grown so far, and the later ones as it adopts
+    /// them ([`Stage::adopt_into`]). A stage has one table.
     pub(crate) fn table(&self) -> Slab<T> {
-        Slab {
+        let mut table = Slab {
             chunks: (0..self.chunks.len()).map(|_| OnceCell::new()).collect(),
             shift: self.shift,
             capacity: self.capacity,
-        }
+            grown: Cell::new(0),
+        };
+        self.adopt_into(&mut table);
+        table
     }
 
-    /// Grows the chunk holding `index`, unless it was grown: `Capacity` past the bound, `Mem` when the
-    /// allocator refuses the chunk.
+    /// Grows the chunk holding `index` and every chunk below it not yet grown: `Capacity` past the bound,
+    /// `Mem` when the allocator refuses a chunk (the chunks below it kept).
     pub(crate) fn grow(&self, index: usize) -> Result<(), RtError> {
-        let refused = RtError::Capacity {
+        let refused = || RtError::Capacity {
             what: "slab slots",
             bound: self.capacity,
         };
         if index >= self.capacity {
-            return Err(refused);
+            return Err(refused());
         }
-        let chunk = index.checked_shr(self.shift).unwrap_or(usize::MAX);
-        if chunk < self.grown.get() {
-            return Ok(());
+        let target = index.checked_shr(self.shift).unwrap_or(usize::MAX);
+        for chunk in self.grown.get()..=target {
+            let cell = self.chunks.get(chunk).ok_or_else(refused)?;
+            cell.set(Some(try_chunk(
+                chunk_len(self.capacity, self.shift, chunk),
+                self.make,
+            )?));
+            self.grown.set(chunk.saturating_add(1));
         }
-        let cell = self.chunks.get(chunk).ok_or(refused)?;
-        let start = chunk.checked_shl(self.shift).unwrap_or(usize::MAX);
-        let slots = self
-            .capacity
-            .saturating_sub(start)
-            .min(1usize.checked_shl(self.shift).unwrap_or(usize::MAX));
-        cell.set(Some(try_chunk(slots, self.make)?));
-        self.grown.set(chunk.saturating_add(1));
-        self.pending.set(true);
         Ok(())
     }
 
-    /// Moves every chunk grown since the last look into `table`, which [`Stage::table`] made: one load when
-    /// none was.
+    /// Moves every chunk grown since the last look into `table`, which [`Stage::table`] made: two loads when
+    /// none was, and one move a chunk when some were.
     #[inline]
     pub(crate) fn adopt_into(&self, table: &mut Slab<T>) {
-        if !self.pending.replace(false) {
+        let (adopted, grown) = (self.adopted.get(), self.grown.get());
+        if adopted >= grown {
             return;
         }
-        for (staged, owned) in self.chunks.iter().zip(table.chunks.iter_mut()) {
+        for (staged, owned) in self
+            .chunks
+            .iter()
+            .zip(table.chunks.iter_mut())
+            .take(grown)
+            .skip(adopted)
+        {
             if let Some(values) = staged.take() {
                 let _ = owned.set(values);
             }
         }
+        self.adopted.set(grown);
+        table.grown.set(grown);
     }
 }
 
-/// Room for `slots` more values in `deque`, grown to at least one base page of values past `at_least`
-/// and at most `bound`: the step a desk's ring grows by when a fresh slot raises what it may hold.
+/// Room in `deque` for at least `at_least` values, at most `bound`: its room doubled when it runs out, from
+/// a base page of `page_bytes` of values. The step a desk's ring grows by when a fresh slot raises what it
+/// may hold; `n` fresh slots move the ring `log2(n)` times.
 pub(crate) fn reserve_ring<T>(
     deque: &mut VecDeque<T>,
     at_least: usize,
     bound: usize,
     page_bytes: usize,
 ) -> Result<(), RtError> {
-    let room = deque.capacity();
-    if room >= at_least.min(bound) {
-        return Ok(());
-    }
     let step = 1usize
         .checked_shl(chunk_shift(page_bytes, std::mem::size_of::<T>()))
         .unwrap_or(1);
-    let want = at_least.max(room.saturating_add(step)).min(bound);
-    deque
-        .try_reserve_exact(want.saturating_sub(deque.len()))
-        .map_err(|_| {
-            RtError::Mem(MemError::RegionRefused {
-                len: chunk_bytes::<T>(want.saturating_sub(room)),
-                code: None,
-            })
-        })
+    grow_room(deque.capacity(), at_least, step, bound).map_or(Ok(()), |want| {
+        deque
+            .try_reserve_exact(want.saturating_sub(deque.len()))
+            .map_err(|_| refused_room::<T>(want))
+    })
 }
 
 /// A value alone on its cache line: the largest line the runtime targets, Apple silicon's 128 bytes (64 on
@@ -473,6 +499,9 @@ pub(crate) struct Padded<T>(pub(crate) T);
 /// many values as it has room for.
 pub(crate) struct CellRing<T: Copy> {
     values: Cell<VecDeque<T>>,
+    /// `values.len()`, kept by `push` and `pop`: the loop's idle checks read one word rather than moving the
+    /// ring out of its cell and back.
+    len: Cell<usize>,
     bound: usize,
     page_bytes: usize,
 }
@@ -492,6 +521,7 @@ impl<T: Copy> CellRing<T> {
     pub(crate) fn new(bound: usize, page_bytes: usize) -> Self {
         Self {
             values: Cell::new(VecDeque::new()),
+            len: Cell::new(0),
             bound,
             page_bytes,
         }
@@ -503,11 +533,15 @@ impl<T: Copy> CellRing<T> {
     }
 
     /// Values held now.
+    #[inline]
     pub(crate) fn len(&self) -> usize {
-        let values = self.values.take();
-        let len = values.len();
-        self.values.set(values);
-        len
+        self.len.get()
+    }
+
+    /// Whether it holds nothing.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len.get() == 0
     }
 
     /// Room for at least `at_least` values (at most the bound): `Mem` when the allocator refuses it.
@@ -528,6 +562,7 @@ impl<T: Copy> CellRing<T> {
         } else {
             Err(value)
         };
+        self.len.set(values.len());
         self.values.set(values);
         pushed
     }
@@ -535,8 +570,12 @@ impl<T: Copy> CellRing<T> {
     /// Takes the oldest value.
     #[inline]
     pub(crate) fn pop(&self) -> Option<T> {
+        if self.is_empty() {
+            return None;
+        }
         let mut values = self.values.take();
         let value = values.pop_front();
+        self.len.set(values.len());
         self.values.set(values);
         value
     }
@@ -618,14 +657,16 @@ mod tests {
         assert_eq!(ring.pop(), None);
     }
 
-    /// The two base pages the tests grow across: 4 KiB (x86_64, most aarch64 Linux) and 64 KiB (aarch64
-    /// Linux built for 64 KiB pages).
-    const PAGES: [usize; 2] = [4096, 65536];
+    /// The base pages the tests grow across: 4 KiB (x86_64, most aarch64 Linux), 16 KiB (Apple silicon) and
+    /// 64 KiB (aarch64 Linux built for 64 KiB pages).
+    const PAGES: [usize; 3] = [4096, 16384, 65536];
 
-    /// T-T1-RT-SLAB-1: do grow a table of `u64` across three whole chunks and a partial fourth, one index at
-    /// a time; expect each chunk to hold one base page of values (4096 / 8 = 512, 65536 / 8 = 8192), only
-    /// the chunks touched to be grown, every index below the capacity readable once its chunk is, and the
-    /// first index past the capacity refused as `Capacity` naming the bound.
+    /// T-T1-RT-SLAB-1: do grow a table of `u64` across three whole chunks and a partial fourth, first its
+    /// first index, then its last; expect each chunk to hold one base page of values (4096 / 8 = 512,
+    /// 16384 / 8 = 2048, 65536 / 8 = 8192), the first growth to grow the first chunk alone, the growth of
+    /// the last index to grow every chunk below it too (REV-HYPER-RT-SLABS P2: a slot's room is room for
+    /// every slot below it), every index below the capacity readable, and the first index past the capacity
+    /// refused as `Capacity` naming the bound.
     #[test]
     fn a_slab_grows_a_page_of_slots_at_a_time_and_refuses_past_its_capacity() {
         for page in PAGES {
@@ -640,12 +681,9 @@ mod tests {
             assert!(slab.get(chunk - 1).is_some(), "the whole first chunk");
             assert!(slab.get(chunk).is_none(), "and nothing past it");
             assert_eq!(*slab.grow(capacity - 1, || 9).unwrap(), 9);
-            assert_eq!(
-                slab.grown_chunks(),
-                2,
-                "the last chunk alone, not those between"
-            );
-            assert!(slab.get(2 * chunk).is_none());
+            assert_eq!(slab.grown_chunks(), 4, "the last chunk and those between");
+            assert_eq!(slab.get(chunk - 1), Some(&7), "a grown chunk is kept");
+            assert_eq!(slab.get(2 * chunk), Some(&9));
             assert!(slab.get(capacity - 1).is_some());
             assert!(slab.get(capacity).is_none());
             assert_eq!(
@@ -657,9 +695,76 @@ mod tests {
             );
             assert_eq!(
                 slab.iter().map(|(index, _)| index).collect::<Vec<_>>(),
-                (0..chunk).chain(3 * chunk..capacity).collect::<Vec<_>>(),
+                (0..capacity).collect::<Vec<_>>(),
                 "the grown slots, in order"
             );
+        }
+    }
+
+    /// T-T1-RT-SLAB-11: do build tables of no slot and of one, and a table whose slot is larger than a base
+    /// page. Expect the empty table to refuse its first growth and hand out nothing, the one-slot table to
+    /// hand out slot 0 once and again after it is given back, and the large slots to take a chunk each,
+    /// every chunk below the last grown with it.
+    #[test]
+    fn tables_of_no_slot_one_slot_and_slots_past_a_page_hold_their_bounds() {
+        for page in PAGES {
+            let empty: SlotTable<u64> = SlotTable::new(0, page);
+            assert_eq!(empty.take(|| 0, |_| Ok(())).unwrap(), None);
+            assert!(Slab::<u64>::new(0, page).grow(0, || 0).is_err());
+            let one: SlotTable<u64> = SlotTable::new(1, page);
+            assert_eq!(one.take(|| 0, |_| Ok(())).unwrap(), Some(0));
+            assert_eq!(one.take(|| 0, |_| Ok(())).unwrap(), None);
+            one.give_back(0).unwrap();
+            assert_eq!(one.take(|| 0, |_| Ok(())).unwrap(), Some(0));
+            let large: Slab<[u8; 65537]> = Slab::new(3, page);
+            assert_eq!(large.chunk_slots(), 1, "one slot a chunk past a page");
+            assert_eq!(large.grow(2, || [5; 65537]).unwrap()[0], 5);
+            assert_eq!(large.grown_chunks(), 3);
+            assert!(large.get(0).is_some() && large.get(1).is_some());
+        }
+    }
+
+    /// T-T1-RT-SLAB-12 (REV-HYPER-RT-SLABS P2): do take every slot of a table of 100,000 one at a time,
+    /// and reserve a ring of 100,000 one value at a time, counting the times each one's room changes. Expect
+    /// at most `log2(100,000 / chunk) + 2` moves each (doubling), not one a chunk, and room for every slot
+    /// at the end, never past the bound.
+    #[test]
+    fn fresh_slots_move_the_given_back_stack_and_rings_a_logarithmic_number_of_times() {
+        const SLOTS: usize = 100_000;
+        for page in PAGES {
+            let table: SlotTable<u64> = SlotTable::new(SLOTS, page);
+            let ring: CellRing<u32> = CellRing::new(SLOTS, page);
+            let (mut stack_moves, mut ring_moves) = (0usize, 0usize);
+            let (mut stack_room, mut ring_room) = (0usize, 0usize);
+            for slot in 0..SLOTS {
+                table.take(|| 0, |_| Ok(())).unwrap();
+                ring.reserve(slot + 1).unwrap();
+                let returned = table.returned.take();
+                if returned.capacity() != stack_room {
+                    stack_room = returned.capacity();
+                    stack_moves += 1;
+                }
+                table.returned.set(returned);
+                let values = ring.values.take();
+                if values.capacity() != ring_room {
+                    ring_room = values.capacity();
+                    ring_moves += 1;
+                }
+                ring.values.set(values);
+            }
+            let chunk = table.slots.chunk_slots();
+            let most = usize::try_from((SLOTS / chunk).max(1).ilog2()).unwrap() + 2;
+            assert!(stack_moves <= most, "{stack_moves} > {most}, page {page}");
+            assert!(ring_moves <= most + 2, "{ring_moves} > {most}, page {page}");
+            assert!(stack_room >= SLOTS && ring_room >= SLOTS);
+            for slot in 0..SLOTS {
+                table.give_back(u32::try_from(slot).unwrap()).unwrap();
+            }
+            for value in 0..SLOTS {
+                ring.push(u32::try_from(value).unwrap()).unwrap();
+            }
+            assert_eq!(ring.push(0), Err(0), "never past its bound");
+            assert_eq!(ring.len(), SLOTS);
         }
     }
 
@@ -784,6 +889,33 @@ mod tests {
         stage.adopt_into(&mut table);
         assert_eq!(table.grown_chunks(), 2);
         assert!(stage.grow(1500).is_err(), "past the bound");
+    }
+
+    /// T-T1-RT-SLAB-13 (REV-HYPER-RT-SLABS P2/P3): do grow a stage at its first slot, adopt, then grow it at
+    /// a slot several chunks on, skipping those between, and adopt again; also make a table from a stage
+    /// already grown. Expect every chunk up to the far slot grown and readable in the loop's table after the
+    /// second adoption, and a table made after a growth to read that growth with no adoption.
+    #[test]
+    fn a_stage_grown_past_its_next_chunk_grows_those_between_and_a_new_table_holds_what_was_grown()
+    {
+        for page in PAGES {
+            let chunk = page / 8;
+            let stage: Stage<u64> = Stage::new(5 * chunk, page, || 3);
+            let mut table = stage.table();
+            stage.grow(0).unwrap();
+            stage.adopt_into(&mut table);
+            stage.grow(4 * chunk).unwrap();
+            stage.adopt_into(&mut table);
+            assert_eq!(table.grown_chunks(), 5);
+            for index in [chunk, 2 * chunk + 1, 3 * chunk, 5 * chunk - 1] {
+                assert_eq!(table.get(index), Some(&3), "slot {index}, page {page}");
+            }
+            let grown_first: Stage<u64> = Stage::new(chunk + 1, page, || 4);
+            grown_first.grow(0).unwrap();
+            let table = grown_first.table();
+            assert_eq!(table.get(chunk - 1), Some(&4), "no adoption, page {page}");
+            assert!(table.get(chunk).is_none());
+        }
     }
 
     #[test]

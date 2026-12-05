@@ -27,12 +27,6 @@ use crate::error::RtError;
 /// A first-in-first-out ring of slot numbers, one entry per slot at most.
 type SlotRing = CellRing<u32>;
 
-impl SlotRing {
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
 /// The queue.
 pub struct LocalQueue {
     /// One flag per slot handed out, grown with the slots ([`LocalQueue::reserve`]).
@@ -75,8 +69,8 @@ impl LocalQueue {
         }
     }
 
-    /// Room for slot `slot` and every slot below it: its pending flag, and an entry in each list. `Mem` when
-    /// the allocator refuses; the queue is unchanged for the slots it had room for.
+    /// Room for slot `slot` and every slot below it: their pending flags, and an entry each in both lists.
+    /// `Mem` when the allocator refuses; the queue is unchanged for the slots it had room for.
     pub fn reserve(&self, slot: usize) -> Result<(), RtError> {
         self.pending.grow(slot, || Cell::new(false))?;
         let room = slot.saturating_add(1);
@@ -277,6 +271,20 @@ mod tests {
         q.push(3);
         assert_eq!(take(&q, usize::MAX), vec![2, 1, 3]);
         assert!(q.is_empty());
+    }
+
+    /// T-T1-RT-SLAB-10 (REV-HYPER-RT-SLABS P2): do reserve the last slot of a queue whose pending flags span
+    /// two 4 KiB chunks, without reserving any slot below it, then wake the first slot and the last. Expect
+    /// neither counted as overflow and both popped in the order woken: room for a slot is room for every
+    /// slot below it.
+    #[test]
+    fn reserving_a_slot_makes_room_for_every_slot_below_it() {
+        let q = LocalQueue::new(5000, 4096);
+        q.reserve(4999).unwrap();
+        q.push(0);
+        q.push(4999);
+        assert_eq!(q.overflow(), 0);
+        assert_eq!(take(&q, usize::MAX), vec![0, 4999]);
     }
 
     /// §4.3 bounded work: a drain hands out at most its batch, oldest first; the slots left behind keep

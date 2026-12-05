@@ -14,12 +14,14 @@
 //! its wait's ticket, so the race's loser withdraws its own node and the join's still fires. A task's word
 //! used to be the node's identity, and the loser's withdrawal stranded the survivor.
 //!
-//! **Bounded, and allocation-free after the build**: at most `bound` waiters (the shard's
-//! `interests_per_shard`, which also bounds the desk's wait slots, so the table is never the first to
-//! refuse), in an arena of that many nodes with a free list, indexed by an open-addressed table of
-//! handles this module owns: a power of two at least twice `bound`, linear probing, and deletion by
-//! backward shift, so no tombstone accumulates and nothing is reallocated after the build (a std map may
-//! resize when its tombstones use up its growth room, which the earlier claim missed).
+//! **Bounded, and grown only to its bound**: at most `bound` waiters (the shard's `interests_per_shard`,
+//! which also bounds the desk's wait slots, so the table is never the first to refuse), in an arena of that
+//! many nodes with a free list reserved at the build, indexed by an open-addressed table of handles this
+//! module owns: linear probing, and deletion by backward shift, so no tombstone accumulates (a std map may
+//! resize when its tombstones use up its growth room). The handle table starts at a base page of entries
+//! and doubles when one more handle would load it past a half, up to a power of two at least twice `bound`;
+//! a doubling the allocator refuses is the registration's typed refusal (`Mem`), and past the largest size
+//! nothing is reallocated.
 
 use crate::error::RtError;
 use crate::shard::Ticket;
@@ -310,7 +312,10 @@ impl Interests {
             .checked_div(std::mem::size_of::<Entry>())
             .unwrap_or(1)
             .max(2);
-        let slots = (1usize << page_slots.ilog2()).min(max_slots);
+        let slots = 1usize
+            .checked_shl(page_slots.ilog2())
+            .unwrap_or(max_slots)
+            .min(max_slots);
         Ok(Interests {
             nodes,
             free,
@@ -761,6 +766,48 @@ mod tests {
         let mut woken = Vec::new();
         table.fire(1, Readiness::READ, |word, _| woken.push(word));
         assert!(woken.is_empty(), "the dropped wait is not woken");
+    }
+
+    /// T-T1-RT-SLAB-15: do add a wait on each of 5,000 handles, one at a time, to a table bounded at 5,000
+    /// on 4, 16 and 64 KiB pages, then fire each. Expect the handle table to start at a page of entries or
+    /// less, double as it loads past a half and end at twice the bound rounded up to a power of two, every
+    /// handle found after the growth, the 5,001st wait refused `Capacity`, and each fire to wake its own wait.
+    #[test]
+    fn the_handle_table_doubles_from_a_page_to_its_bound_keeping_every_handle() {
+        const BOUND: usize = 5_000;
+        for page in [4096, 16384, 65536] {
+            let mut table = Interests::new(BOUND, page).unwrap();
+            let mut sizes = vec![table.handles.len()];
+            assert!(sizes[0] * std::mem::size_of::<Entry>() <= page);
+            for raw in 0..BOUND {
+                let word = u64::try_from(raw).unwrap();
+                let raw = i32::try_from(raw).unwrap();
+                table
+                    .add(raw, false, word, t(u32::try_from(raw).unwrap()))
+                    .unwrap();
+                if sizes.last() != Some(&table.handles.len()) {
+                    sizes.push(table.handles.len());
+                }
+            }
+            assert!(
+                sizes.windows(2).all(|pair| pair[1] == 2 * pair[0]),
+                "doubling, page {page}: {sizes:?}"
+            );
+            assert_eq!(sizes.last(), Some(&(2 * BOUND).next_power_of_two()));
+            let past = i32::try_from(BOUND).unwrap();
+            assert!(matches!(
+                table.add(past, false, 0, t(0)),
+                Err(RtError::Capacity { .. })
+            ));
+            for raw in 0..BOUND {
+                let word = u64::try_from(raw).unwrap();
+                let raw = i32::try_from(raw).unwrap();
+                assert!(table.find(raw).is_some(), "handle {raw}, page {page}");
+                let mut woken = Vec::new();
+                table.fire(raw, Readiness::READ, |word, _| woken.push(word));
+                assert_eq!(woken, vec![word], "page {page}");
+            }
+        }
     }
 
     /// The handle table against a model: handles added and removed in a churning order (deletion by

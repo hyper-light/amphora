@@ -155,6 +155,12 @@ impl RuntimeConfig {
                 return Err(RtError::BadConfig { what });
             }
         }
+        // A shard's tables grow a base page at a time: no page, and every slot would be a chunk of its own.
+        if self.page_bytes == 0 {
+            return Err(RtError::BadConfig {
+                what: "base page size is zero",
+            });
+        }
         Ok(())
     }
 

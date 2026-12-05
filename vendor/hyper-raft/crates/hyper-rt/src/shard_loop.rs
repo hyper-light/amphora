@@ -2193,7 +2193,10 @@ impl Shard {
         }
     }
 
+    /// Marks every live task cancelled, those on chunks the desk grew since the loop last looked included: a
+    /// task spawned on the desk between runs has a slot of the loop's only once its chunk is adopted.
     fn cancel_all(&mut self) {
+        self.desk.core_tasks.adopt_into(&mut self.core.tasks);
         for (slot, task) in self.core.tasks.iter_mut() {
             let Ok(slot) = u32::try_from(slot) else {
                 continue;

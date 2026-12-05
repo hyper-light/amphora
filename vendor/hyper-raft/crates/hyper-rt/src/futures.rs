@@ -282,7 +282,8 @@ pub fn sleep(ns: u64) -> Sleep {
 /// The sleep future: completes, `Ok`, no earlier than its deadline — the shard's clock at the first poll
 /// plus the span. When every timer of the shard is taken it does not end early: the task waits for a timer
 /// to free (counted) and arms then, or completes if its deadline passed meanwhile. It is refused only where
-/// no wait can succeed: polled off a shard, or with a waker that is not a task's (`NotOnShardThread`).
+/// no wait can succeed: polled off a shard, or with a waker that is not a task's (`NotOnShardThread`), or
+/// when the allocator refuses the growth of the shard's timer tables that its timer would take (`Mem`).
 /// The timer it takes is let go when it drops (slates' AUD-29-39 behaviour, through the desk's intents).
 #[derive(Debug)]
 pub struct Sleep {
@@ -344,7 +345,8 @@ impl Future for Sleep {
 
 /// Races `work` against a deadline `ns` from now on the shard's wheel: `Ok(Some(output))` when the work
 /// finishes first (preferred when both are ready), `Ok(None)` once the deadline has passed, and the sleep's
-/// refusal when no deadline can be kept (polled off a shard) — never a deadline that did not pass
+/// refusal when no deadline can be kept (polled off a shard, or its timer's growth refused) — never a
+/// deadline that did not pass
 /// (AUD-29-39). On a wheel with no free timer the deadline, like any sleep, arms once a timer frees (counted,
 /// `Counters::timer_waits`), so under timer exhaustion it is enforced late, never early; the shard's timer
 /// bound is derived to cover its tasks' concurrent waits, which makes that count an overload tripwire. The one race every timed wait in the workspace uses; before 2026-09-30 each call site raced
