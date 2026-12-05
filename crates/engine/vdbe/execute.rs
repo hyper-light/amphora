@@ -5060,6 +5060,9 @@ pub fn halt(
             vtab_commit_all(&program.connection)?;
             return_if_io!(state, index_method_stage_statement_all(state));
             state.end_statement(&program.connection, pager, EndStatement::ReleaseSavepoint)?;
+            if !program.connection.is_nested_stmt() {
+                state.recycle_versioned_cursors_to_switch(&program.connection);
+            }
             // Sequence backing-table compaction and sqlite_sequence sync
             // are emitted as straight-line bytecode inside the
             // nextval / advance_past / setval translators
@@ -6150,21 +6153,27 @@ pub fn op_transaction_inner(
                             !conn.is_nested_stmt(),
                             "nested stmt should not begin a new read transaction"
                         );
-                        // Lock-free read-only autocommit fast path for versioned storage: when no
-                        // pager header write is in flight and the verified generation-tagged schema
-                        // cookie matches `*schema_cookie`, skip `pager.begin_read_tx()` and page-1
-                        // header reads so read-only queries avoid shared WAL read-lock contention
-                        // across cores (`AC-NS.2.1`).
-                        if !write
-                            && conn.get_auto_commit()
-                            && !program.writes_pager_header
+                        // Lock-free autocommit schema-cookie fast path for versioned storage: when
+                        // no pager header write is in flight and the verified generation-tagged
+                        // schema cookie matches `*schema_cookie`, skip `pager.begin_read_tx()` and
+                        // page-1 header reads so reads and row writes avoid shared WAL read-lock
+                        // contention across cores (`AC-NS.2.1`).
+                        if !program.writes_pager_header
                             && !program.reads_pager_directly
                             && !conn.has_non_main_pagers.load(Ordering::Acquire)
                             && !pager.holds_read_lock()
                         {
                             if let Some(switch) = conn.main_versioned() {
+                                if write {
+                                    // Record `header_at` before validating the cached cookie so any
+                                    // concurrent catalog change after this point is rejected at
+                                    // commit (`Switch::pager_read_begins`, `AC-NS.2.1`).
+                                    switch.pager_read_begins();
+                                }
                                 if switch.storage().schema_cookie_matches(*schema_cookie) {
-                                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
+                                    if conn.get_auto_commit() {
+                                        state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
+                                    }
                                     conn.set_tx_state(new_transaction_state);
                                     *state.active_op_state.transaction() =
                                         OpTransactionState::BeginStatement;
@@ -6322,7 +6331,7 @@ pub fn op_transaction_inner(
                             );
                             return Err(LimboError::SchemaUpdated.into());
                         }
-                        if is_main_db && !write && !pager.holds_write_lock() {
+                        if is_main_db && !program.writes_pager_header && !pager.holds_write_lock() {
                             if let Some(switch) = program.connection.main_versioned() {
                                 if let Some(gen_before) = switch.take_pager_cookie_gen() {
                                     switch
@@ -16327,7 +16336,8 @@ pub fn op_offset_limit(
 // this cursor may be reused for next insert
 // Update: tablemoveto is used to travers on not exists, on insert depending on flags if nonseek it traverses again.
 // If not there might be some optimizations obviously.
-/// Rebinds a recycled [`VersionedCursor`] from `state.versioned_kept` in place when available.
+/// Rebinds a recycled [`VersionedCursor`] from `state.versioned_kept` or the connection's
+/// `Switch` spare-cursor pool in place when available.
 fn try_reuse_versioned_cursor(
     state: &mut ProgramState,
     cursor_id: usize,
@@ -16336,30 +16346,32 @@ fn try_reuse_versioned_cursor(
     for_write: bool,
     autocommit: bool,
 ) -> Result<bool> {
-    let Some(mut kept) = state
+    if let Some(mut kept) = state
         .versioned_kept
         .get_mut(cursor_id)
         .and_then(Option::take)
-    else {
-        return Ok(false);
-    };
-    let rebound = if let Cursor::Dyn(ref mut cursor, ..) = kept {
-        if let Some(vcursor) = (cursor.as_mut() as &mut dyn Any)
-            .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>()
-        {
-            switch.try_rebind_cursor(vcursor, root_page, for_write, autocommit)?
+    {
+        let rebound = if let Cursor::Dyn(ref mut cursor, ..) = kept {
+            if let Some(vcursor) = (cursor.as_mut() as &mut dyn Any)
+                .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>(
+            ) {
+                switch.try_rebind_cursor(vcursor, root_page, for_write, autocommit)?
+            } else {
+                false
+            }
         } else {
             false
+        };
+        if rebound {
+            replace_cursor(&mut state.cursors, cursor_id, kept)?;
+            return Ok(true);
         }
-    } else {
-        false
-    };
-    if rebound {
-        replace_cursor(&mut state.cursors, cursor_id, kept)?;
-        Ok(true)
-    } else {
-        Ok(false)
     }
+    if let Some(spare) = switch.take_spare_cursor(root_page, for_write, autocommit)? {
+        replace_cursor(&mut state.cursors, cursor_id, Cursor::new_btree_dyn(spare))?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Amphora (G7 step 2, `AC-NS.2.1`): with the connection's switch on, the cursor on the versioned

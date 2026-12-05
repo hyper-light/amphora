@@ -51,8 +51,13 @@ use crate::types::{
 use crate::vdbe::Register;
 use crate::{Connection, Pager, Result};
 use amphora_engine_parser::ast::SortOrder;
+use smallvec::SmallVec;
 use std::cell::Cell as LocalCell;
 use std::cmp::Ordering;
+
+/// Inline key storage for cursor positioning (`At::Put` / `At::Gap`), keeping 8-byte rowids and
+/// small index keys off the heap.
+type CursorKey = SmallVec<[u8; 24]>;
 
 /// A table's key for `rowid`: big-endian with the sign bit flipped, so the bytes order as the
 /// integers do.
@@ -482,10 +487,10 @@ enum At {
     /// On row `i` of its copy of a leaf.
     Row(usize),
     /// On the row under this key, put by the cursor since its leaf was copied.
-    Put(Vec<u8>),
+    Put(CursorKey),
     /// Where the row under this key was, removed by the cursor: the next row is the first after
     /// it, the previous the last before it (SQLite's cursor after a delete).
-    Gap(Vec<u8>),
+    Gap(CursorKey),
 }
 
 /// For a numeric SQLite value that has both an `Integer` and a `Float` encoding comparing `Equal`,
@@ -669,6 +674,16 @@ impl VersionedCursor {
     #[inline]
     pub(crate) fn can_reuse_for(&self, db: &Arc<Database>, tree: u64, catalog_epoch: u64) -> bool {
         Arc::ptr_eq(&self.db, db) && self.tree == tree && self.catalog_epoch == catalog_epoch
+    }
+
+    #[inline]
+    pub(crate) fn tree_id(&self) -> u64 {
+        self.tree
+    }
+
+    #[inline]
+    pub(crate) fn belongs_to(&self, db: &Arc<Database>) -> bool {
+        Arc::ptr_eq(&self.db, db)
     }
 
     /// Detaches this cursor from its ended transaction/snapshot on `Statement::reset()` so idle
@@ -1036,13 +1051,13 @@ impl VersionedCursor {
     /// Finds the cursor's row again by its key where its copy is no longer the leaf's rows or it
     /// put the row since: on it if it is still there, else in its gap.
     fn settle(&mut self) -> Result<()> {
-        let key = match std::mem::replace(&mut self.at, At::Nowhere) {
+        let key: CursorKey = match std::mem::replace(&mut self.at, At::Nowhere) {
             At::Row(i) => {
                 if self.fresh()? {
                     self.at = At::Row(i);
                     return Ok(());
                 }
-                self.rows.key(i)?.to_vec()
+                CursorKey::from_slice(self.rows.key(i)?)
             }
             At::Put(key) => key,
             other => {
@@ -1110,7 +1125,7 @@ impl VersionedCursor {
                         .first_after(&Point::Above(&key), Some((right, low)))
                         .map(|_| ());
                 }
-                self.rows.key(i)?.to_vec()
+                CursorKey::from_slice(self.rows.key(i)?)
             }
             At::Put(key) | At::Gap(key) => key,
         };
@@ -1119,7 +1134,7 @@ impl VersionedCursor {
 
     fn step_prev(&mut self) -> Result<()> {
         self.leave();
-        let key = match std::mem::replace(&mut self.at, At::Nowhere) {
+        let key: CursorKey = match std::mem::replace(&mut self.at, At::Nowhere) {
             At::Nowhere => return Ok(()),
             At::Row(i) => {
                 if !self.rows.exact && self.fresh()? {
@@ -1129,7 +1144,7 @@ impl VersionedCursor {
                         return Ok(());
                     }
                 }
-                self.rows.key(i)?.to_vec()
+                CursorKey::from_slice(self.rows.key(i)?)
             }
             At::Put(key) | At::Gap(key) => key,
         };
@@ -1145,7 +1160,7 @@ impl VersionedCursor {
     /// The key of the row whose newest version the cursor holds ([`VersionedCursor::lock_row`]).
     fn moved_key(&self) -> Option<&[u8]> {
         match (&self.moved, &self.at) {
-            (Some(_), At::Put(key)) => Some(key),
+            (Some(_), At::Put(key)) => Some(key.as_slice()),
             _ => None,
         }
     }
@@ -1865,7 +1880,7 @@ impl VersionedCursor {
             RowLock::Gone => RowLocked::Gone,
             RowLock::Moved(value) => {
                 self.record_stale();
-                self.at = At::Put(key);
+                self.at = At::Put(CursorKey::from_vec(key));
                 self.moved = Some(value);
                 RowLocked::Moved
             }
@@ -1896,7 +1911,7 @@ impl VersionedCursor {
         }
         let new = record.get_payload();
         self.put(new, &[], None)?;
-        self.at = At::Put(new.to_vec());
+        self.at = At::Put(CursorKey::from_slice(new));
         Ok(())
     }
 
@@ -1936,7 +1951,7 @@ impl VersionedCursor {
         };
         if let Some(last_idx) = last_inserted {
             if let Some(&(last_key, _)) = rows.get(last_idx) {
-                self.at = At::Put(last_key.to_vec());
+                self.at = At::Put(CursorKey::from_slice(last_key));
             }
         }
         Ok(outcome)
@@ -1944,7 +1959,7 @@ impl VersionedCursor {
 
     fn insert_key(&mut self, key: &BTreeKey<'_>) -> Result<()> {
         self.leave();
-        let (k, value, table_rowid): (Vec<u8>, &[u8], Option<i64>) =
+        let (k, value, table_rowid): (CursorKey, &[u8], Option<i64>) =
             match (key, self.order.index.clone()) {
                 (BTreeKey::TableRowId((rowid, record)), None) => {
                     let record = record.ok_or_else(|| {
@@ -1953,7 +1968,7 @@ impl VersionedCursor {
                         )
                     })?;
                     (
-                        rowid_key(*rowid).to_vec(),
+                        CursorKey::from_slice(&rowid_key(*rowid)),
                         record.get_payload(),
                         Some(*rowid),
                     )
@@ -1965,14 +1980,14 @@ impl VersionedCursor {
                     // as the tree orders such records apart (the module's note).
                     let old = match self.current_key()? {
                         Some(old) if old != new && KeyOrder::same_columns(&info, old, new)? => {
-                            Some(old.to_vec())
+                            Some(CursorKey::from_slice(old))
                         }
                         _ => None,
                     };
                     if let Some(old) = old {
                         self.remove(&old)?;
                     }
-                    (new.to_vec(), &[], None)
+                    (CursorKey::from_slice(new), &[], None)
                 }
                 _ => {
                     return Err(LimboError::InternalError(
@@ -1987,8 +2002,8 @@ impl VersionedCursor {
 
     fn delete_row(&mut self) -> Result<()> {
         let key = match self.moved_key() {
-            Some(key) => Some(key.to_vec()),
-            None => self.current_key()?.map(<[u8]>::to_vec),
+            Some(key) => Some(CursorKey::from_slice(key)),
+            None => self.current_key()?.map(CursorKey::from_slice),
         };
         self.leave();
         let Some(key) = key else {
@@ -2228,7 +2243,7 @@ impl VersionedCursor {
         };
         self.record_stale();
         self.put(&key, &value, None)?;
-        self.at = At::Put(key);
+        self.at = At::Put(CursorKey::from_vec(key));
         Ok(())
     }
 

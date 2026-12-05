@@ -38,14 +38,17 @@ use super::pool::{Pool, Room};
 use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{
-    BatchInsertOutcome, Budget, Locked, RedoBuf, Savepoint, Snapshot, Ts, Txn, TxnScratch,
-    Versioned,
+    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, FastRedoPayload,
+    Locked, RedoBuf, Savepoint, ShardedGate, Snapshot, Ts, Txn, TxnScratch, Versioned,
 };
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::Result;
+use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::task::Waker;
+use std::time::Instant;
 
 const HEADER_MAGIC: u64 = 0x4144_4548_4f52_5041;
 const JOURNAL_MAGIC: u64 = 0x4c4e_524a_4f52_5041;
@@ -665,6 +668,51 @@ impl Lz4ScratchInner {
         self.release(buf_charged.saturating_add(table_credit));
     }
 
+    /// Lock-free, allocation-free stack-buffer LZ4 probe for small single-row redo payloads
+    /// (`raw.len() <= 256`): emits bit-for-bit identical `FLAG_LZ4` / `FLAG_RAW` frames without
+    /// acquiring `self.cached` or touching the global credit budget.
+    fn prepare_frame_fast_inline(
+        raw: &[u8],
+        op_count: u32,
+    ) -> Result<(PreparedFrame, FastRedoPayload)> {
+        const LZ4_MIN_COMPRESSIBLE_BYTES: usize = 13;
+        if raw.len() < LZ4_MIN_COMPRESSIBLE_BYTES || op_count == 0 {
+            return Ok((
+                PreparedFrame::prepare_raw(raw, op_count)?,
+                FastRedoPayload::Raw,
+            ));
+        }
+        // LZ4 worst-case bound for 256B input is `256 + 256/255 + 16 = 273 <= 300`.
+        let mut stack_buf = [0u8; 300];
+        let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
+        let Some(dst) = stack_buf.get_mut(..max_out) else {
+            return Ok((
+                PreparedFrame::prepare_raw(raw, op_count)?,
+                FastRedoPayload::Raw,
+            ));
+        };
+        match lz4_flex::block::compress_into(raw, dst) {
+            Ok(n) if n > 0 && n < raw.len() => {
+                if let Some(comp) = dst.get(..n) {
+                    if let Ok(frame) = PreparedFrame::prepare_lz4(raw.len(), comp, op_count) {
+                        return Ok((
+                            frame,
+                            FastRedoPayload::CompressedInline(SmallVec::from_slice(comp)),
+                        ));
+                    }
+                }
+                Ok((
+                    PreparedFrame::prepare_raw(raw, op_count)?,
+                    FastRedoPayload::Raw,
+                ))
+            }
+            _ => Ok((
+                PreparedFrame::prepare_raw(raw, op_count)?,
+                FastRedoPayload::Raw,
+            )),
+        }
+    }
+
     /// Compresses `raw` off-lock with `lz4_flex::block::compress_into` strictly inside the memory
     /// budget, emitting `FLAG_LZ4` iff `compressed_len < raw.len()`, and falling back cleanly to
     /// `FLAG_RAW` with zero commit refusal on `MemoryBudget` (`docs/design/engine.md §16.1`).
@@ -878,6 +926,307 @@ impl BgCheckpointer {
     }
 }
 
+#[repr(align(128))]
+struct WakerShard {
+    has_waiters: AtomicBool,
+    wakers: parking_lot::Mutex<Vec<(Ts, Waker)>>,
+}
+
+impl WakerShard {
+    fn new() -> Self {
+        Self {
+            has_waiters: AtomicBool::new(false),
+            wakers: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FlusherWork {
+    stop: bool,
+}
+
+/// Built-in event-driven group-commit `F_FULLFSYNC` flusher shared by all synchronous
+/// (`Statement::step`) and async (`Statement::step_with_waker`) SQL callers on a [`Database`]
+/// (`T-T1.3.1`, `event-driven`, `no-shared-writes`).
+///
+/// Wakers are registered in cache-line-isolated shards deduplicated via [`Waker::will_wake`], so
+/// 25,000+ concurrent in-flight statements sharing worker-thread wakers incur zero per-tx
+/// allocations, zero `Waker::clone` refcount churn, and O(active threads) wakes per `F_FULLFSYNC`.
+struct DurableFlusher {
+    waker_shards: Box<[WakerShard]>,
+    flush_epoch: AtomicU64,
+    flushes: AtomicU64,
+    flush_us: AtomicU64,
+    has_error: AtomicBool,
+    error: parking_lot::Mutex<Option<String>>,
+    sleeping: AtomicBool,
+    sync_waiters: AtomicUsize,
+    work: parking_lot::Mutex<FlusherWork>,
+    work_cv: parking_lot::Condvar,
+    done_cv: parking_lot::Condvar,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl DurableFlusher {
+    fn start(db: &Arc<Database>) -> Arc<Self> {
+        let shard_count = contention_shard_count();
+        let waker_shards: Box<[WakerShard]> = (0..shard_count).map(|_| WakerShard::new()).collect();
+        let flusher = Arc::new(Self {
+            waker_shards,
+            flush_epoch: AtomicU64::new(0),
+            flushes: AtomicU64::new(0),
+            flush_us: AtomicU64::new(0),
+            has_error: AtomicBool::new(false),
+            error: parking_lot::Mutex::new(None),
+            sleeping: AtomicBool::new(false),
+            sync_waiters: AtomicUsize::new(0),
+            work: parking_lot::Mutex::new(FlusherWork::default()),
+            work_cv: parking_lot::Condvar::new(),
+            done_cv: parking_lot::Condvar::new(),
+            handle: Mutex::new(None),
+        });
+        let worker_flusher = Arc::clone(&flusher);
+        let weak_db = Arc::downgrade(db);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("amphora-vflush".into())
+            .spawn(move || {
+                worker_flusher.run_loop(&weak_db);
+            })
+        {
+            *flusher.handle.lock() = Some(handle);
+        }
+        flusher
+    }
+
+    #[inline]
+    fn waker_shard_idx(&self, waker: &Waker) -> usize {
+        let raw = waker.data() as usize;
+        // Mix pointer bits (Fibonacci hashing golden ratio) to spread allocator-aligned wakers.
+        let mixed = raw.wrapping_mul(0x9e37_79b9_7f4a_7c15usize.wrapping_add(1)) >> 16;
+        let len = self.waker_shards.len();
+        if len.is_power_of_two() {
+            mixed & len.saturating_sub(1)
+        } else {
+            mixed.checked_rem(len).unwrap_or(0)
+        }
+    }
+
+    fn record_error(&self, err: &LimboError) {
+        {
+            let mut slot = self.error.lock();
+            if slot.is_none() {
+                *slot = Some(err.to_string());
+            }
+        }
+        self.has_error.store(true, Ordering::Release);
+    }
+
+    fn current_error(&self, redo: &Redo) -> Result<()> {
+        if !self.has_error.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        redo.usable()?;
+        let msg = self
+            .error
+            .lock()
+            .clone()
+            .unwrap_or_else(|| "versioned storage: durable flush failed".to_owned());
+        Err(LimboError::InternalError(msg))
+    }
+
+    fn any_wakers_pending(&self) -> bool {
+        self.waker_shards
+            .iter()
+            .any(|s| s.has_waiters.load(Ordering::SeqCst))
+    }
+
+    fn wake_ready(&self, durable_ts: Ts, force_all: bool) {
+        let mut ready: SmallVec<[Waker; 32]> = SmallVec::new();
+        for shard in &self.waker_shards {
+            if !shard.has_waiters.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut list = shard.wakers.lock();
+            let mut i = 0usize;
+            while i < list.len() {
+                let wake_now = force_all || list.get(i).is_some_and(|(ts, _)| *ts <= durable_ts);
+                if wake_now {
+                    let (_, w) = list.swap_remove(i);
+                    ready.push(w);
+                } else {
+                    i = i.saturating_add(1);
+                }
+            }
+            if list.is_empty() {
+                shard.has_waiters.store(false, Ordering::Release);
+            }
+        }
+        for w in ready {
+            w.wake();
+        }
+        if self.sync_waiters.load(Ordering::Acquire) > 0 {
+            let _g = self.work.lock();
+            self.done_cv.notify_all();
+        }
+    }
+
+    #[inline]
+    fn kick_if_sleeping(&self) {
+        atomic::fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) {
+            let _g = self.work.lock();
+            self.work_cv.notify_one();
+        }
+    }
+
+    fn register_waker(&self, db: &Database, ts: Ts, waker: &Waker) -> Result<bool> {
+        if db.v.clock.durable_published() >= ts {
+            return Ok(true);
+        }
+        self.current_error(&db.redo)?;
+        let idx = self.waker_shard_idx(waker);
+        if let Some(shard) = self.waker_shards.get(idx) {
+            let mut list = shard.wakers.lock();
+            if let Some((existing_ts, _)) = list.iter_mut().find(|(_, w)| w.will_wake(waker)) {
+                if ts < *existing_ts {
+                    *existing_ts = ts;
+                }
+            } else {
+                list.push((ts, waker.clone()));
+            }
+            shard.has_waiters.store(true, Ordering::SeqCst);
+        }
+        self.kick_if_sleeping();
+        // Dekker re-check after registration closes the race where the flusher completed `ts`
+        // right before we inserted into the shard.
+        if db.v.clock.durable_published() >= ts {
+            return Ok(true);
+        }
+        self.current_error(&db.redo)?;
+        Ok(false)
+    }
+
+    fn wait_blocking(&self, db: &Database, ts: Ts) -> Result<()> {
+        if db.v.clock.durable_published() >= ts {
+            return Ok(());
+        }
+        self.current_error(&db.redo)?;
+        self.sync_waiters.fetch_add(1, Ordering::SeqCst);
+        struct SyncWaitGuard<'a>(&'a AtomicUsize);
+        impl Drop for SyncWaitGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    Some(n.saturating_sub(1))
+                });
+            }
+        }
+        let _guard = SyncWaitGuard(&self.sync_waiters);
+        self.kick_if_sleeping();
+        let mut work = self.work.lock();
+        loop {
+            if db.v.clock.durable_published() >= ts {
+                return Ok(());
+            }
+            self.current_error(&db.redo)?;
+            if work.stop {
+                // Database is tearing down: finish synchronously so no committed write returns
+                // un-durable on shutdown.
+                drop(work);
+                db.redo.sync_all_arc(&db.disk, ts)?;
+                db.v.clock.advance_durable(ts);
+                return Ok(());
+            }
+            if self.sleeping.load(Ordering::Acquire) {
+                self.work_cv.notify_one();
+            }
+            self.done_cv.wait(&mut work);
+        }
+    }
+
+    fn run_loop(&self, weak_db: &Weak<Database>) {
+        loop {
+            let Some(db) = weak_db.upgrade() else {
+                break;
+            };
+            let errored = self.has_error.load(Ordering::Acquire);
+            let target = db.v.clock.published();
+            let durable = db.v.clock.durable_published();
+            if !errored && target > durable {
+                let t0 = Instant::now();
+                let res = db.redo.sync_all_arc(&db.disk, target);
+                let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                self.flush_us.fetch_add(us, Ordering::Relaxed);
+                match res {
+                    Ok(()) => {
+                        db.v.clock.advance_durable(target);
+                        db.wake_background_collect();
+                    }
+                    Err(ref e) => {
+                        self.record_error(e);
+                    }
+                }
+                self.flush_epoch.fetch_add(1, Ordering::AcqRel);
+                let now_errored = self.has_error.load(Ordering::Acquire);
+                let now_durable = db.v.clock.durable_published();
+                self.wake_ready(now_durable, now_errored);
+                drop(db);
+                continue;
+            }
+            self.wake_ready(durable, errored);
+            let should_stop = {
+                let mut work = self.work.lock();
+                if work.stop {
+                    true
+                } else {
+                    self.sleeping.store(true, Ordering::SeqCst);
+                    atomic::fence(Ordering::SeqCst);
+                    let more_work = !self.has_error.load(Ordering::Acquire)
+                        && (db.v.clock.published() > db.v.clock.durable_published()
+                            || self.any_wakers_pending()
+                            || self.sync_waiters.load(Ordering::SeqCst) > 0);
+                    if more_work {
+                        self.sleeping.store(false, Ordering::Release);
+                        false
+                    } else {
+                        drop(db);
+                        self.work_cv.wait(&mut work);
+                        self.sleeping.store(false, Ordering::Release);
+                        work.stop
+                    }
+                }
+            };
+            if should_stop {
+                break;
+            }
+        }
+        // Wake any remaining waiters on shutdown.
+        self.wake_ready(Ts::MAX, true);
+    }
+
+    fn stop(&self) {
+        {
+            let mut work = self.work.lock();
+            work.stop = true;
+            self.work_cv.notify_all();
+            self.done_cv.notify_all();
+        }
+        if let Some(handle) = self.handle.lock().take() {
+            if handle.thread().id() != std::thread::current().id() {
+                if let Err(payload) = handle.join() {
+                    tracing::error!(
+                        target: "amphora.versioned",
+                        event = "durable_flusher_panicked",
+                        "durable group-commit flusher thread panicked"
+                    );
+                    let _ = payload;
+                }
+            }
+        }
+    }
+}
+
 /// A versioned database on a disk.
 pub struct Database {
     disk: Arc<dyn Disk>,
@@ -885,9 +1234,9 @@ pub struct Database {
     redo: Arc<Redo>,
     /// Budget-charged reusable LZ4 scratch pool (`docs/design/engine.md §16.1`).
     lz4_scratch: Arc<Lz4ScratchInner>,
-    /// Row changes hold it shared for their page changes; a checkpoint holds it exclusive to take
-    /// its timestamp and copy.
-    gate: RwLock<()>,
+    /// Cache-line-sharded gate: row changes and commits hold their thread-local shard shared;
+    /// checkpoints and DDL hold all shards exclusive.
+    gate: ShardedGate,
     /// The last checkpoint's sequence number; held by the checkpoint under way.
     last: Mutex<u64>,
     /// The column copies' feeds, one a tree, each handed every commit's record under the publish
@@ -932,13 +1281,19 @@ pub struct Database {
     /// Optional event-driven background checkpointer enabled on SQL [`super::switch::Storage`]
     /// instances so commits never stall behind disk checkpoints.
     bg_checkpoint: OnceLock<BgCheckpointer>,
+    /// Lazily-started built-in event-driven group-commit `F_FULLFSYNC` flusher.
+    durable_flusher: OnceLock<Arc<DurableFlusher>>,
 }
 
 impl Drop for Database {
     fn drop(&mut self) {
+        self.stop_durable_flusher();
         self.stop_background_checkpoint();
     }
 }
+
+#[repr(align(128))]
+struct PaddedOwed(AtomicU64);
 
 /// When commits collect the versions no snapshot sees (decision 10). A collection visits every
 /// tree's heads' shards and every row with versions, so a commit runs one once the row changes
@@ -947,9 +1302,10 @@ impl Drop for Database {
 /// change, and the versions held between two at most those it kept plus the changes since (the
 /// doubling argument for dynamic tables: Cormen et al., *Introduction to Algorithms*, 3rd ed.,
 /// §17.4).
-#[derive(Default)]
 struct Collection {
-    /// Row changes committed and not yet followed by a collection.
+    /// Cache-line-sharded owed change counters eliminating cross-core bouncing on commits.
+    owed_shards: Box<[PaddedOwed]>,
+    /// Shared overflow accumulator flushed when a stripe crosses its share.
     owed: AtomicU64,
     /// The heads' shards the last collection visited plus the rows with versions it kept.
     kept: AtomicU64,
@@ -957,6 +1313,30 @@ struct Collection {
     running: AtomicBool,
     runs: AtomicU64,
     refused: AtomicU64,
+}
+
+impl Collection {
+    fn new() -> Self {
+        let owed_shards: Box<[PaddedOwed]> = (0..contention_shard_count())
+            .map(|_| PaddedOwed(AtomicU64::new(0)))
+            .collect();
+        Self {
+            owed_shards,
+            owed: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+            running: AtomicBool::new(false),
+            runs: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+        }
+    }
+
+    fn drain_all_owed(&self) -> u64 {
+        let mut total = self.owed.swap(0, Ordering::AcqRel);
+        for s in &self.owed_shards {
+            total = total.saturating_add(s.0.swap(0, Ordering::AcqRel));
+        }
+        total
+    }
 }
 
 /// What [`Database::collections`] counts: collections run, and refused (a refused one's changes
@@ -1147,7 +1527,7 @@ impl Database {
             v,
             redo,
             lz4_scratch,
-            gate: RwLock::new(()),
+            gate: ShardedGate::new(),
             last: Mutex::new(stamp.seq),
             columns: RwLock::new(Vec::new()),
             has_columns: AtomicBool::new(false),
@@ -1159,11 +1539,12 @@ impl Database {
             header_oid_ts: AtomicU64::new(0),
             header_epoch: AtomicU64::new(header_epoch),
             settled_header_epoch: AtomicU64::new(0),
-            collection: Collection::default(),
+            collection: Collection::new(),
             checkpointed: AtomicU64::new(data_bytes(stamp.allocated)?),
             settled_catalog: AtomicU64::new(settled_catalog),
             settled_ts: AtomicU64::new(stamp.ts),
             bg_checkpoint: OnceLock::new(),
+            durable_flusher: OnceLock::new(),
         })
     }
 
@@ -1290,7 +1671,7 @@ impl Database {
             v,
             redo,
             lz4_scratch,
-            gate: RwLock::new(()),
+            gate: ShardedGate::new(),
             last: Mutex::new(0),
             columns: RwLock::new(Vec::new()),
             has_columns: AtomicBool::new(false),
@@ -1302,11 +1683,12 @@ impl Database {
             header_oid_ts: AtomicU64::new(0),
             header_epoch: AtomicU64::new(0),
             settled_header_epoch: AtomicU64::new(0),
-            collection: Collection::default(),
+            collection: Collection::new(),
             checkpointed: AtomicU64::new(data_bytes(allocated)?),
             settled_catalog: AtomicU64::new(settled_catalog),
             settled_ts: AtomicU64::new(0),
             bg_checkpoint: OnceLock::new(),
+            durable_flusher: OnceLock::new(),
         })
     }
 
@@ -1470,7 +1852,7 @@ impl Database {
                 keep_scratch: false,
                 oid_floor: next_oid,
             },
-            || Ok(()),
+            Option::<fn() -> Result<()>>::None,
         )?;
         Ok(committed.map_or_else(
             || self.committed_pg_next_oid.load(Ordering::Acquire),
@@ -2005,7 +2387,15 @@ impl Database {
     /// Commits `txn`, logged to `lane`; durable before it returns if `durable` (every commit up to
     /// it durable), else once a later [`Database::sync`] returns. Its timestamp.
     pub fn commit(&self, txn: Txn, d: &mut Descender, lane: LaneId, durable: bool) -> Result<Ts> {
-        self.commit_with(txn, d, lane, durable, || Ok(()))
+        self.commit_inner_opt(
+            txn,
+            d,
+            Some(lane),
+            durable,
+            false,
+            Option::<fn() -> Result<()>>::None,
+        )
+        .map(|(ts, _, _)| ts)
     }
 
     /// Commits `txn`, routing its redo record lock-free by commit timestamp (`ts % routing_lanes`,
@@ -2016,7 +2406,15 @@ impl Database {
         d: &mut Descender,
         durable: bool,
     ) -> Result<(Ts, LaneId)> {
-        self.commit_with_routed(txn, d, durable, || Ok(()))
+        self.commit_inner_opt(
+            txn,
+            d,
+            None,
+            durable,
+            false,
+            Option::<fn() -> Result<()>>::None,
+        )
+        .map(|(ts, lane, _)| (ts, lane))
     }
 
     /// [`Database::commit`], with `with` run once the commit's verdict is in and before it is
@@ -2033,7 +2431,7 @@ impl Database {
         durable: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<Ts> {
-        self.commit_inner(txn, d, Some(lane), durable, false, with)
+        self.commit_inner_opt(txn, d, Some(lane), durable, false, Some(with))
             .map(|(ts, _, _)| ts)
     }
 
@@ -2046,7 +2444,7 @@ impl Database {
         durable: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<(Ts, LaneId)> {
-        self.commit_inner(txn, d, None, durable, false, with)
+        self.commit_inner_opt(txn, d, None, durable, false, Some(with))
             .map(|(ts, lane, _)| (ts, lane))
     }
 
@@ -2059,19 +2457,32 @@ impl Database {
         durable: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
-        self.commit_inner(txn, d, None, durable, true, with)
+        self.commit_inner_opt(txn, d, None, durable, true, Some(with))
     }
 
-    fn commit_inner(
+    /// [`Database::commit_with_routed_returning_scratch`] with an optional pager-header `with`
+    /// callback: passing `None` lets normal row commits coalesce through the built-in flat
+    /// combiner inside [`Versioned::commit_logged_inner`].
+    pub(crate) fn commit_opt_with_routed_returning_scratch(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        durable: bool,
+        with: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
+        self.commit_inner_opt(txn, d, None, durable, true, with)
+    }
+
+    fn commit_inner_opt(
         &self,
         txn: Txn,
         d: &mut Descender,
         fixed_lane: Option<LaneId>,
         durable: bool,
         keep_scratch: bool,
-        with: impl FnOnce() -> Result<()>,
+        with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
-        self.commit_inner_with_header(txn, d, fixed_lane, durable, keep_scratch, with)
+        self.commit_inner_with_header_opt(txn, d, fixed_lane, durable, keep_scratch, with)
             .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
     }
 
@@ -2083,6 +2494,18 @@ impl Database {
         durable: bool,
         keep_scratch: bool,
         with: impl FnOnce() -> Result<()>,
+    ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
+        self.commit_inner_with_header_opt(txn, d, fixed_lane, durable, keep_scratch, Some(with))
+    }
+
+    fn commit_inner_with_header_opt(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        fixed_lane: Option<LaneId>,
+        durable: bool,
+        keep_scratch: bool,
+        with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
         let oid_hw = txn.pg_next_oid_high_water();
         match self.commit_once(
@@ -2114,17 +2537,40 @@ impl Database {
         txn: Txn,
         d: &mut Descender,
         opts: CommitOpts,
-        with: impl FnOnce() -> Result<()>,
+        with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
         // Shared for the publish, which a checkpoint's timestamp must not split, and for a
         // rollback a failed append makes, which changes pages.
         let header_base = txn.header_base();
         let txn_has_header = txn.latest_header().is_some();
         let oid_floor = opts.oid_floor.max(txn.pg_next_oid_high_water());
+        let fast_eligible = with.is_none()
+            && !txn_has_header
+            && oid_floor <= self.committed_pg_next_oid.load(Ordering::Acquire)
+            && !self.has_columns.load(Ordering::Acquire)
+            && !txn.has_buffered_writes()
+            && txn.redo_len() <= 256;
+
         let mut changes = 0usize;
         let mut chosen_lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(0));
         let mut committed_header: Option<HeaderMetadata> = None;
-        let (ts, scratch) = {
+
+        let (ts, scratch) = if fast_eligible {
+            let _changing = self.gate.read();
+            let (ts, lane, scratch) = self.v.commit_logged_fast_returning_scratch(
+                txn,
+                d,
+                opts.keep_scratch,
+                &self.redo,
+                opts.fixed_lane,
+                |redo| {
+                    changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
+                    Lz4ScratchInner::prepare_frame_fast_inline(redo.as_bytes(), redo.op_count())
+                },
+            )?;
+            chosen_lane = lane;
+            (ts, scratch)
+        } else {
             let _changing = self.gate.read();
             let prepare = |redo: &RedoBuf| {
                 let needs_raw_oid_suffix = !txn_has_header
@@ -2224,7 +2670,9 @@ impl Database {
                         None => Some(self.whole_from_redo(redo)?),
                     },
                 };
-                with()?;
+                if let Some(with) = with {
+                    with()?;
+                }
                 self.redo.push_framed(ready)?;
                 if let Some((effective, is_content_update)) = new_header {
                     let mut hdr = self.header.lock();
@@ -2259,12 +2707,76 @@ impl Database {
         if opts.durable {
             self.redo.sync_arc(&self.disk, chosen_lane, ts)?;
             self.v.clock.advance_durable(ts);
-        } else if self.redo.durable() >= ts {
-            self.v.clock.advance_durable(ts);
+            self.owe(changes, d);
+        } else {
+            if self.redo.durable() >= ts {
+                self.v.clock.advance_durable(ts);
+            }
+            self.owe_deferred(changes);
         }
-        self.owe(changes, d);
         self.checkpoint_when_due();
         Ok((ts, chosen_lane, scratch, committed_header))
+    }
+
+    /// Lazily starts and returns the built-in event-driven group-commit `F_FULLFSYNC` flusher.
+    fn durable_flusher(self: &Arc<Self>) -> &Arc<DurableFlusher> {
+        self.durable_flusher
+            .get_or_init(|| DurableFlusher::start(self))
+    }
+
+    /// Stops and joins the built-in group-commit flusher thread, if started.
+    pub fn stop_durable_flusher(&self) {
+        if let Some(flusher) = self.durable_flusher.get() {
+            flusher.stop();
+        }
+    }
+
+    /// Current monotonic flush-completion epoch of the built-in group-commit flusher.
+    #[inline]
+    #[must_use]
+    pub fn durable_flush_epoch(&self) -> u64 {
+        self.durable_flusher
+            .get()
+            .map_or(0, |f| f.flush_epoch.load(Ordering::Acquire))
+    }
+
+    /// Returns `Err` if a prior group-commit `F_FULLFSYNC` failed (1-cycle atomic load on happy path).
+    #[inline]
+    pub fn durable_wait_error(&self) -> Result<()> {
+        match self.durable_flusher.get() {
+            Some(f) => f.current_error(&self.redo),
+            None => self.redo.usable(),
+        }
+    }
+
+    /// Registers `waker` to be notified once `durable_published() >= ts` (or on flush error),
+    /// waking the built-in group-commit flusher if idle. Returns `Ok(true)` if `ts` is ALREADY
+    /// durable, `Ok(false)` if registered and pending `F_FULLFSYNC`, or `Err` on flush failure.
+    pub fn register_durable_waker(self: &Arc<Self>, ts: Ts, waker: &Waker) -> Result<bool> {
+        if self.v.clock.durable_published() >= ts {
+            return Ok(true);
+        }
+        self.durable_flusher().register_waker(self, ts, waker)
+    }
+
+    /// Blocks cleanly (zero spin-loop) until the built-in group-commit flusher has made every
+    /// commit through `ts` durable via `F_FULLFSYNC`, propagating any flush error.
+    pub fn wait_durable(self: &Arc<Self>, ts: Ts) -> Result<()> {
+        if self.v.clock.durable_published() >= ts {
+            return Ok(());
+        }
+        self.durable_flusher().wait_blocking(self, ts)
+    }
+
+    /// Built-in group-commit flusher counters: `(flushes, total_flush_microseconds)`.
+    #[must_use]
+    pub fn durable_flusher_stats(&self) -> (u64, u64) {
+        self.durable_flusher.get().map_or((0, 0), |f| {
+            (
+                f.flushes.load(Ordering::Relaxed),
+                f.flush_us.load(Ordering::Relaxed),
+            )
+        })
     }
 
     /// Starts the dedicated event-driven background checkpointer for this database so commits
@@ -2426,6 +2938,48 @@ impl Database {
         }
     }
 
+    /// Sharded owed-change accounting for deferred/async commits: zero cross-core cache-line
+    /// bouncing, waking background collection once the thread's stripe reaches its share.
+    fn owe_deferred(&self, changes: usize) {
+        if changes == 0 {
+            return;
+        }
+        let c = &self.collection;
+        let changes = u64::try_from(changes).unwrap_or(u64::MAX);
+        let idx = thread_stripe_index(c.owed_shards.len());
+        let stripe_owed = c.owed_shards.get(idx).map_or(changes, |s| {
+            s.0.fetch_add(changes, Ordering::Relaxed)
+                .saturating_add(changes)
+        });
+        let shard_count = u64::try_from(c.owed_shards.len()).unwrap_or(1).max(1);
+        let per_shard_threshold = c
+            .kept
+            .load(Ordering::Acquire)
+            .checked_div(shard_count)
+            .unwrap_or(1)
+            .max(1);
+        if stripe_owed >= per_shard_threshold && !c.running.load(Ordering::Acquire) {
+            if let Some(bg) = self.bg_checkpoint.get() {
+                bg.wake_collect();
+            }
+        }
+    }
+
+    /// Runs amortized version collection after synchronous durability completes (`Switch::end`).
+    pub(crate) fn owe_after_durable(&self, d: &mut Descender) {
+        let c = &self.collection;
+        let kept = c.kept.load(Ordering::Acquire);
+        let idx = thread_stripe_index(c.owed_shards.len());
+        let stripe = c
+            .owed_shards
+            .get(idx)
+            .map_or(0, |s| s.0.load(Ordering::Relaxed));
+        if stripe == 0 && c.owed.load(Ordering::Relaxed) < kept {
+            return;
+        }
+        self.owe(0, d);
+    }
+
     /// Counts a commit's `changes` and collects once they and those before reach the work the
     /// last collection left ([`Collection`]). The commit stands whatever the collection does, as
     /// PostgreSQL's cleanup after a commit can't undo it: a refused collection is reported and its
@@ -2433,11 +2987,23 @@ impl Database {
     fn owe(&self, changes: usize, d: &mut Descender) {
         let c = &self.collection;
         let changes = u64::try_from(changes).unwrap_or(u64::MAX);
-        let owed = c
-            .owed
-            .fetch_add(changes, Ordering::AcqRel)
-            .saturating_add(changes);
-        if owed == 0 || owed < c.kept.load(Ordering::Acquire) {
+        let idx = thread_stripe_index(c.owed_shards.len());
+        let stripe_owed = if let Some(slot) = c.owed_shards.get(idx) {
+            slot.0
+                .fetch_add(changes, Ordering::AcqRel)
+                .saturating_add(changes)
+        } else {
+            c.owed
+                .fetch_add(changes, Ordering::AcqRel)
+                .saturating_add(changes)
+        };
+        let kept = c.kept.load(Ordering::Acquire);
+        if stripe_owed == 0 && c.owed.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let shard_count = u64::try_from(c.owed_shards.len()).unwrap_or(1).max(1);
+        let per_shard_threshold = kept.checked_div(shard_count).unwrap_or(0);
+        if stripe_owed < per_shard_threshold && c.owed.load(Ordering::Acquire) < kept {
             return;
         }
         if self.v.clock.has_deferred_writers() {
@@ -2454,10 +3020,12 @@ impl Database {
         {
             return;
         }
-        // Changes committed while it runs are owed to the next one.
-        let _ = c.owed.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            Some(n.saturating_sub(owed))
-        });
+        let owed = c.drain_all_owed();
+        if owed == 0 || owed < kept {
+            c.owed.fetch_add(owed, Ordering::AcqRel);
+            c.running.store(false, Ordering::Release);
+            return;
+        }
         match self.collect(d) {
             Ok(_) => {
                 let kept = self.v.versioned_rows().saturating_add(self.v.head_shards());
@@ -2715,7 +3283,7 @@ impl Database {
         {
             return;
         }
-        let owed = c.owed.swap(0, Ordering::AcqRel);
+        let owed = c.drain_all_owed();
         match self.collect(d) {
             Ok(_) => {
                 let kept = self.v.versioned_rows().saturating_add(self.v.head_shards());

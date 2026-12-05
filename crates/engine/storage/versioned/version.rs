@@ -53,14 +53,16 @@ use super::hdcc_caracal::{HotKeyController, HotKeySketch};
 use super::memory::{self, ReclaimGuard, Source};
 use super::page::{self, Flags};
 use super::pool::Pool;
-use super::redo::{self, Op, OpIter, OpRef};
+use super::redo::{self, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{BufferedLookup, HeaderMetadata, SavepointMark, TxnArena, WriteKind};
 use super::undo_slab::{
     default_segment_bytes, GraveyardIndex, PerHeadCompaction, UndoSlabBank, VersionHandle,
     RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES, UNDO_FLAG_REMOVED,
 };
 use crate::error::LimboError;
-use crate::sync::atomic::{self, AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{
+    self, AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -233,10 +235,13 @@ pub struct Clock {
     /// Lock-free 128B cache-line-isolated worker table pinning short operation reclamation epochs
     /// (protects `TreeTable` reads and `TxnStatusTable` slab recycling independently of long reads).
     op_workers: Arc<WorkerTable>,
-    /// Each tree's count of open transactions that have changed a row of it (G7 step 2,
-    /// `AC-NS.2.1`): a summary built beside one would miss its rows once it commits. Bounded by
-    /// the trees, each counted once a transaction.
-    writing: Mutex<Writing>,
+    /// Cache-line-sharded per-tree open writer counts (`no-shared-writes`, `AC-NS.2.1`): each
+    /// writer updates only its thread's own shard, avoiding global lock contention across cores.
+    writing_shards: Box<[CachePadded<Mutex<FxHashMap<u64, TreeWriting>>>]>,
+    /// Rare waiter registry for [`Clock::when_unwritten`] / [`Clock::give_up`], guarded by a
+    /// Dekker fence on `writing_idle_waiters` so steady-state commits touch zero shared locks.
+    writing_idle: Mutex<WritingIdle>,
+    writing_idle_waiters: AtomicUsize,
     /// The transactions that wait for another's end (docs/design/postgres.md section 8), and how many
     /// wakers they left: none, and an end takes no lock.
     waits: Mutex<Waits>,
@@ -270,15 +275,14 @@ struct Waits {
     told: FxHashMap<u64, Vec<(Option<u64>, Waker)>>,
 }
 
-/// Per-tree open writer state consolidated into one record (`data-structures-first`):
-/// `first` holds the single-writer fast slot with zero heap allocation, `extra` retains capacity
-/// across concurrent multi-writer overlaps, and `idle` holds waiters for `when_unwritten`.
+/// Per-tree open writer state on one contention shard (`data-structures-first`): `first` holds
+/// the single-writer fast slot with zero heap allocation and `extra` retains capacity across
+/// overlapping writers on the same shard.
 #[derive(Default)]
 struct TreeWriting {
     count: u64,
     first: Option<std::thread::ThreadId>,
     extra: Vec<std::thread::ThreadId>,
-    idle: Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 }
 
 impl TreeWriting {
@@ -312,14 +316,78 @@ impl TreeWriting {
     }
 }
 
-/// Each tree's open writers, and who waits for a tree to have none (G7 step 2, `AC-NS.2.1`): one
-/// lock, so a waiter that found writers is told by the last one's end. Bounded by live trees
-/// (entries removed on [`Versioned::drop_tree`]).
+/// Rare waiter registry for [`Clock::when_unwritten`] / [`Clock::give_up`]. Bounded by active
+/// waiters per live tree.
 #[derive(Default)]
-struct Writing {
-    trees: FxHashMap<u64, TreeWriting>,
+struct WritingIdle {
+    idle: FxHashMap<u64, Vec<(u64, std::sync::mpsc::SyncSender<()>)>>,
     /// The next waiter's number.
     next_waiter: u64,
+}
+
+/// Power-of-two contention shard width derived directly from host hardware parallelism
+/// (`no-picked-constants`, `no-shared-writes`).
+pub(super) fn contention_shard_count() -> usize {
+    budget_shard_count().next_power_of_two()
+}
+
+/// Stable per-thread stripe index mapped onto `0..shards` (power-of-two `shards`), giving each
+/// concurrent worker thread an isolated L1-resident cache line.
+#[inline]
+pub(super) fn thread_stripe_index(shards: usize) -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static STRIPE: usize = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    let idx = STRIPE.try_with(|&s| s).unwrap_or(0);
+    if shards.is_power_of_two() {
+        idx & shards.saturating_sub(1)
+    } else {
+        idx.checked_rem(shards).unwrap_or(0)
+    }
+}
+
+/// Cache-line-sharded reader-writer gate (`no-shared-writes`): readers (page mutators and
+/// committing writers) lock only their thread's local L1-resident shard with zero cross-core
+/// atomic bouncing; exclusive writers (checkpoints and DDL) lock every shard in ascending order.
+pub(super) struct ShardedGate {
+    shards: Box<[CachePadded<RwLock<()>>]>,
+}
+
+pub(super) struct ShardedGateReadGuard<'a> {
+    _guard: Option<crate::sync::RwLockReadGuard<'a, ()>>,
+}
+
+pub(super) struct ShardedGateWriteGuard<'a> {
+    _guards: Vec<crate::sync::RwLockWriteGuard<'a, ()>>,
+}
+
+impl ShardedGate {
+    pub(super) fn new() -> Self {
+        let shards: Box<[CachePadded<RwLock<()>>]> = (0..contention_shard_count())
+            .map(|_| CachePadded(RwLock::new(())))
+            .collect();
+        Self { shards }
+    }
+
+    #[inline]
+    pub(super) fn read(&self) -> ShardedGateReadGuard<'_> {
+        let idx = thread_stripe_index(self.shards.len());
+        let guard = self
+            .shards
+            .get(idx)
+            .or_else(|| self.shards.first())
+            .map(|s| s.read());
+        ShardedGateReadGuard { _guard: guard }
+    }
+
+    pub(super) fn write(&self) -> ShardedGateWriteGuard<'_> {
+        let mut guards = Vec::with_capacity(self.shards.len());
+        for s in &self.shards {
+            guards.push(s.write());
+        }
+        ShardedGateWriteGuard { _guards: guards }
+    }
 }
 
 /// A wait for a tree's open writers to end ([`Clock::when_unwritten`]): told once the last one
@@ -1677,6 +1745,9 @@ pub struct TxnScratch {
     /// [`Txn::drop`] can release any remaining `RowidAllocator` active-user registrations with
     /// zero steady-state refcount traffic.
     rowid_table: Option<Weak<TreeTable<TreeSlotEntry>>>,
+    /// Reusable flat-combiner waiter slot recycled across transactions on the same connection so
+    /// steady-state combined commits allocate zero synchronization objects.
+    commit_waiter: Option<Arc<CommitWaiter>>,
 }
 
 struct TxnScratchParts {
@@ -1699,6 +1770,7 @@ struct TxnScratchParts {
     ewma_locked_len: u64,
     ewma_reads_len: u64,
     rowid_table: Option<Weak<TreeTable<TreeSlotEntry>>>,
+    commit_waiter: Option<Arc<CommitWaiter>>,
 }
 
 impl TxnScratch {
@@ -1727,6 +1799,7 @@ impl TxnScratch {
             ewma_locked_len: 0,
             ewma_reads_len: 0,
             rowid_table: None,
+            commit_waiter: Some(Arc::new(CommitWaiter::new())),
         }
     }
 
@@ -1745,6 +1818,7 @@ impl TxnScratch {
         let reads = std::mem::take(&mut self.reads);
         let retained_charged = std::mem::take(&mut self.retained_charged);
         let rowid_table = self.rowid_table.take();
+        let commit_waiter = self.commit_waiter.take();
         TxnScratchParts {
             arena,
             lease,
@@ -1765,6 +1839,7 @@ impl TxnScratch {
             ewma_locked_len: self.ewma_locked_len,
             ewma_reads_len: self.ewma_reads_len,
             rowid_table,
+            commit_waiter,
         }
     }
 
@@ -1871,6 +1946,9 @@ pub struct Txn {
     /// The thread it first changed a row on, counted with it among each tree's writers (lane
     /// g7s2-17): a wait on that thread for the tree's writers is refused.
     writer: Option<std::thread::ThreadId>,
+    /// Exact shard in `Clock::writing_shards` where `trees` were registered (ensures cross-thread
+    /// `Txn` moves always decrement the matching shard).
+    writing_shard: usize,
     /// Pure encoded `Op` stream in write order, capacity-charged inside `charged`
     /// (`docs/design/engine.md §16.1`).
     redo: RedoBuf,
@@ -1922,9 +2000,14 @@ pub struct Txn {
     /// Weak reference to [`Versioned::trees`] used only by [`Txn::drop`] if the transaction is
     /// dropped without passing through `commit`, `abort`, or `end_unwritten`.
     rowid_table: Option<Weak<TreeTable<TreeSlotEntry>>>,
+    /// Reusable flat-combiner waiter slot recycled through [`TxnScratch`].
+    commit_waiter: Option<Arc<CommitWaiter>>,
 }
 
 /// Inline capacity for per-transaction touched table-tree rowid tracking and savepoint marks.
+/// Derived from cache-line geometry (`4 * size_of::<RowidTreeTrack>() <= 128B`, one Apple Silicon
+/// L1 cache line) so 1 primary table plus up to 3 secondary/FK/trigger tables stay inline with
+/// zero heap allocation, spilling transparently to heap for wider DDL/multi-table transactions.
 const ROWID_INLINE_TREES: usize = 4;
 
 /// Allocator baseline observed when a transaction first registered on a table tree.
@@ -1937,10 +2020,11 @@ enum RowidBaseline {
 }
 
 /// O(1)-per-tree tracking entry for one table tree whose `RowidAllocator` this transaction
-/// registered on. Owns exactly one active-user count in `RowidAllocator::state`.
+/// registered on. Owns exactly one active-user count in `RowidAllocator::shards[shard]`.
 #[derive(Clone, Copy, Debug)]
 struct RowidTreeTrack {
     tree_id: u64,
+    shard: usize,
     baseline: RowidBaseline,
     max_touched: Option<i64>,
     has_bump: bool,
@@ -2412,6 +2496,336 @@ impl Span {
     }
 }
 
+/// Inline-first sorted write-set storage (`data-structures-first`): single-row commits (`b = 1`)
+/// live inline in `One` with zero heap allocations; multi-row commits spill cleanly to `Many`.
+#[derive(Default)]
+enum KeptWrites {
+    #[default]
+    Empty,
+    One((u64, ReadKey)),
+    Many(Vec<(u64, ReadKey)>),
+}
+
+impl KeptWrites {
+    #[inline]
+    fn as_slice(&self) -> &[(u64, ReadKey)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(pair) => std::slice::from_ref(pair),
+            Self::Many(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One((_, k)) => k.len().saturating_sub(24),
+            Self::Many(vec) => vec.iter().fold(0usize, |n, (_, k)| {
+                n.saturating_add(size_of::<(u64, ReadKey)>())
+                    .saturating_add(k.len().saturating_sub(24))
+            }),
+        }
+    }
+}
+
+/// Redo payload passed into [`Versioned::commit_logged_fast_returning_scratch`] for flat-combined
+/// commits (`durable.rs`).
+pub(crate) enum FastRedoPayload {
+    /// Read directly from `txn.redo.as_bytes()` with zero copy or heap allocation.
+    Raw,
+    /// Small LZ4-compressed frame payload stored inline without heap allocation.
+    CompressedInline(SmallVec<[u8; 256]>),
+}
+
+/// Target sink for [`Versioned::commit_logged_inner`]: standard redo-only OLTP commits coalesce
+/// through the built-in flat combiner under the ONE `Clock::publish` + `recent` lock; DDL,
+/// atomic header updates, column feeds, and generic callers execute through the exact same
+/// `publish_one_commit_locked` helper.
+enum CommitLogTarget<'a, P, F> {
+    RedoFast {
+        redo: &'a Arc<Redo>,
+        fixed_lane: Option<LaneId>,
+        frame: PreparedFrame,
+        payload: FastRedoPayload,
+    },
+    Custom {
+        prepared: P,
+        log: F,
+    },
+}
+
+struct CommitJob {
+    txn: Txn,
+    reads: Reads,
+    read_bytes: u64,
+    prepared_writes: KeptWrites,
+    write_tree_mask: u64,
+    redo: Arc<Redo>,
+    fixed_lane: Option<LaneId>,
+    frame: PreparedFrame,
+    payload: FastRedoPayload,
+    /// Present only for >64-thread overflow submissions; 64-slot fast path delivers directly into
+    /// the caller's dedicated `CommitSlot`.
+    waiter: Option<Arc<CommitWaiter>>,
+}
+
+struct WaiterOutcome {
+    txn: Txn,
+    reads: Reads,
+    result: Result<(Ts, LaneId)>,
+}
+
+const SLOT_IDLE: u8 = 0;
+const SLOT_SUBMITTED: u8 = 1;
+const SLOT_DONE: u8 = 2;
+const SLOT_PARKED: u8 = 3;
+
+/// Number of cache-line-padded fast-path slots in [`CommitCombiner`], matching the 64-bit
+/// `AtomicU64` pending bitmask (threads beyond 64 concurrent committers spill cleanly to
+/// `overflow`).
+const COMBINER_SLOTS: usize = 64;
+
+/// Bounded user-space spin iterations on the thread's own private L1 cache line (`slot.state`)
+/// before falling back to `Condvar` park, covering ~30µs of flat-combining latency on ARM64
+/// (where `YIELD`/`ISB` is ~2ns) so steady-state commits incur zero kernel futex syscalls while
+/// oversubscribed threads still park cleanly.
+const COMBINER_SPIN_LIMIT: usize = 16_384;
+
+struct CommitWaiter {
+    state: AtomicU8,
+    outcome: parking_lot::Mutex<Option<WaiterOutcome>>,
+    cv: parking_lot::Condvar,
+}
+
+impl CommitWaiter {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_IDLE),
+            outcome: parking_lot::Mutex::new(None),
+            cv: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn reset(&self) {
+        self.state.store(SLOT_SUBMITTED, Ordering::Release);
+    }
+
+    fn deliver(&self, outcome: WaiterOutcome) {
+        *self.outcome.lock() = Some(outcome);
+        let prev = self.state.swap(SLOT_DONE, Ordering::AcqRel);
+        if prev == SLOT_PARKED {
+            let _g = self.outcome.lock();
+            self.cv.notify_one();
+        }
+    }
+
+    fn wait(&self, versioned: &Versioned, d: &mut Descender) -> WaiterOutcome {
+        loop {
+            for _ in 0..COMBINER_SPIN_LIMIT {
+                if self.state.load(Ordering::Acquire) == SLOT_DONE {
+                    if let Some(out) = self.outcome.lock().take() {
+                        self.state.store(SLOT_IDLE, Ordering::Release);
+                        return out;
+                    }
+                }
+                if !versioned.combiner.combiner_active.load(Ordering::Acquire)
+                    && versioned
+                        .combiner
+                        .combiner_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    versioned.drain_combiner_slots(d);
+                    if self.state.load(Ordering::Acquire) == SLOT_DONE {
+                        if let Some(out) = self.outcome.lock().take() {
+                            self.state.store(SLOT_IDLE, Ordering::Release);
+                            return out;
+                        }
+                    }
+                }
+                std::hint::spin_loop();
+            }
+            let mut guard = self.outcome.lock();
+            if let Some(out) = guard.take() {
+                self.state.store(SLOT_IDLE, Ordering::Release);
+                return out;
+            }
+            versioned
+                .combiner
+                .parked_count
+                .fetch_add(1, Ordering::SeqCst);
+            if self
+                .state
+                .compare_exchange(
+                    SLOT_SUBMITTED,
+                    SLOT_PARKED,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                versioned
+                    .combiner
+                    .parked_count
+                    .fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
+            if !versioned.combiner.combiner_active.load(Ordering::SeqCst) {
+                let became = self
+                    .state
+                    .compare_exchange(
+                        SLOT_PARKED,
+                        SLOT_SUBMITTED,
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                    )
+                    .is_ok();
+                versioned
+                    .combiner
+                    .parked_count
+                    .fetch_sub(1, Ordering::SeqCst);
+                drop(guard);
+                if became
+                    && versioned
+                        .combiner
+                        .combiner_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    versioned.drain_combiner_slots(d);
+                }
+                continue;
+            }
+            self.cv.wait(&mut guard);
+            versioned
+                .combiner
+                .parked_count
+                .fetch_sub(1, Ordering::SeqCst);
+            if let Some(out) = guard.take() {
+                self.state.store(SLOT_IDLE, Ordering::Release);
+                return out;
+            }
+        }
+    }
+}
+
+/// One cache-line-isolated publication slot in [`CommitCombiner`].
+///
+/// The owner thread writes `job` and reads `outcome` with zero contention against peer threads;
+/// the elected combiner reads `job` once its bit is claimed from `pending_mask`, writes `outcome`,
+/// and sets `state = SLOT_DONE` (calling `cv.notify_one()` only when the waiter had parked).
+struct CommitSlot {
+    busy: AtomicBool,
+    state: AtomicU8,
+    job: parking_lot::Mutex<Option<CommitJob>>,
+    outcome: parking_lot::Mutex<Option<WaiterOutcome>>,
+    cv: parking_lot::Condvar,
+}
+
+impl CommitSlot {
+    fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            state: AtomicU8::new(SLOT_IDLE),
+            job: parking_lot::Mutex::new(None),
+            outcome: parking_lot::Mutex::new(None),
+            cv: parking_lot::Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn deliver_deferred_wake(&self, outcome: WaiterOutcome) -> bool {
+        *self.outcome.lock() = Some(outcome);
+        self.state.swap(SLOT_DONE, Ordering::AcqRel) == SLOT_PARKED
+    }
+
+    #[inline]
+    fn wake_if_parked(&self) {
+        let _g = self.outcome.lock();
+        self.cv.notify_one();
+    }
+}
+
+/// Safe, zero-`unsafe` lock-free bitmask flat combiner inside [`Versioned::commit_logged_inner`]
+/// (Hendler et al., SPAA 2010): concurrent writers publish into thread-striped cache-line-padded
+/// [`CommitSlot`]s via a single `AtomicU64::fetch_or` bitmask and elect one combiner via
+/// `combiner_active` CAS. The combiner validates, logs, and publishes the entire micro-batch
+/// under ONE `Clock::publish` + ONE `recent.write()` lock, waking waiting peers via a cache-line
+/// atomic flag (with `Condvar` fallback + `SeqCst` Dekker fence for zero lost wakeups).
+struct CommitCombiner {
+    slots: Box<[CachePadded<CommitSlot>]>,
+    pending_mask: CachePadded<AtomicU64>,
+    combiner_active: CachePadded<AtomicBool>,
+    parked_count: CachePadded<AtomicUsize>,
+    overflow_nonempty: AtomicBool,
+    overflow: parking_lot::Mutex<Vec<CommitJob>>,
+}
+
+impl Default for CommitCombiner {
+    fn default() -> Self {
+        let mut slots = Vec::with_capacity(COMBINER_SLOTS);
+        for _ in 0..COMBINER_SLOTS {
+            slots.push(CachePadded(CommitSlot::new()));
+        }
+        Self {
+            slots: slots.into_boxed_slice(),
+            pending_mask: CachePadded(AtomicU64::new(0)),
+            combiner_active: CachePadded(AtomicBool::new(false)),
+            parked_count: CachePadded(AtomicUsize::new(0)),
+            overflow_nonempty: AtomicBool::new(false),
+            overflow: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl CommitCombiner {
+    #[inline]
+    fn try_claim_slot(&self) -> Option<usize> {
+        let start = thread_stripe_index(COMBINER_SLOTS);
+        for off in 0..COMBINER_SLOTS {
+            let idx = (start.wrapping_add(off)) & (COMBINER_SLOTS - 1);
+            if let Some(slot) = self.slots.get(idx) {
+                if slot
+                    .busy
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn has_pending_work(&self) -> bool {
+        self.pending_mask.load(Ordering::SeqCst) != 0
+            || self.overflow_nonempty.load(Ordering::SeqCst)
+    }
+}
+
+/// RAII guard guaranteeing `combiner_active` is released even on early return.
+struct CombinerActiveGuard<'a> {
+    combiner: &'a CommitCombiner,
+    held: bool,
+}
+
+impl CombinerActiveGuard<'_> {
+    fn release(&mut self) {
+        if self.held {
+            self.held = false;
+            self.combiner.combiner_active.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for CombinerActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// A commit precision locking or SSI keeps while a transaction concurrent with it is open: its
 /// timestamp, the rows it wrote, and for SSI what it read and the earliest commit it read past
 /// that came before its own (its `out` edge to a transaction that committed first).
@@ -2435,9 +2849,9 @@ struct Committed {
     /// for one that only read, its snapshot, since a read-only `in` completes one only where `out`
     /// committed before that snapshot (Ports & Grittner, PVLDB 5(12) 2012, section 4.1).
     in_at: Ts,
-    /// Committed keys sorted by `(tree, t.tree.compare())` using inline [`ReadKey`] storage (zero
-    /// per-key heap allocations for `<= 24B` keys, built off-lock prior to `Clock::publish`).
-    writes: Vec<(u64, ReadKey)>,
+    /// Committed keys sorted by `(tree, t.tree.compare())` using inline [`KeptWrites`] storage
+    /// (zero heap allocations for single-row `<= 24B` key commits).
+    writes: KeptWrites,
     /// Bitmask of `tree & 63` over `writes` for 1-instruction disjoint-tree pruning.
     write_tree_mask: u64,
     reads: Reads,
@@ -2451,6 +2865,16 @@ struct Committed {
 }
 
 impl Txn {
+    #[inline]
+    pub(super) fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
+    #[inline]
+    pub(super) fn has_buffered_writes(&self) -> bool {
+        self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
+    }
+
     /// Whether it has changed a row or buffered a mutation/header update: a read of a column
     /// copy, fed by commits alone, would miss it (G11 step 5, CS.5).
     pub fn wrote(&self) -> bool {
@@ -3208,6 +3632,7 @@ impl Txn {
             let locked = std::mem::take(&mut self.locked);
             let reads = std::mem::take(&mut self.reads);
             let rowid_table = self.rowid_table.take();
+            let commit_waiter = self.commit_waiter.take();
             // Ownership of `redo.charged + changed_cap_charged` moved into `TxnScratch`.
             self.charged = 0;
 
@@ -3232,6 +3657,7 @@ impl Txn {
                 ewma_locked_len: self.ewma_locked_len,
                 ewma_reads_len: self.ewma_reads_len,
                 rowid_table,
+                commit_waiter,
             });
         }
 
@@ -3289,19 +3715,8 @@ impl Txn {
 
 impl Drop for Txn {
     fn drop(&mut self) {
-        if !self.rowid_trees.is_empty() {
-            if let Some(table) = self.rowid_table.as_ref().and_then(Weak::upgrade) {
-                for track in self.rowid_trees.drain(..) {
-                    if let Some(slot_id) = track.tree_id.checked_add(1) {
-                        if let Some(entry) = table.get_initialized_unpinned(slot_id) {
-                            entry.with_vtree(VTree::rowid_leave_user);
-                        }
-                    }
-                }
-            } else {
-                self.rowid_trees.clear();
-            }
-        }
+        // Mark the transaction aborted BEFORE releasing rowid allocator active-user registrations
+        // so no concurrent sole-user rewind can observe this transaction as still open.
         if !self.finalized {
             let raw = self.id ^ TX;
             if let Some(overflow) = self.overflow.take() {
@@ -3312,6 +3727,21 @@ impl Drop for Txn {
                 let _ = self.statuses.abort(raw);
             }
             self.finalized = true;
+        }
+        if !self.rowid_trees.is_empty() {
+            if let Some(table) = self.rowid_table.as_ref().and_then(Weak::upgrade) {
+                for track in self.rowid_trees.drain(..) {
+                    if let Some(slot_id) = track.tree_id.checked_add(1) {
+                        if let Some(entry) = table.get_initialized_unpinned(slot_id) {
+                            entry.with_vtree(|t| {
+                                let _ = t.rowid_leave_user(track.shard);
+                            });
+                        }
+                    }
+                }
+            } else {
+                self.rowid_trees.clear();
+            }
         }
         if !self.slot_released {
             self.snap_workers.release_txn_slot(self.snap_slot);
@@ -3353,6 +3783,10 @@ impl Clock {
         let initial_workers =
             budget_shard_count().clamp(1, usize::from(VersionHandle::MAX_WORKERS));
         let max_workers = usize::from(VersionHandle::MAX_WORKERS);
+        let writing_shards: Box<[CachePadded<Mutex<FxHashMap<u64, TreeWriting>>>]> = (0
+            ..contention_shard_count())
+            .map(|_| CachePadded(Mutex::new(FxHashMap::default())))
+            .collect();
         Self {
             visible: CachePadded(AtomicU64::new(0)),
             durable_visible: CachePadded(AtomicU64::new(0)),
@@ -3377,7 +3811,9 @@ impl Clock {
                 initial_workers,
                 max_workers,
             )),
-            writing: Mutex::new(Writing::default()),
+            writing_shards,
+            writing_idle: Mutex::new(WritingIdle::default()),
+            writing_idle_waiters: AtomicUsize::new(0),
             waits: Mutex::new(Waits::default()),
             waiting: AtomicU64::new(0),
             budget,
@@ -3517,8 +3953,10 @@ impl Clock {
     /// (`CLAUDE.md §2`).
     #[inline]
     fn gc_clock_source(&self) -> &AtomicU64 {
-        if self.deferred_writers.load(Ordering::Acquire) > 0
-            && self.durable_bounded.load(Ordering::Acquire)
+        if self.durable_bounded.load(Ordering::Acquire)
+            && (self.deferred_writers.load(Ordering::Acquire) > 0
+                || self.durable_visible.load(Ordering::Acquire)
+                    < self.visible.load(Ordering::Acquire))
             && self.unflushed_external_ts.load(Ordering::Acquire)
                 <= self.durable_visible.load(Ordering::Acquire)
         {
@@ -3670,6 +4108,7 @@ impl Clock {
             ewma_locked_len,
             ewma_reads_len,
             rowid_table,
+            commit_waiter,
         ) = match scratch {
             Some(s) => {
                 let mut parts = s.into_parts();
@@ -3698,6 +4137,7 @@ impl Clock {
                     parts.ewma_locked_len,
                     parts.ewma_reads_len,
                     parts.rowid_table,
+                    parts.commit_waiter,
                 )
             }
             None => (
@@ -3719,6 +4159,7 @@ impl Clock {
                 0,
                 0,
                 0,
+                None,
                 None,
             ),
         };
@@ -3756,6 +4197,7 @@ impl Clock {
             started_at,
             trees,
             writer: None,
+            writing_shard: 0,
             redo,
             reads,
             budget: Arc::clone(&self.budget.inner),
@@ -3772,6 +4214,7 @@ impl Clock {
             fww_subsumed_end: 0,
             rowid_trees: SmallVec::new(),
             rowid_table,
+            commit_waiter,
         })
     }
 
@@ -3953,10 +4396,23 @@ impl Clock {
         self.resolve_pinned(writer, &guard)
     }
 
+    /// Records `txn`'s committed status word under the caller-held `Clock::publish` lock.
+    #[inline]
+    fn mark_committed_status(&self, txn: &Txn, ts: Ts) -> Result<()> {
+        let raw = txn.id ^ TX;
+        if let Some(ref overflow) = txn.overflow {
+            overflow.states.lock().insert(raw, ts);
+        } else {
+            self.statuses.commit_pending(raw, ts)?;
+        }
+        Ok(())
+    }
+
     /// Publishes `txn`'s commit: its timestamp, after every commit before it; `log` given the
     /// timestamp and encoded redo buffer first, under the same lock (so commits are logged in
     /// timestamp order), and a failure of it leaves the transaction open, for its caller to roll
     /// back.
+    #[cfg(test)]
     fn commit(&self, txn: &Txn, log: impl FnOnce(Ts, &RedoBuf) -> Result<()>) -> Result<Ts> {
         let mut last = self.publish.lock();
         let ts = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
@@ -3965,12 +4421,7 @@ impl Clock {
             return Err(LimboError::IntegerOverflow);
         }
         log(ts, &txn.redo)?;
-        let raw = txn.id ^ TX;
-        if let Some(ref overflow) = txn.overflow {
-            overflow.states.lock().insert(raw, ts);
-        } else {
-            self.statuses.commit_pending(raw, ts)?;
-        }
+        self.mark_committed_status(txn, ts)?;
         *last = ts;
         self.visible.store(ts, Ordering::Release);
         Ok(ts)
@@ -4041,21 +4492,37 @@ impl Clock {
         }
         // After its commit is published: one who finds it no longer writing finds its commit.
         if !txn.trees.is_empty() {
-            let mut woken = Vec::new();
-            {
-                let mut writing = self.writing.lock();
+            if let Some(shard) = self.writing_shards.get(txn.writing_shard) {
+                let mut writing = shard.lock();
                 for tree in &txn.trees {
-                    if let Some(entry) = writing.trees.get_mut(tree) {
+                    if let Some(entry) = writing.get_mut(tree) {
                         entry.remove_writer(txn.writer);
-                        if entry.count == 0 && !entry.idle.is_empty() {
-                            woken.extend(entry.idle.drain(..).map(|(_, tell)| tell));
-                        }
                     }
                 }
             }
-            // A waiter that went away dropped its end: nothing to tell it.
-            for waiter in woken {
-                let _ = waiter.try_send(());
+            atomic::fence(Ordering::SeqCst);
+            if self.writing_idle_waiters.load(Ordering::SeqCst) > 0 {
+                let mut woken = Vec::new();
+                {
+                    let mut idle_reg = self.writing_idle.lock();
+                    for tree in &txn.trees {
+                        if idle_reg.idle.contains_key(tree) && self.writers_of(*tree) == 0 {
+                            if let Some(waiters) = idle_reg.idle.remove(tree) {
+                                let n = waiters.len();
+                                let _ = self.writing_idle_waiters.try_update(
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                    |cur| Some(cur.saturating_sub(n)),
+                                );
+                                woken.extend(waiters.into_iter().map(|(_, tell)| tell));
+                            }
+                        }
+                    }
+                }
+                // A waiter that went away dropped its end: nothing to tell it.
+                for waiter in woken {
+                    let _ = waiter.try_send(());
+                }
             }
         }
         // Dekker SeqCst fence pairing with `wait_for`'s `waiting.fetch_add(1, SeqCst)` before
@@ -4090,22 +4557,34 @@ impl Clock {
         let thread = *txn
             .writer
             .get_or_insert_with(|| std::thread::current().id());
-        let mut writing = self.writing.lock();
-        writing.trees.entry(tree).or_default().add_writer(thread)?;
+        if txn.trees.is_empty() {
+            txn.writing_shard = thread_stripe_index(self.writing_shards.len());
+        }
+        let shard = self.writing_shards.get(txn.writing_shard).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing writing shard".into())
+        })?;
+        shard.lock().entry(tree).or_default().add_writer(thread)?;
         txn.trees.push(tree);
         Ok(())
     }
 
-    /// Removes idle writer tracking state for a dropped tree so `writing.trees` stays bounded by
+    /// Removes idle writer tracking state for a dropped tree so `writing_shards` stays bounded by
     /// live trees.
     fn forget_tree_writing(&self, tree: u64) {
-        let mut writing = self.writing.lock();
-        if writing
-            .trees
+        let has_idle = self
+            .writing_idle
+            .lock()
+            .idle
             .get(&tree)
-            .is_some_and(|e| e.count == 0 && e.idle.is_empty())
-        {
-            writing.trees.remove(&tree);
+            .is_some_and(|v| !v.is_empty());
+        if has_idle {
+            return;
+        }
+        for shard in &self.writing_shards {
+            let mut map = shard.lock();
+            if map.get(&tree).is_some_and(|e| e.count == 0) {
+                map.remove(&tree);
+            }
         }
     }
 
@@ -4212,7 +4691,13 @@ impl Clock {
     /// is no longer counted only after its commit was published ([`Clock::forget`]), so a caller
     /// that reads this first, then the newest commit, sees either the writer or its commit.
     pub fn writers_of(&self, tree: u64) -> u64 {
-        self.writing.lock().trees.get(&tree).map_or(0, |e| e.count)
+        let mut total = 0u64;
+        for shard in &self.writing_shards {
+            if let Some(entry) = shard.lock().get(&tree) {
+                total = total.saturating_add(entry.count);
+            }
+        }
+        total
     }
 
     /// Tree `tree`'s end of writing (G7 step 2, `AC-NS.2.1`), waited for on thread `thread`:
@@ -4226,41 +4711,67 @@ impl Clock {
         tree: u64,
         thread: std::thread::ThreadId,
     ) -> std::result::Result<Option<Unwritten>, UnwrittenRefusal> {
-        let mut writing = self.writing.lock();
-        let Some(entry) = writing.trees.get(&tree) else {
-            return Ok(None);
-        };
-        if entry.count == 0 {
-            return Ok(None);
+        let mut idle_reg = self.writing_idle.lock();
+        self.writing_idle_waiters.fetch_add(1, Ordering::SeqCst);
+        atomic::fence(Ordering::SeqCst);
+        let mut total = 0u64;
+        let mut own_thread = false;
+        for shard in &self.writing_shards {
+            let map = shard.lock();
+            if let Some(entry) = map.get(&tree) {
+                total = total.saturating_add(entry.count);
+                if entry.count > 0 && entry.has_thread(thread) {
+                    own_thread = true;
+                }
+            }
         }
-        if entry.has_thread(thread) {
+        if own_thread {
+            let _ =
+                self.writing_idle_waiters
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                        Some(cur.saturating_sub(1))
+                    });
             return Err(UnwrittenRefusal::OwnThread);
         }
-        let waiter = writing.next_waiter;
-        writing.next_waiter = waiter.wrapping_add(1);
-        let (tell, told) = std::sync::mpsc::sync_channel(1);
-        if let Some(entry) = writing.trees.get_mut(&tree) {
-            entry.idle.push((waiter, tell));
+        if total == 0 {
+            let _ =
+                self.writing_idle_waiters
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                        Some(cur.saturating_sub(1))
+                    });
+            return Ok(None);
         }
+        let waiter = idle_reg.next_waiter;
+        idle_reg.next_waiter = waiter.wrapping_add(1);
+        let (tell, told) = std::sync::mpsc::sync_channel(1);
+        idle_reg.idle.entry(tree).or_default().push((waiter, tell));
         Ok(Some(Unwritten { told, waiter }))
     }
 
     /// Takes waiter `waiter` of tree `tree` out, one that gave up before the tree's writers ended
     /// (lane g7s2-17), so waiters that give up hold nothing while writers keep the tree open.
     pub fn give_up(&self, tree: u64, waiter: u64) {
-        let mut writing = self.writing.lock();
-        if let Some(entry) = writing.trees.get_mut(&tree) {
-            entry.idle.retain(|(w, _)| *w != waiter);
+        let mut idle_reg = self.writing_idle.lock();
+        if let Some(list) = idle_reg.idle.get_mut(&tree) {
+            let before = list.len();
+            list.retain(|(w, _)| *w != waiter);
+            let removed = before.saturating_sub(list.len());
+            if removed > 0 {
+                let _ = self.writing_idle_waiters.try_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |cur| Some(cur.saturating_sub(removed)),
+                );
+            }
+            if list.is_empty() {
+                idle_reg.idle.remove(&tree);
+            }
         }
     }
 
     /// How many wait for tree `tree`'s last open writer to end ([`Clock::when_unwritten`]).
     pub fn waiting_on(&self, tree: u64) -> usize {
-        self.writing
-            .lock()
-            .trees
-            .get(&tree)
-            .map_or(0, |e| e.idle.len())
+        self.writing_idle.lock().idle.get(&tree).map_or(0, Vec::len)
     }
 
     /// The oldest open snapshot's timestamp, or the last commit's with none open: versions older
@@ -4273,8 +4784,21 @@ impl Clock {
 
     /// The oldest open transaction's start, or the last commit's with none open: no commit at or
     /// before it is concurrent with a transaction that may still commit.
+    ///
+    /// For validation-history (`recent`) pruning, a future `FULL` read-only snapshot at
+    /// `durable_visible` can only form an SSI cycle if some commit past `durable_visible`
+    /// recorded an outgoing `rw`-antidependency (`max_out_first_commit_ts > durable_visible`);
+    /// otherwise `recent` can safely prune up to `oldest_txn_ts(&self.visible)` so bursty
+    /// async/deferred group-commit waves keep `recent` O(active_txns) (`AC-NS.2.1`).
     fn oldest_txn(&self) -> Ts {
-        self.snap_workers.oldest_txn_ts(self.gc_clock_source())
+        let clock_src = if self.max_out_first_commit_ts.load(Ordering::Acquire)
+            <= self.durable_visible.load(Ordering::Acquire)
+        {
+            &self.visible
+        } else {
+            self.gc_clock_source()
+        };
+        self.snap_workers.oldest_txn_ts(clock_src)
     }
 
     /// Every open snapshot's start, oldest first, and the last commit's, read at once: a snapshot
@@ -4314,9 +4838,10 @@ impl Head {
 }
 
 /// The bytes a head under a key of `key_len` bytes holds, with no older versions: its map entry
-/// and its key.
+/// and any spilled key bytes past [`ReadKey`]'s 24-byte inline storage.
 fn head_entry_bytes(key_len: usize) -> usize {
-    size_of::<(Vec<u8>, Head)>().saturating_add(key_len)
+    let spill = key_len.saturating_sub(24);
+    size_of::<(ReadKey, Head)>().saturating_add(spill)
 }
 
 /// Per-tree segmented undo slab bank paired with per-lane OS-parked write locks (acquired via
@@ -4331,7 +4856,7 @@ struct UndoLaneBank {
 /// concurrent readers (`no-shared-writes`).
 #[repr(align(128))]
 struct HeadShard {
-    map: RwLock<FxHashMap<Vec<u8>, Head>>,
+    map: RwLock<FxHashMap<ReadKey, Head>>,
     /// Number of heads currently held by open (uncommitted) transactions in this shard; allows
     /// [`VTree::corrections`] to skip fully committed shards in O(1) during checkpoint pauses.
     open_writers: AtomicUsize,
@@ -4346,12 +4871,12 @@ impl HeadShard {
     }
 
     #[inline]
-    fn read(&self) -> crate::sync::RwLockReadGuard<'_, FxHashMap<Vec<u8>, Head>> {
+    fn read(&self) -> crate::sync::RwLockReadGuard<'_, FxHashMap<ReadKey, Head>> {
         self.map.read()
     }
 
     #[inline]
-    fn write(&self) -> crate::sync::RwLockWriteGuard<'_, FxHashMap<Vec<u8>, Head>> {
+    fn write(&self) -> crate::sync::RwLockWriteGuard<'_, FxHashMap<ReadKey, Head>> {
         self.map.write()
     }
 }
@@ -4374,54 +4899,91 @@ pub(crate) enum RowidTryAlloc<T> {
     Ready(Option<T>),
 }
 
-/// Exclusive sole-user rewind bit in [`RowidAllocator::state`] (bit 63). Acquired ONLY via
-/// `compare_exchange(1, 1 | ROWID_REWINDING)` when `active_users == 1`.
+/// Exclusive sole-user rewind bit in each [`RowidAllocator::shards`] slot (bit 63). Acquired ONLY
+/// across every shard via `compare_exchange(expected, expected | ROWID_REWINDING)` when total
+/// `active_users == 1`.
 const ROWID_REWINDING: u64 = 1u64 << 63;
 
-/// RAII guard for [`ROWID_REWINDING`], ensuring bit 63 is always cleared (releasing to `0` when
-/// unregistering or `1` when staying registered) even if unwinding occurs.
+/// RAII guard for sharded [`ROWID_REWINDING`] bits, clearing bit 63 on every locked shard via CAS
+/// (and atomically decrementing `owner_shard` when `leave_owner` is true) even on unwind.
 struct RewindGuard<'a> {
-    state: &'a AtomicU64,
-    release_state: u64,
+    shards: &'a [CachePadded<AtomicU64>],
+    locked_count: usize,
+    owner_shard: usize,
+    leave_owner: bool,
+}
+
+impl RewindGuard<'_> {
+    fn release_all(&mut self) {
+        let count = std::mem::take(&mut self.locked_count);
+        for i in 0..count {
+            let Some(slot) = self.shards.get(i) else {
+                continue;
+            };
+            let dec = self.leave_owner && i == self.owner_shard;
+            loop {
+                let cur = slot.load(Ordering::Acquire);
+                let cleared = cur & !ROWID_REWINDING;
+                let next = if dec {
+                    cleared.saturating_sub(1)
+                } else {
+                    cleared
+                };
+                if slot
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl Drop for RewindGuard<'_> {
     fn drop(&mut self) {
-        self.state.store(self.release_state, Ordering::Release);
+        self.release_all();
     }
 }
 
-/// Lock-free per-tree monotonic rowid allocator (lazily seeded once from committed rows without
-/// recording an SSI tail span), eliminating multi-writer `OP_NewRowid` retry storms (`AC-NS.2.1`).
+/// Cache-line-sharded lock-free per-tree monotonic rowid allocator (lazily seeded once from
+/// committed rows without recording an SSI tail span), eliminating both multi-writer `OP_NewRowid`
+/// retry storms and cross-core `active_users` cache-line bouncing (`AC-NS.2.1`, `no-shared-writes`).
 ///
 /// Exclusive sole-user rewind protocol:
-/// - Each transaction registers once per touched tree (`enter_user`) before initializing,
-///   allocating, or observing any rowid on that tree.
-/// - Rewind acquires `ROWID_REWINDING` ONLY when `active_users == 1`, proving zero other live
-///   users exist, zero new users can enter, and zero commits can race.
+/// - Each transaction registers once per touched tree (`enter_user`) on its thread's cache-line
+///   shard before initializing, allocating, or observing any rowid on that tree.
+/// - Rewind acquires `rewind_lock` and sets `ROWID_REWINDING` via CAS across EVERY shard ONLY when
+///   `owner_shard == 1` and every other shard `== 0`, proving zero other live users exist, zero
+///   new users can enter any shard, and zero commits can race.
 /// - Commits raise `committed_max` and `max_rowid` BEFORE decrementing `active_users` (`AcqRel`),
 ///   so any subsequent sole-user `AcqRel` CAS sees every committed floor.
 #[repr(align(128))]
 struct RowidAllocator {
     init_lock: Mutex<()>,
+    rewind_lock: Mutex<()>,
     initialized: AtomicBool,
     has_observed: AtomicBool,
-    /// Low 63 bits = `active_users`; bit 63 = [`ROWID_REWINDING`].
-    state: AtomicU64,
-    max_rowid: AtomicI64,
+    /// Per-thread cache-line-isolated `(ROWID_REWINDING | active_users)` shards.
+    shards: Box<[CachePadded<AtomicU64>]>,
+    max_rowid: CachePadded<AtomicI64>,
     /// Monotonic floor of the highest committed (or pre-existing seeded) rowid on this tree.
-    committed_max: AtomicI64,
+    committed_max: CachePadded<AtomicI64>,
 }
 
 impl RowidAllocator {
     fn new() -> Self {
+        let shards: Box<[CachePadded<AtomicU64>]> = (0..contention_shard_count())
+            .map(|_| CachePadded(AtomicU64::new(0)))
+            .collect();
         Self {
             init_lock: Mutex::new(()),
+            rewind_lock: Mutex::new(()),
             initialized: AtomicBool::new(false),
             has_observed: AtomicBool::new(false),
-            state: AtomicU64::new(0),
-            max_rowid: AtomicI64::new(0),
-            committed_max: AtomicI64::new(i64::MIN),
+            shards,
+            max_rowid: CachePadded(AtomicI64::new(0)),
+            committed_max: CachePadded(AtomicI64::new(i64::MIN)),
         }
     }
 
@@ -4430,37 +4992,69 @@ impl RowidAllocator {
         self.initialized.load(Ordering::Acquire)
     }
 
-    /// Registers one live transaction as an active user of this allocator, spinning only during
-    /// the nanosecond exclusive window when a lone transaction is rewinding `max_rowid`.
+    /// Registers one live transaction on its thread's cache-line shard, returning the shard index
+    /// to pass back on leave/rewind. Yields cleanly if a lone transaction is currently inside the
+    /// nanosecond exclusive rewind window.
     #[inline]
-    fn enter_user(&self) -> Result<()> {
+    fn enter_user(&self) -> Result<usize> {
+        let shard = thread_stripe_index(self.shards.len());
+        let slot = self.shards.get(shard).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing rowid allocator shard".into())
+        })?;
+        // Bounded pause iterations before OS yield (derived from 1-bit shift doubling; never busy-locks
+        // a core if the rewinder is preempted).
+        let mut spins = 0u32;
         loop {
-            let s = self.state.load(Ordering::Acquire);
+            let s = slot.load(Ordering::Acquire);
             if (s & ROWID_REWINDING) != 0 {
                 #[cfg(shuttle)]
                 shuttle::thread::yield_now();
                 #[cfg(not(shuttle))]
-                std::hint::spin_loop();
+                {
+                    if spins < u32::BITS {
+                        std::hint::spin_loop();
+                        spins = spins.saturating_add(1);
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
                 continue;
             }
             let next = s
                 .checked_add(1)
                 .filter(|&n| (n & ROWID_REWINDING) == 0)
                 .ok_or(LimboError::IntegerOverflow)?;
-            if self
-                .state
+            if slot
+                .compare_exchange_weak(s, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(shard);
+            }
+        }
+    }
+
+    /// Releases one active-user registration on `shard` with checked underflow protection.
+    #[inline]
+    fn leave_user(&self, shard: usize) -> Result<()> {
+        let slot = self.shards.get(shard).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing rowid allocator shard".into())
+        })?;
+        loop {
+            let s = slot.load(Ordering::Acquire);
+            let active = s & !ROWID_REWINDING;
+            let Some(next_active) = active.checked_sub(1) else {
+                return Err(LimboError::InternalError(
+                    "versioned storage: rowid allocator active_users underflow".into(),
+                ));
+            };
+            let next = (s & ROWID_REWINDING) | next_active;
+            if slot
                 .compare_exchange_weak(s, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 return Ok(());
             }
         }
-    }
-
-    /// Releases one active-user registration without rewinding `max_rowid`.
-    #[inline]
-    fn leave_user(&self) {
-        self.state.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Captures the allocator's baseline while the caller holds an active-user registration.
@@ -4575,27 +5169,67 @@ impl RowidAllocator {
         }
     }
 
+    /// Attempts to lock every shard exclusively iff total `active_users == 1` (owned by
+    /// `owner_shard`). Returns `Some(RewindGuard)` when exclusive access is proven across all
+    /// shards, or `None` (rolling back any partial locks cleanly) if another user is active.
+    fn try_acquire_exclusive_rewind(
+        &self,
+        owner_shard: usize,
+        leave_owner: bool,
+    ) -> Option<RewindGuard<'_>> {
+        if self
+            .shards
+            .get(owner_shard)
+            .is_none_or(|s| s.load(Ordering::Acquire) != 1)
+        {
+            return None;
+        }
+        let mut guard = RewindGuard {
+            shards: &self.shards,
+            locked_count: 0,
+            owner_shard,
+            leave_owner: false,
+        };
+        for (i, slot) in self.shards.iter().enumerate() {
+            let expected = if i == owner_shard { 1u64 } else { 0u64 };
+            if slot
+                .compare_exchange(
+                    expected,
+                    expected | ROWID_REWINDING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                guard.release_all();
+                return None;
+            }
+            guard.locked_count = i.saturating_add(1);
+        }
+        guard.leave_owner = leave_owner;
+        Some(guard)
+    }
+
     /// Attempts an exclusive sole-user rewind back to `baseline` (clamped at `committed_max`) and
     /// releases this transaction's active-user registration atomically. If another transaction is
-    /// active (`active_users > 1`) or `has_bump == false`, leaves `max_rowid` untouched and only
-    /// decrements `active_users`.
+    /// active (`total active_users > 1`) or `has_bump == false`, leaves `max_rowid` untouched and
+    /// only decrements `shards[shard]`.
     #[inline]
-    fn try_exclusive_rewind_and_leave(&self, baseline: RowidBaseline, has_bump: bool) {
+    fn try_exclusive_rewind_and_leave(
+        &self,
+        shard: usize,
+        baseline: RowidBaseline,
+        has_bump: bool,
+    ) -> Result<()> {
         if !has_bump {
-            self.leave_user();
-            return;
+            return self.leave_user(shard);
         }
-        if self
-            .state
-            .compare_exchange(1, 1 | ROWID_REWINDING, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            self.leave_user();
-            return;
-        }
-        let _guard = RewindGuard {
-            state: &self.state,
-            release_state: 0,
+        let Some(_rewind_lock) = self.rewind_lock.try_lock() else {
+            return self.leave_user(shard);
+        };
+        let Some(_guard) = self.try_acquire_exclusive_rewind(shard, true) else {
+            drop(_rewind_lock);
+            return self.leave_user(shard);
         };
         let committed = self.committed_max.load(Ordering::Acquire);
         match baseline {
@@ -4617,26 +5251,23 @@ impl RowidAllocator {
                 }
             }
         }
+        Ok(())
     }
 
     /// Attempts an exclusive sole-user rewind for `ROLLBACK TO` while keeping this transaction
-    /// registered (`state` returns to `1`). Returns `true` iff the exclusive rewind executed.
+    /// registered on `shard`. Returns `true` iff the exclusive rewind executed.
     #[inline]
     fn try_exclusive_rewind_staying(
         &self,
+        shard: usize,
         baseline: RowidBaseline,
         saved_max_touched: Option<i64>,
     ) -> bool {
-        if self
-            .state
-            .compare_exchange(1, 1 | ROWID_REWINDING, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(_rewind_lock) = self.rewind_lock.try_lock() else {
             return false;
-        }
-        let _guard = RewindGuard {
-            state: &self.state,
-            release_state: 1,
+        };
+        let Some(_guard) = self.try_acquire_exclusive_rewind(shard, false) else {
+            return false;
         };
         let committed = self.committed_max.load(Ordering::Acquire);
         let target = match (baseline, saved_max_touched) {
@@ -4726,13 +5357,13 @@ impl VTree {
     }
 
     #[inline]
-    fn rowid_enter_user(&self) -> Result<()> {
+    fn rowid_enter_user(&self) -> Result<usize> {
         self.rowid_alloc.enter_user()
     }
 
     #[inline]
-    fn rowid_leave_user(&self) {
-        self.rowid_alloc.leave_user();
+    fn rowid_leave_user(&self, shard: usize) -> Result<()> {
+        self.rowid_alloc.leave_user(shard)
     }
 
     #[inline]
@@ -4765,19 +5396,25 @@ impl VTree {
     }
 
     #[inline]
-    fn rowid_try_exclusive_rewind_and_leave(&self, baseline: RowidBaseline, has_bump: bool) {
+    fn rowid_try_exclusive_rewind_and_leave(
+        &self,
+        shard: usize,
+        baseline: RowidBaseline,
+        has_bump: bool,
+    ) -> Result<()> {
         self.rowid_alloc
-            .try_exclusive_rewind_and_leave(baseline, has_bump);
+            .try_exclusive_rewind_and_leave(shard, baseline, has_bump)
     }
 
     #[inline]
     fn rowid_try_exclusive_rewind_staying(
         &self,
+        shard: usize,
         baseline: RowidBaseline,
         saved_max_touched: Option<i64>,
     ) -> bool {
         self.rowid_alloc
-            .try_exclusive_rewind_staying(baseline, saved_max_touched)
+            .try_exclusive_rewind_staying(shard, baseline, saved_max_touched)
     }
 
     #[inline]
@@ -5617,7 +6254,7 @@ impl VTree {
         key: &[u8],
         cell: Option<Cell<'c>>,
         shard: &HeadShard,
-        heads: &mut FxHashMap<Vec<u8>, Head>,
+        heads: &mut FxHashMap<ReadKey, Head>,
     ) -> Result<Option<&'c [u8]>> {
         txn.check_budget(&clock.budget)?;
         self.bind_budget(&clock.budget)?;
@@ -5708,7 +6345,7 @@ impl VTree {
                     None => (VersionHandle::NONE, 0usize),
                 };
                 heads.insert(
-                    key.to_vec(),
+                    ReadKey::from_slice(key),
                     Head {
                         writer: AtomicU64::new(txn.id),
                         undo_head,
@@ -5967,7 +6604,7 @@ impl VTree {
                                 false
                             } else {
                                 heads.insert(
-                                    key.to_vec(),
+                                    ReadKey::from_slice(key),
                                     Head {
                                         writer: AtomicU64::new(txn.id),
                                         undo_head: VersionHandle::NONE,
@@ -6190,7 +6827,7 @@ impl VTree {
             let heads = shard.read();
             for (key, head) in heads.iter() {
                 if has_gy {
-                    covered.insert(key.clone());
+                    covered.insert(key.to_vec());
                 }
                 if matches!(clock.resolve(head.writer_id())?, Writer::Committed(w) if w <= ts) {
                     continue;
@@ -6217,12 +6854,12 @@ impl VTree {
                 out.push(match then {
                     Some(value) => Op::Put {
                         tree: self.id,
-                        key: key.clone(),
+                        key: key.to_vec(),
                         value,
                     },
                     None => Op::Remove {
                         tree: self.id,
-                        key: key.clone(),
+                        key: key.to_vec(),
                     },
                 });
             }
@@ -6518,7 +7155,7 @@ struct DetachedCharges<'a> {
     budget: &'a Budget,
     undo: Option<&'a UndoLaneBank>,
     undo_handle: Option<VersionHandle>,
-    detached: Option<(Vec<u8>, Head)>,
+    detached: Option<(ReadKey, Head)>,
     bytes: u64,
 }
 
@@ -6776,6 +7413,8 @@ pub struct Versioned {
     /// Optional bounded [`EscrowTable`] for lock-free hot-counter updates initialized on demand
     /// via [`Versioned::enable_escrow`]; zero overhead when uninitialized.
     escrow: OnceLock<EscrowState>,
+    /// Built-in flat combiner coalescing concurrent commits inside [`Versioned::commit_logged_inner`].
+    combiner: CommitCombiner,
 }
 
 /// Result of Phase-1 off-lock pre-validation against commits already in `recent`.
@@ -6856,6 +7495,7 @@ impl Versioned {
             recent: RwLock::new(VecDeque::new()),
             catalog: Catalog::new(),
             escrow: OnceLock::new(),
+            combiner: CommitCombiner::default(),
         })
     }
 
@@ -6942,6 +7582,7 @@ impl Versioned {
             recent: RwLock::new(VecDeque::new()),
             catalog: Catalog::new(),
             escrow: OnceLock::new(),
+            combiner: CommitCombiner::default(),
         })
     }
 
@@ -7102,7 +7743,7 @@ impl Versioned {
                 )
             });
         }
-        vt.rowid_enter_user()?;
+        let shard = vt.rowid_enter_user()?;
         if let Some(seed) = seed {
             vt.rowid_ensure_initialized(seed);
         }
@@ -7110,6 +7751,7 @@ impl Versioned {
         txn.attach_rowid_table(trees);
         txn.rowid_trees.push(RowidTreeTrack {
             tree_id: vt.id,
+            shard,
             baseline,
             max_touched: None,
             has_bump: false,
@@ -7421,8 +8063,11 @@ impl Versioned {
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
         log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
     ) -> Result<Ts> {
-        self.commit_logged_inner(txn, d, false, prepare, log)
-            .map(|(ts, _)| ts)
+        self.commit_logged_inner(txn, d, false, prepare, |prepared| CommitLogTarget::Custom {
+            prepared,
+            log,
+        })
+        .map(|(ts, _, _)| ts)
     }
 
     /// [`Versioned::commit_logged`], additionally returning the warmed [`TxnScratch`] bundle (on
@@ -7434,17 +8079,442 @@ impl Versioned {
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
         log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
     ) -> Result<(Ts, Option<TxnScratch>)> {
-        self.commit_logged_inner(txn, d, true, prepare, log)
+        self.commit_logged_inner(txn, d, true, prepare, |prepared| CommitLogTarget::Custom {
+            prepared,
+            log,
+        })
+        .map(|(ts, _, scratch)| (ts, scratch))
     }
 
-    fn commit_logged_inner<P>(
+    /// Unified redo-only commit entry into [`Versioned::commit_logged_inner`]: executes the exact
+    /// same validation, catalog check, `kept`, status publish, redo append, stamping, and `forget`
+    /// pipeline, coalescing concurrent commits through the built-in flat combiner (`AC-NS.2.1`).
+    pub(crate) fn commit_logged_fast_returning_scratch(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        keep_scratch: bool,
+        redo: &Arc<Redo>,
+        fixed_lane: Option<LaneId>,
+        prepare: impl FnOnce(&RedoBuf) -> Result<(PreparedFrame, FastRedoPayload)>,
+    ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
+        let (ts, lane, scratch) =
+            self.commit_logged_inner(txn, d, keep_scratch, prepare, move |(frame, payload)| {
+                CommitLogTarget::<(), fn(Ts, &RedoBuf, ()) -> Result<()>>::RedoFast {
+                    redo,
+                    fixed_lane,
+                    frame,
+                    payload,
+                }
+            })?;
+        let lane = lane.unwrap_or_else(|| fixed_lane.unwrap_or_else(|| redo.route_lane(ts)));
+        Ok((ts, lane, scratch))
+    }
+
+    /// Validates, logs, and publishes ONE commit under caller-held `Clock::publish` + `recent`
+    /// write lock (shared by both single/custom commits and flat-combined micro-batches so every
+    /// commit in Amphora obeys the exact same `AC-NS.2.1` strict-serializability proof).
+    #[allow(clippy::too_many_arguments)]
+    fn publish_one_commit_locked(
+        &self,
+        txn: &Txn,
+        reads: &mut Reads,
+        read_bytes: u64,
+        prepared_writes: &mut KeptWrites,
+        txn_write_mask: u64,
+        batch_ts: &mut Ts,
+        recent: &mut VecDeque<Committed>,
+        committed_rowids: &mut SmallVec<[(u64, i64); 8]>,
+        d: &mut Descender,
+        log_fn: impl FnOnce(Ts, &RedoBuf) -> Result<()>,
+    ) -> Result<Ts> {
+        let ts = batch_ts.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        if ts >= TX || ts >= STATUS_PENDING_BIT {
+            reads.clear();
+            self.clock.budget.credit_budget().give(read_bytes);
+            return Err(LimboError::IntegerOverflow);
+        }
+        // A writer whose schema checks came before the catalog's newest change wrote against
+        // an older one (lane g7s2-17; its limit, lane g7s2-19, `Txn::schema_seen_by`):
+        // checked and moved under this lock, so none slips between.
+        if !txn.changed.is_empty()
+            && self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen
+        {
+            reads.clear();
+            self.clock.budget.credit_budget().give(read_bytes);
+            return Err(LimboError::SchemaConflict);
+        }
+        let pre = PreValidate {
+            after_ts: txn.start,
+            out_first: None,
+            in_last: None,
+        };
+        let out_first = match self.validate_incremental(
+            txn,
+            reads,
+            WriteSetView {
+                writes: prepared_writes.as_slice(),
+                tree_mask: txn_write_mask,
+            },
+            recent,
+            d,
+            pre,
+        ) {
+            Ok(out_first) => out_first,
+            Err(e) => {
+                if matches!(e, LimboError::SerializationFailure) && self.clock.hot_keys().is_some()
+                {
+                    self.record_validation_hot_keys(txn, reads);
+                }
+                reads.clear();
+                self.clock.budget.credit_budget().give(read_bytes);
+                return Err(e);
+            }
+        };
+        if txn.wrote() && !txn.rowid_trees.is_empty() {
+            for track in &txn.rowid_trees {
+                if let Err(e) = self.with_tree_or_dropped_unpinned(track.tree_id, |_| {}) {
+                    reads.clear();
+                    self.clock.budget.credit_budget().give(read_bytes);
+                    return Err(e);
+                }
+            }
+        }
+        let kept = self.kept(
+            txn,
+            reads,
+            prepared_writes,
+            KeptCommitMeta {
+                write_tree_mask: txn_write_mask,
+                read_bytes,
+                ts,
+                out_first,
+            },
+        )?;
+        if let Err(e) = log_fn(ts, &txn.redo) {
+            if let Some(c) = kept {
+                let charge_bytes = c.charge_bytes;
+                drop(c);
+                self.clock.budget.credit_budget().give(charge_bytes);
+            }
+            return Err(e);
+        }
+        if let Err(e) = self.clock.mark_committed_status(txn, ts) {
+            if let Some(c) = kept {
+                let charge_bytes = c.charge_bytes;
+                drop(c);
+                self.clock.budget.credit_budget().give(charge_bytes);
+            }
+            return Err(e);
+        }
+        if let Some(c) = kept {
+            recent.push_back(c);
+        }
+        if out_first.is_some() {
+            self.clock.record_out_first(ts);
+        }
+        // Moved only here, under the publish lock, where timestamps rise.
+        if self.changes_catalog(txn) {
+            self.catalog.changed_at.store(ts, Ordering::Release);
+        }
+        if txn.wrote() && !txn.rowid_trees.is_empty() {
+            for track in &txn.rowid_trees {
+                if let Some(max_touched) = track.max_touched {
+                    if let Some((_, existing)) = committed_rowids
+                        .iter_mut()
+                        .find(|(tid, _)| *tid == track.tree_id)
+                    {
+                        if max_touched > *existing {
+                            *existing = max_touched;
+                        }
+                    } else {
+                        committed_rowids.push((track.tree_id, max_touched));
+                    }
+                }
+            }
+        }
+        *batch_ts = ts;
+        Ok(ts)
+    }
+
+    fn apply_committed_rowids(&self, committed_rowids: &[(u64, i64)]) {
+        for &(tree_id, max_touched) in committed_rowids {
+            let _ = self.with_tree_or_dropped_unpinned(tree_id, |t| {
+                t.note_committed_rowid(max_touched);
+            });
+        }
+    }
+
+    fn publish_one_fast_job_locked(
+        &self,
+        job: &mut CommitJob,
+        batch_ts: &mut Ts,
+        recent: &mut VecDeque<Committed>,
+        committed_rowids: &mut SmallVec<[(u64, i64); 8]>,
+        d: &mut Descender,
+    ) -> Result<(Ts, LaneId)> {
+        let mut chosen_lane = job
+            .fixed_lane
+            .unwrap_or_else(|| job.redo.route_lane(*batch_ts));
+        let redo = &job.redo;
+        let fixed_lane = job.fixed_lane;
+        let frame = &job.frame;
+        let payload = &job.payload;
+        let ts = self.publish_one_commit_locked(
+            &job.txn,
+            &mut job.reads,
+            job.read_bytes,
+            &mut job.prepared_writes,
+            job.write_tree_mask,
+            batch_ts,
+            recent,
+            committed_rowids,
+            d,
+            |ts, txn_redo| {
+                let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                chosen_lane = lane;
+                let slice: &[u8] = match payload {
+                    FastRedoPayload::Raw => txn_redo.as_bytes(),
+                    FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                };
+                let ready = redo.ready_framed(lane, ts, frame, slice)?;
+                redo.push_framed(ready)
+            },
+        )?;
+        Ok((ts, chosen_lane))
+    }
+
+    fn drain_combiner_slots(&self, d: &mut Descender) {
+        let mut active_guard = CombinerActiveGuard {
+            combiner: &self.combiner,
+            held: true,
+        };
+        let mut passes = 0u32;
+        loop {
+            let mut mask = self.combiner.pending_mask.swap(0, Ordering::SeqCst);
+            let mut overflow_jobs: Vec<CommitJob> =
+                if self.combiner.overflow_nonempty.load(Ordering::Acquire) {
+                    let mut ov = self.combiner.overflow.lock();
+                    self.combiner
+                        .overflow_nonempty
+                        .store(false, Ordering::Release);
+                    std::mem::take(&mut *ov)
+                } else {
+                    Vec::new()
+                };
+
+            if mask == 0 && overflow_jobs.is_empty() {
+                active_guard.release();
+                // Dekker fence: `combiner_active = false` (SeqCst) happened-before reading
+                // `pending_mask` / `overflow_nonempty` (SeqCst).
+                if self.combiner.has_pending_work()
+                    && (passes < 2 || self.combiner.parked_count.load(Ordering::SeqCst) > 0)
+                    && self
+                        .combiner
+                        .combiner_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    active_guard.held = true;
+                    continue;
+                }
+                return;
+            }
+
+            let mut slot_batch: SmallVec<[(usize, CommitJob); 32]> = SmallVec::new();
+            while mask != 0 {
+                let idx = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
+                mask &= mask.wrapping_sub(1);
+                if let Some(slot) = self.combiner.slots.get(idx) {
+                    if let Some(job) = slot.job.lock().take() {
+                        slot_batch.push((idx, job));
+                    }
+                }
+            }
+            if slot_batch.is_empty() && overflow_jobs.is_empty() {
+                continue;
+            }
+
+            let mut slot_results: SmallVec<[Result<(Ts, LaneId)>; 32]> =
+                SmallVec::with_capacity(slot_batch.len());
+            let mut overflow_results: Vec<Result<(Ts, LaneId)>> =
+                Vec::with_capacity(overflow_jobs.len());
+
+            {
+                let mut last = self.clock.publish.lock();
+                let mut recent = self.recent.write();
+                self.let_go(&mut recent);
+                let mut batch_ts = *last;
+                let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
+                for (_, job) in &mut slot_batch {
+                    let res = self.publish_one_fast_job_locked(
+                        job,
+                        &mut batch_ts,
+                        &mut recent,
+                        &mut committed_rowids,
+                        d,
+                    );
+                    slot_results.push(res);
+                }
+                for job in &mut overflow_jobs {
+                    let res = self.publish_one_fast_job_locked(
+                        job,
+                        &mut batch_ts,
+                        &mut recent,
+                        &mut committed_rowids,
+                        d,
+                    );
+                    overflow_results.push(res);
+                }
+                if !committed_rowids.is_empty() {
+                    self.apply_committed_rowids(&committed_rowids);
+                }
+                if batch_ts > *last {
+                    *last = batch_ts;
+                    self.clock.visible.store(batch_ts, Ordering::Release);
+                }
+            }
+
+            let mut parked_slots: SmallVec<[usize; 32]> = SmallVec::new();
+            for ((idx, job), res) in slot_batch.into_iter().zip(slot_results.into_iter()) {
+                if let Some(slot) = self.combiner.slots.get(idx) {
+                    if slot.deliver_deferred_wake(WaiterOutcome {
+                        txn: job.txn,
+                        reads: job.reads,
+                        result: res,
+                    }) {
+                        parked_slots.push(idx);
+                    }
+                }
+            }
+            for (job, res) in overflow_jobs.into_iter().zip(overflow_results.into_iter()) {
+                if let Some(waiter) = job.waiter {
+                    waiter.deliver(WaiterOutcome {
+                        txn: job.txn,
+                        reads: job.reads,
+                        result: res,
+                    });
+                }
+            }
+            passes = passes.saturating_add(1);
+            let done_combining = !parked_slots.is_empty()
+                || (passes >= 2 && self.combiner.parked_count.load(Ordering::Acquire) == 0);
+            if done_combining {
+                active_guard.release();
+                for idx in parked_slots {
+                    if let Some(slot) = self.combiner.slots.get(idx) {
+                        slot.wake_if_parked();
+                    }
+                }
+                if self.combiner.has_pending_work()
+                    && self.combiner.parked_count.load(Ordering::SeqCst) > 0
+                    && self
+                        .combiner
+                        .combiner_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    active_guard.held = true;
+                    continue;
+                }
+                return;
+            }
+        }
+    }
+
+    fn wait_combiner_slot(&self, idx: usize, d: &mut Descender) -> Result<WaiterOutcome> {
+        let slot = self.combiner.slots.get(idx).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: invalid combiner slot".into())
+        })?;
+        loop {
+            for spin in 0..COMBINER_SPIN_LIMIT {
+                if slot.state.load(Ordering::Acquire) == SLOT_DONE {
+                    if let Some(out) = slot.outcome.lock().take() {
+                        slot.state.store(SLOT_IDLE, Ordering::Release);
+                        return Ok(out);
+                    }
+                }
+                if (spin & 63) == 63
+                    && !self.combiner.combiner_active.load(Ordering::Acquire)
+                    && self
+                        .combiner
+                        .combiner_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    self.drain_combiner_slots(d);
+                    if slot.state.load(Ordering::Acquire) == SLOT_DONE {
+                        if let Some(out) = slot.outcome.lock().take() {
+                            slot.state.store(SLOT_IDLE, Ordering::Release);
+                            return Ok(out);
+                        }
+                    }
+                }
+                std::hint::spin_loop();
+            }
+
+            let mut guard = slot.outcome.lock();
+            if let Some(out) = guard.take() {
+                slot.state.store(SLOT_IDLE, Ordering::Release);
+                return Ok(out);
+            }
+            self.combiner.parked_count.fetch_add(1, Ordering::SeqCst);
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_SUBMITTED,
+                    SLOT_PARKED,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                self.combiner.parked_count.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
+            if !self.combiner.combiner_active.load(Ordering::SeqCst) {
+                let became = slot
+                    .state
+                    .compare_exchange(
+                        SLOT_PARKED,
+                        SLOT_SUBMITTED,
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                    )
+                    .is_ok();
+                self.combiner.parked_count.fetch_sub(1, Ordering::SeqCst);
+                drop(guard);
+                if became
+                    && self
+                        .combiner
+                        .combiner_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    self.drain_combiner_slots(d);
+                }
+                continue;
+            }
+            slot.cv.wait(&mut guard);
+            self.combiner.parked_count.fetch_sub(1, Ordering::SeqCst);
+            if let Some(out) = guard.take() {
+                slot.state.store(SLOT_IDLE, Ordering::Release);
+                return Ok(out);
+            }
+        }
+    }
+
+    fn commit_logged_inner<'a, P, F, M>(
         &self,
         mut txn: Txn,
         d: &mut Descender,
         keep_scratch: bool,
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
-        log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
-    ) -> Result<(Ts, Option<TxnScratch>)> {
+        make_target: impl FnOnce(P) -> CommitLogTarget<'a, M, F>,
+    ) -> Result<(Ts, Option<LaneId>, Option<TxnScratch>)>
+    where
+        F: FnOnce(Ts, &RedoBuf, M) -> Result<()>,
+    {
         txn.check_budget(&self.clock.budget)?;
         if let Err(e) = self.flush_buffered_arena(&mut txn, d) {
             self.abort(txn, d)?;
@@ -7480,161 +8550,146 @@ impl Versioned {
             && (self.keeps_reads(&txn)
                 || matches!(self.validation, Validation::Precision | Validation::Ssi)
                 || matches!(eff_validation, Validation::Ssi));
-        let mut prepared_writes: Vec<(u64, ReadKey)> = if needs_sorted_writes {
-            let mut w = Vec::new();
-            if w.try_reserve_exact(txn.changed.len()).is_err() {
-                drop(prepared);
-                self.abort(txn, d)?;
-                return Err(LimboError::OutOfMemory);
+        let mut prepared_writes = if needs_sorted_writes {
+            if let [single] = txn.changed.as_slice() {
+                KeptWrites::One((single.0, ReadKey::from_slice(&single.1)))
+            } else {
+                let mut w = Vec::new();
+                if w.try_reserve_exact(txn.changed.len()).is_err() {
+                    drop(prepared);
+                    self.abort(txn, d)?;
+                    return Err(LimboError::OutOfMemory);
+                }
+                for (tree, key) in &txn.changed {
+                    w.push((*tree, ReadKey::from_slice(key)));
+                }
+                sort_tree_key_pairs(self, &mut w);
+                KeptWrites::Many(w)
             }
-            for (tree, key) in &txn.changed {
-                w.push((*tree, ReadKey::from_slice(key)));
-            }
-            sort_tree_key_pairs(self, &mut w);
-            w
         } else {
-            Vec::new()
+            KeptWrites::Empty
         };
-        let prepared_writes_view = WriteSetView {
-            writes: &prepared_writes,
-            tree_mask: txn_write_mask,
-        };
-        // Phase 1 (off `Clock::publish`): optimistically pre-validate against immutable commits
-        // already in `recent` under a shared read lock so concurrent writers validate in parallel
-        // and Phase 2 under `Clock::publish` checks only commits arriving after `pre_ts`.
-        let pre = match eff_validation {
-            Validation::Precision | Validation::Ssi => {
-                let recent = self.recent.read();
-                let pre_ts = recent.back().map_or(txn.start, |c| c.ts);
-                let checked = if pre_ts > txn.start || txn.reads.lost {
-                    self.validate_window(
-                        &txn,
-                        &txn.reads,
-                        prepared_writes_view,
-                        &recent,
-                        PreValidate {
-                            after_ts: txn.start,
-                            out_first: None,
-                            in_last: None,
-                        },
-                    )
-                } else {
-                    Ok((None, None))
-                };
-                drop(recent);
-                match checked {
-                    Ok((out_first, in_last)) => PreValidate {
-                        after_ts: pre_ts.max(txn.start),
-                        out_first,
-                        in_last,
-                    },
-                    Err(e) => {
-                        if matches!(e, LimboError::SerializationFailure)
-                            && self.clock.hot_keys().is_some()
-                        {
-                            self.record_validation_hot_keys(&txn, &txn.reads);
-                        }
-                        drop(prepared);
-                        self.abort(txn, d)?;
-                        return Err(e);
-                    }
-                }
-            }
-            Validation::Snapshot | Validation::Occ => PreValidate {
-                after_ts: txn.start,
-                out_first: None,
-                in_last: None,
-            },
-        };
+
+        let target = make_target(prepared);
         let mut reads = std::mem::take(&mut txn.reads);
-        // The reads' charge moves to the kept commit, or is released here after clearing `reads`.
+        // The reads' charge moves to the kept commit, or is released inside `publish_one_commit_locked`.
         let read_bytes = std::mem::take(&mut txn.read_bytes);
-        let mut reached = false;
-        let published = self.clock.commit(&txn, |ts, redo| {
-            reached = true;
-            // A writer whose schema checks came before the catalog's newest change wrote against
-            // an older one (lane g7s2-17; its limit, lane g7s2-19, `Txn::schema_seen_by`):
-            // checked and moved under this lock, so none slips between.
-            if !txn.changed.is_empty()
-                && self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen
-            {
-                reads.clear();
-                self.clock.budget.credit_budget().give(read_bytes);
-                return Err(LimboError::SchemaConflict);
-            }
-            let mut recent = self.recent.write();
-            let out_first = match self.validate_incremental(
-                &txn,
-                &reads,
-                WriteSetView {
-                    writes: &prepared_writes,
-                    tree_mask: txn_write_mask,
-                },
-                &recent,
-                d,
-                pre,
-            ) {
-                Ok(out_first) => out_first,
-                Err(e) => {
-                    if matches!(e, LimboError::SerializationFailure)
-                        && self.clock.hot_keys().is_some()
+
+        let (published_ts, chosen_lane) = match target {
+            CommitLogTarget::RedoFast {
+                redo,
+                fixed_lane,
+                frame,
+                payload,
+            } => {
+                let outcome = if let Some(slot_idx) = self.combiner.try_claim_slot() {
+                    let job = CommitJob {
+                        txn,
+                        reads,
+                        read_bytes,
+                        prepared_writes,
+                        write_tree_mask: txn_write_mask,
+                        redo: Arc::clone(redo),
+                        fixed_lane,
+                        frame,
+                        payload,
+                        waiter: None,
+                    };
+                    if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                        *slot.job.lock() = Some(job);
+                        slot.state.store(SLOT_SUBMITTED, Ordering::Release);
+                    }
+                    let bit = 1u64.wrapping_shl(u32::try_from(slot_idx).unwrap_or(0));
+                    self.combiner.pending_mask.fetch_or(bit, Ordering::SeqCst);
+                    if self
+                        .combiner
+                        .combiner_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
                     {
-                        self.record_validation_hot_keys(&txn, &reads);
+                        self.drain_combiner_slots(d);
                     }
-                    reads.clear();
-                    self.clock.budget.credit_budget().give(read_bytes);
-                    return Err(e);
-                }
-            };
-            self.let_go(&mut recent);
-            if txn.wrote() && !txn.rowid_trees.is_empty() {
-                for track in &txn.rowid_trees {
-                    self.with_tree_or_dropped_unpinned(track.tree_id, |_| {})?;
+                    let out = self.wait_combiner_slot(slot_idx, d)?;
+                    if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                        slot.busy.store(false, Ordering::Release);
+                    }
+                    out
+                } else {
+                    let waiter = txn
+                        .commit_waiter
+                        .get_or_insert_with(|| Arc::new(CommitWaiter::new()))
+                        .clone();
+                    waiter.reset();
+                    let job = CommitJob {
+                        txn,
+                        reads,
+                        read_bytes,
+                        prepared_writes,
+                        write_tree_mask: txn_write_mask,
+                        redo: Arc::clone(redo),
+                        fixed_lane,
+                        frame,
+                        payload,
+                        waiter: Some(Arc::clone(&waiter)),
+                    };
+                    {
+                        let mut ov = self.combiner.overflow.lock();
+                        ov.push(job);
+                        self.combiner
+                            .overflow_nonempty
+                            .store(true, Ordering::SeqCst);
+                    }
+                    if self
+                        .combiner
+                        .combiner_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        self.drain_combiner_slots(d);
+                    }
+                    waiter.wait(self, d)
+                };
+                txn = outcome.txn;
+                reads = outcome.reads;
+                match outcome.result {
+                    Ok((ts, lane)) => (Ok(ts), Some(lane)),
+                    Err(e) => (Err(e), None),
                 }
             }
-            let kept = self.kept(
-                &txn,
-                &mut reads,
-                &mut prepared_writes,
-                KeptCommitMeta {
-                    write_tree_mask: txn_write_mask,
+            CommitLogTarget::Custom { prepared, log } => {
+                let mut last = self.clock.publish.lock();
+                let mut recent = self.recent.write();
+                self.let_go(&mut recent);
+                let mut batch_ts = *last;
+                let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
+                let res = self.publish_one_commit_locked(
+                    &txn,
+                    &mut reads,
                     read_bytes,
-                    ts,
-                    out_first,
-                },
-            )?;
-            if let Err(e) = log(ts, redo, prepared) {
-                if let Some(c) = kept {
-                    let charge_bytes = c.charge_bytes;
-                    drop(c);
-                    self.clock.budget.credit_budget().give(charge_bytes);
-                }
-                return Err(e);
-            }
-            if let Some(c) = kept {
-                recent.push_back(c);
-            }
-            if out_first.is_some() {
-                self.clock.record_out_first(ts);
-            }
-            // Moved only here, under the publish lock, where timestamps rise.
-            if self.changes_catalog(&txn) {
-                self.catalog.changed_at.store(ts, Ordering::Release);
-            }
-            if txn.wrote() && !txn.rowid_trees.is_empty() {
-                for track in &txn.rowid_trees {
-                    if let Some(max_touched) = track.max_touched {
-                        self.with_tree_or_dropped_unpinned(track.tree_id, |t| {
-                            t.note_committed_rowid(max_touched);
-                        })?;
+                    &mut prepared_writes,
+                    txn_write_mask,
+                    &mut batch_ts,
+                    &mut recent,
+                    &mut committed_rowids,
+                    d,
+                    |ts, txn_redo| log(ts, txn_redo, prepared),
+                );
+                if res.is_ok() {
+                    if !committed_rowids.is_empty() {
+                        self.apply_committed_rowids(&committed_rowids);
                     }
+                    *last = batch_ts;
+                    self.clock.visible.store(batch_ts, Ordering::Release);
                 }
+                drop(recent);
+                drop(last);
+                drop(prepared_writes);
+                (res, None)
             }
-            Ok(())
-        });
-        drop(prepared_writes);
+        };
+
         txn.reads = reads;
-        let (ts, rowid_released) = match published {
+        let (ts, rowid_released) = match published_ts {
             Ok(ts) => {
                 txn.finalized = true;
                 let rowid_released = if txn.wrote() {
@@ -7645,9 +8700,6 @@ impl Versioned {
                 (ts, rowid_released)
             }
             Err(e) => {
-                if !reached {
-                    self.clock.budget.credit_budget().give(read_bytes);
-                }
                 self.abort(txn, d)?;
                 return Err(e);
             }
@@ -7669,7 +8721,7 @@ impl Versioned {
                     for (_, key) in run {
                         let shard = t.heads(key)?;
                         let heads = shard.read();
-                        if let Some(head) = heads.get(key) {
+                        if let Some(head) = heads.get(key.as_slice()) {
                             if head.stamp_writer(txn.id, ts) {
                                 let _ = shard.open_writers.try_update(
                                     Ordering::AcqRel,
@@ -7704,7 +8756,7 @@ impl Versioned {
         rowid_released?;
         stamping?;
         released?;
-        Ok((ts, forgotten?))
+        Ok((ts, chosen_lane, forgotten?))
     }
 
     /// The rows `txn` locked and left as they were ([`VTree::lock`]) are no change of its: put back,
@@ -7942,6 +8994,39 @@ impl Versioned {
                 if reads.is_empty() {
                     return Ok((None, None));
                 }
+                // Fast O(1)-per-commit path for single-key byte-order point reads (the exact shape
+                // of point INSERT/UPDATE/DELETE): zero epoch-guard or TreeTable lookup per entry.
+                if reads.spans.is_empty() {
+                    if let [(rt, rk)] = reads.points.as_slice() {
+                        let rt = *rt;
+                        let is_byte_order = self
+                            .with_tree_slot_unpinned(rt, |t| Ok(t.tree.is_byte_order()))
+                            .is_some_and(|r| matches!(r, Ok(true)));
+                        if is_byte_order {
+                            let rk_bytes = rk.as_slice();
+                            for c in since() {
+                                if (reads.tree_mask & c.write_tree_mask) == 0 {
+                                    continue;
+                                }
+                                let hit = match &c.writes {
+                                    KeptWrites::Empty => false,
+                                    KeptWrites::One((ct, ck)) => {
+                                        *ct == rt && ck.as_slice() == rk_bytes
+                                    }
+                                    KeptWrites::Many(ws) => ws
+                                        .binary_search_by(|(ct, ck)| {
+                                            ct.cmp(&rt).then_with(|| ck.as_slice().cmp(rk_bytes))
+                                        })
+                                        .is_ok(),
+                                };
+                                if hit {
+                                    return Err(LimboError::SerializationFailure);
+                                }
+                            }
+                            return Ok((None, None));
+                        }
+                    }
+                }
                 let mut pinned: Option<EpochGuard<'_>> = None;
                 for c in since() {
                     if (reads.tree_mask & c.write_tree_mask) == 0 {
@@ -7951,7 +9036,7 @@ impl Versioned {
                         Some(guard) => guard,
                         None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
                     };
-                    if reads.intersects_sorted_writes(self, &c.writes, guard)? {
+                    if reads.intersects_sorted_writes(self, c.writes.as_slice(), guard)? {
                         return Err(LimboError::SerializationFailure);
                     }
                 }
@@ -7971,7 +9056,7 @@ impl Versioned {
                             Some(guard) => guard,
                             None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
                         };
-                        reads.intersects_sorted_writes(self, &c.writes, guard)?
+                        reads.intersects_sorted_writes(self, c.writes.as_slice(), guard)?
                     } else {
                         false
                     };
@@ -8146,7 +9231,7 @@ impl Versioned {
         &self,
         txn: &Txn,
         reads: &mut Reads,
-        prepared_writes: &mut Vec<(u64, ReadKey)>,
+        prepared_writes: &mut KeptWrites,
         meta: KeptCommitMeta,
     ) -> Result<Option<Committed>> {
         // Its writes are read by the database's validation where that checks commits since a
@@ -8176,12 +9261,7 @@ impl Versioned {
         if !keep {
             return Ok(None);
         }
-        let size = prepared_writes
-            .iter()
-            .fold(size_of::<Committed>(), |n, (_, k)| {
-                n.saturating_add(size_of::<(u64, ReadKey)>())
-                    .saturating_add(k.len())
-            });
+        let size = size_of::<Committed>().saturating_add(prepared_writes.heap_bytes());
         let size_u64 = u64::try_from(size).map_err(|_| LimboError::IntegerOverflow)?;
         let cb = self.clock.budget.credit_budget();
         if let Err(e) = cb.take("a commit kept for validation", size_u64) {
@@ -8197,7 +9277,7 @@ impl Versioned {
         let writes = if keeps_writes && !txn.changed.is_empty() {
             std::mem::take(prepared_writes)
         } else {
-            Vec::new()
+            KeptWrites::Empty
         };
         Ok(Some(Committed {
             ts: meta.ts,
@@ -8244,11 +9324,18 @@ impl Versioned {
     ) -> Result<()> {
         let mut first_err: Option<LimboError> = None;
         for track in tracks.drain(..) {
-            if let Err(e) =
-                self.with_tree_or_dropped_unpinned(track.tree_id, VTree::rowid_leave_user)
-            {
+            let mut inner_err: Option<LimboError> = None;
+            if let Err(e) = self.with_tree_or_dropped_unpinned(track.tree_id, |t| {
+                if let Err(err) = t.rowid_leave_user(track.shard) {
+                    inner_err = Some(err);
+                }
+            }) {
                 if first_err.is_none() {
                     first_err = Some(e);
+                }
+            } else if let Some(err) = inner_err {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
             }
         }
@@ -8267,11 +9354,22 @@ impl Versioned {
     ) -> Result<()> {
         let mut first_err: Option<LimboError> = None;
         for track in tracks.drain(..).rev() {
+            let mut inner_err: Option<LimboError> = None;
             if let Err(e) = self.with_tree_or_dropped_unpinned(track.tree_id, |t| {
-                t.rowid_try_exclusive_rewind_and_leave(track.baseline, track.has_bump);
+                if let Err(err) = t.rowid_try_exclusive_rewind_and_leave(
+                    track.shard,
+                    track.baseline,
+                    track.has_bump,
+                ) {
+                    inner_err = Some(err);
+                }
             }) {
                 if first_err.is_none() {
                     first_err = Some(e);
+                }
+            } else if let Some(err) = inner_err {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
             }
         }
@@ -8293,11 +9391,22 @@ impl Versioned {
         let mut first_err: Option<LimboError> = None;
         while tracks.len() > keep_len {
             if let Some(track) = tracks.pop() {
+                let mut inner_err: Option<LimboError> = None;
                 if let Err(e) = self.with_tree_or_dropped_unpinned(track.tree_id, |t| {
-                    t.rowid_try_exclusive_rewind_and_leave(track.baseline, track.has_bump);
+                    if let Err(err) = t.rowid_try_exclusive_rewind_and_leave(
+                        track.shard,
+                        track.baseline,
+                        track.has_bump,
+                    ) {
+                        inner_err = Some(err);
+                    }
                 }) {
                     if first_err.is_none() {
                         first_err = Some(e);
+                    }
+                } else if let Some(err) = inner_err {
+                    if first_err.is_none() {
+                        first_err = Some(err);
                     }
                 }
             }
@@ -8310,8 +9419,11 @@ impl Versioned {
             if track.has_bump && track.max_touched != mark.max_touched {
                 let mut rewound = false;
                 if let Err(e) = self.with_tree_or_dropped_unpinned(track.tree_id, |t| {
-                    rewound =
-                        t.rowid_try_exclusive_rewind_staying(track.baseline, mark.max_touched);
+                    rewound = t.rowid_try_exclusive_rewind_staying(
+                        track.shard,
+                        track.baseline,
+                        mark.max_touched,
+                    );
                 }) {
                     if first_err.is_none() {
                         first_err = Some(e);
@@ -8345,8 +9457,8 @@ impl Versioned {
                 restored?;
             }
         }
-        let rowid_rewound = self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees);
         self.clock.set_aborted(&mut txn)?;
+        let rowid_rewound = self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees);
         let scratch = self.clock.forget(&mut txn, keep_scratch, true)?;
         rowid_rewound?;
         Ok(scratch)
@@ -8565,7 +9677,7 @@ impl Versioned {
     pub(super) fn collect_with_gate(
         &self,
         d: &mut Descender,
-        gate: Option<&RwLock<()>>,
+        gate: Option<&ShardedGate>,
     ) -> Result<usize> {
         let chunk_len = crate::storage::MachineProfile::current()
             .ok()
@@ -8606,12 +9718,13 @@ impl Versioned {
 
             // 3. Collect ripe rows (`ts <= lwm`) in short gate-shared chunks.
             for chunk in ripe.chunks(chunk_len) {
-                let _changing = gate.map(RwLock::read);
+                let _changing = gate.map(ShardedGate::read);
                 for key in chunk {
                     let mut detached = DetachedCharges::new(&self.clock.budget);
-                    let res = t.tree.modify(&self.pool, d, key, |cell| {
-                        let mut heads = t.heads(key)?.write();
-                        let ripe = match heads.get(key) {
+                    let key_bytes = key.as_slice();
+                    let res = t.tree.modify(&self.pool, d, key_bytes, |cell| {
+                        let mut heads = t.heads(key_bytes)?.write();
+                        let ripe = match heads.get(key_bytes) {
                             Some(head) => {
                                 matches!(self.clock.resolve(head.writer_id())?, Writer::Committed(ts) if ts <= lwm)
                             }
@@ -8620,7 +9733,7 @@ impl Versioned {
                         if !ripe {
                             return Ok((Change::Keep, false));
                         }
-                        if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
+                        if let Some((removed_key, removed_head)) = heads.remove_entry(key_bytes) {
                             detached.bytes = detached.bytes.saturating_add(
                                 u64::try_from(head_entry_bytes(removed_key.len()))
                                     .unwrap_or(u64::MAX),
@@ -8643,18 +9756,19 @@ impl Versioned {
 
             // 4. Evacuate committed delete tombstones (`ts > lwm`) from hot leaves to GraveyardIndex.
             for chunk in gy_candidates.chunks(chunk_len) {
-                let _changing = gate.map(RwLock::read);
+                let _changing = gate.map(ShardedGate::read);
                 for key in chunk {
                     let mut detached = DetachedCharges::new(&self.clock.budget);
-                    let res = t.tree.modify(&self.pool, d, key, |cell| {
+                    let key_bytes = key.as_slice();
+                    let res = t.tree.modify(&self.pool, d, key_bytes, |cell| {
                         let Some(c) = cell else {
                             return Ok((Change::Keep, false));
                         };
                         if !c.flags.removed {
                             return Ok((Change::Keep, false));
                         }
-                        let mut heads = t.heads(key)?.write();
-                        let Some(head) = heads.get(key) else {
+                        let mut heads = t.heads(key_bytes)?.write();
+                        let Some(head) = heads.get(key_bytes) else {
                             return Ok((Change::Keep, false));
                         };
                         let Writer::Committed(ts) = self.clock.resolve(head.writer_id())? else {
@@ -8664,9 +9778,11 @@ impl Versioned {
                             return Ok((Change::Keep, false));
                         }
                         let gy = t.ensure_graveyard(&self.clock.budget);
-                        match gy.move_tombstone_to_graveyard(key, ts, head.undo_head) {
+                        match gy.move_tombstone_to_graveyard(key_bytes, ts, head.undo_head) {
                             Ok(()) => {
-                                if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
+                                if let Some((removed_key, removed_head)) =
+                                    heads.remove_entry(key_bytes)
+                                {
                                     detached.bytes = detached.bytes.saturating_add(
                                         u64::try_from(head_entry_bytes(removed_key.len()))
                                             .unwrap_or(u64::MAX),
@@ -8706,7 +9822,7 @@ impl Versioned {
                             cell_ts,
                             kept_count: head.older_len,
                         });
-                        head_locations.push((shard_idx, key.clone()));
+                        head_locations.push((shard_idx, key.to_vec()));
                     }
                 }
                 let head_spec_count = specs.len();
@@ -8726,7 +9842,7 @@ impl Versioned {
                     .zip(specs.iter().take(head_spec_count))
                 {
                     if let Some(guard) = shard_guards.get_mut(*shard_idx) {
-                        if let Some(head) = guard.get_mut(key) {
+                        if let Some(head) = guard.get_mut(key.as_slice()) {
                             head.undo_head = spec.head;
                             head.older_len = spec.kept_count;
                         }

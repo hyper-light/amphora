@@ -1136,6 +1136,12 @@ pub struct ProgramState {
     pub(crate) jit_loops: HashMap<usize, copy_patch::vdbe_loop::VdbeJitLoopState>,
     /// Active streaming copy-and-patch JIT scan state (cleared on completion, bailout, or reset).
     pub(crate) jit_active: Option<Box<copy_patch::vdbe_loop::ActiveVdbeJitScan>>,
+    /// True during a `step_with_waker` invocation so `Program::commit_txn` yields durability
+    /// back to `Statement` (`StepResult::IO` -> `StepResult::Done`) instead of blocking.
+    pub(crate) async_commit_durability: bool,
+    /// Committed versioned transaction awaiting built-in group-commit `F_FULLFSYNC` before
+    /// `Statement` may acknowledge `StepResult::Done`.
+    pub(crate) pending_durable: Option<(Arc<crate::storage::versioned::switch::Switch>, u64)>,
 }
 
 /// Intra-statement affected-row set for multi-row PostgreSQL `INSERT ... ON CONFLICT DO UPDATE`.
@@ -1555,6 +1561,8 @@ impl ProgramState {
             bulk_insert_scratch: None,
             jit_loops: HashMap::default(),
             jit_active: None,
+            async_commit_durability: false,
+            pending_durable: None,
         }
     }
 
@@ -1641,6 +1649,36 @@ impl ProgramState {
             count,
         });
         true
+    }
+
+    /// Detaches and returns active main-database [`VersionedCursor`]s back to the connection's
+    /// [`Switch`] spare-cursor pool right before commit so `SharedTxn` refcount drops to `1`
+    /// (`spare_txn` reuse) and pipelined statements share one warm `Descender` inner-page cache.
+    pub(crate) fn recycle_versioned_cursors_to_switch(&mut self, conn: &Connection) {
+        let Some(switch) = conn.main_versioned() else {
+            return;
+        };
+        let db = switch.db();
+        for slot in &mut self.cursors {
+            let take_tree = match slot {
+                Some(Cursor::Dyn(cursor, ..)) => (cursor.as_mut() as &mut dyn std::any::Any)
+                    .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>()
+                    .and_then(|vc| {
+                        if vc.belongs_to(db) {
+                            vc.rebind_idle();
+                            Some(vc.tree_id())
+                        } else {
+                            None
+                        }
+                    }),
+                _ => None,
+            };
+            if let Some(tree_id) = take_tree {
+                if let Some(Cursor::Dyn(cursor, ..)) = slot.take() {
+                    switch.return_spare_cursor(tree_id, cursor);
+                }
+            }
+        }
     }
 
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
@@ -1822,6 +1860,8 @@ impl ProgramState {
         self.pending_cdc_info = None;
         self.subprogram_stmt_cache.clear();
         self.jit_active = None;
+        self.async_commit_durability = false;
+        self.pending_durable = None;
         if max_cursors.is_some() {
             self.pg_upsert_seen = None;
             self.bulk_insert_scratch = None;
@@ -3013,6 +3053,7 @@ impl Program {
         pager: &Arc<Pager>,
         waker: Option<&Waker>,
     ) -> ProgramStep {
+        state.async_commit_durability = waker.is_some();
         state.execution_state = ProgramExecutionState::Running;
         let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
         let vdbe_trace = self.connection.get_vdbe_trace();
@@ -3678,10 +3719,29 @@ impl Program {
                 && self.connection.get_tx_state() == TransactionState::None;
             if transaction_finished {
                 // Amphora (G7 step 2, `AC-NS.2.1`): the versioned storage's transaction ends
-                // where the pager's does.
-                let ended = self
-                    .connection
-                    .each_versioned(|switch| switch.finish(rollback));
+                // where the pager's does. When stepping with a waker on a single main versioned
+                // database, MVCC commit finishes immediately and durability is handed off to
+                // `Statement` (`StepResult::IO` -> `StepResult::Done` post-`F_FULLFSYNC`).
+                let ended = if !rollback
+                    && program_state.async_commit_durability
+                    && !self.connection.has_non_main_pagers.load(Ordering::Acquire)
+                {
+                    if let Some(main) = self.connection.versioned.as_ref() {
+                        match main.finish_with_durability(false, true) {
+                            Ok(Some(ts)) => {
+                                program_state.pending_durable = Some((Arc::clone(main), ts));
+                                Ok(())
+                            }
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    self.connection
+                        .each_versioned(|switch| switch.finish(rollback))
+                };
                 // A skipping summary that took this writer's writes holds the newest commit once
                 // it committed, and is stale if it didn't: on the versioned storage the writer's
                 // end is told, not read from the positions. Read-only transactions never write
@@ -4012,6 +4072,15 @@ impl Program {
             // Release read locks on attached pagers that only had read transactions
             // (end_attached_write_txns only handles pagers with write locks).
             self.end_attached_read_txns(connection);
+            return Ok(IOResult::Done(()));
+        }
+        if connection.main_versioned().is_some()
+            && !pager.holds_write_lock()
+            && !pager.holds_read_lock()
+            && !connection.has_non_main_pagers.load(Ordering::Acquire)
+        {
+            connection.set_tx_state(TransactionState::None);
+            *commit_state = CommitState::Ready;
             return Ok(IOResult::Done(()));
         }
         let _header_guard = if !rollback && pager.holds_write_lock() {

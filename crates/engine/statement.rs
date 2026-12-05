@@ -408,6 +408,21 @@ pub struct Statement {
     fast_rowid_registers_dirty: bool,
     /// Cached `(catalog_epoch, VTree, Descender, scratch)` for the direct `SeekRowid` fast path.
     fast_rowid_cache: Option<Box<crate::storage::versioned::switch::FastRowidCache>>,
+    /// Explicit post-commit group-commit `F_FULLFSYNC` wait state for `step_with_waker`
+    /// (`no-implicit-states`): `Statement` returns `StepResult::IO` while waiting and only
+    /// acknowledges `StepResult::Done` once `durable_published >= commit_ts`.
+    durable_wait: DurableWaitState,
+}
+
+#[derive(Default)]
+enum DurableWaitState {
+    #[default]
+    None,
+    Pending {
+        switch: Arc<crate::storage::versioned::switch::Switch>,
+        commit_ts: u64,
+        registered_epoch: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -534,6 +549,7 @@ impl Statement {
             fast_rowid_state: FastRowidState::Inactive,
             fast_rowid_registers_dirty: false,
             fast_rowid_cache: None,
+            durable_wait: DurableWaitState::None,
         }
     }
 
@@ -1046,6 +1062,9 @@ impl Statement {
 
     fn step_inner(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         self.release_wait = None;
+        if !matches!(self.durable_wait, DurableWaitState::None) {
+            return self.poll_durable_wait(waker);
+        }
         match self.fast_rowid_state {
             FastRowidState::YieldedRow => {
                 self.fast_rowid_state = FastRowidState::Done;
@@ -1262,6 +1281,106 @@ impl Statement {
         Ok(None)
     }
 
+    /// Finalizes bookkeeping once a statement has reached `StepResult::Done` (and any pending
+    /// versioned `F_FULLFSYNC` durability wait has succeeded).
+    fn complete_statement_done(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
+        let connection = &self.program.connection;
+        self.state
+            .with_metrics(|metrics| connection.metrics.write().record_statement(metrics));
+        self.busy = false;
+        self.busy_handler_state = None;
+        self.state.query_deadline = None;
+        // Amphora (PL.9): an INSERT or DELETE adds its rows to its table's count, one add.
+        if let Some(target) = self.program.write_target.as_ref() {
+            target.fold(self.state.n_change.load(Ordering::SeqCst));
+        }
+        // After ANALYZE completes, refresh in-memory stats so planners can use them.
+        if self.program.refreshes_analyze_stats {
+            // The stats refresh runs a SELECT on this same connection. At
+            // this point ANALYZE is already Done, so it must not count as a
+            // sibling root statement for that internal SELECT.
+            self.release_active_root_if_counted();
+            self.analyze_refresh = Some(RefreshAnalyzeStatsState::Start);
+            return self.drive_analyze_refresh(waker);
+        }
+        self.release_active_root_if_counted();
+        Ok(StepResult::Done)
+    }
+
+    /// Drives an already-committed versioned transaction through its built-in group-commit
+    /// `F_FULLFSYNC` barrier before returning `StepResult::Done`. Async callers (`Some(waker)`)
+    /// register once per flush epoch and receive `StepResult::IO`; synchronous callers park cleanly
+    /// on `Database::wait_durable`. Any flush failure is surfaced as `Err` instead of `Done`.
+    fn poll_durable_wait(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
+        let DurableWaitState::Pending {
+            switch,
+            commit_ts,
+            registered_epoch,
+        } = &mut self.durable_wait
+        else {
+            return Ok(StepResult::Done);
+        };
+        let target_ts = *commit_ts;
+        if switch.db().durable_published() >= target_ts {
+            switch.clear_owed_through(target_ts);
+            self.durable_wait = DurableWaitState::None;
+            return self.complete_statement_done(waker);
+        }
+        if let Err(err) = switch.db().durable_wait_error() {
+            self.durable_wait = DurableWaitState::None;
+            self.state.execution_state = ProgramExecutionState::Failed;
+            self.busy = false;
+            self.busy_handler_state = None;
+            self.state.query_deadline = None;
+            self.release_active_root_if_counted();
+            return Err(err);
+        }
+        if let Some(waker) = waker {
+            let cur_epoch = switch.db().durable_flush_epoch();
+            if *registered_epoch != cur_epoch {
+                match switch.db().register_durable_waker(target_ts, waker) {
+                    Ok(true) => {
+                        switch.clear_owed_through(target_ts);
+                        self.durable_wait = DurableWaitState::None;
+                        return self.complete_statement_done(Some(waker));
+                    }
+                    Ok(false) => {
+                        *registered_epoch = cur_epoch;
+                    }
+                    Err(err) => {
+                        self.durable_wait = DurableWaitState::None;
+                        self.state.execution_state = ProgramExecutionState::Failed;
+                        self.busy = false;
+                        self.busy_handler_state = None;
+                        self.state.query_deadline = None;
+                        self.release_active_root_if_counted();
+                        return Err(err);
+                    }
+                }
+            }
+            self.busy = true;
+            Ok(StepResult::IO)
+        } else {
+            let wait_res = switch.db().wait_durable(target_ts);
+            match wait_res {
+                Ok(()) => {
+                    switch.clear_owed_through(target_ts);
+                    self.durable_wait = DurableWaitState::None;
+                    self.complete_statement_done(None)
+                }
+                Err(err) => {
+                    self.durable_wait = DurableWaitState::None;
+                    self.state.execution_state = ProgramExecutionState::Failed;
+                    self.busy = false;
+                    self.busy_handler_state = None;
+                    self.state.query_deadline = None;
+                    self.release_active_root_if_counted();
+                    Err(err)
+                }
+            }
+        }
+    }
+
     /// Everything [`Self::_step`] does after the interpreter returned something
     /// other than a row: schema retries, completion, busy handling and errors.
     #[inline(never)]
@@ -1305,31 +1424,16 @@ impl Statement {
 
         // Aggregate metrics when statement completes
         if matches!(res, Ok(StepResult::Done)) {
-            let connection = &self.program.connection;
-            self.state
-                .with_metrics(|metrics| connection.metrics.write().record_statement(metrics));
-            self.busy = false;
-            self.busy_handler_state = None; // Reset busy state on completion
-            self.state.query_deadline = None;
-            // Amphora (PL.9): an INSERT or DELETE adds its rows to its table's count, one add.
-            if let Some(target) = self.program.write_target.as_ref() {
-                target.fold(self.state.n_change.load(Ordering::SeqCst));
+            if let Some((switch, commit_ts)) = self.state.pending_durable.take() {
+                self.state.auto_txn_cleanup = vdbe::TxnCleanup::None;
+                self.durable_wait = DurableWaitState::Pending {
+                    switch,
+                    commit_ts,
+                    registered_epoch: u64::MAX,
+                };
+                return self.poll_durable_wait(waker);
             }
-
-            // After ANALYZE completes, refresh in-memory stats so planners can use them.
-            if self.program.refreshes_analyze_stats {
-                // The stats refresh runs a SELECT on this same connection. At
-                // this point ANALYZE is already Done, so it must not count as a
-                // sibling root statement for that internal SELECT.
-                self.release_active_root_if_counted();
-                // Drive the refresh as a state machine instead of pumping
-                // `io.step()` here: its `sqlite_stat1` scan can have to wait
-                // for another transaction, and only the caller's scheduler can
-                // let that transaction run. Until it finishes this statement
-                // keeps reporting IO/Yield, then Done.
-                self.analyze_refresh = Some(RefreshAnalyzeStatsState::Start);
-                return self.drive_analyze_refresh(waker);
-            }
+            return self.complete_statement_done(waker);
         } else {
             self.busy = true;
         }
@@ -2361,6 +2465,8 @@ impl Statement {
             }
         }
 
+        let had_durable_wait = !matches!(self.durable_wait, DurableWaitState::None);
+        self.durable_wait = DurableWaitState::None;
         self.release_wait = None;
         let mut reset_error: Option<LimboError> = None;
         // Amphora (PL.7): a run reset before its end is not timed.
@@ -2385,7 +2491,11 @@ impl Statement {
             }
         }
 
-        if self.state.execution_state.is_running() {
+        if had_durable_wait {
+            // The statement's transaction already committed and released its MVCC txn before
+            // entering `DurableWaitState::Pending`, so never call `abort()` (which could touch a
+            // pipelined sibling statement's active transaction on the same connection).
+        } else if self.state.execution_state.is_running() {
             if self.query_mode == QueryMode::Normal
                 && self.program.change_cnt_on
                 && self.has_returned_row

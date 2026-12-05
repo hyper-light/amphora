@@ -107,6 +107,7 @@ impl Drop for SchemaHeaderWriteGuard<'_> {
 
 impl Drop for Storage {
     fn drop(&mut self) {
+        self.db.stop_durable_flusher();
         self.db.stop_background_checkpoint();
     }
 }
@@ -286,6 +287,16 @@ impl Storage {
     /// Newest published commit timestamp.
     pub fn newest(&self) -> Ts {
         self.db.newest()
+    }
+
+    /// Highest commit timestamp guaranteed durable on disk (`F_FULLFSYNC`).
+    pub fn durable_published(&self) -> Ts {
+        self.db.durable_published()
+    }
+
+    /// `(flush_count, commits_flushed)` telemetry from the built-in group-commit flusher.
+    pub fn durable_flusher_stats(&self) -> (u64, u64) {
+        self.db.durable_flusher_stats()
     }
 
     /// Makes every commit through `ts` durable across all dirty redo lanes and advances the
@@ -605,12 +616,16 @@ struct SwitchState {
     named: Vec<(String, Savepoint, Mark)>,
     failed: Option<LimboError>,
     level: Option<Level>,
-    header_at: Option<Ts>,
     /// Connection-local cache of resolved index tree orders (`tree_id -> KeyOrder`), pruned
     /// whenever the storage's `catalog_epoch` advances so dropped trees never accumulate
     /// (`CLAUDE.md §2`).
     local_orders: FxHashMap<u64, KeyOrder>,
     local_orders_epoch: u64,
+    /// Connection-local pool of detached idle [`VersionedCursor`]s keyed by `tree_id`, allowing
+    /// pipelined `Statement`s on the same connection to share ONE hot `Descender` inner-page
+    /// cache and release `SharedTxn` before `Switch::end` (`spare_txn` 100% reuse, bounded RSS).
+    spare_cursors: FxHashMap<u64, Vec<Box<dyn crate::storage::btree::CursorTrait>>>,
+    spare_cursors_epoch: u64,
 }
 
 impl SwitchState {
@@ -768,6 +783,9 @@ pub struct Switch {
     /// `Storage::schema_cookie_gen` captured right before this connection opened a slow-path pager
     /// read transaction (`u64::MAX` = none pending).
     last_pager_cookie_gen: AtomicU64,
+    /// Published timestamp sampled by [`Switch::pager_read_begins`] (`u64::MAX` = none yet),
+    /// stored atomically so `op_transaction` avoids locking `SwitchState` on every write.
+    header_at: AtomicU64,
 }
 
 impl Drop for Switch {
@@ -807,7 +825,14 @@ impl Switch {
             reparse_at: AtomicU64::new(0),
             last_snap_slot: AtomicUsize::new(usize::MAX),
             last_pager_cookie_gen: AtomicU64::new(u64::MAX),
+            header_at: AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// Underlying versioned durable database shared by this connection.
+    #[inline]
+    pub(crate) fn db(&self) -> &Arc<VDatabase> {
+        &self.db
     }
 
     #[inline]
@@ -880,7 +905,7 @@ impl Switch {
 
     /// Clears `owes` when every unsynced commit this connection made is covered by `durable_ts`,
     /// leaving `owes` intact if a newer unsynced commit raced ahead.
-    fn clear_owed_through(&self, durable_ts: Ts) {
+    pub(crate) fn clear_owed_through(&self, durable_ts: Ts) {
         let mut owed = self.owes.load(Ordering::Acquire);
         while owed != 0 && owed <= durable_ts {
             match self
@@ -1032,7 +1057,8 @@ impl Switch {
     /// unseen and its timestamp inside the limit. Kept until the next read begins: an older limit
     /// only refuses more.
     pub fn pager_read_begins(&self) {
-        self.state.lock().header_at = Some(self.db.v.clock.published());
+        self.header_at
+            .store(self.db.v.clock.published(), Ordering::Release);
     }
 
     /// Returns once every commit whose pager part a read of the header may have seen is
@@ -1301,8 +1327,9 @@ impl Switch {
         }
         // Its statements' schema checks are as old as the pager's read they ran in (lane
         // g7s2-19, `AC-NS.2.1`).
-        if let Some(at) = state.header_at {
-            began.schema_seen_by(at);
+        let header_at = self.header_at.load(Ordering::Acquire);
+        if header_at != u64::MAX {
+            began.schema_seen_by(header_at);
         }
         let txn = match state.spare_txn.take() {
             Some(spare) if Arc::strong_count(&spare) == 1 => {
@@ -1404,6 +1431,68 @@ impl Switch {
         };
         cursor.rebind(access)?;
         Ok(true)
+    }
+
+    /// Parks a detached idle [`VersionedCursor`] into this connection's per-tree spare pool so
+    /// pipelined statements share one warm `Descender` and release `SharedTxn` before commit.
+    pub(crate) fn return_spare_cursor(
+        &self,
+        tree: u64,
+        cursor: Box<dyn crate::storage::btree::CursorTrait>,
+    ) {
+        const MAX_SPARE_CURSORS_PER_TREE: usize = 4;
+        let cur_epoch = self.db.v.catalog_epoch();
+        let mut state = self.state.lock();
+        if state.spare_cursors_epoch != cur_epoch {
+            state.spare_cursors.clear();
+            state.spare_cursors_epoch = cur_epoch;
+        }
+        let bucket = state.spare_cursors.entry(tree).or_default();
+        if bucket.len() < MAX_SPARE_CURSORS_PER_TREE {
+            bucket.push(cursor);
+        }
+    }
+
+    /// Pops and rebinds a warm [`VersionedCursor`] from this connection's per-tree spare pool
+    /// under one uncontended `SwitchState` lock.
+    pub(crate) fn take_spare_cursor(
+        &self,
+        root_page: i64,
+        for_write: bool,
+        autocommit: bool,
+    ) -> Result<Option<Box<dyn crate::storage::btree::CursorTrait>>> {
+        let tree = tree_of(root_page)?;
+        let cur_epoch = self.db.v.catalog_epoch();
+        let (mut boxed, access) = {
+            let mut state = self.state.lock();
+            if state.spare_cursors_epoch != cur_epoch {
+                state.spare_cursors.clear();
+                state.spare_cursors_epoch = cur_epoch;
+                return Ok(None);
+            }
+            let Some(boxed) = state.spare_cursors.get_mut(&tree).and_then(Vec::pop) else {
+                return Ok(None);
+            };
+            let access = self.access_for_open(&mut state, for_write, autocommit)?;
+            (boxed, access)
+        };
+        let rebound = if let Some(vc) =
+            (boxed.as_mut() as &mut dyn std::any::Any).downcast_mut::<VersionedCursor>()
+        {
+            if vc.can_reuse_for(&self.db, tree, cur_epoch) {
+                vc.rebind(access)?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if rebound {
+            Ok(Some(boxed))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Executes a single-table autocommit `FULL`-durability `SeekRowid` point lookup directly on
@@ -1793,7 +1882,21 @@ impl Switch {
     /// refused its next write.
     /// Trees the transaction made are dropped if it rolls back; trees it dropped, once it commits.
     pub fn finish(&self, rollback: bool) -> Result<()> {
-        self.end(rollback, None::<fn() -> Result<()>>)
+        let _ = self.finish_with_durability(rollback, false)?;
+        Ok(())
+    }
+
+    /// Ends the connection's transaction, optionally returning `Some(commit_ts)` when `rollback`
+    /// is false, `async_durable` is true, and the committed transaction's redo record is not yet
+    /// covered by `F_FULLFSYNC` (`durable_published < commit_ts`). The MVCC transaction, scratch,
+    /// and descender are always released before returning so async callers can pipeline while the
+    /// built-in group-commit flusher finishes durability.
+    pub(crate) fn finish_with_durability(
+        &self,
+        rollback: bool,
+        async_durable: bool,
+    ) -> Result<Option<Ts>> {
+        self.end(rollback, async_durable, None::<fn() -> Result<()>>)
     }
 
     /// Commits the connection's transaction with `with` (the pager's commit of its header, the
@@ -1803,7 +1906,8 @@ impl Switch {
     /// back, and a failure of `with` rolls the storage's back. With no transaction open here,
     /// `with` alone runs.
     pub fn commit_with(&self, with: impl FnOnce() -> Result<()>) -> Result<()> {
-        self.end(
+        let _ = self.end(
+            false,
             false,
             Some(|| {
                 with()?;
@@ -1811,15 +1915,21 @@ impl Switch {
                 self.committed_with();
                 Ok(())
             }),
-        )
+        )?;
+        Ok(())
     }
 
-    /// [`Switch::finish`] and [`Switch::commit_with`]: `with` runs only on a commit. A commit
-    /// with no `with` (the pager wrote nothing) of a transaction that wrote nothing ends it
-    /// without a timestamp, a redo record or the publish lock (AUDIT 2.4,
-    /// [`Database::end_unwritten`](super::durable::Database::end_unwritten)): what it saw is
+    /// [`Switch::finish`], [`Switch::finish_with_durability`], and [`Switch::commit_with`]: `with`
+    /// runs only on a commit. A commit with no `with` (the pager wrote nothing) of a transaction
+    /// that wrote nothing ends it without a timestamp, a redo record or the publish lock (AUDIT
+    /// 2.4, [`Database::end_unwritten`](super::durable::Database::end_unwritten)): what it saw is
     /// durable before it returns, as a commit is, unless [`Switch::set_durable`] made it not.
-    fn end(&self, rollback: bool, with: Option<impl FnOnce() -> Result<()>>) -> Result<()> {
+    fn end(
+        &self,
+        rollback: bool,
+        async_durable: bool,
+        with: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<Option<Ts>> {
         let mode = self.sync_mode();
         let durable = mode == SyncMode::Full;
         let fast_read_snap = {
@@ -1858,7 +1968,7 @@ impl Switch {
                     self.clear_owed_through(self.db.durable());
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
         let (made, dropped, mut gone, active_tx) = {
             let mut state = self.state.lock();
@@ -1892,6 +2002,7 @@ impl Switch {
             }
         }
         let mut returned_scratch: Option<TxnScratch> = None;
+        let mut pending_durable_ts: Option<Ts> = None;
         let ended = match txn {
             Some(txn) => {
                 if rollback {
@@ -1911,14 +2022,23 @@ impl Switch {
                     };
                     match unwritten {
                         Ok((Some(txn), _)) => {
+                            let use_group_flusher = durable && with.is_none();
+                            let inline_durable = durable && !use_group_flusher;
                             let mut d = self.d.lock();
                             self.db
-                                .commit_with_routed_returning_scratch(txn, &mut d, durable, || {
-                                    with.map_or(Ok(()), |with| with())
-                                })
+                                .commit_opt_with_routed_returning_scratch(
+                                    txn,
+                                    &mut d,
+                                    inline_durable,
+                                    with,
+                                )
                                 .map(|(ts, _, scratch)| {
                                     returned_scratch = scratch;
                                     match mode {
+                                        SyncMode::Full if use_group_flusher => {
+                                            self.owes.fetch_max(ts, Ordering::Release);
+                                            pending_durable_ts = Some(ts);
+                                        }
                                         SyncMode::Full => self.clear_owed_through(ts),
                                         SyncMode::Off => {
                                             self.owes.fetch_max(ts, Ordering::Release);
@@ -1969,7 +2089,23 @@ impl Switch {
         }
         let dropping = self.drop_now(gone);
         ended?;
-        dropping
+        dropping?;
+        if let Some(ts) = pending_durable_ts {
+            if self.db.durable_published() >= ts {
+                self.clear_owed_through(ts);
+                if !async_durable {
+                    self.db.owe_after_durable(&mut self.d.lock());
+                }
+                return Ok(None);
+            }
+            if async_durable {
+                return Ok(Some(ts));
+            }
+            self.db.wait_durable(ts)?;
+            self.clear_owed_through(ts);
+            self.db.owe_after_durable(&mut self.d.lock());
+        }
+        Ok(None)
     }
 }
 
