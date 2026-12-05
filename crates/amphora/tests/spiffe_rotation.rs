@@ -233,6 +233,40 @@ fn s14_7_1_live_rotation_soak_loses_no_verification_and_counts_every_reload() {
     );
 }
 
+/// Concurrent rotators: 8 threads rotating 50 times each take every generation 1..=400 exactly
+/// once, `reloads_total` ends at 400, and the snapshot a reader then sees is the one whose rotation
+/// took generation 400: no lost, doubled or mismatched reload.
+#[test]
+fn concurrent_rotations_each_take_one_generation_with_its_snapshot() {
+    const WRITERS: u64 = 8;
+    const EACH: u64 = 50;
+    let rotator = Arc::new(Rotator::new(u64::MAX));
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let rotator = Arc::clone(&rotator);
+            std::thread::spawn(move || {
+                (0..EACH)
+                    .map(|i| {
+                        let value = writer * EACH + i;
+                        (rotator.rotate(value).unwrap(), value)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut taken: Vec<(u64, u64)> = writers
+        .into_iter()
+        .flat_map(|writer| writer.join().unwrap())
+        .collect();
+    taken.sort_unstable();
+    let generations: Vec<u64> = taken.iter().map(|(generation, _)| *generation).collect();
+    assert_eq!(generations, (1..=WRITERS * EACH).collect::<Vec<_>>());
+    assert_eq!(rotator.reloads_total(), WRITERS * EACH);
+    let mut reader = Rotator::reader(&rotator).unwrap();
+    assert_eq!(reader.generation(), WRITERS * EACH);
+    assert_eq!(**reader.current().unwrap(), taken.last().unwrap().1);
+}
+
 /// S14.7.2: a real certificate the CA minted for `role/gateway`, verified by rustls-webpki, is
 /// refused Raft AppendEntries, Raft votes and chunk writes with `RoleNotAuthorized`; a log node's
 /// certificate is allowed the same Raft operations.
