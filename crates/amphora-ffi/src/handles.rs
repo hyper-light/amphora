@@ -554,9 +554,11 @@ impl<K: HandleKind, T> LocalHandleTable<K, T> {
                 .len()
                 .max(1)
                 .min(max.saturating_sub(self.slots.len()));
+            let capacity = self.slots.len().checked_add(room).ok_or_else(full)?;
+            self.free
+                .try_reserve_exact(capacity.saturating_sub(self.free.len()))
+                .map_err(|_| full())?;
             self.slots.try_reserve_exact(room).map_err(|_| full())?;
-            let free_room = self.slots.capacity().saturating_sub(self.free.len());
-            self.free.try_reserve_exact(free_room).map_err(|_| full())?;
         }
         self.slots.push(Slot::Vacant {
             generation: FIRST_GENERATION,
