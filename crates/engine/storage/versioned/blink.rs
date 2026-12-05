@@ -114,6 +114,91 @@ enum BoundedStep {
     },
 }
 
+/// Where `target` should sit among `n` strictly ascending 8-byte keys bounded by
+/// `[lo_key, hi_key)`, by linear interpolation (Perl, Itai & Avni, "Interpolation search: a
+/// log log N search", CACM 21(7), 1978): exact for densely packed rowids, and only a starting
+/// point for [`guided_search`] otherwise. `None` when the bounds don't bracket `target`.
+#[inline]
+fn interpolate_index(target: u64, lo_key: u64, hi_key: u64, n: usize) -> Option<usize> {
+    let span = hi_key.checked_sub(lo_key).filter(|&span| span > 0)?;
+    let offset = target.checked_sub(lo_key).filter(|&offset| offset < span)?;
+    let count = u64::try_from(n).ok()?;
+    // A hardware 64-bit divide; 128-bit software division only when `offset * n` overflows.
+    let estimate = match offset.checked_mul(count) {
+        Some(product) => product.checked_div(span)?,
+        None => u64::try_from(
+            u128::from(offset)
+                .checked_mul(u128::from(count))?
+                .checked_div(u128::from(span))?,
+        )
+        .ok()?,
+    };
+    let last = n.checked_sub(1)?;
+    Some(usize::try_from(estimate).ok()?.min(last))
+}
+
+/// Searches `n` strictly ascending keys, where `cmp_at(i)` orders the key at `i` against the
+/// target: from `guess` outward by exponential search (Bentley & Yao, "An almost optimal
+/// algorithm for unbounded searching", IPL 5(3), 1976), so a guess `e` slots off costs
+/// `O(log e)` probes, then by bisection inside the bracket it found; by bisection alone without
+/// a guess. Every probe narrows `[lo, hi)`, so the answer is exact whatever the guess.
+/// `Ok(i)`: the key at `i` is the target; `Err(i)`: `i` keys order below it.
+#[inline]
+fn guided_search(
+    n: usize,
+    guess: Option<usize>,
+    mut cmp_at: impl FnMut(usize) -> std::result::Result<Order, ReadRefused>,
+) -> std::result::Result<std::result::Result<usize, usize>, ReadRefused> {
+    let (mut lo, mut hi) = (0usize, n);
+    if let Some(at) = guess.filter(|&at| at < n) {
+        match cmp_at(at)? {
+            Order::Equal => return Ok(Ok(at)),
+            Order::Less => {
+                lo = at.checked_add(1).ok_or(ReadRefused::OutOfFrame)?;
+                let mut step = 1usize;
+                while let Some(probe) = at.checked_add(step).filter(|&probe| probe < hi) {
+                    match cmp_at(probe)? {
+                        Order::Equal => return Ok(Ok(probe)),
+                        Order::Less => lo = probe.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+                        Order::Greater => {
+                            hi = probe;
+                            break;
+                        }
+                    }
+                    step = step.checked_mul(2).ok_or(ReadRefused::OutOfFrame)?;
+                }
+            }
+            Order::Greater => {
+                hi = at;
+                let mut step = 1usize;
+                while let Some(probe) = at.checked_sub(step).filter(|&probe| probe >= lo) {
+                    match cmp_at(probe)? {
+                        Order::Equal => return Ok(Ok(probe)),
+                        Order::Greater => hi = probe,
+                        Order::Less => {
+                            lo = probe.checked_add(1).ok_or(ReadRefused::OutOfFrame)?;
+                            break;
+                        }
+                    }
+                    step = step.checked_mul(2).ok_or(ReadRefused::OutOfFrame)?;
+                }
+            }
+        }
+    }
+    while lo < hi {
+        let mid = hi
+            .checked_sub(lo)
+            .and_then(|width| lo.checked_add(width >> 1))
+            .ok_or(ReadRefused::OutOfFrame)?;
+        match cmp_at(mid)? {
+            Order::Equal => return Ok(Ok(mid)),
+            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+            Order::Greater => hi = mid,
+        }
+    }
+    Ok(Err(lo))
+}
+
 impl FastInnerPage {
     fn empty() -> Self {
         Self {
@@ -127,66 +212,57 @@ impl FastInnerPage {
         }
     }
 
+    /// The child covering `target_be`, with its key bounds, found by [`guided_search`] from an
+    /// interpolated guess between this page's fences (its first and last separators where a
+    /// fence is open).
     #[inline]
-    fn route_with_bounds(&self, target_be: u64, parent_low: Option<u64>) -> BoundedStep {
+    fn route_with_bounds(
+        &self,
+        target_be: u64,
+        parent_low: Option<u64>,
+    ) -> std::result::Result<BoundedStep, ReadRefused> {
         if let Some(high) = self.high {
             if target_be >= high {
-                return BoundedStep::MoveRight(self.right);
+                return Ok(BoundedStep::MoveRight(self.right));
             }
         }
-        let (mut lo, mut hi) = (0usize, self.seps.len());
-        while lo < hi {
-            let Some(mid) = hi.checked_sub(lo).and_then(|d| lo.checked_add(d >> 1)) else {
-                break;
-            };
-            let Some(&(sep, child)) = self.seps.get(mid) else {
-                break;
-            };
-            match sep.cmp(&target_be) {
-                Order::Less => match mid.checked_add(1) {
-                    Some(next) => lo = next,
-                    None => break,
-                },
-                Order::Greater => hi = mid,
-                Order::Equal => {
-                    let next_hi = mid
-                        .checked_add(1)
-                        .and_then(|next| self.seps.get(next))
-                        .map(|&(s, _)| s)
-                        .or(self.high);
-                    return BoundedStep::Child {
-                        child,
-                        level: self.level,
-                        low_be: Some(sep),
-                        high_be: next_hi,
-                    };
-                }
-            }
-        }
-        match lo.checked_sub(1) {
-            Some(prev) => {
-                let (low_be, child) = self
-                    .seps
-                    .get(prev)
-                    .map_or((parent_low, self.first), |&(s, c)| (Some(s), c));
-                let next_hi = self.seps.get(lo).map(|&(s, _)| s).or(self.high);
-                BoundedStep::Child {
+        let n = self.seps.len();
+        let lo_key = parent_low.or_else(|| self.seps.first().map(|&(sep, _)| sep));
+        let hi_key = self
+            .high
+            .or_else(|| self.seps.last().and_then(|&(sep, _)| sep.checked_add(1)));
+        let guess = lo_key
+            .zip(hi_key)
+            .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, n));
+        let found = guided_search(n, guess, |i| {
+            self.seps
+                .get(i)
+                .map(|&(sep, _)| sep.cmp(&target_be))
+                .ok_or(ReadRefused::OutOfFrame)
+        })?;
+        let (child, low_be, next) = match found {
+            Ok(at) => {
+                let &(sep, child) = self.seps.get(at).ok_or(ReadRefused::OutOfFrame)?;
+                (
                     child,
-                    level: self.level,
-                    low_be,
-                    high_be: next_hi,
-                }
+                    Some(sep),
+                    at.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+                )
             }
-            None => {
-                let next_hi = self.seps.first().map(|&(s, _)| s).or(self.high);
-                BoundedStep::Child {
-                    child: self.first,
-                    level: self.level,
-                    low_be: parent_low,
-                    high_be: next_hi,
+            Err(below) => match below.checked_sub(1) {
+                Some(prev) => {
+                    let &(sep, child) = self.seps.get(prev).ok_or(ReadRefused::OutOfFrame)?;
+                    (child, Some(sep), below)
                 }
-            }
-        }
+                None => (self.first, parent_low, 0),
+            },
+        };
+        Ok(BoundedStep::Child {
+            child,
+            level: self.level,
+            low_be,
+            high_be: self.seps.get(next).map(|&(sep, _)| sep).or(self.high),
+        })
     }
 }
 
@@ -215,6 +291,14 @@ impl CachedLeaf {
             len: self.path_len,
         }
     }
+}
+
+/// A leaf's key bounds as its parent's separators gave them on the way down: every key in the
+/// leaf is at least `low` and below `high` (`None`: open, a tree's leftmost or rightmost leaves).
+#[derive(Clone, Copy, Default)]
+struct Fences {
+    low: Option<u64>,
+    high: Option<u64>,
 }
 
 /// Per-descender flat inner-page routing cache validated lazily per page by frame version so a
@@ -937,7 +1021,13 @@ fn optimistic_leaf_lookup_bytes(
     val_buf: &mut [u8; page::MAX_CELL],
 ) -> std::result::Result<LeafProbe, ReadRefused> {
     if let Ok(arr) = <[u8; 8]>::try_from(key) {
-        return optimistic_leaf_lookup_bytes_u64(snap, u64::from_be_bytes(arr), key_buf, val_buf);
+        return optimistic_leaf_lookup_bytes_u64(
+            snap,
+            u64::from_be_bytes(arr),
+            Fences::default(),
+            key_buf,
+            val_buf,
+        );
     }
     let hdr = snap_header_unvalidated(snap)?;
     if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
@@ -987,12 +1077,14 @@ fn optimistic_leaf_lookup_bytes(
 }
 
 /// Specialized 8-byte big-endian rowid optimistic leaf lookup with zero intermediate seqlock
-/// fences (`Pool::try_read_optimistic` validates once at completion) and zero `Option` branching
-/// inside the binary search loop.
+/// fences (`Pool::try_read_optimistic` validates once at completion): a [`guided_search`] from
+/// the position interpolated between the leaf's [`Fences`] as the descent found them (its high
+/// key where the descent's is open), so the first probe need not wait for the high key's read.
 #[inline]
 fn optimistic_leaf_lookup_bytes_u64(
     snap: &ReadSnapshot<'_>,
     target_be: u64,
+    fences: Fences,
     key_buf: &mut [u8; page::MAX_CELL],
     val_buf: &mut [u8; page::MAX_CELL],
 ) -> std::result::Result<LeafProbe, ReadRefused> {
@@ -1000,12 +1092,19 @@ fn optimistic_leaf_lookup_bytes_u64(
     if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
     }
+    let routed_guess = fences
+        .low
+        .zip(fences.high)
+        .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, hdr.count));
+    let mut high_fence = None;
     if hdr.high_off != 0 {
         let ch = snap.read_u16(hdr.high_off)?;
         let klen = usize::from(ch & KEY_LEN_MASK);
         let start = hdr.high_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
         let ord = if klen == 8 {
-            snap.read_u64_be(start)?.cmp(&target_be)
+            let high = snap.read_u64_be(start)?;
+            high_fence = Some(high);
+            high.cmp(&target_be)
         } else {
             let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
             if klen > page::MAX_CELL || end > page::PAGE_SIZE {
@@ -1019,62 +1118,93 @@ fn optimistic_leaf_lookup_bytes_u64(
             return Ok(LeafProbe::MoveRight(hdr.right));
         }
     }
-    let (mut lo, mut hi) = (0usize, hdr.count);
-    while lo < hi {
-        let mid = hi
-            .checked_sub(lo)
-            .and_then(|d| lo.checked_add(d >> 1))
-            .ok_or(ReadRefused::OutOfFrame)?;
-        let cell_off = snap_slot_offset(snap, mid)?;
+    let guess = routed_guess.or_else(|| {
+        fences
+            .low
+            .zip(high_fence)
+            .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, hdr.count))
+    });
+    let mut hit = None;
+    let found = guided_search(hdr.count, guess, |i| {
+        let cell_off = snap_slot_offset(snap, i)?;
         let ch = snap.read_u16(cell_off)?;
         let klen = usize::from(ch & KEY_LEN_MASK);
         let start = cell_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
-        let (ord, key_end) = if klen == 8 {
-            let end = start.checked_add(8).ok_or(ReadRefused::OutOfFrame)?;
-            if end > page::PAGE_SIZE {
-                return Err(ReadRefused::Changed);
-            }
-            (snap.read_u64_be(start)?.cmp(&target_be), end)
+        let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
+        if klen > page::MAX_CELL || end > page::PAGE_SIZE {
+            return Err(ReadRefused::Changed);
+        }
+        let ord = if klen == 8 {
+            snap.read_u64_be(start)?.cmp(&target_be)
         } else {
-            let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
-            if klen > page::MAX_CELL || end > page::PAGE_SIZE {
-                return Err(ReadRefused::Changed);
-            }
             snap.read_bytes(start..end, key_buf)?;
             let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
-            (cell_key.cmp(&target_be.to_be_bytes()), end)
+            cell_key.cmp(&target_be.to_be_bytes())
         };
-        match ord {
-            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
-            Order::Greater => hi = mid,
-            Order::Equal => {
-                let flags = page::Flags {
-                    versioned: ch & VERSIONED_BIT != 0,
-                    removed: ch & REMOVED_BIT != 0,
-                };
-                if flags.removed {
-                    return Ok(LeafProbe::Cell { flags, val_len: 0 });
-                }
-                let vlen = usize::from(snap.read_u16(key_end)?);
-                if vlen > page::MAX_CELL {
-                    return Err(ReadRefused::Changed);
-                }
-                let vstart = key_end.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
-                let vend = vstart.checked_add(vlen).ok_or(ReadRefused::OutOfFrame)?;
-                if vend > page::PAGE_SIZE {
-                    return Err(ReadRefused::Changed);
-                }
-                if vlen > 0 {
-                    snap.read_bytes(vstart..vend, val_buf)?;
-                }
-                return Ok(LeafProbe::Cell {
-                    flags,
-                    val_len: vlen,
-                });
+        if ord == Order::Equal {
+            hit = Some((ch, end));
+        }
+        Ok(ord)
+    })?;
+    if found.is_err() {
+        return Ok(LeafProbe::Absent);
+    }
+    let (ch, key_end) = hit.ok_or(ReadRefused::Changed)?;
+    let flags = page::Flags {
+        versioned: ch & VERSIONED_BIT != 0,
+        removed: ch & REMOVED_BIT != 0,
+    };
+    if flags.removed {
+        return Ok(LeafProbe::Cell { flags, val_len: 0 });
+    }
+    let vlen = usize::from(snap.read_u16(key_end)?);
+    if vlen > page::MAX_CELL {
+        return Err(ReadRefused::Changed);
+    }
+    let vstart = key_end.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+    let vend = vstart.checked_add(vlen).ok_or(ReadRefused::OutOfFrame)?;
+    if vend > page::PAGE_SIZE {
+        return Err(ReadRefused::Changed);
+    }
+    snap_copy_value(snap, vstart, vlen, val_buf)?;
+    Ok(LeafProbe::Cell {
+        flags,
+        val_len: vlen,
+    })
+}
+
+/// Copies the `len` value bytes at `start` into `out` a word at a time, reading on past the
+/// value's end while the page and `out` have room (`out` past `len` is scratch), so a short value
+/// costs whole-word loads and stores instead of variable-length copies.
+#[inline]
+fn snap_copy_value(
+    snap: &ReadSnapshot<'_>,
+    start: usize,
+    len: usize,
+    out: &mut [u8; page::MAX_CELL],
+) -> std::result::Result<(), ReadRefused> {
+    const WORD: usize = std::mem::size_of::<u64>();
+    let mut done = 0usize;
+    while done < len {
+        let at = start.checked_add(done).ok_or(ReadRefused::OutOfFrame)?;
+        let next = done.checked_add(WORD).ok_or(ReadRefused::OutOfFrame)?;
+        let in_page = at
+            .checked_add(WORD)
+            .is_some_and(|word_end| word_end <= page::PAGE_SIZE);
+        match out.get_mut(done..next) {
+            Some(dst) if in_page => {
+                dst.copy_from_slice(&snap.read_u64_le(at)?.to_le_bytes());
+                done = next;
+            }
+            _ => {
+                let end = start.checked_add(len).ok_or(ReadRefused::OutOfFrame)?;
+                let dst = out.get_mut(done..len).ok_or(ReadRefused::OutOfFrame)?;
+                snap.read_bytes(at..end, dst)?;
+                return Ok(());
             }
         }
     }
-    Ok(LeafProbe::Absent)
+    Ok(())
 }
 
 fn corrupt_page(what: &str) -> LimboError {
@@ -1759,20 +1889,21 @@ impl Tree {
         pool: &Pool,
         d: &mut Descender,
         target_be: u64,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, Fences)>> {
         self.descend_fast_u64(pool, d, target_be)
-            .map(|opt| opt.map(|(leaf, _)| leaf))
+            .map(|opt| opt.map(|(leaf, _, fences)| (leaf, fences)))
     }
 
     /// Same as [`Tree::descend_leaf_u64`], also returning the recorded inner descent [`Path`] for
-    /// writers (reusing the cached leaf + path on hit with zero inner-page routing).
+    /// writers (reusing the cached leaf + path on hit with zero inner-page routing), and the
+    /// leaf's [`Fences`] from its parent's separators.
     #[inline]
     fn descend_fast_u64(
         &self,
         pool: &Pool,
         d: &mut Descender,
         target_be: u64,
-    ) -> Result<Option<(u64, Path)>> {
+    ) -> Result<Option<(u64, Path, Fences)>> {
         let root = self.root();
         // Fast leaf-bounds check BEFORE touching `self.inner_epoch`: under B-link monotonicity
         // (no leaf merges, keys only split right), a cached leaf covering `[low_be, high_be)`
@@ -1782,7 +1913,11 @@ impl Tree {
             if cache.tree_uid == self.uid && cache.root_page == root {
                 if let Some(cached) = cache.last_leaf {
                     if cached.contains_bounds(target_be) {
-                        return Ok(Some((cached.leaf_page, cached.path())));
+                        let fences = Fences {
+                            low: cached.low_be,
+                            high: cached.high_be,
+                        };
+                        return Ok(Some((cached.leaf_page, cached.path(), fences)));
                     }
                 }
             }
@@ -1807,7 +1942,7 @@ impl Tree {
                     }
                     entry.route_with_bounds(target_be, cur_low)
                 } else {
-                    if !cache.pages.contains_key(&page) && cache.pages.len() >= COPIES {
+                    if cache.pages.len() >= COPIES && !cache.pages.contains_key(&page) {
                         cache.pages.clear();
                     }
                     let entry = cache.pages.entry(page).or_insert_with(FastInnerPage::empty);
@@ -1816,7 +1951,8 @@ impl Tree {
                         return Ok(None);
                     }
                     entry.route_with_bounds(target_be, cur_low)
-                };
+                }
+                .map_err(|_| corrupt_page("inner route past its separators"))?;
                 match step {
                     BoundedStep::MoveRight(next) => {
                         page = step_right(pool, &mut moves, page, next)?;
@@ -1840,7 +1976,11 @@ impl Tree {
                     path_pages: path.pages,
                     path_len: path.len,
                 });
-                return Ok(Some((child, path)));
+                let fences = Fences {
+                    low: next_low,
+                    high: next_high,
+                };
+                return Ok(Some((child, path, fences)));
             }
             page = child;
             cur_low = next_low;
@@ -1856,8 +1996,10 @@ impl Tree {
         let byte_order = self.is_byte_order();
         if byte_order {
             if let Ok(arr) = <[u8; 8]>::try_from(key) {
-                if let Some(hit) = self.descend_fast_u64(pool, d, u64::from_be_bytes(arr))? {
-                    return Ok(hit);
+                if let Some((leaf, path, _)) =
+                    self.descend_fast_u64(pool, d, u64::from_be_bytes(arr))?
+                {
+                    return Ok((leaf, path));
                 }
             }
         }
@@ -1911,7 +2053,7 @@ impl Tree {
         let leaf = if self.is_byte_order() {
             if let Ok(arr) = <[u8; 8]>::try_from(key) {
                 match self.descend_leaf_u64(pool, d, u64::from_be_bytes(arr))? {
-                    Some(leaf) => leaf,
+                    Some((leaf, _)) => leaf,
                     None => self.descend(pool, d, key)?.0,
                 }
             } else {
@@ -1997,12 +2139,12 @@ impl Tree {
         } else {
             None
         };
-        let mut leaf = match target_u64 {
+        let (mut leaf, mut fences) = match target_u64 {
             Some(be) => match self.descend_leaf_u64(pool, d, be)? {
-                Some(leaf) => leaf,
-                None => self.descend(pool, d, key)?.0,
+                Some(found) => found,
+                None => (self.descend(pool, d, key)?.0, Fences::default()),
             },
-            None => self.descend(pool, d, key)?.0,
+            None => (self.descend(pool, d, key)?.0, Fences::default()),
         };
         let cmp = self.compare();
         let mut moves = 0u64;
@@ -2011,7 +2153,7 @@ impl Tree {
             loop {
                 let probed = match target_u64 {
                     Some(be) => pool.try_read_optimistic(leaf, |snap| {
-                        optimistic_leaf_lookup_bytes_u64(snap, be, key_buf, val_buf)
+                        optimistic_leaf_lookup_bytes_u64(snap, be, fences, key_buf, val_buf)
                     })?,
                     None if byte_order => pool.try_read_optimistic(leaf, |snap| {
                         optimistic_leaf_lookup_bytes(snap, key, key_buf, val_buf)
@@ -2024,6 +2166,7 @@ impl Tree {
                     match probe {
                         LeafProbe::MoveRight(next) => {
                             leaf = step_right(pool, &mut moves, leaf, next)?;
+                            fences = Fences::default();
                             continue;
                         }
                         LeafProbe::Absent => {
@@ -2055,6 +2198,7 @@ impl Tree {
                 let r = pool.read(leaf)?;
                 if page::beyond(&r, key, cmp)? {
                     leaf = step_right(pool, &mut moves, leaf, page::right(&r)?)?;
+                    fences = Fences::default();
                     continue;
                 }
                 let cell = match page::search(&r, key, cmp)? {
@@ -3583,6 +3727,99 @@ mod tests {
 
     fn key(n: u64) -> Vec<u8> {
         n.to_be_bytes().to_vec()
+    }
+
+    /// The ascending keys of each shape a rowid table holds: dense, sparse, skewed, a lone key,
+    /// none, the extremes of `i64` (as `rowid_key` orders them), and duplicates-free gaps.
+    fn search_shapes() -> Vec<(&'static str, Vec<u64>)> {
+        let rowid = |r: i64| u64::from_be_bytes(super::super::cursor::rowid_key(r));
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut sparse: Vec<u64> = (0..300)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            })
+            .collect();
+        sparse.sort_unstable();
+        sparse.dedup();
+        vec![
+            ("empty", Vec::new()),
+            ("one", vec![rowid(7)]),
+            ("dense", (1..=120).map(rowid).collect()),
+            (
+                "dense_with_holes",
+                (1..=200).filter(|r| r % 7 != 0).map(rowid).collect(),
+            ),
+            ("skewed", (0..60).map(|e| rowid(1i64 << e)).collect()),
+            ("negative", (-150..-30).map(rowid).collect()),
+            (
+                "extremes",
+                vec![
+                    rowid(i64::MIN),
+                    rowid(-1),
+                    rowid(0),
+                    rowid(1),
+                    rowid(i64::MAX),
+                ],
+            ),
+            ("sparse_u64", sparse),
+        ]
+    }
+
+    /// Do: search every key, every gap between keys, below the least and above the greatest,
+    /// from no guess and from every slot as the guess. Expect: `guided_search` answers exactly as
+    /// `slice::binary_search` (`AC-NS.2.1`), within `2 * (log2(n) + 1) + 1` probes.
+    #[test]
+    fn guided_search_matches_binary_search_from_any_guess() {
+        for (shape, keys) in search_shapes() {
+            let mut targets: Vec<u64> = Vec::new();
+            for &k in &keys {
+                targets.extend([k.wrapping_sub(1), k, k.wrapping_add(1)]);
+            }
+            targets.extend([0, u64::MAX]);
+            let n = keys.len();
+            let bound = 2 * (usize::BITS - n.leading_zeros()) as usize + 1;
+            let guesses: Vec<Option<usize>> =
+                std::iter::once(None).chain((0..=n).map(Some)).collect();
+            for &target in &targets {
+                let want = keys.binary_search(&target);
+                for &guess in &guesses {
+                    let mut probes = 0usize;
+                    let got = guided_search(n, guess, |i| {
+                        probes += 1;
+                        Ok(keys[i].cmp(&target))
+                    })
+                    .unwrap();
+                    assert_eq!(got, want, "{shape}: target {target:#x} guess {guess:?}");
+                    assert!(
+                        probes <= bound.max(1),
+                        "{shape}: {probes} probes > {bound} for target {target:#x} guess {guess:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Do: interpolate each key of a dense run of rowids between the run's fences. Expect: the
+    /// key's own slot (one probe on densely packed keys); `None` outside `[lo, hi)` or for an
+    /// empty or inverted span; an in-range slot for skewed keys.
+    #[test]
+    fn interpolation_lands_on_dense_keys_and_refuses_outside_fences() {
+        let rowid = |r: i64| u64::from_be_bytes(super::super::cursor::rowid_key(r));
+        let keys: Vec<u64> = (500..560).map(rowid).collect();
+        let (lo, hi) = (rowid(500), rowid(560));
+        for (slot, &k) in keys.iter().enumerate() {
+            assert_eq!(interpolate_index(k, lo, hi, keys.len()), Some(slot));
+        }
+        assert_eq!(interpolate_index(rowid(499), lo, hi, keys.len()), None);
+        assert_eq!(interpolate_index(hi, lo, hi, keys.len()), None);
+        assert_eq!(interpolate_index(lo, lo, lo, keys.len()), None);
+        assert_eq!(interpolate_index(lo, hi, lo, keys.len()), None);
+        assert_eq!(interpolate_index(lo, lo, hi, 0), None);
+        let wide = interpolate_index(u64::MAX - 1, 0, u64::MAX, 4096);
+        assert!(wide.is_some_and(|slot| slot < 4096), "{wide:?}");
     }
 
     /// Do: put, replace and remove 20,000 random keys with values of random sizes in one tree.
