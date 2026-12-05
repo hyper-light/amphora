@@ -7,10 +7,11 @@
 //! Nothing here runs in an unreplicated node: it is types and pure functions until a replicated
 //! node builds an endpoint from them, so `--role all` makes no socket, thread or transport state.
 
+use super::network::{Accepted, CertificateDer, Credentials, Dialed, Dialer, Listener};
 use crate::database::replicated::MESSAGE_BYTES;
 use crate::replication::{COMMAND_BYTES, image_envelope};
 use hyper_transport::congestion::{BbrConfig, Congestion};
-use hyper_transport::tls::Tls;
+use hyper_transport::tls::{ALPN as TRANSPORT_ALPN, Tls};
 use hyper_transport::{
     Authenticated, Classes, Config, Directory, Endpoint, Event, Limits, PeerId, REPLY_ACK_DELAY,
     Refusal,
@@ -18,17 +19,20 @@ use hyper_transport::{
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// A class of message between nodes, most urgent first: hyper-transport serves a lower class
-/// before a higher one and keeps a credit reserve for the classes above each.
+/// A class of message between nodes, most urgent first (DISTRIBUTED.md item 14.5, P0 to P3):
+/// hyper-transport serves a lower class before a higher one and keeps a credit reserve for the
+/// classes above each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class {
-    /// P0: liveness heartbeats.
+    /// P0, control and liveness: heartbeats and votes. Rank 0, which hyper-transport's
+    /// `LoadShedder` never sheds, so an election is neither queued behind the classes below nor
+    /// refused while a node sheds load.
     Control,
-    /// P1: consensus, votes and appends; a commit rides its append.
-    ConsensusOltp,
-    /// P2: a client's request and its result.
+    /// P1, interactive OLTP: a client's request and its result.
     Query,
-    /// P3: snapshots and repair.
+    /// P2, the replication stream: appends; a commit rides its append.
+    Replication,
+    /// P3, bulk: snapshots and repair.
     Bulk,
 }
 
@@ -44,7 +48,9 @@ pub enum Kind {
     Repair,
 }
 
-/// A sender's role, as the receiving node's directory names its certificate.
+/// A sender's role, as the receiving node's directory names its certificate: the two item 14.5's
+/// transport tells apart. The other roles of DISTRIBUTED.md's topology (`--role resolver`, `log`,
+/// `cache`, `chunk`) join as the items that build them add the kinds they send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     /// A voting member of a group: every kind.
@@ -61,18 +67,23 @@ pub struct Amphora;
 /// (hyper-liveness `MAX_BYTES`). What is larger travels as a body.
 pub const HEAD_MAX: usize = hyper_liveness::MAX_BYTES;
 
+/// Format (hyper-raft `wire.rs`): a vote's record, the longest a vote or its answer is: a message
+/// record's fixed bytes, its incarnation and end, and the one context a vote carries, the
+/// leadership transfer's (`proto::CAMPAIGN_TRANSFER`). A vote carries no entry and no image.
+const VOTE_BYTES: usize = hyper_raft::wire::MESSAGE_RECORD_FIXED_BYTES
+    .saturating_add(hyper_raft::wire::MESSAGE_TOLD_BYTES)
+    .saturating_add(hyper_raft::proto::CAMPAIGN_TRANSFER.len());
+
+const fn larger(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
 /// The largest body of a class, from what that class carries.
 const fn body_max(class: Class) -> usize {
     match class {
-        Class::Control => hyper_liveness::MAX_BYTES,
-        Class::ConsensusOltp => MESSAGE_BYTES,
-        Class::Query => {
-            if amphora_api::REQUEST_MAX > amphora_api::RESULT_MAX {
-                amphora_api::REQUEST_MAX
-            } else {
-                amphora_api::RESULT_MAX
-            }
-        }
+        Class::Control => larger(hyper_liveness::MAX_BYTES, VOTE_BYTES),
+        Class::Query => larger(amphora_api::REQUEST_MAX, amphora_api::RESULT_MAX),
+        Class::Replication => MESSAGE_BYTES,
         // A snapshot or a repair moves as pieces of one command's pages each, in an image's
         // envelope (replication.rs `image_envelope`: what an image's encoding adds to its pages).
         Class::Bulk => COMMAND_BYTES.saturating_add(image_envelope(COMMAND_BYTES)),
@@ -88,17 +99,17 @@ impl Classes for Amphora {
     fn rank(class: Class) -> u8 {
         match class {
             Class::Control => 0,
-            Class::ConsensusOltp => 1,
-            Class::Query => 2,
+            Class::Query => 1,
+            Class::Replication => 2,
             Class::Bulk => 3,
         }
     }
 
     fn class_of(kind: Kind, role: Role) -> Option<Class> {
         match (kind, role) {
-            (Kind::Heartbeat, Role::Member) => Some(Class::Control),
-            (Kind::Vote | Kind::Append, Role::Member) => Some(Class::ConsensusOltp),
+            (Kind::Heartbeat | Kind::Vote, Role::Member) => Some(Class::Control),
             (Kind::Query, Role::Member | Role::Gateway) => Some(Class::Query),
+            (Kind::Append, Role::Member) => Some(Class::Replication),
             (Kind::Snapshot | Kind::Repair, Role::Member) => Some(Class::Bulk),
             (
                 Kind::Heartbeat | Kind::Vote | Kind::Append | Kind::Snapshot | Kind::Repair,
@@ -178,7 +189,9 @@ pub enum DirectoryError {
 }
 
 /// The nodes this node knows, each by its certificate: the role a sender has is the one named
-/// here. Its size is its membership's; nothing is added after it is made.
+/// here, on either path ([`Path`]). Its size is its membership's: a member is added or its
+/// certificate rotated by [`Members::upsert`] and revoked by [`Members::remove`], which hold for
+/// every connection identified after (a connection's peer is named once, at its handshake).
 #[derive(Debug)]
 pub struct Members {
     by_certificate: BTreeMap<Vec<u8>, (PeerId, Role)>,
@@ -188,30 +201,107 @@ pub struct Members {
 impl Members {
     /// The directory of `members`; two members with one certificate or one peer id are refused.
     pub fn new(members: impl IntoIterator<Item = Member>) -> Result<Self, DirectoryError> {
-        let mut by_certificate = BTreeMap::new();
-        let mut names = BTreeMap::new();
+        let mut directory = Self {
+            by_certificate: BTreeMap::new(),
+            names: BTreeMap::new(),
+        };
         for member in members {
-            if names.insert(member.peer, member.name).is_some() {
+            if directory.names.contains_key(&member.peer) {
                 return Err(DirectoryError::DuplicatePeer(member.peer));
             }
-            if by_certificate
-                .insert(member.certificate, (member.peer, member.role))
-                .is_some()
-            {
-                return Err(DirectoryError::DuplicateCertificate);
-            }
+            directory.upsert(member)?;
         }
-        Ok(Self {
-            by_certificate,
-            names,
+        Ok(directory)
+    }
+
+    /// Adds `member`, or replaces the member of its peer id, whose old certificate then names no
+    /// one: a rotation. A certificate another peer holds is refused, the directory unchanged.
+    pub fn upsert(&mut self, member: Member) -> Result<(), DirectoryError> {
+        if self
+            .by_certificate
+            .get(&member.certificate)
+            .is_some_and(|(peer, _)| *peer != member.peer)
+        {
+            return Err(DirectoryError::DuplicateCertificate);
+        }
+        if self.names.contains_key(&member.peer) {
+            self.remove(member.peer);
+        }
+        self.by_certificate
+            .insert(member.certificate, (member.peer, member.role));
+        self.names.insert(member.peer, member.name);
+        Ok(())
+    }
+
+    /// Revokes the member of `peer`: its certificate names no one after. Whether it was a member.
+    pub fn remove(&mut self, peer: PeerId) -> bool {
+        self.by_certificate.retain(|_, (held, _)| *held != peer);
+        self.names.remove(&peer).is_some()
+    }
+
+    /// The peer a TCP fallback connection this node accepted is from, and its role, by the rule
+    /// QUIC's connections are admitted by ([`Members::admit`]); TLS verified its certificate under
+    /// the roots, and the directory decides who holds it.
+    pub fn accepted(&mut self, accepted: &Accepted) -> Result<(PeerId, Role), AuthRefusal> {
+        self.admit(&Authenticated {
+            certificate: leaf(accepted.conn.peer_certificates()),
+            protocol: accepted.conn.alpn_protocol().unwrap_or_default(),
+            dialed: None,
         })
     }
+
+    /// The role of the peer a TCP fallback connection this node dialed reached: the directory must
+    /// name its certificate as `peer`, the one dialed ([`Members::admit`]).
+    pub fn dialed(&mut self, dialed: &Dialed, peer: PeerId) -> Result<Role, AuthRefusal> {
+        self.admit(&Authenticated {
+            certificate: leaf(dialed.conn.peer_certificates()),
+            protocol: dialed.conn.alpn_protocol().unwrap_or_default(),
+            dialed: Some(peer),
+        })
+        .map(|(_, role)| role)
+    }
+
+    /// A connection's peer and role as hyper-transport admits a QUIC connection (its
+    /// `endpoint.rs`: [`Directory::identify`], then a dialed connection only as the peer dialed),
+    /// or [`AuthRefusal::UnknownPeer`]: one rule for both paths.
+    fn admit(&mut self, authenticated: &Authenticated<'_>) -> Result<(PeerId, Role), AuthRefusal> {
+        self.identify(authenticated)
+            .filter(|(peer, _)| authenticated.dialed.is_none_or(|dialed| dialed == *peer))
+            .ok_or(AuthRefusal::UnknownPeer)
+    }
+}
+
+/// A TLS peer's end-entity certificate: the first of its chain (RFC 8446 §4.4.2).
+fn leaf<'a>(chain: Option<&'a [CertificateDer<'static>]>) -> Option<&'a [u8]> {
+    chain.and_then(<[_]>::first).map(|leaf| leaf.as_ref())
+}
+
+/// The class `role` sends `kind` in, on either path, or the role refusal: the table QUIC's
+/// receiver applies ([`Amphora::class_of`]), for a message the TCP fallback carries.
+pub fn authorize(kind: Kind, role: Role) -> Result<Class, AuthRefusal> {
+    Amphora::class_of(kind, role).ok_or(AuthRefusal::RoleNotAuthorized)
+}
+
+/// The TCP fallback's listening side ([`Path::Tcp`]): mutual TLS on the transport's own protocol
+/// name (hyper-transport's `tls::ALPN`), the one [`Members`] names QUIC's peers under.
+pub fn tcp_listener(credentials: &Credentials) -> Result<Listener, amphora_api::Refusal> {
+    credentials.listener(TRANSPORT_ALPN)
+}
+
+/// The TCP fallback's dialing side ([`tcp_listener`]).
+pub fn tcp_dialer(credentials: &Credentials) -> Result<Dialer, amphora_api::Refusal> {
+    credentials.dialer(TRANSPORT_ALPN)
 }
 
 impl Directory for Members {
     type Role = Role;
 
+    /// The member holding the certificate, for a connection on the transport's protocol alone: a
+    /// peer that agreed another protocol with this node's TLS names no member here.
     fn identify(&mut self, authenticated: &Authenticated<'_>) -> Option<(PeerId, Role)> {
+        if authenticated.protocol != TRANSPORT_ALPN {
+            return None;
+        }
         self.by_certificate.get(authenticated.certificate?).copied()
     }
 
@@ -249,13 +339,16 @@ pub fn congestion() -> Congestion {
 
 /// The configuration of a node's endpoint: `tls` (hyper-transport's endpoint holds early data off
 /// on both sides of it, `max_early_data_size` 0, so a resumed session never replays a request),
-/// the node's `role`, `limits` with the idle timeout [`IDLE_TIMEOUT`], and [`congestion`].
+/// the node's `role`, `limits` with the idle timeout [`IDLE_TIMEOUT`] and the head bound
+/// [`HEAD_MAX`] (a longer head is refused, `Refusal::FrameBound`; what is longer travels as a
+/// body), and [`congestion`].
 pub fn config(tls: Tls, role: Role, limits: Limits) -> Config<Role> {
     Config {
         tls,
         role,
         limits: Limits {
             idle_timeout: IDLE_TIMEOUT,
+            max_head: u32::try_from(HEAD_MAX).unwrap_or(u32::MAX),
             ..limits
         },
         congestion: congestion(),
@@ -314,7 +407,9 @@ mod tests {
         assert_eq!(Amphora::kind_of(7), None);
     }
 
-    /// S14.5.4: a gateway sends queries alone, at P2; a member sends every kind in its class.
+    /// S14.5.4 and DISTRIBUTED.md item 14.5's classes: a gateway sends queries alone, at P1; a
+    /// member's heartbeats and votes are P0, its queries P1, its appends P2, its snapshots and
+    /// repairs P3.
     #[test]
     fn s14_5_4_the_class_table() {
         let gateway: Vec<_> = KINDS
@@ -333,8 +428,8 @@ mod tests {
             member,
             vec![
                 Some(Class::Control),
-                Some(Class::ConsensusOltp),
-                Some(Class::ConsensusOltp),
+                Some(Class::Control),
+                Some(Class::Replication),
                 Some(Class::Query),
                 Some(Class::Bulk),
                 Some(Class::Bulk),
@@ -342,8 +437,8 @@ mod tests {
         );
         let ranks: Vec<_> = [
             Class::Control,
-            Class::ConsensusOltp,
             Class::Query,
+            Class::Replication,
             Class::Bulk,
         ]
         .map(Amphora::rank)
@@ -351,12 +446,16 @@ mod tests {
         assert_eq!(ranks, vec![0, 1, 2, 3]);
     }
 
-    /// Each class's frame bound holds the largest message it carries.
+    /// Each class's frame bound holds the largest message it carries, and the control class's no
+    /// more than a vote or a heartbeat: a P0 frame fits QUIC's smallest datagram, 1,200 bytes
+    /// (RFC 9000 §14), so an append's 32 MiB is never P0.
     #[test]
     fn s14_5_4_frame_bounds_hold_each_class_message() {
         let bound = |class| usize::try_from(Amphora::frame_bound(class)).unwrap();
         assert!(bound(Class::Control) >= hyper_liveness::MAX_BYTES);
-        assert!(bound(Class::ConsensusOltp) >= MESSAGE_BYTES);
+        assert!(bound(Class::Control) >= VOTE_BYTES);
+        assert!(bound(Class::Control) < 1_200, "{}", bound(Class::Control));
+        assert!(bound(Class::Replication) >= MESSAGE_BYTES);
         assert!(bound(Class::Query) >= amphora_api::REQUEST_MAX);
         assert!(bound(Class::Query) >= amphora_api::RESULT_MAX);
         assert!(bound(Class::Bulk) >= COMMAND_BYTES);
@@ -398,6 +497,79 @@ mod tests {
         assert_eq!(
             Members::new([member(b"a", 1), member(b"a", 2)]).err(),
             Some(DirectoryError::DuplicateCertificate)
+        );
+    }
+
+    fn member(certificate: &[u8], peer: PeerId, role: Role) -> Member {
+        Member {
+            certificate: certificate.to_vec(),
+            peer,
+            role,
+            name: format!("node-{peer}"),
+        }
+    }
+
+    fn on<'a>(protocol: &'a [u8], certificate: &'a [u8]) -> Authenticated<'a> {
+        Authenticated {
+            certificate: Some(certificate),
+            protocol,
+            dialed: None,
+        }
+    }
+
+    /// S14.5.4: a member's certificate names it on the transport's protocol alone; on another
+    /// protocol, or with a certificate no member holds, it names no one.
+    #[test]
+    fn s14_5_4_a_certificate_names_a_member_on_the_transports_protocol_alone() {
+        let mut members = Members::new([member(b"a", 1, Role::Member)]).unwrap();
+        assert_eq!(
+            members.identify(&on(TRANSPORT_ALPN, b"a")),
+            Some((1, Role::Member))
+        );
+        assert_eq!(members.identify(&on(b"amphora-owner", b"a")), None);
+        assert_eq!(members.identify(&on(TRANSPORT_ALPN, b"z")), None);
+    }
+
+    /// A rotation replaces a member's certificate, the old one naming no one after; a revocation
+    /// leaves its certificate naming no one; a certificate another peer holds is refused, the
+    /// directory unchanged.
+    #[test]
+    fn a_member_is_rotated_and_revoked() {
+        let mut members = Members::new([
+            member(b"a", 1, Role::Member),
+            member(b"b", 2, Role::Gateway),
+        ])
+        .unwrap();
+        members.upsert(member(b"a2", 1, Role::Member)).unwrap();
+        assert_eq!(members.identify(&on(TRANSPORT_ALPN, b"a")), None);
+        assert_eq!(
+            members.identify(&on(TRANSPORT_ALPN, b"a2")),
+            Some((1, Role::Member))
+        );
+        assert_eq!(
+            members.upsert(member(b"b", 3, Role::Member)),
+            Err(DirectoryError::DuplicateCertificate)
+        );
+        assert_eq!(
+            members.identify(&on(TRANSPORT_ALPN, b"b")),
+            Some((2, Role::Gateway))
+        );
+        assert!(members.remove(2));
+        assert!(!members.remove(2));
+        assert_eq!(members.identify(&on(TRANSPORT_ALPN, b"b")), None);
+        assert_eq!(members.server_name(2), None);
+        assert_eq!(members.server_name(1), Some("node-1"));
+    }
+
+    /// S14.5.4: on the TCP fallback a gateway may send queries alone, at P1, and a member votes
+    /// at P0.
+    #[test]
+    fn s14_5_4_authorize_holds_a_gateway_to_queries() {
+        assert_eq!(authorize(Kind::Vote, Role::Member), Ok(Class::Control));
+        assert_eq!(authorize(Kind::Query, Role::Gateway), Ok(Class::Query));
+        assert_eq!(
+            authorize(Kind::Vote, Role::Gateway),
+            Err(AuthRefusal::RoleNotAuthorized)
         );
     }
 

@@ -117,8 +117,10 @@ mod sim {
         pub b: Node,
         a_address: SocketAddr,
         pub b_address: SocketAddr,
-        /// Whether datagrams to `b` are lost: every one, from now on.
+        /// Whether datagrams to `b` are lost: every one, from now on, and `b` stopped.
         pub b_dead: bool,
+        /// Whether every datagram either way is lost, both nodes still running: UDP blackholed.
+        pub udp_lost: bool,
         start: Instant,
         world: hyper_sim::World<Arrival>,
         wire: hyper_sim::net::Net<Vec<u8>>,
@@ -195,6 +197,7 @@ mod sim {
                 a_address: "127.0.0.1:4433".parse().unwrap(),
                 b_address: "127.0.0.1:4434".parse().unwrap(),
                 b_dead: false,
+                udp_lost: false,
                 start: now,
                 world,
                 wire,
@@ -255,7 +258,8 @@ mod sim {
                     .deliver(&mut self.world, ticket, Arrival::Datagram)
                     .unwrap()
                     .unwrap();
-                if node == B {
+                if self.udp_lost {
+                } else if node == B {
                     if !self.b_dead {
                         self.b
                             .handle_datagram(self.now, self.a_address, None, &delivery.payload);
@@ -531,11 +535,15 @@ struct Server {
     connected: bool,
     /// Body bytes read, over every request
     read: u64,
+    paths: Vec<(PeerId, Path)>,
 }
 
 impl Server {
     fn serve(&mut self, node: &mut Node) {
         while let Some(event) = node.poll_event() {
+            if let Some(path) = quic::path_of(&event) {
+                self.paths.push(path);
+            }
             match event {
                 Event::Connected { peer: 1, .. } => self.connected = true,
                 Event::Request {
@@ -729,14 +737,78 @@ fn s14_5_4_a_member_is_served_every_kind_in_its_class() {
         asked,
         vec![
             (1, Kind::Heartbeat, Class::Control),
-            (1, Kind::Vote, Class::ConsensusOltp),
-            (1, Kind::Append, Class::ConsensusOltp),
+            (1, Kind::Vote, Class::Control),
+            (1, Kind::Append, Class::Replication),
             (1, Kind::Query, Class::Query),
             (1, Kind::Snapshot, Class::Bulk),
             (1, Kind::Repair, Class::Bulk),
         ]
     );
     assert!(ended.iter().all(|(_, r)| r.is_ok()), "{ended:?}");
+}
+
+/// DISTRIBUTED.md item 14.5, P0, do: node 2 sheds load (hyper-transport's `LoadShedder`) while
+/// node 1 has a 32 MiB append in flight, then asks a vote, a heartbeat, a query and a second
+/// append. Expect: the vote and the heartbeat, P0, are served and answered before the 32 MiB
+/// append is whole; the query and the second append are refused busy by node 2, the shed classes.
+#[test]
+fn p0_votes_pass_load_shedding_and_overtake_a_32_mib_append() {
+    let two = Two::new();
+    let now = start();
+    let mut net = Net::new(
+        now,
+        two.node(1, Role::Member, Role::Member, now, 0),
+        two.node(2, Role::Member, Role::Member, now, 0),
+    );
+    let (mut asker, mut server) = (Asker::default(), Server::default());
+    connect(&mut net, &mut asker, &mut server);
+    let append = asker
+        .ask(
+            &mut net.a,
+            net.now,
+            Kind::Append,
+            Some(32 << 20),
+            Duration::from_secs(600),
+        )
+        .unwrap();
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        server.read > 0
+    });
+    net.b.shed_for(net.now, Duration::from_secs(3_600));
+    let asked: Vec<(Kind, usize)> = [Kind::Vote, Kind::Heartbeat, Kind::Query, Kind::Append]
+        .into_iter()
+        .map(|kind| {
+            let at = asker
+                .ask(&mut net.a, net.now, kind, None, Duration::from_secs(60))
+                .unwrap();
+            (kind, at)
+        })
+        .collect();
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        asked.iter().all(|(_, at)| asker.asked[*at].done)
+    });
+    let ended: Vec<(Kind, Option<(Refusal, bool)>)> = asked
+        .iter()
+        .map(|(kind, at)| (*kind, asker.asked[*at].refused))
+        .collect();
+    let busy = Some((Refusal::Busy, true));
+    assert_eq!(
+        ended,
+        vec![
+            (Kind::Vote, None),
+            (Kind::Heartbeat, None),
+            (Kind::Query, busy),
+            (Kind::Append, busy),
+        ]
+    );
+    assert!(
+        !asker.asked[append].done,
+        "the P0 exchanges were answered before the 32 MiB append was whole"
+    );
 }
 
 /// Connects node 1 to node 2 and returns the handshake bytes node 1 received, past the warm-up
@@ -848,11 +920,189 @@ fn s14_5_2_the_tcp_fallback_resumes_its_session_without_early_data() {
     );
 }
 
-/// S14.5.3, do: node 1 asks node 2 three votes, each acknowledged by its reply; then every
-/// datagram to node 2 is lost and node 1 asks a fourth. Expect: node 1's transport tells the path
-/// degrading, which moves node 2 to TCP; the three acknowledged votes were each served once; the
-/// fourth is carried over mutual TLS on TCP and answered. And a dial that is blackholed from the
-/// start moves its peer to TCP no later than QUIC's idle timeout of three initial probe timeouts.
+/// S14.5.2 over the TCP fallback, do: node 1 dials node 2 once; then a dial in another protocol
+/// is refused by the same listener, and node 1's dialer is refused by a listener in another
+/// protocol; then node 1 dials node 2 again. Expect: the first handshake is full; neither refusal
+/// costs a session, and the second dial resumes on both sides.
+#[test]
+fn s14_5_2_the_tcp_fallback_resumes_after_a_refused_handshake() {
+    let two = Two::new();
+    let dialer = quic::tcp_dialer(&two.network(1)).unwrap();
+    let listener = quic::tcp_listener(&two.network(2)).unwrap();
+    let (full, resumed) = (Some(HandshakeKind::Full), Some(HandshakeKind::Resumed));
+    assert_eq!(
+        over_tcp(&dialer, &listener, b"first"),
+        (b"first".to_vec(), [full, full])
+    );
+    let other_dialer = two.network(1).dialer(b"amphora-other").unwrap();
+    let other_listener = two.network(2).listener(b"amphora-other").unwrap();
+    for (dialing, listening) in [(&other_dialer, &listener), (&dialer, &other_listener)] {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let until = Instant::now() + Duration::from_secs(120);
+        std::thread::scope(|scope| {
+            let refused = scope.spawn(|| {
+                let (accepted, _) = socket.accept().unwrap();
+                listening.accept(accepted, until).is_err()
+            });
+            let socket = std::net::TcpStream::connect(address).unwrap();
+            assert!(dialing.connect(socket, &name(2), until).is_err());
+            assert!(refused.join().unwrap());
+        });
+    }
+    assert_eq!(
+        over_tcp(&dialer, &listener, b"second"),
+        (b"second".to_vec(), [resumed, resumed])
+    );
+}
+
+/// Mutual-TLS credentials for a certificate and its key.
+fn tcp_credentials((certificate, key): &(Vec<u8>, Vec<u8>), root: &[u8]) -> network::Credentials {
+    network::Credentials {
+        chain: vec![network::CertificateDer::from(certificate.clone())],
+        key: network::PrivateKeyDer::Pkcs8(network::PrivatePkcs8KeyDer::from(key.clone())),
+        roots: vec![network::CertificateDer::from(root.to_vec())],
+    }
+}
+
+/// One TCP fallback connection, `dialing` to `listening` whose certificate names `server`, a byte
+/// echoed: who the listener's directory says the dialer is, and the role the dialer's directory
+/// gives the peer it reached, dialed as `dialed`.
+fn tcp_identified(
+    dialing: &network::Credentials,
+    listening: &network::Credentials,
+    server: &str,
+    (at_listener, at_dialer): (&mut Members, &mut Members),
+    dialed: PeerId,
+) -> (
+    Result<(PeerId, Role), AuthRefusal>,
+    Result<Role, AuthRefusal>,
+) {
+    let listener = quic::tcp_listener(listening).unwrap();
+    let dialer = quic::tcp_dialer(dialing).unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    std::thread::scope(|scope| {
+        let accepted = scope.spawn(|| {
+            let (accepted, _) = socket.accept().unwrap();
+            let mut stream = listener.accept(accepted, until).unwrap();
+            let named = at_listener.accepted(&stream);
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).unwrap();
+            stream.write_all(&byte).unwrap();
+            stream.flush().unwrap();
+            named
+        });
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        let mut stream = dialer.connect(socket, server, until).unwrap();
+        stream.write_all(&[7]).unwrap();
+        stream.flush().unwrap();
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).unwrap();
+        let reached = at_dialer.dialed(&stream, dialed);
+        (accepted.join().unwrap(), reached)
+    })
+}
+
+/// S14.5.3 and S14.5.4 on the TCP fallback, do: node 1, which node 2's directory names a gateway,
+/// dials node 2 over TCP; a node the authority certified but no directory names dials node 2; and
+/// node 1 dials node 2 as if it were node 3. Expect: every TLS handshake completes (the authority
+/// signed each certificate), and node 2's directory holds each dialer as QUIC's admission would:
+/// node 1 is a gateway, refused a vote (`AuthRefusal::RoleNotAuthorized`) and served a query at
+/// P1; the stranger is refused `AuthRefusal::UnknownPeer`; and node 1 reaches node 2 as a member,
+/// but not as node 3, whose certificate it does not hold (`AuthRefusal::UnknownPeer`).
+#[test]
+fn s14_5_4_the_tcp_fallback_holds_each_peer_to_the_directory() {
+    let two = Two::new();
+    let stranger = tcp_credentials(&two.pki.issue(&name(3)), &two.pki.root);
+    let (mut at_one, mut at_two) = (two.members(Role::Member), two.members(Role::Gateway));
+    let (named, reached) = tcp_identified(
+        &two.network(1),
+        &two.network(2),
+        &name(2),
+        (&mut at_two, &mut at_one),
+        2,
+    );
+    assert_eq!(named, Ok((1, Role::Gateway)));
+    assert_eq!(reached, Ok(Role::Member));
+    assert_eq!(
+        quic::authorize(Kind::Vote, Role::Gateway),
+        Err(AuthRefusal::RoleNotAuthorized)
+    );
+    assert_eq!(
+        quic::authorize(Kind::Query, Role::Gateway),
+        Ok(Class::Query)
+    );
+    let (named, _) = tcp_identified(
+        &stranger,
+        &two.network(2),
+        &name(2),
+        (&mut at_two, &mut at_one),
+        2,
+    );
+    assert_eq!(named, Err(AuthRefusal::UnknownPeer));
+    let (_, reached) = tcp_identified(
+        &two.network(1),
+        &two.network(2),
+        &name(2),
+        (&mut at_two, &mut at_one),
+        3,
+    );
+    assert_eq!(reached, Err(AuthRefusal::UnknownPeer));
+}
+
+/// S14.5.4, do: a node the authority certified but node 2's directory does not name connects to
+/// node 2 over QUIC. Expect: node 2 refuses its certificate, and the stranger is told the identity
+/// refusal, `AuthRefusal::UnknownPeer`, with nothing served.
+#[test]
+fn s14_5_4_a_certified_stranger_is_refused_as_an_unknown_peer() {
+    let two = Two::new();
+    let now = start();
+    let (certificate, key) = two.pki.issue(&name(1));
+    let tls = Tls::mutual(&credentials(&two.pki.root, &certificate, &key), true).unwrap();
+    let mut stranger = Endpoint::new_seeded(
+        quic::config(tls, Role::Member, limits()),
+        Fixed::new(1 << 30, 64),
+        two.members(Role::Member),
+        now,
+        [9; 32],
+    )
+    .unwrap();
+    stranger.set_default_path_ceiling(u16::try_from(LINK_PAYLOAD).unwrap());
+    let mut net = Net::new(
+        now,
+        stranger,
+        two.node(2, Role::Member, Role::Member, now, 0),
+    );
+    let address = net.b_address;
+    net.a.connect(net.now, 2, address).unwrap();
+    let mut server = Server::default();
+    let mut refused = None;
+    net.until(TURNS, |net| {
+        server.serve(&mut net.b);
+        while let Some(event) = net.a.poll_event() {
+            if let Event::Closed { refusal, .. } | Event::Unreachable { refusal, .. } = event {
+                refused = Some(refusal);
+            }
+        }
+        refused.is_some()
+    });
+    assert_eq!(
+        refused.flatten().and_then(AuthRefusal::of),
+        Some(AuthRefusal::UnknownPeer)
+    );
+    assert!(!server.connected);
+    assert!(server.asked.is_empty());
+}
+
+/// S14.5.3, do: node 1 asks node 2 three votes, each acknowledged by its reply; then UDP is
+/// blackholed both ways, both nodes running, and node 1 asks a fourth. Expect: each node's
+/// transport tells the path degrading, which moves the other to TCP on both sides, the dialer's
+/// and the acceptor's, within QUIC's idle timeout; the three acknowledged votes were each served
+/// once; the fourth is carried over mutual TLS on TCP and answered. And a dial that is blackholed
+/// from the start moves its peer to TCP no later than the idle timeout of three initial probe
+/// timeouts.
 #[test]
 fn s14_5_3_a_udp_blackhole_fails_over_to_tcp_and_loses_no_acknowledged_rpc() {
     let two = Two::new();
@@ -882,8 +1132,9 @@ fn s14_5_3_a_udp_blackhole_fails_over_to_tcp_and_loses_no_acknowledged_rpc() {
         assert_eq!(asker.asked[at].refused, None);
     }
     assert_eq!(server.answered, 3);
-    net.b_dead = true;
+    net.udp_lost = true;
     asker.paths.clear();
+    server.paths.clear();
     let blackholed = net.now;
     let fourth = asker
         .ask(
@@ -897,9 +1148,13 @@ fn s14_5_3_a_udp_blackhole_fails_over_to_tcp_and_loses_no_acknowledged_rpc() {
     net.until(TURNS, |net| {
         asker.drive(&mut net.a);
         server.serve(&mut net.b);
-        asker.paths.contains(&(2, Path::Tcp))
+        asker.paths.contains(&(2, Path::Tcp)) && server.paths.contains(&(1, Path::Tcp))
     });
-    assert!(net.now.duration_since(blackholed) <= quic::IDLE_TIMEOUT);
+    assert!(
+        net.now.duration_since(blackholed) <= quic::IDLE_TIMEOUT,
+        "{:?} after the blackhole",
+        net.now.duration_since(blackholed)
+    );
     assert!(
         !asker.asked[fourth].done,
         "the fourth vote has no QUIC answer"

@@ -149,9 +149,11 @@ impl Credentials {
 /// connection was given (RFC 8446 §2.2, §4.6.1): a configuration is a connection's own here
 /// (hyper-tls drives each with its configuration borrowed mutably and keeps its session store in
 /// it), so the next connection takes it and resumes in one round trip, its handshake without the
-/// certificate chain, where one built afresh knows no session. It holds one: a connection made
-/// while another holds it builds its own, and the configuration handed back last is kept, the
-/// other's sessions dropped, which costs a later connection only a full handshake. Early data stays
+/// certificate chain, where one built afresh knows no session (hyper-tls resumes a session only
+/// under the configuration that made it, `ClientConfig::resumption`). A refused handshake hands
+/// its configuration back too. It holds one: a connection made while another holds it builds its
+/// own, and the configuration handed back last is kept, the other's sessions dropped, which costs
+/// a later connection only a full handshake. Early data stays
 /// off in every configuration kept (`max_early_data_size` 0), so a resumed session replays nothing.
 struct Spare<T>(Mutex<Option<T>>);
 
@@ -168,6 +170,13 @@ impl<T> Spare<T> {
             .map_err(|_| unavailable("the kept TLS configuration's lock is poisoned"))?
             .take();
         kept.map_or_else(build, Ok)
+    }
+
+    /// Keeps `config`, a refused connection's, for the next connection, and gives `refusal`:
+    /// a refused handshake leaves its sessions as they were, so they still resume.
+    fn kept<R>(&self, config: T, refusal: Refusal) -> Result<R, Refusal> {
+        self.keep(config)?;
+        Err(refusal)
     }
 
     /// Keeps `config`, a finished connection's, for the next connection.
@@ -324,10 +333,19 @@ impl Listener {
     /// roots and the protocol agreed, or refused.
     pub fn accept(&self, socket: std::net::TcpStream, until: Instant) -> Result<Accepted, Refusal> {
         let config = self.spare.take(|| self.credentials.server(&self.alpn))?;
-        let connection = ServerConnection::new(&config).map_err(unavailable)?;
+        let connection = match ServerConnection::new(&config) {
+            Ok(connection) => connection,
+            Err(error) => return self.spare.kept(config, unavailable(error)),
+        };
         let mut stream = StreamOwned::new(connection, config, socket);
-        agreed!(&mut stream, until, self.alpn.as_slice());
-        Ok(stream)
+        let alpn = self.alpn.as_slice();
+        match (|| -> Result<(), Refusal> {
+            agreed!(&mut stream, until, alpn);
+            Ok(())
+        })() {
+            Ok(()) => Ok(stream),
+            Err(refusal) => self.spare.kept(stream.config, refusal),
+        }
     }
 
     /// Hands back a finished connection's configuration, and the sessions it holds, to the next
@@ -348,10 +366,21 @@ impl Dialer {
         until: Instant,
     ) -> Result<Dialed, Refusal> {
         let mut config = self.spare.take(|| self.credentials.client(&self.alpn))?;
-        let connection = ClientConnection::new(&mut config, name(server)?).map_err(unavailable)?;
+        let connection = match name(server)
+            .and_then(|server| ClientConnection::new(&mut config, server).map_err(unavailable))
+        {
+            Ok(connection) => connection,
+            Err(refusal) => return self.spare.kept(config, refusal),
+        };
         let mut stream = StreamOwned::new(connection, config, socket);
-        agreed!(&mut stream, until, self.alpn.as_slice());
-        Ok(stream)
+        let alpn = self.alpn.as_slice();
+        match (|| -> Result<(), Refusal> {
+            agreed!(&mut stream, until, alpn);
+            Ok(())
+        })() {
+            Ok(()) => Ok(stream),
+            Err(refusal) => self.spare.kept(stream.config, refusal),
+        }
     }
 
     /// Hands back a finished connection's configuration, and the sessions it was given, to the
