@@ -381,6 +381,48 @@ fn oracle_02_mixed_explicit_and_null_rowids_sqlite() {
     }
 }
 
+/// Case 2, rolled back (`T-T1.7.1`, `AC-T1.8.6`):
+/// Do: under SQLite dialect, take an auto rowid after an explicit negative one, then
+/// `ROLLBACK TO` a savepoint, `ROLLBACK`, and take auto rowids again.
+/// Expect: SQLite 3.54.1 numbering of what the table holds after each rollback: `-9` again after
+/// `ROLLBACK TO` (the table holds `-10`), and `1` after `ROLLBACK` (the table is empty).
+#[test]
+fn oracle_02_negative_rowids_after_rollback_and_rollback_to_sqlite() {
+    for backend in BACKENDS {
+        let ctx = format!("Sqlite/{backend:?}");
+        let db = open_db(DialectKind::Sqlite, backend, default_opts());
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT)")
+            .unwrap();
+
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO t VALUES (-10, 'neg')").unwrap();
+        conn.execute("SAVEPOINT s").unwrap();
+        conn.execute("INSERT INTO t(x) VALUES ('undone')").unwrap();
+        assert_eq!(conn.last_insert_rowid(), -9, "{ctx}: before ROLLBACK TO");
+        conn.execute("ROLLBACK TO s").unwrap();
+        conn.execute("INSERT INTO t(x) VALUES ('kept')").unwrap();
+        assert_eq!(conn.last_insert_rowid(), -9, "{ctx}: after ROLLBACK TO");
+        assert_query_typed(
+            conn,
+            "SELECT id, x FROM t ORDER BY id",
+            &[vec![int(-10), text("neg")], vec![int(-9), text("kept")]],
+            &format!("{ctx}: rows after ROLLBACK TO"),
+        );
+        conn.execute("ROLLBACK").unwrap();
+
+        conn.execute("INSERT INTO t(x) VALUES ('first')").unwrap();
+        assert_eq!(conn.last_insert_rowid(), 1, "{ctx}: after ROLLBACK");
+        assert_query_typed(
+            conn,
+            "SELECT id, x FROM t",
+            &[vec![int(1), text("first")]],
+            &format!("{ctx}: rows after ROLLBACK"),
+        );
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
 /// Case 2 PG counterpart (`T-PG.9.3`, `T-T1.7.1`):
 /// Do: insert `(1, 'a'), (NULL, 'b'), (3, 'c')` into a PostgreSQL-dialect `INTEGER PRIMARY KEY`
 /// table (where `PRIMARY KEY` implies `NOT NULL`).
