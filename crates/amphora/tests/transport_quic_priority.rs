@@ -1159,7 +1159,7 @@ fn s14_5_2_overlapping_tcp_fallback_dials_each_resume() {
     );
 }
 
-/// The process's crypto provider for a client outside Amphora's own configuration.
+/// aws-lc-rs's default groups and suites, for a client built outside Amphora's configuration.
 static PLAIN_PROVIDER: std::sync::LazyLock<hyper_tls::crypto::CryptoProvider> =
     std::sync::LazyLock::new(hyper_tls::crypto::aws_lc_rs::default_provider);
 
