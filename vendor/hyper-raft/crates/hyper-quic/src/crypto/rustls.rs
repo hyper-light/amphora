@@ -70,6 +70,7 @@ impl crypto::Session for TlsSession {
                 .inner
                 .negotiated_cipher_suite()
                 .map(|suite| suite.suite()),
+            handshake_kind: self.inner.handshake_kind(),
         }))
     }
 
@@ -293,6 +294,9 @@ pub struct HandshakeData {
     pub negotiated_key_exchange_group: Option<NamedGroup>,
     /// The TLS 1.3 cipher suite negotiated with the peer, once the handshake has chosen one
     pub negotiated_cipher_suite: Option<CipherSuite>,
+    /// Whether the handshake was full or resumed a session (RFC 8446 §2.2), once the server's
+    /// hello has decided it: the server's as it sends it, the client's as it reads it
+    pub handshake_kind: Option<rustls::HandshakeKind>,
 }
 
 /// A QUIC-compatible TLS client configuration

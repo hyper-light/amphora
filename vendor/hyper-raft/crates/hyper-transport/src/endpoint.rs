@@ -1887,16 +1887,31 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
         hyper_quic::rustls::CipherSuite,
         Option<hyper_quic::rustls::NamedGroup>,
     )> {
-        let key = self.core.connection_of(peer)?;
-        let conn = self.conns.get(key)?.as_ref()?;
-        let data = conn.quic.crypto_session().handshake_data()?;
-        let data = data
-            .downcast::<hyper_quic::crypto::rustls::HandshakeData>()
-            .ok()?;
+        let data = self.handshake_data(peer)?;
         Some((
             data.negotiated_cipher_suite?,
             data.negotiated_key_exchange_group,
         ))
+    }
+
+    /// Whether the handshake of the connection to `peer` was full or resumed a session (RFC 8446
+    /// §2.2): what an owner asserts of a reconnect, at each end of a connection. `None` without a
+    /// connection to `peer`, or before its handshake has decided.
+    pub fn handshake_kind(&self, peer: PeerId) -> Option<hyper_quic::rustls::HandshakeKind> {
+        self.handshake_data(peer)?.handshake_kind
+    }
+
+    fn handshake_data(
+        &self,
+        peer: PeerId,
+    ) -> Option<Box<hyper_quic::crypto::rustls::HandshakeData>> {
+        let key = self.core.connection_of(peer)?;
+        let conn = self.conns.get(key)?.as_ref()?;
+        conn.quic
+            .crypto_session()
+            .handshake_data()?
+            .downcast::<hyper_quic::crypto::rustls::HandshakeData>()
+            .ok()
     }
 
     /// Keying material from exactly the live connection named by `peer` and `epoch`.

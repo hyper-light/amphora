@@ -936,11 +936,16 @@ fn handshake(net: &mut Net) -> (u64, u64) {
     (stats.udp_rx.bytes - warm, epoch)
 }
 
+/// How the handshake of the connection between nodes 1 and 2 went, at node 1 then node 2.
+fn kinds(net: &Net) -> [Option<HandshakeKind>; 2] {
+    [net.a.handshake_kind(2), net.b.handshake_kind(1)]
+}
+
 /// S14.5.2, do: node 1 connects to node 2, disconnects, and connects again. Expect: both sides
 /// hold early data off (`max_early_data_size` 0, no early data offered), so nothing a resumed
-/// session sends is replayable; each connection runs AES-256-GCM under a hybrid ML-KEM group; and
-/// the second handshake resumes the first's session, its server flight without the certificate
-/// chain, so node 1 receives fewer handshake bytes.
+/// session sends is replayable; each connection runs AES-256-GCM under a hybrid ML-KEM group; the
+/// first handshake is full at both ends; and the second resumes the first's session at both ends,
+/// its server flight without the certificate chain, so node 1 receives fewer handshake bytes.
 #[test]
 fn s14_5_2_a_reconnect_resumes_in_one_round_trip_without_early_data() {
     let two = Two::new();
@@ -954,6 +959,7 @@ fn s14_5_2_a_reconnect_resumes_in_one_round_trip_without_early_data() {
         two.node(2, Role::Member, Role::Member, now, 0),
     );
     let first = handshake(&mut net);
+    assert_eq!(kinds(&net), [Some(HandshakeKind::Full); 2]);
     let (suite, group) = net.a.negotiated(2).unwrap();
     assert_eq!(
         suite,
@@ -974,6 +980,7 @@ fn s14_5_2_a_reconnect_resumes_in_one_round_trip_without_early_data() {
     });
     let second = handshake(&mut net);
     assert!(second.1 > first.1, "a new connection: {first:?} {second:?}");
+    assert_eq!(kinds(&net), [Some(HandshakeKind::Resumed); 2]);
     assert!(second.0 < first.0, "first {first:?} second {second:?}");
 }
 
@@ -1068,6 +1075,129 @@ fn s14_5_2_the_tcp_fallback_resumes_after_a_refused_handshake() {
         over_tcp(&dialer, &listener, b"second"),
         (b"second".to_vec(), [resumed, resumed])
     );
+}
+
+/// The process's crypto provider for a client outside Amphora's own configuration.
+static PLAIN_PROVIDER: std::sync::LazyLock<hyper_tls::crypto::CryptoProvider> =
+    std::sync::LazyLock::new(hyper_tls::crypto::aws_lc_rs::default_provider);
+
+/// A client of node 1's certificate for the TCP fallback's protocol that asks for early data,
+/// as Amphora's own dialer never does.
+fn early_data_client(two: &Two) -> hyper_tls::ClientConfig {
+    let mut roots = hyper_tls::RootCertStore::empty();
+    roots
+        .add(network::CertificateDer::from(two.pki.root.clone()))
+        .unwrap();
+    let mut config = hyper_tls::ClientConfig::builder_with_provider(&PLAIN_PROVIDER)
+        .with_protocol_versions(&[&hyper_tls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![network::CertificateDer::from(two.one.0.clone())],
+            network::PrivateKeyDer::Pkcs8(network::PrivatePkcs8KeyDer::from(two.one.1.clone())),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![hyper_transport::tls::ALPN.to_vec()];
+    config.enable_early_data = true;
+    config
+}
+
+/// A socket whose every byte written is kept: what a client sent, for a replay.
+struct Recorded {
+    socket: std::net::TcpStream,
+    sent: Vec<u8>,
+}
+
+impl Read for Recorded {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.socket.read(buf)
+    }
+}
+
+impl Write for Recorded {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.socket.write(buf)?;
+        self.sent.extend_from_slice(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+/// One dial of `client` to `listener`, `request` echoed; the client's early data writer asked for
+/// first. Returns whether early data could be written, how the handshake went at the client and
+/// at the listener, and every byte the client sent.
+fn early_dial(
+    client: &mut hyper_tls::ClientConfig,
+    listener: &network::Listener,
+    request: &[u8],
+) -> (bool, [Option<HandshakeKind>; 2], Vec<u8>) {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    std::thread::scope(|scope| {
+        let served = scope.spawn(|| {
+            let (accepted, _) = socket.accept().unwrap();
+            let mut stream = listener.accept(accepted, until).unwrap();
+            let mut asked = vec![0u8; request.len()];
+            stream.read_exact(&mut asked).unwrap();
+            stream.write_all(&asked).unwrap();
+            stream.flush().unwrap();
+            let kind = stream.conn.handshake_kind();
+            listener.finish(stream).unwrap();
+            kind
+        });
+        let socket = Recorded {
+            socket: std::net::TcpStream::connect(address).unwrap(),
+            sent: Vec::new(),
+        };
+        let server = hyper_tls::pki_types::ServerName::try_from(name(2)).unwrap();
+        let mut conn = hyper_tls::ClientConnection::new(client, server).unwrap();
+        let early = conn.early_data().is_some();
+        let mut stream = hyper_tls::StreamOwned::new(conn, &mut *client, socket);
+        stream.write_all(request).unwrap();
+        stream.flush().unwrap();
+        let mut reply = vec![0u8; request.len()];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, request);
+        assert!(!stream.conn.is_early_data_accepted());
+        let kind = stream.conn.handshake_kind();
+        (early, [kind, served.join().unwrap()], stream.sock.sent)
+    })
+}
+
+/// S14.5.2's replay over the TCP fallback, do: a client of node 1's certificate that asks for
+/// early data dials node 2's listener, then dials again resuming that session and sends a
+/// request; then every byte the resumed dial sent is replayed, verbatim, on a new connection to
+/// the same listener. Expect: the listener's tickets grant no early data, so neither dial can
+/// write any and each request is read only after its handshake, the second resumed at both ends;
+/// and the replay is refused at its handshake, its request never read.
+#[test]
+fn s14_5_2_a_replayed_resumption_is_refused_and_its_request_never_read() {
+    let two = Two::new();
+    let listener = quic::tcp_listener(&two.network(2)).unwrap();
+    let mut client = early_data_client(&two);
+    let (full, resumed) = (Some(HandshakeKind::Full), Some(HandshakeKind::Resumed));
+    let (early, kinds, _) = early_dial(&mut client, &listener, b"first");
+    assert_eq!((early, kinds), (false, [full, full]));
+    let (early, kinds, sent) = early_dial(&mut client, &listener, b"second");
+    assert_eq!((early, kinds), (false, [resumed, resumed]));
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    std::thread::scope(|scope| {
+        let replayed = scope.spawn(|| {
+            let (accepted, _) = socket.accept().unwrap();
+            listener.accept(accepted, until).map(|_| ())
+        });
+        let mut attacker = std::net::TcpStream::connect(address).unwrap();
+        // The listener may close before every recorded byte is in: what it took is the replay.
+        let _ = attacker.write_all(&sent);
+        let _ = attacker.shutdown(std::net::Shutdown::Write);
+        assert!(replayed.join().unwrap().is_err());
+    });
 }
 
 /// Mutual-TLS credentials for a certificate and its key.

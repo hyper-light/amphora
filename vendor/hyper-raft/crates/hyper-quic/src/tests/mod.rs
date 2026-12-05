@@ -1118,6 +1118,43 @@ fn zero_rtt_happypath() {
     assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
 }
 
+fn handshake_kind(conn: &mut Connection) -> Option<rustls::HandshakeKind> {
+    conn.crypto_session()
+        .handshake_data()?
+        .downcast::<crate::crypto::rustls::HandshakeData>()
+        .ok()?
+        .handshake_kind
+}
+
+/// Do: connect, close, and connect again under the same client configuration. Expect: both ends
+/// of the first connection report a full handshake, and both ends of the second a resumed one.
+#[test]
+fn a_reconnect_reports_its_handshake_resumed_at_both_ends() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let config = pair.add_client_config(client_config());
+    let mut kinds = Vec::new();
+    for _ in 0..2 {
+        pair.client.addr = pair.fresh_client_addr();
+        let client_ch = pair.begin_connect_shared(config);
+        pair.drive();
+        let server_ch = pair.server.assert_accept();
+        kinds.push((
+            handshake_kind(pair.client_conn_mut(client_ch)),
+            handshake_kind(pair.server_conn_mut(server_ch)),
+        ));
+        let now = pair.time;
+        pair.client_conn_mut(client_ch)
+            .close(now, VarInt(0), [][..].into());
+        pair.drive();
+    }
+    let (full, resumed) = (
+        Some(rustls::HandshakeKind::Full),
+        Some(rustls::HandshakeKind::Resumed),
+    );
+    assert_eq!(kinds, [(full, full), (resumed, resumed)]);
+}
+
 /// RFC 9000 §13.2.1: 0-RTT packets are acknowledged within max_ack_delay. The server's first
 /// flight acknowledges the client's 0-RTT packet: its Data packets have room for the ACK frame,
 /// and a bundled or delayed ACK in the Data space is not held back by the ACK the same flight
