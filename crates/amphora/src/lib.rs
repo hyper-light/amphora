@@ -56,6 +56,7 @@ pub mod postgres;
 pub mod regions;
 pub mod replication;
 pub mod reshard;
+pub mod schema_f1;
 pub mod search;
 #[cfg(feature = "server")]
 pub mod serve;

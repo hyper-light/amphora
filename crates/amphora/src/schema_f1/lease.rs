@@ -1,0 +1,530 @@
+//! The schema lease and the two-version fence (docs/design/DISTRIBUTED.md, item 14.6; Rae,
+//! Rollins, Shute, Sodhi and Vingralek, "Online, Asynchronous Schema Change in F1", PVLDB 6(11),
+//! 2013, §2.3 and §3; Corbett et al., "Spanner", OSDI 2012, §3 for the bounded-clock interval).
+//!
+//! Every clock here returns an interval `[earliest, latest]` that holds true time `t`.
+//!
+//! - A node executes against version `v` only while its own `latest < lease_expiry_hlc`
+//!   ([`SchemaLease::assert_valid`]), at statement begin and again at commit. Since
+//!   `t <= latest`, a node uses a lease only while `t < lease_expiry_hlc`.
+//! - Leases on version `v` are granted only while `v` is current, so the largest expiry ever
+//!   granted on `v` is fixed the moment `v + 1` commits; the store freezes it into the next
+//!   descriptor as `prior_lease_horizon_hlc`.
+//! - The coordinator commits `v + 2` only once its own `earliest > prior_lease_horizon_hlc` of
+//!   `v + 1` (the horizon of `v`). Since `earliest <= t`, by then `t` is past every lease on `v`.
+//!
+//! So when `v + 2` commits no node can still use `v`: the versions in use are always one current
+//! version and the one before it, adjacent states of one element. The argument uses only each
+//! node's own interval, so it holds for any number of nodes, partitioned or dead, and the
+//! coordinator never asks any of them.
+
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
+
+use crate::replication::bounded_clock::{
+    BoundedClock, LocalHlcClock, ShmBoundedClock, SimulatedBoundedClock, TimeInterval,
+};
+
+/// Where one schema element (a column, index or constraint) stands. At most two adjacent states
+/// are in use across the cluster at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum SchemaElementState {
+    /// No node knows the element.
+    Absent = 0,
+    /// Writes remove the element's entries for the rows they delete or change; nothing adds one.
+    DeleteOnly = 1,
+    /// Writes maintain the element in full; readers can't see it while backfill fills old rows.
+    WriteOnly = 2,
+    /// Readers and the planner see the element.
+    Public = 3,
+}
+
+/// What a schema element is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SchemaElementKind {
+    Column,
+    Index,
+    UniqueIndex,
+    CheckConstraint,
+}
+
+/// Which way an element moves through the states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SchemaDirection {
+    /// `Absent -> DeleteOnly -> WriteOnly -> Public`.
+    Adding,
+    /// `Public -> WriteOnly -> DeleteOnly -> Absent`.
+    Dropping,
+}
+
+impl SchemaElementState {
+    /// The state one step along `direction`, or `None` at its end.
+    #[must_use]
+    pub const fn step(self, direction: SchemaDirection) -> Option<Self> {
+        match (self, direction) {
+            (Self::Absent, SchemaDirection::Adding) => Some(Self::DeleteOnly),
+            (Self::DeleteOnly, SchemaDirection::Adding) => Some(Self::WriteOnly),
+            (Self::WriteOnly, SchemaDirection::Adding) => Some(Self::Public),
+            (Self::Public, SchemaDirection::Dropping) => Some(Self::WriteOnly),
+            (Self::WriteOnly, SchemaDirection::Dropping) => Some(Self::DeleteOnly),
+            (Self::DeleteOnly, SchemaDirection::Dropping) => Some(Self::Absent),
+            (Self::Public, SchemaDirection::Adding) | (Self::Absent, SchemaDirection::Dropping) => {
+                None
+            }
+        }
+    }
+
+    /// Whether `self` and `other` are equal or one step apart: the only pairs that may coexist.
+    #[must_use]
+    pub const fn adjacent(self, other: Self) -> bool {
+        (self as u8).abs_diff(other as u8) <= 1
+    }
+}
+
+/// Why a schema operation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SchemaRefusal {
+    /// The node's clock may be at or past the lease's expiry: it must not execute.
+    #[error("table {table_id}'s schema lease on version {version} expired")]
+    LeaseExpired { table_id: u64, version: u64 },
+    /// The clock can't bound time, so no lease can be shown valid and no wait shown over.
+    #[error("the bounded clock is disrupted")]
+    ClockDisrupted,
+    /// The node holds no lease on the table.
+    #[error("no schema lease is held on table {table_id}")]
+    NoLease { table_id: u64 },
+    /// `u64::MAX` marks a free slot in a lease table and names no table.
+    #[error("table id {table_id} is reserved")]
+    ReservedTableId { table_id: u64 },
+    /// Every slot of the lease table holds another table.
+    #[error("the lease table's {capacity} slots are all taken")]
+    LeaseTableFull { capacity: usize },
+    /// The table's lease was being rewritten through a read and its retry.
+    #[error("table {table_id}'s lease is being rewritten")]
+    LeaseContended { table_id: u64 },
+    #[error("table {table_id} is unknown")]
+    UnknownTable { table_id: u64 },
+    #[error("the schema store holds {capacity} tables and all are taken")]
+    TableCapacity { capacity: usize },
+    #[error("element {element_id} of table {table_id} is unknown")]
+    UnknownElement { table_id: u64, element_id: u64 },
+    #[error("table {table_id} holds its {capacity} elements")]
+    ElementCapacity { table_id: u64, capacity: usize },
+    /// Another coordinator moved the table first.
+    #[error("table {table_id} is at version {found}, not {expected}")]
+    VersionConflict {
+        table_id: u64,
+        expected: u64,
+        found: u64,
+    },
+    /// Another coordinator saved the backfill cursor first.
+    #[error("element {element_id} of table {table_id}'s backfill cursor moved")]
+    CursorConflict { table_id: u64, element_id: u64 },
+    #[error("{from:?} -> {to:?} is not a legal step")]
+    IllegalTransition {
+        from: SchemaElementState,
+        to: SchemaElementState,
+    },
+    /// At most one schema change per element is in flight.
+    #[error("element {element_id} of table {table_id} already has a schema change in flight")]
+    TransitionInFlight { table_id: u64, element_id: u64 },
+    #[error("element {element_id} of table {table_id} has no schema change in flight")]
+    NoJob { table_id: u64, element_id: u64 },
+    /// A row breaks the unique index or check constraint being added.
+    #[error("row {primary_key} breaks element {element_id} of table {table_id}")]
+    ConstraintViolation {
+        table_id: u64,
+        element_id: u64,
+        primary_key: u64,
+    },
+    /// A scan said rows remain but returned none, so the cursor can't move.
+    #[error("the backfill scan made no progress")]
+    BackfillStalled,
+    #[error("the schema store is unavailable")]
+    StoreUnavailable,
+    #[error("a timestamp or version overflowed")]
+    Overflow,
+}
+
+/// A node's lease on one version of a table's schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaLease {
+    pub table_id: u64,
+    pub version: u64,
+    pub lease_expiry_hlc: u64,
+}
+
+impl SchemaLease {
+    /// Refuses once `now_latest_hlc`, the node's `latest` bound, reaches the expiry: the early
+    /// side of the fence, so the node stops before true time can.
+    #[inline]
+    pub fn assert_valid(&self, now_latest_hlc: u64) -> Result<(), SchemaRefusal> {
+        if now_latest_hlc >= self.lease_expiry_hlc {
+            return Err(SchemaRefusal::LeaseExpired {
+                table_id: self.table_id,
+                version: self.version,
+            });
+        }
+        Ok(())
+    }
+
+    /// [`SchemaLease::assert_valid`] on `clock`'s reading, refusing on a disrupted clock.
+    #[inline]
+    pub fn assert_valid_with_clock<C: LeaseClock + ?Sized>(
+        &self,
+        clock: &C,
+    ) -> Result<(), SchemaRefusal> {
+        self.assert_valid(clock.reading()?.latest_ns)
+    }
+}
+
+/// A bounded clock that also says when its interval can't be trusted. A disrupted
+/// [`ShmBoundedClock`] holds `latest` at its monotonic floor, which would keep an expired lease
+/// looking valid, so every lease check and coordinator wait reads time through this.
+pub trait LeaseClock: BoundedClock {
+    fn reading(&self) -> Result<TimeInterval, SchemaRefusal>;
+}
+
+impl LeaseClock for ShmBoundedClock {
+    #[inline]
+    fn reading(&self) -> Result<TimeInterval, SchemaRefusal> {
+        let bounds = self.now_bounds();
+        if self.is_disrupted() {
+            return Err(SchemaRefusal::ClockDisrupted);
+        }
+        Ok(bounds)
+    }
+}
+
+impl LeaseClock for SimulatedBoundedClock {
+    #[inline]
+    fn reading(&self) -> Result<TimeInterval, SchemaRefusal> {
+        let bounds = self.now_bounds();
+        if self.is_disrupted() {
+            return Err(SchemaRefusal::ClockDisrupted);
+        }
+        Ok(bounds)
+    }
+}
+
+impl LeaseClock for LocalHlcClock {
+    #[inline]
+    fn reading(&self) -> Result<TimeInterval, SchemaRefusal> {
+        Ok(self.now_bounds())
+    }
+}
+
+/// Marks a free slot; [`SchemaLeaseCache::install`] refuses it as a table id.
+const FREE_SLOT: u64 = u64::MAX;
+
+/// A read and one retry. Leases are rewritten by one renewer, a lease term apart, so a read that
+/// overlaps a rewrite twice has caught the renewer stalled inside one; it refuses rather than
+/// wait on it.
+const READ_ATTEMPTS: usize = 2;
+
+struct LeaseSlot {
+    table_id: AtomicU64,
+    /// Seqlock word: odd while the lease is rewritten, zero until the first lease is written.
+    seq: AtomicU64,
+    version: AtomicU64,
+    expiry: AtomicU64,
+}
+
+impl LeaseSlot {
+    const fn free() -> Self {
+        Self {
+            table_id: AtomicU64::new(FREE_SLOT),
+            seq: AtomicU64::new(0),
+            version: AtomicU64::new(0),
+            expiry: AtomicU64::new(0),
+        }
+    }
+}
+
+/// What [`SchemaLeaseCache::install`] did with a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseInstall {
+    /// The lease replaced an older one, or was the first.
+    Installed,
+    /// A newer lease (higher version, or the same version expiring later) was already held; a
+    /// grant delivered late never moves a node back.
+    KeptNewer { held: SchemaLease },
+}
+
+/// A node's leases, one per table, in a fixed table allocated once: reads take no lock and make
+/// no allocation or syscall (a seqlock per slot, Boehm, "Can seqlocks get along with programming
+/// language memory models?", MSPC 2012), and slots are never freed, so a probe stops at the first
+/// free slot.
+pub struct SchemaLeaseCache {
+    slots: Box<[LeaseSlot]>,
+}
+
+impl SchemaLeaseCache {
+    /// A table of `capacity` slots: the number of tables the node serves.
+    #[must_use]
+    pub fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            slots: (0..capacity.get()).map(|_| LeaseSlot::free()).collect(),
+        }
+    }
+
+    /// The table's slot, claiming a free one when `claim`.
+    fn slot(&self, table_id: u64, claim: bool) -> Result<Option<&LeaseSlot>, SchemaRefusal> {
+        let len = self.slots.len();
+        let len_u64 = u64::try_from(len).map_err(|_| SchemaRefusal::Overflow)?;
+        let home = table_id
+            .checked_rem(len_u64)
+            .and_then(|h| usize::try_from(h).ok())
+            .ok_or(SchemaRefusal::Overflow)?;
+        for probe in 0..len {
+            let at = home
+                .checked_add(probe)
+                .and_then(|i| i.checked_rem(len))
+                .ok_or(SchemaRefusal::Overflow)?;
+            let Some(slot) = self.slots.get(at) else {
+                return Err(SchemaRefusal::Overflow);
+            };
+            let held = slot.table_id.load(Ordering::Acquire);
+            if held == table_id {
+                return Ok(Some(slot));
+            }
+            if held != FREE_SLOT {
+                continue;
+            }
+            if !claim {
+                return Ok(None);
+            }
+            match slot.table_id.compare_exchange(
+                FREE_SLOT,
+                table_id,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Some(slot)),
+                Err(raced) if raced == table_id => return Ok(Some(slot)),
+                Err(_) => {}
+            }
+        }
+        if claim {
+            return Err(SchemaRefusal::LeaseTableFull { capacity: len });
+        }
+        Ok(None)
+    }
+
+    /// The lease held on `table_id`.
+    #[inline]
+    pub fn lease(&self, table_id: u64) -> Result<SchemaLease, SchemaRefusal> {
+        let Some(slot) = self.slot(table_id, false)? else {
+            return Err(SchemaRefusal::NoLease { table_id });
+        };
+        for _ in 0..READ_ATTEMPTS {
+            let before = slot.seq.load(Ordering::Acquire);
+            if before == 0 {
+                return Err(SchemaRefusal::NoLease { table_id });
+            }
+            if before & 1 == 0 {
+                let version = slot.version.load(Ordering::Relaxed);
+                let lease_expiry_hlc = slot.expiry.load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
+                if slot.seq.load(Ordering::Relaxed) == before {
+                    return Ok(SchemaLease {
+                        table_id,
+                        version,
+                        lease_expiry_hlc,
+                    });
+                }
+            }
+            std::hint::spin_loop();
+        }
+        Err(SchemaRefusal::LeaseContended { table_id })
+    }
+
+    /// The lease on `table_id` if it is valid on `clock` now: the per-statement check.
+    #[inline]
+    pub fn check<C: LeaseClock + ?Sized>(
+        &self,
+        table_id: u64,
+        clock: &C,
+    ) -> Result<SchemaLease, SchemaRefusal> {
+        let lease = self.lease(table_id)?;
+        lease.assert_valid_with_clock(clock)?;
+        Ok(lease)
+    }
+
+    /// Installs a granted lease unless a newer one is held.
+    pub fn install(&self, lease: SchemaLease) -> Result<LeaseInstall, SchemaRefusal> {
+        if lease.table_id == FREE_SLOT {
+            return Err(SchemaRefusal::ReservedTableId {
+                table_id: lease.table_id,
+            });
+        }
+        let Some(slot) = self.slot(lease.table_id, true)? else {
+            return Err(SchemaRefusal::LeaseTableFull {
+                capacity: self.slots.len(),
+            });
+        };
+        let before = slot.seq.load(Ordering::Acquire);
+        if before & 1 == 1 {
+            return Err(SchemaRefusal::LeaseContended {
+                table_id: lease.table_id,
+            });
+        }
+        if before != 0 {
+            let held = SchemaLease {
+                table_id: lease.table_id,
+                version: slot.version.load(Ordering::Relaxed),
+                lease_expiry_hlc: slot.expiry.load(Ordering::Relaxed),
+            };
+            let newer =
+                (held.version, held.lease_expiry_hlc) >= (lease.version, lease.lease_expiry_hlc);
+            if newer && slot.seq.load(Ordering::Acquire) == before {
+                return Ok(LeaseInstall::KeptNewer { held });
+            }
+        }
+        if slot
+            .seq
+            .compare_exchange(before, before | 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(SchemaRefusal::LeaseContended {
+                table_id: lease.table_id,
+            });
+        }
+        fence(Ordering::Release);
+        slot.version.store(lease.version, Ordering::Relaxed);
+        slot.expiry.store(lease.lease_expiry_hlc, Ordering::Relaxed);
+        slot.seq.store(before.wrapping_add(2), Ordering::Release);
+        Ok(LeaseInstall::Installed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cache(slots: usize) -> SchemaLeaseCache {
+        SchemaLeaseCache::new(NonZeroUsize::new(slots).unwrap())
+    }
+
+    /// AC-14.6 lease fence: a lease is valid strictly before its expiry and refused at it.
+    #[test]
+    fn a_lease_is_refused_from_the_instant_latest_reaches_its_expiry() {
+        let lease = SchemaLease {
+            table_id: 7,
+            version: 3,
+            lease_expiry_hlc: 1_000,
+        };
+        assert_eq!(lease.assert_valid(999), Ok(()));
+        assert_eq!(
+            lease.assert_valid(1_000),
+            Err(SchemaRefusal::LeaseExpired {
+                table_id: 7,
+                version: 3
+            })
+        );
+    }
+
+    /// A disrupted clock fails every lease check closed, whatever its frozen `latest` says.
+    #[test]
+    fn a_disrupted_clock_refuses_a_lease_its_frozen_floor_would_pass() {
+        let clock = SimulatedBoundedClock::new(1_000, 10, 1_000_000).unwrap();
+        let lease = SchemaLease {
+            table_id: 1,
+            version: 1,
+            lease_expiry_hlc: 1_000_000,
+        };
+        assert_eq!(lease.assert_valid_with_clock(&clock), Ok(()));
+        clock.set_disrupted(true);
+        assert_eq!(
+            lease.assert_valid_with_clock(&clock),
+            Err(SchemaRefusal::ClockDisrupted)
+        );
+        clock.set_disrupted(false);
+        assert_eq!(lease.assert_valid_with_clock(&clock), Ok(()));
+    }
+
+    /// A late grant never moves a node back to an older version or a shorter lease.
+    #[test]
+    fn a_late_older_grant_keeps_the_newer_lease() {
+        let leases = cache(2);
+        let newer = SchemaLease {
+            table_id: 4,
+            version: 5,
+            lease_expiry_hlc: 50,
+        };
+        let older = SchemaLease {
+            version: 4,
+            lease_expiry_hlc: 90,
+            ..newer
+        };
+        assert_eq!(leases.install(newer), Ok(LeaseInstall::Installed));
+        assert_eq!(
+            leases.install(older),
+            Ok(LeaseInstall::KeptNewer { held: newer })
+        );
+        assert_eq!(leases.lease(4), Ok(newer));
+        let renewed = SchemaLease {
+            lease_expiry_hlc: 80,
+            ..newer
+        };
+        assert_eq!(leases.install(renewed), Ok(LeaseInstall::Installed));
+        assert_eq!(leases.lease(4), Ok(renewed));
+    }
+
+    /// The table is bounded: a table past its slots is refused, a known one never is.
+    #[test]
+    fn a_full_lease_table_refuses_a_new_table_but_serves_its_own() {
+        let leases = cache(2);
+        for table_id in [10, 11] {
+            let lease = SchemaLease {
+                table_id,
+                version: 1,
+                lease_expiry_hlc: 9,
+            };
+            assert_eq!(leases.install(lease), Ok(LeaseInstall::Installed));
+        }
+        let third = SchemaLease {
+            table_id: 12,
+            version: 1,
+            lease_expiry_hlc: 9,
+        };
+        assert_eq!(
+            leases.install(third),
+            Err(SchemaRefusal::LeaseTableFull { capacity: 2 })
+        );
+        assert_eq!(
+            leases.lease(12),
+            Err(SchemaRefusal::NoLease { table_id: 12 })
+        );
+        assert_eq!(leases.lease(11).map(|l| l.version), Ok(1));
+        assert_eq!(
+            leases.install(SchemaLease {
+                table_id: FREE_SLOT,
+                ..third
+            }),
+            Err(SchemaRefusal::ReservedTableId {
+                table_id: FREE_SLOT
+            })
+        );
+    }
+
+    #[test]
+    fn states_step_along_each_direction_and_only_neighbours_are_adjacent() {
+        use SchemaElementState::{Absent, DeleteOnly, Public, WriteOnly};
+        let mut state = Absent;
+        let mut path = vec![state];
+        while let Some(next) = state.step(SchemaDirection::Adding) {
+            state = next;
+            path.push(state);
+        }
+        assert_eq!(path, [Absent, DeleteOnly, WriteOnly, Public]);
+        while let Some(next) = state.step(SchemaDirection::Dropping) {
+            state = next;
+            path.push(state);
+        }
+        assert_eq!(state, Absent);
+        assert!(Absent.adjacent(DeleteOnly) && WriteOnly.adjacent(Public));
+        assert!(!Absent.adjacent(WriteOnly) && !DeleteOnly.adjacent(Public));
+    }
+}
