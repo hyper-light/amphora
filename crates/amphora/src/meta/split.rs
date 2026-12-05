@@ -3,11 +3,11 @@
 //! by one compare-and-set in `Meta2`, and taken up by the target as the source lets it go.
 //!
 //! The commit point is `Meta2`'s compare-and-set; until it, the cutover can be given up, and after
-//! it, it can only finish. The shard keeps each cutover's intent and whether it was given up, and
-//! each group's holding ([`crate::reshard::holding`]) keeps its own part, durable with its rows, so
-//! a driver that restarts takes a cutover up again from the shard's record alone
-//! ([`Cutover::recover`]): every step is idempotent at the group or shard that carries it out, and a
-//! step from an operation that has ended there is refused.
+//! it, it can only finish. The shard keeps each cutover's intent and where it stands at the commit
+//! point ([`PendingState`]), and each group's holding ([`crate::reshard::holding`]) keeps its own
+//! part, durable with its rows, so a driver that restarts takes a cutover up again from the
+//! shard's record alone ([`Cutover::recover`]): every step is idempotent at the group or shard
+//! that carries it out, and a step from an operation that has ended there is refused.
 
 use super::{RangeDescriptor, RangeId, Replicas, RouteRefusal};
 use crate::reshard::holding::Holding;
@@ -39,8 +39,31 @@ pub struct Intent {
     moving: Span,
 }
 
+/// Where a cutover stands at its commit point, as `Meta2` keeps it. `Committed` and `Abandoned`
+/// are final: each can only end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingState {
+    /// Neither committed nor given up: it can still go either way.
+    Active,
+    /// Given up: it can only go back.
+    Abandoned,
+    /// Committed: it can only go forward.
+    Committed,
+}
+
+/// Refuses `op` unless it is newer than `version`: a commit gives the ranges it makes its
+/// operation's id as their version, so a range's epoch only grows.
+pub(super) fn newer(op: OpId, version: u64) -> Result<(), RouteRefusal> {
+    if op.0 > version {
+        Ok(())
+    } else {
+        Err(RouteRefusal::StaleOp { op, version })
+    }
+}
+
 impl Intent {
-    /// Split `range` before `cut`, if both sides keep a position.
+    /// Split `range` before `cut`, if both sides keep a position, by an operation newer than it,
+    /// onto a range other than it.
     pub fn split(
         op: OpId,
         range: RangeDescriptor,
@@ -52,6 +75,10 @@ impl Intent {
             .span
             .cut(cut)
             .ok_or(RouteRefusal::ContiguityViolation { at: cut })?;
+        if right == range.range_id {
+            return Err(RouteRefusal::SameRange(right));
+        }
+        newer(op, range.epoch.version)?;
         Ok(Self {
             op,
             kind: Kind::Split {
@@ -64,7 +91,8 @@ impl Intent {
         })
     }
 
-    /// Merge `right` into `left`, if it begins just after `left` ends.
+    /// Merge `right` into `left`, if it is another range beginning just after `left` ends, by an
+    /// operation newer than both.
     pub fn merge(
         op: OpId,
         left: RangeDescriptor,
@@ -75,6 +103,10 @@ impl Intent {
                 at: right.span.lo(),
             });
         }
+        if left.range_id == right.range_id {
+            return Err(RouteRefusal::SameRange(left.range_id));
+        }
+        newer(op, left.epoch.version.max(right.epoch.version))?;
         Ok(Self {
             op,
             kind: Kind::Merge { left, right },
@@ -157,6 +189,8 @@ const FORWARD: [Step; 8] = [
 const BACK: [Step; 4] = [Step::Abandon, Step::Unfence, Step::Discard, Step::End];
 /// The index of [`Step::Commit`] in [`FORWARD`].
 const COMMIT: usize = 4;
+/// The index of [`Step::Activate`], the first step after the commit, in [`FORWARD`].
+const AFTER_COMMIT: usize = COMMIT + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Path {
@@ -187,11 +221,11 @@ impl Cutover {
     /// back, one committed finishes going forward from its first step after the commit, and any
     /// other runs forward from its first step again.
     #[must_use]
-    pub fn recover(intent: Intent, abandoned: bool, committed: bool) -> Self {
-        let (path, at) = match (abandoned, committed) {
-            (true, _) => (Path::Back, 0),
-            (false, true) => (Path::Forward, COMMIT),
-            (false, false) => (Path::Forward, 0),
+    pub fn recover(intent: Intent, state: PendingState) -> Self {
+        let (path, at) = match state {
+            PendingState::Abandoned => (Path::Back, 0),
+            PendingState::Committed => (Path::Forward, AFTER_COMMIT),
+            PendingState::Active => (Path::Forward, 0),
         };
         Self { intent, path, at }
     }
@@ -236,13 +270,13 @@ impl Cutover {
     }
 
     /// `Meta2` refused [`Step::Abandon`] as committed: the commit was made but its answer was
-    /// lost, so the cutover finishes going forward, asking the commit again.
+    /// lost, so the cutover finishes going forward from its first step after the commit.
     pub fn committed_after_all(&mut self) -> Result<(), RouteRefusal> {
         if self.next() != Some(Step::Abandon) {
             return Err(RouteRefusal::OutOfStep(self.intent.op));
         }
         self.path = Path::Forward;
-        self.at = COMMIT;
+        self.at = AFTER_COMMIT;
         Ok(())
     }
 

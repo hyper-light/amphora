@@ -23,8 +23,8 @@ use std::time::Instant;
 
 use amphora::meta::cache::{Filled, MetaCache, MetaCacheBudget};
 use amphora::meta::meta1::{Meta1State, Meta2Id};
-use amphora::meta::meta2::Meta2State;
-use amphora::meta::split::{Cutover, Intent, Step, apply};
+use amphora::meta::meta2::{Applied, Meta2State};
+use amphora::meta::split::{Cutover, Intent, PendingState, Step, apply};
 use amphora::meta::{
     MAX_REPLICAS, RangeDescriptor, RangeEpoch, RangeId, ReplicaLoc, ReplicaRole, Replicas,
     RouteRefusal,
@@ -204,8 +204,7 @@ impl World {
                     .map_err(Failure::Route);
             }
             Step::End => {
-                self.shard_mut(at).end(op);
-                return Ok(());
+                return self.shard_mut(at).end(op).map(drop).map_err(Failure::Route);
             }
             _ => {}
         }
@@ -371,9 +370,9 @@ fn s14_2_1_frozen_gateway_caches_never_commit_to_a_range_that_moved() {
                 let pos = rng.next();
                 let value = rng.next() | 1;
                 let (&lo, &owner) = owners.range(..=pos).next_back().unwrap();
-                let hi = owners
-                    .range(pos + 1..)
-                    .next()
+                let hi = pos
+                    .checked_add(1)
+                    .and_then(|after| owners.range(after..).next())
                     .map_or(Pos::MAX, |(&next, _)| next - 1);
                 let cached = gateway.lookup(pos);
                 let is_stale =
@@ -491,7 +490,8 @@ fn s14_2_2_a_cutover_crashed_at_any_step_ends_whole_on_one_side_of_its_commit() 
         *crashes.entry(format!("{crash:?}")).or_insert(0u64) += 1;
         let crash_at = rng.below(12);
         let applied = rng.below(2) == 0;
-        let give_up_at = (seed % 5 == 0).then(|| rng.below(5));
+        // Any step a crash can come at, so a give-up can follow a lost `Commit` answer.
+        let give_up_at = (seed % 5 == 0).then(|| rng.below(12));
         let give_up_after_crash = rng.below(3) == 0;
         let mut cutover = Cutover::new(intent);
         let mut n = 0;
@@ -515,7 +515,7 @@ fn s14_2_2_a_cutover_crashed_at_any_step_ends_whole_on_one_side_of_its_commit() 
                         forgotten = true;
                         break;
                     };
-                    cutover = Cutover::recover(p.intent, p.abandoned, shard.committed(&p.intent));
+                    cutover = Cutover::recover(p.intent, p.state);
                     if give_up_after_crash && !cutover.flipped() {
                         let _ = cutover.abandon();
                     }
@@ -580,6 +580,10 @@ fn s14_2_2_a_cutover_crashed_at_any_step_ends_whole_on_one_side_of_its_commit() 
          0 gaps, 0 overlaps, {acked_total} acknowledged writes all found at their owner"
     );
     assert!(flipped > 0 && given_up > 0);
+    assert!(
+        committed_after_all > 0,
+        "no give-up met a commit whose answer was lost"
+    );
 }
 
 /// Zipf(`theta`) over `n` ranks: its cumulative distribution.
@@ -594,16 +598,6 @@ fn zipf_cdf(n: usize, theta: f64) -> Vec<f64> {
         *c /= sum;
     }
     cdf
-}
-
-/// The process's resident set, in bytes, as `ps` reports it.
-fn rss_bytes() -> Option<u64> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
-        .ok()?;
-    let kib: u64 = String::from_utf8(out.stdout).ok()?.trim().parse().ok()?;
-    Some(kib * 1024)
 }
 
 /// S14.2.3 (AC: a gateway's memory capped by its `MetaCacheBudget`, never by the ranges'
@@ -671,7 +665,7 @@ fn s14_2_3_a_gateway_cache_holds_its_budget_over_500k_ranges() {
         })
         .collect();
 
-    let rss_before = rss_bytes();
+    let rss_before = amphora::memory::resident();
     let mut cache = MetaCache::new(MetaCacheBudget { bytes: BUDGET }).unwrap();
     assert!(
         cache.charged_bytes() <= BUDGET,
@@ -700,7 +694,7 @@ fn s14_2_3_a_gateway_cache_holds_its_budget_over_500k_ranges() {
         .count();
     let hit_rate = hits as f64 / measured.len() as f64;
     assert!(cache.charged_bytes() <= BUDGET);
-    let rss_after = rss_bytes();
+    let rss_after = amphora::memory::resident();
 
     // The best any cache of this many entries does on this distribution: it holds the most
     // probable ranges, whose share is the CDF at its capacity.
@@ -787,4 +781,334 @@ fn s14_2_3_a_gateway_cache_holds_its_budget_over_500k_ranges() {
     );
     assert!(hot_rate >= 0.98, "{hot_rate}");
     assert!(hot_cache.charged_bytes() <= BUDGET);
+}
+
+/// Range `id` over `lo..=hi` at `version`.
+fn desc(id: u64, lo: Pos, hi: Pos, version: u64) -> RangeDescriptor {
+    RangeDescriptor {
+        range_id: RangeId(id),
+        span: span(lo, hi),
+        epoch: RangeEpoch {
+            version,
+            conf_version: 0,
+        },
+        replicas: replicas(id * 10),
+    }
+}
+
+/// S14.2.2 (P2-1): a driver restarted after the commit takes the cutover up at `Activate`: it
+/// reports the cutover flipped, refuses to give it up, and finishes forward.
+#[test]
+fn s14_2_2_a_driver_recovered_after_the_commit_resumes_at_activate_and_cannot_give_up() {
+    let mut world = World::new(16);
+    let cut = u64::MAX / 3;
+    let intent = world.split_at(cut);
+    world.shard_mut(cut).begin(intent).unwrap();
+    let mut cutover = Cutover::new(intent);
+    loop {
+        let step = cutover.next().unwrap();
+        world.carry(step, &intent).unwrap();
+        cutover.done(step).unwrap();
+        if step == Step::Commit {
+            break;
+        }
+    }
+    let shard = world.shard(cut);
+    let p = shard.cutover(intent.op()).unwrap();
+    assert_eq!(p.state, PendingState::Committed);
+    let mut recovered = Cutover::recover(p.intent, p.state);
+    assert!(recovered.flipped());
+    assert_eq!(recovered.next(), Some(Step::Activate));
+    assert_eq!(
+        recovered.abandon(),
+        Err(RouteRefusal::Committed(intent.op()))
+    );
+    while let Some(step) = recovered.next() {
+        world.carry(step, &intent).unwrap();
+        recovered.done(step).unwrap();
+    }
+    world.check(&[0, cut - 1, cut, Pos::MAX]);
+    assert_eq!(world.resolve(cut).range_id, intent.target());
+}
+
+/// S14.2.2 (P2-1): a draining driver gives up any cutover it has not seen flip. When `Commit` was
+/// made but its answer lost, `Meta2` refuses the give-up as committed, and the driver finishes
+/// forward from `Activate` instead of asking to give up again.
+#[test]
+fn s14_2_2_a_draining_driver_whose_commit_answer_was_lost_finishes_forward() {
+    let mut world = World::new(16);
+    let cut = u64::MAX / 3;
+    let intent = world.split_at(cut);
+    world.shard_mut(cut).begin(intent).unwrap();
+    let mut cutover = Cutover::new(intent);
+    while cutover.next() != Some(Step::Commit) {
+        let step = cutover.next().unwrap();
+        world.carry(step, &intent).unwrap();
+        cutover.done(step).unwrap();
+    }
+    world.carry(Step::Commit, &intent).unwrap();
+    let mut refused_as_committed = 0;
+    // Every step of both paths once: a driver that goes round again runs past it.
+    let budget = 12;
+    let mut steps = 0;
+    while cutover.next().is_some() {
+        assert!(steps < budget, "the draining driver did not end");
+        steps += 1;
+        if !cutover.flipped() {
+            cutover.abandon().unwrap();
+        }
+        let step = cutover.next().unwrap();
+        match world.carry(step, &intent) {
+            Ok(()) => cutover.done(step).unwrap(),
+            Err(Failure::Route(RouteRefusal::Committed(op))) if step == Step::Abandon => {
+                assert_eq!(op, intent.op());
+                cutover.committed_after_all().unwrap();
+                refused_as_committed += 1;
+                assert!(cutover.flipped());
+                assert_eq!(cutover.next(), Some(Step::Activate));
+            }
+            Err(e) => panic!("{step:?}: {e:?}"),
+        }
+    }
+    assert_eq!(refused_as_committed, 1);
+    world.check(&[0, cut - 1, cut, Pos::MAX]);
+    assert_eq!(world.resolve(cut).range_id, intent.target());
+    assert_eq!(world.resolve(cut).epoch.version, intent.op().0);
+}
+
+/// S14.2.1 (P2-2): operation 0 is no operation: no range's epoch is older than it, so neither a
+/// split nor a merge takes it.
+#[test]
+fn s14_2_1_operation_zero_is_refused() {
+    let at0 = desc(1, 0, Pos::MAX, 0);
+    let refused = Err(RouteRefusal::StaleOp {
+        op: OpId(0),
+        version: 0,
+    });
+    assert_eq!(
+        Intent::split(OpId(0), at0, 100, RangeId(2), replicas(20)),
+        refused
+    );
+    assert_eq!(
+        Intent::merge(OpId(0), desc(1, 0, 99, 0), desc(2, 100, Pos::MAX, 0)),
+        refused
+    );
+}
+
+/// S14.2.1 (P2-2): a commit gives the ranges it makes its operation's version, so an operation no
+/// newer than the ranges it changes is refused: their epochs would go back, and a gateway would
+/// keep the replaced descriptor as the newer one.
+#[test]
+fn s14_2_1_an_operation_not_newer_than_the_ranges_it_changes_is_refused() {
+    let at7 = desc(1, 0, Pos::MAX, 7);
+    for op in [3, 7] {
+        assert_eq!(
+            Intent::split(OpId(op), at7, 100, RangeId(2), replicas(20)),
+            Err(RouteRefusal::StaleOp {
+                op: OpId(op),
+                version: 7
+            }),
+            "split by op {op} of a range at version 7"
+        );
+    }
+    assert!(Intent::split(OpId(8), at7, 100, RangeId(2), replicas(20)).is_ok());
+    let left = desc(1, 0, 99, 7);
+    let right = desc(2, 100, Pos::MAX, 9);
+    for op in [7, 9] {
+        assert_eq!(
+            Intent::merge(OpId(op), left, right),
+            Err(RouteRefusal::StaleOp {
+                op: OpId(op),
+                version: 9
+            }),
+            "merge by op {op} of ranges at versions 7 and 9"
+        );
+    }
+
+    // The control: a newer operation's descriptor replaces the ones a gateway cached.
+    let mut shard = Meta2State::restore(Span::ALL, [left, right], 4).unwrap();
+    let mut gateway = MetaCache::new(MetaCache::budget_for(4).unwrap()).unwrap();
+    assert_eq!(gateway.fill(left), Filled::New);
+    assert_eq!(gateway.fill(right), Filled::New);
+    let merge = Intent::merge(OpId(10), left, right).unwrap();
+    shard.begin(merge).unwrap();
+    shard.commit(OpId(10)).unwrap();
+    let merged = shard.lookup(0).unwrap();
+    assert_eq!(merged.epoch.version, 10);
+    assert_eq!(gateway.fill(merged), Filled::New);
+    assert_eq!(gateway.lookup(Pos::MAX), Some(merged));
+    assert_eq!(gateway.len(), 1);
+}
+
+/// S14.2.1 (P2-3): shard ids are never used again, so the root refuses to split a shard off
+/// under an id one of its shards has.
+#[test]
+fn s14_2_1_the_root_refuses_a_shard_id_it_already_has() {
+    let mut meta1 = Meta1State::new(Meta2Id(1), 4).unwrap();
+    let root = meta1.locate(0).unwrap();
+    assert_eq!(
+        meta1.split(root, 1 << 63, Meta2Id(1)),
+        Err(RouteRefusal::ShardExists(Meta2Id(1)))
+    );
+    assert_eq!(meta1.len(), 1);
+    let (left, _) = meta1.split(root, 1 << 63, Meta2Id(2)).unwrap();
+    assert_eq!(
+        meta1.split(left, 1 << 62, Meta2Id(2)),
+        Err(RouteRefusal::ShardExists(Meta2Id(2)))
+    );
+    assert_eq!(meta1.len(), 2);
+    meta1.check().unwrap();
+}
+
+/// S14.2.1 (P2-3): range ids are never used again, so a shard isn't restored over two ranges
+/// sharing one: a route by either would reach the one group the id names.
+#[test]
+fn s14_2_1_a_shard_refuses_ranges_sharing_an_id() {
+    assert_eq!(
+        Meta2State::restore(Span::ALL, [desc(1, 0, 99, 1), desc(1, 100, Pos::MAX, 1)], 4)
+            .map(|s| s.len()),
+        Err(RouteRefusal::RangeExists(RangeId(1)))
+    );
+}
+
+/// S14.2.1 (P2-3): a range doesn't merge with itself.
+#[test]
+fn s14_2_1_a_range_does_not_merge_with_itself() {
+    assert_eq!(
+        Intent::merge(OpId(2), desc(1, 0, 99, 1), desc(1, 100, Pos::MAX, 1)),
+        Err(RouteRefusal::SameRange(RangeId(1)))
+    );
+    let at1 = desc(1, 0, Pos::MAX, 1);
+    assert_eq!(
+        Intent::split(OpId(2), at1, 100, RangeId(1), replicas(10)),
+        Err(RouteRefusal::SameRange(RangeId(1)))
+    );
+}
+
+/// S14.2.3 (P3): a fill refused as stale changes nothing: the older range it overlaps stays
+/// cached beside the newer one, and every slot stays usable.
+#[test]
+fn s14_2_3_a_stale_fill_changes_nothing_in_the_cache() {
+    let mut cache = MetaCache::new(MetaCache::budget_for(4).unwrap()).unwrap();
+    let older = desc(1, 0, 99, 1);
+    let newer = desc(2, 100, 199, 9);
+    assert_eq!(cache.fill(older), Filled::New);
+    assert_eq!(cache.fill(newer), Filled::New);
+    let between = desc(3, 0, 199, 5);
+    assert_eq!(cache.fill(between), Filled::Stale);
+    assert_eq!(cache.lookup(50), Some(older));
+    assert_eq!(cache.lookup(150), Some(newer));
+    assert_eq!(cache.len(), 2);
+    for i in 0..4 {
+        let lo = 1000 + i * 100;
+        assert_eq!(cache.fill(desc(10 + i, lo, lo + 99, 1)), Filled::New);
+    }
+    assert_eq!(cache.len(), cache.capacity());
+}
+
+/// S14.2.2 (P3): a split the shard has no room to commit is refused before its first step, not
+/// at its commit after its source was fenced.
+#[test]
+fn s14_2_2_a_split_the_shard_has_no_room_to_commit_is_refused_when_it_begins() {
+    let a = desc(1, 0, 99, 1);
+    let b = desc(2, 100, Pos::MAX, 1);
+    let mut shard = Meta2State::restore(Span::ALL, [a, b], 3).unwrap();
+    let first = Intent::split(OpId(2), a, 50, RangeId(3), replicas(30)).unwrap();
+    assert_eq!(shard.begin(first), Ok(Applied::New));
+    let second = Intent::split(OpId(3), b, 150, RangeId(4), replicas(40)).unwrap();
+    assert_eq!(shard.begin(second), Err(RouteRefusal::Full { limit: 3 }));
+    assert!(shard.cutover(OpId(3)).is_none());
+    assert_eq!(shard.commit(OpId(2)), Ok(Applied::New));
+    assert_eq!(shard.len(), 3);
+}
+
+/// S14.2.2 (P3): a cutover given up isn't begun again: a driver asking again would run it forward
+/// toward a commit the shard refuses.
+#[test]
+fn s14_2_2_a_given_up_cutover_is_not_begun_again() {
+    let a = desc(1, 0, Pos::MAX, 1);
+    let mut shard = Meta2State::restore(Span::ALL, [a], 4).unwrap();
+    let given_up = Intent::split(OpId(2), a, 50, RangeId(2), replicas(20)).unwrap();
+    shard.begin(given_up).unwrap();
+    shard.abandon(OpId(2)).unwrap();
+    assert_eq!(shard.begin(given_up), Err(RouteRefusal::Abandoned(OpId(2))));
+}
+
+/// S14.2.2 (P3): a cutover neither committed nor given up isn't forgotten: its groups still hold
+/// its fence and what they took in.
+#[test]
+fn s14_2_2_an_open_cutover_is_not_ended() {
+    let a = desc(1, 0, Pos::MAX, 1);
+    let mut shard = Meta2State::restore(Span::ALL, [a], 4).unwrap();
+    let open = Intent::split(OpId(2), a, 50, RangeId(2), replicas(20)).unwrap();
+    shard.begin(open).unwrap();
+    assert_eq!(shard.end(OpId(2)), Err(RouteRefusal::OutOfStep(OpId(2))));
+    assert_eq!(
+        shard.cutover(OpId(2)).map(|p| p.state),
+        Some(PendingState::Active),
+        "an open cutover was forgotten"
+    );
+    shard.abandon(OpId(2)).unwrap();
+    assert_eq!(shard.end(OpId(2)), Ok(Applied::New));
+    assert_eq!(shard.end(OpId(2)), Ok(Applied::Already));
+}
+
+/// S14.2.1 (P2-2): a range in a cutover keeps its replicas until the cutover ends, whatever the
+/// cutover's operation.
+#[test]
+fn s14_2_1_a_range_in_a_cutover_keeps_its_replicas_until_it_ends() {
+    let a = desc(1, 0, Pos::MAX, 1);
+    let mut shard = Meta2State::restore(Span::ALL, [a], 4).unwrap();
+    let intent = Intent::split(OpId(2), a, 50, RangeId(2), replicas(20)).unwrap();
+    shard.begin(intent).unwrap();
+    assert_eq!(
+        shard.move_replicas(&a, replicas(40)),
+        Err(RouteRefusal::Busy {
+            range_id: RangeId(1)
+        })
+    );
+    shard.abandon(OpId(2)).unwrap();
+    shard.end(OpId(2)).unwrap();
+    let moved = shard.move_replicas(&a, replicas(40)).unwrap();
+    assert_eq!(moved.replicas, replicas(40));
+    assert_eq!(moved.epoch.conf_version, 1);
+}
+
+/// S14.2.1: cuts at the key space's edges, before position 1 and before the last position, leave
+/// one-position ranges that route, refuse a stale route, and merge back; a cut before position 0
+/// leaves one side empty and is refused.
+#[test]
+fn s14_2_1_cuts_at_the_key_spaces_edges_route_every_edge_position() {
+    let mut world = World::new(16);
+    let all = world.resolve(0);
+    assert_eq!(
+        Intent::split(OpId(2), all, 0, RangeId(2), replicas(20)),
+        Err(RouteRefusal::ContiguityViolation { at: 0 })
+    );
+    let mut gateway = MetaCache::new(MetaCache::budget_for(4).unwrap()).unwrap();
+    assert_eq!(gateway.fill(all), Filled::New);
+    let low = world.split_at(1);
+    world.run(low);
+    let high = world.split_at(Pos::MAX);
+    world.run(high);
+    let edges = [0, 1, Pos::MAX - 1, Pos::MAX];
+    world.check(&edges);
+    let owners = [RangeId(1), low.target(), low.target(), high.target()];
+    for (&pos, &owner) in edges.iter().zip(&owners) {
+        let (took, refreshes) = route(&mut world, &mut gateway, pos, pos | 1);
+        assert_eq!(took, Ok(owner), "at {pos}");
+        assert!(refreshes <= 1);
+    }
+    assert_eq!(world.resolve(0).span, span(0, 0));
+    assert_eq!(world.resolve(Pos::MAX).span, span(Pos::MAX, Pos::MAX));
+
+    let back = world.merge_into_previous(Pos::MAX);
+    world.run(back);
+    world.check(&edges);
+    assert_eq!(world.resolve(Pos::MAX).span, span(1, Pos::MAX));
+    assert_eq!(world.resolve(Pos::MAX).range_id, low.target());
+    for &pos in &edges {
+        let owner = world.resolve(pos).range_id;
+        assert_eq!(world.groups[&owner].rows.get(&pos), Some(&(pos | 1)));
+    }
 }

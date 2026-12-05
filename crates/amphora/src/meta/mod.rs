@@ -19,6 +19,7 @@ pub mod meta2;
 pub mod split;
 
 use crate::reshard::{NodeId, OpId, Pos, Span};
+use meta1::Meta2Id;
 
 /// The most replicas a range has: groups of 3 to 7 voters (docs/design/DISTRIBUTED.md, item
 /// 14.2's descriptor), kept inline so a descriptor has a fixed size and nothing on the heap.
@@ -113,4 +114,17 @@ pub enum RouteRefusal {
     /// The range's replica changes have run out of versions.
     #[error("range {range_id:?} has no replica version left")]
     Exhausted { range_id: RangeId },
+    /// The operation is no newer than a range it changes: the ranges it makes carry its id as
+    /// their version, so their epochs would go back.
+    #[error("operation {op:?} is not newer than version {version} of a range it changes")]
+    StaleOp { op: OpId, version: u64 },
+    /// The id already names a range: ids are never used again.
+    #[error("range {0:?} already exists")]
+    RangeExists(RangeId),
+    /// The id already names a `Meta2` shard: ids are never used again.
+    #[error("shard {0:?} already exists")]
+    ShardExists(Meta2Id),
+    /// The cutover names one range as both its source and its target.
+    #[error("range {0:?} can't be a cutover's source and target both")]
+    SameRange(RangeId),
 }

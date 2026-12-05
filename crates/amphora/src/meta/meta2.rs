@@ -2,9 +2,9 @@
 //! among them. A descriptor changes only by a compare-and-set on the descriptor the caller saw, so
 //! a driver acting on a stale view changes nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::split::{Intent, Kind};
+use super::split::{Intent, Kind, PendingState, newer};
 use super::{RangeDescriptor, RangeEpoch, RangeId, Replicas, RouteRefusal};
 use crate::reshard::{OpId, Pos, Span};
 
@@ -20,7 +20,7 @@ pub enum Applied {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pending {
     pub intent: Intent,
-    pub abandoned: bool,
+    pub state: PendingState,
 }
 
 /// A shard: descriptors by their first position, covering its span exactly once.
@@ -33,8 +33,8 @@ pub struct Meta2State {
 }
 
 impl Meta2State {
-    /// A shard over `ranges`, which must cover `span` exactly once, keeping at most `capacity`
-    /// descriptors (the shell derives it from the shard's memory budget).
+    /// A shard over `ranges`, which must cover `span` exactly once with distinct ids, keeping at
+    /// most `capacity` descriptors (the shell derives it from the shard's memory budget).
     pub fn restore(
         span: Span,
         ranges: impl IntoIterator<Item = RangeDescriptor>,
@@ -106,10 +106,12 @@ impl Meta2State {
         }
     }
 
-    fn busy(&self, range: RangeId, op: OpId) -> Result<(), RouteRefusal> {
-        let taken = self.pending.values().any(|p| {
-            p.intent.op() != op && (p.intent.source() == range || p.intent.target() == range)
-        });
+    /// Refuses `range` if a cutover under way names it.
+    fn busy(&self, range: RangeId) -> Result<(), RouteRefusal> {
+        let taken = self
+            .pending
+            .values()
+            .any(|p| p.intent.source() == range || p.intent.target() == range);
         if taken {
             Err(RouteRefusal::Busy { range_id: range })
         } else {
@@ -117,33 +119,55 @@ impl Meta2State {
         }
     }
 
+    /// The ranges the splits under way will add when they commit.
+    fn reserved(&self) -> usize {
+        self.pending
+            .values()
+            .filter(|p| {
+                p.state == PendingState::Active && matches!(p.intent.kind(), Kind::Split { .. })
+            })
+            .count()
+    }
+
     /// Record `intent` before its cutover's first step, if the ranges it names are as the shard
-    /// keeps them and in no other cutover.
+    /// keeps them and in no other cutover, and a split has room to commit beside every split
+    /// under way. Asked again, it changes nothing, unless the cutover has been given up.
     pub fn begin(&mut self, intent: Intent) -> Result<Applied, RouteRefusal> {
         if let Some(p) = self.pending.get(&intent.op()) {
-            return if p.intent == intent {
-                Ok(Applied::Already)
-            } else {
-                Err(RouteRefusal::Busy {
+            if p.intent != intent {
+                return Err(RouteRefusal::Busy {
                     range_id: p.intent.source(),
-                })
+                });
+            }
+            return match p.state {
+                PendingState::Abandoned => Err(RouteRefusal::Abandoned(intent.op())),
+                PendingState::Active | PendingState::Committed => Ok(Applied::Already),
             };
         }
-        match intent.kind() {
+        let adds = match intent.kind() {
             Kind::Split { range, right, .. } => {
-                self.current(&range)?;
+                let now = self.current(&range)?;
+                newer(intent.op(), now.epoch.version)?;
                 if self.ranges.values().any(|d| d.range_id == right) {
-                    return Err(RouteRefusal::Busy { range_id: right });
+                    return Err(RouteRefusal::RangeExists(right));
                 }
+                1
             }
             Kind::Merge { left, right } => {
-                self.current(&left)?;
-                self.current(&right)?;
+                let l = self.current(&left)?;
+                let r = self.current(&right)?;
+                newer(intent.op(), l.epoch.version.max(r.epoch.version))?;
+                0
             }
-        }
-        self.busy(intent.source(), intent.op())?;
-        self.busy(intent.target(), intent.op())?;
-        if self.pending.len() >= self.capacity {
+        };
+        self.busy(intent.source())?;
+        self.busy(intent.target())?;
+        let ranges_after = self
+            .ranges
+            .len()
+            .checked_add(self.reserved())
+            .and_then(|n| n.checked_add(adds));
+        if self.pending.len() >= self.capacity || ranges_after.is_none_or(|n| n > self.capacity) {
             return Err(RouteRefusal::Full {
                 limit: self.capacity,
             });
@@ -152,7 +176,7 @@ impl Meta2State {
             intent.op(),
             Pending {
                 intent,
-                abandoned: false,
+                state: PendingState::Active,
             },
         );
         Ok(Applied::New)
@@ -164,28 +188,13 @@ impl Meta2State {
         self.pending.get(&op).copied()
     }
 
-    /// Whether `intent`'s compare-and-set has been made: the range it leaves carries its
-    /// operation. Asked only while the cutover is under way, when no other one can change its
-    /// ranges ([`Meta2State::begin`]).
-    #[must_use]
-    pub fn committed(&self, intent: &Intent) -> bool {
-        let (at, id, hi) = match intent.kind() {
-            Kind::Split { right, .. } => (intent.moving().lo(), right, intent.moving().hi()),
-            Kind::Merge { left, right } => (left.span.lo(), left.range_id, right.span.hi()),
-        };
-        self.lookup(at).is_ok_and(|d| {
-            d.range_id == id && d.epoch.version == intent.op().0 && d.span.hi() == hi
-        })
-    }
-
     /// Cutover `op`'s compare-and-set: the commit point.
     pub fn commit(&mut self, op: OpId) -> Result<Applied, RouteRefusal> {
         let p = self.cutover(op).ok_or(RouteRefusal::NoCutover(op))?;
-        if self.committed(&p.intent) {
-            return Ok(Applied::Already);
-        }
-        if p.abandoned {
-            return Err(RouteRefusal::Abandoned(op));
+        match p.state {
+            PendingState::Committed => return Ok(Applied::Already),
+            PendingState::Abandoned => return Err(RouteRefusal::Abandoned(op)),
+            PendingState::Active => {}
         }
         let version = RangeEpoch {
             version: op.0,
@@ -245,33 +254,45 @@ impl Meta2State {
                 );
             }
         }
-        Ok(Applied::New)
-    }
-
-    /// Record cutover `op` as given up: refused once it is committed.
-    pub fn abandon(&mut self, op: OpId) -> Result<Applied, RouteRefusal> {
-        let p = self.cutover(op).ok_or(RouteRefusal::NoCutover(op))?;
-        if self.committed(&p.intent) {
-            return Err(RouteRefusal::Committed(op));
-        }
-        if p.abandoned {
-            return Ok(Applied::Already);
-        }
         self.pending.insert(
             op,
             Pending {
-                abandoned: true,
+                state: PendingState::Committed,
                 ..p
             },
         );
         Ok(Applied::New)
     }
 
-    /// Forget cutover `op`, ended at its groups.
-    pub fn end(&mut self, op: OpId) -> Applied {
-        match self.pending.remove(&op) {
-            Some(_) => Applied::New,
-            None => Applied::Already,
+    /// Record cutover `op` as given up: refused once it is committed.
+    pub fn abandon(&mut self, op: OpId) -> Result<Applied, RouteRefusal> {
+        let p = self.cutover(op).ok_or(RouteRefusal::NoCutover(op))?;
+        match p.state {
+            PendingState::Committed => Err(RouteRefusal::Committed(op)),
+            PendingState::Abandoned => Ok(Applied::Already),
+            PendingState::Active => {
+                self.pending.insert(
+                    op,
+                    Pending {
+                        state: PendingState::Abandoned,
+                        ..p
+                    },
+                );
+                Ok(Applied::New)
+            }
+        }
+    }
+
+    /// Forget cutover `op`, ended at its groups: refused while it is neither committed nor given
+    /// up, since its groups still hold their parts of it.
+    pub fn end(&mut self, op: OpId) -> Result<Applied, RouteRefusal> {
+        match self.pending.get(&op).map(|p| p.state) {
+            None => Ok(Applied::Already),
+            Some(PendingState::Active) => Err(RouteRefusal::OutOfStep(op)),
+            Some(PendingState::Abandoned | PendingState::Committed) => {
+                self.pending.remove(&op);
+                Ok(Applied::New)
+            }
         }
     }
 
@@ -282,7 +303,7 @@ impl Meta2State {
         replicas: Replicas,
     ) -> Result<RangeDescriptor, RouteRefusal> {
         let now = self.current(seen)?;
-        self.busy(now.range_id, OpId(0))?;
+        self.busy(now.range_id)?;
         let conf_version =
             now.epoch
                 .conf_version
@@ -327,13 +348,17 @@ impl Meta2State {
         })
     }
 
-    /// Whether the descriptors cover the shard's span exactly once.
+    /// Whether the descriptors cover the shard's span exactly once, each range under its own id.
     pub fn check(&self) -> Result<(), RouteRefusal> {
         let mut next = Some(self.span.lo());
         let mut last = None;
+        let mut ids = BTreeSet::new();
         for (lo, d) in &self.ranges {
             if *lo != d.span.lo() || next != Some(d.span.lo()) {
                 return Err(RouteRefusal::ContiguityViolation { at: d.span.lo() });
+            }
+            if !ids.insert(d.range_id) {
+                return Err(RouteRefusal::RangeExists(d.range_id));
             }
             next = d.span.hi().checked_add(1);
             last = Some(d.span.hi());

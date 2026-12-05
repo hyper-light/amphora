@@ -1,7 +1,7 @@
 //! The root of the range directory: which `Meta2` shard indexes each span of the key space. It
 //! changes only when a shard splits, so every gateway keeps all of it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::RouteRefusal;
 use crate::reshard::{Pos, Span};
@@ -66,7 +66,7 @@ impl Meta1State {
     }
 
     /// Split `seen` at `cut`, if it is still the shard as the root keeps it: positions from `cut`
-    /// on are indexed by `new` from now. Both halves carry the next version.
+    /// on are indexed by `new`, an id no shard has, from now. Both halves carry the next version.
     pub fn split(
         &mut self,
         seen: Meta2Shard,
@@ -82,6 +82,9 @@ impl Meta1State {
                 });
             }
             None => return Err(RouteRefusal::ContiguityViolation { at: seen.span.lo() }),
+        }
+        if self.shards.values().any(|s| s.id == new) {
+            return Err(RouteRefusal::ShardExists(new));
         }
         if self.shards.len() >= self.capacity {
             return Err(RouteRefusal::Full {
@@ -111,13 +114,17 @@ impl Meta1State {
         Ok((left, right))
     }
 
-    /// Whether the shards cover every position exactly once.
+    /// Whether the shards cover every position exactly once, each under its own id.
     pub fn check(&self) -> Result<(), RouteRefusal> {
         let mut next = Some(Span::ALL.lo());
         let mut last = None;
+        let mut ids = BTreeSet::new();
         for (lo, s) in &self.shards {
             if *lo != s.span.lo() || next != Some(s.span.lo()) {
                 return Err(RouteRefusal::ContiguityViolation { at: s.span.lo() });
+            }
+            if !ids.insert(s.id) {
+                return Err(RouteRefusal::ShardExists(s.id));
             }
             next = s.span.hi().checked_add(1);
             last = Some(s.span.hi());
@@ -128,5 +135,29 @@ impl Meta1State {
                 at: last.unwrap_or(Span::ALL.lo()),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S14.2.1 (P2-3): a root whose shards share an id fails its check, though they cover every
+    /// position exactly once.
+    #[test]
+    fn s14_2_1_a_root_whose_shards_share_an_id_fails_its_check() {
+        let mut root = Meta1State::new(Meta2Id(1), 4).unwrap();
+        let (left, right) = root
+            .split(root.locate(0).unwrap(), 1 << 63, Meta2Id(2))
+            .unwrap();
+        root.check().unwrap();
+        root.shards.insert(
+            right.span.lo(),
+            Meta2Shard {
+                id: left.id,
+                ..right
+            },
+        );
+        assert_eq!(root.check(), Err(RouteRefusal::ShardExists(Meta2Id(1))));
     }
 }

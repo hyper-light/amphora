@@ -10,10 +10,11 @@
 //! takes the cache exclusively.
 
 use std::mem::size_of;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::RangeDescriptor;
-use crate::reshard::Pos;
+use crate::reshard::{Pos, Span};
 
 /// The bytes a gateway's cache may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,8 @@ pub enum Filled {
     Already,
     /// A cached range it overlaps is newer: it was fetched before a change the cache has seen.
     Stale,
+    /// The cache is full and evicting freed no entry: it was not cached.
+    Full,
 }
 
 /// What the cache has done since it was made.
@@ -197,64 +200,49 @@ impl MetaCache {
         removed
     }
 
-    /// The index in `starts` of a cached range sharing a position with `desc`'s.
-    fn overlapping(&self, desc: &RangeDescriptor) -> Option<usize> {
-        let span = desc.span;
-        let before = self
-            .starts
-            .partition_point(|&s| s <= span.lo())
-            .checked_sub(1);
-        if let Some(i) = before
+    /// The indices in `starts` of the cached ranges sharing a position with `span`: one run, as
+    /// cached ranges never overlap.
+    fn overlapping(&self, span: Span) -> Range<usize> {
+        let mut first = self.starts.partition_point(|&s| s < span.lo());
+        if let Some(before) = first.checked_sub(1)
             && self
                 .slots
-                .get(i)
+                .get(before)
                 .and_then(|&s| self.entry(s))
                 .is_some_and(|e| e.desc.span.meets(&span))
         {
-            return Some(i);
+            first = before;
         }
-        let next = self.starts.partition_point(|&s| s < span.lo());
-        if self.starts.get(next).is_some_and(|&s| s <= span.hi()) {
-            Some(next)
-        } else {
-            None
-        }
+        first..self.starts.partition_point(|&s| s <= span.hi())
     }
 
     /// Cache `desc`, fetched from `Meta2`. Cached ranges it overlaps were fetched before the
     /// change that made it and are dropped; if one of them is newer than it, `desc` is the stale
-    /// one, and is not cached.
+    /// one, and the cache is left as it was.
     pub fn fill(&mut self, desc: RangeDescriptor) -> Filled {
-        for _ in 0..=self.starts.len() {
-            let Some(i) = self.overlapping(&desc) else {
-                break;
-            };
-            let Some(old) = self
-                .slots
-                .get(i)
-                .and_then(|&s| self.entry(s))
-                .map(|e| e.desc)
-            else {
-                break;
-            };
+        let run = self.overlapping(desc.span);
+        let cached = self.slots.get(run.clone()).unwrap_or_default();
+        for old in cached.iter().filter_map(|&s| self.entry(s)).map(|e| e.desc) {
             if old == desc {
                 return Filled::Already;
             }
             if old.epoch > desc.epoch {
                 return Filled::Stale;
             }
+        }
+        for i in run.rev() {
             self.remove_at(i);
         }
-        if self.free.is_empty() && self.entries.len() >= self.capacity {
+        if self.starts.len() >= self.capacity {
             self.evict();
         }
+        if self.starts.len() >= self.capacity || self.slots.len() >= self.capacity {
+            return Filled::Full;
+        }
         let Some(slot) = self.take_slot(desc) else {
-            return Filled::Stale;
+            return Filled::Full;
         };
         let at = self.starts.partition_point(|&s| s < desc.span.lo());
-        if at > self.starts.len() || self.starts.len() >= self.capacity {
-            return Filled::Stale;
-        }
         self.starts.insert(at, desc.span.lo());
         self.slots.insert(at, slot);
         self.link_head(slot);
