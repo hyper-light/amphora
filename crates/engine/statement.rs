@@ -1323,70 +1323,48 @@ impl Statement {
             return Ok(StepResult::Done);
         };
         let target_ts = *commit_ts;
-        if switch.db().durable_published() >= target_ts {
-            switch.clear_owed_through(target_ts);
-            switch.db().wake_background_collect_if_due();
-            self.durable_wait = DurableWaitState::None;
-            return self.complete_statement_done(waker);
-        }
-        if let Err(err) = switch.db().durable_wait_error() {
-            self.durable_wait = DurableWaitState::None;
-            self.state.execution_state = ProgramExecutionState::Failed;
-            self.busy = false;
-            self.busy_handler_state = None;
-            self.state.query_deadline = None;
-            self.release_active_root_if_counted();
-            return Err(err);
-        }
         if let Some(waker) = waker {
-            let cur_epoch = switch.db().durable_flush_epoch();
-            let current = registered
-                .as_ref()
-                .is_some_and(|(epoch, w)| *epoch == cur_epoch && w.will_wake(waker));
-            if !current {
+            if switch.db().durable_published() < target_ts {
+                if let Err(err) = switch.db().durable_wait_error() {
+                    return self.fail_durable_wait(err);
+                }
+                let cur_epoch = switch.db().durable_flush_epoch();
+                let current = registered
+                    .as_ref()
+                    .is_some_and(|(epoch, w)| *epoch == cur_epoch && w.will_wake(waker));
+                if current {
+                    self.busy = true;
+                    return Ok(StepResult::IO);
+                }
                 match switch.db().register_durable_waker(target_ts, waker) {
-                    Ok(true) => {
-                        switch.clear_owed_through(target_ts);
-                        switch.db().wake_background_collect_if_due();
-                        self.durable_wait = DurableWaitState::None;
-                        return self.complete_statement_done(Some(waker));
-                    }
+                    Ok(true) => {}
                     Ok(false) => {
                         *registered = Some((cur_epoch, waker.clone()));
+                        self.busy = true;
+                        return Ok(StepResult::IO);
                     }
-                    Err(err) => {
-                        self.durable_wait = DurableWaitState::None;
-                        self.state.execution_state = ProgramExecutionState::Failed;
-                        self.busy = false;
-                        self.busy_handler_state = None;
-                        self.state.query_deadline = None;
-                        self.release_active_root_if_counted();
-                        return Err(err);
-                    }
-                }
-            }
-            self.busy = true;
-            Ok(StepResult::IO)
-        } else {
-            let wait_res = switch.db().wait_durable(target_ts);
-            match wait_res {
-                Ok(()) => {
-                    switch.clear_owed_through(target_ts);
-                    switch.db().wake_background_collect_if_due();
-                    self.durable_wait = DurableWaitState::None;
-                    self.complete_statement_done(None)
-                }
-                Err(err) => {
-                    self.durable_wait = DurableWaitState::None;
-                    self.state.execution_state = ProgramExecutionState::Failed;
-                    self.busy = false;
-                    self.busy_handler_state = None;
-                    self.state.query_deadline = None;
-                    self.release_active_root_if_counted();
-                    Err(err)
+                    Err(err) => return self.fail_durable_wait(err),
                 }
             }
         }
+        // Durable now, or a synchronous caller parks until it is.
+        let settled = switch.settle_durable(target_ts);
+        self.durable_wait = DurableWaitState::None;
+        match settled {
+            Ok(()) => self.complete_statement_done(waker),
+            Err(err) => self.fail_durable_wait(err),
+        }
+    }
+
+    /// Ends a durable wait whose flush failed: the statement fails with the flush's error.
+    fn fail_durable_wait(&mut self, err: LimboError) -> Result<StepResult> {
+        self.durable_wait = DurableWaitState::None;
+        self.state.execution_state = ProgramExecutionState::Failed;
+        self.busy = false;
+        self.busy_handler_state = None;
+        self.state.query_deadline = None;
+        self.release_active_root_if_counted();
+        Err(err)
     }
 
     /// Everything [`Self::_step`] does after the interpreter returned something
@@ -1434,19 +1412,16 @@ impl Statement {
         // so its commit is made durable before the error returns.
         if res.is_err() {
             if let Some((switch, commit_ts)) = self.state.pending_durable.take() {
-                match switch.db().wait_durable(commit_ts) {
-                    Ok(()) => switch.clear_owed_through(commit_ts),
-                    Err(durable_err) => {
-                        if let Err(step_err) = &res {
-                            tracing::error!(
-                                target: "amphora.versioned",
-                                event = "failed_step_commit_not_durable",
-                                %step_err,
-                                "a step that committed before failing could not make its commit durable"
-                            );
-                        }
-                        res = Err(Box::new(durable_err));
+                if let Err(durable_err) = switch.settle_durable(commit_ts) {
+                    if let Err(step_err) = &res {
+                        tracing::error!(
+                            target: "amphora.versioned",
+                            event = "failed_step_commit_not_durable",
+                            %step_err,
+                            "a step that committed before failing could not make its commit durable"
+                        );
                     }
+                    res = Err(Box::new(durable_err));
                 }
             }
         }
@@ -2512,13 +2487,12 @@ impl Statement {
             // Amphora (T-T1.3.1): a returned row reported the commit, so it is durable before the
             // reset returns, as it is when the statement is reset at that row.
             if self.has_returned_row {
-                match switch.db().wait_durable(commit_ts) {
-                    Ok(()) => switch.clear_owed_through(commit_ts),
-                    Err(err) => capture_reset_error(
+                if let Err(err) = switch.settle_durable(commit_ts) {
+                    capture_reset_error(
                         &mut reset_error,
                         err,
                         "A RETURNING statement's commit was not made durable during reset",
-                    ),
+                    );
                 }
             }
         }
