@@ -41,6 +41,8 @@ pub enum DataType {
     Utf8,
     /// Bytes with 32-bit offsets.
     Binary,
+    /// Booleans, one bit per value, eight to a byte, least significant first.
+    Boolean,
 }
 
 impl DataType {
@@ -52,6 +54,7 @@ impl DataType {
             Self::Float64 => c"g",
             Self::Utf8 => c"u",
             Self::Binary => c"z",
+            Self::Boolean => c"b",
         }
     }
 }
@@ -65,9 +68,17 @@ enum ColumnData {
         offsets: Arc<[i32]>,
         data: Arc<[u8]>,
     },
+    /// Value `i` is bit `offset + i` of `bits`, which holds `(offset + len).div_ceil(8)` bytes or
+    /// more.
+    Boolean {
+        bits: Arc<[u8]>,
+        offset: usize,
+        len: usize,
+    },
 }
 
-/// Which of a column's values are present: bit `i % 8` of byte `i / 8` is set when value `i` is.
+/// Which of a column's values are present: bit `offset + i` of the bitmap, counted as the column's
+/// values are, is set when value `i` is.
 #[derive(Clone, Debug)]
 struct Validity {
     bitmap: Arc<[u8]>,
@@ -116,6 +127,22 @@ impl Column {
         }))
     }
 
+    /// Booleans packed one to a bit, least significant first: value `i` is bit `(offset + i) % 8`
+    /// of byte `(offset + i) / 8`. A non-zero `offset` is a slice of `bits` that starts within a
+    /// byte, exported without shifting a bit; a validity bitmap attached after is read from the
+    /// same `offset`. Refused [`crate::FfiErrorKind::InvalidInput`] when `bits` holds fewer than
+    /// `(offset + len).div_ceil(8)` bytes.
+    pub fn boolean(bits: Arc<[u8]>, offset: usize, len: usize) -> Result<Self, FfiError> {
+        let bad = |why: &str| FfiError::invalid("boolean column", why);
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| bad("its offset and length overflow"))?;
+        if bits.len() < end.div_ceil(BITMAP_BITS) {
+            return Err(bad("it has fewer bits than its offset and length"));
+        }
+        Ok(Self::of(ColumnData::Boolean { bits, offset, len }))
+    }
+
     fn of(data: ColumnData) -> Self {
         Self {
             data,
@@ -123,12 +150,12 @@ impl Column {
         }
     }
 
-    /// The column with `bitmap` saying which values are present: bit `i % 8` of byte `i / 8`,
-    /// least significant first, is set when value `i` is. Refused
-    /// [`crate::FfiErrorKind::InvalidInput`] when the bitmap is shorter than `len().div_ceil(8)`
-    /// bytes.
+    /// The column with `bitmap` saying which values are present: bit `j % 8` of byte `j / 8`,
+    /// least significant first, where `j = offset() + i`, is set when value `i` is. Refused
+    /// [`crate::FfiErrorKind::InvalidInput`] when the bitmap is shorter than
+    /// `(offset() + len()).div_ceil(8)` bytes.
     pub fn with_validity(self, bitmap: Arc<[u8]>) -> Result<Self, FfiError> {
-        let nulls = null_count(&bitmap, self.len()).ok_or_else(|| {
+        let nulls = null_count(&bitmap, self.offset(), self.len()).ok_or_else(|| {
             FfiError::invalid(
                 "validity bitmap",
                 "it has fewer bits than its column values",
@@ -157,6 +184,7 @@ impl Column {
             ColumnData::Int64(_) => DataType::Int64,
             ColumnData::Float64(_) => DataType::Float64,
             ColumnData::Var { data_type, .. } => *data_type,
+            ColumnData::Boolean { .. } => DataType::Boolean,
         }
     }
 
@@ -167,6 +195,17 @@ impl Column {
             ColumnData::Int64(values) => values.len(),
             ColumnData::Float64(values) => values.len(),
             ColumnData::Var { offsets, .. } => offsets.len().saturating_sub(1),
+            ColumnData::Boolean { len, .. } => *len,
+        }
+    }
+
+    /// The bit (for booleans) or value its first value is at in its buffers, the C Data
+    /// Interface's `offset`: non-zero only for a boolean column made from a slice.
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        match &self.data {
+            ColumnData::Boolean { offset, .. } => *offset,
+            ColumnData::Int64(_) | ColumnData::Float64(_) | ColumnData::Var { .. } => 0,
         }
     }
 
@@ -184,15 +223,18 @@ impl Column {
     }
 }
 
-/// How many of the first `len` bits of `bitmap` are clear; `None` when it holds fewer.
-fn null_count(bitmap: &[u8], len: usize) -> Option<usize> {
+/// How many of bits `offset..offset + len` of `bitmap` are clear; `None` when it holds fewer.
+fn null_count(bitmap: &[u8], offset: usize, len: usize) -> Option<usize> {
+    let end = offset.checked_add(len)?;
+    let first = offset.checked_div(BITMAP_BITS)?;
+    let mut start = first.checked_mul(BITMAP_BITS)?;
     let mut present = 0usize;
-    let mut left = len;
-    for byte in bitmap.get(..len.div_ceil(BITMAP_BITS))? {
-        let bits = left.min(BITMAP_BITS);
-        let mask = u8::MAX.checked_shr(u32::try_from(BITMAP_BITS.checked_sub(bits)?).ok()?)?;
+    for byte in bitmap.get(first..end.div_ceil(BITMAP_BITS))? {
+        let low = u32::try_from(offset.saturating_sub(start)).ok()?;
+        let high = u32::try_from(end.checked_sub(start)?.min(BITMAP_BITS)).ok()?;
+        let mask = u8::MAX.checked_shl(low)? & u8::MAX.checked_shr(u8::BITS.checked_sub(high)?)?;
         present = present.checked_add(usize::try_from((byte & mask).count_ones()).ok()?)?;
-        left = left.checked_sub(bits)?;
+        start = start.checked_add(BITMAP_BITS)?;
     }
     len.checked_sub(present)
 }
@@ -512,7 +554,7 @@ fn schema_of(
 }
 
 /// An array over `column`'s buffers, copying none of their bytes; its validity bitmap is buffer 0
-/// when a value is null.
+/// when a value is null. A boolean slice keeps its bit offset as the array's `offset`.
 pub fn export_array(column: &Column) -> Result<FFI_ArrowArray, FfiError> {
     let length = count_of(column.len())?;
     let validity = column
@@ -525,7 +567,9 @@ pub fn export_array(column: &Column) -> Result<FFI_ArrowArray, FfiError> {
         ColumnData::Var { offsets, data, .. } => {
             (3, [validity, offsets.as_ptr().cast(), data.as_ptr().cast()])
         }
+        ColumnData::Boolean { bits, .. } => (2, [validity, bits.as_ptr().cast(), ptr::null()]),
     };
+    let offset = count_of(column.offset())?;
     let private = Box::into_raw(Box::new(ArrayPrivate {
         buffers,
         content: ArrayContent::Column(column.clone()),
@@ -536,7 +580,7 @@ pub fn export_array(column: &Column) -> Result<FFI_ArrowArray, FfiError> {
     Ok(FFI_ArrowArray {
         length,
         null_count: column.null_count(),
-        offset: 0,
+        offset,
         n_buffers,
         n_children: 0,
         buffers,
@@ -943,6 +987,12 @@ impl FFI_ArrowArray {
         self.null_count
     }
 
+    /// The bit or value its first value is at in its buffers, validity included.
+    #[must_use]
+    pub fn offset(&self) -> i64 {
+        self.offset
+    }
+
     #[must_use]
     pub fn n_buffers(&self) -> i64 {
         self.n_buffers
@@ -961,18 +1011,40 @@ impl FFI_ArrowArray {
             .and_then(|buffers| buffers.get(index).copied())
     }
 
-    /// The validity bitmap of an unreleased array, read through buffer 0 and `length`; `None`
+    /// The validity bitmap of an unreleased array, read through buffer 0, `offset` and `length`:
+    /// the `(offset + length).div_ceil(8)` bytes that hold bits `offset..offset + length`. `None`
     /// when no value is null (buffer 0 is null).
     #[must_use]
     pub fn validity(&self) -> Option<&[u8]> {
-        let bitmap = self.buffer(0)?.cast::<u8>();
+        self.bitmap(0)
+    }
+
+    /// The packed values of an unreleased `Boolean` array, read through buffer 1, `offset` and
+    /// `length`: the `(offset + length).div_ceil(8)` bytes that hold bits
+    /// `offset..offset + length`.
+    #[must_use]
+    pub fn boolean_bits(&self) -> Option<&[u8]> {
+        if self.column()?.data_type() != DataType::Boolean {
+            return None;
+        }
+        self.bitmap(1)
+    }
+
+    /// Buffer `index` read as a bitmap over bits `offset..offset + length`: a column array's
+    /// buffer 0 (its validity), or a boolean array's buffer 1 (its values). `None` when null.
+    fn bitmap(&self, index: usize) -> Option<&[u8]> {
+        let bitmap = self.buffer(index)?.cast::<u8>();
         if bitmap.is_null() {
             return None;
         }
-        let bytes = usize::try_from(self.length).ok()?.div_ceil(BITMAP_BITS);
-        // SAFETY: `export_array` sets a non-null buffer 0 to its column's validity bitmap, which
-        // `Column::with_validity` checked holds `length.div_ceil(8)` bytes or more, kept alive by
-        // the private data until `release`, which takes `&mut self`.
+        let offset = usize::try_from(self.offset).ok()?;
+        let length = usize::try_from(self.length).ok()?;
+        let bytes = offset.checked_add(length)?.div_ceil(BITMAP_BITS);
+        // SAFETY: callers pass buffer 0, which `export_array` sets non-null only to its column's
+        // validity bitmap (`Column::with_validity` checked it holds `(offset + length).div_ceil(8)`
+        // bytes or more), or a boolean array's buffer 1, its column's bits (`Column::boolean`
+        // checked the same); the private data keeps both alive until `release`, which takes
+        // `&mut self`. A struct array's buffer 0 is null.
         Some(unsafe { std::slice::from_raw_parts(bitmap, bytes) })
     }
 

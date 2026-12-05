@@ -9,6 +9,12 @@
 //! ever open at once, not the budget. Tables for snapshots and branches take an idle lease:
 //! [`HandleTable::reap_expired`] closes what a garbage collector forgot to.
 //!
+//! A [`HandleTable`] is shared: any thread may use it, and opening or closing a handle takes its
+//! table's free-list lock. Statements and cursors are opened and closed far more often than
+//! connections, so each connection keeps its own in a [`LocalHandleTable`], reached through
+//! `&mut` from inside its connection's slot (PT2 adaptation §6.3, H7): N threads on N
+//! connections prepare, step and finalize with no lock or cache line in common.
+//!
 //! [`FfiErrorKind::Closed`]: crate::FfiErrorKind::Closed
 //! [`FfiErrorKind::InvalidInput`]: crate::FfiErrorKind::InvalidInput
 
@@ -177,6 +183,62 @@ enum Slot<T> {
     Retired,
 }
 
+impl<T> Slot<T> {
+    /// Makes a vacant slot live on `value`, giving the generation its id carries; `None` (and
+    /// `value` dropped) when the slot is not vacant.
+    fn fill(&mut self, value: T, now_ns: u64) -> Option<u32> {
+        let Slot::Vacant { generation } = *self else {
+            return None;
+        };
+        *self = Slot::Live {
+            generation,
+            value,
+            last_used_ns: now_ns,
+        };
+        Some(generation)
+    }
+
+    /// The live object an id of `generation` names, its idle lease renewed at `now_ns`.
+    fn live(&mut self, generation: u32, now_ns: u64) -> Option<&mut T> {
+        match self {
+            Slot::Live {
+                generation: issued,
+                value,
+                last_used_ns,
+            } if *issued == generation => {
+                *last_used_ns = (*last_used_ns).max(now_ns);
+                Some(value)
+            }
+            Slot::Live { .. } | Slot::Vacant { .. } | Slot::Retired => None,
+        }
+    }
+
+    /// Moves the live object out if `chosen(generation, last_used_ns)`, leaving the slot vacant at
+    /// the next generation, or retired when its generations are spent. Gives the generation the
+    /// object was issued at, the object, and whether the slot may be issued again.
+    fn take_if(&mut self, chosen: impl FnOnce(u32, u64) -> bool) -> Option<(u32, T, bool)> {
+        let (generation, value) = match std::mem::replace(self, Slot::Retired) {
+            Slot::Live {
+                generation,
+                value,
+                last_used_ns,
+            } if chosen(generation, last_used_ns) => (generation, value),
+            other => {
+                *self = other;
+                return None;
+            }
+        };
+        let reusable = match generation.checked_add(1) {
+            Some(next) if next <= LAST_GENERATION => {
+                *self = Slot::Vacant { generation: next };
+                true
+            }
+            Some(_) | None => false,
+        };
+        Some((generation, value, reusable))
+    }
+}
+
 struct Alloc {
     /// Closed slots to issue again. Its capacity is kept at `issued` or more, so closing never
     /// allocates.
@@ -230,24 +292,11 @@ impl<K: HandleKind, T> HandleTable<K, T> {
                 return Err(error);
             }
         };
-        let mut guard = slot.lock();
-        match &*guard {
-            Slot::Vacant { generation } => {
-                let generation = *generation;
-                *guard = Slot::Live {
-                    generation,
-                    value,
-                    last_used_ns: now_ns,
-                };
-                Ok(Handle {
-                    id: HandleId::pack(K::TAG, generation, index),
-                    kind: PhantomData,
-                })
-            }
-            Slot::Live { .. } | Slot::Retired => Err(FfiError::internal(
-                "a handle slot taken from the free list was not vacant",
-            )),
-        }
+        let generation = slot.lock().fill(value, now_ns).ok_or_else(not_vacant)?;
+        Ok(Handle {
+            id: HandleId::pack(K::TAG, generation, index),
+            kind: PhantomData,
+        })
     }
 
     /// Runs `f` on the handle's object, renewing its idle lease at `now_ns`. `f` runs under the
@@ -261,17 +310,10 @@ impl<K: HandleKind, T> HandleTable<K, T> {
         let id = handle.id;
         let slot = self.slot(id.slot()).ok_or_else(|| closed::<K>(id))?;
         let mut guard = slot.lock();
-        match &mut *guard {
-            Slot::Live {
-                generation,
-                value,
-                last_used_ns,
-            } if *generation == id.generation() => {
-                *last_used_ns = (*last_used_ns).max(now_ns);
-                Ok(f(value))
-            }
-            Slot::Live { .. } | Slot::Vacant { .. } | Slot::Retired => Err(closed::<K>(id)),
-        }
+        let value = guard
+            .live(id.generation(), now_ns)
+            .ok_or_else(|| closed::<K>(id))?;
+        Ok(f(value))
     }
 
     /// Closes the handle and gives its object back for the caller to release. A second close, or
@@ -322,26 +364,7 @@ impl<K: HandleKind, T> HandleTable<K, T> {
         slot: &Mutex<Slot<T>>,
         chosen: impl Fn(u32, u64) -> bool,
     ) -> Option<(HandleId, T)> {
-        let mut guard = slot.lock();
-        let (generation, value) = match std::mem::replace(&mut *guard, Slot::Retired) {
-            Slot::Live {
-                generation,
-                value,
-                last_used_ns,
-            } if chosen(generation, last_used_ns) => (generation, value),
-            other => {
-                *guard = other;
-                return None;
-            }
-        };
-        let reusable = match generation.checked_add(1) {
-            Some(next) if next <= LAST_GENERATION => {
-                *guard = Slot::Vacant { generation: next };
-                true
-            }
-            Some(_) | None => false,
-        };
-        drop(guard);
+        let (generation, value, reusable) = slot.lock().take_if(chosen)?;
         if reusable {
             self.alloc.lock().free.push(index);
         }
@@ -410,6 +433,144 @@ impl<K: HandleKind, T> HandleTable<K, T> {
     }
 }
 
+/// One owner's handles, used through `&mut` and so without a lock: a connection's statements and
+/// cursors, kept in its binding object and reached from inside its connection's
+/// [`HandleTable::with`]. Ids, generations, retirement, the budget and the idle lease follow
+/// [`HandleTable`]'s rules. A statement id names a slot of its own connection's table; a binding
+/// keeps each statement object beside the connection it was prepared on, as SQLite's
+/// `sqlite3_stmt` belongs to its `sqlite3`.
+pub struct LocalHandleTable<K, T> {
+    slots: Vec<Slot<T>>,
+    /// Closed slots to issue again. Its capacity is kept at `slots.capacity()` or more, so closing
+    /// never allocates.
+    free: Vec<u32>,
+    budget: HandleBudget,
+    kind: PhantomData<fn() -> K>,
+}
+
+impl<K: HandleKind, T> LocalHandleTable<K, T> {
+    /// An empty table: it allocates when its first handle opens.
+    #[must_use]
+    pub fn new(budget: HandleBudget) -> Self {
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            budget,
+            kind: PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub fn budget(&self) -> HandleBudget {
+        self.budget
+    }
+
+    /// Opens a handle on `value`, used at `now_ns`. Refused [`crate::FfiErrorKind::MemoryBudget`]
+    /// when the table holds `max_handles`; `value` is then dropped.
+    pub fn insert(&mut self, value: T, now_ns: u64) -> Result<Handle<K>, FfiError> {
+        let index = match self.free.pop() {
+            Some(index) => index,
+            None => self.grow()?,
+        };
+        let generation = self
+            .slots
+            .get_mut(usize::try_from(index).map_err(|_| not_vacant())?)
+            .and_then(|slot| slot.fill(value, now_ns))
+            .ok_or_else(not_vacant)?;
+        Ok(Handle {
+            id: HandleId::pack(K::TAG, generation, index),
+            kind: PhantomData,
+        })
+    }
+
+    /// The handle's object, its idle lease renewed at `now_ns`. Refused
+    /// [`crate::FfiErrorKind::Closed`] once the handle is closed, even after its slot is issued
+    /// again.
+    pub fn get_mut(&mut self, handle: Handle<K>, now_ns: u64) -> Result<&mut T, FfiError> {
+        let id = handle.id;
+        self.slot_mut(id.slot())
+            .and_then(|slot| slot.live(id.generation(), now_ns))
+            .ok_or_else(|| closed::<K>(id))
+    }
+
+    /// Closes the handle and gives its object back for the caller to release. A second close is
+    /// refused [`crate::FfiErrorKind::Closed`].
+    pub fn close(&mut self, handle: Handle<K>) -> Result<T, FfiError> {
+        let id = handle.id;
+        let (_, value, reusable) = self
+            .slot_mut(id.slot())
+            .and_then(|slot| slot.take_if(|generation, _| generation == id.generation()))
+            .ok_or_else(|| closed::<K>(id))?;
+        if reusable {
+            self.free.push(id.slot());
+        }
+        Ok(value)
+    }
+
+    /// Closes every handle unused for the idle lease or longer at `now_ns`, handing each to
+    /// `reclaimed` to release; returns how many. A table without a lease reclaims nothing.
+    pub fn reap_expired(&mut self, now_ns: u64, mut reclaimed: impl FnMut(Handle<K>, T)) -> usize {
+        let Some(lease) = self.budget.idle_lease_ns else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for (index, slot) in (0..=u32::MAX).zip(self.slots.iter_mut()) {
+            let idle = |_, last_used_ns: u64| now_ns.saturating_sub(last_used_ns) >= lease.get();
+            if let Some((generation, value, reusable)) = slot.take_if(idle) {
+                if reusable {
+                    self.free.push(index);
+                }
+                count = count.saturating_add(1);
+                reclaimed(
+                    Handle {
+                        id: HandleId::pack(K::TAG, generation, index),
+                        kind: PhantomData,
+                    },
+                    value,
+                );
+            }
+        }
+        count
+    }
+
+    fn slot_mut(&mut self, index: u32) -> Option<&mut Slot<T>> {
+        self.slots.get_mut(usize::try_from(index).ok()?)
+    }
+
+    /// Issues a slot never issued before. Room doubles when full, capped at `max_handles`, as
+    /// [`HandleTable`]'s power-of-two buckets do: memory follows the most handles open at once,
+    /// never past the budget.
+    fn grow(&mut self) -> Result<u32, FfiError> {
+        let max = self.budget.max_handles.get();
+        let full = || FfiError::memory_budget(&format!("the {} handle table", K::NAME), max.into());
+        let index = u32::try_from(self.slots.len()).map_err(|_| full())?;
+        if index >= max {
+            return Err(full());
+        }
+        if self.slots.len() == self.slots.capacity() {
+            let max = usize::try_from(max).map_err(|_| full())?;
+            let room = self
+                .slots
+                .len()
+                .max(1)
+                .min(max.saturating_sub(self.slots.len()));
+            let capacity = self.slots.len().checked_add(room).ok_or_else(full)?;
+            self.free
+                .try_reserve_exact(capacity.saturating_sub(self.free.len()))
+                .map_err(|_| full())?;
+            self.slots.try_reserve_exact(room).map_err(|_| full())?;
+        }
+        self.slots.push(Slot::Vacant {
+            generation: FIRST_GENERATION,
+        });
+        Ok(index)
+    }
+}
+
+fn not_vacant() -> FfiError {
+    FfiError::internal("a handle slot taken from the free list was not vacant")
+}
+
 fn closed<K: HandleKind>(id: HandleId) -> FfiError {
     FfiError::closed(K::NAME, id.raw())
 }
@@ -462,5 +623,55 @@ mod tests {
         let next = table.insert(3, 0).unwrap();
         assert_ne!(next.id().slot(), last.id().slot());
         assert_eq!(next.id().generation(), FIRST_GENERATION);
+    }
+
+    /// The same in a connection's own table: the slot issued at generation `2^28 - 1` retires
+    /// when closed, its id is refused `Closed` after, and the next statement takes a fresh slot.
+    #[test]
+    fn the_last_generation_retires_a_local_slot() {
+        let mut table = LocalHandleTable::<Stmt, u8>::new(HandleBudget {
+            max_handles: NonZeroU32::new(4).unwrap(),
+            idle_lease_ns: None,
+        });
+        let first = table.insert(1, 0).unwrap();
+        assert_eq!(table.close(first).unwrap(), 1);
+        *table.slot_mut(first.id().slot()).unwrap() = Slot::Vacant {
+            generation: LAST_GENERATION,
+        };
+        let last = table.insert(2, 0).unwrap();
+        assert_eq!(last.id().slot(), first.id().slot());
+        assert_eq!(last.id().generation(), (1 << 28) - 1);
+        assert_eq!(table.close(last).unwrap(), 2);
+        assert!(matches!(
+            table.slot_mut(last.id().slot()),
+            Some(Slot::Retired)
+        ));
+        let error = table.get_mut(last, 0).unwrap_err();
+        assert_eq!(error.kind, crate::FfiErrorKind::Closed);
+        let next = table.insert(3, 0).unwrap();
+        assert_ne!(next.id().slot(), last.id().slot());
+        assert_eq!(next.id().generation(), FIRST_GENERATION);
+    }
+
+    /// Fill a connection's table of 5 one statement at a time, then once more. Expect the sixth
+    /// refused `MemoryBudget`, and room for exactly 5 slots and 5 free-list entries: growth
+    /// doubles but never past the budget, and closing all 5 allocates nothing.
+    #[test]
+    fn a_local_table_never_allocates_past_its_budget() {
+        let mut table = LocalHandleTable::<Stmt, u8>::new(HandleBudget {
+            max_handles: NonZeroU32::new(5).unwrap(),
+            idle_lease_ns: None,
+        });
+        let handles: Vec<_> = (0..5).map(|n| table.insert(n, 0).unwrap()).collect();
+        let error = table.insert(5, 0).unwrap_err();
+        assert_eq!(error.kind, crate::FfiErrorKind::MemoryBudget);
+        assert_eq!(table.slots.capacity(), 5);
+        let free_room = table.free.capacity();
+        assert!(free_room >= 5);
+        for handle in handles {
+            table.close(handle).unwrap();
+        }
+        assert_eq!(table.free.capacity(), free_room);
+        assert_eq!(table.free.len(), 5);
     }
 }
