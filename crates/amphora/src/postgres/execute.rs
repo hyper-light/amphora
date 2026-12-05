@@ -157,15 +157,18 @@ impl Database {
 /// schema through `pg_class` and `pg_attribute` (section 9).
 struct Catalog {
     conn: Option<Arc<Connection>>,
-    /// What the session's lookups are charged to: none bounds them by the schema's size alone.
+    /// What the kept answers are charged to, as caches ([`Use::Caches`]): 19 keeps its relcache in
+    /// `CacheMemoryContext`, apart from its sessions' portals and statements
+    /// (src/backend/utils/mmgr/README). None bounds them by the schema's size alone.
     budget: Option<Arc<Budget>>,
     answers: RefCell<Answers>,
     /// The catalog queries run, for [`Executor::catalog_reads`].
     reads: Cell<u64>,
 }
 
-/// What the catalog answered of one schema of the connection's (`RelationCacheInvalidate`'s
-/// relcache, src/backend/utils/cache/relcache.c): each answer is a function of the schema alone,
+/// What the catalog answered of one schema of the connection's (19's relcache,
+/// src/backend/utils/cache/relcache.c, emptied by `RelationCacheInvalidate`): each answer is a
+/// function of the schema alone,
 /// since `pg_class` and `pg_attribute` are the built-in rows and the schema's tables. A schema is
 /// never changed in place while a `Weak` to it is held (`Schema::try_make_mut` copies it, as
 /// `Arc::get_mut` refuses), and the `Weak` keeps a later schema from taking its address, so the
@@ -209,7 +212,7 @@ impl Catalog {
         Some(answers)
     }
 
-    /// Keeps an answer read of schema `of`, `bytes` of the session's, when `of` is still the
+    /// Keeps an answer read of schema `of`, `bytes` of the caches', when `of` is still the
     /// connection's and the budget has room: an answer it has no room for is read again when asked.
     fn keep(&self, of: &Weak<Schema>, bytes: usize, keep: impl FnOnce(&mut Answers)) {
         let Some(mut answers) = self.answers() else {
@@ -219,7 +222,7 @@ impl Catalog {
             return;
         }
         if let Some(budget) = &self.budget {
-            match budget.take(Use::Sessions, u64::try_from(bytes).unwrap_or(u64::MAX)) {
+            match budget.take(Use::Caches, u64::try_from(bytes).unwrap_or(u64::MAX)) {
                 Ok(charge) => answers._held.push(charge),
                 Err(_) => return,
             }
