@@ -1,0 +1,272 @@
+# Amphora Configuration, Self-Tuning Physics & Operations Guide
+
+> **Core philosophy:** Traditional databases hand operators 300+ brittle magic numbers (`shared_buffers`, `checkpoint_timeout`, `election_timeout_ms`, `wal_batch_size`) that go stale the moment traffic shifts or disks age. Amphora rejects arbitrary constants: **every runtime limit, batch wave, eviction tier, concurrency mode, and consensus timeout is derived from live measurements of your actual hardware, filesystem, and network.**
+>
+> **Companion documents:** [LABS_AND_DEMOS.md](LABS_AND_DEMOS.md) · [INTERNALS.md](INTERNALS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [DISTRIBUTED_ARCHITECTURE.md](DISTRIBUTED_ARCHITECTURE.md) · [SDKS.md](SDKS.md)
+
+---
+
+## Table of Contents
+
+1. [The Zero-Constant Philosophy: How Amphora Self-Tunes](#1-the-zero-constant-philosophy-how-amphora-self-tunes)
+2. [Single-Binary CLI Reference (`amphora` / `amphora.exe`)](#2-single-binary-cli-reference-amphora--amphoraexe)
+3. [Security, Authentication & Post-Quantum Hybrid mTLS 1.3](#3-security-authentication--post-quantum-hybrid-mtls-13)
+4. [Runtime & Verification Environment Switches (`AMPHORA_*`)](#4-runtime--verification-environment-switches-amphora_)
+5. [Platform, OS & Filesystem Guide (Linux, macOS `arm64`, Windows & Edge)](#5-platform-os--filesystem-guide-linux-macos-arm64-windows--edge)
+6. [Built-In Observability: `/metrics`, `/healthz` & `/readyz`](#6-built-in-observability-metrics-healthz--readyz)
+7. [Production Diagnostic Playbook (Symptom → Metric → Action)](#7-production-diagnostic-playbook-symptom--metric--action)
+
+---
+
+## 1. The Zero-Constant Philosophy: How Amphora Self-Tunes
+
+Why do we refuse to hardcode performance constants inside Amphora? Because a constant tuned on a 256-core NVMe server **breaks** on a 2-core Raspberry Pi, and a timeout tuned on a 0.2 ms LAN **causes election storms** on a 90 ms WAN or a loaded `btrfs`/`NTFS` volume.
+
+Instead, Amphora runs **eight closed-loop, hardware-grounded controllers** that continuously measure physical realities and converge automatically:
+
+```mermaid
+flowchart TB
+    subgraph Boot ["Boot-Once Hardware Calibration (Zero Hot-Path Syscalls)"]
+        MP["MachineProfile & hyper-rt Calibration (40 ms)\nCPU cores · Cache-line size · Physical RAM / cgroup v2\nMonotonic clock resolution · Disk barrier & direct-I/O probe"]
+    end
+
+    subgraph StorageLoops ["Local Storage & Execution Controllers"]
+        Wave["AdaptiveWaveLaw (WAL Queueing)\nDouble-buffer (k=2) iff cohort apply A > flush F\n2-point affine prediction: T(q) = d1 + ((dm - d1)/(nm - 1))(q - 1)"]
+        Cache["SIEVE Page Cache + Unified memory::Budget\n1-bit hand eviction (zero hot-path lock contention)\nHard per-use memory accounting (no OOM surprises)"]
+        CC["Online Concurrency Selector (DelayPart / Escrow / SSI)\nTracks live abort rate & key skew -> promotes hot keys\nto Bamboo/Escrow or MV3C partial repair automatically"]
+        JIT["Copy-and-Patch JIT Ski-Rental Gate\nCompiles hot VDBE plans (<50 us) only once\nobserved interpreted spend proves payback"]
+    end
+
+    subgraph ClusterLoops ["Distributed Consensus & Network Controllers"]
+        Live["hyper-liveness + hyper-timing (NFD-E + Lifeguard)\nJointly minimizes unavailability U(eta, alpha, W)\nfrom kernel rx stamps, timer lateness G, flush & MTBF"]
+        Patience["Quorum Patience + Late Homework RoundBudget\nLearns follower answer tails & backlog growth rate;\nextends progressing rounds up to election ceiling"]
+        Window["2 x BDP Inflight Window + Drain-Bounded Queues\nSizes replication window to 2 repair RTTs;\nbounds LazyLog unordered bytes to target_seal_ns"]
+    end
+
+    MP --> StorageLoops
+    MP --> ClusterLoops
+```
+
+### What Each Self-Tuning Controller Replaces
+
+| Traditional Knob (Other DBs) | Amphora Self-Tuning Replacement | How It Adapts Automatically |
+|---|---|---|
+| `wal_writer_delay`, `commit_delay` | **`AdaptiveWaveLaw` + Natural Group Commit** | Measures exact cohort apply time ($A$) vs. disk flush time ($F$); coalesces (`k=1`) when disk-bound and double-buffers (`k=2`) whenever $A > F$, with **zero sleep timers** |
+| `shared_buffers`, `work_mem` | **Unified Process `memory::Budget` + `SIEVE`** | Reads OS RAM and container **cgroup v2** limits once at startup; charges page cache, sessions, WAL buffers, and FFI handle tables against one shared budget |
+| `heartbeat_ms`, `election_timeout_ms` | **`hyper-timing` NFD-E ($\eta, \alpha$) + Ongaro Span ($W$)** | Solves $(\eta, \alpha, W)$ jointly via golden-section search to minimize expected unavailability $U$, grounded in kernel NIC timestamps, timer lateness $G$, disk flush time, and fleet MTBF |
+| `rpc_timeout_ms` | **Late Homework `RoundBudget` (`DeadlineExtender`)** | Opens rounds to `max(period, measured_tail)` and grants bounded extensions *only* while `ProgressWitness` proves monotonic replies, never exceeding election ceiling |
+| `max_replication_inflight` | **`inflight_window(2 × BDP)`** | Sizes outbound append windows to twice the path's bandwidth-delay product (matching `REPAIR_ROUND_TRIPS = 2`), keeping WAN pipes 100% saturated without bufferbloat |
+| `max_wal_size` (replica log) | **Tail-Share Learned Log Limit (`database_log_limit_bytes`)** | Derives database log cap from measured filesystem room and restart-replay share of the `p99.9` tail (`amphora_replica_database_log_limit_bytes`) |
+| `max_connections` | **Learned Session Admission Limit (`amphora_daemon_sessions_limit`)** | Derived from file-descriptor budget and per-session memory charge (overridable downward via `--max-connections`) |
+| `jit_above_cost` | **Copy-and-Patch Ski-Rental Gate** | Tracks per-statement execution spend and compiles hot plans in `<50 µs` without a single magic planner-cost constant |
+
+---
+
+## 2. Single-Binary CLI Reference (`amphora` / `amphora.exe`)
+
+Amphora ships as **one single self-contained executable** (`amphora` on Linux/macOS `arm64`, `amphora.exe` on Windows `amd64`/`arm64`) containing both the multi-protocol server daemon and the full operator/developer CLI.
+
+### Subcommand Overview
+
+| Subcommand | Role | Examples |
+|---|---|---|
+| `amphora start` | Runs the unified thread-per-core `hyper-rt` multi-protocol server (PostgreSQL 19 wire + native `Q`/`C`/`R`/`H` mTLS + `AF_UNIX` local owner + `/metrics`, `/healthz`, `/readyz`) | `amphora start --data ./data --pg 127.0.0.1:5432 --metrics 127.0.0.1:9090` |
+| `amphora sql` | Interactive REPL or one-shot SQL execution against a local file, data directory, or running daemon (`--dialect sqlite\|postgres`) | `amphora sql ./data --dialect postgres "SELECT version()"` |
+| `amphora status` | Inspects health, readiness, active sessions, memory budget, and replica state of a running node | `amphora status 127.0.0.1:9090` |
+| `amphora bench` | Runs built-in calibrated OLTP / point-read / write throughput & `p99.9` tail-latency benchmark | `amphora bench --data ./bench-data --rows 100000` |
+| `amphora backup` | Online atomic backup of both `state.db` and `postgres.db` into an archive directory without blocking writers | `amphora backup ./data ./backups/2026-12-04` |
+| `amphora restore` | Atomic restore (with optional point-in-time recovery via `--at-second S`) | `amphora restore ./backups/2026-12-04 ./restored --at-second 1764860000` |
+| `amphora serve` / `health` / `ask` / `member` / `drill` | Direct cluster-member operations: Raft membership (`AddLearner`, `Promote`, `Remove`, leadership `transfer`), health checks, and live production fire drills (`drill`) | `amphora health ...` · `amphora member ...` · `amphora drill ...` |
+| `amphora postgres` | Standalone PostgreSQL 19 wire listener for a specific database file and roles file | `amphora postgres --listen 127.0.0.1:5432 --roles roles.toml --database app.db` |
+
+### `amphora start` Flag Reference
+
+Every flag in [`crates/amphora/src/daemon.rs`](../crates/amphora/src/daemon.rs):
+
+| Flag | Default | Description |
+|---|---|---|
+| `--data DIR` | `./amphora-data` | Data directory holding `state.db` (`SqliteDialect` + `Records` + Raft) and `postgres.db` (`PostgresDialect`). Protected by a single-owner process lock so two daemons can never corrupt the same directory. |
+| `--pg ADDR\|off` | `127.0.0.1:5432` (single-node)<br>`off` (when `--peers` is set) | PostgreSQL 19 wire listener address. Supports plaintext (loopback), `SSLRequest` + `SCRAM-SHA-256-PLUS`, and direct TLS with ALPN `postgresql`. |
+| `--listen ADDR\|off` | `off` (single-node)<br>required for peers | Native Amphora wire (`Q`/`C`/`R`/`H`) and Raft peer transport address (TLS 1.3 / mTLS). |
+| `--metrics ADDR\|off` | `off` | Lock-free HTTP observability listener serving `/metrics`, `/healthz`, and `/readyz`. |
+| `--local PATH\|off\|none` | `<data>/amphora.sock` | Authenticated local `AF_UNIX` owner socket (verifies caller OS UID via peer credentials) for ultra-low-latency same-host CLI and SDK handoff. |
+| `--peers ID@HOST:PORT,...` | *(single-node)* | Enables replicated Raft cluster mode (`ClusterMode::Replicated`) with the listed peer IDs and addresses. Requires `--node`. |
+| `--node ID` | *(required with `--peers`)* | Unique, never-reused `u64` Raft node ID for this replica. |
+| `--region NAME` | *(none)* | Region label used by `Rule::Home` / `Rule::Global` placement and locality-optimized routing (e.g., `us-west`, `eu-central`). |
+| `--roles FILE` | loopback default `amphora`/`amphora` | PostgreSQL role & SCRAM credential file. **Mandatory whenever `--pg` binds to a non-loopback address** (fail-closed!). |
+| `--max-connections N` | *(auto-derived)* | Caps concurrent client sessions below the auto-derived file-descriptor & memory limit. |
+| `--deadline-ms MS` | *(engine default)* | Default server-side operation deadline in milliseconds. |
+| `--cert PEM` & `--key PEM` | *(none)* | Server TLS 1.3 certificate chain and private key (must be provided together). Supports live reload without restarting! |
+| `--roots PEM` | *(none)* | Client CA bundle enabling **mutual TLS (mTLS)** peer & client certificate verification (`WebPkiClientVerifier`). |
+| `--tls-mode required\|optional` | `optional` (or `required` if mTLS) | When `required`, rejects all plaintext connections (requires `--cert` and `--key`; fails closed at startup if missing). |
+
+### Data Directory Layout & Storage Separation
+
+```text
+./amphora-data/
+├── state.db          # SqliteDialect + Records + native Q/C + Raft replicated state
+├── postgres.db       # PostgresDialect + versioned MVCC storage (single-node PG 19 wire)
+├── raft-log/         # hyper-log durable Raft WAL (barrier-ordered frames, W3D-3b)
+└── amphora.sock      # Authenticated AF_UNIX local owner handoff socket
+```
+
+> **Fail-Closed Safety Note:** Opening two conflicting SQL dialects on the same underlying database file is strictly refused (`s0_3_2_a_second_dialect_on_an_open_database_is_refused`). Likewise, because `postgres.db` is currently node-local, `amphora start --peers ...` defaults `--pg` to `off` and fails closed (`DaemonStartError::ReplicatedPostgresUnsupported`) if you explicitly combine `--peers` with `--pg` until Raft-replicated PostgreSQL storage is enabled for your release.
+
+### Ready-to-Run Deployment Examples
+
+#### 1. Local Developer / Single-Node Workstation
+```bash
+# Starts PG 19 wire on 127.0.0.1:5432, local AF_UNIX socket, and Prometheus /metrics on :9090
+amphora start \
+  --data ./dev-data \
+  --pg 127.0.0.1:5432 \
+  --metrics 127.0.0.1:9090
+
+# Connect immediately with psql, Python, Node.js, or amphora sql!
+psql "postgresql://amphora:amphora@127.0.0.1:5432/postgres"
+```
+
+#### 2. Production 3-Node Multi-Fate Replicated Cluster (Post-Quantum mTLS)
+Run one instance per independent physical host / rack / Availability Zone:
+
+```bash
+# On Node 1 (Fate / AZ-a: 10.0.1.11)
+amphora start \
+  --data /var/lib/amphora \
+  --node 1 \
+  --region us-west-a \
+  --listen 10.0.1.11:7432 \
+  --peers 1@10.0.1.11:7432,2@10.0.2.12:7432,3@10.0.3.13:7432 \
+  --cert /etc/amphora/node1.pem \
+  --key /etc/amphora/node1.key \
+  --roots /etc/amphora/cluster-ca.pem \
+  --tls-mode required \
+  --metrics 127.0.0.1:9090
+```
+
+---
+
+## 3. Security, Authentication & Post-Quantum Hybrid mTLS 1.3
+
+Amphora is **secure and fail-closed by default**:
+
+1. **Strict TLS 1.3 Only (Zero Downgrade):** Both the daemon (`crates/amphora/src/daemon.rs`) and peer transport (`crates/amphora/src/transport/network.rs`) enforce **TLS 1.3 exclusively** via `hyper-tls` (`aws-lc-rs`) — TLS 1.0, 1.1, and 1.2 are disabled at compile/config time.
+2. **Post-Quantum Hybrid Key Exchange by Default:** Protects cluster replication and client traffic against *"harvest now, decrypt later"* quantum adversaries using NIST-standardized ML-KEM hybrid groups in priority order:
+   1. **`SECP384R1MLKEM1024`** (ECDH P-384 + ML-KEM-1024 — primary preference)
+   2. **`X25519MLKEM768`** (X25519 + ML-KEM-768)
+   3. **`SECP256R1MLKEM768`** (ECDH P-256 + ML-KEM-768)
+   Paired exclusively with 256-bit AEAD ciphers: **`TLS13_AES_256_GCM_SHA384`** and **`TLS13_CHACHA20_POLY1305_SHA256`**.
+3. **Fail-Closed Non-Loopback Authentication:** Binding `--pg` to `0.0.0.0` or any non-loopback IP without `--roles` refuses to start (`NonLoopbackPostgresWithoutRoles`). Over TLS, PostgreSQL clients negotiate **`SCRAM-SHA-256-PLUS`** with TLS channel binding to defeat MITM relay attacks.
+4. **Authenticated Peer Identity on Every Raft Frame:** Raft itself does not authenticate RPCs; Amphora binds every Raft `step` to the mTLS verified peer identity, preventing spoofed votes or forged `AppendEntries`.
+5. **Live Zero-Downtime Certificate Reload:** Rotating `--cert` / `--key` / `--roots` reloads TLS credentials cleanly in-place without dropping active sessions; every reload attempt increments `amphora_daemon_tls_reloads_total{outcome="ok"|"error"}`.
+6. **Authenticated Local `AF_UNIX` Handoff:** `--local` verifies the connecting process's OS UID (`SO_PEERCRED` / `LOCAL_PEERCRED`) and rejects cross-user local connections (`local_peer_rejected`).
+
+---
+
+## 4. Runtime & Verification Environment Switches (`AMPHORA_*`)
+
+Because Amphora self-tunes, production deployments need **almost zero environment variables**. Most `AMPHORA_*` variables belong strictly to CI, chaos testing, and benchmark harnesses:
+
+| Variable | Scope | Purpose |
+|---|---|---|
+| `AMPHORA_READ_CHECKOUT` | Runtime / A/B | Overrides the reader checkout strategy (`Slots` by default — zero-contention per-core read slots). Keep default in production. |
+| `AMPHORA_COMMIT` | Build-time | Embeds exact Git SHA into `amphora --version`. |
+| `AMPHORA_POWER_SEEDS` | Verification harness | Seed range `from:count` (default `0:10000`) for the 10,000-seed power-cut durability nemesis (`bench/power_nemesis.sh`). |
+| `AMPHORA_POWER_WORKERS` | Verification harness | Parallel worker threads for power-cut nemesis (defaults to host CPU cores). |
+| `AMPHORA_ORACLE_SEEDS` | Verification harness | Seeded histories count (default `200`) for the concurrency-control behavioral oracle (`cc_behavioral_oracle.rs`). |
+| `AMPHORA_RESHARD_OPS` / `AMPHORA_RESHARD_SEEDS` | Verification harness | Number of automated split/merge/move ops (default `300`) and seeds for resharding zero-loss tests. |
+| `AMPHORA_STALL_SECONDS` | Measurement lab | Duration in seconds (default `1800`) for multi-owner disk-stall & quorum-patience measurements. |
+| `HYPER_RAFT_SEED` / `HYPER_RAFT_SEEDS` / `HYPER_RAFT_STEPS` | Consensus verification | Reproduces exact deterministic `hyper-raft` simulation schedules (`HYPER_RAFT_SEED=42 cargo test -p hyper-raft`). |
+
+---
+
+## 5. Platform, OS & Filesystem Guide (Linux, macOS `arm64`, Windows & Edge)
+
+Amphora supports **Linux (`amd64`/`arm64`)**, **macOS (`arm64` Apple Silicon ONLY — Intel macOS is not supported)**, and **Windows (`amd64`/`arm64`)** — engineered to scream on both a 2-core edge device and a 256-core NVMe server.
+
+### 5.1 Linux (`amd64` & `arm64` — All Major Distros)
+
+* **Kernel & I/O Ring (`io_uring`):** Use Linux **5.15+** (6.1+ / 6.6+ LTS recommended) to unlock Amphora's registered-buffer **`io_uring`** engine (`CoroBase` async submission + completion rings). On locked-down containers where `io_uring` syscalls are blocked by seccomp, Amphora detects the refusal at boot and falls back cleanly without crashing.
+* **NVMe Direct FUA & FDP:** On NVMe drives supporting **Force Unit Access (FUA)** and **Flexible Data Placement (FDP)**, Amphora writes barrier-ordered solo Raft frames in **1 flush** (`W3D-3b`) and tags WAL streams separately from B-tree/columnar compaction streams to slash SSD write amplification.
+* **Filesystem Selection (Measured Reality):**
+  * **Best overall for production OLTP:** **`ext4`** (mounted `noatime`) or **`XFS`** (mounted `noatime`) on raw NVMe or RAID-10. Predictable `fdatasync` latency (`p99` 1–4 ms).
+  * **Caution with `btrfs` & `ZFS` CoW filesystems:** Our real-host stall measurements (`docs/research/owner-stalls.md`) proved that under heavy concurrent load, **`btrfs` `fdatasync` tails spike from 3 ms (calm) to 1.34 s (`p99`) and 5.6 s (`max`)** due to CoW metadata tree serialization! While Amphora's Quorum Patience and `Durability::Replicated(Fates)` absorb those tails safely, for optimal `Persisted` latency on `btrfs` set `chattr +C` (`nodatacow`) on the `--data` directory (before creating files) or place `raft-log/` on a dedicated `ext4`/`XFS` partition.
+* **Containers & cgroups v2:** Amphora reads **cgroup v2** memory and CPU quotas directly at startup so `memory::Budget` never exceeds your Kubernetes pod `limits.memory`. Always set `limits.memory == requests.memory` (Guaranteed QoS) and raise file descriptors (`LimitNOFILE=65536` in systemd).
+* **Swap & Memory:** Set `vm.swappiness=1` (or disable swap on dedicated DB nodes) so the kernel never pages out `SeqlockPagePool` or Raft state while latency-sensitive writes run.
+
+### 5.2 macOS (`arm64` Apple Silicon Only)
+
+* **Architecture:** Exclusively **`aarch64-apple-darwin`** (M1/M2/M3/M4 series). Intel Macs (`x86_64-apple-darwin`) are explicitly not supported.
+* **True Power-Safe 1-Flush Durability (`W3D-3b`):** Plain POSIX `fsync()` on macOS does **not** flush the Apple SSD volatile write cache! Amphora uses **`F_BARRIERFSYNC`** to order WAL frames before confirmation records followed by a **single `F_FULLFSYNC`** — achieving **strict power-cut safety at 1 flush per solo frame** instead of 2!
+* **APFS & Memory Hygiene:** Amphora pre-warms its slab allocators and avoids per-commit `mmap`/`madvise(MADV_FREE_REUSE)` thrashing (which our macOS profiling caught burning 15–16% CPU and inflating `libmalloc` magazine RSS by up to 49%). Keep at least 15% free APFS space so APFS copy-on-write metadata allocation never stalls `F_FULLFSYNC`.
+
+### 5.3 Windows (`amd64` & `arm64`)
+
+* **Async I/O Engine:** Automatically probes Windows **`CreateIoRing`** (Windows 11 / Windows Server 2022+) with transparent fallback to **IOCP** on earlier builds.
+* **Barriered 1-Flush Durability (`W3D-3b`):** Opens a paired write-through handle directly from the primary handle via Win32 **`ReOpenFile`** (`FILE_FLAG_WRITE_THROUGH`, matching `FILE_FLAG_NO_BUFFERING` policy so Windows Cache Manager never mixes cached and unbuffered handles), racing write-through against `FlushFileBuffers` dynamically via `Costs::flushing_is_cheaper()`.
+* **Critical Windows Operator Step — Antivirus Exclusions:** Add your `--data` directory to **Windows Defender real-time scan exclusions** (`Add-MpPreference -ExclusionPath "C:\amphora-data"`). Real-time filter drivers inspecting every WAL write can add 10–50 ms of random `p99` jitter per commit!
+* **NTFS Settings:** Disable 8.3 short-name generation and last-access updates (`fsutil behavior set disablelastaccess 1`) on the data volume. Run `amphora.exe start` under Windows Service Control Manager (SCM) with graceful shutdown timeout $\ge 30\text{ s}$ so `Lifecycle` drains in-flight requests cleanly.
+
+### 5.4 Low-Resource / "Toaster" & Edge Deployments (2 Cores, 512 MiB–2 GiB RAM)
+
+Amphora was deliberately engineered to feel effortless on constrained edge devices (Raspberry Pi 4/5 `arm64`, 1–2 vCPU cloud micro-VMs, local developer laptops):
+* `MachineProfile` detects core count and available RAM once at boot and scales `hyper-rt` worker shards, `SIEVE` page cache, and `amphora_daemon_sessions_limit` down cleanly — **zero config edits required**.
+* Because steady-state queries and Raft heartbeats allocate **0 bytes** and `FfiRowBatch` reuses fixed slabs, RSS stays flat without GC spikes or allocator ballooning.
+* On flash/SD-card edge storage, batch writes into transactions of 100–1,000 rows so `AdaptiveWaveLaw` amortizes `fsync` wear across large cohorts.
+
+---
+
+## 6. Built-In Observability: `/metrics`, `/healthz` & `/readyz`
+
+Enabling `--metrics 127.0.0.1:9090` serves three lock-free HTTP endpoints directly from `AtomicU64` counters ([`crates/amphora/src/metrics_http.rs`](../crates/amphora/src/metrics_http.rs)) — **zero locks on the commit path** and strictly bounded label cardinality:
+
+| Endpoint | HTTP Response | Operational Purpose |
+|---|---|---|
+| `GET /healthz` | `200 OK` | Pure process liveness probe (Kubernetes `livenessProbe`). Returns `200` as long as the daemon event loop is alive. |
+| `GET /readyz` | `200 OK` or `503 Service Unavailable` | Traffic readiness probe (Kubernetes `readinessProbe` / load balancer health check). Immediately flips to `503` during startup, graceful `SIGTERM` drain, or if this replica is **fenced**. |
+| `GET /metrics` | `200 OK` (Prometheus text 0.0.4) | Full daemon + memory + Raft replica telemetry in standard Prometheus base units (`_total`, `_seconds`, `_bytes`). |
+
+### Complete Prometheus Metric Reference
+
+#### Daemon & Session Metrics
+| Metric Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `amphora_daemon_up` | `gauge` | — | `1` while the daemon process is alive. |
+| `amphora_daemon_ready` | `gauge` | — | `1` when accepting new traffic; `0` when starting, draining, fenced, or stopped. |
+| `amphora_daemon_sessions_active` | `gauge` | `protocol="pg"\|"native"\|"local"` | Currently open client sessions per protocol. |
+| `amphora_daemon_sessions_limit` | `gauge` | — | Current learned (or `--max-connections` capped) session admission ceiling. |
+| `amphora_daemon_connections_accepted_total` | `counter` | `protocol="pg"\|"native"\|"local"\|"metrics"` | Total accepted connections since start. |
+| `amphora_daemon_connections_refused_total` | `counter` | `reason="full"\|"shutting_down"\|"fenced"\|"memory"` | Refused connections — **alert immediately on rising `fenced` or `memory`!** |
+| `amphora_daemon_queries_total` | `counter` | `protocol`, `outcome="ok"\|"error"` | Total executed queries by protocol and outcome. |
+| `amphora_daemon_query_duration_seconds_total` | `counter` | `protocol` | Cumulative query duration (divide `rate()` by `rate(queries_total)` for mean latency). |
+| `amphora_daemon_inflight_requests` | `gauge` | — | Active operations currently tracked by `Lifecycle` for graceful drain. |
+| `amphora_daemon_tls_reloads_total` | `counter` | `outcome="ok"\|"error"` | Live TLS certificate reload attempts — **alert on any `outcome="error"`!** |
+| `amphora_daemon_memory_held_bytes` | `gauge` | `use` | Bytes charged to the shared process memory budget broken down by subsystem (`Use`). |
+| `amphora_daemon_memory_resident_bytes` | `gauge` | — | OS process Resident Set Size (RSS) in bytes. |
+| `amphora_daemon_peer_records_shed_total` | `counter` | — | Outbound Raft peer records shed because a slow/dead peer's queue hit its learned bound (prevents slow followers from OOMing the leader!). |
+| `amphora_daemon_metrics_scrapes_total` | `counter` | — | Total `/metrics` scrapes served. |
+
+#### Replicated Consensus & Storage Metrics
+| Metric Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `amphora_replica_commits_total` | `counter` | quorum type (`classic` / `held`) | Entries committed as leader, split by whether durable disk quorum or multi-fate held quorum won the race! |
+| `amphora_replica_flush_backlog_entries` | `gauge` | — | Applied entries waiting on background database-log flush. Sustained growth means disk write bandwidth is saturated. |
+| `amphora_replica_database_log_bytes` | `gauge` | — | Current replica database log length in bytes. |
+| `amphora_replica_database_log_limit_bytes` | `gauge` | — | Learned replica database log ceiling derived from filesystem room & restart-tail share. |
+
+---
+
+## 7. Production Diagnostic Playbook (Symptom → Metric → Action)
+
+| # | Symptom | Key Metrics to Check First | Likely Root Cause | Immediate Operator Action |
+|---|---|---|---|---|
+| **1** | **Clients rejected with `MemoryBudget` or `Busy`** | `amphora_daemon_connections_refused_total{reason="full"\|"memory"}` & `amphora_daemon_memory_held_bytes{use}` | Session limit hit, unclosed cursors/branches pinning memory, or container cgroup limit too small | Inspect `use` breakdown; fix leaked client handles (`with` / `await using`); raise container memory limit or add a connection pooler |
+| **2** | **Node stops serving traffic (`/readyz` = `503`)** | `amphora_daemon_ready == 0`, `amphora_daemon_connections_refused_total{reason="fenced"}` | Replica was fenced (contradictory fate map, removed from membership, or reshard cutover fence) | Check daemon logs for exact `Refusal::Fenced` reason; reconcile membership / fate config or route traffic to new group owner |
+| **3** | **Write `p99` / `p99.9` suddenly jumps from 2 ms to 200+ ms** | `amphora_replica_commits_total` (drop in `held` share), `amphora_replica_flush_backlog_entries` | A peer is suspected by `hyper-liveness` (forcing fallback from fast `Replicated` held quorum to disk flush), OR local disk is stalling (e.g., btrfs CoW / Windows Defender / dying SSD) | Check peer liveness & `dmesg`/SMART on all 3 voters; verify Defender exclusions on Windows or `nodatacow`/ext4 on Linux |
+| **4** | **Leader changing repeatedly ("flapping")** | `FlappingStatus` logs, `amphora_daemon_peer_records_shed_total`, `amphora_replica_flush_backlog_entries` | Chronic packet loss, severe asymmetric partition, or extreme host CPU starvation stalling the leader's owner thread | Inspect NIC drops/retransmits (`ethtool -S` / `netstat -s`), check CPU steal/cgroup throttling, verify heartbeats aren't hitting a misconfigured firewall |
+| **5** | **Leader shedding peer records** | `rate(amphora_daemon_peer_records_shed_total[5m]) > 0` | One follower is offline or severely slower than leader's write rate; leader is protecting its own RAM by shedding excess outbound frames (follower will catch up via log/snapshot once healthy) | Identify the lagging/down follower via `amphora health`; restore network or replace dead disk |
+| **6** | **Follower write retries spiking** | `amphora_daemon_queries_total{outcome="error"}`, `replication.write_slot_*` telemetry | High contention on same hot keys from follower + leader simultaneously | Route heavy hot-key writers directly to the group leader (or batch commutative counter updates so Bamboo/Escrow eliminates conflicts) |
+| **7** | **Disk usage growing steadily on a replica** | `amphora_replica_database_log_bytes` approaching `amphora_replica_database_log_limit_bytes` | Background checkpoint/compaction blocked by a long-running open read transaction or abandoned speculative branch | Find and close long-lived idle read transactions/cursors; check disk I/O saturation |
+| **8** | **Clients see `UnknownOutcome` (`08007`)** | Correlate with leader transfer, crash, or network blip timestamps | Leader failed or connection dropped *after* write submission and before acknowledgement | Expected under crash/partition — confirm application uses idempotency keys (see [SDKS.md §6](SDKS.md#6-error-model-postgresql-19-sqlstates--safe-retries)) |
+| **9** | **TLS certificate rotation failing** | `amphora_daemon_tls_reloads_total{outcome="error"} > 0` | New PEM file unreadable, key/cert mismatch, or expired CA chain (daemon kept previous valid cert live!) | Inspect error log (`native_mtls_failed` / reload error), fix PEM permissions/chain, re-trigger reload before old cert expires |
+| **10** | **`Record::Uncertain` or `Corrupt` logged** | Storage / `hyper-log` error logs | Silent disk bit-rot or non-power-safe storage cache violating write barriers | **Take node offline immediately** (add replacement learner → promote → remove bad node); run SMART/NVMe diagnostics on hardware |
