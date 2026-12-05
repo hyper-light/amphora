@@ -1377,6 +1377,121 @@ fn inline_mvcc_edge3_abort_and_savepoint_rollback() {
     verify_reopen_count_and_checksum(&io, &name, 1, fold_row(10, "kept-v1"));
 }
 
+/// AC-NS.2.1 (Inline MVCC): a savepoint rollback that rewrites the transaction's own inline insert
+/// past the room its cell has left moves the cell; commit stamps the moved, live cell and never
+/// the dead copy left behind, so the row reads back after 512 later commits, a checkpoint, and a
+/// reopen.
+#[test]
+fn inline_savepoint_rewrite_that_moves_the_cell_commits_the_live_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = conn.versioned_storage().unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO kv(id, val) VALUES (10, 'kept-version-one')")
+        .unwrap();
+    conn.execute("SAVEPOINT sp1").unwrap();
+    conn.execute("UPDATE kv SET val = 'x' WHERE id = 10")
+        .unwrap();
+    conn.execute("ROLLBACK TO sp1").unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    let mut ins = conn
+        .prepare("INSERT INTO kv(id, val) VALUES (?1, ?2)")
+        .unwrap();
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+    let mut checksum = fold_row(10, "kept-version-one");
+    for id in 1_000..1_512i64 {
+        let val = format!("tiny-{id}");
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(id)).unwrap();
+        ins.bind_at(p2, Value::from_text(val.clone())).unwrap();
+        ins.run_ignore_rows().unwrap();
+        checksum = checksum.wrapping_add(fold_row(id, &val));
+    }
+    let mut pt = conn.prepare("SELECT val FROM kv WHERE id = 10").unwrap();
+    assert_eq!(
+        pt.run_collect_rows().unwrap()[0][0].to_text(),
+        Some("kept-version-one")
+    );
+    storage
+        .checkpoint(amphora_engine::CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    drop((ins, pt, conn, storage, db));
+
+    verify_reopen_count_and_checksum(&io, &name, 513, checksum);
+    let reopen = Database::open(
+        io,
+        &name,
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+    )
+    .unwrap();
+    let c = reopen
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let mut pt = c.prepare("SELECT val FROM kv WHERE id = 10").unwrap();
+    assert_eq!(
+        pt.run_collect_rows().unwrap()[0][0].to_text(),
+        Some("kept-version-one")
+    );
+}
+
+/// AC-NS.2.1: closing a connection inside an explicit transaction that wrote only an attached
+/// database ends that transaction: another connection sees none of its rows and writes the table
+/// without waiting on it.
+#[test]
+fn close_inside_explicit_txn_rolls_back_its_attached_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.db");
+    let db = Database::open(
+        Arc::new(PlatformIO::new().unwrap()),
+        main.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_attach(true)),
+    )
+    .unwrap();
+    let aux = dir.path().join("aux.db");
+    let attach = format!("ATTACH '{}' AS aux", aux.to_str().unwrap());
+
+    let c1 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    c1.execute(&attach).unwrap();
+    c1.execute("CREATE TABLE aux.t (x INTEGER)").unwrap();
+    c1.execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+        .unwrap();
+    c1.execute("BEGIN").unwrap();
+    c1.execute("INSERT INTO aux.t VALUES (1)").unwrap();
+    c1.execute("INSERT INTO kv(id, val) VALUES (7, 'c1')")
+        .unwrap();
+    c1.close().unwrap();
+
+    let c2 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    c2.execute(&attach).unwrap();
+    let mut cnt = c2.prepare("SELECT count(*) FROM aux.t").unwrap();
+    assert_eq!(cnt.run_collect_rows().unwrap()[0][0].as_int(), Some(0));
+    c2.execute("INSERT INTO aux.t VALUES (2)").unwrap();
+    let mut all = c2.prepare("SELECT x FROM aux.t").unwrap();
+    let rows = all.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_int(), Some(2));
+    c2.execute("INSERT INTO kv(id, val) VALUES (7, 'c2')")
+        .unwrap();
+    let mut kv = c2.prepare("SELECT val FROM kv").unwrap();
+    let rows = kv.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].to_text(), Some("c2"));
+    assert!(c1.get_auto_commit());
+}
+
 /// AC-NS.2.1 (Inline MVCC Edge Case 4): Second transaction updating or deleting a committed
 /// inline cell while `ts_1 > lwm` promotes cleanly to `UndoSlabBank + HeadShard` preserving both
 /// pre-insert (`absent`) and post-insert (`v1`) snapshot visibility; aborting preserves them too;

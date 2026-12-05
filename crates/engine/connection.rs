@@ -5546,6 +5546,16 @@ impl Connection {
         // Amphora: commits made at `PRAGMA synchronous = OFF` are durable once this returns; a
         // failure leaves the connection open, its error returned.
         self.each_versioned(|switch| switch.sync())?;
+        if self.get_tx_state() == TransactionState::None && !self.get_auto_commit() {
+            // AC-NS.2.1: an explicit transaction whose main pager never began one may still hold
+            // versioned or attached databases' transactions. A closed connection leaves `Drop`
+            // nothing to roll back, so they end here, before it is marked closed.
+            let _mutation_guard = self.begin_schema_mutation();
+            self.each_versioned(|switch| switch.finish(true))?;
+            self.rollback_attached_mvcc_txs(false);
+            self.rollback_attached_wal_txns();
+            self.auto_commit.store(true, Ordering::SeqCst);
+        }
         self.closed.store(true, Ordering::SeqCst);
         let pager = self.pager.load();
 
@@ -5573,6 +5583,7 @@ impl Connection {
                 self.rollback_attached_mvcc_txs(false);
                 self.rollback_attached_wal_txns();
                 self.set_tx_state(TransactionState::None);
+                self.auto_commit.store(true, Ordering::SeqCst);
             }
         }
         self.index_methods_on_transaction_rolled_back();

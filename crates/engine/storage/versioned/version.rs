@@ -52,7 +52,7 @@ use super::escrow_bamboo::{EscrowReservation, EscrowSlot, EscrowSlotId, EscrowTa
 use super::hdcc_caracal::{HotKeyController, HotKeySketch};
 use super::memory::{self, ReclaimGuard, Source};
 use super::page::{self, Flags};
-use super::pool::{Pool, PoolFrameHint};
+use super::pool::Pool;
 use super::redo::{self, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{BufferedLookup, HeaderMetadata, SavepointMark, TxnArena, WriteKind};
 use super::undo_slab::{
@@ -2529,10 +2529,8 @@ const INLINE_WRITES_CAP: usize = 4;
 #[derive(Clone, Copy, Debug)]
 struct InlineWriteLoc {
     changed_idx: usize,
-    leaf_page: u64,
     open_shard: u32,
-    frame_hint: Option<PoolFrameHint>,
-    writer_off: u16,
+    hint: InlineStampHint,
 }
 
 /// Inline capacity for per-transaction touched table-tree rowid tracking and savepoint marks.
@@ -4064,12 +4062,28 @@ impl Txn {
     /// Removes and returns the [`InlineWriteLoc`] matching `(tree_id, key)`, preserving ascending
     /// `changed_idx` ordering (cold path when a transaction promotes its own inline insert).
     fn remove_inline_write_for(&mut self, tree_id: u64, key: &[u8]) -> Option<InlineWriteLoc> {
-        let pos = self.inline_writes.iter().rposition(|w| {
+        let pos = self.inline_write_pos(tree_id, key)?;
+        Some(self.inline_writes.remove(pos))
+    }
+
+    /// Position in `inline_writes` of the [`InlineWriteLoc`] of `(tree_id, key)`.
+    fn inline_write_pos(&self, tree_id: u64, key: &[u8]) -> Option<usize> {
+        self.inline_writes.iter().rposition(|w| {
             self.changed
                 .get(w.changed_idx)
                 .is_some_and(|(t, k)| *t == tree_id && k.as_slice() == key)
-        })?;
-        Some(self.inline_writes.remove(pos))
+        })
+    }
+
+    /// Points the [`InlineWriteLoc`] of `(tree_id, key)` at where the transaction's latest rewrite
+    /// of its own inline cell left it, so commit stamps the live cell.
+    fn refresh_inline_hint(&mut self, tree_id: u64, key: &[u8], hint: InlineStampHint) {
+        if let Some(loc) = self
+            .inline_write_pos(tree_id, key)
+            .and_then(|pos| self.inline_writes.get_mut(pos))
+        {
+            loc.hint = hint;
+        }
     }
 
     /// Reserves (or pops from the recycled `key_pool`) `noted_key` and grows `self.changed`
@@ -4849,6 +4863,12 @@ fn no_tree(id: u64) -> LimboError {
     LimboError::InternalError(format!("versioned storage: no tree {id}"))
 }
 
+/// Whether `cell` is one a promotion ([`VTree::take`]) moved out of the leaf into a head: a
+/// versioned cell no longer carrying an inline writer.
+fn promoted_cell(cell: Cell<'_>) -> bool {
+    cell.flags.versioned && cell.inline_writer.is_none()
+}
+
 fn unknown_writer(writer: u64) -> LimboError {
     LimboError::InternalError(format!(
         "versioned storage: a version written by transaction {} the clock no longer knows",
@@ -4994,17 +5014,27 @@ impl Clock {
     /// `pending_seal_from`, so a `visible` read here is never newer than the clamps read after it.
     #[inline]
     pub fn advance_durable(&self, ts: Ts) {
-        let mut clamped = ts.min(self.visible.load(Ordering::Acquire));
-        if self.epoch_dirty.load(Ordering::Acquire) {
-            clamped = clamped.min(self.epoch_base.load(Ordering::Acquire));
-        }
-        clamped = clamped.min(self.pending_seal_from.load(Ordering::Acquire));
-        if self.seal_in_flight.load(Ordering::Acquire) != 0 {
-            clamped = clamped.min(self.seal_in_flight_from.load(Ordering::Acquire));
-        }
+        let clamped = ts
+            .min(self.visible.load(Ordering::Acquire))
+            .min(self.seal_fence());
         if self.durable_visible.load(Ordering::Acquire) < clamped {
             self.durable_visible.fetch_max(clamped, Ordering::Release);
         }
+    }
+
+    /// The newest timestamp no unsealed parallel epoch, pending seal, or seal still being
+    /// written holds back (`Ts::MAX` when none does): a parallel epoch's commits are durable
+    /// only once the `Op::EpochSeal` sealing them is (`T-T1.3.1`).
+    #[must_use]
+    pub fn seal_fence(&self) -> Ts {
+        let mut fence = self.pending_seal_from.load(Ordering::Acquire);
+        if self.epoch_dirty.load(Ordering::Acquire) {
+            fence = fence.min(self.epoch_base.load(Ordering::Acquire));
+        }
+        if self.seal_in_flight.load(Ordering::Acquire) != 0 {
+            fence = fence.min(self.seal_in_flight_from.load(Ordering::Acquire));
+        }
+        fence
     }
 
     /// Highest commit timestamp known to be both published and durable on disk.
@@ -5790,8 +5820,9 @@ impl Clock {
     }
 
     /// The newest timestamp a commit holds: `visible`, or past it a commit of the parallel epoch
-    /// not yet sealed into it. Reads the lanes before `visible`, so it misses a commit only while
-    /// a seal is folding that commit into `visible`.
+    /// not yet sealed into it. Reads the lanes before `visible`, and a seal ([`Clock::seal_locked`])
+    /// publishes `visible` before it zeroes the lanes, so a lane read as zeroed by a seal is
+    /// followed by a `visible` that holds what the seal folded in: no commit is missed.
     pub(crate) fn newest_committed(&self) -> Ts {
         let unsealed = self
             .par_lanes
@@ -5799,7 +5830,8 @@ impl Clock {
             .map(|lane| lane.max_ts.load(Ordering::Acquire))
             .max()
             .unwrap_or(0);
-        unsealed.max(self.visible.load(Ordering::Acquire))
+        std::sync::atomic::fence(Ordering::SeqCst);
+        unsealed.max(self.visible.load(Ordering::SeqCst))
     }
 
     /// Highest commit timestamp published on the parallel path (valid under
@@ -5851,25 +5883,30 @@ impl Clock {
         let mut last = self.visible.load(Ordering::Acquire);
         if self.epoch_dirty.load(Ordering::Acquire) {
             let prev_base = self.epoch_base.load(Ordering::Acquire);
-            let mut max_ts = last;
-            for lane in &self.par_lanes {
-                let m = lane.max_ts.swap(0, Ordering::AcqRel);
-                lane.local_seq.store(0, Ordering::Release);
-                if m > max_ts {
-                    max_ts = m;
-                }
-            }
+            // `publish_gate.write()` holds every parallel writer out, so no lane changes between
+            // this read and the zeroing below.
+            let max_ts = self
+                .par_lanes
+                .iter()
+                .map(|lane| lane.max_ts.load(Ordering::Acquire))
+                .fold(last, Ts::max);
             if max_ts > last {
                 // Before `visible`, so `advance_durable` never sees the epoch published without
                 // its pending seal.
                 self.pending_seal_from
                     .fetch_min(prev_base, Ordering::AcqRel);
-                self.visible.store(max_ts, Ordering::Release);
+                self.visible.store(max_ts, Ordering::SeqCst);
                 self.epoch_base.store(max_ts, Ordering::Release);
                 if max_ts > self.parallel_max_ts.load(Ordering::Relaxed) {
                     self.parallel_max_ts.store(max_ts, Ordering::Release);
                 }
                 last = max_ts;
+            }
+            // Only after `visible` holds the epoch, so `newest_committed` never reads a lane
+            // zeroed while `visible` still lacks its commits.
+            for lane in &self.par_lanes {
+                lane.max_ts.store(0, Ordering::Release);
+                lane.local_seq.store(0, Ordering::Release);
             }
             self.epoch_dirty.store(false, Ordering::Release);
         }
@@ -9133,10 +9170,8 @@ impl VTree {
                     };
                     if let Err(e) = txn.push_inline_write(InlineWriteLoc {
                         changed_idx,
-                        leaf_page: 0,
                         open_shard: u32::try_from(open_shard).unwrap_or(0),
-                        frame_hint: None,
-                        writer_off: 0,
+                        hint: InlineStampHint::default(),
                     }) {
                         self.remove_open_inline(open_shard, txn.id, key);
                         txn.undo_prepared_changed_push(noted_key);
@@ -9165,19 +9200,17 @@ impl VTree {
             },
         );
         match res {
-            Ok((true, final_leaf, writer_off, frame_hint)) => {
+            Ok((true, hint)) => {
                 if let Some((changed_idx, _)) = inline_added {
                     if let Some(loc) = txn.inline_writes.last_mut() {
                         if loc.changed_idx == changed_idx {
-                            loc.leaf_page = final_leaf;
-                            loc.frame_hint = frame_hint;
-                            loc.writer_off = writer_off;
+                            loc.hint = hint;
                         }
                     }
                 }
                 Ok(true)
             }
-            Ok((false, _, _, _)) => {
+            Ok((false, _)) => {
                 if grew {
                     let cb = clock.budget.credit_budget();
                     let mut payer = CreditPayer {
@@ -9296,20 +9329,9 @@ impl VTree {
             },
         );
         match res {
-            Ok((out, final_leaf, writer_off, frame_hint)) => {
+            Ok((out, hint)) => {
                 if updated_own_inline {
-                    for loc in txn.inline_writes.iter_mut().rev() {
-                        if txn
-                            .changed
-                            .get(loc.changed_idx)
-                            .is_some_and(|(t, k)| *t == self.id && k.as_slice() == key)
-                        {
-                            loc.leaf_page = final_leaf;
-                            loc.frame_hint = frame_hint;
-                            loc.writer_off = writer_off;
-                            break;
-                        }
-                    }
+                    txn.refresh_inline_hint(self.id, key, hint);
                 }
                 Ok(out)
             }
@@ -9466,10 +9488,11 @@ impl VTree {
                         };
                         if let Err(e) = txn.push_inline_write(InlineWriteLoc {
                             changed_idx,
-                            leaf_page,
                             open_shard: u32::try_from(open_shard).unwrap_or(0),
-                            frame_hint: None,
-                            writer_off: 0,
+                            hint: InlineStampHint {
+                                leaf: leaf_page,
+                                ..InlineStampHint::default()
+                            },
                         }) {
                             self.remove_open_inline(open_shard, txn.id, key);
                             txn.undo_prepared_changed_push(noted_key);
@@ -9798,6 +9821,7 @@ impl VTree {
                 });
             }
         }
+        let mut unstamped_d: Option<Descender> = None;
         for shard in &self.open_inline {
             if shard.count.load(Ordering::Acquire) == 0 {
                 continue;
@@ -9808,6 +9832,27 @@ impl VTree {
                     covered.insert(entry.key.to_vec());
                 }
                 if matches!(clock.resolve(entry.txn_id)?, Writer::Committed(w) if w <= ts) {
+                    // Committed by `ts` but not yet stamped (a stamp cut short): the page goes to
+                    // disk naming the writer, which recovery cannot resolve, so the list carries
+                    // the row as committed.
+                    let d = unstamped_d.get_or_insert_with(Descender::new);
+                    let value = self
+                        .tree
+                        .read_cell(pool, d, entry.key.as_slice(), |cell, _| {
+                            let unstamped = cell.and_then(|c| {
+                                c.inline_writer
+                                    .filter(|&w| page::unstamped(w))
+                                    .map(|_| c.value.to_vec())
+                            });
+                            Ok(Some((unstamped, false)))
+                        })?;
+                    if let Some(value) = value {
+                        out.push(Op::Put {
+                            tree: self.id,
+                            key: entry.key.to_vec(),
+                            value,
+                        });
+                    }
                     continue;
                 }
                 let then = self.lookup_graveyard_as_of(entry.key.as_slice(), ts)?;
@@ -9995,7 +10040,9 @@ impl VTree {
 
     /// Puts `value` (none: removed) back in place as `txn`'s version of the row under `key`, which
     /// it holds: a rollback to a savepoint after which it changed the row again. With none given, the
-    /// version it locked ([`VTree::lock`]) and had not changed.
+    /// version it locked ([`VTree::lock`]) and had not changed. Returns where the reset left the
+    /// row's inline cell when the row is `txn`'s own inline insert (a rewrite that no longer fits
+    /// in place moves the cell), for the caller to refresh the insert's stamp hint.
     fn reset_own(
         &self,
         pool: &Pool,
@@ -10003,62 +10050,70 @@ impl VTree {
         txn: &Txn,
         key: &[u8],
         value: Option<Option<&[u8]>>,
-    ) -> Result<()> {
+    ) -> Result<Option<InlineStampHint>> {
         if let Some(Some(v)) = value {
             Tree::check_row(key, v)?;
         }
         // The head's `removed` follows the leaf only once the leaf has taken the change.
-        let (removed, was_inline) = self.tree.modify(pool, d, key, |cell| {
-            if cell.is_some_and(|c| c.inline_writer == Some(txn.id)) {
-                let Some(Some(v)) = value else {
+        let ((removed, was_inline), hint) = self.tree.modify_with_lwm(
+            pool,
+            d,
+            key,
+            || None,
+            |cell| {
+                if cell.is_some_and(|c| c.inline_writer == Some(txn.id)) {
+                    let Some(Some(v)) = value else {
+                        return Err(LimboError::InternalError(
+                            "versioned storage: inline savepoint reset expects a prior value"
+                                .into(),
+                        ));
+                    };
+                    if !page::fits_inline_writer(key, v)? {
+                        return Err(LimboError::InternalError(
+                            "versioned storage: inline savepoint value exceeds inline cell limit"
+                                .into(),
+                        ));
+                    }
+                    return Ok((Change::PutInline(Cow::Borrowed(v), txn.id), (false, true)));
+                }
+                let heads = self.heads(key)?.read();
+                let Some(head) = heads.get(key).filter(|h| h.writer_id() == txn.id) else {
                     return Err(LimboError::InternalError(
-                        "versioned storage: inline savepoint reset expects a prior value".into(),
+                        "versioned storage: a savepoint's row its transaction doesn't hold".into(),
                     ));
                 };
-                if !page::fits_inline_writer(key, v)? {
-                    return Err(LimboError::InternalError(
-                        "versioned storage: inline savepoint value exceeds inline cell limit"
-                            .into(),
-                    ));
-                }
-                return Ok((Change::PutInline(Cow::Borrowed(v), txn.id), (false, true)));
-            }
-            let heads = self.heads(key)?.read();
-            let Some(head) = heads.get(key).filter(|h| h.writer_id() == txn.id) else {
-                return Err(LimboError::InternalError(
-                    "versioned storage: a savepoint's row its transaction doesn't hold".into(),
-                ));
-            };
-            let value: Option<Cow<'_, [u8]>> = match value {
-                Some(value) => value.map(Cow::Borrowed),
-                None => self.resolve_undo_top_value(head.undo_head)?.map(Cow::Owned),
-            };
-            let removed = value.is_none();
-            let change = match (value, cell) {
-                (Some(v), _) => Change::Put(
-                    v,
-                    Flags {
+                let value: Option<Cow<'_, [u8]>> = match value {
+                    Some(value) => value.map(Cow::Borrowed),
+                    None => self.resolve_undo_top_value(head.undo_head)?.map(Cow::Owned),
+                };
+                let removed = value.is_none();
+                let change = match (value, cell) {
+                    (Some(v), _) => Change::Put(
+                        v,
+                        Flags {
+                            versioned: true,
+                            removed: false,
+                            inline_writer: false,
+                        },
+                    ),
+                    (None, Some(_)) => Change::Mark(Flags {
                         versioned: true,
-                        removed: false,
+                        removed: true,
                         inline_writer: false,
-                    },
-                ),
-                (None, Some(_)) => Change::Mark(Flags {
-                    versioned: true,
-                    removed: true,
-                    inline_writer: false,
-                }),
-                (None, None) => Change::Keep,
-            };
-            Ok((change, (removed, false)))
-        })?;
-        if !was_inline {
-            let mut heads = self.heads(key)?.write();
-            if let Some(head) = heads.get_mut(key).filter(|h| h.writer_id() == txn.id) {
-                head.removed = removed;
-            }
+                    }),
+                    (None, None) => Change::Keep,
+                };
+                Ok((change, (removed, false)))
+            },
+        )?;
+        if was_inline {
+            return Ok(Some(hint));
         }
-        Ok(())
+        let mut heads = self.heads(key)?.write();
+        if let Some(head) = heads.get_mut(key).filter(|h| h.writer_id() == txn.id) {
+            head.removed = removed;
+        }
+        Ok(None)
     }
 
     /// Removes an uncommitted bit-13 `INLINE_WRITER` fresh insert owned by `txn` during abort or
@@ -10783,6 +10838,13 @@ impl Versioned {
             ) => Ok(()),
             _ => Err(no_tree(id)),
         }
+    }
+
+    /// Gives `txn`, about to write inline cells, this database's tree table, so a transaction
+    /// dropped without commit or abort still unregisters its cells from [`VTree::open_inline`]
+    /// ([`Txn::drop`]). A pointer compare once attached.
+    pub(super) fn attach_trees(&self, txn: &mut Txn) {
+        txn.attach_rowid_table(&self.trees);
     }
 
     /// Registers `txn` as an active user of `vt`'s `RowidAllocator` at most once per `(txn, tree)`,
@@ -12043,11 +12105,7 @@ impl Versioned {
                                     let res = vtree.tree.stamp_inline_writer(
                                         &self.pool,
                                         d,
-                                        InlineStampHint {
-                                            leaf: loc.leaf_page,
-                                            frame: loc.frame_hint,
-                                            writer_off: loc.writer_off,
-                                        },
+                                        loc.hint,
                                         key.as_slice(),
                                         txn.id,
                                         ts,
@@ -12644,11 +12702,7 @@ impl Versioned {
                                     let res = t.tree.stamp_inline_writer(
                                         &self.pool,
                                         d,
-                                        InlineStampHint {
-                                            leaf: loc.leaf_page,
-                                            frame: loc.frame_hint,
-                                            writer_off: loc.writer_off,
-                                        },
+                                        loc.hint,
                                         key.as_slice(),
                                         txn.id,
                                         ts,
@@ -12721,7 +12775,7 @@ impl Versioned {
                                         .copied()
                                         .filter(|w| w.changed_idx == cur)
                                     {
-                                        let leaf_page = first_loc.leaf_page;
+                                        let leaf_page = first_loc.hint.leaf;
                                         leaf_keys.clear();
                                         while cur < end {
                                             let Some(loc) = txn
@@ -12729,7 +12783,7 @@ impl Versioned {
                                                 .get(iw_pos)
                                                 .copied()
                                                 .filter(|w| {
-                                                    w.changed_idx == cur && w.leaf_page == leaf_page
+                                                    w.changed_idx == cur && w.hint.leaf == leaf_page
                                                 })
                                             else {
                                                 break;
@@ -12881,10 +12935,7 @@ impl Versioned {
                     if let Some(dst) = txn.inline_writes.get_mut(iw_write) {
                         *dst = InlineWriteLoc {
                             changed_idx: new_idx,
-                            leaf_page: loc.leaf_page,
-                            open_shard: loc.open_shard,
-                            frame_hint: loc.frame_hint,
-                            writer_off: loc.writer_off,
+                            ..loc
                         };
                     }
                     iw_write = iw_write.saturating_add(1);
@@ -13196,17 +13247,30 @@ impl Versioned {
                     }
                 }
                 if !had_head && (!abort_on_any || found.is_none()) && t.has_inline_writes() {
-                    if let Some(ts) = t.tree.read_cell(&self.pool, d, key, |cell, _| {
-                        let inline_ts = match cell.and_then(|c| c.inline_writer) {
-                            Some(w) => match self.clock.resolve_pinned(w, guard)? {
-                                Writer::Committed(ts) if ts > vmeta.start => Some(ts),
-                                _ => None,
-                            },
-                            None => None,
-                        };
-                        Ok(Some((inline_ts, false)))
-                    })? {
+                    let (inline_ts, promoted) =
+                        t.tree.read_cell(&self.pool, d, key, |cell, _| {
+                            let inline_ts = match cell.and_then(|c| c.inline_writer) {
+                                Some(w) => match self.clock.resolve_pinned(w, guard)? {
+                                    Writer::Committed(ts) if ts > vmeta.start => Some(ts),
+                                    _ => None,
+                                },
+                                None => None,
+                            };
+                            Ok(Some(((inline_ts, cell.is_some_and(promoted_cell)), false)))
+                        })?;
+                    if let Some(ts) = inline_ts {
                         found = Some(found.map_or(ts, |cur| cur.min(ts)));
+                    }
+                    // A promotion puts the head in before it clears the leaf's inline writer, so a
+                    // cleared leaf read after the head probe missed means the head is there now.
+                    if promoted {
+                        if let Some(head) = shard.read().get(key.as_slice()) {
+                            if let Some(ts) =
+                                t.min_committed_ts_after(&self.clock, head, vmeta.start, guard)?
+                            {
+                                found = Some(found.map_or(ts, |cur| cur.min(ts)));
+                            }
+                        }
                     }
                 }
                 if (!abort_on_any || found.is_none()) && t.needs_graveyard(vmeta.start) {
@@ -13402,18 +13466,27 @@ impl Versioned {
                     }
                 }
                 if !had_head && t.has_inline_writes() {
-                    let inline_moved = t.tree.read_cell(&self.pool, d, key, |cell, _| {
-                        let hit = match cell.and_then(|c| c.inline_writer) {
-                            Some(w) => matches!(
-                                self.clock.resolve_pinned(w, guard)?,
-                                Writer::Committed(ts) if ts > txn.start
-                            ),
-                            None => false,
-                        };
-                        Ok(Some((hit, false)))
-                    })?;
+                    let (inline_moved, promoted) =
+                        t.tree.read_cell(&self.pool, d, key, |cell, _| {
+                            let hit = match cell.and_then(|c| c.inline_writer) {
+                                Some(w) => matches!(
+                                    self.clock.resolve_pinned(w, guard)?,
+                                    Writer::Committed(ts) if ts > txn.start
+                                ),
+                                None => false,
+                            };
+                            Ok(Some(((hit, cell.is_some_and(promoted_cell)), false)))
+                        })?;
                     if inline_moved {
                         return Ok(true);
+                    }
+                    // As in `validate_reads_against_tree`: a cleared leaf means the head is in.
+                    if promoted {
+                        if let Some(head) = shard.read().get(key.as_slice()) {
+                            if moved(t, head)? {
+                                return Ok(true);
+                            }
+                        }
                     }
                 }
                 Ok(t.graveyard_has_newer_delete(key.as_slice(), txn.start))
@@ -13782,7 +13855,7 @@ impl Versioned {
                     d,
                     txn,
                     key,
-                    loc.leaf_page,
+                    loc.hint.leaf,
                     usize::try_from(loc.open_shard).unwrap_or(0),
                 ),
                 None => t.restore(&self.pool, d, &self.clock, txn, key),
@@ -13871,6 +13944,7 @@ impl Versioned {
         if txn.latest_header().is_none() {
             txn.header_base = None;
         }
+        let mut moved_hints: Vec<(usize, InlineStampHint)> = Vec::new();
         {
             let kept_bytes = txn.redo.as_bytes().get(..sp.ops_bytes).ok_or_else(|| {
                 LimboError::InternalError(
@@ -13948,9 +14022,14 @@ impl Versioned {
                 ));
             }
             for ((tree, key), then) in &again {
-                self.with_tree_live_unpinned(*tree, |t| {
+                let moved = self.with_tree_live_unpinned(*tree, |t| {
                     t.reset_own(&self.pool, d, txn, key, *then)
                 })?;
+                if let Some(hint) = moved {
+                    if let Some(pos) = txn.inline_write_pos(*tree, key) {
+                        moved_hints.push((pos, hint));
+                    }
+                }
             }
             let mut iw_rem = txn.inline_writes.len();
             for (offset, (tree, key)) in fresh.iter().enumerate().rev() {
@@ -13968,11 +14047,16 @@ impl Versioned {
                         d,
                         txn,
                         key,
-                        loc.leaf_page,
+                        loc.hint.leaf,
                         usize::try_from(loc.open_shard).unwrap_or(0),
                     ),
                     None => t.restore(&self.pool, d, &self.clock, txn, key),
                 })?;
+            }
+        }
+        for (pos, hint) in moved_hints {
+            if let Some(loc) = txn.inline_writes.get_mut(pos) {
+                loc.hint = hint;
             }
         }
 

@@ -62,12 +62,17 @@ fn next_tree_uid() -> u64 {
     NEXT_TREE_UID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Location hints for O(1) commit stamping via [`Tree::stamp_inline_writer`].
+/// Location hints for O(1) commit stamping via [`Tree::stamp_inline_writer`]: the leaf and pool
+/// frame last holding the cell, and (when `writer_off != 0`) the byte offset of its 8-byte
+/// `INLINE_WRITER` word with the slot `slot_idx` that pointed at the cell. The fast path stamps
+/// only while that slot still points at the cell, so a cell a later rewrite left dead on the page
+/// is never stamped in place of the live one.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InlineStampHint {
     pub leaf: u64,
     pub frame: Option<PoolFrameHint>,
     pub writer_off: u16,
+    pub slot_idx: u16,
 }
 
 /// A B-link tree in a pool: its root, which a split of the root replaces under the root's latch
@@ -3097,15 +3102,15 @@ impl Tree {
         f: impl FnOnce(Option<Cell<'_>>) -> Result<(Change<'v>, R)>,
     ) -> Result<R> {
         self.modify_with_lwm(pool, d, key, || None, f)
-            .map(|(out, _, _, _)| out)
+            .map(|(out, _)| out)
     }
 
-    /// [`Tree::modify`], additionally returning `(out, final_leaf, writer_off_hint, frame_hint)`
-    /// where `writer_off_hint` is the non-zero byte offset of the 8-byte `INLINE_WRITER` field
-    /// when an inline cell was placed directly without materialization/splitting (enabling O(1)
-    /// commit stamping without re-searching the leaf), `frame_hint` caches the pool frame index so
-    /// commit stamping bypasses page-table lookups, and `strip_lwm()` is queried lazily only when
-    /// compaction/splitting materializes the page.
+    /// [`Tree::modify`], additionally returning the [`InlineStampHint`] of the leaf `key` ended
+    /// on: its `writer_off`/`slot_idx` are set (non-zero offset) when an inline cell was placed
+    /// directly without materialization/splitting (enabling O(1) commit stamping without
+    /// re-searching the leaf), its `frame` caches the pool frame index so commit stamping bypasses
+    /// page-table lookups, and `strip_lwm()` is queried lazily only when compaction/splitting
+    /// materializes the page.
     pub fn modify_with_lwm<'v, R>(
         &self,
         pool: &Pool,
@@ -3113,7 +3118,7 @@ impl Tree {
         key: &[u8],
         strip_lwm: impl FnOnce() -> Option<u64>,
         f: impl FnOnce(Option<Cell<'_>>) -> Result<(Change<'v>, R)>,
-    ) -> Result<(R, u64, u16, Option<PoolFrameHint>)> {
+    ) -> Result<(R, InlineStampHint)> {
         let byte_order = self.is_byte_order();
         let cmp = self.compare();
         let (mut leaf, path) = self.descend(pool, d, key)?;
@@ -3163,7 +3168,7 @@ impl Tree {
                 Err(_) => None,
             };
             let (change, out) = f(cell)?;
-            let mut writer_off_hint: u16 = 0;
+            let mut writer_off_hint: (u16, u16) = (0, 0);
             let mut new_ins_idx: u16 = u16::MAX;
             // A split root makes the new root before its latch goes (the module's note).
             let (split, grew) = match (change, found) {
@@ -3343,7 +3348,10 @@ impl Tree {
                     if !value.is_empty() {
                         w.write_at(loc.vstart, &value)?;
                     }
-                    writer_off_hint = u16::try_from(loc.writer_off).unwrap_or(0);
+                    writer_off_hint = u16::try_from(loc.writer_off)
+                        .ok()
+                        .zip(u16::try_from(loc.slot_idx).ok())
+                        .unwrap_or((0, 0));
                     (None, false)
                 }
                 (Change::PutInline(value, writer), Ok(loc)) => {
@@ -3420,8 +3428,10 @@ impl Tree {
                     )
                     .map_err(DirectPageErr::into_limbo)?
                     {
-                        writer_off_hint = woff;
                         new_ins_idx = u16::try_from(ins_idx).unwrap_or(u16::MAX);
+                        if new_ins_idx != u16::MAX {
+                            writer_off_hint = (woff, new_ins_idx);
+                        }
                         (None, false)
                     } else {
                         let lwm = strip_lwm();
@@ -3503,7 +3513,16 @@ impl Tree {
                 );
             }
         }
-        Ok((out, final_leaf, writer_off_hint, final_frame_hint))
+        let (writer_off, slot_idx) = writer_off_hint;
+        Ok((
+            out,
+            InlineStampHint {
+                leaf: final_leaf,
+                frame: final_frame_hint,
+                writer_off,
+                slot_idx,
+            },
+        ))
     }
 
     /// Stamps `commit_ts` into an `INLINE_WRITER` leaf cell matching `expected_writer` in place,
@@ -3538,8 +3557,10 @@ impl Tree {
                 let w0 = w.read_u64_le_raw(0).map_err(DirectErr::into_limbo)?;
                 let kind = u8::try_from(w0 & 0xff).unwrap_or(0);
                 let level = u8::try_from((w0 >> 8) & 0xff).unwrap_or(0);
+                let count = usize::try_from((w0 >> 16) & 0xffff).unwrap_or(0);
                 let content = usize::try_from((w0 >> 32) & 0xffff).unwrap_or(0);
-                if kind == KIND_LEAF && level == 0 {
+                let slot = usize::from(hint.slot_idx);
+                if kind == KIND_LEAF && level == 0 && slot < count.min(PAGE_MAX_SLOTS) {
                     if let Some(cell_off) =
                         woff.checked_sub(key.len()).and_then(|n| n.checked_sub(2))
                     {
@@ -3547,6 +3568,8 @@ impl Tree {
                             && woff
                                 .checked_add(page::INLINE_WRITER_BYTES)
                                 .is_some_and(|end| end <= page::PAGE_SIZE)
+                            && direct_slot_offset(&w, slot).map_err(DirectPageErr::into_limbo)?
+                                == cell_off
                         {
                             let k_hdr =
                                 direct_u16(&w, cell_off).map_err(DirectPageErr::into_limbo)?;
@@ -3639,8 +3662,7 @@ impl Tree {
         if keys.len() == 1 || leaf_hint == 0 {
             let hint = InlineStampHint {
                 leaf: leaf_hint,
-                frame: None,
-                writer_off: 0,
+                ..InlineStampHint::default()
             };
             for &key in keys {
                 self.stamp_inline_writer(pool, d, hint, key, expected_writer, commit_ts)?;
@@ -3689,8 +3711,7 @@ impl Tree {
         if let Some(start) = spilled_start {
             let hint = InlineStampHint {
                 leaf: leaf_hint,
-                frame: None,
-                writer_off: 0,
+                ..InlineStampHint::default()
             };
             for &key in keys.get(start..).unwrap_or(&[]) {
                 self.stamp_inline_writer(pool, d, hint, key, expected_writer, commit_ts)?;
@@ -4119,36 +4140,43 @@ impl Tree {
     }
 
     /// Drops removed rows' tombstone cells on recovery (no snapshot outlives the process, decision
-    /// 8). Live cells whose `versioned` bit is set remain universally visible when `t.heads` is
-    /// empty (`head_state == 0`), so leaves without tombstones stay clean and avoid dirtying
-    /// multi-GB databases on reopen; leaves that do hold tombstones clear both tombstones and
-    /// `versioned` flags under one write latch.
+    /// 8), and inline cells still naming an open writer (`TX | id`): the checkpoint's corrections
+    /// and the replay put every change committed by then back as a plain cell, so one still
+    /// naming its writer is a change no transaction committed. Live cells whose `versioned` bit
+    /// is set remain universally visible when `t.heads` is empty (`head_state == 0`), so leaves
+    /// holding neither stay clean and avoid dirtying multi-GB databases on reopen; leaves that do
+    /// drop both and clear `versioned` flags under one write latch.
     pub fn clear_versions(&self, pool: &Pool, d: &mut Descender) -> Result<()> {
+        let dead = |p: &[u8], i: usize| -> Result<bool> {
+            let f = page::flags(p, i)?;
+            Ok(f.removed
+                || (f.inline_writer && page::leaf_cell(p, i)?.1.is_some_and(page::unstamped)))
+        };
         let mut leaf = self.leftmost(pool, d)?;
         let mut moves = 0u64;
         loop {
-            let (has_removed, right) = {
+            let (has_dead, right) = {
                 let r = pool.read(leaf)?;
-                let mut has_removed = false;
+                let mut has_dead = false;
                 for i in 0..page::count(&r)? {
-                    if page::flags(&r, i)?.removed {
-                        has_removed = true;
+                    if dead(&r, i)? {
+                        has_dead = true;
                         break;
                     }
                 }
-                (has_removed, page::right(&r)?)
+                (has_dead, page::right(&r)?)
             };
-            if has_removed {
+            if has_dead {
                 let mut w = pool.write(leaf)?;
                 let mut has_inline = false;
                 // Each turn removes a cell or moves past one.
                 let mut i = 0usize;
                 while i < page::count(&w)? {
-                    let f = page::flags(&w, i)?;
-                    if f.removed {
+                    if dead(&w, i)? {
                         page::remove(&mut w, i)?;
                         continue;
                     }
+                    let f = page::flags(&w, i)?;
                     if f.inline_writer {
                         has_inline = true;
                     } else if f.versioned {

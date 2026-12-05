@@ -1518,6 +1518,7 @@ impl VersionedCursor {
         info: &IndexInfo,
         compare: RecordCompare,
     ) -> Result<SeekResult> {
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
         self.null_flag = false;
         self.leave();
         let used_last_copy = self.rows.joined.row.take().is_some();

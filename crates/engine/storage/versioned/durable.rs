@@ -1059,15 +1059,18 @@ impl DurableFlusher {
 
     #[inline]
     fn waker_shard_idx(&self, waker: &Waker) -> usize {
-        let raw = waker.data() as usize;
-        // Mix pointer bits (Fibonacci hashing golden ratio) to spread allocator-aligned wakers.
-        let mixed = raw.wrapping_mul(0x9e37_79b9_7f4a_7c15usize.wrapping_add(1)) >> 16;
-        let len = self.waker_shards.len();
-        if len.is_power_of_two() {
+        let raw = u64::try_from(waker.data() as usize).unwrap_or(0);
+        // Fibonacci hashing (Knuth, TAOCP vol. 3 §6.4): `2^64 / phi` rounded to odd, so the
+        // multiply permutes the pointer's bits and spreads allocator-aligned wakers on every
+        // pointer width.
+        let mixed = raw.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 16;
+        let len = u64::try_from(self.waker_shards.len()).unwrap_or(0);
+        let idx = if len.is_power_of_two() {
             mixed & len.saturating_sub(1)
         } else {
             mixed.checked_rem(len).unwrap_or(0)
-        }
+        };
+        usize::try_from(idx).unwrap_or(0)
     }
 
     fn record_error(&self, err: &LimboError) {
@@ -1088,12 +1091,6 @@ impl DurableFlusher {
         Err(self.error.lock().clone().unwrap_or_else(|| {
             LimboError::InternalError("versioned storage: durable flush failed".to_owned())
         }))
-    }
-
-    fn any_wakers_pending(&self) -> bool {
-        self.waker_shards
-            .iter()
-            .any(|s| s.has_waiters.load(Ordering::SeqCst))
     }
 
     /// Whether a flush would make durable a commit someone asked for: one published past the
@@ -1252,10 +1249,7 @@ impl DurableFlusher {
                 } else {
                     self.sleeping.store(true, Ordering::SeqCst);
                     atomic::fence(Ordering::SeqCst);
-                    let more_work = !self.has_error.load(Ordering::Acquire)
-                        && (self.owes_flush(&db)
-                            || self.any_wakers_pending()
-                            || self.sync_waiters.load(Ordering::SeqCst) > 0);
+                    let more_work = !self.has_error.load(Ordering::Acquire) && self.owes_flush(&db);
                     if more_work {
                         self.sleeping.store(false, Ordering::Release);
                         false
@@ -1952,7 +1946,7 @@ impl Database {
         let cur_oid = self.committed_pg_next_oid.load(Ordering::Acquire);
         if next_oid <= cur_oid {
             let oid_ts = self.header_oid_ts.load(Ordering::Acquire);
-            if oid_ts > 0 && self.redo.durable() < oid_ts {
+            if oid_ts > 0 && self.durable() < oid_ts {
                 self.flush_durable_through(oid_ts)?;
             }
             return Ok(self.committed_pg_next_oid.load(Ordering::Acquire));
@@ -2283,6 +2277,7 @@ impl Database {
             if end > pos {
                 let slice = rows.get(pos..end).unwrap_or(&[]);
                 let _changing = self.gate.read();
+                self.v.attach_trees(txn);
                 let outcome = self.v.with_tree(tree_id, |t| {
                     t.put_sorted_fresh_batch(&self.v.pool, d, &self.v.clock, txn, slice)
                 })?;
@@ -2391,6 +2386,7 @@ impl Database {
             return Ok(false);
         }
         let _changing = self.gate.read();
+        self.v.attach_trees(txn);
         vt.put_if_absent(&self.v.pool, d, &self.v.clock, txn, key, head)
     }
 
@@ -2556,9 +2552,11 @@ impl Database {
         self.lz4_scratch.charged_bytes()
     }
 
-    /// Exact gap-free durable commit prefix across data checkpoints and redo lanes.
+    /// Exact gap-free durable commit prefix across data checkpoints and redo lanes, never past
+    /// the clock's seal fence: a parallel epoch's commits are durable only once their
+    /// `Op::EpochSeal` is, which the redo lanes alone cannot see (`T-T1.3.1`).
     pub fn durable(&self) -> u64 {
-        self.redo.durable()
+        self.redo.durable().min(self.v.clock.seal_fence())
     }
 
     /// Commit timestamp durably covered by `File::Data` checkpoints.
@@ -7705,6 +7703,65 @@ mod seal_settlement_tests {
                 );
             }
         }
+    }
+
+    /// T-T1.3.1: while a reserved `Op::EpochSeal` is not yet on disk, `Database::durable()` reports
+    /// none of the epoch it seals durable, even with every redo lane holding the epoch's records
+    /// and the seal's timestamp advertised (the window between the seal flush's data flush and its
+    /// seal write); once the seal is on disk, the epoch is durable.
+    #[test]
+    fn durable_stays_below_an_epoch_until_its_seal_is_on_disk() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let pts = parallel_commit(&db, &mut d, b"par");
+        let _seal_guard = db.seal_flush_lock.lock();
+        let (sealed_ts, seal) = reserve_seal(&db);
+        db.redo
+            .sync_all_arc(&db.disk, sealed_ts.saturating_sub(1))
+            .unwrap();
+        db.redo.note_published(sealed_ts);
+        assert!(
+            db.durable() < pts,
+            "commit {pts} reported durable before the seal {sealed_ts} sealing it is on disk"
+        );
+        db.redo
+            .sync_all_arc_with_seal(&db.disk, sealed_ts, Some(seal))
+            .unwrap();
+        db.v.clock.settle_seal(sealed_ts);
+        db.v.clock.advance_durable(sealed_ts);
+        assert!(db.durable() >= pts);
+    }
+
+    /// AC-NS.2.1: a transaction dropped without commit or abort after an inline insert leaves no
+    /// trace a checkpoint trips on after its status slab has long retired, and the reopened
+    /// database holds none of its rows.
+    #[test]
+    fn a_dropped_inline_insert_never_blocks_checkpoints_or_survives_reopen() {
+        let disk = Arc::new(Simulated::new(7, 1).unwrap());
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            let tree = db.user_tree(0).unwrap();
+            let mut dropped = db.begin().unwrap();
+            let inserted =
+                db.v.with_tree(tree, |vt| {
+                    db.put_if_absent_on_vtree(vt, &mut d, &mut dropped, 0, b"K", b"dropped")
+                })
+                .unwrap();
+            assert!(inserted);
+            drop(dropped);
+            for i in 0..4_096u32 {
+                let mut t = db.begin().unwrap();
+                db.put(&mut d, &mut t, 0, &i.to_be_bytes(), b"v").unwrap();
+                db.commit(t, &mut d, db.lane(), false).unwrap();
+            }
+            db.sync_through(db.v.clock.published()).unwrap();
+            db.checkpoint().unwrap();
+        }
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(got.len(), 4_096);
+        assert!(!got.contains_key(b"K".as_slice()));
     }
 
     /// T-T1.3.1: `sync_through` past a parallel commit whose seal another flush reserved returns only

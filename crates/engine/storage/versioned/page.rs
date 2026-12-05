@@ -575,6 +575,13 @@ fn put_cell(
     Ok(Some(at))
 }
 
+/// Whether an `INLINE_WRITER` word still names its transaction (`TX | id`) rather than the
+/// commit timestamp its commit stamped in.
+#[inline]
+pub fn unstamped(writer: u64) -> bool {
+    (writer & TX_WRITER_BIT) != 0
+}
+
 #[inline]
 fn should_strip_inline(writer: u64, strip_le_ts: Option<u64>) -> bool {
     strip_le_ts.is_some_and(|lwm| (writer & TX_WRITER_BIT) == 0 && writer <= lwm)
@@ -1011,7 +1018,14 @@ fn split_from_image(
         }
         let mut right_bytes = total.saturating_sub(left_bytes);
         let mut cand = initial_cand;
+        // Each step moves `cand` one cell; a page whose halves fit no separator would swing it
+        // between two cells forever, so the walk ends after one step per cell.
+        let mut steps = cells.len();
         while let Some(c) = cells.get(cand) {
+            let Some(left_steps) = steps.checked_sub(1) else {
+                break;
+            };
+            steps = left_steps;
             let sep_bytes = cell_len(c.key, Tail::Bound)?;
             let left_need = left_bytes.checked_add(sep_bytes).ok_or(PageErr::Overflow)?;
             let right_need = right_bytes

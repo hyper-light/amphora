@@ -3115,7 +3115,6 @@ impl Redo {
             return self.sync_lanes_arc_inner(disk, None, ts, false);
         };
         self.usable()?;
-        self.note_published(ts.max(seal_ts));
         self.wait_in_flight_through(seal_ts)?;
         let other_lane_dirty = self
             .lanes
@@ -3130,6 +3129,8 @@ impl Redo {
             self.sync_lanes_arc_inner(disk, None, data_ts, true)?;
         }
         self.flush_through_with_seal(&**disk, 0, seal_ts, Some((from_ts, seal_ts)), true)?;
+        // The epoch's commits count as published only once the seal sealing them is on disk.
+        self.note_published(ts.max(seal_ts));
         if ts > seal_ts {
             self.sync_lanes_arc_inner(disk, None, ts, false)?;
         }
