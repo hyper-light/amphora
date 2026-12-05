@@ -2779,6 +2779,13 @@ const LEAF_BATCH_BYTES: usize = crate::storage::versioned::page::PAGE_SIZE;
 const LEAF_BATCH_ROW_BYTES: usize = std::mem::size_of::<([u8; 8], usize, usize)>()
     .saturating_add(std::mem::size_of::<(&[u8], &[u8])>());
 
+/// The most rows one chunk holds: each costs at least [`LEAF_BATCH_ROW_BYTES`] of
+/// [`LEAF_BATCH_BYTES`].
+const LEAF_BATCH_ROWS: usize = match LEAF_BATCH_BYTES.checked_div(LEAF_BATCH_ROW_BYTES) {
+    Some(rows) => rows,
+    None => 0,
+};
+
 /// The versioned table cursor of a bulk insert's table.
 fn versioned_table_cursor<'a>(
     state: &'a mut ProgramState,
@@ -2800,19 +2807,19 @@ fn insert_leaf_chunk(
     cursor: &mut VersionedCursor,
     bytes: &[u8],
     spans: &[([u8; 8], usize, usize)],
-    max_rowid: i64,
+    max_rowid: Option<i64>,
 ) -> Result<crate::storage::versioned::version::BatchInsertOutcome> {
-    let mut pairs: Vec<(&[u8], &[u8])> = Vec::new();
-    pairs
-        .try_reserve_exact(spans.len())
-        .map_err(|_| LimboError::OutOfMemory)?;
-    for (key, start, end) in spans {
+    let mut pairs: [(&[u8], &[u8]); LEAF_BATCH_ROWS] = [(&[], &[]); LEAF_BATCH_ROWS];
+    let rows = pairs.get_mut(..spans.len()).ok_or_else(|| {
+        LimboError::InternalError("bulk insert chunk holds more rows than a leaf page".into())
+    })?;
+    for ((key, start, end), pair) in spans.iter().zip(rows.iter_mut()) {
         let value = bytes.get(*start..*end).ok_or_else(|| {
             LimboError::InternalError("bulk insert batch record slice out of range".into())
         })?;
-        pairs.push((key.as_slice(), value));
+        *pair = (key.as_slice(), value);
     }
-    cursor.insert_sorted_fresh_rowid_batch(&pairs, max_rowid)
+    cursor.insert_sorted_fresh_rowid_batch(rows, max_rowid)
 }
 
 /// A chunk's conflict, if any, as `(position, rows inserted)` in the whole batch's `table_order`,
@@ -5172,10 +5179,12 @@ impl OpBulkInsertState {
 
     /// Inserts the batch's table rows, in `table_order`, through the versioned cursor's
     /// leaf-batched sorted insert a chunk at a time: a chunk's scratch (records, keys, spans and
-    /// pairs) stays within [`LEAF_BATCH_BYTES`] (a row past it goes alone), so it never grows with
-    /// the batch beyond the staging its caller charged.
+    /// pairs) stays within [`LEAF_BATCH_BYTES`], reserved once, and a row wider than that goes in
+    /// alone straight from its record, so the scratch never grows with the batch or its rows.
+    /// An interrupt is honoured before each chunk.
     fn run_apply_table_leaf_batches(
         &mut self,
+        program: &Program,
         state: &mut ProgramState,
         data: &BulkInsertData,
     ) -> Result<IOResult<()>> {
@@ -5186,10 +5195,14 @@ impl OpBulkInsertState {
             })?;
             max_rowid = max_rowid.max(rid);
         }
+        let mut observe = Some(max_rowid);
         self.batch_rec_bytes.clear();
         self.batch_rec_spans.clear();
         self.batch_rec_bytes
             .try_reserve_exact(LEAF_BATCH_BYTES)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        self.batch_rec_spans
+            .try_reserve_exact(LEAF_BATCH_ROWS.min(self.table_order.len()))
             .map_err(|_| LimboError::OutOfMemory)?;
         let mut held = 0usize;
         let mut chunk_first = 0usize;
@@ -5211,12 +5224,13 @@ impl OpBulkInsertState {
             let row_bytes = payload.len().saturating_add(LEAF_BATCH_ROW_BYTES);
             if !self.batch_rec_spans.is_empty() && held.saturating_add(row_bytes) > LEAF_BATCH_BYTES
             {
+                Self::check_interrupted(program)?;
                 let cursor = versioned_table_cursor(state, data)?;
                 let outcome = insert_leaf_chunk(
                     cursor,
                     &self.batch_rec_bytes,
                     &self.batch_rec_spans,
-                    max_rowid,
+                    observe.take(),
                 )?;
                 if let Some(at) = chunk_conflict(chunk_first, outcome)? {
                     conflict = Some(at);
@@ -5227,10 +5241,36 @@ impl OpBulkInsertState {
                 self.batch_rec_bytes.clear();
                 self.batch_rec_spans.clear();
             }
-            held = held.saturating_add(row_bytes);
+            if row_bytes > LEAF_BATCH_BYTES {
+                Self::check_interrupted(program)?;
+                let cursor = versioned_table_cursor(state, data)?;
+                let key = crate::storage::versioned::cursor::rowid_key(rid);
+                let outcome = cursor.insert_sorted_fresh_rowid_batch(
+                    &[(key.as_slice(), payload)],
+                    observe.take(),
+                )?;
+                if let Some(at) = chunk_conflict(order_pos, outcome)? {
+                    conflict = Some(at);
+                    break;
+                }
+                chunk_first = order_pos
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                continue;
+            }
             let start = self.batch_rec_bytes.len();
+            let end = start
+                .checked_add(payload.len())
+                .ok_or(LimboError::IntegerOverflow)?;
+            if end > self.batch_rec_bytes.capacity()
+                || self.batch_rec_spans.len() >= self.batch_rec_spans.capacity()
+            {
+                return Err(LimboError::InternalError(
+                    "bulk insert chunk outgrew its reserved leaf page".into(),
+                ));
+            }
+            held = held.saturating_add(row_bytes);
             self.batch_rec_bytes.extend_from_slice(payload);
-            let end = self.batch_rec_bytes.len();
             self.batch_rec_spans.push((
                 crate::storage::versioned::cursor::rowid_key(rid),
                 start,
@@ -5238,15 +5278,18 @@ impl OpBulkInsertState {
             ));
         }
         if conflict.is_none() && !self.batch_rec_spans.is_empty() {
+            Self::check_interrupted(program)?;
             let cursor = versioned_table_cursor(state, data)?;
             let outcome = insert_leaf_chunk(
                 cursor,
                 &self.batch_rec_bytes,
                 &self.batch_rec_spans,
-                max_rowid,
+                observe.take(),
             )?;
             conflict = chunk_conflict(chunk_first, outcome)?;
         }
+        self.batch_rec_bytes.clear();
+        self.batch_rec_spans.clear();
         let Some((conflict_pos, inserted)) = conflict else {
             let n = u64::try_from(self.table_order.len()).unwrap_or(u64::MAX);
             state.metrics.btree_seeks = state.metrics.btree_seeks.wrapping_add(n);
@@ -5333,7 +5376,7 @@ impl OpBulkInsertState {
                     btree.is::<VersionedCursor>()
                 });
             if is_versioned {
-                return self.run_apply_table_leaf_batches(state, data);
+                return self.run_apply_table_leaf_batches(program, state, data);
             }
         }
 

@@ -2012,12 +2012,13 @@ impl VersionedCursor {
     /// Inserts a strictly ascending batch of fresh table `(rowid_key_be8, record_payload)` rows
     /// into this rowid table cursor under one transaction lock, one shared gate, and leaf-batched
     /// B-link writes (`OpBulkInsert` fast path). Preserves exact duplicate-key reporting via
-    /// [`super::version::BatchInsertOutcome::ConflictAt`] and observes `max_rowid` once on the
-    /// table's lock-free rowid allocator.
+    /// [`super::version::BatchInsertOutcome::ConflictAt`] and observes `max_rowid`, when given, on
+    /// the table's lock-free rowid allocator: a batch put in several calls gives its highest rowid
+    /// to the first.
     pub(crate) fn insert_sorted_fresh_rowid_batch(
         &mut self,
         rows: &[(&[u8], &[u8])],
-        max_rowid: i64,
+        max_rowid: Option<i64>,
     ) -> Result<super::version::BatchInsertOutcome> {
         if self.order.index.is_some() {
             return Err(LimboError::InternalError(
@@ -2032,7 +2033,9 @@ impl VersionedCursor {
         let outcome = {
             let mut guard = shared.lock();
             let txn = guard.as_mut().ok_or_else(ended)?;
-            self.db.v.observe_rowid_for_txn(txn, self.tree, max_rowid)?;
+            if let Some(max_rowid) = max_rowid {
+                self.db.v.observe_rowid_for_txn(txn, self.tree, max_rowid)?;
+            }
             self.db
                 .put_sorted_fresh_rowid_batch(&mut self.d, txn, self.tree, rows)?
         };
