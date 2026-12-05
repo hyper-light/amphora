@@ -43,6 +43,7 @@ pub mod database;
 pub mod db;
 mod descriptors;
 pub mod groups;
+pub mod identity;
 #[cfg(feature = "server")]
 pub mod lifecycle;
 pub mod memory;
