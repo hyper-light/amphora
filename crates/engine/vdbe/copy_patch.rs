@@ -2919,6 +2919,8 @@ pub(crate) mod vdbe_loop {
         ready_rows: VecDeque<Vec<Value>>,
         filter_scratch: Vec<EncodedCell>,
         eval_scratch: Vec<EncodedCell>,
+        /// Tier-0 registers of the row a projection decides whether it yields.
+        yield_regs: Vec<Cell>,
         pending_error: Option<LimboError>,
         pending_io: Option<IOCompletions>,
     }
@@ -5025,6 +5027,7 @@ pub(crate) mod vdbe_loop {
             ready_rows: VecDeque::new(),
             filter_scratch: Vec::new(),
             eval_scratch: Vec::new(),
+            yield_regs: Vec::new(),
             pending_error: None,
             pending_io: None,
         }));
@@ -5174,6 +5177,72 @@ pub(crate) mod vdbe_loop {
         HandedFusedAggToVdbe,
     }
 
+    /// Whether the projection yields row `row` of the batch being filled. The consumer of a
+    /// yielded row may stop there (a portal's row count, `FOR UPDATE ... SKIP LOCKED`, a dropped
+    /// statement), and every row the cursor moves onto joins its transaction's validated reads
+    /// (SSI, `storage/versioned/cursor.rs`), so the batch ends at this row: the scan reads past it
+    /// only when the consumer steps again, as the interpreter does. Rows the predicate rejects are
+    /// ones the interpreter reads past anyway. A predicate whose evaluation faults yields the row,
+    /// for the interpreter raises the fault there.
+    fn project_row_yields(
+        active: &mut ActiveVdbeJitScan,
+        row: usize,
+        pred_out_idx: Option<usize>,
+    ) -> Result<bool, Box<LimboError>> {
+        let dialect = active.loop_plan.dialect;
+        let mut no_agg = AggState::default();
+        if let (Some(stage), Some(batch)) = (
+            active.loop_plan.filter_stage.as_ref(),
+            active.filter_batch.as_ref(),
+        ) {
+            let regs = &mut active.yield_regs;
+            if eval_tier0_row(&stage.plan, batch, row, dialect, &mut no_agg, regs).is_err() {
+                return Ok(true);
+            }
+            let pred = stage
+                .out_slots
+                .first()
+                .and_then(|&slot| regs.get(slot))
+                .copied()
+                .ok_or_else(|| {
+                    Box::new(LimboError::InternalError(
+                        "jit filter predicate slot out of range".into(),
+                    ))
+                })?;
+            if !truthy(pred) {
+                return Ok(false);
+            }
+        }
+        let Some(pidx) = pred_out_idx else {
+            return Ok(true);
+        };
+        let stage = &active.loop_plan.eval_stage;
+        let regs = &mut active.yield_regs;
+        if eval_tier0_row(
+            &stage.plan,
+            &active.eval_batch,
+            row,
+            dialect,
+            &mut no_agg,
+            regs,
+        )
+        .is_err()
+        {
+            return Ok(true);
+        }
+        let pred = stage
+            .out_slots
+            .get(pidx)
+            .and_then(|&slot| regs.get(slot))
+            .copied()
+            .ok_or_else(|| {
+                Box::new(LimboError::InternalError(
+                    "jit project predicate slot out of range".into(),
+                ))
+            })?;
+        Ok(truthy(pred))
+    }
+
     fn pump_active_jit(
         program: &Program,
         state: &mut ProgramState,
@@ -5221,8 +5290,13 @@ pub(crate) mod vdbe_loop {
 
         // Bound each pump call to at most one L1 batch (or one progress-handler interval's worth
         // of rows when a progress handler is installed) so `Program::normal_step` runs
-        // `periodic_checks` (interrupt, query timeout, progress handler) between batches.
+        // `periodic_checks` (interrupt, query timeout, progress handler) between batches. A
+        // projection's batch also ends at the first row it yields (`project_row_yields`).
         let loop_insns = active.loop_plan.loop_insns();
+        let project_pred = match &active.loop_plan.kind {
+            LoopKind::Project { pred_out_idx, .. } => Some(*pred_out_idx),
+            LoopKind::FusedAgg { .. } | LoopKind::ExprAgg { .. } => None,
+        };
         let progress_ops = program.connection.progress_ops();
         let step_rows = if progress_ops > 0 {
             let rows_u64 = progress_ops
@@ -5349,9 +5423,16 @@ pub(crate) mod vdbe_loop {
                 write_encoded_row(fb, filled, &active.filter_scratch)?;
             }
             write_encoded_row(&mut active.eval_batch, filled, &active.eval_scratch)?;
+            let yields = match project_pred {
+                Some(pred_out_idx) => project_row_yields(active, filled, pred_out_idx)?,
+                None => false,
+            };
             state.record_rows_read(1);
             filled = filled.saturating_add(1);
             active.phase = ScanPhase::AdvancingNextRow;
+            if yields {
+                break;
+            }
         }
 
         if filled > 0 {

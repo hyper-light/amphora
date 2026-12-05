@@ -2289,3 +2289,145 @@ fn postgres_real_vs_inexact_int_precision_parity_tier1_and_default() {
         }
     }
 }
+
+/// Steps `sql` on `conn` until it has yielded `want` rows (or ended), then drops it: a consumer
+/// that stops early, as a portal's row count or `FOR UPDATE ... SKIP LOCKED` does.
+fn first_rows(conn: &Arc<Connection>, sql: &str, want: usize) -> Vec<Vec<ExactValue>> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let mut rows = Vec::new();
+    while rows.len() < want {
+        match stmt.step().unwrap() {
+            StepResult::Row => rows.push(
+                stmt.row()
+                    .unwrap()
+                    .get_values()
+                    .map(ExactValue::from)
+                    .collect(),
+            ),
+            StepResult::IO => stmt._io().step().unwrap(),
+            StepResult::Done => break,
+            StepResult::Yield => {}
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    }
+    rows
+}
+
+/// Kernel batches the database's JIT ran, on either tier.
+fn jit_batches(db: &Arc<Database>) -> u64 {
+    let stats = db.jit_stats();
+    stats.tier0_execs + stats.tier1_execs
+}
+
+/// CC-2.INT-PARSER / Item 2.2 (`AC-T1.1.1`), the SSI minimal-scan witness: a projection the JIT runs
+/// yields each row with its cursor on that row, as the interpreter does, so a SERIALIZABLE
+/// transaction whose consumer stops after one row keeps no read of the rows after it, and a
+/// concurrent SERIALIZABLE writer of the next row that read what the first then writes forms no
+/// write-skew cycle with it: both commit (PostgreSQL SSI, Ports & Grittner, VLDB 2012). The
+/// control, a consumer that does visit the written row, is refused, so the witness is not vacuous.
+/// The same table consumed whole by a selective projection and by an aggregate still runs in JIT
+/// batches: fewer kernel batches than rows.
+#[test]
+fn serializable_projection_stopped_after_a_row_keeps_no_read_past_it() {
+    use amphora_engine::storage::versioned::switch::Level;
+    const ROWS: i64 = 4096;
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open(io, ":memory:", OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
+    let connect = || {
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.set_parallel_mode(ParallelMode::Off);
+        conn
+    };
+    let admin = connect();
+    exec_all(
+        &admin,
+        "CREATE TABLE jobs (id INTEGER PRIMARY KEY, worker INTEGER NOT NULL)",
+    );
+    exec_all(
+        &admin,
+        "CREATE TABLE flag (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+    );
+    exec_all(&admin, "INSERT INTO flag VALUES (1, 0)");
+    exec_all(&admin, "BEGIN");
+    let mut ins = admin.prepare("INSERT INTO jobs VALUES (?1, 0)").unwrap();
+    for id in 1..=ROWS {
+        ins.reset().unwrap();
+        ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(id))
+            .unwrap();
+        assert_eq!(run_stmt_stream(&mut ins).error, None);
+    }
+    drop(ins);
+    exec_all(&admin, "COMMIT");
+
+    // `taken` rows claimed by a SERIALIZABLE claimer; a SERIALIZABLE writer reads `flag`, sets
+    // `worker = 9` on row `written` and commits; the claimer then writes `flag` and commits.
+    let claim = |taken: usize, written: i64, flag_v: i64| {
+        let claimer = connect();
+        let writer = connect();
+        claimer.set_isolation(Level::Serializable);
+        writer.set_isolation(Level::Serializable);
+        exec_all(&claimer, "BEGIN");
+        exec_all(&writer, "BEGIN");
+        let before = jit_batches(&db);
+        let claimed = first_rows(&claimer, "SELECT id FROM jobs WHERE worker = 0", taken);
+        assert!(
+            jit_batches(&db) > before,
+            "the claimer's projection must run on the JIT"
+        );
+        assert_eq!(
+            query_stream(&writer, "SELECT v FROM flag WHERE id = 1").rows,
+            vec![vec![ExactValue::Int(flag_v)]]
+        );
+        exec_all(
+            &writer,
+            &format!("UPDATE jobs SET worker = 9 WHERE id = {written}"),
+        );
+        exec_all(&writer, "COMMIT");
+        exec_all(
+            &claimer,
+            &format!("UPDATE flag SET v = {} WHERE id = 1", flag_v + 1),
+        );
+        (claimed, claimer.execute("COMMIT"))
+    };
+
+    let (claimed, committed) = claim(1, 2, 0);
+    assert_eq!(claimed, vec![vec![ExactValue::Int(1)]]);
+    assert!(
+        committed.is_ok(),
+        "a claimer that stopped at row 1 read no later row: {committed:?}"
+    );
+
+    let (claimed, committed) = claim(2, 3, 1);
+    assert_eq!(
+        claimed,
+        vec![vec![ExactValue::Int(1)], vec![ExactValue::Int(3)]]
+    );
+    assert!(
+        matches!(committed, Err(LimboError::SerializationFailure)),
+        "a claimer that visited row 3 must be refused: {committed:?}"
+    );
+
+    let before = jit_batches(&db);
+    assert_eq!(
+        query_stream(&admin, "SELECT id FROM jobs WHERE worker = 9").rows,
+        vec![vec![ExactValue::Int(2)], vec![ExactValue::Int(3)]]
+    );
+    let projected = jit_batches(&db) - before;
+    assert!(
+        projected > 0 && projected < ROWS as u64,
+        "a selective projection consumed whole runs in JIT batches: {projected}"
+    );
+
+    let before = jit_batches(&db);
+    assert_eq!(
+        query_stream(&admin, "SELECT COUNT(*) FROM jobs WHERE worker = 0").rows,
+        vec![vec![ExactValue::Int(ROWS - 2)]]
+    );
+    let aggregated = jit_batches(&db) - before;
+    assert!(
+        aggregated > 0 && aggregated < ROWS as u64,
+        "a full-scan aggregate runs in JIT batches: {aggregated}"
+    );
+}
