@@ -7,7 +7,6 @@
 //! it holds until its Executes are its rows, charged to the process's budget, and no reader
 //! (docs/design/postgres.md section 2, "Portals and long reads hold no connection between fetches").
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use amphora_engine::dialect::postgres::to_engine;
@@ -132,16 +131,6 @@ pub(super) struct Prepared {
     /// Eligible plain single-row `INSERT` plan for pipeline fusion, if any.
     pub(super) fused: Option<Rc<FusedInsertPlan>>,
     _held: Option<Charge>,
-    /// The charge of its last portal, kept for its next one of exactly that size (query after
-    /// query), so that one holds it without asking the budget again; given back as this drops.
-    spare: Cell<Option<Charge>>,
-}
-
-impl Prepared {
-    /// The charge its last portal left, given up.
-    pub(super) fn take_spare(&self) -> Option<Charge> {
-        self.spare.take()
-    }
 }
 
 /// What a statement is, as the extended protocol tells them apart.
@@ -162,9 +151,6 @@ pub(super) struct Portal {
     formats: Formats,
     run: Run,
     _held: Vec<Charge>,
-    /// The statement it was bound from (`portal->cplan`'s source), which keeps its charge as it
-    /// drops.
-    from: Option<Rc<Prepared>>,
 }
 
 /// What an Execute of a portal does.
@@ -205,7 +191,6 @@ impl Portal {
             formats: Formats::default(),
             run: Run::Done,
             _held: Vec::new(),
-            from: None,
         }
     }
 
@@ -217,7 +202,6 @@ impl Portal {
             formats: Formats::default(),
             run: Run::Done,
             _held: charge.into_iter().collect(),
-            from: None,
         }
     }
 
@@ -232,20 +216,12 @@ impl Portal {
             formats: Formats::default(),
             run: Run::FusedInsert { plan, values },
             _held: held,
-            from: None,
         }
     }
 
     /// Whether it waits to be run, or to go on (`PORTAL_READY`).
     pub(super) fn is_ready(&self) -> bool {
         !matches!(self.run, Run::Done)
-    }
-
-    /// Drops it, its charge, when it holds one alone, kept by the statement it was bound from.
-    pub(super) fn spare(mut self) {
-        if let (Some(from), 1) = (self.from.take(), self._held.len()) {
-            from.spare.set(self._held.pop());
-        }
     }
 
     /// Its transaction failed (`AtAbort_Portals`): its rows go, its columns stay.
@@ -506,7 +482,6 @@ impl Executor {
             fields: columns,
             fused,
             _held: held,
-            spare: Cell::new(None),
         })
     }
 
@@ -714,9 +689,7 @@ impl Executor {
                 format!("cursor \"{portal}\" already exists"),
             ));
         }
-        if let Some(replaced) = self.portals.insert(portal.to_owned(), Portal::undefined()) {
-            replaced.spare();
-        }
+        self.portals.insert(portal.to_owned(), Portal::undefined());
         if count > 0 || prepared.what == What::Optimizable {
             self.take_snapshot()?;
         }
@@ -855,10 +828,9 @@ impl Executor {
             formats: Formats::default(),
             run,
             _held: self
-                .portal_charge(prepared, held.into_iter().fold(0, usize::saturating_add))?
+                .charge(held.into_iter().fold(0, usize::saturating_add))?
                 .into_iter()
                 .collect(),
-            from: Some(Rc::clone(prepared)),
         })
     }
 
@@ -937,8 +909,6 @@ impl Executor {
         // A transaction's end takes its portals with it.
         if self.block != Block::None {
             self.portals.insert(name.to_owned(), portal);
-        } else {
-            portal.spare();
         }
         if ran.is_ok() {
             self.pipelining = true;
