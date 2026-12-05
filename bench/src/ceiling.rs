@@ -572,6 +572,18 @@ struct PendingAck {
     submit_ns: u64,
 }
 
+/// How many acknowledgements a writer may hold while their commits wait to be durable: the
+/// commits one durable flush covers, as the flusher measured them so far
+/// (`commits_flushed / flush_count`, at least one before any flush ends), twice over: a commit
+/// published while a flush is under way waits for the next, so a writer's undurable commits span
+/// at most the flush in flight and the group gathering behind it. A stalled flusher measures no
+/// new group, so the window stops growing and the writer waits instead of queueing.
+fn ack_window(storage: &amphora_engine::storage::versioned::switch::Storage) -> usize {
+    let (flushes, commits) = storage.durable_flusher_stats();
+    let group = commits.checked_div(flushes).unwrap_or(1).max(1);
+    usize::try_from(group.saturating_mul(2)).unwrap_or(usize::MAX)
+}
+
 fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
     let dir = opts.dir.join("point_writes");
     let _ = std::fs::remove_dir_all(&dir);
@@ -654,6 +666,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
             let mut local_checksum = 0u64;
             let mut local_max_pending = 0u64;
             let mut pending: VecDeque<PendingAck> = VecDeque::new();
+            let mut window = ack_window(&storage);
             let mut hist = Hist::new();
             let sample_mask = 63u64;
             let mut submitted_count = 0u64;
@@ -730,7 +743,22 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
                 if qlen > local_max_pending {
                     local_max_pending = qlen;
                 }
-                if pending.len() == 1 || (submitted_count & sample_mask) == 0 {
+                if pending.len() >= window {
+                    window = ack_window(&storage);
+                }
+                if let Some(oldest) = pending.front().filter(|_| pending.len() >= window) {
+                    let oldest = oldest.commit_ts;
+                    storage.kick_durable_flusher();
+                    storage
+                        .wait_durable(oldest)
+                        .map_err(|e| anyhow::anyhow!("wait_durable({oldest}): {e}"))?;
+                    drain_durable(
+                        &mut pending,
+                        &mut local_rows,
+                        &mut local_checksum,
+                        &mut hist,
+                    )?;
+                } else if pending.len() == 1 || (submitted_count & sample_mask) == 0 {
                     storage.kick_durable_flusher();
                     drain_durable(
                         &mut pending,
