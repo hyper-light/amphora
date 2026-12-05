@@ -191,6 +191,8 @@ const BACK: [Step; 4] = [Step::Abandon, Step::Unfence, Step::Discard, Step::End]
 const COMMIT: usize = 4;
 /// The index of [`Step::Activate`], the first step after the commit, in [`FORWARD`].
 const AFTER_COMMIT: usize = COMMIT + 1;
+/// The index of [`Step::Unfence`], the first step after the give-up, in [`BACK`].
+const AFTER_ABANDON: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Path {
@@ -218,12 +220,12 @@ impl Cutover {
     }
 
     /// A restarted driver's cutover, from the shard's record of it: one given up finishes going
-    /// back, one committed finishes going forward from its first step after the commit, and any
-    /// other runs forward from its first step again.
+    /// back from its first step after the give-up, one committed finishes going forward from its
+    /// first step after the commit, and any other runs forward from its first step again.
     #[must_use]
     pub fn recover(intent: Intent, state: PendingState) -> Self {
         let (path, at) = match state {
-            PendingState::Abandoned => (Path::Back, 0),
+            PendingState::Abandoned => (Path::Back, AFTER_ABANDON),
             PendingState::Committed => (Path::Forward, AFTER_COMMIT),
             PendingState::Active => (Path::Forward, 0),
         };

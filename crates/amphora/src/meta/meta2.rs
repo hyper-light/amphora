@@ -29,18 +29,34 @@ pub struct Meta2State {
     span: Span,
     ranges: BTreeMap<Pos, RangeDescriptor>,
     pending: BTreeMap<OpId, Pending>,
+    /// The newest operation begun here or named by a range's version: only a newer one is begun,
+    /// so one that has ended, its groups taking its steps as stale, is never begun again.
+    last_op: OpId,
     capacity: usize,
 }
 
 impl Meta2State {
     /// A shard over `ranges`, which must cover `span` exactly once with distinct ids, keeping at
-    /// most `capacity` descriptors (the shell derives it from the shard's memory budget).
+    /// most `capacity` descriptors (the shell derives it from the shard's memory budget), and
+    /// knowing of no operation newer than their versions.
     pub fn restore(
         span: Span,
         ranges: impl IntoIterator<Item = RangeDescriptor>,
         capacity: usize,
     ) -> Result<Self, RouteRefusal> {
+        Self::restore_with_last_op(span, ranges, capacity, OpId::default())
+    }
+
+    /// [`Meta2State::restore`], knowing `last_op`, the shard's [`Meta2State::last_op`] as the
+    /// shell kept it: an operation given up and ended leaves no trace in the ranges' versions.
+    pub fn restore_with_last_op(
+        span: Span,
+        ranges: impl IntoIterator<Item = RangeDescriptor>,
+        capacity: usize,
+        last_op: OpId,
+    ) -> Result<Self, RouteRefusal> {
         let mut map = BTreeMap::new();
+        let mut last_op = last_op;
         for d in ranges {
             if map.len() >= capacity {
                 return Err(RouteRefusal::Full { limit: capacity });
@@ -48,11 +64,13 @@ impl Meta2State {
             if map.insert(d.span.lo(), d).is_some() {
                 return Err(RouteRefusal::ContiguityViolation { at: d.span.lo() });
             }
+            last_op = last_op.max(OpId(d.epoch.version));
         }
         let shard = Self {
             span,
             ranges: map,
             pending: BTreeMap::new(),
+            last_op,
             capacity,
         };
         shard.check()?;
@@ -62,6 +80,13 @@ impl Meta2State {
     #[must_use]
     pub fn span(&self) -> Span {
         self.span
+    }
+
+    /// The last operation begun here, or the newest range's version if that is newer: the shell
+    /// keeps it durable and restores with it.
+    #[must_use]
+    pub fn last_op(&self) -> OpId {
+        self.last_op
     }
 
     #[must_use]
@@ -129,9 +154,11 @@ impl Meta2State {
             .count()
     }
 
-    /// Record `intent` before its cutover's first step, if the ranges it names are as the shard
-    /// keeps them and in no other cutover, and a split has room to commit beside every split
-    /// under way. Asked again, it changes nothing, unless the cutover has been given up.
+    /// Record `intent` before its cutover's first step, if its operation is newer than the last
+    /// begun here, the ranges it names are as the shard keeps them and in no other cutover, and a
+    /// split has room to commit beside every split under way. Asked again, it changes nothing
+    /// while the cutover can go either way; once it is given up or committed, it is refused as
+    /// such, the driver going on from the shard's record ([`super::split::Cutover::recover`]).
     pub fn begin(&mut self, intent: Intent) -> Result<Applied, RouteRefusal> {
         if let Some(p) = self.pending.get(&intent.op()) {
             if p.intent != intent {
@@ -140,10 +167,12 @@ impl Meta2State {
                 });
             }
             return match p.state {
+                PendingState::Active => Ok(Applied::Already),
                 PendingState::Abandoned => Err(RouteRefusal::Abandoned(intent.op())),
-                PendingState::Active | PendingState::Committed => Ok(Applied::Already),
+                PendingState::Committed => Err(RouteRefusal::Committed(intent.op())),
             };
         }
+        newer(intent.op(), self.last_op.0)?;
         let adds = match intent.kind() {
             Kind::Split { range, right, .. } => {
                 let now = self.current(&range)?;
@@ -179,6 +208,7 @@ impl Meta2State {
                 state: PendingState::Active,
             },
         );
+        self.last_op = intent.op();
         Ok(Applied::New)
     }
 
@@ -324,7 +354,7 @@ impl Meta2State {
     }
 
     /// Hand the ranges from `cut` on to a new shard, when the root splits this one: `cut` must
-    /// begin a range, and no cutover may be under way.
+    /// begin a range, and no cutover may be under way. Both keep this one's last operation.
     pub fn split_off(&mut self, cut: Pos) -> Result<Self, RouteRefusal> {
         if let Some(p) = self.pending.values().next() {
             return Err(RouteRefusal::Busy {
@@ -344,6 +374,7 @@ impl Meta2State {
             span: hi,
             ranges: upper,
             pending: BTreeMap::new(),
+            last_op: self.last_op,
             capacity: self.capacity,
         })
     }

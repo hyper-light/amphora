@@ -1034,6 +1034,245 @@ fn s14_2_2_a_given_up_cutover_is_not_begun_again() {
     assert_eq!(shard.begin(given_up), Err(RouteRefusal::Abandoned(OpId(2))));
 }
 
+/// Which cutover [`a_late_begin_of_an_ended_cutover_is_refused`] gives up.
+#[derive(Debug, Clone, Copy)]
+enum GivenUp {
+    /// The one range splits at a third of the key space.
+    Split,
+    /// The range from a third of the key space on merges into the one before it.
+    Merge,
+}
+
+/// S14.2.2 (P1): once a cutover is given up and ended, its groups take its steps as stale no-ops,
+/// so a late duplicate of its `begin`, and any other operation no newer than it, is refused as
+/// stale: begun again and committed, it would change the directory under groups that never moved,
+/// and every write to either side would be refused as a stale route, refresh or not.
+fn a_late_begin_of_an_ended_cutover_is_refused(kind: GivenUp) {
+    let cut = u64::MAX / 3;
+    let probes = [0, cut - 1, cut, Pos::MAX];
+    let mut world = World::new(16);
+    let start = |world: &mut World| match kind {
+        GivenUp::Split => world.split_at(cut),
+        GivenUp::Merge => world.merge_into_previous(cut),
+    };
+    // The owners of `probes` as the given-up cutover finds them.
+    let owners = match kind {
+        GivenUp::Split => [RangeId(1); 4],
+        GivenUp::Merge => {
+            let first = world.split_at(cut);
+            world.run(first);
+            [RangeId(1), RangeId(1), RangeId(2), RangeId(2)]
+        }
+    };
+    // Operation ids grow but needn't be consecutive: room below the given-up one for an older id.
+    world.next_op = 6;
+    let given_up = start(&mut world);
+    let op = given_up.op();
+    assert_eq!(op, OpId(7));
+    world.shard_mut(cut).begin(given_up).unwrap();
+    let mut cutover = Cutover::new(given_up);
+    while cutover.next() != Some(Step::Commit) {
+        let step = cutover.next().unwrap();
+        world.carry(step, &given_up).unwrap();
+        cutover.done(step).unwrap();
+    }
+    cutover.abandon().unwrap();
+    let mut back = Vec::new();
+    while let Some(step) = cutover.next() {
+        world.carry(step, &given_up).unwrap();
+        cutover.done(step).unwrap();
+        back.push(step);
+    }
+    assert_eq!(
+        back,
+        [Step::Abandon, Step::Unfence, Step::Discard, Step::End]
+    );
+    world.check(&probes);
+    let before: Vec<_> = probes.iter().map(|&pos| world.resolve(pos)).collect();
+
+    // The late duplicates, and the forward steps of a driver that still thinks it is running.
+    let late_begin = world.shard_mut(cut).begin(given_up);
+    let late_commit = world.shard_mut(cut).commit(op);
+    for step in [Step::Activate, Step::Release, Step::End] {
+        let _ = world.carry(step, &given_up);
+    }
+    let mut gateway = MetaCache::new(MetaCache::budget_for(4).unwrap()).unwrap();
+    let took: Vec<_> = probes
+        .iter()
+        .map(|&pos| route(&mut world, &mut gateway, pos, pos | 1))
+        .collect();
+    assert_eq!(
+        took,
+        owners.map(|owner| (Ok(owner), 0)),
+        "{kind:?}: writes after a late begin and commit of ended cutover {op:?}"
+    );
+    world.check(&probes);
+    let after: Vec<_> = probes.iter().map(|&pos| world.resolve(pos)).collect();
+    assert_eq!(after, before);
+    assert_eq!(late_begin, Err(RouteRefusal::StaleOp { op, version: op.0 }));
+    assert_eq!(late_commit, Err(RouteRefusal::NoCutover(op)));
+
+    // Another intent under the ended id, and an older id never begun here: both stale.
+    let first = world.resolve(0);
+    let same_id = Intent::split(op, first, cut / 2, RangeId(90), replicas(900)).unwrap();
+    let older = Intent::split(OpId(4), first, cut / 2, RangeId(91), replicas(910)).unwrap();
+    for intent in [same_id, older] {
+        assert_eq!(
+            world.shard_mut(cut).begin(intent),
+            Err(RouteRefusal::StaleOp {
+                op: intent.op(),
+                version: op.0
+            }),
+            "{kind:?}: begin of {:?}",
+            intent.op()
+        );
+    }
+    world.check(&probes);
+
+    // The control: a newer operation begins and makes the change the given-up one would have.
+    let newer = start(&mut world);
+    assert!(newer.op() > op);
+    world.run(newer);
+    world.check(&probes);
+    assert_eq!(world.resolve(cut).range_id, newer.target());
+    assert_eq!(world.resolve(cut).epoch.version, newer.op().0);
+}
+
+/// S14.2.2 (P1): [`a_late_begin_of_an_ended_cutover_is_refused`], for a split.
+#[test]
+fn s14_2_2_a_late_begin_of_an_ended_split_is_refused_and_every_write_still_routes() {
+    a_late_begin_of_an_ended_cutover_is_refused(GivenUp::Split);
+}
+
+/// S14.2.2 (P1): [`a_late_begin_of_an_ended_cutover_is_refused`], for a merge.
+#[test]
+fn s14_2_2_a_late_begin_of_an_ended_merge_is_refused_and_every_write_still_routes() {
+    a_late_begin_of_an_ended_cutover_is_refused(GivenUp::Merge);
+}
+
+/// S14.2.2 (P1): a shard split off by the root refuses, as the shard it came from does, every
+/// operation no newer than the last that shard began, on either side of the cut.
+#[test]
+fn s14_2_2_both_halves_of_a_split_off_shard_refuse_operations_no_newer_than_its_last() {
+    let a = desc(1, 0, 99, 1);
+    let b = desc(2, 100, Pos::MAX, 1);
+    let mut lower = Meta2State::restore(Span::ALL, [a, b], 8).unwrap();
+    let given_up = Intent::split(OpId(5), b, 150, RangeId(3), replicas(30)).unwrap();
+    assert_eq!(lower.begin(given_up), Ok(Applied::New));
+    lower.abandon(OpId(5)).unwrap();
+    lower.end(OpId(5)).unwrap();
+    let mut upper = lower.split_off(100).unwrap();
+    let stale = |op: OpId| Err(RouteRefusal::StaleOp { op, version: 5 });
+    assert_eq!(upper.begin(given_up), stale(OpId(5)));
+    let older_upper = Intent::split(OpId(4), b, 150, RangeId(4), replicas(40)).unwrap();
+    assert_eq!(upper.begin(older_upper), stale(OpId(4)));
+    let older_lower = Intent::split(OpId(3), a, 50, RangeId(5), replicas(50)).unwrap();
+    assert_eq!(lower.begin(older_lower), stale(OpId(3)));
+    assert_eq!(upper.pending().count() + lower.pending().count(), 0);
+
+    // The control: newer operations begin on both halves.
+    let newer_upper = Intent::split(OpId(6), b, 150, RangeId(6), replicas(60)).unwrap();
+    assert_eq!(upper.begin(newer_upper), Ok(Applied::New));
+    let newer_lower = Intent::split(OpId(7), a, 50, RangeId(7), replicas(70)).unwrap();
+    assert_eq!(lower.begin(newer_lower), Ok(Applied::New));
+}
+
+/// S14.2.2 (P1): a shard restored from its descriptors knows of no operation newer than their
+/// versions; restored with the last operation it began, as its shell kept it, it still refuses a
+/// late begin of a cutover given up and ended before the restart, which left no version behind.
+#[test]
+fn s14_2_2_a_shard_restored_with_its_last_operation_refuses_a_late_begin_of_an_ended_cutover() {
+    let a = desc(1, 0, 99, 3);
+    let b = desc(2, 100, Pos::MAX, 1);
+    let mut shard = Meta2State::restore(Span::ALL, [a, b], 8).unwrap();
+    assert_eq!(shard.last_op(), OpId(3));
+    let given_up = Intent::split(OpId(5), b, 150, RangeId(3), replicas(30)).unwrap();
+    shard.begin(given_up).unwrap();
+    shard.abandon(OpId(5)).unwrap();
+    shard.end(OpId(5)).unwrap();
+    assert_eq!(shard.last_op(), OpId(5));
+    let restored = |last_op| {
+        Meta2State::restore_with_last_op(shard.span(), shard.ranges().copied(), 8, last_op).unwrap()
+    };
+
+    let mut after = restored(shard.last_op());
+    let stale = |op: OpId| Err(RouteRefusal::StaleOp { op, version: 5 });
+    assert_eq!(after.begin(given_up), stale(OpId(5)));
+    let older = Intent::split(OpId(4), a, 50, RangeId(4), replicas(40)).unwrap();
+    assert_eq!(after.begin(older), stale(OpId(4)));
+    assert_eq!(after.pending().count(), 0);
+    // A kept last operation older than a range's version is raised to it.
+    assert_eq!(restored(OpId(2)).last_op(), OpId(3));
+
+    // The control: a newer operation begins.
+    let newer = Intent::split(OpId(6), b, 150, RangeId(5), replicas(50)).unwrap();
+    assert_eq!(after.begin(newer), Ok(Applied::New));
+    assert_eq!(after.last_op(), OpId(6));
+}
+
+/// S14.2.2 (P3): a driver asking again to begin a cutover whose commit was made is refused as
+/// committed, not told the begin is already made: it takes the cutover up from its first step
+/// after the commit, and finishes forward. Asked again while the cutover can still go either way,
+/// the begin changes nothing.
+#[test]
+fn s14_2_2_a_begin_asked_again_after_the_commit_is_refused_as_committed_and_resumes_at_activate() {
+    let mut world = World::new(16);
+    let cut = u64::MAX / 3;
+    let intent = world.split_at(cut);
+    assert_eq!(world.shard_mut(cut).begin(intent), Ok(Applied::New));
+    assert_eq!(world.shard_mut(cut).begin(intent), Ok(Applied::Already));
+    let mut cutover = Cutover::new(intent);
+    while cutover.next() != Some(Step::Activate) {
+        let step = cutover.next().unwrap();
+        world.carry(step, &intent).unwrap();
+        cutover.done(step).unwrap();
+    }
+    assert_eq!(
+        world.shard_mut(cut).begin(intent),
+        Err(RouteRefusal::Committed(intent.op()))
+    );
+    let mut resumed = Cutover::recover(intent, PendingState::Committed);
+    assert!(resumed.flipped());
+    assert_eq!(resumed.next(), Some(Step::Activate));
+    while let Some(step) = resumed.next() {
+        world.carry(step, &intent).unwrap();
+        resumed.done(step).unwrap();
+    }
+    world.check(&[0, cut - 1, cut, Pos::MAX]);
+    assert_eq!(world.resolve(cut).range_id, intent.target());
+    assert_eq!(world.resolve(cut).epoch.version, intent.op().0);
+}
+
+/// S14.2.2 (P5): a driver restarted after `Meta2` recorded the give-up takes the cutover up from
+/// the shard's record at its first step after the give-up, and goes back.
+#[test]
+fn s14_2_2_a_driver_recovered_after_the_give_up_resumes_at_unfence() {
+    let mut world = World::new(16);
+    let cut = u64::MAX / 3;
+    let intent = world.split_at(cut);
+    let all = world.resolve(0);
+    world.shard_mut(cut).begin(intent).unwrap();
+    let mut cutover = Cutover::new(intent);
+    while cutover.next() != Some(Step::Commit) {
+        let step = cutover.next().unwrap();
+        world.carry(step, &intent).unwrap();
+        cutover.done(step).unwrap();
+    }
+    cutover.abandon().unwrap();
+    world.carry(Step::Abandon, &intent).unwrap();
+    let p = world.shard(cut).cutover(intent.op()).unwrap();
+    assert_eq!(p.state, PendingState::Abandoned);
+    let mut recovered = Cutover::recover(p.intent, p.state);
+    assert!(!recovered.flipped());
+    assert_eq!(recovered.next(), Some(Step::Unfence));
+    while let Some(step) = recovered.next() {
+        world.carry(step, &intent).unwrap();
+        recovered.done(step).unwrap();
+    }
+    world.check(&[0, cut - 1, cut, Pos::MAX]);
+    assert_eq!(world.resolve(cut), all);
+}
+
 /// S14.2.2 (P3): a cutover neither committed nor given up isn't forgotten: its groups still hold
 /// its fence and what they took in.
 #[test]
