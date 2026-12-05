@@ -1687,12 +1687,52 @@ impl ProgramState {
         }
     }
 
+    /// Returns `true` when this [`ProgramState`] holds no open subprograms, checkpoint guards,
+    /// active multi-step opcode states, aggregates, virtual table cursors, or transaction cleanup
+    /// state, so resetting a cleanly completed (`Done`/`Init`) statement can skip `Program::abort`.
+    #[inline]
+    pub(crate) fn is_clean_for_fast_reset(&self) -> bool {
+        self.called_program.is_none()
+            && matches!(
+                self.extension_state,
+                crate::native_ext::ExtensionState::None
+            )
+            && self.jit_active.is_none()
+            && self.explicit_checkpoint_guard.is_none()
+            && !self.checkpoint_blocked
+            && self.active_op_state.is_idle()
+            && matches!(self.commit_state, CommitState::Ready)
+            && matches!(self.op_vacuum_state, VacuumOpState::None)
+            && self.sequence_inner_tx_pending.is_none()
+            && !self.is_active_write
+            && !self.has_stmt_transaction
+            && matches!(self.auto_txn_cleanup, TxnCleanup::None)
+            && !self.uses_subjournal
+            && !self
+                .registers
+                .iter()
+                .any(|r| matches!(r, Register::Aggregate(_)))
+            && !self
+                .cursors
+                .iter()
+                .any(|c| matches!(c, Some(Cursor::Virtual(..))))
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         self.check_countdown = 1;
         self.last_checked_vm_steps = self.metrics.vm_steps;
-        self.io_completions = None;
-        self.seek_times.clear();
-        self.extension_state = crate::native_ext::ExtensionState::None;
+        if self.io_completions.is_some() {
+            self.io_completions = None;
+        }
+        if !self.seek_times.is_empty() {
+            self.seek_times.clear();
+        }
+        if !matches!(
+            self.extension_state,
+            crate::native_ext::ExtensionState::None
+        ) {
+            self.extension_state = crate::native_ext::ExtensionState::None;
+        }
         self.pc = 0;
 
         if let Some(max_cursors) = max_cursors {
@@ -1701,7 +1741,9 @@ impl ProgramState {
             self.cursor_seqs.resize(max_cursors, 0);
             self.deferred_seeks.resize(max_cursors, None);
         }
-        self.result_row = None;
+        if self.result_row.is_some() {
+            self.result_row = None;
+        }
         if let Some(max_registers) = max_registers {
             // into_vec and into_boxed_slice do not allocate
             let mut registers = std::mem::take(&mut self.registers).into_vec();
@@ -1723,6 +1765,9 @@ impl ProgramState {
             .zip(self.index_method_contexts.iter_mut())
             .enumerate()
         {
+            if cursor.is_none() && context.is_none() {
+                continue;
+            }
             if let (Some(Cursor::IndexMethod(cursor)), Some(context)) =
                 (cursor.as_mut(), context.as_ref())
             {
@@ -1759,7 +1804,9 @@ impl ProgramState {
                 Some(Cursor::Dyn(cursor, ..)) => cursor.recycle(),
                 _ => {}
             }
-            *context = None;
+            if context.is_some() {
+                *context = None;
+            }
         }
         if !self.closed_index_method_cursors.is_empty() {
             // for performance reasons
@@ -1768,11 +1815,14 @@ impl ProgramState {
             }
         }
         self.index_method_finalize_cursor = 0;
-        self.index_method_finalize_subprogram_keys = None;
+        if self.index_method_finalize_subprogram_keys.is_some() {
+            self.index_method_finalize_subprogram_keys = None;
+        }
         self.index_method_finalize_subprogram = 0;
         self.index_methods_finalized = false;
         for r in self.registers.iter_mut() {
             match r {
+                Register::Value(Value::Null) => {}
                 Register::Value(v) => *v = Value::Null,
                 _ => r.set_null(),
             }
@@ -1785,17 +1835,27 @@ impl ProgramState {
             self.func_like_matchers.clear();
             self.dependent_views_cache = DependentViewsCache::Empty;
             self.new_rowid_fast_path = NewRowidFastPath::Unknown;
-        } else {
+        } else if !self.row_counts.is_empty() {
             self.row_counts.fill(0);
         }
         self.leaf_batches.clear();
         self.skip_walks.clear();
-        self.deferred_seeks.iter_mut().for_each(|s| *s = None);
-        self.ended_coroutine.clear();
-        self.once.clear();
+        for s in self.deferred_seeks.iter_mut() {
+            if s.is_some() {
+                *s = None;
+            }
+        }
+        if !self.ended_coroutine.is_empty() {
+            self.ended_coroutine.clear();
+        }
+        if !self.once.is_empty() {
+            self.once.clear();
+        }
         self.execution_state = ProgramExecutionState::Init;
         self.query_deadline = None;
-        self.explicit_checkpoint_guard = None;
+        if self.explicit_checkpoint_guard.is_some() {
+            self.explicit_checkpoint_guard = None;
+        }
         self.checkpoint_blocked = false;
         #[cfg(feature = "json")]
         self.json_cache.clear();
@@ -1804,18 +1864,26 @@ impl ProgramState {
         // has yielded I/O. Waiting for that I/O does not step the nested
         // CheckpointStateMachine again, so release its checkpoint lock before
         // replacing commit_state with Ready.
-        self.commit_state.cleanup_mvcc_checkpoint_state();
+        if !matches!(self.commit_state, CommitState::Ready) {
+            self.commit_state.cleanup_mvcc_checkpoint_state();
+            self.commit_state = CommitState::Ready;
+        }
         self.active_op_state.clear();
         self.seek_state = OpSeekState::Start;
-        self.commit_state = CommitState::Ready;
         // Drop any in-flight sequence inner-tx commit-state-machine. If
         // it was mid-step the inner mv_tx has already been swapped back
         // (we handle that on every code path inside
         // `op_sequence_commit_inner_tx`) so dropping the state machine
         // here only releases its references.
-        self.sequence_inner_commit = None;
-        self.op_vacuum_state = VacuumOpState::None;
-        self.view_delta_state = ViewDeltaCommitState::NotStarted;
+        if self.sequence_inner_commit.is_some() {
+            self.sequence_inner_commit = None;
+        }
+        if !matches!(self.op_vacuum_state, VacuumOpState::None) {
+            self.op_vacuum_state = VacuumOpState::None;
+        }
+        if !matches!(self.view_delta_state, ViewDeltaCommitState::NotStarted) {
+            self.view_delta_state = ViewDeltaCommitState::NotStarted;
+        }
         self.auto_txn_cleanup = TxnCleanup::None;
         *self.fk_immediate_violations_during_stmt.get_mut() = 0;
         *self.fk_deferred_violations_when_stmt_started.get_mut() = 0;
@@ -1839,8 +1907,12 @@ impl ProgramState {
         if !self.group_tables.is_empty() {
             self.group_tables.clear();
         }
-        self.morsel_rows = None;
-        self.rows_timed = None;
+        if self.morsel_rows.is_some() {
+            self.morsel_rows = None;
+        }
+        if self.rows_timed.is_some() {
+            self.rows_timed = None;
+        }
         if !self.ephemeral_temp_files.is_empty() {
             let kept = &self.ephemeral_kept;
             self.ephemeral_temp_files
@@ -1851,23 +1923,41 @@ impl ProgramState {
         self.skipped_subjournal = false;
         self.is_active_write = false;
         self.has_stmt_transaction = false;
-        self.distinct_key_values.clear();
-        self.attached_savepoint_pagers.clear();
+        if !self.distinct_key_values.is_empty() {
+            self.distinct_key_values.clear();
+        }
+        if !self.attached_savepoint_pagers.is_empty() {
+            self.attached_savepoint_pagers.clear();
+        }
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
         // reset has exclusive access, so no lock or atomic store is needed.
         self.explain_state.get_mut().clear();
-        self.pending_fail_error = None;
-        self.pending_fail_prepare_error = None;
+        if self.pending_fail_error.is_some() {
+            self.pending_fail_error = None;
+        }
+        if self.pending_fail_prepare_error.is_some() {
+            self.pending_fail_prepare_error = None;
+        }
         self.constraint_action = ResolveType::Abort;
         self.fk_deferred_violations_at_start = None;
-        self.called_program = None;
+        if self.called_program.is_some() {
+            self.called_program = None;
+        }
         self.halt_in_progress = false;
-        self.pending_cdc_info = None;
-        self.subprogram_stmt_cache.clear();
-        self.jit_active = None;
+        if self.pending_cdc_info.is_some() {
+            self.pending_cdc_info = None;
+        }
+        if !self.subprogram_stmt_cache.is_empty() {
+            self.subprogram_stmt_cache.clear();
+        }
+        if self.jit_active.is_some() {
+            self.jit_active = None;
+        }
         self.async_commit_durability = false;
-        self.pending_durable = None;
+        if self.pending_durable.is_some() {
+            self.pending_durable = None;
+        }
         if max_cursors.is_some() {
             self.pg_upsert_seen = None;
             self.bulk_insert_scratch = None;

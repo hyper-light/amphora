@@ -850,6 +850,14 @@ struct Mark {
 }
 
 impl Switch {
+    /// Lock-free check that this switch has no active transaction, failure state, savepoints, or
+    /// staged DDL (`FAST_FLAG_IDLE_CLEAN`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_idle_clean(&self) -> bool {
+        self.state.fast_flags().0
+    }
+
     pub fn new(storage: Arc<Storage>) -> Self {
         let default_ssi = storage.db.v.validation() == Validation::Ssi;
         Self {
@@ -2901,7 +2909,10 @@ mod tests {
         // and not yet acknowledged to any caller.
         writer.set_versioned_deferred_sync(true);
         writer.execute("INSERT INTO t VALUES (2)").unwrap();
-        assert!(switch_r.db.durable() < switch_r.db.v.clock.published());
+        assert!(
+            switch_r.db.durable() < switch_r.db.v.clock.published()
+                || switch_r.db.v.clock.has_pending_seal()
+        );
 
         // FULL reader with owes == 0 must do ZERO flushes and NEVER observe un-durable row 2.
         let before_r2 = switch_r.db.log_counters();

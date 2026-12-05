@@ -256,6 +256,9 @@ impl ParEpochLane {
     }
 }
 
+/// Cache-line-padded shard holding per-tree open writer counts for [`Clock::writing_shards`].
+type WritingShard = CachePadded<Mutex<FxHashMap<u64, TreeWriting>>>;
+
 /// Cache-line-isolated commit timestamp and epoch coordinator.
 pub struct Clock {
     /// Every commit at or below it is published: snapshots begin here (writer-hot).
@@ -324,7 +327,7 @@ pub struct Clock {
     op_workers: Arc<WorkerTable>,
     /// Cache-line-sharded per-tree open writer counts (`no-shared-writes`, `AC-NS.2.1`): each
     /// writer updates only its thread's own shard, avoiding global lock contention across cores.
-    writing_shards: Box<[CachePadded<Mutex<FxHashMap<u64, TreeWriting>>>]>,
+    writing_shards: Box<[WritingShard]>,
     /// Rare waiter registry for [`Clock::when_unwritten`] / [`Clock::give_up`], guarded by a
     /// Dekker fence on `writing_idle_waiters` so steady-state commits touch zero shared locks.
     writing_idle: Mutex<WritingIdle>,
@@ -2667,13 +2670,15 @@ impl KeptWrites {
     }
 }
 
-/// Redo payload passed into [`Versioned::commit_logged_fast_returning_scratch`] for flat-combined
-/// commits (`durable.rs`).
-pub(crate) enum FastRedoPayload {
+/// Redo payload passed into [`Versioned::commit_logged_fast_in_place`] for parallel/flat-combined
+/// commits (`durable.rs`). Borrows caller stack scratch so `size_of::<FastRedoPayload<'_>>() == 16`
+/// (zero 280-byte enum stack moves on `FastRedoPayload::Raw`).
+#[derive(Clone, Copy)]
+pub(crate) enum FastRedoPayload<'a> {
     /// Read directly from `txn.redo.as_bytes()` with zero copy or heap allocation.
     Raw,
-    /// Small LZ4-compressed frame payload stored inline without heap allocation.
-    CompressedInline(SmallVec<[u8; 256]>),
+    /// Small LZ4-compressed frame payload borrowed from caller stack scratch.
+    Slice(&'a [u8]),
 }
 
 /// Validation commit history guarded by `Versioned::recent`, tracking the exact count of kept
@@ -2757,7 +2762,7 @@ enum CommitLogTarget<'a, P, F> {
         redo: &'a Arc<Redo>,
         fixed_lane: Option<LaneId>,
         frame: PreparedFrame,
-        payload: FastRedoPayload,
+        payload: FastRedoPayload<'a>,
     },
     Custom {
         prepared: P,
@@ -3781,9 +3786,8 @@ impl Txn {
         if !matches!(recycle, ScratchRecycle::Drop)
             && self.arena.is_some()
             && self.credit_lease.is_some()
+            && self.budget.is_some()
         {
-            let mut arena = self.arena.take()?;
-            let mut lease_slot = self.credit_lease.take();
             let used_redo = u64::try_from(self.redo.len()).unwrap_or(u64::MAX);
             let used_changed = u64::try_from(self.changed.len()).unwrap_or(u64::MAX);
             let max_key_len = self.changed.iter().fold(0u64, |m, (_, k)| {
@@ -3799,7 +3803,7 @@ impl Txn {
                 .saturating_add(self.key_pool_cap_charged)
                 .saturating_add(self.key_pool_keys_charged);
 
-            if let Some(ref mut lease) = lease_slot {
+            if let (Some(arena), Some(lease)) = (self.arena.as_mut(), self.credit_lease.as_mut()) {
                 let arena_active = !arena.writes().is_empty() || arena.charged_bytes() > 0;
                 if arena_active {
                     arena.reset(lease);
@@ -3812,8 +3816,8 @@ impl Txn {
             let read_bytes = std::mem::take(&mut self.read_bytes);
 
             // Recycle `changed` inner key buffers into `key_pool` with zero heap frees/allocs.
-            let budget = self.budget.take()?;
-            let cb = budget.credit_budget();
+            let budget_ref = self.budget.as_ref()?;
+            let cb = budget_ref.credit_budget();
             let mut drained_changed = std::mem::take(&mut self.changed);
             for (_, mut k) in drained_changed.drain(..) {
                 let k_cap = u64::try_from(k.capacity()).unwrap_or(u64::MAX);
@@ -3825,7 +3829,7 @@ impl Txn {
                 let mut pool_total = self.key_pool_cap_charged;
                 let grown = {
                     let mut payer = CreditPayer {
-                        lease: &mut lease_slot,
+                        lease: &mut self.credit_lease,
                         budget: cb,
                     };
                     grow_vec_budgeted(
@@ -3843,7 +3847,7 @@ impl Txn {
                     self.key_pool_keys_charged = self.key_pool_keys_charged.saturating_add(k_cap);
                 } else {
                     drop(k);
-                    if let Some(ref mut lease) = lease_slot {
+                    if let Some(ref mut lease) = self.credit_lease {
                         lease.release(k_cap);
                     }
                 }
@@ -3855,7 +3859,7 @@ impl Txn {
             self.locked.clear();
 
             if used_redo > 0 || used_changed > 0 {
-                if let Some(ref mut lease) = lease_slot {
+                if let Some(ref mut lease) = self.credit_lease {
                     if commit_footprint > 0 {
                         lease.record_txn_footprint(commit_footprint);
                     }
@@ -3872,7 +3876,7 @@ impl Txn {
 
                 // CLRS §17.4 adaptive contraction of pooled commit buffers past 4x EWMA -> 2x EWMA.
                 let mut payer = CreditPayer {
-                    lease: &mut lease_slot,
+                    lease: &mut self.credit_lease,
                     budget: cb,
                 };
                 let redo_high = self
@@ -3958,7 +3962,7 @@ impl Txn {
             } else if memory::has_waiters() {
                 // Under global budget pressure, drop idle pooled commit buffers (0 allocs).
                 let mut payer = CreditPayer {
-                    lease: &mut lease_slot,
+                    lease: &mut self.credit_lease,
                     budget: cb,
                 };
                 let _ = self
@@ -3993,7 +3997,7 @@ impl Txn {
                 .saturating_add(capacity_bytes(&self.locked));
             let retained_charged = {
                 let mut payer = CreditPayer {
-                    lease: &mut lease_slot,
+                    lease: &mut self.credit_lease,
                     budget: cb,
                 };
                 let covered = match retained.checked_sub(read_bytes) {
@@ -4014,20 +4018,24 @@ impl Txn {
                 }
             };
 
-            let Some(mut lease) = lease_slot else {
-                self.budget = Some(budget);
-                return None;
-            };
-            lease.park();
+            self.credit_lease.as_mut()?.park();
 
             if matches!(recycle, ScratchRecycle::KeepInPlace) {
-                self.budget = Some(budget);
-                self.arena = Some(arena);
-                self.credit_lease = Some(lease);
                 self.read_bytes = retained_charged;
                 self.charged = self.redo.charged.saturating_add(self.changed_cap_charged);
                 return None;
             }
+
+            let budget = self.budget.take()?;
+            let Some(arena) = self.arena.take() else {
+                self.budget = Some(budget);
+                return None;
+            };
+            let Some(lease) = self.credit_lease.take() else {
+                self.budget = Some(budget);
+                self.arena = Some(arena);
+                return None;
+            };
 
             let snap_workers = self.snap_workers.take();
             let statuses = self.statuses.take();
@@ -4206,8 +4214,7 @@ impl Clock {
         let initial_workers =
             budget_shard_count().clamp(1, usize::from(VersionHandle::MAX_WORKERS));
         let max_workers = usize::from(VersionHandle::MAX_WORKERS);
-        let writing_shards: Box<[CachePadded<Mutex<FxHashMap<u64, TreeWriting>>>]> = (0
-            ..contention_shard_count())
+        let writing_shards: Box<[WritingShard]> = (0..contention_shard_count())
             .map(|_| CachePadded(Mutex::new(FxHashMap::default())))
             .collect();
         let par_lane_count = contention_shard_count();
@@ -7205,6 +7212,7 @@ impl VTree {
     /// `check_unsealed` is true, an unsealed parallel commit epoch is active, and the probed key
     /// carries a committed head newer than `snap.start` so autocommit writes can seal & renew
     /// lazily for exact read-your-writes semantics without penalizing disjoint inserts.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_into_checked(
         &self,
         pool: &Pool,
@@ -7578,7 +7586,11 @@ impl VTree {
                     let need = head_bytes.saturating_sub(pruned_bytes);
                     let cb = clock.budget.credit_budget();
                     if let Some(lease) = txn.credit_lease.as_mut() {
-                        lease.reserve("a row's version", need)?;
+                        if before.is_none() || lease.available() >= need {
+                            lease.reserve("a row's version", need)?;
+                        } else {
+                            cb.take("a row's version", need)?;
+                        }
                     } else {
                         cb.take("a row's version", need)?;
                     }
@@ -7703,6 +7715,69 @@ impl VTree {
             txn.locked.push((self.id, key.to_vec()));
         }
         Ok(Locked::Moved { removed })
+    }
+
+    /// Single-descent `NotExists + Put` through the exact same `Tree::modify` + `VTree::take`
+    /// pipeline: inserts `(key, value)` iff the key has no cell, no version head, and no newer
+    /// graveyard delete, returning `Ok(true)` if written or `Ok(false)` (with zero mutations) so
+    /// the caller falls back cleanly to standard existence/conflict handling (`AC-NS.2.1`).
+    pub(crate) fn put_if_absent(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        txn: &mut Txn,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<bool> {
+        Tree::check_row(key, value)?;
+        txn.check_budget(&clock.budget)?;
+        self.check_budget(&clock.budget)?;
+        self.bind_budget(&clock.budget)?;
+        let op_len = redo::put_encoded_len(key.len(), value.len())?;
+        let old_len = txn.redo.len();
+        let grew = {
+            let cb = clock.budget.credit_budget();
+            let mut payer = CreditPayer {
+                lease: &mut txn.credit_lease,
+                budget: cb,
+            };
+            txn.redo
+                .prepare_grow(op_len, &mut payer, &mut txn.charged)?
+        };
+        let res = self.tree.modify(pool, d, key, |cell| {
+            if cell.is_some() {
+                return Ok((Change::Keep, false));
+            }
+            let shard = self.heads(key)?;
+            let mut heads = shard.write();
+            if heads.contains_key(key) || self.graveyard_has_newer_delete(key, txn.start) {
+                return Ok((Change::Keep, false));
+            }
+            let _ = self.take(clock, txn, key, None, shard, &mut heads)?;
+            if let Some(head) = heads.get_mut(key) {
+                head.removed = false;
+            }
+            drop(heads);
+            txn.redo.push_put_unchecked_cap(self.id, key, value)?;
+            txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
+            let flags = Flags {
+                versioned: true,
+                removed: false,
+            };
+            Ok((Change::Put(Cow::Borrowed(value), flags), true))
+        });
+        if (res.is_err() || matches!(res, Ok(false))) && grew {
+            let cb = clock.budget.credit_budget();
+            let mut payer = CreditPayer {
+                lease: &mut txn.credit_lease,
+                budget: cb,
+            };
+            let _ = txn
+                .redo
+                .shrink_to_budgeted(old_len, &mut payer, &mut txn.charged);
+        }
+        res
     }
 
     fn put_inner<R>(
@@ -9450,15 +9525,16 @@ impl Versioned {
     /// same validation, catalog check, `kept`, status publish, redo append, stamping, and `forget`
     /// pipeline, sequencing non-conflicting commits via the epoch-packed parallel path and
     /// read-validating commits via the built-in flat combiner (`AC-NS.2.1`).
-    pub(crate) fn commit_logged_fast_in_place(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_logged_fast_in_place<'a>(
         &self,
         txn: &mut Txn,
         d: &mut Descender,
         recycle: ScratchRecycle,
         defer_visible: bool,
-        redo: &Arc<Redo>,
+        redo: &'a Arc<Redo>,
         fixed_lane: Option<LaneId>,
-        prepare: impl FnOnce(&RedoBuf) -> Result<(PreparedFrame, FastRedoPayload)>,
+        prepare: impl FnOnce(&RedoBuf) -> Result<(PreparedFrame, FastRedoPayload<'a>)>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
         let (ts, lane, scratch) = self.commit_logged_inner(
             txn,
@@ -9916,7 +9992,7 @@ impl Versioned {
                     }
                 }
             }
-            for (req, res) in overflow_jobs.into_iter().zip(overflow_results.into_iter()) {
+            for (req, res) in overflow_jobs.into_iter().zip(overflow_results) {
                 if let Some(waiter) = req.waiter {
                     waiter.deliver(WaiterOutcome { result: res });
                 }
@@ -10120,6 +10196,16 @@ impl Versioned {
             }
         }
 
+        if reads.is_empty() && !reads.lost {
+            // Return the empty `Reads` buffers and any retained scratch-capacity charge (`trees` /
+            // `locked` / `reads`) back to `txn` so `finish_buffers` reconciles them with zero
+            // credit churn and `parallel_eligible` sees zero un-subsumed read bytes.
+            txn.reads = reads;
+            reads = Reads::default();
+            txn.read_bytes = read_bytes;
+            read_bytes = 0;
+        }
+
         let target = make_target(prepared);
         let has_changes = !txn.changed.is_empty();
         let changes_catalog = self.changes_catalog(txn);
@@ -10131,7 +10217,8 @@ impl Versioned {
         // `TxnStatusTable` + `Redo::in_flight` + prefix-complete `Clock::visible` without touching
         // `recent` or serializing behind a single combiner core. Any concurrent read-bearing
         // SSI/Precision transaction validates against these commits via `validate_reads_against_tree`.
-        let parallel_eligible = txn.overflow.is_none()
+        let parallel_eligible = defer_visible
+            && txn.overflow.is_none()
             && has_changes
             && !changes_catalog
             && reads.is_empty()
@@ -10183,9 +10270,9 @@ impl Versioned {
                                     self.clock.any_parallel.store(true, Ordering::Release);
                                 }
                                 let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                                let slice: &[u8] = match &payload {
+                                let slice: &[u8] = match payload {
                                     FastRedoPayload::Raw => txn.redo.as_bytes(),
-                                    FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                                    FastRedoPayload::Slice(buf) => buf,
                                 };
                                 let append_res = redo
                                     .ready_framed(lane, ts, &frame, slice)
@@ -10437,9 +10524,9 @@ impl Versioned {
                                     self.redo.end_in_flight(self.slot_idx, self.ts);
                                 }
                             }
-                            let slice: &[u8] = match &payload {
+                            let slice: &[u8] = match payload {
                                 FastRedoPayload::Raw => txn.redo.as_bytes(),
-                                FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                                FastRedoPayload::Slice(buf) => buf,
                             };
                             let append_res = {
                                 let _inflight = InFlightGuard {
@@ -10534,13 +10621,13 @@ impl Versioned {
                                     txn_write_mask,
                                 },
                                 &mut ctx,
-                                Some(&txn),
+                                Some(txn),
                                 |ts| {
                                     let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
                                     chosen_lane = lane;
-                                    let slice: &[u8] = match &payload {
+                                    let slice: &[u8] = match payload {
                                         FastRedoPayload::Raw => txn.redo.as_bytes(),
-                                        FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                                        FastRedoPayload::Slice(buf) => buf,
                                     };
                                     let ready = redo.ready_framed(lane, ts, &frame, slice)?;
                                     redo.push_framed(ready)

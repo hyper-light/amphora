@@ -539,65 +539,113 @@ pub struct DirectPageWrite<'a> {
     _guard: RwLockWriteGuard<'a, Option<FrameId>>,
 }
 
+/// Compact `Copy` error for direct frame read/write loops (zero `Drop` glue in inner loops;
+/// converted to [`LimboError`] once at boundary calls).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DirectErr {
+    Released,
+    ReadU16(super::seqlock_pool::OutOfFrame),
+    ReadU64(super::seqlock_pool::OutOfFrame),
+    ReadRange(super::seqlock_pool::OutOfFrame),
+    WriteRange(super::seqlock_pool::OutOfFrame),
+}
+
+impl DirectErr {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn into_limbo(self) -> LimboError {
+        match self {
+            Self::Released => {
+                LimboError::InternalError("versioned storage: write latch already released".into())
+            }
+            Self::ReadU16(bad) => LimboError::Corrupt(format!(
+                "versioned page: direct u16 read out of frame (at={}, len={})",
+                bad.at, bad.len
+            )),
+            Self::ReadU64(bad) => LimboError::Corrupt(format!(
+                "versioned page: direct u64 read out of frame (at={}, len={})",
+                bad.at, bad.len
+            )),
+            Self::ReadRange(bad) => LimboError::Corrupt(format!(
+                "versioned page: direct read out of frame (at={}, len={})",
+                bad.at, bad.len
+            )),
+            Self::WriteRange(bad) => LimboError::InvalidArgument(format!(
+                "versioned page: direct write out of frame (at={}, len={})",
+                bad.at, bad.len
+            )),
+        }
+    }
+}
+
 impl<'a> DirectPageWrite<'a> {
+    /// Zero-`Drop`-glue `read_u16` for inner B-link search loops.
+    #[inline]
+    pub(super) fn read_u16_raw(&self, at: usize) -> std::result::Result<u16, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        wl.read_u16_locked(at).map_err(DirectErr::ReadU16)
+    }
+
+    /// Zero-`Drop`-glue `read_u64_be` for inner B-link search loops.
+    #[inline]
+    pub(super) fn read_u64_be_raw(&self, at: usize) -> std::result::Result<u64, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        wl.read_u64_be_locked(at).map_err(DirectErr::ReadU64)
+    }
+
+    /// Zero-`Drop`-glue `read_at` for inner B-link search/mutation loops.
+    #[inline]
+    pub(super) fn read_at_raw(
+        &self,
+        byte_range: std::ops::Range<usize>,
+        out: &mut [u8],
+    ) -> std::result::Result<usize, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        wl.read_bytes_locked(byte_range, out)
+            .map_err(DirectErr::ReadRange)
+    }
+
+    /// Zero-`Drop`-glue `write_at` for inner B-link mutation loops.
+    #[inline]
+    pub(super) fn write_at_raw(
+        &mut self,
+        offset: usize,
+        bytes: &[u8],
+    ) -> std::result::Result<usize, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        let words = wl
+            .write_byte_range(offset, bytes)
+            .map_err(DirectErr::WriteRange)?;
+        self.words_written = self.words_written.saturating_add(words);
+        self.bytes_written = self.bytes_written.saturating_add(bytes.len());
+        Ok(words)
+    }
+
     /// Reads a little-endian `u16` at `at` directly from the exclusively latched frame.
     #[inline]
     pub fn read_u16(&self, at: usize) -> Result<u16> {
-        let wl = self.latch.as_ref().ok_or_else(|| {
-            LimboError::InternalError("versioned storage: write latch already released".into())
-        })?;
-        wl.read_u16_locked(at).map_err(|bad| {
-            LimboError::Corrupt(format!(
-                "versioned page: direct u16 read out of frame (at={}, len={})",
-                bad.at, bad.len
-            ))
-        })
+        self.read_u16_raw(at).map_err(DirectErr::into_limbo)
     }
 
     /// Reads a big-endian `u64` at `at` directly from the exclusively latched frame.
     #[inline]
     pub fn read_u64_be(&self, at: usize) -> Result<u64> {
-        let wl = self.latch.as_ref().ok_or_else(|| {
-            LimboError::InternalError("versioned storage: write latch already released".into())
-        })?;
-        wl.read_u64_be_locked(at).map_err(|bad| {
-            LimboError::Corrupt(format!(
-                "versioned page: direct u64 read out of frame (at={}, len={})",
-                bad.at, bad.len
-            ))
-        })
+        self.read_u64_be_raw(at).map_err(DirectErr::into_limbo)
     }
 
     /// Reads bytes in `byte_range` directly from the exclusively latched [`OptimisticFrame`]
     /// into the prefix of `out`, loading only the overlapping `AtomicU64` words.
     pub fn read_at(&self, byte_range: std::ops::Range<usize>, out: &mut [u8]) -> Result<usize> {
-        let wl = self.latch.as_ref().ok_or_else(|| {
-            LimboError::InternalError("versioned storage: write latch already released".into())
-        })?;
-        wl.read_bytes_locked(byte_range, out).map_err(|bad| {
-            LimboError::Corrupt(format!(
-                "versioned page: direct read out of frame (at={}, len={})",
-                bad.at, bad.len
-            ))
-        })
+        self.read_at_raw(byte_range, out)
+            .map_err(DirectErr::into_limbo)
     }
 
     /// Writes `bytes` at `offset` directly into the exclusively latched [`OptimisticFrame`],
     /// touching only the `AtomicU64` words overlapping `[offset .. offset + bytes.len())`.
     /// Returns the number of `AtomicU64` words stored.
     pub fn write_at(&mut self, offset: usize, bytes: &[u8]) -> Result<usize> {
-        let wl = self.latch.as_ref().ok_or_else(|| {
-            LimboError::InternalError("versioned storage: write latch already released".into())
-        })?;
-        let words = wl.write_byte_range(offset, bytes).map_err(|bad| {
-            LimboError::InvalidArgument(format!(
-                "versioned page: direct write out of frame (at={}, len={})",
-                bad.at, bad.len
-            ))
-        })?;
-        self.words_written = self.words_written.saturating_add(words);
-        self.bytes_written = self.bytes_written.saturating_add(bytes.len());
-        Ok(words)
+        self.write_at_raw(offset, bytes)
+            .map_err(DirectErr::into_limbo)
     }
 
     /// Total `AtomicU64` words written through this handle so far.
@@ -633,8 +681,13 @@ impl<'a> DirectPageWrite<'a> {
 impl Drop for DirectPageWrite<'_> {
     fn drop(&mut self) {
         if let Some(wl) = self.latch.take() {
-            self.frame.dirty.store(true, Ordering::Release);
-            self.slot.written.store(low(self.epoch), Ordering::Release);
+            if !self.frame.dirty.load(Ordering::Relaxed) {
+                self.frame.dirty.store(true, Ordering::Release);
+            }
+            let target = low(self.epoch);
+            if self.slot.written.load(Ordering::Relaxed) != target {
+                self.slot.written.store(target, Ordering::Release);
+            }
             record_dirty_epoch(self.dirty_epoch, self.epoch);
             drop(wl);
         }
@@ -4299,7 +4352,7 @@ mod tests {
             let mut w = pool.write(1).unwrap();
             w[0] = 0x55;
         }
-        let (shard0, local0) = pool.eviction_slot(0);
+        let (shard0, _, local0) = pool.eviction_shard_of(0).unwrap();
         assert!(pool.eviction_shards[shard0].ring.lock().is_resident(local0));
 
         // Direct test of `restore_eviction_if_resident`: idempotent when resident, re-admits when unlinked.

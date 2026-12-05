@@ -1959,6 +1959,42 @@ impl VersionedCursor {
         Ok(())
     }
 
+    /// Single-descent `NotExists + Insert` for integer-rowid table rows: inserts `(rowid, value)`
+    /// iff the key is provably absent at this cursor's snapshot (`AC-NS.2.1`). Returns `Ok(true)`
+    /// if written (cursor positioned at `At::Put(key)`), or `Ok(false)` with zero mutations so the
+    /// caller falls back cleanly to standard `exists()` + conflict handling.
+    pub(crate) fn insert_rowid_if_absent(&mut self, rowid: i64, value: &[u8]) -> Result<bool> {
+        if self.order.index.is_some() || self.db.v.catalog_epoch() != self.catalog_epoch {
+            return Ok(false);
+        }
+        let key = rowid_key(rowid);
+        let shared = self.txn()?;
+        let mut guard = shared.lock();
+        let txn = guard.as_mut().ok_or_else(ended)?;
+        if txn.has_buffered_writes() || self.snap.start != txn.snapshot().start {
+            return Ok(false);
+        }
+        let inserted = self.db.put_if_absent_on_vtree(
+            &self.vtree,
+            &mut self.d,
+            txn,
+            self.tree,
+            &key,
+            value,
+        )?;
+        if inserted {
+            self.db.v.observe_rowid_on_vtree(txn, &self.vtree, rowid)?;
+            drop(guard);
+            self.order.check()?;
+            self.leave();
+            self.at = At::Put(CursorKey::from_slice(&key));
+            self.null_flag = false;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Direct index key insert for non-unique secondary indexes where legacy cursor positioning
     /// is unnecessary: writes directly by key without calling `current_key()` / `settle()`,
     /// avoiding redundant leaf copies and wide right-edge SSI gap reads (`AC-NS.2.1`).

@@ -1028,9 +1028,7 @@ impl StripeTurn {
         let mut kept_sorted = true;
         for &(rec_ts, off, len) in &self.index {
             let start = usize::try_from(off).unwrap_or(usize::MAX);
-            let end = start
-                .checked_add(usize::try_from(len).unwrap_or(usize::MAX))
-                .unwrap_or(usize::MAX);
+            let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
             let Some(slice) = self.bytes.get(start..end) else {
                 continue;
             };
@@ -3225,7 +3223,6 @@ impl Redo {
                         logged.fetch_add(n, Ordering::AcqRel);
                     }
                     self.flushes.fetch_add(1, Ordering::Relaxed);
-                    self.flushed.fetch_add(1, Ordering::Relaxed);
                     let d = lane.durable.load(Ordering::Acquire).max(seal_ts).max(ts);
                     lane.durable.fetch_max(d, Ordering::AcqRel);
                 }
@@ -3406,9 +3403,7 @@ impl Redo {
                 for &(_, s_u16, off, len) in merge_entries.iter() {
                     let s_idx = usize::from(s_u16);
                     let start = usize::try_from(off).unwrap_or(usize::MAX);
-                    let end_off = start
-                        .checked_add(usize::try_from(len).unwrap_or(usize::MAX))
-                        .unwrap_or(usize::MAX);
+                    let end_off = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
                     if let Some(slice) = drained
                         .get(s_idx)
                         .and_then(|st| st.bytes.get(start..end_off))
@@ -3422,6 +3417,7 @@ impl Redo {
                 }
             }
 
+            let wrote_seal = seal_to_append.is_some();
             if let Some((from_ts, seal_ts)) = seal_to_append {
                 let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
                 if ends.scratch.try_reserve(seal_bytes.len()).is_err() {
@@ -3437,7 +3433,6 @@ impl Redo {
                         Ordering::AcqRel,
                     );
                 }
-                records = records.saturating_add(1);
             }
 
             let write_len = ends.scratch.len();
@@ -3474,9 +3469,11 @@ impl Redo {
             } else {
                 ends.scratch.clear();
             }
-            if records > 0 {
+            if records > 0 || wrote_seal {
                 self.flushes.fetch_add(1, Ordering::Relaxed);
-                self.flushed.fetch_add(records, Ordering::Relaxed);
+                if records > 0 {
+                    self.flushed.fetch_add(records, Ordering::Relaxed);
+                }
             }
             // Complete the adaptive ticket BEFORE publishing `lane.durable` (lock order `ends ->
             // probe`, matching `try_acquire_ticket`) so any concurrent sync caller that returns on

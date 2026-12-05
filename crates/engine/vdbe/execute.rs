@@ -16267,7 +16267,7 @@ pub fn op_not_exists(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _pager: &Arc<Pager>,
+    pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         NotExists {
@@ -16277,6 +16277,136 @@ pub fn op_not_exists(
         },
         insn
     );
+
+    // Single-descent fusion for `NotExists -> Halt/Goto -> MakeRecord -> Insert` on the same
+    // versioned rowid table cursor (`AC-NS.2.1`): proves absence and writes the row under ONE
+    // B-link descent and ONE leaf latch, falling back cleanly with zero mutations whenever the
+    // key exists, conflicts, overflows, or any special insert mode applies.
+    if !state.has_stmt_transaction {
+        if let (Ok(cur_pc), Ok(tgt_pc)) = (
+            usize::try_from(state.pc),
+            usize::try_from(target_pc.as_offset_int()),
+        ) {
+            if tgt_pc == cur_pc.saturating_add(2) {
+                let conflict_is_terminal = matches!(
+                    program.insns.get(cur_pc.saturating_add(1)),
+                    Some((Insn::Halt { .. } | Insn::Goto { .. }, _))
+                );
+                if conflict_is_terminal {
+                    if let (
+                        Some((
+                            make_rec_insn @ Insn::MakeRecord {
+                                start_reg,
+                                count,
+                                dest_reg,
+                                ..
+                            },
+                            _,
+                        )),
+                        Some((
+                            Insn::Insert {
+                                cursor: ins_cur,
+                                key_reg,
+                                record_reg,
+                                flag,
+                                table_name,
+                            },
+                            _,
+                        )),
+                    ) = (
+                        program.insns.get(tgt_pc),
+                        program.insns.get(tgt_pc.saturating_add(1)),
+                    ) {
+                        let start_usize = *start_reg as usize;
+                        let count_usize = *count as usize;
+                        let dest_usize = *dest_reg as usize;
+                        let disjoint_dest = dest_usize != *rowid_reg
+                            && (dest_usize < start_usize
+                                || dest_usize >= start_usize.saturating_add(count_usize));
+                        let eligible_insert = *ins_cur == *cursor
+                            && *key_reg == *rowid_reg
+                            && *record_reg == dest_usize
+                            && disjoint_dest
+                            && !flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
+                            && !flag.has(InsertFlags::SKIP_LAST_ROWID)
+                            && table_name != SQLITE_SEQUENCE_TABLE_NAME
+                            && !program_has_dependent_views(program, state, table_name)
+                            && skipping_watched_root(program, state, *cursor).is_none()
+                            && program
+                                .connection
+                                .named_savepoints
+                                .try_read()
+                                .is_some_and(|s| s.is_empty());
+                        if eligible_insert {
+                            if let Some(&Value::Numeric(Numeric::Integer(rowid))) =
+                                state.registers.get(*rowid_reg).map(Register::get_value)
+                            {
+                                let is_versioned_table = match state.cursors.get(*cursor) {
+                                    Some(Some(Cursor::Dyn(dyn_cur, ..))) => {
+                                        dyn_cur.has_rowid()
+                                            && dyn_cur.root_page() != 1
+                                            && dyn_cur.root_page()
+                                                != i64::from(
+                                                    crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID,
+                                                )
+                                            && (dyn_cur.as_ref() as &dyn Any)
+                                                .is::<crate::storage::versioned::cursor::VersionedCursor>(
+                                                )
+                                    }
+                                    _ => false,
+                                };
+                                if is_versioned_table {
+                                    let skip_installs = program.connection.db.skipping.installs();
+                                    let saved_pc = state.pc;
+                                    let _ = op_make_record(program, state, make_rec_insn, pager)?;
+                                    let inserted = if let Some(Register::Record(rec)) =
+                                        state.registers.get(*record_reg)
+                                    {
+                                        let payload = rec.get_payload();
+                                        let maybe_vc = match state.cursors.get_mut(*cursor) {
+                                            Some(Some(Cursor::Dyn(dyn_cur, ..))) => {
+                                                (dyn_cur.as_mut() as &mut dyn Any)
+                                                    .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>()
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(vc) = maybe_vc {
+                                            vc.insert_rowid_if_absent(rowid, payload)?
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if inserted {
+                                        skipping_missed_install(
+                                            program,
+                                            state,
+                                            *cursor,
+                                            skip_installs,
+                                        );
+                                        state.record_rows_written(1);
+                                        program.connection.update_last_rowid(rowid);
+                                        if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
+                                            if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
+                                                state.record_total_change();
+                                            } else {
+                                                state.record_statement_change();
+                                            }
+                                        }
+                                        state.pc = target_pc.as_offset_int().saturating_add(2);
+                                        return Ok(InsnFunctionStepResult::Step);
+                                    }
+                                    state.pc = saved_pc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let cursor = must_be_btree_cursor!(*cursor, program.cursor_ref, state, "NotExists");
     let cursor = cursor.as_btree_mut();
     let exists = return_if_io!(

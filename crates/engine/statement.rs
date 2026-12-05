@@ -1292,7 +1292,7 @@ impl Statement {
         self.state.query_deadline = None;
         // Amphora (PL.9): an INSERT or DELETE adds its rows to its table's count, one add.
         if let Some(target) = self.program.write_target.as_ref() {
-            target.fold(self.state.n_change.load(Ordering::SeqCst));
+            target.fold(*self.state.n_change.get_mut());
         }
         // After ANALYZE completes, refresh in-memory stats so planners can use them.
         if self.program.refreshes_analyze_stats {
@@ -2586,6 +2586,18 @@ impl Statement {
                     );
                 }
             }
+        } else if matches!(
+            self.state.execution_state,
+            ProgramExecutionState::Done | ProgramExecutionState::Init
+        ) && !self.counted_as_active_root
+            && self.state.is_clean_for_fast_reset()
+            && self
+                .program
+                .connection
+                .is_clean_idle_for_fast_reset(&self.pager)
+        {
+            // Statement already completed cleanly via `halt()` (or never ran) and the connection
+            // has no open transaction, WAL lock, versioned state, attached pager, or vtab txn.
         } else {
             // Statement not running (Done/Failed/Init) — cleanup only.
             if let Err(abort_err) = self.program.abort(

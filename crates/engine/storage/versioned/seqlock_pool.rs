@@ -963,27 +963,84 @@ impl FrameSegments {
     }
 }
 
+/// Cache-line-isolated recycled-frame shard for [`FrameSlab`] (`no-shared-writes`).
+#[repr(align(128))]
+struct FreeShard {
+    list: Mutex<Vec<FrameId>>,
+    count: AtomicUsize,
+}
+
+impl FreeShard {
+    fn new() -> Self {
+        Self {
+            list: Mutex::new(Vec::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[repr(align(128))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+/// Hardware-derived power-of-two shard count for [`FrameSlab`] free lists (`no-picked-constants`).
+fn frame_slab_shard_count(capacity: u32) -> usize {
+    let hw = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .next_power_of_two();
+    let cap = usize::try_from(capacity).unwrap_or(1).max(1);
+    let clamped = hw.min(cap).max(1);
+    let shift = usize::BITS
+        .saturating_sub(1)
+        .saturating_sub(clamped.leading_zeros());
+    1usize.checked_shl(shift).unwrap_or(1)
+}
+
+#[inline]
+fn slab_thread_stripe(mask: usize) -> usize {
+    static NEXT_SLAB_STRIPE: AtomicUsize = AtomicUsize::new(0);
+    std::thread_local! {
+        static LOCAL_SLAB_STRIPE: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let id = LOCAL_SLAB_STRIPE.with(|cell| {
+        if let Some(v) = cell.get() {
+            v
+        } else {
+            let v = NEXT_SLAB_STRIPE.fetch_add(1, Ordering::Relaxed);
+            cell.set(Some(v));
+            v
+        }
+    });
+    id & mask
+}
+
 /// Slab-backed allocator of [`OptimisticFrame`]s with lock-free lookup, lock-free segment-batched
-/// growth (`grown < prepared`), and user-space recycling (`pool.rs` uses this in place of per-page
-/// `Box<[u8]>` heap allocations).
+/// growth (`grown < prepared`), and cache-line-sharded user-space recycling (`pool.rs` uses this
+/// in place of per-page `Box<[u8]>` heap allocations).
 pub(crate) struct FrameSlab {
     segments: FrameSegments,
     grow_lock: Mutex<()>,
     grown: AtomicU32,
     prepared: AtomicU32,
-    free_count: AtomicUsize,
-    free: Mutex<Vec<FrameId>>,
+    free_total: PaddedAtomicUsize,
+    free_shards: Box<[FreeShard]>,
+    free_mask: usize,
+    free_shift: u32,
 }
 
 impl FrameSlab {
     pub(crate) fn new(slab_align_bytes: usize, capacity: u32) -> Self {
+        let shard_count = frame_slab_shard_count(capacity);
+        let free_shards: Box<[FreeShard]> = (0..shard_count).map(|_| FreeShard::new()).collect();
         Self {
             segments: FrameSegments::new(slab_align_bytes, capacity),
             grow_lock: Mutex::new(()),
             grown: AtomicU32::new(0),
             prepared: AtomicU32::new(0),
-            free_count: AtomicUsize::new(0),
-            free: Mutex::new(Vec::new()),
+            free_total: PaddedAtomicUsize(AtomicUsize::new(0)),
+            free_shards,
+            free_mask: shard_count.saturating_sub(1),
+            free_shift: shard_count.trailing_zeros(),
         }
     }
 
@@ -992,16 +1049,39 @@ impl FrameSlab {
         self.segments.get(id)
     }
 
+    #[inline]
+    fn try_pop_free(&self) -> Option<FrameId> {
+        if self.free_total.0.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let len = self.free_shards.len();
+        let start = slab_thread_stripe(self.free_mask);
+        // Probe caller's home shard first, then steal from any non-empty peer shard.
+        for step in 0..len {
+            let idx = start.wrapping_add(step) & self.free_mask;
+            let Some(shard) = self.free_shards.get(idx) else {
+                continue;
+            };
+            if shard.count.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let mut list = shard.list.lock();
+            if let Some(id) = list.pop() {
+                shard.count.store(list.len(), Ordering::Release);
+                drop(list);
+                self.free_total.0.fetch_sub(1, Ordering::AcqRel);
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// Checks out a free or newly grown [`OptimisticFrame`] from the slab without touching any
     /// pool `Source`. Lock-free in steady-state growth once the current segment is prepared.
     pub(crate) fn acquire(&self) -> crate::Result<Option<FrameId>> {
         loop {
-            if self.free_count.load(Ordering::Acquire) > 0 {
-                let mut free = self.free.lock();
-                if let Some(id) = free.pop() {
-                    self.free_count.fetch_sub(1, Ordering::AcqRel);
-                    return Ok(Some(id));
-                }
+            if let Some(id) = self.try_pop_free() {
+                return Ok(Some(id));
             }
             let cur = self.grown.load(Ordering::Acquire);
             if cur >= self.segments.capacity() {
@@ -1043,15 +1123,27 @@ impl FrameSlab {
             let new_prep = prep_now
                 .checked_add(seg_len_u32)
                 .ok_or_else(|| lost(next_id))?;
-            // Pre-reserve `free` for the whole segment before publishing `prepared` so `release`
-            // never allocates or fails.
-            {
-                let mut free = self.free.lock();
-                let target_cap = usize::try_from(new_prep).map_err(|_| LimboError::OutOfMemory)?;
-                if free.capacity() < target_cap {
-                    let extra = target_cap.saturating_sub(free.len());
-                    free.try_reserve(extra)
-                        .map_err(|_| LimboError::OutOfMemory)?;
+            // Pre-reserve each deterministic `id.0 & free_mask` shard before publishing `prepared`
+            // so `release(id)` never allocates or fails.
+            let new_prep_usize = usize::try_from(new_prep).map_err(|_| LimboError::OutOfMemory)?;
+            for (s_idx, shard) in self.free_shards.iter().enumerate() {
+                let target_cap = if new_prep_usize <= s_idx {
+                    0
+                } else {
+                    new_prep_usize
+                        .saturating_sub(1)
+                        .saturating_sub(s_idx)
+                        .checked_shr(self.free_shift)
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                };
+                if target_cap > 0 {
+                    let mut list = shard.list.lock();
+                    if list.capacity() < target_cap {
+                        let extra = target_cap.saturating_sub(list.len());
+                        list.try_reserve(extra)
+                            .map_err(|_| LimboError::OutOfMemory)?;
+                    }
                 }
             }
             self.segments.ensure_segment(next_id)?;
@@ -1059,17 +1151,26 @@ impl FrameSlab {
         }
     }
 
-    /// Returns an empty (`tag == EMPTY_TAG`) frame to the user-space free list for reuse.
+    /// Returns an empty (`tag == EMPTY_TAG`) frame to its deterministic user-space free shard.
     pub(crate) fn release(&self, id: FrameId) {
-        let mut free = self.free.lock();
-        free.push(id);
-        self.free_count.fetch_add(1, Ordering::Release);
+        let shard_idx = usize::try_from(id.0).unwrap_or(0) & self.free_mask;
+        if let Some(shard) = self.free_shards.get(shard_idx) {
+            let mut list = shard.list.lock();
+            list.push(id);
+            shard.count.store(list.len(), Ordering::Release);
+            drop(list);
+            self.free_total.0.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.segments.clear();
-        self.free.lock().clear();
-        self.free_count.store(0, Ordering::Release);
+        for shard in self.free_shards.iter() {
+            let mut list = shard.list.lock();
+            list.clear();
+            shard.count.store(0, Ordering::Release);
+        }
+        self.free_total.0.store(0, Ordering::Release);
         self.grown.store(0, Ordering::Release);
         self.prepared.store(0, Ordering::Release);
     }

@@ -4679,6 +4679,31 @@ impl Connection {
             && self.next_attached_mv_tx().is_none()
     }
 
+    /// Returns `true` when `Program::abort()` for an already-completed (`Done`/`Init`) statement
+    /// with clean `ProgramState` is provably a no-op (zero open transactions, WAL locks,
+    /// versioned state, attached pagers, or virtual-table transactions).
+    #[inline]
+    pub(crate) fn is_clean_idle_for_fast_reset(&self, pager: &Pager) -> bool {
+        if !self.get_auto_commit() {
+            return true;
+        }
+        matches!(self.get_tx_state(), TransactionState::None)
+            && !self.has_non_main_pagers.load(Ordering::Acquire)
+            && !self.has_index_method_tx_cursors.load(Ordering::Acquire)
+            && !self.poisoned_tx.load(Ordering::Acquire)
+            && self.get_mv_tx().is_none()
+            && self.versioned.as_ref().is_none_or(|s| s.is_idle_clean())
+            && pager
+                .wal
+                .as_ref()
+                .is_none_or(|w| !w.holds_read_lock() && !w.holds_write_lock())
+            && self
+                .vtab_txn_states
+                .try_read()
+                .is_some_and(|s| s.is_empty())
+            && self.cdc_transaction_id.load(Ordering::Relaxed) == -1
+    }
+
     fn has_mvcc_schema_snapshot_changed_with_same_version(
         &self,
         current_schema: &Arc<Schema>,

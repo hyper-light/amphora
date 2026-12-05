@@ -673,11 +673,13 @@ impl Lz4ScratchInner {
     /// Lock-free, allocation-free stack-buffer LZ4 probe for small single-row redo payloads
     /// (`raw.len() <= 256`): skips LZ4 below one hardware cache line (where zeroing LZ4's 8 KiB
     /// hash table dominates) and emits bit-for-bit identical `FLAG_LZ4` / `FLAG_RAW` frames
-    /// without acquiring `self.cached` or touching the global credit budget.
-    fn prepare_frame_fast_inline(
+    /// without acquiring `self.cached` or touching the global credit budget. Borrows caller stack
+    /// scratch lazily so `< 128 B` payloads pay zero stack zero-fill and zero enum `memmove`.
+    fn prepare_frame_fast_inline<'b>(
         raw: &[u8],
         op_count: u32,
-    ) -> Result<(PreparedFrame, FastRedoPayload)> {
+        buf_slot: &'b mut Option<[u8; 300]>,
+    ) -> Result<(PreparedFrame, FastRedoPayload<'b>)> {
         let min_lz4_bytes = core::mem::size_of::<super::version::CachePadded<u8>>();
         if raw.len() < min_lz4_bytes || op_count == 0 {
             return Ok((
@@ -686,7 +688,7 @@ impl Lz4ScratchInner {
             ));
         }
         // LZ4 worst-case bound for 256B input is `256 + 256/255 + 16 = 273 <= 300`.
-        let mut stack_buf = [0u8; 300];
+        let stack_buf = buf_slot.insert([0u8; 300]);
         let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
         let Some(dst) = stack_buf.get_mut(..max_out) else {
             return Ok((
@@ -698,10 +700,7 @@ impl Lz4ScratchInner {
             Ok(n) if n > 0 && n < raw.len() => {
                 if let Some(comp) = dst.get(..n) {
                     if let Ok(frame) = PreparedFrame::prepare_lz4(raw.len(), comp, op_count) {
-                        return Ok((
-                            frame,
-                            FastRedoPayload::CompressedInline(SmallVec::from_slice(comp)),
-                        ));
+                        return Ok((frame, FastRedoPayload::Slice(comp)));
                     }
                 }
                 Ok((
@@ -1068,6 +1067,12 @@ impl DurableFlusher {
             }
         }
         let woke_async = !ready.is_empty();
+        // Advance `flush_epoch` AFTER draining coalesced wakers from all shards and BEFORE calling
+        // `w.wake()` so any thread woken by this flush is guaranteed (happens-before) to observe a
+        // newer `durable_flush_epoch()` and re-register sibling statements sharing the same waker.
+        if woke_async {
+            self.flush_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         for w in ready {
             w.wake();
         }
@@ -1170,10 +1175,6 @@ impl DurableFlusher {
                 let now_errored = self.has_error.load(Ordering::Acquire);
                 let now_durable = db.v.clock.durable_published();
                 let woke_async = self.wake_ready(now_durable, now_errored);
-                // Advance `flush_epoch` AFTER `wake_ready` removes coalesced wakers so a statement
-                // polling `durable_flush_epoch()` before `register_durable_waker()` can never miss
-                // a re-registration when its coalesced waker was drained by this flush.
-                self.flush_epoch.fetch_add(1, Ordering::AcqRel);
                 if res.is_ok() && (woke_async || db.v.clock.has_deferred_writers()) {
                     db.wake_background_collect_if_due();
                 }
@@ -1893,7 +1894,7 @@ impl Database {
             return Ok(self.committed_pg_next_oid.load(Ordering::Acquire));
         }
         let mut txn = self.begin()?;
-        let (_, _, _, committed) = self.commit_once(
+        let (_, _, committed) = self.commit_once(
             &mut txn,
             d,
             CommitOpts {
@@ -1902,6 +1903,7 @@ impl Database {
                 recycle: ScratchRecycle::Drop,
                 oid_floor: next_oid,
             },
+            None,
             Option::<fn() -> Result<()>>::None,
         )?;
         Ok(committed.map_or_else(
@@ -2308,6 +2310,26 @@ impl Database {
         self.put_overflow_tail(d, txn, tree, key, before, chunks)
     }
 
+    /// Single-descent `NotExists + Put` for inline (non-overflow) rows on a cached `VTree`,
+    /// holding `gate.read()` identically to [`Database::put_on_vtree`].
+    pub(super) fn put_if_absent_on_vtree(
+        &self,
+        vt: &super::version::VTree,
+        d: &mut Descender,
+        txn: &mut Txn,
+        tree: u64,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<bool> {
+        let _tree = self.user_tree(tree)?;
+        let (head, chunks) = overflow::split(key, value)?;
+        if !chunks.is_empty() {
+            return Ok(false);
+        }
+        let _changing = self.gate.read();
+        vt.put_if_absent(&self.v.pool, d, &self.v.clock, txn, key, head)
+    }
+
     fn put_overflow_tail(
         &self,
         d: &mut Descender,
@@ -2566,15 +2588,17 @@ impl Database {
         durability: CommitDurability,
         with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
-        self.commit_inner_with_header_opt(
+        let mut scratch = None;
+        let (ts, lane, _) = self.commit_inner_with_header_opt(
             &mut txn,
             d,
             None,
             durability,
             ScratchRecycle::Extract,
+            Some(&mut scratch),
             with,
-        )
-        .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
+        )?;
+        Ok((ts, lane, scratch))
     }
 
     /// Zero-move in-place commit operating directly on `&mut Txn`, resetting and retaining warm
@@ -2592,9 +2616,10 @@ impl Database {
             None,
             durability,
             ScratchRecycle::KeepInPlace,
+            None,
             with,
         )
-        .map(|(ts, lane, _, _)| (ts, lane))
+        .map(|(ts, lane, _)| (ts, lane))
     }
 
     fn commit_inner_opt(
@@ -2611,15 +2636,21 @@ impl Database {
         } else {
             ScratchRecycle::Drop
         };
-        self.commit_inner_with_header_opt(
+        let mut scratch = None;
+        let (ts, lane, _) = self.commit_inner_with_header_opt(
             &mut txn,
             d,
             fixed_lane,
             CommitDurability::from_durable_flag(durable),
             recycle,
+            if keep_scratch {
+                Some(&mut scratch)
+            } else {
+                None
+            },
             with,
-        )
-        .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
+        )?;
+        Ok((ts, lane, scratch))
     }
 
     fn commit_inner_with_header(
@@ -2636,16 +2667,24 @@ impl Database {
         } else {
             ScratchRecycle::Drop
         };
-        self.commit_inner_with_header_opt(
+        let mut scratch = None;
+        let (ts, lane, header) = self.commit_inner_with_header_opt(
             &mut txn,
             d,
             fixed_lane,
             CommitDurability::from_durable_flag(durable),
             recycle,
+            if keep_scratch {
+                Some(&mut scratch)
+            } else {
+                None
+            },
             Some(with),
-        )
+        )?;
+        Ok((ts, lane, scratch, header))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_inner_with_header_opt(
         &self,
         txn: &mut Txn,
@@ -2653,8 +2692,9 @@ impl Database {
         fixed_lane: Option<LaneId>,
         durability: CommitDurability,
         recycle: ScratchRecycle,
+        scratch_out: Option<&mut Option<TxnScratch>>,
         with: Option<impl FnOnce() -> Result<()>>,
-    ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
+    ) -> Result<(Ts, LaneId, Option<HeaderMetadata>)> {
         let oid_hw = txn.pg_next_oid_high_water();
         match self.commit_once(
             txn,
@@ -2665,6 +2705,7 @@ impl Database {
                 recycle,
                 oid_floor: oid_hw,
             },
+            scratch_out,
             with,
         ) {
             Ok(ok) => Ok(ok),
@@ -2685,8 +2726,9 @@ impl Database {
         txn: &mut Txn,
         d: &mut Descender,
         opts: CommitOpts,
+        scratch_out: Option<&mut Option<TxnScratch>>,
         with: Option<impl FnOnce() -> Result<()>>,
-    ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
+    ) -> Result<(Ts, LaneId, Option<HeaderMetadata>)> {
         // Shared for the publish, which a checkpoint's timestamp must not split, and for a
         // rollback a failed append makes, which changes pages.
         let header_base = txn.header_base();
@@ -2696,7 +2738,7 @@ impl Database {
         let mut chosen_lane = opts.fixed_lane.unwrap_or_else(LaneId::zero);
         let mut committed_header: Option<HeaderMetadata> = None;
 
-        let (ts, scratch) = {
+        let ts = {
             let _changing = self.gate.read();
             let fast_eligible = with.is_none()
                 && !txn_has_header
@@ -2709,6 +2751,7 @@ impl Database {
                     opts.durability,
                     CommitDurability::GroupFlusher | CommitDurability::Deferred
                 );
+                let mut lz4_buf: Option<[u8; 300]> = None;
                 let (ts, lane, scratch) = self.v.commit_logged_fast_in_place(
                     txn,
                     d,
@@ -2718,11 +2761,18 @@ impl Database {
                     opts.fixed_lane,
                     |redo| {
                         changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
-                        Lz4ScratchInner::prepare_frame_fast_inline(redo.as_bytes(), redo.op_count())
+                        Lz4ScratchInner::prepare_frame_fast_inline(
+                            redo.as_bytes(),
+                            redo.op_count(),
+                            &mut lz4_buf,
+                        )
                     },
                 )?;
+                if let Some(out) = scratch_out {
+                    *out = scratch;
+                }
                 chosen_lane = lane;
-                (ts, scratch)
+                ts
             } else {
                 let prepare = |redo: &RedoBuf| {
                     let needs_raw_oid_suffix = !txn_has_header
@@ -2849,8 +2899,13 @@ impl Database {
                     }
                     Ok(())
                 };
-                self.v
-                    .commit_logged_in_place(txn, d, opts.recycle, prepare, log)?
+                let (ts, scratch) =
+                    self.v
+                        .commit_logged_in_place(txn, d, opts.recycle, prepare, log)?;
+                if let Some(out) = scratch_out {
+                    *out = scratch;
+                }
+                ts
             }
         };
         match opts.durability {
@@ -2876,7 +2931,7 @@ impl Database {
             }
         }
         self.checkpoint_when_due();
-        Ok((ts, chosen_lane, scratch, committed_header))
+        Ok((ts, chosen_lane, committed_header))
     }
 
     /// Lazily starts and returns the built-in event-driven group-commit `F_FULLFSYNC` flusher.
@@ -3484,7 +3539,10 @@ impl Database {
         }
         match self.collect(d) {
             Ok(collected) => {
-                if collected == 0 && self.v.clock.durable_published() < self.v.clock.published() {
+                if collected == 0
+                    && (self.v.clock.has_pending_seal()
+                        || self.v.clock.durable_published() < self.v.clock.published())
+                {
                     // All remaining heads sit above `durable_visible`; keep `owed` and avoid
                     // inflating `kept` so GC sweeps them once durability catches up.
                     c.owed.fetch_add(owed, Ordering::AcqRel);

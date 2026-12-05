@@ -86,52 +86,82 @@ fn corrupt(what: &str) -> LimboError {
     LimboError::Corrupt(format!("versioned page: {what}"))
 }
 
-fn get_u16(p: &[u8], at: usize) -> Result<u16> {
-    let end = at.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+/// Compact `Copy` error for inner B-link page loops (zero `Drop` glue in binary search, cell
+/// access, compaction, and split loops; converted to [`LimboError`] once at boundary calls).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PageErr {
+    Overflow,
+    TooBig,
+    Corrupt(&'static str),
+}
+
+impl PageErr {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn into_limbo(self) -> LimboError {
+        match self {
+            Self::Overflow => LimboError::IntegerOverflow,
+            Self::TooBig => LimboError::TooBig,
+            Self::Corrupt(what) => corrupt(what),
+        }
+    }
+}
+
+type PageResult<T> = std::result::Result<T, PageErr>;
+
+#[inline]
+fn get_u16(p: &[u8], at: usize) -> PageResult<u16> {
+    let end = at.checked_add(2).ok_or(PageErr::Overflow)?;
     let b = p
         .get(at..end)
-        .ok_or_else(|| corrupt("a field past the page"))?;
-    let b: [u8; 2] = b.try_into().map_err(|_| corrupt("a field's width"))?;
+        .ok_or(PageErr::Corrupt("a field past the page"))?;
+    let b: [u8; 2] = b
+        .try_into()
+        .map_err(|_| PageErr::Corrupt("a field's width"))?;
     Ok(u16::from_le_bytes(b))
 }
 
-fn set_u16(p: &mut [u8], at: usize, v: u16) -> Result<()> {
-    let end = at.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+#[inline]
+fn set_u16(p: &mut [u8], at: usize, v: u16) -> PageResult<()> {
+    let end = at.checked_add(2).ok_or(PageErr::Overflow)?;
     p.get_mut(at..end)
-        .ok_or_else(|| corrupt("a field past the page"))?
+        .ok_or(PageErr::Corrupt("a field past the page"))?
         .copy_from_slice(&v.to_le_bytes());
     Ok(())
 }
 
-fn get_u64(p: &[u8], at: usize) -> Result<u64> {
-    let end = at.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
+#[inline]
+fn get_u64(p: &[u8], at: usize) -> PageResult<u64> {
+    let end = at.checked_add(8).ok_or(PageErr::Overflow)?;
     let b = p
         .get(at..end)
-        .ok_or_else(|| corrupt("a field past the page"))?;
-    let b: [u8; 8] = b.try_into().map_err(|_| corrupt("a field's width"))?;
+        .ok_or(PageErr::Corrupt("a field past the page"))?;
+    let b: [u8; 8] = b
+        .try_into()
+        .map_err(|_| PageErr::Corrupt("a field's width"))?;
     Ok(u64::from_le_bytes(b))
 }
 
-fn set_u64(p: &mut [u8], at: usize, v: u64) -> Result<()> {
-    let end = at.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
+#[inline]
+fn set_u64(p: &mut [u8], at: usize, v: u64) -> PageResult<()> {
+    let end = at.checked_add(8).ok_or(PageErr::Overflow)?;
     p.get_mut(at..end)
-        .ok_or_else(|| corrupt("a field past the page"))?
+        .ok_or(PageErr::Corrupt("a field past the page"))?
         .copy_from_slice(&v.to_le_bytes());
     Ok(())
 }
 
-fn to_u16(v: usize) -> Result<u16> {
-    u16::try_from(v).map_err(|_| LimboError::IntegerOverflow)
+#[inline]
+fn to_u16(v: usize) -> PageResult<u16> {
+    u16::try_from(v).map_err(|_| PageErr::Overflow)
 }
 
-/// Makes `p` an empty page of `kind`, unbounded, with no right sibling; an inner page's keys below
-/// its first cell go to `first`.
-pub fn init(p: &mut [u8], kind: Kind, first: u64) -> Result<()> {
+fn init_raw(p: &mut [u8], kind: Kind, first: u64) -> PageResult<()> {
     if p.len() != PAGE_SIZE {
-        return Err(corrupt("a buffer not a page long"));
+        return Err(PageErr::Corrupt("a buffer not a page long"));
     }
     p.fill(0);
-    let byte = p.first_mut().ok_or_else(|| corrupt("an empty buffer"))?;
+    let byte = p.first_mut().ok_or(PageErr::Corrupt("an empty buffer"))?;
     *byte = match kind {
         Kind::Leaf => 1,
         Kind::Inner => 2,
@@ -140,107 +170,175 @@ pub fn init(p: &mut [u8], kind: Kind, first: u64) -> Result<()> {
     set_u64(p, 16, first)
 }
 
-pub fn kind(p: &[u8]) -> Result<Kind> {
+/// Makes `p` an empty page of `kind`, unbounded, with no right sibling; an inner page's keys below
+/// its first cell go to `first`.
+pub fn init(p: &mut [u8], kind: Kind, first: u64) -> Result<()> {
+    init_raw(p, kind, first).map_err(PageErr::into_limbo)
+}
+
+#[inline]
+fn kind_raw(p: &[u8]) -> PageResult<Kind> {
     match p.first() {
         Some(1) => Ok(Kind::Leaf),
         Some(2) => Ok(Kind::Inner),
-        _ => Err(corrupt("an unknown kind")),
+        _ => Err(PageErr::Corrupt("an unknown kind")),
     }
 }
 
-pub fn count(p: &[u8]) -> Result<usize> {
+pub fn kind(p: &[u8]) -> Result<Kind> {
+    kind_raw(p).map_err(PageErr::into_limbo)
+}
+
+#[inline]
+fn count_raw(p: &[u8]) -> PageResult<usize> {
     Ok(usize::from(get_u16(p, 2)?))
 }
 
-/// The right sibling (none on the rightmost page of its level).
-pub fn right(p: &[u8]) -> Result<Option<u64>> {
+pub fn count(p: &[u8]) -> Result<usize> {
+    count_raw(p).map_err(PageErr::into_limbo)
+}
+
+#[inline]
+fn right_raw(p: &[u8]) -> PageResult<Option<u64>> {
     let r = get_u64(p, 8)?;
     Ok(if r == 0 { None } else { Some(r) })
 }
 
-/// The page's level: 0 a leaf, each level of inner pages one more.
-pub fn level(p: &[u8]) -> Result<u8> {
-    p.get(1).copied().ok_or_else(|| corrupt("an empty buffer"))
+/// The right sibling (none on the rightmost page of its level).
+pub fn right(p: &[u8]) -> Result<Option<u64>> {
+    right_raw(p).map_err(PageErr::into_limbo)
 }
 
-pub fn set_level(p: &mut [u8], level: u8) -> Result<()> {
-    let byte = p.get_mut(1).ok_or_else(|| corrupt("an empty buffer"))?;
+#[inline]
+fn level_raw(p: &[u8]) -> PageResult<u8> {
+    p.get(1).copied().ok_or(PageErr::Corrupt("an empty buffer"))
+}
+
+/// The page's level: 0 a leaf, each level of inner pages one more.
+pub fn level(p: &[u8]) -> Result<u8> {
+    level_raw(p).map_err(PageErr::into_limbo)
+}
+
+#[inline]
+fn set_level_raw(p: &mut [u8], level: u8) -> PageResult<()> {
+    let byte = p.get_mut(1).ok_or(PageErr::Corrupt("an empty buffer"))?;
     *byte = level;
     Ok(())
 }
 
-pub fn set_right(p: &mut [u8], right: Option<u64>) -> Result<()> {
+pub fn set_level(p: &mut [u8], level: u8) -> Result<()> {
+    set_level_raw(p, level).map_err(PageErr::into_limbo)
+}
+
+#[inline]
+fn set_right_raw(p: &mut [u8], right: Option<u64>) -> PageResult<()> {
     set_u64(p, 8, right.unwrap_or(0))
+}
+
+pub fn set_right(p: &mut [u8], right: Option<u64>) -> Result<()> {
+    set_right_raw(p, right).map_err(PageErr::into_limbo)
+}
+
+#[inline]
+fn first_raw(p: &[u8]) -> PageResult<u64> {
+    get_u64(p, 16)
 }
 
 /// An inner page's child for keys below its first cell's key.
 pub fn first(p: &[u8]) -> Result<u64> {
-    get_u64(p, 16)
+    first_raw(p).map_err(PageErr::into_limbo)
 }
 
-fn content(p: &[u8]) -> Result<usize> {
+#[inline]
+fn content(p: &[u8]) -> PageResult<usize> {
     Ok(usize::from(get_u16(p, 4)?))
 }
 
-fn slot_at(i: usize) -> Result<usize> {
+#[inline]
+fn slot_at(i: usize) -> PageResult<usize> {
     i.checked_mul(SLOT)
         .and_then(|o| o.checked_add(HEADER))
-        .ok_or(LimboError::IntegerOverflow)
+        .ok_or(PageErr::Overflow)
 }
 
-fn cell_offset(p: &[u8], i: usize) -> Result<usize> {
-    if i >= count(p)? {
-        return Err(corrupt("a slot past the cells"));
+#[inline]
+fn cell_offset(p: &[u8], i: usize) -> PageResult<usize> {
+    if i >= count_raw(p)? {
+        return Err(PageErr::Corrupt("a slot past the cells"));
     }
     Ok(usize::from(get_u16(p, slot_at(i)?)?))
 }
 
 /// The key of the cell at `at`, and where what follows it begins.
-fn key_at(p: &[u8], at: usize) -> Result<(&[u8], usize)> {
+#[inline]
+fn key_at(p: &[u8], at: usize) -> PageResult<(&[u8], usize)> {
     let len = usize::from(get_u16(p, at)? & KEY_LEN);
-    let start = at.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
-    let end = start.checked_add(len).ok_or(LimboError::IntegerOverflow)?;
+    let start = at.checked_add(2).ok_or(PageErr::Overflow)?;
+    let end = start.checked_add(len).ok_or(PageErr::Overflow)?;
     let key = p
         .get(start..end)
-        .ok_or_else(|| corrupt("a key past the page"))?;
+        .ok_or(PageErr::Corrupt("a key past the page"))?;
     Ok((key, end))
+}
+
+#[inline]
+fn key_raw(p: &[u8], i: usize) -> PageResult<&[u8]> {
+    key_at(p, cell_offset(p, i)?).map(|(k, _)| k)
 }
 
 /// The key of cell `i`.
 pub fn key(p: &[u8], i: usize) -> Result<&[u8]> {
-    key_at(p, cell_offset(p, i)?).map(|(k, _)| k)
+    key_raw(p, i).map_err(PageErr::into_limbo)
+}
+
+#[inline]
+fn flags_raw(p: &[u8], i: usize) -> PageResult<Flags> {
+    Ok(Flags::from_bits(get_u16(p, cell_offset(p, i)?)?))
 }
 
 /// The flags of cell `i`.
 pub fn flags(p: &[u8], i: usize) -> Result<Flags> {
-    Ok(Flags::from_bits(get_u16(p, cell_offset(p, i)?)?))
+    flags_raw(p, i).map_err(PageErr::into_limbo)
 }
 
 /// Sets the flags of cell `i`.
 pub fn set_flags(p: &mut [u8], i: usize, flags: Flags) -> Result<()> {
-    let at = cell_offset(p, i)?;
-    let len = get_u16(p, at)? & KEY_LEN;
-    set_u16(p, at, len | flags.bits())
+    (|| -> PageResult<()> {
+        let at = cell_offset(p, i)?;
+        let len = get_u16(p, at)? & KEY_LEN;
+        set_u16(p, at, len | flags.bits())
+    })()
+    .map_err(PageErr::into_limbo)
+}
+
+#[inline]
+fn value_raw(p: &[u8], i: usize) -> PageResult<&[u8]> {
+    let (_, at) = key_at(p, cell_offset(p, i)?)?;
+    let len = usize::from(get_u16(p, at)?);
+    let start = at.checked_add(2).ok_or(PageErr::Overflow)?;
+    let end = start.checked_add(len).ok_or(PageErr::Overflow)?;
+    p.get(start..end)
+        .ok_or(PageErr::Corrupt("a value past the page"))
 }
 
 /// The value of leaf cell `i`.
 pub fn value(p: &[u8], i: usize) -> Result<&[u8]> {
-    let (_, at) = key_at(p, cell_offset(p, i)?)?;
-    let len = usize::from(get_u16(p, at)?);
-    let start = at.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
-    let end = start.checked_add(len).ok_or(LimboError::IntegerOverflow)?;
-    p.get(start..end)
-        .ok_or_else(|| corrupt("a value past the page"))
+    value_raw(p, i).map_err(PageErr::into_limbo)
 }
 
-/// The child of inner cell `i`: keys from its key up to the next cell's.
-pub fn child(p: &[u8], i: usize) -> Result<u64> {
+#[inline]
+fn child_raw(p: &[u8], i: usize) -> PageResult<u64> {
     let (_, at) = key_at(p, cell_offset(p, i)?)?;
     get_u64(p, at)
 }
 
-/// The page's upper bound (none: unbounded).
-pub fn high(p: &[u8]) -> Result<Option<&[u8]>> {
+/// The child of inner cell `i`: keys from its key up to the next cell's.
+pub fn child(p: &[u8], i: usize) -> Result<u64> {
+    child_raw(p, i).map_err(PageErr::into_limbo)
+}
+
+#[inline]
+fn high_raw(p: &[u8]) -> PageResult<Option<&[u8]>> {
     let at = usize::from(get_u16(p, 6)?);
     if at == 0 {
         return Ok(None);
@@ -248,20 +346,26 @@ pub fn high(p: &[u8]) -> Result<Option<&[u8]>> {
     key_at(p, at).map(|(k, _)| Some(k))
 }
 
-/// Whether `key` is at or past the page's upper bound: its place is to the right.
-pub fn beyond(p: &[u8], key: &[u8], cmp: Compare) -> Result<bool> {
-    Ok(high(p)?.is_some_and(|h| cmp(key, h) != Ordering::Less))
+/// The page's upper bound (none: unbounded).
+pub fn high(p: &[u8]) -> Result<Option<&[u8]>> {
+    high_raw(p).map_err(PageErr::into_limbo)
 }
 
-/// Where `key` is among the cells (`Ok`), or where it would go (`Err`).
-pub fn search(p: &[u8], key: &[u8], cmp: Compare) -> Result<std::result::Result<usize, usize>> {
-    let (mut lo, mut hi) = (0usize, count(p)?);
+/// Whether `key` is at or past the page's upper bound: its place is to the right.
+pub fn beyond(p: &[u8], key: &[u8], cmp: Compare) -> Result<bool> {
+    Ok(high_raw(p)
+        .map_err(PageErr::into_limbo)?
+        .is_some_and(|h| cmp(key, h) != Ordering::Less))
+}
+
+fn search_raw(p: &[u8], key: &[u8], cmp: Compare) -> PageResult<std::result::Result<usize, usize>> {
+    let (mut lo, mut hi) = (0usize, count_raw(p)?);
     while lo < hi {
         let mid = lo
-            .checked_add(hi.checked_sub(lo).ok_or(LimboError::IntegerOverflow)? / 2)
-            .ok_or(LimboError::IntegerOverflow)?;
-        match cmp(self::key(p, mid)?, key) {
-            Ordering::Less => lo = mid.checked_add(1).ok_or(LimboError::IntegerOverflow)?,
+            .checked_add(hi.checked_sub(lo).ok_or(PageErr::Overflow)? / 2)
+            .ok_or(PageErr::Overflow)?;
+        match cmp(key_raw(p, mid)?, key) {
+            Ordering::Less => lo = mid.checked_add(1).ok_or(PageErr::Overflow)?,
             Ordering::Greater => hi = mid,
             Ordering::Equal => return Ok(Ok(mid)),
         }
@@ -269,13 +373,21 @@ pub fn search(p: &[u8], key: &[u8], cmp: Compare) -> Result<std::result::Result<
     Ok(Err(lo))
 }
 
+/// Where `key` is among the cells (`Ok`), or where it would go (`Err`).
+pub fn search(p: &[u8], key: &[u8], cmp: Compare) -> Result<std::result::Result<usize, usize>> {
+    search_raw(p, key, cmp).map_err(PageErr::into_limbo)
+}
+
 /// The child of an inner page whose keys include `key`.
 pub fn route(p: &[u8], key: &[u8], cmp: Compare) -> Result<u64> {
-    match search(p, key, cmp)? {
-        Ok(i) => child(p, i),
-        Err(0) => first(p),
-        Err(i) => child(p, i.checked_sub(1).ok_or(LimboError::IntegerOverflow)?),
-    }
+    (|| -> PageResult<u64> {
+        match search_raw(p, key, cmp)? {
+            Ok(i) => child_raw(p, i),
+            Err(0) => first_raw(p),
+            Err(i) => child_raw(p, i.checked_sub(1).ok_or(PageErr::Overflow)?),
+        }
+    })()
+    .map_err(PageErr::into_limbo)
 }
 
 /// What a cell carries after its key.
@@ -289,24 +401,25 @@ pub enum Tail<'a> {
     Bound,
 }
 
-fn cell_len(key: &[u8], tail: Tail) -> Result<usize> {
+#[inline]
+fn cell_len(key: &[u8], tail: Tail) -> PageResult<usize> {
     if key.len() > usize::from(KEY_LEN) {
-        return Err(LimboError::TooBig);
+        return Err(PageErr::TooBig);
     }
     let tail = match tail {
-        Tail::Value(v) => v.len().checked_add(2).ok_or(LimboError::IntegerOverflow)?,
+        Tail::Value(v) => v.len().checked_add(2).ok_or(PageErr::Overflow)?,
         Tail::Child(_) => 8,
         Tail::Bound => 0,
     };
     key.len()
         .checked_add(2)
         .and_then(|n| n.checked_add(tail))
-        .ok_or(LimboError::IntegerOverflow)
+        .ok_or(PageErr::Overflow)
 }
 
 /// Whether a cell of `key` and `tail` fits any page: larger rows are refused (`TooBig`).
 pub fn fits(key: &[u8], tail: Tail) -> Result<bool> {
-    Ok(cell_len(key, tail)? <= MAX_CELL)
+    Ok(cell_len(key, tail).map_err(PageErr::into_limbo)? <= MAX_CELL)
 }
 
 /// Writes a cell into the free space below the cells; where it begins, or None without room.
@@ -316,7 +429,7 @@ fn put_cell(
     tail: Tail,
     flags: Flags,
     slots_after: usize,
-) -> Result<Option<usize>> {
+) -> PageResult<Option<usize>> {
     let len = cell_len(key, tail)?;
     let top = content(p)?;
     let floor = slot_at(slots_after)?;
@@ -324,22 +437,18 @@ fn put_cell(
         return Ok(None);
     };
     set_u16(p, at, to_u16(key.len())? | flags.bits())?;
-    let key_start = at.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
-    let key_end = key_start
-        .checked_add(key.len())
-        .ok_or(LimboError::IntegerOverflow)?;
+    let key_start = at.checked_add(2).ok_or(PageErr::Overflow)?;
+    let key_end = key_start.checked_add(key.len()).ok_or(PageErr::Overflow)?;
     p.get_mut(key_start..key_end)
-        .ok_or_else(|| corrupt("a key past the page"))?
+        .ok_or(PageErr::Corrupt("a key past the page"))?
         .copy_from_slice(key);
     match tail {
         Tail::Value(v) => {
             set_u16(p, key_end, to_u16(v.len())?)?;
-            let start = key_end.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
-            let end = start
-                .checked_add(v.len())
-                .ok_or(LimboError::IntegerOverflow)?;
+            let start = key_end.checked_add(2).ok_or(PageErr::Overflow)?;
+            let end = start.checked_add(v.len()).ok_or(PageErr::Overflow)?;
             p.get_mut(start..end)
-                .ok_or_else(|| corrupt("a value past the page"))?
+                .ok_or(PageErr::Corrupt("a value past the page"))?
                 .copy_from_slice(v);
         }
         Tail::Child(c) => set_u64(p, key_end, c)?,
@@ -356,23 +465,66 @@ pub fn insert(p: &mut [u8], at: usize, key: &[u8], tail: Tail) -> Result<bool> {
 }
 
 /// Total byte footprint of all live cells and upper bound on `p` (excluding header and slot array).
-fn live_content_bytes(p: &[u8], n: usize) -> Result<usize> {
-    let page_kind = kind(p)?;
-    let mut live = match high(p)? {
+fn live_content_bytes(p: &[u8], n: usize) -> PageResult<usize> {
+    let page_kind = kind_raw(p)?;
+    let mut live = match high_raw(p)? {
         Some(h) => cell_len(h, Tail::Bound)?,
         None => 0usize,
     };
     for i in 0..n {
-        let k = key(p, i)?;
+        let k = key_raw(p, i)?;
         let t = match page_kind {
-            Kind::Leaf => Tail::Value(value(p, i)?),
-            Kind::Inner => Tail::Child(child(p, i)?),
+            Kind::Leaf => Tail::Value(value_raw(p, i)?),
+            Kind::Inner => Tail::Child(child_raw(p, i)?),
         };
-        live = live
-            .checked_add(cell_len(k, t)?)
-            .ok_or(LimboError::IntegerOverflow)?;
+        live = live.checked_add(cell_len(k, t)?).ok_or(PageErr::Overflow)?;
     }
     Ok(live)
+}
+
+fn insert_flagged_raw(
+    p: &mut [u8],
+    at: usize,
+    key: &[u8],
+    tail: Tail,
+    flags: Flags,
+) -> PageResult<bool> {
+    let n = count_raw(p)?;
+    if at > n || matches!(tail, Tail::Bound) {
+        return Err(PageErr::Corrupt("an insert past the cells"));
+    }
+    let after = n.checked_add(1).ok_or(PageErr::Overflow)?;
+    let offset = match put_cell(p, key, tail, flags, after)? {
+        Some(offset) => offset,
+        None => {
+            let need = cell_len(key, tail)?;
+            let floor = slot_at(after)?;
+            let live = live_content_bytes(p, n)?;
+            let required = floor
+                .checked_add(live)
+                .and_then(|v| v.checked_add(need))
+                .ok_or(PageErr::Overflow)?;
+            if required > p.len() {
+                return Ok(false);
+            }
+            compact_raw(p)?;
+            match put_cell(p, key, tail, flags, after)? {
+                Some(offset) => offset,
+                None => return Ok(false),
+            }
+        }
+    };
+    // The slots from `at` move up by one, last first.
+    let mut i = n;
+    while i > at {
+        let prev = i.checked_sub(1).ok_or(PageErr::Overflow)?;
+        let v = get_u16(p, slot_at(prev)?)?;
+        set_u16(p, slot_at(i)?, v)?;
+        i = prev;
+    }
+    set_u16(p, slot_at(at)?, to_u16(offset)?)?;
+    set_u16(p, 2, to_u16(after)?)?;
+    Ok(true)
 }
 
 /// [`insert`], the cell with `flags`.
@@ -383,59 +535,28 @@ pub fn insert_flagged(
     tail: Tail,
     flags: Flags,
 ) -> Result<bool> {
-    let n = count(p)?;
-    if at > n || matches!(tail, Tail::Bound) {
-        return Err(corrupt("an insert past the cells"));
-    }
-    let after = n.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-    let offset = match put_cell(p, key, tail, flags, after)? {
-        Some(offset) => offset,
-        None => {
-            let need = cell_len(key, tail)?;
-            let floor = slot_at(after)?;
-            let live = live_content_bytes(p, n)?;
-            let required = floor
-                .checked_add(live)
-                .and_then(|v| v.checked_add(need))
-                .ok_or(LimboError::IntegerOverflow)?;
-            if required > p.len() {
-                return Ok(false);
-            }
-            compact(p)?;
-            match put_cell(p, key, tail, flags, after)? {
-                Some(offset) => offset,
-                None => return Ok(false),
-            }
-        }
-    };
-    // The slots from `at` move up by one, last first.
-    let mut i = n;
-    while i > at {
-        let prev = i.checked_sub(1).ok_or(LimboError::IntegerOverflow)?;
-        let v = get_u16(p, slot_at(prev)?)?;
-        set_u16(p, slot_at(i)?, v)?;
-        i = prev;
-    }
-    set_u16(p, slot_at(at)?, to_u16(offset)?)?;
-    set_u16(p, 2, to_u16(after)?)?;
-    Ok(true)
+    insert_flagged_raw(p, at, key, tail, flags).map_err(PageErr::into_limbo)
 }
 
-/// Removes the cell at slot `at`; its bytes are reclaimed by the next compaction.
-pub fn remove(p: &mut [u8], at: usize) -> Result<()> {
-    let n = count(p)?;
+fn remove_raw(p: &mut [u8], at: usize) -> PageResult<()> {
+    let n = count_raw(p)?;
     if at >= n {
-        return Err(corrupt("a removal past the cells"));
+        return Err(PageErr::Corrupt("a removal past the cells"));
     }
-    let last = n.checked_sub(1).ok_or(LimboError::IntegerOverflow)?;
+    let last = n.checked_sub(1).ok_or(PageErr::Overflow)?;
     let mut i = at;
     while i < last {
-        let next = i.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        let next = i.checked_add(1).ok_or(PageErr::Overflow)?;
         let v = get_u16(p, slot_at(next)?)?;
         set_u16(p, slot_at(i)?, v)?;
         i = next;
     }
     set_u16(p, 2, to_u16(last)?)
+}
+
+/// Removes the cell at slot `at`; its bytes are reclaimed by the next compaction.
+pub fn remove(p: &mut [u8], at: usize) -> Result<()> {
+    remove_raw(p, at).map_err(PageErr::into_limbo)
 }
 
 /// Replaces leaf cell `at`'s value, keeping its flags: whether it had room.
@@ -446,22 +567,24 @@ pub fn replace(p: &mut [u8], at: usize, value: &[u8]) -> Result<bool> {
 
 /// Replaces leaf cell `at`'s value and flags: whether it had room (without, the cell is as it was).
 pub fn replace_flagged(p: &mut [u8], at: usize, value: &[u8], flags: Flags) -> Result<bool> {
-    let key: SmallVec<[u8; 32]> = SmallVec::from_slice(self::key(p, at)?);
-    let old: SmallVec<[u8; 128]> = SmallVec::from_slice(self::value(p, at)?);
-    let old_flags = self::flags(p, at)?;
-    remove(p, at)?;
-    if insert_flagged(p, at, &key, Tail::Value(value), flags)? {
-        return Ok(true);
-    }
-    // No room for the new value: the old goes back, which had room.
-    if !insert_flagged(p, at, &key, Tail::Value(&old), old_flags)? {
-        return Err(corrupt("a cell that no longer fits"));
-    }
-    Ok(false)
+    (|| -> PageResult<bool> {
+        let key: SmallVec<[u8; 32]> = SmallVec::from_slice(key_raw(p, at)?);
+        let old: SmallVec<[u8; 128]> = SmallVec::from_slice(value_raw(p, at)?);
+        let old_flags = flags_raw(p, at)?;
+        remove_raw(p, at)?;
+        if insert_flagged_raw(p, at, &key, Tail::Value(value), flags)? {
+            return Ok(true);
+        }
+        // No room for the new value: the old goes back, which had room.
+        if !insert_flagged_raw(p, at, &key, Tail::Value(&old), old_flags)? {
+            return Err(PageErr::Corrupt("a cell that no longer fits"));
+        }
+        Ok(false)
+    })()
+    .map_err(PageErr::into_limbo)
 }
 
-/// The page's cells, upper bound and header, rewritten with no space between the cells.
-pub fn compact(p: &mut [u8]) -> Result<()> {
+fn compact_raw(p: &mut [u8]) -> PageResult<()> {
     if p.len() == PAGE_SIZE {
         let mut image = [0u8; PAGE_SIZE];
         image.copy_from_slice(p);
@@ -472,48 +595,57 @@ pub fn compact(p: &mut [u8]) -> Result<()> {
     }
 }
 
+/// The page's cells, upper bound and header, rewritten with no space between the cells.
+pub fn compact(p: &mut [u8]) -> Result<()> {
+    compact_raw(p).map_err(PageErr::into_limbo)
+}
+
 /// Writes `image`'s header, upper bound and cells into `p`, the cells end to end; it touches the
 /// cells directly, so nothing it calls compacts again.
-fn rebuild(p: &mut [u8], image: &[u8]) -> Result<()> {
-    let kind = kind(image)?;
-    let n = count(image)?;
-    init(p, kind, first(image)?)?;
-    set_level(p, level(image)?)?;
-    set_right(p, right(image)?)?;
-    if let Some(h) = high(image)? {
+fn rebuild(p: &mut [u8], image: &[u8]) -> PageResult<()> {
+    let kind = kind_raw(image)?;
+    let n = count_raw(image)?;
+    init_raw(p, kind, first_raw(image)?)?;
+    set_level_raw(p, level_raw(image)?)?;
+    set_right_raw(p, right_raw(image)?)?;
+    if let Some(h) = high_raw(image)? {
         let at = put_cell(p, h, Tail::Bound, Flags::default(), n)?
-            .ok_or_else(|| corrupt("no room for the bound"))?;
+            .ok_or(PageErr::Corrupt("no room for the bound"))?;
         set_u16(p, 6, to_u16(at)?)?;
     }
     for i in 0..n {
-        let k = key(image, i)?;
+        let k = key_raw(image, i)?;
         let tail = match kind {
-            Kind::Leaf => Tail::Value(value(image, i)?),
-            Kind::Inner => Tail::Child(child(image, i)?),
+            Kind::Leaf => Tail::Value(value_raw(image, i)?),
+            Kind::Inner => Tail::Child(child_raw(image, i)?),
         };
-        let at = put_cell(p, k, tail, flags(image, i)?, n)?
-            .ok_or_else(|| corrupt("cells that no longer fit their page"))?;
+        let at = put_cell(p, k, tail, flags_raw(image, i)?, n)?
+            .ok_or(PageErr::Corrupt("cells that no longer fit their page"))?;
         set_u16(p, slot_at(i)?, to_u16(at)?)?;
     }
     set_u16(p, 2, to_u16(n)?)
 }
 
-/// Sets the page's upper bound (none: unbounded); it must fit, as a key of a cell that did.
-pub fn set_high(p: &mut [u8], high: Option<&[u8]>) -> Result<()> {
+fn set_high_raw(p: &mut [u8], high: Option<&[u8]>) -> PageResult<()> {
     let Some(h) = high else {
         return set_u16(p, 6, 0);
     };
-    let n = count(p)?;
+    let n = count_raw(p)?;
     let at = match put_cell(p, h, Tail::Bound, Flags::default(), n)? {
         Some(at) => at,
         None => {
             set_u16(p, 6, 0)?;
-            compact(p)?;
+            compact_raw(p)?;
             put_cell(p, h, Tail::Bound, Flags::default(), n)?
-                .ok_or_else(|| corrupt("no room for the bound"))?
+                .ok_or(PageErr::Corrupt("no room for the bound"))?
         }
     };
     set_u16(p, 6, to_u16(at)?)
+}
+
+/// Sets the page's upper bound (none: unbounded); it must fit, as a key of a cell that did.
+pub fn set_high(p: &mut [u8], high: Option<&[u8]>) -> Result<()> {
+    set_high_raw(p, high).map_err(PageErr::into_limbo)
 }
 
 /// A cell of a page being split.
@@ -548,6 +680,7 @@ pub fn split(
         let heap_image = p.to_vec();
         split_from_image(&heap_image, p, right, right_no, new, cmp)
     }
+    .map_err(PageErr::into_limbo)
 }
 
 fn split_from_image(
@@ -557,9 +690,9 @@ fn split_from_image(
     right_no: u64,
     new: (&[u8], Tail, Flags),
     cmp: Compare,
-) -> Result<Vec<u8>> {
-    let kind = kind(image)?;
-    let n = count(image)?;
+) -> PageResult<Vec<u8>> {
+    let kind = kind_raw(image)?;
+    let n = count_raw(image)?;
     // Inline stack buffer holds up to 128 cells (typical 4 KiB leaf holds ~60-90 cells).
     let mut cells: SmallVec<[Moved<'_>; 128]> = SmallVec::new();
     if n.saturating_add(1) > cells.capacity() {
@@ -567,35 +700,31 @@ fn split_from_image(
     }
     let mut total = 0usize;
     for i in 0..n {
-        let k = key(image, i)?;
+        let k = key_raw(image, i)?;
         let t = match kind {
-            Kind::Leaf => Tail::Value(value(image, i)?),
-            Kind::Inner => Tail::Child(child(image, i)?),
+            Kind::Leaf => Tail::Value(value_raw(image, i)?),
+            Kind::Inner => Tail::Child(child_raw(image, i)?),
         };
-        let sz = cell_len(k, t)?
-            .checked_add(SLOT)
-            .ok_or(LimboError::IntegerOverflow)?;
-        total = total.checked_add(sz).ok_or(LimboError::IntegerOverflow)?;
+        let sz = cell_len(k, t)?.checked_add(SLOT).ok_or(PageErr::Overflow)?;
+        total = total.checked_add(sz).ok_or(PageErr::Overflow)?;
         cells.push(Moved {
             key: k,
             tail: t,
-            flags: flags(image, i)?,
+            flags: flags_raw(image, i)?,
             size: sz,
         });
     }
-    let at = match search(image, new.0, cmp)? {
-        Ok(_) => return Err(corrupt("a split inserting a key the page holds")),
+    let at = match search_raw(image, new.0, cmp)? {
+        Ok(_) => return Err(PageErr::Corrupt("a split inserting a key the page holds")),
         Err(i) => i,
     };
     if at > cells.len() {
-        return Err(corrupt("a split's cell past the page"));
+        return Err(PageErr::Corrupt("a split's cell past the page"));
     }
     let new_sz = cell_len(new.0, new.1)?
         .checked_add(SLOT)
-        .ok_or(LimboError::IntegerOverflow)?;
-    total = total
-        .checked_add(new_sz)
-        .ok_or(LimboError::IntegerOverflow)?;
+        .ok_or(PageErr::Overflow)?;
+    total = total.checked_add(new_sz).ok_or(PageErr::Overflow)?;
     cells.insert(
         at,
         Moved {
@@ -609,49 +738,45 @@ fn split_from_image(
         .len()
         .checked_sub(1)
         .filter(|&l| l >= 1)
-        .ok_or_else(|| corrupt("a split of fewer than two cells"))?;
+        .ok_or(PageErr::Corrupt("a split of fewer than two cells"))?;
     let half = total.checked_div(2).unwrap_or(0);
     let mut mid = 0usize;
     let mut before = 0usize;
     for c in &cells {
-        let next = before
-            .checked_add(c.size)
-            .ok_or(LimboError::IntegerOverflow)?;
+        let next = before.checked_add(c.size).ok_or(PageErr::Overflow)?;
         if next > half {
             break;
         }
         before = next;
-        mid = mid.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        mid = mid.checked_add(1).ok_or(PageErr::Overflow)?;
     }
     let mid = mid.clamp(1, last);
     let sep = cells
         .get(mid)
-        .ok_or_else(|| corrupt("a split point past the cells"))?;
+        .ok_or(PageErr::Corrupt("a split point past the cells"))?;
     let separator = sep.key.to_vec();
     let (right_first, from) = match (kind, sep.tail) {
         (Kind::Leaf, _) => (0, mid),
-        (Kind::Inner, Tail::Child(c)) => {
-            (c, mid.checked_add(1).ok_or(LimboError::IntegerOverflow)?)
-        }
-        (Kind::Inner, _) => return Err(corrupt("an inner page's cell without a child")),
+        (Kind::Inner, Tail::Child(c)) => (c, mid.checked_add(1).ok_or(PageErr::Overflow)?),
+        (Kind::Inner, _) => return Err(PageErr::Corrupt("an inner page's cell without a child")),
     };
-    let full = || corrupt("half a split page without room for its cell");
-    init(right, kind, right_first)?;
-    set_level(right, level(image)?)?;
-    set_right(right, self::right(image)?)?;
-    set_high(right, high(image)?)?;
+    let full = PageErr::Corrupt("half a split page without room for its cell");
+    init_raw(right, kind, right_first)?;
+    set_level_raw(right, level_raw(image)?)?;
+    set_right_raw(right, right_raw(image)?)?;
+    set_high_raw(right, high_raw(image)?)?;
     for (j, c) in cells.get(from..).unwrap_or_default().iter().enumerate() {
-        if !insert_flagged(right, j, c.key, c.tail, c.flags)? {
-            return Err(full());
+        if !insert_flagged_raw(right, j, c.key, c.tail, c.flags)? {
+            return Err(full);
         }
     }
-    init(p, kind, first(image)?)?;
-    set_level(p, level(image)?)?;
-    set_right(p, Some(right_no))?;
-    set_high(p, Some(&separator))?;
+    init_raw(p, kind, first_raw(image)?)?;
+    set_level_raw(p, level_raw(image)?)?;
+    set_right_raw(p, Some(right_no))?;
+    set_high_raw(p, Some(&separator))?;
     for (j, c) in cells.get(..mid).unwrap_or_default().iter().enumerate() {
-        if !insert_flagged(p, j, c.key, c.tail, c.flags)? {
-            return Err(full());
+        if !insert_flagged_raw(p, j, c.key, c.tail, c.flags)? {
+            return Err(full);
         }
     }
     Ok(separator)

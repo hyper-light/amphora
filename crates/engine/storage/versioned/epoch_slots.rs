@@ -2501,3 +2501,62 @@ impl TxnStatusTable {
         count
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Do: occupy ring slot 0 with `slab_id = 0`, trigger `LimboError::Busy` on wrapped
+    /// `slab_id = 2`, retire and reclaim slab 0, then skip generation `slab_id = 2` and begin
+    /// transactions in `slab_id = 4` (ring slot 0) before retiring and reclaiming again.
+    /// Expect: ring slot 0 recovers cleanly without becoming a zombie slab, commits and reports
+    /// exact `TxnStatus::Committed` and `occupied_slabs()`, and still rejects older stale
+    /// generations (`slab_id = 2` after slab 4 is reclaimed) with `LimboError::Busy`.
+    #[test]
+    fn txn_status_table_recovers_ring_slot_after_transient_busy_slab_skip() {
+        let workers = WorkerTable::new(4).unwrap();
+        let table = TxnStatusTable::new(4, 2).unwrap();
+        assert_eq!(table.occupied_slabs(), 0);
+
+        // Fill slab 0 (txn_ids 0..4, ring slot 0).
+        for id in 0..4u64 {
+            table.begin(id).unwrap();
+            table.commit(id, id + 1).unwrap();
+        }
+        assert_eq!(table.occupied_slabs(), 1);
+
+        // Wrapped slab_id = 2 (txn_id = 8 -> ring slot 0) is refused with Busy while slab 0 lives.
+        assert!(matches!(table.begin(8), Err(LimboError::Busy)));
+
+        // Retire and reclaim slab 0; ring slot 0 advances to `SLAB_FREE_BIT | 2`.
+        assert_eq!(table.retire_completed_advancing(&workers).unwrap(), 1);
+        let vis1 = AtomicU64::new(10);
+        let wm = workers.gc_snapshot(&vis1);
+        assert_eq!(table.reclaim(wm.min_active_epoch), 1);
+        assert_eq!(table.occupied_slabs(), 0);
+
+        // Simulate caller skipping the Busy generation (`slab_id = 2`, ids 8..12) and jumping to
+        // `slab_id = 4` (ids 16..20, ring slot 0). Must claim cleanly with no zombie lock-out.
+        for id in 16..20u64 {
+            table.begin(id).unwrap();
+            table.commit(id, id + 100).unwrap();
+            assert_eq!(table.resolve(id), TxnStatus::Committed(id + 100));
+        }
+        assert_eq!(table.occupied_slabs(), 1);
+
+        // Retire and reclaim slab 4; ring slot 0 advances to `SLAB_FREE_BIT | 6`.
+        assert_eq!(table.retire_completed_advancing(&workers).unwrap(), 1);
+        let vis2 = AtomicU64::new(200);
+        let wm2 = workers.gc_snapshot(&vis2);
+        assert_eq!(table.reclaim(wm2.min_active_epoch), 1);
+        assert_eq!(table.occupied_slabs(), 0);
+
+        // Stale older generation (`slab_id = 2`, txn_id = 8) must still be refused (anti-ABA).
+        assert!(matches!(table.begin(8), Err(LimboError::Busy)));
+        // Future generation (`slab_id = 6`, txn_id = 24) succeeds cleanly.
+        table.begin(24).unwrap();
+        table.commit(24, 300).unwrap();
+        assert_eq!(table.resolve(24), TxnStatus::Committed(300));
+        assert_eq!(table.occupied_slabs(), 1);
+    }
+}
