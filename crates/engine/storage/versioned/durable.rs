@@ -3790,7 +3790,7 @@ impl Database {
             Ok(Checkpointed::Clean(ts)) => Ok(ts),
             Err(Unfinished::Refused(e)) => Err(e),
             Err(Unfinished::Failed(e)) => {
-                self.redo.poison();
+                self.redo.poison(&e);
                 Err(e)
             }
         }
@@ -7762,6 +7762,52 @@ mod seal_settlement_tests {
         let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
         assert_eq!(got.len(), 4_096);
         assert!(!got.contains_key(b"K".as_slice()));
+    }
+
+    /// AC-NS.2.1: a transaction dropped without commit or abort after an inline insert leaves a
+    /// key that a live read finds absent after every status slab has recycled, that a new insert
+    /// takes, and that the new insert keeps through a checkpoint and reopen.
+    #[test]
+    fn a_dropped_inline_insert_reads_absent_live_after_its_slab_recycles() {
+        let disk = Arc::new(Simulated::new(7, 1).unwrap());
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            let tree = db.user_tree(0).unwrap();
+            let mut dropped = db.begin().unwrap();
+            let inserted =
+                db.v.with_tree(tree, |vt| {
+                    db.put_if_absent_on_vtree(vt, &mut d, &mut dropped, 0, b"K", b"dropped")
+                })
+                .unwrap();
+            assert!(inserted);
+            drop(dropped);
+            for i in 0..5_000u32 {
+                let mut t = db.begin().unwrap();
+                db.put(&mut d, &mut t, 0, &i.to_be_bytes(), b"v").unwrap();
+                db.commit(t, &mut d, db.lane(), false).unwrap();
+            }
+            let reader = db.begin().unwrap();
+            assert_eq!(db.get(&mut d, &reader.snapshot(), 0, b"K").unwrap(), None);
+            drop(reader);
+            let mut again = db.begin().unwrap();
+            assert_eq!(db.put(&mut d, &mut again, 0, b"K", b"kept").unwrap(), None);
+            db.commit(again, &mut d, db.lane(), false).unwrap();
+            let reader = db.begin().unwrap();
+            assert_eq!(
+                db.get(&mut d, &reader.snapshot(), 0, b"K").unwrap(),
+                Some(b"kept".to_vec())
+            );
+            drop(reader);
+            db.sync_through(db.v.clock.published()).unwrap();
+            db.checkpoint().unwrap();
+        }
+        let got = rows(&Database::open(disk, 2_000, 1, cmp).unwrap());
+        assert_eq!(got.len(), 5_001);
+        assert_eq!(
+            got.get(b"K".as_slice()).map(Vec::as_slice),
+            Some(b"kept".as_slice())
+        );
     }
 
     /// T-T1.3.1: `sync_through` past a parallel commit whose seal another flush reserved returns only

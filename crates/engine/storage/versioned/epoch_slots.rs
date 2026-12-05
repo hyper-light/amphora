@@ -2486,6 +2486,14 @@ impl TxnStatusTable {
         self.finalize(txn_id, STATUS_ABORTED)
     }
 
+    /// [`TxnStatusTable::abort`] that keeps `txn_id`'s slab from ever retiring, as
+    /// [`TxnStatusTable::commit_pending`] does for a commit left unstamped: leaf cells still name
+    /// `txn_id` and nothing at hand can remove them, so a reader resolving one must go on finding
+    /// it aborted until reopen's recovery drops the cells.
+    pub fn abort_holding(&self, txn_id: u64) -> Result<()> {
+        self.finalize_as(txn_id, STATUS_ABORTED, Release::Later)
+    }
+
     /// Accounts for never-begun transaction IDs `[start_id, end_id)` when a connection drops its
     /// leased ID block early, allowing each already-activated slab the block covers to retire
     /// cleanly once all its begun transactions finish. Each slab is credited only the IDs inside

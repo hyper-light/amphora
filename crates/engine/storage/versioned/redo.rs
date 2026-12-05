@@ -1717,9 +1717,9 @@ impl Adaptive {
         self.probe_cv.notify_all();
     }
 
-    fn wait_transition(&self, wait_gen: u64, failed: &AtomicBool) {
+    fn wait_transition(&self, wait_gen: u64, failed: &OnceLock<Failure>) {
         let mut state = self.probe.lock();
-        while state.transition_gen == wait_gen && !failed.load(Ordering::Acquire) {
+        while state.transition_gen == wait_gen && failed.get().is_none() {
             self.probe_cv.wait(&mut state);
         }
     }
@@ -2344,7 +2344,7 @@ impl SyncPool {
                         fn drop(&mut self) {
                             if let Some(task) = self.task.take() {
                                 if let Some(redo) = task.redo.upgrade() {
-                                    redo.poison();
+                                    redo.poison(&failed());
                                 }
                                 task.batch.finish_one(Err(failed()));
                             }
@@ -2418,7 +2418,7 @@ impl Drop for SyncPool {
             state.closed = true;
             while let Some(task) = state.queue.pop_front() {
                 if let Some(redo) = task.redo.upgrade() {
-                    redo.poison();
+                    redo.poison(&failed());
                 }
                 task.batch.finish_one(Err(failed()));
             }
@@ -2473,9 +2473,9 @@ pub struct Redo {
     /// `logged`: the checkpoint threshold split across every bucket ([`Redo::bound_logged_lag`]), so
     /// [`Redo::logged_fast`] trails the exact count by at most one threshold.
     fold_bytes: CachePadded<AtomicU64>,
-    /// A flush failed, of the log or a checkpoint: what it held may be lost, so nothing more is
-    /// logged or made durable (as the store's flusher, store.md decision 9).
-    failed: CachePadded<AtomicBool>,
+    /// Set once, by the first flush to fail, of the log or a checkpoint: what it held may be lost,
+    /// so nothing more is logged or made durable (as the store's flusher, store.md decision 9).
+    failed: CachePadded<OnceLock<Failure>>,
     /// Per-slot in-flight commit timestamps for parallel off-`Clock::publish` redo appends
     /// (`T-T1.3.1` prefix fence).
     in_flight: Box<[InFlightSlot]>,
@@ -2487,6 +2487,15 @@ pub struct Redo {
     in_flight_waiters: AtomicUsize,
     in_flight_wait_lock: parking_lot::Mutex<()>,
     in_flight_cv: parking_lot::Condvar,
+}
+
+/// Why the log stopped ([`Redo::poison`]).
+#[derive(Clone, Copy)]
+enum Failure {
+    /// The disk failed a write, sync or truncate: every later refusal is that I/O error, so a
+    /// caller maps it as one (PostgreSQL's `58030`).
+    Disk(crate::error::CompletionError),
+    Other,
 }
 
 fn failed() -> LimboError {
@@ -2567,7 +2576,7 @@ impl Redo {
             flushed: AtomicU64::new(0),
             logged: logged.map(|v| CachePadded(AtomicU64::new(v))),
             fold_bytes: CachePadded(AtomicU64::new(1)),
-            failed: CachePadded(AtomicBool::new(false)),
+            failed: CachePadded(OnceLock::new()),
             in_flight,
             in_flight_overflow: parking_lot::Mutex::new(SmallVec::new()),
             in_flight_overflow_count: CachePadded(AtomicUsize::new(0)),
@@ -3312,7 +3321,7 @@ impl Redo {
                             Ok(Ok(())) => None,
                             Ok(Err(e)) => Some(e),
                             Err(_) => {
-                                self.poison();
+                                self.poison(&failed());
                                 Some(LimboError::InternalError(
                                     "versioned storage: a redo flush thread panicked".into(),
                                 ))
@@ -3384,11 +3393,11 @@ impl Redo {
                     let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
                     let end = ends.offsets.get(current_turn).copied().unwrap_or(0);
                     let n = u64::try_from(seal_bytes.len()).map_err(|_| {
-                        self.poison();
+                        self.poison(&LimboError::IntegerOverflow);
                         LimboError::IntegerOverflow
                     })?;
                     let next_end = end.checked_add(n).ok_or_else(|| {
-                        self.poison();
+                        self.poison(&LimboError::IntegerOverflow);
                         LimboError::IntegerOverflow
                     })?;
                     let file = File::Redo {
@@ -3399,7 +3408,7 @@ impl Redo {
                         .preallocate(file, next_end)
                         .and_then(|()| disk.write_sync(file, end, &seal_bytes))
                     {
-                        self.poison();
+                        self.poison(&e);
                         drop(ends);
                         return Err(e);
                     }
@@ -3565,7 +3574,7 @@ impl Redo {
                     .map(|(from_ts, seal_ts)| encode_epoch_seal_record(from_ts, seal_ts));
                 let seal_len = seal_buf.as_ref().map_or(0, |b| b.len());
                 let Some(write_len) = total_bytes.checked_add(seal_len) else {
-                    self.poison();
+                    self.poison(&LimboError::IntegerOverflow);
                     drop(ends);
                     drop(ticket);
                     return Err(LimboError::IntegerOverflow);
@@ -3573,13 +3582,13 @@ impl Redo {
                 if write_len > 0 {
                     let end = ends.offsets.get(t).copied().unwrap_or(0);
                     let Ok(n) = u64::try_from(write_len) else {
-                        self.poison();
+                        self.poison(&LimboError::IntegerOverflow);
                         drop(ends);
                         drop(ticket);
                         return Err(LimboError::IntegerOverflow);
                     };
                     let Some(next_end) = end.checked_add(n) else {
-                        self.poison();
+                        self.poison(&LimboError::IntegerOverflow);
                         drop(ends);
                         drop(ticket);
                         return Err(LimboError::IntegerOverflow);
@@ -3598,7 +3607,7 @@ impl Redo {
                         .preallocate(file, next_end)
                         .and_then(|()| disk.write_vectored_sync(file, end, &slices))
                     {
-                        self.poison();
+                        self.poison(&e);
                         drop(ends);
                         drop(ticket);
                         return Err(e);
@@ -3643,7 +3652,7 @@ impl Redo {
                     if ends.merge_entries.capacity() < rec_usize
                         && ends.merge_entries.try_reserve(rec_usize).is_err()
                     {
-                        self.poison();
+                        self.poison(&LimboError::OutOfMemory);
                         drop(ends);
                         drop(ticket);
                         return Err(LimboError::OutOfMemory);
@@ -3652,7 +3661,7 @@ impl Redo {
                         let s_u16 = match u16::try_from(s_idx) {
                             Ok(v) => v,
                             Err(_) => {
-                                self.poison();
+                                self.poison(&LimboError::IntegerOverflow);
                                 drop(ends);
                                 drop(ticket);
                                 return Err(LimboError::IntegerOverflow);
@@ -3666,7 +3675,7 @@ impl Redo {
                     if ends.scratch.capacity() < total_bytes
                         && ends.scratch.try_reserve(total_bytes).is_err()
                     {
-                        self.poison();
+                        self.poison(&LimboError::OutOfMemory);
                         drop(ends);
                         drop(ticket);
                         return Err(LimboError::OutOfMemory);
@@ -3698,7 +3707,7 @@ impl Redo {
                 if let Some((from_ts, seal_ts)) = seal_to_append {
                     let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
                     if ends.scratch.try_reserve(seal_bytes.len()).is_err() {
-                        self.poison();
+                        self.poison(&LimboError::OutOfMemory);
                         drop(ends);
                         drop(ticket);
                         return Err(LimboError::OutOfMemory);
@@ -3716,13 +3725,13 @@ impl Redo {
                 if write_len > 0 {
                     let end = ends.offsets.get(t).copied().unwrap_or(0);
                     let Ok(n) = u64::try_from(write_len) else {
-                        self.poison();
+                        self.poison(&LimboError::IntegerOverflow);
                         drop(ends);
                         drop(ticket);
                         return Err(LimboError::IntegerOverflow);
                     };
                     let Some(next_end) = end.checked_add(n) else {
-                        self.poison();
+                        self.poison(&LimboError::IntegerOverflow);
                         drop(ends);
                         drop(ticket);
                         return Err(LimboError::IntegerOverflow);
@@ -3732,7 +3741,7 @@ impl Redo {
                         .preallocate(file, next_end)
                         .and_then(|()| disk.write_sync(file, end, &ends.scratch))
                     {
-                        self.poison();
+                        self.poison(&e);
                         drop(ends);
                         drop(ticket);
                         return Err(e);
@@ -3847,16 +3856,20 @@ impl Redo {
 
     /// Refused once a flush has failed.
     pub fn usable(&self) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) {
-            Err(failed())
-        } else {
-            Ok(())
+        match self.failed.get() {
+            None => Ok(()),
+            Some(Failure::Disk(io)) => Err(LimboError::CompletionError(*io)),
+            Some(Failure::Other) => Err(failed()),
         }
     }
 
-    /// Stops logging and flushing until reopened: a flush something durable depends on failed.
-    pub fn poison(&self) {
-        self.failed.store(true, Ordering::Release);
+    /// Stops logging and flushing until reopened: a flush something durable depends on failed
+    /// with `cause`. The first cause is the one every later refusal reports.
+    pub fn poison(&self, cause: &LimboError) {
+        let _ = self.failed.set(match cause {
+            LimboError::CompletionError(io) => Failure::Disk(*io),
+            _ => Failure::Other,
+        });
         if let Some(adaptive) = self.adaptive.get() {
             adaptive.notify_poisoned();
         }
@@ -3899,14 +3912,14 @@ impl Redo {
                 match disk.len(file) {
                     Ok(n) => n > 0,
                     Err(e) => {
-                        self.poison();
+                        self.poison(&e);
                         return Err(e);
                     }
                 }
             };
             if had_bytes {
                 if let Err(e) = disk.truncate(file, 0).and_then(|()| disk.sync(file)) {
-                    self.poison();
+                    self.poison(&e);
                     return Err(e);
                 }
             }
@@ -4346,6 +4359,55 @@ mod tests {
         Counting {
             inner: Simulated::new(7, lanes).unwrap(),
             syncs: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// A disk whose every sync fails with a typed I/O error.
+    struct FailingSync(Simulated);
+
+    const FAILED_SYNC: crate::error::CompletionError =
+        crate::error::CompletionError::IOError(std::io::ErrorKind::StorageFull, "sync");
+
+    impl Disk for FailingSync {
+        fn lanes(&self) -> usize {
+            self.0.lanes()
+        }
+        fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.0.read_at(file, offset, buf)
+        }
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.0.write_at(file, offset, data)
+        }
+        fn sync(&self, _file: File) -> Result<()> {
+            Err(LimboError::CompletionError(FAILED_SYNC))
+        }
+        fn len(&self, file: File) -> Result<u64> {
+            self.0.len(file)
+        }
+        fn truncate(&self, file: File, len: u64) -> Result<()> {
+            self.0.truncate(file, len)
+        }
+    }
+
+    /// Do: append a commit and flush it on a disk whose sync fails with an I/O error, then ask
+    /// again. Expect: the failed flush and every refusal after it are that I/O error, never an
+    /// untyped internal one, so a caller maps a refusal after the poison as the I/O failure it is
+    /// (PostgreSQL's `58030`, T-T1.3.1).
+    #[test]
+    fn every_refusal_after_a_disk_failure_is_that_io_error() {
+        let disk = FailingSync(Simulated::new(7, 1).unwrap());
+        let redo = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
+        let lane = redo.lane();
+        redo.append(lane, 1, &ops(1)).unwrap();
+        for refused in [
+            redo.sync(&disk, lane, 1),
+            redo.usable(),
+            redo.sync(&disk, lane, 1),
+        ] {
+            match refused {
+                Err(LimboError::CompletionError(io)) => assert_eq!(io, FAILED_SYNC),
+                other => panic!("expected the disk's I/O error, got {other:?}"),
+            }
         }
     }
 

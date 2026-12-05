@@ -4789,7 +4789,13 @@ impl Drop for Txn {
                     let _ = overflow.set_status(raw, STATUS_ABORTED);
                 }
             } else if let Some(ref statuses) = self.statuses {
-                let _ = statuses.abort(raw);
+                // Dropped with no pool to take its inline cells out of their leaves, those cells
+                // keep naming `raw`, so its slab must outlive them.
+                let _ = if self.inline_writes.is_empty() {
+                    statuses.abort(raw)
+                } else {
+                    statuses.abort_holding(raw)
+                };
             }
             self.finalized = true;
         }
@@ -8824,7 +8830,7 @@ impl VTree {
         let (key, cell, next_removed) = row;
         txn.check_budget(&clock.budget)?;
         self.bind_budget(&clock.budget)?;
-        let before: Option<&'c [u8]> = cell.filter(|c| !c.flags.removed).map(|c| c.value);
+        let mut before: Option<&'c [u8]> = cell.filter(|c| !c.flags.removed).map(|c| c.value);
         clock.writes_to(txn, self.id)?;
         let lane_hint = txn.snap_slot;
         match heads.get_mut(key) {
@@ -8883,6 +8889,7 @@ impl VTree {
                 // duplicating `txn.changed`, or promote a committed inline insert with exact
                 // `prior_undo_ts` (`0` if `ts <= lwm`, else `ts`) preserving older snapshots!
                 let mut promoting_own_inline = false;
+                let mut aborted_inline = false;
                 let mut inline_prior_ts: Ts = 0;
                 if let Some(w) = cell.and_then(|c| c.inline_writer) {
                     match clock.resolve(w)? {
@@ -8902,11 +8909,12 @@ impl VTree {
                             clock.advance_gc_floor(lwm);
                             inline_prior_ts = if ts <= lwm { 0 } else { ts };
                         }
+                        // An insert a transaction dropped without a pool left in place
+                        // (`TxnStatusTable::abort_holding`): no snapshot ever saw it, so the row
+                        // is absent and its cell is overwritten.
                         Writer::Aborted => {
-                            return Err(LimboError::InternalError(
-                                "versioned storage: an aborted transaction's version still in place"
-                                    .into(),
-                            ));
+                            aborted_inline = true;
+                            before = None;
                         }
                     }
                 }
@@ -8992,7 +9000,8 @@ impl VTree {
                         );
                     }
                 }
-                let removed = next_removed.unwrap_or_else(|| cell.is_some_and(|c| c.flags.removed));
+                let removed = next_removed
+                    .unwrap_or_else(|| aborted_inline || cell.is_some_and(|c| c.flags.removed));
                 heads.insert(
                     ReadKey::from_slice(key),
                     Head {
@@ -12148,7 +12157,7 @@ impl Versioned {
                         Ok(())
                     });
                     if let Some(e) = append_poisoned {
-                        redo.poison();
+                        redo.poison(&e);
                         txn.finalized = true;
                         let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
                         return Err(e);
@@ -12248,7 +12257,7 @@ impl Versioned {
                                         parallel_done = Some((Ok(ts), Some(lane)));
                                     }
                                     Err(e) => {
-                                        redo.poison();
+                                        redo.poison(&e);
                                         txn.finalized = true;
                                         let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
                                         return Err(e);
@@ -12490,7 +12499,7 @@ impl Versioned {
                             match append_res {
                                 Ok(()) => (Ok(ts), Some(lane)),
                                 Err(e) => {
-                                    redo.poison();
+                                    redo.poison(&e);
                                     txn.finalized = true;
                                     let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
                                     return Err(e);
