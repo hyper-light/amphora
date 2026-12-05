@@ -2964,11 +2964,12 @@ impl Database {
         };
         match opts.durability {
             CommitDurability::SyncInline => {
-                if self.v.clock.has_unsettled_seal() {
-                    let _ = self.flush_durable_through(ts)?;
-                } else {
+                if !self.v.clock.has_unsettled_seal() {
                     self.redo.sync_arc(&self.disk, chosen_lane, ts)?;
                     self.v.clock.advance_durable(ts);
+                }
+                if self.v.clock.durable_published() < ts {
+                    let _ = self.flush_durable_through(ts)?;
                 }
                 self.owe(changes, d);
             }
@@ -3631,7 +3632,12 @@ impl Database {
                 self.redo.sync_all_arc(&self.disk, requested_ts)?;
                 self.v.clock.advance_durable(requested_ts);
             }
-            return Ok(requested_ts.max(self.v.clock.durable_published()));
+            // A seal another flush reserved after the check clamps `advance_durable`; that seal
+            // is settled below rather than the commit acknowledged ahead of it.
+            let durable = self.v.clock.durable_published();
+            if durable >= requested_ts {
+                return Ok(durable);
+            }
         }
         // Each pass makes one seal durable: first a seal another flush reserved and has not yet
         // written (written here, never waited on: lane 0 keeps whichever copy lands first), then
@@ -7889,5 +7895,88 @@ mod seal_settlement_tests {
         db.abort(t, &mut d).unwrap();
         drop(db);
         assert_durable_finish_kept(disk, pts, claimed, "log_alone after a pending seal");
+    }
+
+    /// T-T1.3.1 (rev3-v2-agy `repro_p0_has_unsettled_seal_race.sh`): one thread makes a parallel
+    /// commit, seals it pending and reserves its marker while another reads `has_unsettled_seal`
+    /// without pause from the commit on. The marker is written only after the reader stops, so
+    /// expect every read between the commit and the reservation to be `true`: a `false` while the
+    /// seal moves from pending to reserved lets `flush_durable_through` acknowledge the epoch with
+    /// no marker on disk.
+    #[test]
+    fn a_seal_moving_from_pending_to_reserved_never_reads_as_settled() {
+        const CYCLES: usize = 2_000;
+        /// Tells the reader the writer has ended, so a writer's failure ends the reader too.
+        struct Ended<'a>(&'a AtomicBool);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let db = Database::open(Arc::new(Simulated::new(5, 2).unwrap()), 2_000, 1, cmp).unwrap();
+        let (committed, seen, reserved, checked) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        let ended = AtomicBool::new(false);
+        let misses = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut misses = 0usize;
+                for cycle in 1..=CYCLES {
+                    while committed.load(Ordering::Acquire) < cycle {
+                        if ended.load(Ordering::Acquire) {
+                            return misses;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    seen.store(cycle, Ordering::Release);
+                    while reserved.load(Ordering::Acquire) < cycle {
+                        if ended.load(Ordering::Acquire) {
+                            return misses;
+                        }
+                        if !db.v.clock.has_unsettled_seal() {
+                            misses += 1;
+                        }
+                    }
+                    checked.store(cycle, Ordering::Release);
+                }
+                misses
+            });
+            {
+                let _ended = Ended(&ended);
+                let mut d = Descender::new();
+                for cycle in 1..=CYCLES {
+                    // A checkpoint this commit makes due may seal its epoch pending already.
+                    let mut p = db.begin().unwrap();
+                    db.put(&mut d, &mut p, 0, &cycle.to_le_bytes(), b"1")
+                        .unwrap();
+                    db.commit_opt_with_routed_returning_scratch(
+                        p,
+                        &mut d,
+                        CommitDurability::GroupFlusher,
+                        None::<fn() -> Result<()>>,
+                    )
+                    .unwrap();
+                    committed.store(cycle, Ordering::Release);
+                    while seen.load(Ordering::Acquire) < cycle {
+                        std::hint::spin_loop();
+                    }
+                    let _ = db.v.clock.seal_if_dirty();
+                    let (_, (from_ts, seal_ts)) = reserve_seal(&db);
+                    reserved.store(cycle, Ordering::Release);
+                    while checked.load(Ordering::Acquire) < cycle {
+                        std::hint::spin_loop();
+                    }
+                    db.write_seal(from_ts, seal_ts).unwrap();
+                }
+            }
+            reader.join().unwrap()
+        });
+        assert_eq!(
+            misses, 0,
+            "has_unsettled_seal read false {misses} times with a seal pending or reserved"
+        );
     }
 }

@@ -5081,9 +5081,15 @@ impl Clock {
 
     /// Whether a seal is pending emission or reserved and not yet durable: while true, no commit
     /// past the parallel epoch may be acknowledged durable without the seal on disk first.
+    ///
+    /// Reads in the reverse of the writers' store order, as [`Clock::advance_durable`] does:
+    /// [`Clock::seal_locked`] stores `pending_seal_from` before clearing `epoch_dirty`, and
+    /// [`Clock::seal_for_durable_flush`] stores `seal_in_flight` before clearing
+    /// `pending_seal_from`, so a cleared flag read here makes the store before it visible and a
+    /// seal moving from pending to reserved is never missed by both reads.
     #[inline]
     pub(crate) fn has_unsettled_seal(&self) -> bool {
-        self.has_reserved_seal() || self.has_pending_seal()
+        self.has_pending_seal() || self.has_reserved_seal()
     }
 
     /// Whether a seal is reserved and not yet durable.
