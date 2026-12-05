@@ -1372,6 +1372,7 @@ impl Statement {
             match wait_res {
                 Ok(()) => {
                     switch.clear_owed_through(target_ts);
+                    switch.db().wake_background_collect_if_due();
                     self.durable_wait = DurableWaitState::None;
                     self.complete_statement_done(None)
                 }

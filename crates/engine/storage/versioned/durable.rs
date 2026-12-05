@@ -3557,15 +3557,17 @@ impl Database {
     }
 
     /// Wakes the background checkpointer thread to collect ripe versions once owed changes reach
-    /// the amortized threshold after durability completes.
+    /// the amortized threshold after durability completes. The atomic counters are read first:
+    /// counting the versioned rows walks every tree's head shards, so it runs only once the
+    /// threshold is reached.
     pub(crate) fn wake_background_collect_if_due(&self) {
         let c = &self.collection;
-        if self.v.versioned_rows() == 0 || c.running.load(Ordering::Acquire) {
+        if c.running.load(Ordering::Acquire) {
             return;
         }
         let owed = c.peek_all_owed();
         let kept = c.kept.load(Ordering::Acquire);
-        if owed == 0 || owed < kept {
+        if owed == 0 || owed < kept || self.v.versioned_rows() == 0 {
             return;
         }
         if let Some(bg) = self.bg_checkpoint.get() {
