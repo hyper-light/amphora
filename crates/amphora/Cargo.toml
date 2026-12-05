@@ -27,13 +27,14 @@ required-features = ["server"]
 [[example]]
 name = "sqlite_official_runner"
 required-features = ["server"]
+test = true
 
 [[test]]
 name = "sqlite_wire_bench_smoke"
 required-features = ["cli"]
 
-# The command line's tests run the `amphora` binary or its `reply`, both the cli feature's; the
-# native listener's tests reach `amphora::serve`, the server feature's.
+# The command line's tests run the `amphora` binary or its `reply`, and the native listener's tests
+# its `serve::command`: each the cli feature's.
 [[test]]
 name = "cli"
 required-features = ["cli"]
@@ -44,7 +45,7 @@ required-features = ["cli"]
 
 [[test]]
 name = "serve"
-required-features = ["server"]
+required-features = ["cli"]
 
 [dependencies]
 amphora-api = { path = "../api" }

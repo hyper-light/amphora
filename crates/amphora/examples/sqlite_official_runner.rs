@@ -21,6 +21,17 @@
 //! [--seed 20261204]
 //! [--kv-count N --kv-blob-bytes N --kv-ops N] [--threads N --thread-ops N --thread-rows N]
 //! [--script <speedtest1 statements, NUL-separated>]`
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
 
 #[path = "sqlite_wire_bench.rs"]
 pub mod wire;
@@ -35,6 +46,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use amphora_api::{Refusal, Statement, Value};
+use amphora_engine_parser::ast::{Cmd, Stmt};
+use amphora_engine_parser::parser::Parser;
 use anyhow::{Context as _, anyhow, bail, ensure};
 use sha2::{Digest as _, Sha256};
 use wire::{
@@ -543,18 +556,23 @@ fn threadtest3(server: &Server, transport: Transport, tt3: &Tt3) -> anyhow::Resu
         "SELECT COUNT(*), SUM(val) FROM t_main",
         Vec::new(),
     ))?;
+    let post_count = int_at(&post, 0, 0)?;
     let mut state = Sha256::new();
-    keyset(
+    let seen = keyset(
         &mut admin,
         "SELECT id, val FROM t_main WHERE id > ?1 ORDER BY id LIMIT ?2",
         rows_per_answer(&["id", "val"], 0)?,
-        int_at(&post, 0, 0)?,
+        post_count,
         |table, row| {
             state.update(int_at(table, row, 0)?.to_le_bytes());
             state.update(int_at(table, row, 1)?.to_le_bytes());
             Ok(())
         },
     )?;
+    ensure!(
+        seen == post_count,
+        "the state digest read {seen} rows of the {post_count} counted"
+    );
     let ops = usize::try_from(reads.saturating_add(writes)).context("op count")?;
     Ok(format!(
         "{{\"suite\":\"threadtest3_equiv\",\"target\":\"amphora\",\"transport\":\"{}\",\
@@ -567,47 +585,41 @@ fn threadtest3(server: &Server, transport: Transport, tt3: &Tt3) -> anyhow::Resu
         tt3.rows,
         elapsed.as_secs_f64(),
         per_second(ops, elapsed),
-        int_at(&post, 0, 0)?,
+        post_count,
         int_at(&post, 0, 1)?,
         hex(&state.finalize()),
     ))
 }
 
-/// Whether `sql` only reads: a `SELECT` or `VALUES`, or a `WITH` that changes no table.
-fn reads_only(sql: &str) -> bool {
-    let upper = sql.trim_start().to_ascii_uppercase();
-    let first = upper.split_whitespace().next().unwrap_or("");
-    match first {
-        "SELECT" | "VALUES" => true,
-        "WITH" => !["INSERT", "UPDATE", "DELETE", "REPLACE"].iter().any(|w| {
-            upper
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|t| t == *w)
-        }),
-        _ => false,
-    }
-}
-
-/// What a speedtest1 statement does to its transaction, by its first word: `ROLLBACK TO` names a
-/// savepoint, not the transaction.
+/// What a speedtest1 statement does, as Amphora's own SQL parser reads it (the parser the member
+/// runs it with, sql.rs): open, commit or roll back the transaction (`ROLLBACK TO` names a
+/// savepoint, not the transaction), only read (a `SELECT` or `VALUES`, under a `WITH` or not), or
+/// write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
     Begin,
     Commit,
     Rollback,
-    Statement,
+    Read,
+    Write,
 }
 
-fn control(sql: &str) -> Control {
-    let mut words = sql
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .filter(|t| !t.is_empty());
-    match words.next().map(str::to_ascii_uppercase).as_deref() {
-        Some("BEGIN") => Control::Begin,
-        Some("COMMIT" | "END") => Control::Commit,
-        Some("ROLLBACK") if !words.any(|w| w.eq_ignore_ascii_case("TO")) => Control::Rollback,
-        _ => Control::Statement,
-    }
+/// `sql`'s [`Control`]; refused unless it is one statement the parser reads, as SQLite refuses to
+/// prepare it.
+fn control(sql: &str) -> anyhow::Result<Control> {
+    let mut parser = Parser::new(sql.as_bytes());
+    let command = parser.next_cmd()?.ok_or_else(|| anyhow!("no statement"))?;
+    ensure!(parser.next_cmd()?.is_none(), "more than one statement");
+    Ok(match command {
+        Cmd::Stmt(Stmt::Begin { .. }) => Control::Begin,
+        Cmd::Stmt(Stmt::Commit { .. }) => Control::Commit,
+        Cmd::Stmt(Stmt::Rollback {
+            savepoint_name: None,
+            ..
+        }) => Control::Rollback,
+        Cmd::Stmt(Stmt::Select(_)) => Control::Read,
+        _ => Control::Write,
+    })
 }
 
 /// What became of a speedtest1 replay's statements, each counted once: `ok`, `rolled_back` (run in
@@ -622,10 +634,11 @@ struct Replay {
 
 /// Whether `why` says the statement was refused, so it changed nothing: a refusal the member
 /// answered (a write commits only once its answer is held, serve.rs) or the client made before
-/// sending; not one whose outcome is unknown, nor a failed connection.
+/// sending; not a `Timeout` or an `UnknownOutcome`, whose write may have committed (`SqlAnswer`,
+/// serve.rs), nor a failed connection.
 fn refused(why: &anyhow::Error) -> bool {
     why.downcast_ref::<Refusal>()
-        .is_some_and(|r| !matches!(r, Refusal::UnknownOutcome))
+        .is_some_and(|r| !matches!(r, Refusal::Timeout | Refusal::UnknownOutcome))
 }
 
 /// The statement of a write's refusal, when the member refused one statement: `statement N`,
@@ -683,7 +696,8 @@ fn replay_writes(
 /// a `BEGIN` inside one, or a `COMMIT` or `ROLLBACK` outside one, fails with SQLite's own error;
 /// a transaction the script never closes fails whole. Any other statement outside a transaction is
 /// a `Read` or a one-statement `Write`. A refused statement is failed and the replay goes on, as
-/// SQLite's shell does; a failure whose outcome is unknown ends it.
+/// SQLite's shell does, one the parser can't read ([`control`]) where it stands, in a transaction
+/// or not; a failure whose outcome is unknown ends it.
 fn speedtest1(server: &Server, transport: Transport, script: &Path) -> anyhow::Result<String> {
     let text =
         std::fs::read_to_string(script).with_context(|| format!("reading {}", script.display()))?;
@@ -697,7 +711,14 @@ fn speedtest1(server: &Server, transport: Transport, script: &Path) -> anyhow::R
     let mut group: Option<Vec<(usize, Statement)>> = None;
     let began = Instant::now();
     for (index, sql) in statements.iter().copied().enumerate() {
-        match (control(sql), group.as_mut()) {
+        let what = match control(sql) {
+            Ok(what) => what,
+            Err(why) => {
+                out.failed.push((index, format!("{why:#}")));
+                continue;
+            }
+        };
+        match (what, group.as_mut()) {
             (Control::Begin, Some(_)) => out.failed.push((
                 index,
                 "cannot start a transaction within a transaction".to_owned(),
@@ -722,9 +743,11 @@ fn speedtest1(server: &Server, transport: Transport, script: &Path) -> anyhow::R
                 index,
                 "cannot rollback - no transaction is active".to_owned(),
             )),
-            (Control::Statement, Some(body)) => body.push((index, statement(sql, Vec::new()))),
-            (Control::Statement, None) => {
-                let outcome = if reads_only(sql) {
+            (Control::Read | Control::Write, Some(body)) => {
+                body.push((index, statement(sql, Vec::new())));
+            }
+            (what @ (Control::Read | Control::Write), None) => {
+                let outcome = if what == Control::Read {
                     client.read(statement(sql, Vec::new())).map(|_| ())
                 } else {
                     client.write(vec![statement(sql, Vec::new())]).map(|_| ())
@@ -888,6 +911,63 @@ pub fn main() -> ExitCode {
         Err(why) => {
             let _ = writeln!(std::io::stderr().lock(), "sqlite_official_runner: {why:#}");
             ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SQLITE-W1's replay fails a statement only when its write rolled back: expect a refusal the
+    /// member answered taken as refused, and neither `Timeout` nor `UnknownOutcome` (a write
+    /// either may have committed, `Refusal::Timeout`'s own text), nor a failed connection.
+    #[test]
+    fn only_a_refusal_whose_write_rolled_back_is_refused() {
+        let refusal = |r: Refusal| refused(&anyhow::Error::new(r));
+        assert!(refusal(Refusal::Invalid {
+            what: "statement 0".to_owned(),
+            why: "no such table: t".to_owned(),
+        }));
+        assert!(refusal(Refusal::Unavailable("closed".to_owned())));
+        assert!(!refusal(Refusal::Timeout));
+        assert!(!refusal(Refusal::UnknownOutcome));
+        assert!(!refused(&anyhow!("the connection closed")));
+    }
+
+    /// SQLITE-W1's replay reads each statement as Amphora's parser does, not by its words: expect
+    /// keywords inside comments, strings and quoted names ignored, `ROLLBACK TO` a write while a
+    /// commented `TO` leaves a rollback, a `WITH` over a `SELECT` a read even when a string says
+    /// `DELETE`, and SQL the parser can't read, no statement and two statements refused.
+    #[test]
+    fn statements_are_classified_by_the_parser_not_their_words() {
+        for (sql, expected) in [
+            ("BEGIN;", Control::Begin),
+            ("begin immediate transaction", Control::Begin),
+            ("COMMIT", Control::Commit),
+            ("END TRANSACTION;", Control::Commit),
+            ("ROLLBACK;", Control::Rollback),
+            ("ROLLBACK -- TO later\n;", Control::Rollback),
+            ("ROLLBACK TO sp;", Control::Write),
+            ("/* BEGIN */ SELECT 1;", Control::Read),
+            ("-- COMMIT\nSELECT 1;", Control::Read),
+            ("VALUES (1), (2);", Control::Read),
+            (
+                "WITH x AS (SELECT 1) SELECT 'DELETE' FROM x;",
+                Control::Read,
+            ),
+            (
+                "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x;",
+                Control::Write,
+            ),
+            ("SELECT \"BEGIN\" FROM t;", Control::Read),
+            ("CREATE TABLE \"select\"(a);", Control::Write),
+            ("VACUUM;", Control::Write),
+        ] {
+            assert_eq!(control(sql).unwrap(), expected, "{sql:?}");
+        }
+        for sql in ["SELEC 1;", "-- only a comment", "SELECT 1; SELECT 2;"] {
+            assert!(control(sql).is_err(), "{sql:?}");
         }
     }
 }

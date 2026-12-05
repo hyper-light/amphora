@@ -260,7 +260,8 @@ fn the_check_reports_a_loaded_row_the_database_lost() {
 
 /// SQLITE-W1's keyset pages read every row once, in key order, across pages: do a read of ten
 /// rows three at a time over the real wire; expect keys 1 to 10 once each, in order. Expect a
-/// table of more rows than its budget refused, not read without end.
+/// table of more rows than its budget refused once its budget's rows are read, before one more
+/// is, and a negative budget refused even for an empty table.
 #[test]
 fn keyset_pages_read_every_row_once_and_refuse_past_their_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -295,62 +296,92 @@ fn keyset_pages_read_every_row_once_and_refuse_past_their_budget() {
     assert_eq!(read, 10);
     assert_eq!(seen, (1..=10).map(|id| (id, id * 7)).collect::<Vec<_>>());
 
-    assert!(wire::keyset(&mut c, sql, 3, 5, |_, _| Ok(())).is_err());
+    let mut past_budget = 0;
+    assert!(
+        wire::keyset(&mut c, sql, 3, 5, |_, _| {
+            past_budget += 1;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(past_budget, 5);
     assert!(wire::keyset(&mut c, sql, 0, 10, |_, _| Ok(())).is_err());
+
+    c.write(vec![statement(
+        "CREATE TABLE e(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+        Vec::new(),
+    )])
+    .unwrap();
+    let empty = "SELECT id, v FROM e WHERE id > ?1 ORDER BY id LIMIT ?2";
+    assert_eq!(wire::keyset(&mut c, empty, 3, 0, |_, _| Ok(())).unwrap(), 0);
+    assert!(wire::keyset(&mut c, empty, 3, -1, |_, _| Ok(())).is_err());
+}
+
+/// The server's own count of a read's answer of `rows` rows of an integer and a `payload`-byte blob
+/// (two integers for no payload), built as the server builds it (`run_native_sql_tables`,
+/// daemon.rs): each row pushed onto `Vec::new()`, the table in a list of one.
+fn answer_bytes(columns: &[&str], payload: usize, rows: usize) -> usize {
+    let mut list = Vec::new();
+    for _ in 0..rows {
+        list.push(if payload == 0 {
+            vec![Value::Integer(i64::MAX), Value::Integer(i64::MIN)]
+        } else {
+            vec![Value::Integer(i64::MAX), Value::Blob(vec![7; payload])]
+        });
+    }
+    vec![Table {
+        columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+        rows: list,
+        affected: 0,
+        last_insert_rowid: 0,
+    }]
+    .answer_bytes()
 }
 
 /// SQLITE-W1's pages fit the server's answer bound (the kvtest refusal at 8,112 rows of 4 KiB):
-/// for a page of `rows_per_answer` rows of kvtest's 4 KiB blobs, of pgbench's integer pairs and of
-/// one-byte blobs, build the answer with its list of rows at twice their count (`Vec`'s doubling)
-/// and expect the server's own count of it within `RESULT_MAX`, and one more row's blob not to
-/// fit beside it.
+/// for pages of kvtest's 4 KiB blobs, of pgbench's integer pairs, of one-byte blobs and of blobs
+/// of half the bound, expect the server's own count of a page of `rows_per_answer` rows within
+/// `RESULT_MAX` and of one row more past it: the most rows an answer holds. Expect a row that
+/// can't fit alone refused.
 #[test]
 fn a_page_of_rows_fits_the_servers_answer_bound() {
     for (columns, payload) in [
         (["k", "v"], 4096usize),
         (["aid", "abalance"], 0),
         (["k", "v"], 1),
+        (["k", "v"], 16_776_959),
     ] {
         let page = usize::try_from(wire::rows_per_answer(&columns, payload).unwrap()).unwrap();
-        let row = || {
-            if payload == 0 {
-                vec![Value::Integer(i64::MAX), Value::Integer(i64::MIN)]
-            } else {
-                vec![Value::Integer(i64::MAX), Value::Blob(vec![7; payload])]
-            }
-        };
-        let mut rows = Vec::with_capacity(page * 2);
-        rows.extend((0..page).map(|_| row()));
-        let table = Table {
-            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
-            rows,
-            affected: 0,
-            last_insert_rowid: 0,
-        };
-        let bytes = table.answer_bytes();
+        let bytes = answer_bytes(&columns, payload, page);
         assert!(
             bytes <= amphora_api::RESULT_MAX,
-            "{columns:?} {payload}: {bytes}"
+            "{columns:?} {payload}: a page of {page} is {bytes} bytes"
         );
-        let per_row =
-            4 * std::mem::size_of::<Value>() + 2 * std::mem::size_of::<Vec<Value>>() + payload;
+        let more = answer_bytes(&columns, payload, page + 1);
         assert!(
-            bytes + per_row > amphora_api::RESULT_MAX - per_row,
-            "{columns:?} {payload}: a page of {page} leaves more than a row's room ({bytes})"
+            more > amphora_api::RESULT_MAX,
+            "{columns:?} {payload}: {} rows fit too ({more} bytes)",
+            page + 1
         );
     }
     assert_eq!(
         wire::rows_per_answer(&["k", "v"], 4096).unwrap(),
-        7854,
-        "33,554,432 bytes less the table's own, over 4,096 + 4 x 32 + 2 x 24 a row"
+        7897,
+        "(33,554,432 - 186 for the list of one table - 8,192 slots x 24) / (4,096 + 4 x 32)"
     );
+    assert_eq!(answer_bytes(&["k", "v"], 16_776_959, 2), 33_554_456);
+    assert_eq!(wire::rows_per_answer(&["k", "v"], 16_776_959).unwrap(), 1);
+    assert_eq!(answer_bytes(&["k", "v"], 33_554_050, 1), 33_554_460);
+    assert!(wire::rows_per_answer(&["k", "v"], 33_554_050).is_err());
     assert!(wire::rows_per_answer(&["v"], amphora_api::RESULT_MAX).is_err());
 }
 
 /// The server's resident set is read from its metrics, and only from a well-formed answer: expect
-/// the unlabelled gauge's value from a `200` answer, and a refusal for a missing, repeated,
+/// the unlabelled gauge's value from an HTTP/1.x `200` answer, its body whole by its
+/// `Content-Length` or by the connection's close, and a refusal for a missing, repeated,
 /// labelled-only, negative or non-numeric gauge, a gauge whose name only starts the line, a
-/// non-`200` answer and an answer with no end to its head.
+/// non-`200` answer, an answer with no end to its head, one not HTTP/1.x, one framed by
+/// `Transfer-Encoding`, and one whose body its `Content-Length` doesn't count.
 #[test]
 fn the_resident_gauge_is_read_only_from_a_well_formed_metrics_answer() {
     let name = "amphora_daemon_memory_resident_bytes";
@@ -365,6 +396,28 @@ fn the_resident_gauge_is_read_only_from_a_well_formed_metrics_answer() {
         read(&ok("# TYPE amphora_daemon_memory_resident_bytes gauge\namphora_daemon_memory_resident_bytes 123456\n")).unwrap(),
         123456
     );
+    assert_eq!(
+        read(
+            "HTTP/1.0 200 OK\r\ncontent-length: 39\r\n\r\namphora_daemon_memory_resident_bytes 7\n"
+        )
+        .unwrap(),
+        7
+    );
+    assert_eq!(
+        read(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\namphora_daemon_memory_resident_bytes 8\n"
+        )
+        .unwrap(),
+        8
+    );
+    for bad in [
+        "HTTP/2 200 OK\r\n\r\namphora_daemon_memory_resident_bytes 9\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n27\r\namphora_daemon_memory_resident_bytes 9\n\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\namphora_daemon_memory_resident_bytes 9\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\namphora_daemon_memory_resident_bytes 9\n",
+    ] {
+        assert!(wire::ok_body(bad).is_err(), "{bad:?}");
+    }
     for bad in [
         ok("amphora_daemon_memory_held_bytes{use=\"queues\"} 5\n"),
         ok("amphora_daemon_memory_resident_bytes 1\namphora_daemon_memory_resident_bytes 2\n"),

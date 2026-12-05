@@ -429,17 +429,43 @@ pub fn gauge(exposition: &str, name: &str) -> anyhow::Result<u64> {
     found.ok_or_else(|| anyhow!("no {name} in the server's metrics"))
 }
 
-/// The body of an HTTP/1.1 `200 OK` answer (RFC 9112 section 6: the head ends at the first empty
-/// line).
+/// The body of an HTTP/1.x `200` answer read to the connection's close (RFC 9112): the head ends
+/// at the first empty line (section 2.1), its status line opens with `HTTP/1.` and a digit
+/// (section 2.3), and the body is the rest whole. A body framed by `Transfer-Encoding` is refused,
+/// and a `Content-Length` must count it (section 6.3).
 pub fn ok_body(answer: &str) -> anyhow::Result<&str> {
     let (head, body) = answer
         .split_once("\r\n\r\n")
         .ok_or_else(|| anyhow!("an HTTP answer without the end of its head"))?;
-    let status = head.lines().next().unwrap_or("");
+    let mut fields = head.split("\r\n");
+    let status = fields.next().unwrap_or("");
+    let mut parts = status.split(' ');
+    let version = parts.next().and_then(|v| v.strip_prefix("HTTP/1."));
     ensure!(
-        status.split_whitespace().nth(1) == Some("200"),
+        version.is_some_and(|minor| minor.len() == 1 && minor.bytes().all(|b| b.is_ascii_digit()))
+            && parts.next() == Some("200"),
         "the metrics endpoint answered {status:?}"
     );
+    for field in fields {
+        let (name, value) = field
+            .split_once(':')
+            .ok_or_else(|| anyhow!("a header field without a colon: {field:?}"))?;
+        ensure!(
+            !name.eq_ignore_ascii_case("transfer-encoding"),
+            "a body framed by Transfer-Encoding {value:?}"
+        );
+        if name.eq_ignore_ascii_case("content-length") {
+            let length: usize = value
+                .trim()
+                .parse()
+                .with_context(|| format!("Content-Length {value:?}"))?;
+            ensure!(
+                length == body.len(),
+                "Content-Length {length} beside a body of {} bytes",
+                body.len()
+            );
+        }
+    }
     Ok(body)
 }
 
@@ -716,37 +742,68 @@ fn integer(table: &Table, row: usize, column: usize) -> anyhow::Result<i64> {
 
 /// The most rows of `columns` named columns, each row holding `payload` bytes of text and blobs,
 /// that one read's answer holds within the API's result bound as the server counts an answer
-/// (`Table::answer_bytes`, serve.rs): the table and its column names once, then for each row its
-/// values twice inline (the row's slots and each value's own size), its payload, and its slot in
-/// the answer's list of rows, which `Vec`'s doubling may leave at twice the rows it holds.
+/// (`AnswerBytes`, serve.rs): its list of one table and the table's column names once
+/// (`run_native_sql_tables`, daemon.rs), then for each row its values twice inline (the row's
+/// slots and each value's own size) and its payload, beside the slots of the table's list of
+/// rows. The server pushes each row onto `Vec::new()`, which takes its first push's slots
+/// (`RawVec`'s `MIN_NON_ZERO_CAP`, measured here on a first row added to an empty list) and
+/// doubles when full.
 pub fn rows_per_answer(columns: &[&str], payload: usize) -> anyhow::Result<i64> {
-    let table = Table {
+    let answer = vec![Table {
         columns: columns.iter().map(|name| (*name).to_owned()).collect(),
         rows: Vec::new(),
         affected: 0,
         last_insert_rowid: 0,
-    };
-    let per_row = std::mem::size_of::<Value>()
+    }];
+    let room = amphora_api::RESULT_MAX
+        .checked_sub(answer.answer_bytes())
+        .ok_or_else(|| anyhow!("column names past the result bound"))?;
+    let row = std::mem::size_of::<Value>()
         .checked_mul(columns.len())
         .and_then(|values| values.checked_mul(2))
         .and_then(|values| values.checked_add(payload))
-        .and_then(|row| row.checked_add(std::mem::size_of::<Vec<Value>>().checked_mul(2)?))
         .ok_or_else(|| anyhow!("a row's answer bytes past usize"))?;
-    let room = amphora_api::RESULT_MAX
-        .checked_sub(table.answer_bytes())
-        .ok_or_else(|| anyhow!("column names past the result bound"))?;
-    let rows = room.checked_div(per_row).unwrap_or(0);
+    let slot = std::mem::size_of::<Vec<Value>>();
+    let mut list: Vec<Vec<Value>> = Vec::new();
+    list.extend([Vec::new()]);
+    let first = list.capacity();
+    let fits = |rows: usize| {
+        rows.checked_next_power_of_two()
+            .map(|slots| slots.max(first))
+            .and_then(|slots| slots.checked_mul(slot))
+            .and_then(|slots| rows.checked_mul(row)?.checked_add(slots))
+            .is_some_and(|bytes| bytes <= room)
+    };
+    // Both the rows' bytes and their list's slots rise with the rows, so `fits` holds up to the
+    // answer and never past it, and no more rows than `room / slot` fit: a binary search between.
+    let mut most = 0usize;
+    let mut past = room
+        .checked_div(slot)
+        .and_then(|rows| rows.checked_add(1))
+        .ok_or_else(|| anyhow!("rows past usize"))?;
+    while let Some(mid) = past
+        .checked_sub(most)
+        .filter(|span| *span > 1)
+        .and_then(|span| most.checked_add(span.checked_div(2)?))
+    {
+        if fits(mid) {
+            most = mid;
+        } else {
+            past = mid;
+        }
+    }
     ensure!(
-        rows >= 1,
+        most >= 1,
         "a row of {payload} payload bytes passes the result bound"
     );
-    i64::try_from(rows).context("rows an answer")
+    i64::try_from(most).context("rows an answer")
 }
 
 /// Reads `sql`'s rows a page of `page` at a time, in order of an integer key in column 0: `sql`
 /// takes the last key read as `?1` and the page's size as `?2`, and is written
 /// `... WHERE key > ?1 ... ORDER BY key LIMIT ?2`. `each` sees every row once. At most `rows_max`
-/// rows are read, a key that doesn't rise is refused, and the rows read are counted.
+/// rows are read, a row past them refused before `each` sees it, as is a key that doesn't rise;
+/// the rows read are counted.
 pub fn keyset(
     client: &mut Client,
     sql: &str,
@@ -755,6 +812,7 @@ pub fn keyset(
     mut each: impl FnMut(&Table, usize) -> anyhow::Result<()>,
 ) -> anyhow::Result<i64> {
     ensure!(page >= 1, "a page holds at least one row, got {page}");
+    ensure!(rows_max >= 0, "a read of at most {rows_max} rows");
     let pages = rows_max
         .checked_div(page)
         .and_then(|p| p.checked_add(1))
@@ -767,6 +825,7 @@ pub fn keyset(
             vec![Value::Integer(after), Value::Integer(page)],
         ))?;
         for row in 0..table.rows.len() {
+            ensure!(seen < rows_max, "{sql}: more than {rows_max} rows");
             let key = integer(&table, row, 0)?;
             ensure!(
                 seen == 0 || key > after,
@@ -1200,8 +1259,8 @@ pub fn gated<T: Send>(
             }
         }
         *held = refused.is_none();
-        drop(held);
         let began = Instant::now();
+        drop(held);
         let mut results = Vec::with_capacity(handles.len());
         for handle in handles {
             let result = handle
