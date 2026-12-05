@@ -745,6 +745,12 @@ pub trait CursorTrait: Any + Send + Sync {
             Ok(IOResult::Done(())) => CursorStep::at_row(!self.is_empty()),
         }
     }
+    /// Whether each row this cursor moves onto joins its transaction's reads that commit
+    /// validation checks (SSI's, `storage/versioned/cursor.rs`), so that reading past the row a
+    /// consumer stops at is observable. A pager b-tree cursor and the MVCC store's keep none.
+    fn tracks_reads(&self) -> bool {
+        false
+    }
     /// The `Prev` opcode counterpart of [`CursorTrait::next_row`].
     fn prev_row(&mut self) -> CursorStep {
         let was_null_row = self.get_null_flag();

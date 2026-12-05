@@ -2373,6 +2373,12 @@ fn done<T>(r: Result<T>) -> IOResultOr<T> {
 }
 
 impl CursorTrait for VersionedCursor {
+    fn tracks_reads(&self) -> bool {
+        self.txn
+            .as_ref()
+            .is_some_and(|shared| shared.lock().as_ref().is_some_and(Txn::tracks_reads))
+    }
+
     fn blob_read_column(
         &mut self,
         column: usize,
