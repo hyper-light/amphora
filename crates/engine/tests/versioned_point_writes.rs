@@ -1601,13 +1601,13 @@ struct DurableRun {
     after_cut: Vec<(i64, i64)>,
 }
 
-/// Runs `setup`, then `drive`s a statement on `sql`, then reads `check` live and from a copy of
-/// the files taken before anything closes.
+/// Runs `setup`, then `drive`s a statement on `sql` (given its connection), then reads `check`
+/// live and from a copy of the files taken before anything closes.
 fn run_and_cut(
     setup: &[&str],
     sql: &str,
     check: &str,
-    drive: impl FnOnce(&mut amphora_engine::Statement),
+    drive: impl FnOnce(&mut amphora_engine::Statement, &Arc<amphora_engine::Connection>),
 ) -> DurableRun {
     let dir = tempfile::tempdir().unwrap();
     let live_dir = dir.path().join("live");
@@ -1623,7 +1623,7 @@ fn run_and_cut(
     storage.sync_through(storage.newest()).unwrap();
     let records_before = storage.log_counters().records;
     let mut stmt = conn.prepare(sql).unwrap();
-    drive(&mut stmt);
+    drive(&mut stmt, &conn);
     drop(stmt);
     let (committed, durable) = (conn.last_versioned_commit_ts(), storage.durable_published());
     let records_after = storage.log_counters().records;
@@ -1728,7 +1728,7 @@ fn t_t1_3_1_fail_statements_stepped_with_a_waker_are_durable_when_the_error_retu
         expected,
     } in cases
     {
-        let run = run_and_cut(setup, sql, check, |stmt| {
+        let run = run_and_cut(setup, sql, check, |stmt, _| {
             let sig = Arc::new(SignalWaker::default());
             let waker = Waker::from(Arc::clone(&sig));
             let err = loop {
@@ -1754,8 +1754,9 @@ fn t_t1_3_1_fail_statements_stepped_with_a_waker_are_durable_when_the_error_retu
 
 /// T-T1.3.1 (rev3-v3-agy `run_repro2_returning_io_reset.sh`): under `SyncMode::Full`, an `INSERT`,
 /// `UPDATE` or `DELETE ... RETURNING` stepped with a waker past its row to the durable wait
-/// (`StepResult::IO`), then reset or dropped. Expect: when the call returns, the change its row
-/// reported is durable, and a power cut right after keeps it.
+/// (`StepResult::IO`, returned only while its commit is not yet durable), then reset or dropped.
+/// Expect: when the call returns, the change its row reported is durable (a reset's before the
+/// statement drops), and a power cut right after keeps it.
 #[test]
 fn t_t1_3_1_returning_statements_reset_or_dropped_in_their_durable_wait_are_durable() {
     let cases = [
@@ -1796,7 +1797,9 @@ fn t_t1_3_1_returning_statements_reset_or_dropped_in_their_durable_wait_are_dura
             expected,
         } in &cases
         {
-            let run = run_and_cut(setup, sql, check, |stmt| {
+            let run = run_and_cut(setup, sql, check, |stmt, conn| {
+                let storage = conn.versioned_storage().unwrap();
+                let setup_commit = conn.last_versioned_commit_ts();
                 let waker = Waker::noop();
                 let first = stmt.step_with_waker(waker).unwrap();
                 assert!(matches!(first, StepResult::Row), "{name}: {first:?}");
@@ -1809,8 +1812,18 @@ fn t_t1_3_1_returning_statements_reset_or_dropped_in_their_durable_wait_are_dura
                     }
                 };
                 assert!(waited, "{name}: non-vacuity: the durable wait was reached");
+                let committed = conn.last_versioned_commit_ts();
+                assert!(
+                    committed > setup_commit,
+                    "{name}: non-vacuity: the statement committed before its durable wait"
+                );
                 if reset {
                     stmt.reset().unwrap();
+                    let durable = storage.durable_published();
+                    assert!(
+                        durable >= committed,
+                        "{name}: reset returned with commit {committed} not durable ({durable})"
+                    );
                 }
             });
             assert_durable_run(&format!("{name} reset={reset}"), &run, expected);
