@@ -4699,11 +4699,11 @@ impl Clock {
             self.snap_workers.release_txn_slot(snap_slot);
             return Err(LimboError::IntegerOverflow);
         }
-        let overflow = match self.statuses.begin(n) {
+        let overflow = match self.statuses.begin_advancing(n) {
             Ok(()) => None,
             Err(LimboError::Busy) => {
                 self.try_reclaim_status_slabs();
-                match self.statuses.begin(n) {
+                match self.statuses.begin_advancing(n) {
                     Ok(()) => None,
                     Err(LimboError::Busy) => {
                         if tx_next < tx_end {
@@ -4855,11 +4855,11 @@ impl Clock {
             self.snap_workers.release_txn_slot(snap_slot);
             return Err(LimboError::IntegerOverflow);
         }
-        let overflow = match self.statuses.begin(n) {
+        let overflow = match self.statuses.begin_advancing(n) {
             Ok(()) => None,
             Err(LimboError::Busy) => {
                 self.try_reclaim_status_slabs();
-                match self.statuses.begin(n) {
+                match self.statuses.begin_advancing(n) {
                     Ok(()) => None,
                     Err(LimboError::Busy) => {
                         // Never leave a partially-leased slab in `TxnScratch` after `Busy`, or

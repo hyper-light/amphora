@@ -2030,10 +2030,25 @@ impl TxnStatusTable {
 
     /// Registers `txn_id` as [`TxnStatus::Open`].
     ///
+    /// A free ring slot is claimed only by the exact generation it awaits, so a caller retrying
+    /// `txn_id` on [`LimboError::Busy`] never has its slot taken by a later generation.
+    ///
     /// Returns [`LimboError::Busy`] when the target ring slab is still occupied by an unreclaimed
-    /// older slab, [`LimboError::Conflict`] if `txn_id` was already begun, or
-    /// [`LimboError::IntegerOverflow`] if `txn_id` maps past the representable slab range.
+    /// older slab or awaits another generation, [`LimboError::Conflict`] if `txn_id` was already
+    /// begun, or [`LimboError::IntegerOverflow`] if `txn_id` maps past the representable slab range.
     pub fn begin(&self, txn_id: u64) -> Result<()> {
+        self.begin_inner(txn_id, false)
+    }
+
+    /// [`TxnStatusTable::begin`] for a caller that never retries a refused generation on the ring
+    /// (the clock spills it to its overflow states and abandons the rest of its lease): a free
+    /// ring slot awaiting an older generation is claimed by `txn_id`'s later one, so the slot is
+    /// not stranded waiting for a generation no caller will begin.
+    pub(crate) fn begin_advancing(&self, txn_id: u64) -> Result<()> {
+        self.begin_inner(txn_id, true)
+    }
+
+    fn begin_inner(&self, txn_id: u64, allow_skip: bool) -> Result<()> {
         let (slab_id, ring_idx, offset) = self.locate(txn_id).ok_or(LimboError::IntegerOverflow)?;
         let slab = self
             .slabs
@@ -2042,7 +2057,9 @@ impl TxnStatusTable {
         let entries = slab.ensure_entries(self.slab_len)?;
 
         let cur = slab.slab_id.load(Ordering::Acquire);
-        if cur >= SLAB_FREE_BIT && cur != SLAB_RECYCLING && (cur & !SLAB_FREE_BIT) <= slab_id {
+        let awaited = cur & !SLAB_FREE_BIT;
+        let claimable = awaited == slab_id || (allow_skip && awaited < slab_id);
+        if cur >= SLAB_FREE_BIT && cur != SLAB_RECYCLING && claimable {
             match slab
                 .slab_id
                 .compare_exchange(cur, slab_id, Ordering::AcqRel, Ordering::Acquire)
@@ -2541,12 +2558,14 @@ impl TxnStatusTable {
 mod tests {
     use super::*;
 
-    /// Do: occupy ring slot 0 with `slab_id = 0`, trigger `LimboError::Busy` on wrapped
-    /// `slab_id = 2`, retire and reclaim slab 0, then skip generation `slab_id = 2` and begin
-    /// transactions in `slab_id = 4` (ring slot 0) before retiring and reclaiming again.
+    /// S1.1.4. Do: occupy ring slot 0 with `slab_id = 0`, trigger `LimboError::Busy` on wrapped
+    /// `slab_id = 2`, retire and reclaim slab 0, then skip generation `slab_id = 2` the way the
+    /// clock does (`begin_advancing`) and begin transactions in `slab_id = 4` (ring slot 0) before
+    /// retiring and reclaiming again.
     /// Expect: ring slot 0 recovers cleanly without becoming a zombie slab, commits and reports
     /// exact `TxnStatus::Committed` and `occupied_slabs()`, and still rejects older stale
-    /// generations (`slab_id = 2` after slab 4 is reclaimed) with `LimboError::Busy`.
+    /// generations (`slab_id = 2` after slab 4 is reclaimed) with `LimboError::Busy` on both
+    /// `begin` and `begin_advancing`.
     #[test]
     fn txn_status_table_recovers_ring_slot_after_transient_busy_slab_skip() {
         let workers = WorkerTable::new(4).unwrap();
@@ -2573,7 +2592,7 @@ mod tests {
         // Simulate caller skipping the Busy generation (`slab_id = 2`, ids 8..12) and jumping to
         // `slab_id = 4` (ids 16..20, ring slot 0). Must claim cleanly with no zombie lock-out.
         for id in 16..20u64 {
-            table.begin(id).unwrap();
+            table.begin_advancing(id).unwrap();
             table.commit(id, id + 100).unwrap();
             assert_eq!(table.resolve(id), TxnStatus::Committed(id + 100));
         }
@@ -2588,11 +2607,47 @@ mod tests {
 
         // Stale older generation (`slab_id = 2`, txn_id = 8) must still be refused (anti-ABA).
         assert!(matches!(table.begin(8), Err(LimboError::Busy)));
+        assert!(matches!(table.begin_advancing(8), Err(LimboError::Busy)));
         // Future generation (`slab_id = 6`, txn_id = 24) succeeds cleanly.
         table.begin(24).unwrap();
         table.commit(24, 300).unwrap();
         assert_eq!(table.resolve(24), TxnStatus::Committed(300));
         assert_eq!(table.occupied_slabs(), 1);
+    }
+
+    /// S1.1.4. Do: in a `4 x 2` ring, fill and reclaim slab 0 so ring slot 0 awaits generation
+    /// `slab_id = 2`, then `begin` an id of the later generation `slab_id = 4` (same ring slot)
+    /// before the retrying `slab_id = 2` caller begins its ids.
+    /// Expect: `begin(16)` is refused `LimboError::Busy` and leaves the slot awaiting
+    /// `slab_id = 2`, which then claims it and commits all four ids; while slab 2 lives, a later
+    /// generation is refused `Busy` on both `begin` and `begin_advancing` (no stealing, so a
+    /// caller that retries its refused id is never starved by later ones).
+    #[test]
+    fn txn_status_table_begin_never_lets_a_later_generation_take_an_awaited_slot() {
+        let workers = WorkerTable::new(4).unwrap();
+        let table = TxnStatusTable::new(4, 2).unwrap();
+        for id in 0..4u64 {
+            table.begin(id).unwrap();
+            table.commit(id, id + 1).unwrap();
+        }
+        assert!(matches!(table.begin(8), Err(LimboError::Busy)));
+        assert_eq!(table.retire_completed_advancing(&workers).unwrap(), 1);
+        let vis = AtomicU64::new(10);
+        let wm = workers.gc_snapshot(&vis);
+        assert_eq!(table.reclaim(wm.min_active_epoch), 1);
+        assert_eq!(table.occupied_slabs(), 0);
+
+        assert!(matches!(table.begin(16), Err(LimboError::Busy)));
+        assert_eq!(table.occupied_slabs(), 0);
+
+        for id in 8..12u64 {
+            table.begin(id).unwrap();
+            table.commit(id, id + 50).unwrap();
+            assert_eq!(table.resolve(id), TxnStatus::Committed(id + 50));
+        }
+        assert_eq!(table.occupied_slabs(), 1);
+        assert!(matches!(table.begin(16), Err(LimboError::Busy)));
+        assert!(matches!(table.begin_advancing(16), Err(LimboError::Busy)));
     }
 
     /// AC-T1.3.6. Do: open two overlapping Steam windows, publish a snapshot while both are open,
