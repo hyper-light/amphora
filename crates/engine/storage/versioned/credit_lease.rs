@@ -6,10 +6,10 @@
 //! [`CreditLease::release`] run with zero global atomics and zero locks against the lease's private
 //! `available` balance. Refill quanta (`2× ewma_txn_bytes`) and amortized contraction
 //! (`> 4× ewma_txn_bytes` back to `2× ewma_txn_bytes`, CLRS §17.4) adapt dynamically from
-//! observed per-transaction footprints via RFC 6298 §2.3 EWMA (`α = 1/8`). A refill is also at
-//! least the bytes the running transaction holds, so a transaction outgrowing every footprint
-//! seen before doubles its credit at each refill (CLRS §17.4 table doubling) and refills
-//! `O(log N)` times for `N` bytes, not once per reservation.
+//! observed per-transaction footprints via RFC 6298 §2.3 EWMA (`α = 1/8`). Once a footprint is
+//! learned, a refill is also at least the bytes the running transaction holds, so a transaction
+//! outgrowing every footprint seen before doubles its credit at each refill (CLRS §17.4 table
+//! doubling) and refills `O(log N)` times for `N` bytes, not once per reservation.
 //!
 //! Under global headroom pressure, callers lock-free reclaim parked unused credit from idle
 //! workers via partial compare-exchange on `CreditSlot::idle_available` before refusing with
@@ -938,9 +938,16 @@ impl CreditLease<'_> {
         let Some(deficit) = bytes.checked_sub(avail_before) else {
             return Err(LimboError::IntegerOverflow);
         };
+        // A lease with no learned footprint refills exact-fit (no picked initial quantum); one
+        // with a footprint doubles a transaction's credit past it at each refill.
+        let held = if self.ewma_txn_bytes > 0 {
+            self.txn_live
+        } else {
+            0
+        };
         let target = deficit
             .max(self.ewma_txn_bytes.saturating_mul(TARGET_MULTIPLIER))
-            .max(self.txn_live);
+            .max(held);
         let mut counters = AcquireCounters::default();
         let res = self.budget().acquire_credit(
             what,
@@ -1212,8 +1219,9 @@ mod tests {
     const HEAD: u64 = 56;
     const ROWS: u64 = 100_000;
 
-    /// AC-NS.2.1 (docs/CONCURRENCY_DESIGN.md Phase 1 Item 1.2): one transaction on a fresh lease
-    /// reserves a 56-byte version head 100,000 times, as a 100,000-row index build does. Expect:
+    /// AC-NS.2.1 (docs/CONCURRENCY_DESIGN.md Phase 1 Item 1.2): a lease whose last transaction
+    /// held one 56-byte version head runs one reserving a head 100,000 times, as a 100,000-row
+    /// index build after a one-row one does. Expect:
     /// every reservation granted, the upstream asked at most `log2(total) + 1` times because each
     /// refill is at least the bytes the transaction already holds (its credit doubles), and every
     /// byte back upstream once the transaction ends and the lease and budget drop.
@@ -1226,6 +1234,7 @@ mod tests {
             let source: Arc<dyn Source> = upstream.clone();
             let budget = HierarchicalBudget::with_source(source, 1);
             let mut lease = budget.acquire_lease().unwrap();
+            lease.record_txn_footprint(HEAD);
             for _ in 0..ROWS {
                 lease.reserve("a row's version", HEAD).unwrap();
             }
@@ -1253,6 +1262,7 @@ mod tests {
         let source: Arc<dyn Source> = upstream.clone();
         let budget = HierarchicalBudget::with_source(source, 1);
         let mut lease = budget.acquire_lease().unwrap();
+        lease.record_txn_footprint(HEAD);
         let mut reserved = 0u64;
         while lease.reserve("a row's version", HEAD).is_ok() {
             reserved += HEAD;
