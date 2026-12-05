@@ -39,7 +39,8 @@ use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFram
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{
     contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, FastRedoPayload,
-    Locked, RedoBuf, Savepoint, ShardedGate, Snapshot, Ts, Txn, TxnScratch, Versioned,
+    Locked, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot, Ts, Txn, TxnScratch,
+    Versioned,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -196,6 +197,7 @@ fn partition(op: &Op, parts: usize) -> usize {
         // Replayed alone, between the row changes ([`Database::apply`]).
         Op::Made { tree } | Op::Dropped { tree } | Op::Ordered { tree, .. } => tree.hash(&mut h),
         Op::Header(_) => HEADER_META_TREE.hash(&mut h),
+        Op::EpochSeal { .. } => redo::EPOCH_SEAL_TREE.hash(&mut h),
     }
     usize::try_from(h.finish())
         .unwrap_or(usize::MAX)
@@ -876,7 +878,9 @@ struct BgCheckpointer {
 
 impl BgCheckpointer {
     fn wake(&self) {
-        if !self.state.wake_pending.swap(true, Ordering::AcqRel) {
+        if !self.state.wake_pending.load(Ordering::Acquire)
+            && !self.state.wake_pending.swap(true, Ordering::AcqRel)
+        {
             let mut inner = self.state.inner.lock();
             inner.due = true;
             self.state.due_cv.notify_one();
@@ -1136,11 +1140,7 @@ impl DurableFlusher {
                 // Database is tearing down: finish synchronously so no committed write returns
                 // un-durable on shutdown.
                 drop(work);
-                if ts > db.v.clock.published() || db.v.clock.has_unsealed_epoch() {
-                    let _ = db.v.clock.seal_if_dirty();
-                }
-                db.redo.sync_all_arc(&db.disk, ts)?;
-                db.v.clock.advance_durable(ts);
+                let _ = db.flush_durable_through(ts)?;
                 return Ok(());
             }
             if self.sleeping.load(Ordering::Acquire) {
@@ -1156,24 +1156,16 @@ impl DurableFlusher {
                 break;
             };
             let errored = self.has_error.load(Ordering::Acquire);
-            if !errored && db.v.clock.has_unsealed_epoch() {
-                let _ = db.v.clock.seal_if_dirty();
-            }
             let target = db.v.clock.published();
             let durable = db.v.clock.durable_published();
-            if !errored && target > durable {
+            if !errored && (db.v.clock.has_pending_seal() || target > durable) {
                 let t0 = Instant::now();
-                let res = db.redo.sync_all_arc(&db.disk, target);
+                let res = db.flush_durable_through(target);
                 let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 self.flushes.fetch_add(1, Ordering::Relaxed);
                 self.flush_us.fetch_add(us, Ordering::Relaxed);
-                match res {
-                    Ok(()) => {
-                        db.v.clock.advance_durable(target);
-                    }
-                    Err(ref e) => {
-                        self.record_error(e);
-                    }
+                if let Err(ref e) = res {
+                    self.record_error(e);
                 }
                 let now_errored = self.has_error.load(Ordering::Acquire);
                 let now_durable = db.v.clock.durable_published();
@@ -1197,7 +1189,7 @@ impl DurableFlusher {
                     self.sleeping.store(true, Ordering::SeqCst);
                     atomic::fence(Ordering::SeqCst);
                     let more_work = !self.has_error.load(Ordering::Acquire)
-                        && (db.v.clock.has_unsealed_epoch()
+                        && (db.v.clock.has_pending_seal()
                             || db.v.clock.published() > db.v.clock.durable_published()
                             || self.any_wakers_pending()
                             || self.sync_waiters.load(Ordering::SeqCst) > 0);
@@ -1298,6 +1290,9 @@ pub struct Database {
     bg_checkpoint: OnceLock<BgCheckpointer>,
     /// Lazily-started built-in event-driven group-commit `F_FULLFSYNC` flusher.
     durable_flusher: OnceLock<Arc<DurableFlusher>>,
+    /// Serializes parallel `Op::EpochSeal` flush/emission order across concurrent sync callers so
+    /// lane 0 always receives strictly ascending seal timestamps (`T-T1.3.1`).
+    seal_flush_lock: Mutex<()>,
 }
 
 impl Drop for Database {
@@ -1406,7 +1401,7 @@ impl CommitDurability {
 struct CommitOpts {
     fixed_lane: Option<LaneId>,
     durability: CommitDurability,
-    keep_scratch: bool,
+    recycle: ScratchRecycle,
     oid_floor: u32,
 }
 
@@ -1532,7 +1527,7 @@ impl Database {
                         replayed_header_after_ckpt = true;
                     }
                 }
-                Op::Put { .. } | Op::Remove { .. } | Op::Made { .. } => {}
+                Op::Put { .. } | Op::Remove { .. } | Op::Made { .. } | Op::EpochSeal { .. } => {}
             }
         }
         let header_epoch = u64::from(replayed_header_after_ckpt);
@@ -1594,6 +1589,7 @@ impl Database {
             settled_ts: AtomicU64::new(stamp.ts),
             bg_checkpoint: OnceLock::new(),
             durable_flusher: OnceLock::new(),
+            seal_flush_lock: Mutex::new(()),
         })
     }
 
@@ -1618,7 +1614,7 @@ impl Database {
                     v.drop_tree(*tree)?;
                 }
                 Op::Put { .. } | Op::Remove { .. } => rows.push(op),
-                Op::Ordered { .. } | Op::Header(_) => {}
+                Op::Ordered { .. } | Op::Header(_) | Op::EpochSeal { .. } => {}
             }
         }
         Self::apply_rows(v, rows)
@@ -1738,6 +1734,7 @@ impl Database {
             settled_ts: AtomicU64::new(0),
             bg_checkpoint: OnceLock::new(),
             durable_flusher: OnceLock::new(),
+            seal_flush_lock: Mutex::new(()),
         })
     }
 
@@ -1745,9 +1742,13 @@ impl Database {
     fn tree_of(op: &Op) -> Result<u64> {
         match op {
             Op::Put { tree, .. } | Op::Remove { tree, .. } => Ok(*tree),
-            Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } | Op::Header(_) => Err(
-                corrupt("a row change naming a tree DDL or header metadata record"),
-            ),
+            Op::Made { .. }
+            | Op::Dropped { .. }
+            | Op::Ordered { .. }
+            | Op::Header(_)
+            | Op::EpochSeal { .. } => Err(corrupt(
+                "a row change naming a tree DDL or header metadata record",
+            )),
         }
     }
 
@@ -1891,14 +1892,14 @@ impl Database {
             }
             return Ok(self.committed_pg_next_oid.load(Ordering::Acquire));
         }
-        let txn = self.begin()?;
+        let mut txn = self.begin()?;
         let (_, _, _, committed) = self.commit_once(
-            txn,
+            &mut txn,
             d,
             CommitOpts {
                 fixed_lane: None,
                 durability: CommitDurability::SyncInline,
-                keep_scratch: false,
+                recycle: ScratchRecycle::Drop,
                 oid_floor: next_oid,
             },
             Option::<fn() -> Result<()>>::None,
@@ -1944,6 +1945,16 @@ impl Database {
     /// a connection's warmed [`TxnScratch`] bundle (`AC-NS.2.1`, `T-T1.3.1`).
     pub fn begin_durable_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
         self.v.clock.begin_durable_with_scratch(scratch)
+    }
+
+    /// Re-begins an already-finalized warm [`Txn`] directly in place with zero struct moves.
+    pub(crate) fn rebegin_in_place(
+        &self,
+        txn: &mut Txn,
+        needs_latest: bool,
+        unsealed: bool,
+    ) -> Result<()> {
+        self.v.clock.rebegin_in_place(txn, !needs_latest, unsealed)
     }
 
     /// Highest commit timestamp known to be both published and durable on disk.
@@ -2550,30 +2561,62 @@ impl Database {
     /// combiner inside [`Versioned::commit_logged_inner`].
     pub(crate) fn commit_opt_with_routed_returning_scratch(
         &self,
-        txn: Txn,
+        mut txn: Txn,
         d: &mut Descender,
         durability: CommitDurability,
         with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
-        self.commit_inner_with_header_opt(txn, d, None, durability, true, with)
-            .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
+        self.commit_inner_with_header_opt(
+            &mut txn,
+            d,
+            None,
+            durability,
+            ScratchRecycle::Extract,
+            with,
+        )
+        .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
+    }
+
+    /// Zero-move in-place commit operating directly on `&mut Txn`, resetting and retaining warm
+    /// buffers on `txn` for immediate [`Database::rebegin_in_place`] reuse.
+    pub(crate) fn commit_opt_with_routed_in_place(
+        &self,
+        txn: &mut Txn,
+        d: &mut Descender,
+        durability: CommitDurability,
+        with: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<(Ts, LaneId)> {
+        self.commit_inner_with_header_opt(
+            txn,
+            d,
+            None,
+            durability,
+            ScratchRecycle::KeepInPlace,
+            with,
+        )
+        .map(|(ts, lane, _, _)| (ts, lane))
     }
 
     fn commit_inner_opt(
         &self,
-        txn: Txn,
+        mut txn: Txn,
         d: &mut Descender,
         fixed_lane: Option<LaneId>,
         durable: bool,
         keep_scratch: bool,
         with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
+        let recycle = if keep_scratch {
+            ScratchRecycle::Extract
+        } else {
+            ScratchRecycle::Drop
+        };
         self.commit_inner_with_header_opt(
-            txn,
+            &mut txn,
             d,
             fixed_lane,
             CommitDurability::from_durable_flag(durable),
-            keep_scratch,
+            recycle,
             with,
         )
         .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
@@ -2581,30 +2624,35 @@ impl Database {
 
     fn commit_inner_with_header(
         &self,
-        txn: Txn,
+        mut txn: Txn,
         d: &mut Descender,
         fixed_lane: Option<LaneId>,
         durable: bool,
         keep_scratch: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
+        let recycle = if keep_scratch {
+            ScratchRecycle::Extract
+        } else {
+            ScratchRecycle::Drop
+        };
         self.commit_inner_with_header_opt(
-            txn,
+            &mut txn,
             d,
             fixed_lane,
             CommitDurability::from_durable_flag(durable),
-            keep_scratch,
+            recycle,
             Some(with),
         )
     }
 
     fn commit_inner_with_header_opt(
         &self,
-        txn: Txn,
+        txn: &mut Txn,
         d: &mut Descender,
         fixed_lane: Option<LaneId>,
         durability: CommitDurability,
-        keep_scratch: bool,
+        recycle: ScratchRecycle,
         with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
         let oid_hw = txn.pg_next_oid_high_water();
@@ -2614,7 +2662,7 @@ impl Database {
             CommitOpts {
                 fixed_lane,
                 durability,
-                keep_scratch,
+                recycle,
                 oid_floor: oid_hw,
             },
             with,
@@ -2634,7 +2682,7 @@ impl Database {
 
     fn commit_once(
         &self,
-        txn: Txn,
+        txn: &mut Txn,
         d: &mut Descender,
         opts: CommitOpts,
         with: Option<impl FnOnce() -> Result<()>>,
@@ -2645,7 +2693,7 @@ impl Database {
         let txn_has_header = txn.latest_header().is_some();
         let oid_floor = opts.oid_floor.max(txn.pg_next_oid_high_water());
         let mut changes = 0usize;
-        let mut chosen_lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(0));
+        let mut chosen_lane = opts.fixed_lane.unwrap_or_else(LaneId::zero);
         let mut committed_header: Option<HeaderMetadata> = None;
 
         let (ts, scratch) = {
@@ -2661,10 +2709,10 @@ impl Database {
                     opts.durability,
                     CommitDurability::GroupFlusher | CommitDurability::Deferred
                 );
-                let (ts, lane, scratch) = self.v.commit_logged_fast_returning_scratch(
+                let (ts, lane, scratch) = self.v.commit_logged_fast_in_place(
                     txn,
                     d,
-                    opts.keep_scratch,
+                    opts.recycle,
                     defer_visible,
                     &self.redo,
                     opts.fixed_lane,
@@ -2801,18 +2849,18 @@ impl Database {
                     }
                     Ok(())
                 };
-                if opts.keep_scratch {
-                    self.v
-                        .commit_logged_returning_scratch(txn, d, prepare, log)?
-                } else {
-                    (self.v.commit_logged(txn, d, prepare, log)?, None)
-                }
+                self.v
+                    .commit_logged_in_place(txn, d, opts.recycle, prepare, log)?
             }
         };
         match opts.durability {
             CommitDurability::SyncInline => {
-                self.redo.sync_arc(&self.disk, chosen_lane, ts)?;
-                self.v.clock.advance_durable(ts);
+                if self.v.clock.has_pending_seal() {
+                    let _ = self.flush_durable_through(ts)?;
+                } else {
+                    self.redo.sync_arc(&self.disk, chosen_lane, ts)?;
+                    self.v.clock.advance_durable(ts);
+                }
                 self.owe(changes, d);
             }
             CommitDurability::GroupFlusher | CommitDurability::Deferred => {
@@ -3023,23 +3071,36 @@ impl Database {
     /// making nothing more durable until it is reopened, as [`Database::checkpoint`]'s does.
     fn checkpoint_when_due(&self) {
         let threshold = self.checkpoint_threshold();
-        let logged = self.redo.logged_fast();
-        if logged < threshold {
-            return;
-        }
-        let logged = self.redo.logged();
-        if logged < threshold {
+        let logged_fast = self.redo.logged_fast();
+        if logged_fast < threshold {
             return;
         }
         if let Some(bg) = self.bg_checkpoint.get() {
             bg.wake();
-            let ceiling = threshold.saturating_mul(2);
-            if logged >= ceiling && self.redo.usable().is_ok() {
+            let live_data = self
+                .v
+                .pool
+                .allocated()
+                .saturating_mul(u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX));
+            let ceiling = threshold.max(live_data).saturating_mul(2);
+            if logged_fast >= ceiling && self.redo.logged() >= ceiling && self.redo.usable().is_ok()
+            {
                 bg.wait_one_cycle(|| {
-                    let cur_ceiling = self.checkpoint_threshold().saturating_mul(2);
-                    self.redo.logged() >= cur_ceiling && self.redo.usable().is_ok()
+                    let cur_live = self
+                        .v
+                        .pool
+                        .allocated()
+                        .saturating_mul(u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX));
+                    let cur_ceiling = self.checkpoint_threshold().max(cur_live).saturating_mul(2);
+                    self.redo.logged_fast() >= cur_ceiling
+                        && self.redo.logged() >= cur_ceiling
+                        && self.redo.usable().is_ok()
                 });
             }
+            return;
+        }
+        let logged = self.redo.logged();
+        if logged < threshold {
             return;
         }
         let Some(mut last) = self.last.try_lock() else {
@@ -3296,7 +3357,7 @@ impl Database {
                     tree,
                     order: order.to_vec(),
                 }),
-                OpRef::Header(_) => {}
+                OpRef::Header(_) | OpRef::EpochSeal { .. } => {}
             }
         }
         Ok(out)
@@ -3451,14 +3512,37 @@ impl Database {
         c.running.store(false, Ordering::Release);
     }
 
+    /// Flushes all pending redo records through at least `requested_ts`, atomically sealing any
+    /// active or pending parallel commit epoch with an [`Op::EpochSeal`] fence (`T-T1.3.1`), and
+    /// advances `Clock::durable_visible`.
+    fn flush_durable_through(&self, requested_ts: Ts) -> Result<Ts> {
+        if !self.v.clock.has_pending_seal() {
+            if requested_ts > self.v.clock.durable_published() {
+                self.redo.sync_all_arc(&self.disk, requested_ts)?;
+                self.v.clock.advance_durable(requested_ts);
+            }
+            return Ok(requested_ts.max(self.v.clock.durable_published()));
+        }
+        let _seal_guard = self.seal_flush_lock.lock();
+        // Hold `gate.read()` strictly across `seal_for_durable_flush()` (nanoseconds, never across
+        // disk I/O) so `EpochSeal` timestamp allocation never races `checkpoint_as`'s exclusive
+        // `gate.write()` pause.
+        let (sealed_ts, seal) = {
+            let _gate_shared = self.gate.read();
+            self.v.clock.seal_for_durable_flush()?
+        };
+        let target = sealed_ts.max(requested_ts);
+        if seal.is_some() || target > self.v.clock.durable_published() {
+            self.redo.sync_all_arc_with_seal(&self.disk, target, seal)?;
+            self.v.clock.advance_durable(target);
+        }
+        Ok(target)
+    }
+
     /// Makes every commit through `ts` durable across all dirty lanes and advances the durable
     /// published snapshot watermark.
     pub fn sync_through(&self, ts: Ts) -> Result<()> {
-        if ts > self.v.clock.published() || self.v.clock.has_unsealed_epoch() {
-            let _ = self.v.clock.seal_if_dirty();
-        }
-        self.redo.sync_all_arc(&self.disk, ts)?;
-        self.v.clock.advance_durable(ts);
+        let _ = self.flush_durable_through(ts)?;
         if self.v.versioned_rows() > 0
             && self.v.clock.durable_published() >= self.v.clock.published()
         {

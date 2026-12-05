@@ -36,7 +36,9 @@ use crate::storage::versioned::sieve_page::{
     touch_meta, EvictDecision, EvictStats, EvictionPolicy, EvictionRing, FrameMetaView, CLAIMED,
     MAX_PINS,
 };
-use crate::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use crate::sync::atomic::{
+    fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use crate::sync::{Mutex, OnceLock};
 use crate::{BudgetFull, LimboError};
 use std::collections::HashMap;
@@ -915,6 +917,13 @@ impl FrameSegments {
         usize::try_from(full.min(rest)).ok()
     }
 
+    /// Frame count of the segment containing `id`.
+    pub(crate) fn segment_len_for(&self, id: FrameId) -> Option<usize> {
+        let (segment, _) = self.locate(id)?;
+        let seg_u32 = u32::try_from(segment).ok()?;
+        self.segment_len(seg_u32)
+    }
+
     /// Ensures the segment holding `id` is allocated and pre-faulted.
     pub(crate) fn ensure_segment(&self, id: FrameId) -> crate::Result<()> {
         let (segment, _) = self.locate(id).ok_or_else(|| lost(id))?;
@@ -954,26 +963,27 @@ impl FrameSegments {
     }
 }
 
-/// Slab-backed allocator of [`OptimisticFrame`]s with lock-free lookup and user-space recycling
-/// (`pool.rs` uses this in place of per-page `Box<[u8]>` heap allocations).
+/// Slab-backed allocator of [`OptimisticFrame`]s with lock-free lookup, lock-free segment-batched
+/// growth (`grown < prepared`), and user-space recycling (`pool.rs` uses this in place of per-page
+/// `Box<[u8]>` heap allocations).
 pub(crate) struct FrameSlab {
     segments: FrameSegments,
-    alloc: Mutex<SlabAlloc>,
-}
-
-struct SlabAlloc {
-    free: Vec<FrameId>,
-    grown: u32,
+    grow_lock: Mutex<()>,
+    grown: AtomicU32,
+    prepared: AtomicU32,
+    free_count: AtomicUsize,
+    free: Mutex<Vec<FrameId>>,
 }
 
 impl FrameSlab {
     pub(crate) fn new(slab_align_bytes: usize, capacity: u32) -> Self {
         Self {
             segments: FrameSegments::new(slab_align_bytes, capacity),
-            alloc: Mutex::new(SlabAlloc {
-                free: Vec::new(),
-                grown: 0,
-            }),
+            grow_lock: Mutex::new(()),
+            grown: AtomicU32::new(0),
+            prepared: AtomicU32::new(0),
+            free_count: AtomicUsize::new(0),
+            free: Mutex::new(Vec::new()),
         }
     }
 
@@ -983,36 +993,85 @@ impl FrameSlab {
     }
 
     /// Checks out a free or newly grown [`OptimisticFrame`] from the slab without touching any
-    /// pool `Source`.
+    /// pool `Source`. Lock-free in steady-state growth once the current segment is prepared.
     pub(crate) fn acquire(&self) -> crate::Result<Option<FrameId>> {
-        let mut alloc = self.alloc.lock();
-        if let Some(id) = alloc.free.pop() {
-            return Ok(Some(id));
+        loop {
+            if self.free_count.load(Ordering::Acquire) > 0 {
+                let mut free = self.free.lock();
+                if let Some(id) = free.pop() {
+                    self.free_count.fetch_sub(1, Ordering::AcqRel);
+                    return Ok(Some(id));
+                }
+            }
+            let cur = self.grown.load(Ordering::Acquire);
+            if cur >= self.segments.capacity() {
+                return Ok(None);
+            }
+            let prep = self.prepared.load(Ordering::Acquire);
+            if cur < prep {
+                if self
+                    .grown
+                    .compare_exchange_weak(
+                        cur,
+                        cur.saturating_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return Ok(Some(FrameId(cur)));
+                }
+                continue;
+            }
+            let _grow = self.grow_lock.lock();
+            let prep_now = self.prepared.load(Ordering::Acquire);
+            if prep_now >= self.segments.capacity() {
+                if self.grown.load(Ordering::Acquire) >= self.segments.capacity() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if self.grown.load(Ordering::Acquire) < prep_now {
+                continue;
+            }
+            let next_id = FrameId(prep_now);
+            let seg_len = self
+                .segments
+                .segment_len_for(next_id)
+                .ok_or_else(|| lost(next_id))?;
+            let seg_len_u32 = u32::try_from(seg_len).map_err(|_| lost(next_id))?;
+            let new_prep = prep_now
+                .checked_add(seg_len_u32)
+                .ok_or_else(|| lost(next_id))?;
+            // Pre-reserve `free` for the whole segment before publishing `prepared` so `release`
+            // never allocates or fails.
+            {
+                let mut free = self.free.lock();
+                let target_cap = usize::try_from(new_prep).map_err(|_| LimboError::OutOfMemory)?;
+                if free.capacity() < target_cap {
+                    let extra = target_cap.saturating_sub(free.len());
+                    free.try_reserve(extra)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                }
+            }
+            self.segments.ensure_segment(next_id)?;
+            self.prepared.store(new_prep, Ordering::Release);
         }
-        if alloc.grown >= self.segments.capacity() {
-            return Ok(None);
-        }
-        // Reserve one slot in `free` before growing so `release` can never allocate or fail.
-        alloc
-            .free
-            .try_reserve(1)
-            .map_err(|_| LimboError::OutOfMemory)?;
-        let id = FrameId(alloc.grown);
-        self.segments.ensure_segment(id)?;
-        alloc.grown = alloc.grown.checked_add(1).ok_or_else(|| lost(id))?;
-        Ok(Some(id))
     }
 
     /// Returns an empty (`tag == EMPTY_TAG`) frame to the user-space free list for reuse.
     pub(crate) fn release(&self, id: FrameId) {
-        self.alloc.lock().free.push(id);
+        let mut free = self.free.lock();
+        free.push(id);
+        self.free_count.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn clear(&mut self) {
         self.segments.clear();
-        let mut alloc = self.alloc.lock();
-        alloc.free.clear();
-        alloc.grown = 0;
+        self.free.lock().clear();
+        self.free_count.store(0, Ordering::Release);
+        self.grown.store(0, Ordering::Release);
+        self.prepared.store(0, Ordering::Release);
     }
 }
 

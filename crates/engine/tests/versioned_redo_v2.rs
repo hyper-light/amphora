@@ -110,6 +110,12 @@ fn oracle_encode_op(out: &mut Vec<u8>, op: &Op) {
             out.extend_from_slice(&u32::try_from(encoded.len()).unwrap().to_le_bytes());
             out.extend_from_slice(&encoded);
         }
+        Op::EpochSeal { from_ts } => {
+            out.extend_from_slice(&redo::EPOCH_SEAL_TREE.to_le_bytes());
+            out.push(7);
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&from_ts.to_le_bytes());
+        }
     }
 }
 
@@ -2324,4 +2330,125 @@ fn w3_seams_end_unwritten_syncs_concurrent_header_oid_ts_before_publish() {
             "power cut must not regress pg_next_oid after end_unwritten (use_scratch={use_scratch})"
         );
     }
+}
+
+/// T-T1.3.1: `redo::merge` replays 100% of sealed parallel epochs with inter-lane timestamp gaps
+/// across multiple lanes, interleaves seamlessly with legacy gap-free `ts == prev + 1` commits,
+/// discards any unsealed/torn tail epoch cleanly, and fails closed `Corrupt` on malformed seals.
+#[test]
+fn t1_3_1_epoch_seal_merge_replays_sealed_and_discards_unsealed_tail() {
+    let disk = Arc::new(Simulated::new(42, 2).unwrap());
+    let put_bytes = |ts: u64, key: &[u8], val: &[u8]| {
+        redo::encode(
+            ts,
+            &[Op::Put {
+                tree: 0,
+                key: key.to_vec(),
+                value: val.to_vec(),
+            }],
+        )
+        .unwrap()
+    };
+    let seal_bytes =
+        |from_ts: u64, seal_ts: u64| redo::encode(seal_ts, &[Op::EpochSeal { from_ts }]).unwrap();
+
+    // Lane 0: legacy ts=1, epoch 1 (ts=3, 35) + EpochSeal(1->36), legacy ts=37,
+    //         torn epoch 2 (ts=39, 71) with NO EpochSeal.
+    // Lane 1: epoch 1 (ts=4, 20), torn epoch 2 (ts=40).
+    let mut l0 = Vec::new();
+    l0.extend_from_slice(&put_bytes(1, b"k1", b"v1"));
+    l0.extend_from_slice(&put_bytes(3, b"k3", b"v3"));
+    l0.extend_from_slice(&put_bytes(35, b"k35", b"v35"));
+    l0.extend_from_slice(&seal_bytes(1, 36));
+    l0.extend_from_slice(&put_bytes(37, b"k37", b"v37"));
+    let expected_l0_end = u64::try_from(l0.len()).unwrap();
+    l0.extend_from_slice(&put_bytes(39, b"torn39", b"bad"));
+    l0.extend_from_slice(&put_bytes(71, b"torn71", b"bad"));
+
+    let mut l1 = Vec::new();
+    l1.extend_from_slice(&put_bytes(4, b"k4", b"v4"));
+    l1.extend_from_slice(&put_bytes(20, b"k20", b"v20"));
+    let expected_l1_end = u64::try_from(l1.len()).unwrap();
+    l1.extend_from_slice(&put_bytes(40, b"torn40", b"bad"));
+
+    disk.write_sync(File::Redo { lane: 0, turn: 0 }, 0, &l0)
+        .unwrap();
+    disk.write_sync(File::Redo { lane: 1, turn: 0 }, 0, &l1)
+        .unwrap();
+
+    let found = redo::read(&*disk).unwrap();
+    let replay = redo::merge(found, 2, 0).unwrap();
+    assert_eq!(
+        replay.newest, 37,
+        "must replay through sealed epoch + ts=37 and stop before torn epoch at ts=39"
+    );
+    let replayed_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
+    assert_eq!(
+        replayed_ts,
+        vec![1, 3, 4, 20, 35, 37],
+        "must replay every data commit in sealed prefix in ascending ts order and omit EpochSeal markers"
+    );
+    assert_eq!(
+        replay.ends[0][0], expected_l0_end,
+        "lane 0 trim must keep up through ts=37 and discard torn ts=39,71"
+    );
+    assert_eq!(
+        replay.ends[1][0], expected_l1_end,
+        "lane 1 trim must keep up through ts=20 and discard torn ts=40"
+    );
+    redo::trim(&*disk, &replay.ends).unwrap();
+    assert_eq!(
+        disk.len(File::Redo { lane: 0, turn: 0 }).unwrap(),
+        expected_l0_end
+    );
+    assert_eq!(
+        disk.len(File::Redo { lane: 1, turn: 0 }).unwrap(),
+        expected_l1_end
+    );
+
+    // Wire round-trip of Op::EpochSeal through encode/decode_all.
+    let encoded = seal_bytes(1, 36);
+    let (decoded, valid) = redo::decode_all(&encoded).unwrap();
+    assert_eq!(valid, encoded.len());
+    assert_eq!(
+        decoded,
+        vec![Record {
+            ts: 36,
+            ops: vec![Op::EpochSeal { from_ts: 1 }],
+        }]
+    );
+
+    // Malformed EpochSeal (from_ts >= seal_ts) must fail closed Corrupt.
+    let bad_disk = Arc::new(Simulated::new(43, 1).unwrap());
+    bad_disk
+        .write_sync(File::Redo { lane: 0, turn: 0 }, 0, &seal_bytes(10, 10))
+        .unwrap();
+    let bad_found = redo::read(&*bad_disk).unwrap();
+    assert!(matches!(
+        redo::merge(bad_found, 1, 0),
+        Err(LimboError::Corrupt(_))
+    ));
+
+    // Wrong tree ID for KIND_EPOCH_SEAL must fail closed Corrupt.
+    let mut bad_ops = Vec::new();
+    bad_ops.extend_from_slice(&0u64.to_le_bytes());
+    bad_ops.push(7);
+    bad_ops.extend_from_slice(&8u32.to_le_bytes());
+    bad_ops.extend_from_slice(&1u64.to_le_bytes());
+    let body_hash = twox_hash::XxHash3_64::oneshot(&bad_ops);
+    let mut bad_frame = oracle_header_v2(
+        *b"ARD2",
+        FLAG_RAW,
+        1,
+        u32::try_from(bad_ops.len()).unwrap(),
+        u32::try_from(bad_ops.len()).unwrap(),
+        5,
+        body_hash,
+    )
+    .to_vec();
+    bad_frame.extend_from_slice(&bad_ops);
+    assert!(matches!(
+        redo::decode_all(&bad_frame),
+        Err(LimboError::Corrupt(_))
+    ));
 }

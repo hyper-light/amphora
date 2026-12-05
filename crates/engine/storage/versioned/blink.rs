@@ -1445,6 +1445,216 @@ fn direct_remove_slot(w: &mut DirectPageWrite<'_>, count: usize, at: usize) -> R
     Ok(())
 }
 
+/// Returns `true` when `key >= high_key` directly over `DirectPageWrite` without a 4 KiB copy.
+fn direct_beyond(
+    w: &DirectPageWrite<'_>,
+    hdr: &PageHeader,
+    key: &[u8],
+    byte_order: bool,
+    cmp: Compare<'_>,
+    key_buf: &mut [u8; page::MAX_CELL],
+) -> Result<bool> {
+    if hdr.high_off == 0 {
+        return Ok(false);
+    }
+    if byte_order {
+        if let Ok(target_arr) = <[u8; 8]>::try_from(key) {
+            let raw_hdr = direct_u16(w, hdr.high_off)?;
+            let klen = usize::from(raw_hdr & KEY_LEN_MASK);
+            if klen == 8 {
+                let start = hdr
+                    .high_off
+                    .checked_add(2)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let end = start.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
+                if end <= page::PAGE_SIZE {
+                    let hi_be = w.read_u64_be(start)?;
+                    return Ok(u64::from_be_bytes(target_arr) >= hi_be);
+                }
+            }
+        }
+    }
+    let (_, _, klen, _) = direct_key_at(w, hdr.high_off, key_buf)?;
+    let high = key_buf
+        .get(..klen)
+        .ok_or_else(|| corrupt_page("high key past scratch"))?;
+    let ord = if byte_order {
+        key.cmp(high)
+    } else {
+        cmp(key, high)
+    };
+    Ok(ord != Order::Less)
+}
+
+/// Binary-searches an inner page's separator keys directly over `DirectPageWrite` with a 1-probe
+/// rightmost fast path and 8-byte BE `u64` fast path.
+fn direct_search_inner(
+    w: &DirectPageWrite<'_>,
+    hdr: &PageHeader,
+    key: &[u8],
+    byte_order: bool,
+    cmp: Compare<'_>,
+    key_buf: &mut [u8; page::MAX_CELL],
+) -> Result<usize> {
+    let target_u64 = if byte_order {
+        <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes)
+    } else {
+        None
+    };
+    if let (Some(target_be), Some(last_idx)) = (target_u64, hdr.count.checked_sub(1)) {
+        let last_off = direct_slot_offset(w, last_idx)?;
+        let last_hdr = direct_u16(w, last_off)?;
+        let last_klen = usize::from(last_hdr & KEY_LEN_MASK);
+        if last_klen == 8 {
+            let start = last_off.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+            let end = start.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
+            if end <= page::PAGE_SIZE && w.read_u64_be(start)? < target_be {
+                return Ok(hdr.count);
+            }
+        }
+    }
+    let (mut lo, mut hi) = (0usize, hdr.count);
+    while lo < hi {
+        let mid = lo
+            .checked_add(
+                hi.checked_sub(lo)
+                    .and_then(|d| d.checked_div(2))
+                    .ok_or(LimboError::IntegerOverflow)?,
+            )
+            .ok_or(LimboError::IntegerOverflow)?;
+        let cell_off = direct_slot_offset(w, mid)?;
+        let ord = if let Some(target_be) = target_u64 {
+            let raw_hdr = direct_u16(w, cell_off)?;
+            let klen = usize::from(raw_hdr & KEY_LEN_MASK);
+            if klen > page::MAX_CELL {
+                return Err(corrupt_page("inner key length past max cell"));
+            }
+            let start = cell_off.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+            let end = start.checked_add(klen).ok_or(LimboError::IntegerOverflow)?;
+            if end > page::PAGE_SIZE {
+                return Err(corrupt_page("an inner key past the page"));
+            }
+            if klen == 8 {
+                w.read_u64_be(start)?.cmp(&target_be)
+            } else {
+                w.read_at(start..end, key_buf)?;
+                let cell_key = key_buf
+                    .get(..klen)
+                    .ok_or_else(|| corrupt_page("inner key past scratch"))?;
+                cell_key.cmp(key)
+            }
+        } else {
+            let (_, _, klen, _) = direct_key_at(w, cell_off, key_buf)?;
+            let cell_key = key_buf
+                .get(..klen)
+                .ok_or_else(|| corrupt_page("inner key past scratch"))?;
+            if byte_order {
+                cell_key.cmp(key)
+            } else {
+                cmp(cell_key, key)
+            }
+        };
+        match ord {
+            Order::Less => lo = mid.checked_add(1).ok_or(LimboError::IntegerOverflow)?,
+            Order::Greater => hi = mid,
+            Order::Equal => return Ok(mid),
+        }
+    }
+    Ok(lo)
+}
+
+/// Inserts a separator `(key, child)` cell directly into an inner page via `DirectPageWrite`
+/// without a 4 KiB shadow copy-in/copy-out whenever `[floor..content)` has contiguous room.
+/// Returns `Ok(false)` when the inner page must split via `w.materialize()`.
+fn direct_insert_inner(
+    w: &mut DirectPageWrite<'_>,
+    hdr: &PageHeader,
+    ins_idx: usize,
+    key: &[u8],
+    child: u64,
+    key_buf: &mut [u8; page::MAX_CELL],
+    shift_buf: &mut [u8; page::MAX_CELL],
+) -> Result<bool> {
+    if hdr.kind != 2 || ins_idx > hdr.count || key.len() > usize::from(KEY_LEN_MASK) {
+        return Ok(false);
+    }
+    let after = hdr
+        .count
+        .checked_add(1)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let floor = direct_slot_pos(after)?;
+    let cell_len = 2usize
+        .checked_add(key.len())
+        .and_then(|n| n.checked_add(8))
+        .ok_or(LimboError::IntegerOverflow)?;
+    if cell_len > key_buf.len() {
+        return Ok(false);
+    }
+    let Some(at) = hdr.content.checked_sub(cell_len).filter(|&a| a >= floor) else {
+        return Ok(false);
+    };
+    let k_hdr = u16::try_from(key.len()).map_err(|_| LimboError::IntegerOverflow)?;
+    let at_u16 = u16::try_from(at).map_err(|_| LimboError::IntegerOverflow)?;
+    let after_u16 = u16::try_from(after).map_err(|_| LimboError::IntegerOverflow)?;
+
+    let key_end = 2usize
+        .checked_add(key.len())
+        .ok_or(LimboError::IntegerOverflow)?;
+    key_buf
+        .get_mut(..2)
+        .ok_or_else(|| corrupt_page("inner cell scratch header"))?
+        .copy_from_slice(&k_hdr.to_le_bytes());
+    key_buf
+        .get_mut(2..key_end)
+        .ok_or_else(|| corrupt_page("inner cell scratch key"))?
+        .copy_from_slice(key);
+    key_buf
+        .get_mut(key_end..cell_len)
+        .ok_or_else(|| corrupt_page("inner cell scratch child"))?
+        .copy_from_slice(&child.to_le_bytes());
+    let cell_bytes = key_buf
+        .get(..cell_len)
+        .ok_or_else(|| corrupt_page("inner cell scratch slice"))?;
+    w.write_at(at, cell_bytes)?;
+
+    let slot_pos = direct_slot_pos(ins_idx)?;
+    if ins_idx < hdr.count {
+        let shift_slots = hdr
+            .count
+            .checked_sub(ins_idx)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let total_bytes = shift_slots
+            .checked_mul(PAGE_SLOT)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let mut rem = total_bytes;
+        while rem > 0 {
+            let take = rem.min(shift_buf.len());
+            let off = rem.checked_sub(take).ok_or(LimboError::IntegerOverflow)?;
+            let src_start = slot_pos
+                .checked_add(off)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let src_end = src_start
+                .checked_add(take)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let dst_start = src_start
+                .checked_add(PAGE_SLOT)
+                .ok_or(LimboError::IntegerOverflow)?;
+            w.read_at(src_start..src_end, shift_buf)?;
+            let slice = shift_buf
+                .get(..take)
+                .ok_or_else(|| corrupt_page("inner slot shift slice"))?;
+            w.write_at(dst_start, slice)?;
+            rem = off;
+        }
+    }
+    w.write_at(slot_pos, &at_u16.to_le_bytes())?;
+    let [a0, a1] = after_u16.to_le_bytes();
+    let [t0, t1] = at_u16.to_le_bytes();
+    let hdr_upd = [a0, a1, t0, t1];
+    w.write_at(2, &hdr_upd)?;
+    Ok(true)
+}
+
 fn leaf_has_versioned(p: &[u8]) -> Result<bool> {
     for i in 0..page::count(p)? {
         if page::flags(p, i)?.versioned {
@@ -2463,8 +2673,11 @@ impl Tree {
     /// split in turn, and so on up; a split of the root makes a new root.
     fn post(&self, pool: &Pool, d: &mut Descender, first: Split, path: &[u64]) -> Result<()> {
         let cmp = self.compare();
+        let byte_order = self.byte_order.load(Ordering::Acquire);
         let mut split = first;
         let mut levels = path.iter();
+        let mut key_buf = [0u8; page::MAX_CELL];
+        let mut shift_buf = [0u8; page::MAX_CELL];
         for _ in 0..MAX_LEVELS {
             let parent = match levels.next() {
                 Some(&p) => p,
@@ -2475,14 +2688,36 @@ impl Tree {
             let mut node = parent;
             let mut moves = 0u64;
             let next = loop {
-                let mut w = pool.write(node)?;
-                if page::beyond(&w, &split.separator, cmp)? {
-                    node = step_right(pool, &mut moves, node, page::right(&w)?)?;
+                let mut dw = pool.write_direct(node)?;
+                let hdr = direct_header(&dw)?;
+                if direct_beyond(&dw, &hdr, &split.separator, byte_order, cmp, &mut key_buf)? {
+                    let right = hdr.right;
+                    drop(dw);
+                    node = step_right(pool, &mut moves, node, right)?;
                     continue;
                 }
-                let at = match page::search(&w, &split.separator, cmp)? {
-                    Ok(i) | Err(i) => i,
-                };
+                let at = direct_search_inner(
+                    &dw,
+                    &hdr,
+                    &split.separator,
+                    byte_order,
+                    cmp,
+                    &mut key_buf,
+                )?;
+                if direct_insert_inner(
+                    &mut dw,
+                    &hdr,
+                    at,
+                    &split.separator,
+                    split.right,
+                    &mut key_buf,
+                    &mut shift_buf,
+                )? {
+                    drop(dw);
+                    self.inner_epoch.fetch_add(1, Ordering::Release);
+                    return Ok(());
+                }
+                let mut w = dw.materialize();
                 if page::insert(&mut w, at, &split.separator, Tail::Child(split.right))? {
                     drop(w);
                     self.inner_epoch.fetch_add(1, Ordering::Release);

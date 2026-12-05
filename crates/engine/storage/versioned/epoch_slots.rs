@@ -1855,6 +1855,7 @@ pub struct TxnStatusTable {
     max_slabs: usize,
     max_slabs_u64: u64,
     ring_mask: Option<u64>,
+    occupied_slabs: AtomicUsize,
     slabs: Box<[StatusSlab]>,
 }
 
@@ -1905,6 +1906,7 @@ impl TxnStatusTable {
             max_slabs,
             max_slabs_u64,
             ring_mask,
+            occupied_slabs: AtomicUsize::new(0),
             slabs: slabs.into_boxed_slice(),
         })
     }
@@ -1942,8 +1944,16 @@ impl TxnStatusTable {
             max_slabs,
             max_slabs_u64,
             ring_mask,
+            occupied_slabs: AtomicUsize::new(0),
             slabs: slabs.into_boxed_slice(),
         }
+    }
+
+    /// O(1) count of currently occupied (non-free) slabs in the ring.
+    #[inline]
+    #[must_use]
+    pub fn occupied_slabs(&self) -> usize {
+        self.occupied_slabs.load(Ordering::Acquire)
     }
 
     /// Number of transaction status words per slab.
@@ -2001,16 +2011,15 @@ impl TxnStatusTable {
             .ok_or_else(|| LimboError::InternalError("epoch_slots: missing status slab".into()))?;
         let entries = slab.ensure_entries(self.slab_len)?;
 
-        let free_tag = SLAB_FREE_BIT | slab_id;
         let cur = slab.slab_id.load(Ordering::Acquire);
-        if cur == free_tag {
-            match slab.slab_id.compare_exchange(
-                free_tag,
-                slab_id,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {}
+        if cur >= SLAB_FREE_BIT && cur != SLAB_RECYCLING && (cur & !SLAB_FREE_BIT) <= slab_id {
+            match slab
+                .slab_id
+                .compare_exchange(cur, slab_id, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.occupied_slabs.fetch_add(1, Ordering::AcqRel);
+                }
                 Err(observed) if observed == slab_id => {}
                 Err(_) => return Err(LimboError::Busy),
             }
@@ -2453,6 +2462,11 @@ impl TxnStatusTable {
                 .map_or(SLAB_RECYCLING, |next| SLAB_FREE_BIT | next);
             slab.phase.store(PHASE_ACTIVE, Ordering::Release);
             slab.slab_id.store(next_free_tag, Ordering::Release);
+            let _ = self
+                .occupied_slabs
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    Some(n.saturating_sub(1))
+                });
             reclaimed = reclaimed.saturating_add(1);
         }
         reclaimed

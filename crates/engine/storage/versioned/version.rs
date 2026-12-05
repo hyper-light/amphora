@@ -148,16 +148,24 @@ fn head_shard_count() -> usize {
     cores.saturating_mul(16).next_power_of_two().max(SHARDS)
 }
 
-/// Power-of-two transaction status ring slab count derived from host concurrency (`8× cores`,
-/// minimum [`STATUS_MAX_SLABS`]) so each active writer thread owns a dedicated L1-local status
-/// slab without bouncing shared `open_count` lines (`no-shared-writes`, `no-picked-constants`).
+/// Power-of-two transaction status ring slab count derived from host L2 cache / core count
+/// (`no-shared-writes`, `no-picked-constants`). Slabs allocate backing pages lazily via `OnceLock`,
+/// so small databases pay only for active slabs while high-throughput multi-core writers never
+/// exhaust the ring under OS preemption or `F_FULLFSYNC` bursts.
 #[inline]
 fn status_max_slabs() -> usize {
-    let cores = crate::storage::MachineProfile::current()
-        .ok()
+    let profile = crate::storage::MachineProfile::current().ok();
+    let cores = profile
+        .as_ref()
         .map_or_else(budget_shard_count, |p| p.cores);
-    cores
-        .saturating_mul(8)
+    let l2_pages = profile
+        .as_ref()
+        .and_then(|p| p.l2_bytes)
+        .map_or(0, |l2| l2.get().checked_div(page::PAGE_SIZE).unwrap_or(0));
+    let min_from_cores = cores.saturating_mul(32);
+    l2_pages
+        .max(min_from_cores)
+        .min(page::PAGE_SIZE)
         .next_power_of_two()
         .max(STATUS_MAX_SLABS)
 }
@@ -230,6 +238,25 @@ impl<T> std::ops::Deref for CachePadded<T> {
 }
 
 /// The commit clock, the transactions in flight and the snapshots open.
+/// Per-thread cache-line-isolated parallel epoch sequencer lane (`no-shared-writes`, `T-T1.3.1`).
+#[repr(align(128))]
+struct ParEpochLane {
+    /// Monotonic 0-based commit sequence within the active parallel epoch.
+    local_seq: AtomicU64,
+    /// Highest commit timestamp stamped by this lane in the active parallel epoch (`0` when idle).
+    max_ts: AtomicU64,
+}
+
+impl ParEpochLane {
+    fn new() -> Self {
+        Self {
+            local_seq: AtomicU64::new(0),
+            max_ts: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Cache-line-isolated commit timestamp and epoch coordinator.
 pub struct Clock {
     /// Every commit at or below it is published: snapshots begin here (writer-hot).
     visible: CachePadded<AtomicU64>,
@@ -262,13 +289,19 @@ pub struct Clock {
     /// read-validating, catalog/DDL, custom-log, checkpoint (`at_publish`), `follow`, and
     /// `recovered` paths hold all shards exclusive.
     publish_gate: ShardedGate,
-    /// Canonical gap-free monotonic commit timestamp allocator (`1, 2, 3, ...`, preserving
-    /// `redo::merge`'s exact gap-free recovery prefix `T-T1.3.1`). Parallel commits increment it
-    /// under `publish_gate.read()` and defer `visible` folding to `seal_locked()` under
-    /// `publish_gate.write()`, eliminating per-commit `visible` CAS and cross-slot `SeqCst` scans.
-    next_commit_ts: CachePadded<AtomicU64>,
-    /// True once at least one parallel commit has advanced `next_commit_ts` past `visible` and has
-    /// not yet been sealed into `visible`.
+    /// Per-thread cache-line-isolated parallel epoch lanes assigning disjoint strictly ascending
+    /// timestamps (`epoch_base + 2 + (local_seq << par_lane_shift) + lane_idx`) with zero global
+    /// shared cache-line writes per commit (`no-shared-writes`, `T-T1.3.1`).
+    par_lanes: Box<[ParEpochLane]>,
+    par_lane_shift: u32,
+    /// Sealed commit timestamp right before the active parallel epoch began (read-only shared
+    /// cache line throughout the epoch; updated exclusively under `publish_gate.write()`).
+    epoch_base: CachePadded<AtomicU64>,
+    /// Earliest `epoch_base` of a sealed or active parallel epoch whose `Op::EpochSeal` has not
+    /// yet been emitted into redo (`u64::MAX` when no parallel epoch seal is pending).
+    pending_seal_from: CachePadded<AtomicU64>,
+    /// True once at least one parallel commit has been stamped in the active parallel epoch and
+    /// has not yet been folded into `visible`.
     epoch_dirty: CachePadded<AtomicBool>,
     /// Highest commit timestamp ever assigned on the parallel path (updated under
     /// `publish_gate.write()` on seal for O(1) `validate_reads_against_tree` checks).
@@ -1769,6 +1802,18 @@ impl Snapshot {
     }
 }
 
+/// How a finalized [`Txn`]'s warm buffers are handled after commit or abort (`no-implicit-states`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScratchRecycle {
+    /// Free all owned buffers and refund 100% of credit immediately.
+    Drop,
+    /// Pack warm buffers into a standalone [`TxnScratch`] returned to the caller.
+    Extract,
+    /// Reset buffers and park the credit lease directly inside the existing heap-allocated `Txn`
+    /// so [`Clock::rebegin_in_place`] can reuse it with zero struct moves.
+    KeepInPlace,
+}
+
 /// Reusable per-connection transaction scratch bundle holding a warm [`TxnArena`], [`CreditLease`],
 /// and pooled commit buffers (`redo`, `changed`, recycled key buffers, `trees`, `locked`, `reads`)
 /// across transactions (`Switch` reuse path). All retained capacities stay strictly accounted in
@@ -2064,6 +2109,9 @@ pub struct Txn {
     /// Canonical transaction ledger (`docs/design/engine.md §16.1, §16.4`):
     /// `charged == redo.charged + changed_cap_charged + sum(changed[i].1.capacity())`.
     charged: u64,
+    /// Head-entry bytes charged through this transaction's [`CreditLease`] during `VTree::take`,
+    /// folded into `lease.record_txn_footprint` so adaptive refill quanta cover version-head churn.
+    head_bytes_charged: u64,
     /// The charge for its reads, plus, when it began from a [`TxnScratch`], the capacity that
     /// scratch's `reads`, `trees` and `locked` kept.
     read_bytes: u64,
@@ -3704,10 +3752,36 @@ impl Txn {
     }
 
     /// Clears and returns reusable transaction buffers into a warmed [`TxnScratch`] when
-    /// `keep_scratch` is `true`, or frees every heap buffer FIRST and releases 100% of charged
-    /// bytes to `HierarchicalBudget` (idempotent on subsequent `Drop`).
+    /// Returns `true` when this transaction carries warm reusable buffers eligible for zero-move
+    /// [`ScratchRecycle::KeepInPlace`] recycling.
+    #[inline]
+    pub(crate) fn can_recycle_in_place(&self) -> bool {
+        self.arena.is_some() && self.credit_lease.is_some() && self.budget.is_some()
+    }
+
+    /// Returns `true` when this finalized transaction is ready for [`Clock::rebegin_in_place`].
+    #[inline]
+    pub(crate) fn can_rebegin_in_place(&self) -> bool {
+        self.finalized && self.slot_released && self.can_recycle_in_place()
+    }
+
+    /// Recycles transaction buffers per `recycle` (`KeepInPlace`, `Extract`, or `Drop`). On `Drop`,
+    /// frees every heap buffer FIRST and releases 100% of charged bytes to `HierarchicalBudget`
+    /// (idempotent on subsequent `Drop`).
     fn finish_buffers_and_scratch(&mut self, keep_scratch: bool) -> Option<TxnScratch> {
-        if keep_scratch && self.arena.is_some() && self.credit_lease.is_some() {
+        let recycle = if keep_scratch {
+            ScratchRecycle::Extract
+        } else {
+            ScratchRecycle::Drop
+        };
+        self.finish_buffers(recycle)
+    }
+
+    fn finish_buffers(&mut self, recycle: ScratchRecycle) -> Option<TxnScratch> {
+        if !matches!(recycle, ScratchRecycle::Drop)
+            && self.arena.is_some()
+            && self.credit_lease.is_some()
+        {
             let mut arena = self.arena.take()?;
             let mut lease_slot = self.credit_lease.take();
             let used_redo = u64::try_from(self.redo.len()).unwrap_or(u64::MAX);
@@ -3717,8 +3791,10 @@ impl Txn {
             });
             let used_trees = u64::try_from(self.trees.len()).unwrap_or(u64::MAX);
             let used_locked = u64::try_from(self.locked.len()).unwrap_or(u64::MAX);
+            let head_bytes_charged = std::mem::take(&mut self.head_bytes_charged);
             let commit_footprint = self
                 .charged
+                .saturating_add(head_bytes_charged)
                 .saturating_add(self.read_bytes)
                 .saturating_add(self.key_pool_cap_charged)
                 .saturating_add(self.key_pool_keys_charged);
@@ -3944,6 +4020,15 @@ impl Txn {
             };
             lease.park();
 
+            if matches!(recycle, ScratchRecycle::KeepInPlace) {
+                self.budget = Some(budget);
+                self.arena = Some(arena);
+                self.credit_lease = Some(lease);
+                self.read_bytes = retained_charged;
+                self.charged = self.redo.charged.saturating_add(self.changed_cap_charged);
+                return None;
+            }
+
             let snap_workers = self.snap_workers.take();
             let statuses = self.statuses.take();
             let tx_next = std::mem::take(&mut self.tx_next);
@@ -4125,6 +4210,10 @@ impl Clock {
             ..contention_shard_count())
             .map(|_| CachePadded(Mutex::new(FxHashMap::default())))
             .collect();
+        let par_lane_count = contention_shard_count();
+        let par_lanes: Box<[ParEpochLane]> =
+            (0..par_lane_count).map(|_| ParEpochLane::new()).collect();
+        let par_lane_shift = par_lane_count.trailing_zeros();
         Self {
             visible: CachePadded(AtomicU64::new(0)),
             durable_visible: CachePadded(AtomicU64::new(0)),
@@ -4135,7 +4224,10 @@ impl Clock {
             out_first_seq: CachePadded(AtomicU64::new(0)),
             max_out_first_commit_ts: CachePadded(AtomicU64::new(0)),
             publish_gate: ShardedGate::new(),
-            next_commit_ts: CachePadded(AtomicU64::new(0)),
+            par_lanes,
+            par_lane_shift,
+            epoch_base: CachePadded(AtomicU64::new(0)),
+            pending_seal_from: CachePadded(AtomicU64::new(u64::MAX)),
             epoch_dirty: CachePadded(AtomicBool::new(false)),
             parallel_max_ts: CachePadded(AtomicU64::new(0)),
             any_parallel: CachePadded(AtomicBool::new(false)),
@@ -4182,7 +4274,7 @@ impl Clock {
     /// before its timestamp is published, so whatever begins after this read sees the work of
     /// every commit up to it.
     pub fn published(&self) -> Ts {
-        self.next_commit_ts.load(Ordering::Acquire)
+        self.visible.load(Ordering::Acquire)
     }
 
     /// Enables durable-snapshot reads anchored at `durable_visible` (`<= visible`).
@@ -4409,6 +4501,175 @@ impl Clock {
         Ok(txn)
     }
 
+    /// Re-begins an already-finalized, buffer-warm [`Txn`] directly in place on the heap, avoiding
+    /// all `Txn` / `TxnScratch` struct copies (`no-shared-writes`, `data-structures-first`).
+    pub(crate) fn rebegin_in_place(
+        &self,
+        txn: &mut Txn,
+        durable_only: bool,
+        skip_seal: bool,
+    ) -> Result<()> {
+        if !txn.can_rebegin_in_place() {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: transaction is not eligible for in-place rebegin".into(),
+            ));
+        }
+        if !txn
+            .budget
+            .as_ref()
+            .is_some_and(|b| Arc::ptr_eq(b, &self.budget.inner))
+        {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: transaction belongs to a different memory budget".into(),
+            ));
+        }
+        if !durable_only && !skip_seal {
+            let _ = self.seal_if_dirty();
+        }
+        let clock_source = if durable_only {
+            self.snapshot_floor()
+        } else {
+            &self.visible
+        };
+        let (snap_slot, start) = self.snap_workers.pin_txn_snapshot(clock_source)?;
+        let slab_len_u64 = u64::try_from(self.statuses.slab_len()).unwrap_or(1);
+
+        let same_clock = txn
+            .statuses
+            .as_ref()
+            .is_some_and(|st| Arc::ptr_eq(st, &self.statuses));
+        let reused_from_slab = same_clock && txn.tx_next < txn.tx_end;
+        let (n, mut tx_next, mut tx_end) = if reused_from_slab {
+            let n = txn.tx_next;
+            let next = n.saturating_add(1);
+            (n, next, txn.tx_end)
+        } else {
+            if txn.tx_next < txn.tx_end {
+                if let Some(ref st) = txn.statuses {
+                    st.abandon_unused(txn.tx_next, txn.tx_end);
+                }
+                txn.tx_next = 0;
+                txn.tx_end = 0;
+            }
+            let leased = loop {
+                let cur = self.next_tx.load(Ordering::Acquire);
+                let off = cur.checked_rem(slab_len_u64).unwrap_or(0);
+                let take = slab_len_u64.saturating_sub(off).max(1);
+                let Some(end) = cur.checked_add(take) else {
+                    self.snap_workers.release_txn_slot(snap_slot);
+                    return Err(LimboError::IntegerOverflow);
+                };
+                if self
+                    .next_tx
+                    .compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break (cur, cur.saturating_add(1), end);
+                }
+            };
+            if leased.0 > 0
+                && self.statuses.occupied_slabs()
+                    >= self.statuses.max_slabs().checked_div(4).unwrap_or(1).max(1)
+            {
+                self.try_reclaim_status_slabs();
+            }
+            leased
+        };
+
+        if n >= TX {
+            self.snap_workers.release_txn_slot(snap_slot);
+            return Err(LimboError::IntegerOverflow);
+        }
+        let overflow = match self.statuses.begin(n) {
+            Ok(()) => None,
+            Err(LimboError::Busy) => {
+                self.try_reclaim_status_slabs();
+                match self.statuses.begin(n) {
+                    Ok(()) => None,
+                    Err(LimboError::Busy) => {
+                        if tx_next < tx_end {
+                            if reused_from_slab {
+                                self.statuses.abandon_unused(n, tx_end);
+                            }
+                            tx_next = 0;
+                            tx_end = 0;
+                        }
+                        let overflow = Arc::clone(self.overflow.get_or_init(|| {
+                            Arc::new(OverflowStates {
+                                count: AtomicUsize::new(0),
+                                states: Mutex::new(FxHashMap::default()),
+                            })
+                        }));
+                        overflow.states.lock().insert(n, STATUS_OPEN);
+                        overflow.count.fetch_add(1, Ordering::AcqRel);
+                        Some(overflow)
+                    }
+                    Err(e) => {
+                        if !reused_from_slab && tx_next < tx_end {
+                            self.statuses.abandon_unused(tx_next, tx_end);
+                        }
+                        self.snap_workers.release_txn_slot(snap_slot);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => {
+                if !reused_from_slab && tx_next < tx_end {
+                    self.statuses.abandon_unused(tx_next, tx_end);
+                }
+                self.snap_workers.release_txn_slot(snap_slot);
+                return Err(e);
+            }
+        };
+
+        if let Some(ref mut lease) = txn.credit_lease {
+            let _ = lease.resume();
+        }
+        if !same_clock {
+            txn.statuses = Some(Arc::clone(&self.statuses));
+        }
+        if !txn
+            .snap_workers
+            .as_ref()
+            .is_some_and(|w| Arc::ptr_eq(w, &self.snap_workers))
+        {
+            txn.snap_workers = Some(Arc::clone(&self.snap_workers));
+        }
+
+        txn.id = TX | n;
+        txn.start = start;
+        txn.max_seen = start;
+        txn.mutation_seq = 0;
+        txn.schema_seen = start;
+        txn.snap_slot = snap_slot;
+        txn.tx_next = tx_next;
+        txn.tx_end = tx_end;
+        txn.finalized = false;
+        txn.slot_released = false;
+        txn.overflow = overflow;
+        txn.started_at = if self.hot_keys.get().is_some() {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        txn.writer = None;
+        txn.writing_shard = 0;
+        txn.pg_next_oid_high_water = 0;
+        txn.header_base = None;
+        txn.charged = txn.redo.charged.saturating_add(txn.changed_cap_charged);
+        txn.head_bytes_charged = 0;
+        txn.rules = Rules::default();
+        txn.siread = false;
+        txn.reading = None;
+        txn.fww_subsumed_end = 0;
+        txn.rowid_trees.clear();
+
+        if durable_only && txn.start < self.gc_floor.load(Ordering::SeqCst) {
+            self.renew(txn)?;
+        }
+        Ok(())
+    }
+
     fn begin_inner(
         &self,
         mut scratch: Option<TxnScratch>,
@@ -4451,13 +4712,20 @@ impl Clock {
                     break (cur, cur.saturating_add(1), end);
                 }
             };
-            if leased.0 > 0 {
+            if leased.0 > 0
+                && self.statuses.occupied_slabs()
+                    >= self.statuses.max_slabs().checked_div(4).unwrap_or(1).max(1)
+            {
                 self.try_reclaim_status_slabs();
             }
             leased
         } else {
             let cur = self.next_tx.fetch_add(1, Ordering::AcqRel);
-            if cur > 0 && cur.is_multiple_of(slab_len_u64) {
+            if cur > 0
+                && cur.is_multiple_of(slab_len_u64)
+                && self.statuses.occupied_slabs()
+                    >= self.statuses.max_slabs().checked_div(4).unwrap_or(1).max(1)
+            {
                 self.try_reclaim_status_slabs();
             }
             (cur, 0, 0)
@@ -4474,6 +4742,16 @@ impl Clock {
                 match self.statuses.begin(n) {
                     Ok(()) => None,
                     Err(LimboError::Busy) => {
+                        // Never leave a partially-leased slab in `TxnScratch` after `Busy`, or
+                        // later slots would activate the slab with `finalized_count < slab_len`
+                        // and permanently zombie the ring slot.
+                        if tx_next < tx_end {
+                            if reused_from_scratch.is_some() {
+                                self.statuses.abandon_unused(n, tx_end);
+                            }
+                            tx_next = 0;
+                            tx_end = 0;
+                        }
                         let overflow = Arc::clone(self.overflow.get_or_init(|| {
                             Arc::new(OverflowStates {
                                 count: AtomicUsize::new(0),
@@ -4650,6 +4928,7 @@ impl Clock {
             pg_next_oid_high_water: 0,
             header_base: None,
             charged,
+            head_bytes_charged: 0,
             read_bytes,
             rules: Rules::default(),
             siread: false,
@@ -4704,11 +4983,17 @@ impl Clock {
         Ok(())
     }
 
-    /// Whether any parallel epoch-packed commits have been stamped in `current_epoch` and not yet
-    /// folded into `visible`.
+    /// Whether any parallel epoch commits need sealing into `visible` or an `Op::EpochSeal` marker.
     #[inline]
     pub(crate) fn has_unsealed_epoch(&self) -> bool {
         self.epoch_dirty.load(Ordering::Acquire)
+    }
+
+    /// Whether an `Op::EpochSeal` marker is pending emission for at least one parallel epoch.
+    #[inline]
+    pub(crate) fn has_pending_seal(&self) -> bool {
+        self.epoch_dirty.load(Ordering::Acquire)
+            || self.pending_seal_from.load(Ordering::Acquire) != u64::MAX
     }
 
     /// Highest commit timestamp published on the parallel path (valid under
@@ -4718,19 +5003,62 @@ impl Clock {
         self.parallel_max_ts.load(Ordering::Acquire)
     }
 
-    /// Folds all unsealed parallel commits (`next_commit_ts > visible`) into `visible` and
-    /// `parallel_max_ts` in O(1) while holding `publish_gate.write()` (guaranteeing every
-    /// parallel writer has exited `publish_gate.read()` and registered in `TxnStatusTable` +
-    /// `Redo::in_flight`).
+    /// Assigns a unique strictly ascending per-lane timestamp within the active parallel epoch
+    /// under `publish_gate.read()` with zero shared cache-line writes (`no-shared-writes`).
+    /// Leaves `epoch_base + 1` empty so an unsealed/torn tail epoch is never replayed by the
+    /// legacy contiguous `ts == prev + 1` recovery rule (`T-T1.3.1`).
+    #[inline]
+    fn allocate_parallel_ts(&self) -> Result<Ts> {
+        let lane_idx = thread_stripe_index(self.par_lanes.len());
+        let lane = self.par_lanes.get(lane_idx).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing parallel epoch lane".into())
+        })?;
+        let base = self.epoch_base.load(Ordering::Acquire);
+        let seq = lane.local_seq.fetch_add(1, Ordering::Relaxed);
+        let shifted = seq
+            .checked_shl(self.par_lane_shift)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let lane_u64 = u64::try_from(lane_idx).map_err(|_| LimboError::IntegerOverflow)?;
+        let ts = base
+            .checked_add(2)
+            .and_then(|v| v.checked_add(shifted))
+            .and_then(|v| v.checked_add(lane_u64))
+            .ok_or(LimboError::IntegerOverflow)?;
+        if ts >= TX || ts >= STATUS_PENDING_BIT {
+            return Err(LimboError::IntegerOverflow);
+        }
+        if lane.max_ts.load(Ordering::Relaxed) < ts {
+            lane.max_ts.fetch_max(ts, Ordering::Release);
+        }
+        Ok(ts)
+    }
+
+    /// Folds all unsealed parallel commits across `par_lanes` into `visible`, `epoch_base`, and
+    /// `parallel_max_ts` under `publish_gate.write()` (guaranteeing every parallel writer has
+    /// exited `publish_gate.read()` and finished both `TxnStatusTable` and thread-local redo
+    /// stripe appends).
     #[inline]
     fn seal_locked(&self, _guard: &ShardedGateWriteGuard<'_>) -> Ts {
-        let last = self.next_commit_ts.load(Ordering::Acquire);
+        let mut last = self.visible.load(Ordering::Acquire);
         if self.epoch_dirty.load(Ordering::Acquire) {
-            if last > self.visible.load(Ordering::Relaxed) {
-                self.visible.store(last, Ordering::Release);
+            let prev_base = self.epoch_base.load(Ordering::Acquire);
+            let mut max_ts = last;
+            for lane in &self.par_lanes {
+                let m = lane.max_ts.swap(0, Ordering::AcqRel);
+                lane.local_seq.store(0, Ordering::Release);
+                if m > max_ts {
+                    max_ts = m;
+                }
             }
-            if last > self.parallel_max_ts.load(Ordering::Relaxed) {
-                self.parallel_max_ts.store(last, Ordering::Release);
+            if max_ts > last {
+                self.visible.store(max_ts, Ordering::Release);
+                self.epoch_base.store(max_ts, Ordering::Release);
+                if max_ts > self.parallel_max_ts.load(Ordering::Relaxed) {
+                    self.parallel_max_ts.store(max_ts, Ordering::Release);
+                }
+                self.pending_seal_from
+                    .fetch_min(prev_base, Ordering::AcqRel);
+                last = max_ts;
             }
             self.epoch_dirty.store(false, Ordering::Release);
         }
@@ -4745,6 +5073,32 @@ impl Clock {
         }
         let guard = self.publish_gate.write();
         self.seal_locked(&guard)
+    }
+
+    /// Seals any active or pending parallel epoch and reserves one `Op::EpochSeal` timestamp
+    /// `(from_ts, seal_ts)` covering every parallel commit since the last emitted seal.
+    /// Returns `(published_ts, None)` when no parallel epochs occurred since the previous seal.
+    pub(crate) fn seal_for_durable_flush(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
+        if !self.has_pending_seal() {
+            return Ok((self.visible.load(Ordering::Acquire), None));
+        }
+        let guard = self.publish_gate.write();
+        let last = self.seal_locked(&guard);
+        let from_ts = self.pending_seal_from.load(Ordering::Acquire);
+        if from_ts == u64::MAX {
+            return Ok((last, None));
+        }
+        let seal_ts = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        if seal_ts >= TX || seal_ts >= STATUS_PENDING_BIT {
+            return Err(LimboError::IntegerOverflow);
+        }
+        self.visible.store(seal_ts, Ordering::Release);
+        self.epoch_base.store(seal_ts, Ordering::Release);
+        if seal_ts > self.parallel_max_ts.load(Ordering::Relaxed) {
+            self.parallel_max_ts.store(seal_ts, Ordering::Release);
+        }
+        self.pending_seal_from.store(u64::MAX, Ordering::Release);
+        Ok((seal_ts, Some((from_ts, seal_ts))))
     }
 
     /// Acquires exclusive ownership over commit publication (draining and sealing all active
@@ -4928,7 +5282,7 @@ impl Clock {
         }
         log(ts, &txn.redo)?;
         self.mark_committed_status_raw(txn.id, txn.overflow.as_ref(), ts)?;
-        self.next_commit_ts.store(ts, Ordering::Release);
+        self.epoch_base.store(ts, Ordering::Release);
         self.visible.store(ts, Ordering::Release);
         Ok(ts)
     }
@@ -4953,7 +5307,7 @@ impl Clock {
     pub fn recovered(&self, ts: Ts) {
         let (_guard, cur) = self.lock_publish_exclusive();
         let next = cur.max(ts);
-        self.next_commit_ts.store(next, Ordering::Release);
+        self.epoch_base.store(next, Ordering::Release);
         self.visible.store(next, Ordering::Release);
     }
 
@@ -4980,6 +5334,20 @@ impl Clock {
         &self,
         txn: &mut Txn,
         keep_scratch: bool,
+        release_overflow: bool,
+    ) -> Result<Option<TxnScratch>> {
+        let recycle = if keep_scratch {
+            ScratchRecycle::Extract
+        } else {
+            ScratchRecycle::Drop
+        };
+        self.forget_with(txn, recycle, release_overflow)
+    }
+
+    fn forget_with(
+        &self,
+        txn: &mut Txn,
+        recycle: ScratchRecycle,
         release_overflow: bool,
     ) -> Result<Option<TxnScratch>> {
         if !txn.finalized {
@@ -5051,7 +5419,7 @@ impl Clock {
                 waker.wake();
             }
         }
-        let scratch = txn.finish_buffers_and_scratch(keep_scratch);
+        let scratch = txn.finish_buffers(recycle);
         Ok(scratch)
     }
 
@@ -5415,10 +5783,31 @@ pub(crate) enum RowidTryAlloc<T> {
 /// `active_users == 1`.
 const ROWID_REWINDING: u64 = 1u64 << 63;
 
+/// Cache-line-isolated per-thread shard for [`RowidAllocator`] (`no-shared-writes`).
+#[repr(align(128))]
+struct RowidShard {
+    /// Packed `ROWID_REWINDING | active_users`.
+    state: AtomicU64,
+    /// Monotonic floor of committed explicit/allocated rowids recorded on this shard.
+    committed_max: AtomicI64,
+    /// Monotonic floor of observed explicit rowids recorded on this shard before `initialized`.
+    observed_max: AtomicI64,
+}
+
+impl RowidShard {
+    fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            committed_max: AtomicI64::new(i64::MIN),
+            observed_max: AtomicI64::new(i64::MIN),
+        }
+    }
+}
+
 /// RAII guard for sharded [`ROWID_REWINDING`] bits, clearing bit 63 on every locked shard via CAS
 /// (and atomically decrementing `owner_shard` when `leave_owner` is true) even on unwind.
 struct RewindGuard<'a> {
-    shards: &'a [CachePadded<AtomicU64>],
+    shards: &'a [RowidShard],
     locked_count: usize,
     owner_shard: usize,
     leave_owner: bool,
@@ -5433,7 +5822,7 @@ impl RewindGuard<'_> {
             };
             let dec = self.leave_owner && i == self.owner_shard;
             loop {
-                let cur = slot.load(Ordering::Acquire);
+                let cur = slot.state.load(Ordering::Acquire);
                 let cleared = cur & !ROWID_REWINDING;
                 let next = if dec {
                     cleared.saturating_sub(1)
@@ -5441,6 +5830,7 @@ impl RewindGuard<'_> {
                     cleared
                 };
                 if slot
+                    .state
                     .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
@@ -5459,7 +5849,8 @@ impl Drop for RewindGuard<'_> {
 
 /// Cache-line-sharded lock-free per-tree monotonic rowid allocator (lazily seeded once from
 /// committed rows without recording an SSI tail span), eliminating both multi-writer `OP_NewRowid`
-/// retry storms and cross-core `active_users` cache-line bouncing (`AC-NS.2.1`, `no-shared-writes`).
+/// retry storms and cross-core `active_users` / `committed_max` cache-line bouncing (`AC-NS.2.1`,
+/// `no-shared-writes`).
 ///
 /// Exclusive sole-user rewind protocol:
 /// - Each transaction registers once per touched tree (`enter_user`) on its thread's cache-line
@@ -5467,25 +5858,25 @@ impl Drop for RewindGuard<'_> {
 /// - Rewind acquires `rewind_lock` and sets `ROWID_REWINDING` via CAS across EVERY shard ONLY when
 ///   `owner_shard == 1` and every other shard `== 0`, proving zero other live users exist, zero
 ///   new users can enter any shard, and zero commits can race.
-/// - Commits raise `committed_max` and `max_rowid` BEFORE decrementing `active_users` (`AcqRel`),
-///   so any subsequent sole-user `AcqRel` CAS sees every committed floor.
+/// - Commits raise their shard's `committed_max` BEFORE decrementing `active_users` (`AcqRel`),
+///   so any subsequent sole-user `AcqRel` CAS sees every committed floor across all shards.
 #[repr(align(128))]
 struct RowidAllocator {
     init_lock: Mutex<()>,
     rewind_lock: Mutex<()>,
     initialized: AtomicBool,
     has_observed: AtomicBool,
-    /// Per-thread cache-line-isolated `(ROWID_REWINDING | active_users)` shards.
-    shards: Box<[CachePadded<AtomicU64>]>,
+    /// Per-thread cache-line-isolated `(state, committed_max, observed_max)` shards.
+    shards: Box<[RowidShard]>,
     max_rowid: CachePadded<AtomicI64>,
-    /// Monotonic floor of the highest committed (or pre-existing seeded) rowid on this tree.
+    /// Seed/rewind monotonic floor of committed rowids on this tree.
     committed_max: CachePadded<AtomicI64>,
 }
 
 impl RowidAllocator {
     fn new() -> Self {
-        let shards: Box<[CachePadded<AtomicU64>]> = (0..contention_shard_count())
-            .map(|_| CachePadded(AtomicU64::new(0)))
+        let shards: Box<[RowidShard]> = (0..contention_shard_count())
+            .map(|_| RowidShard::new())
             .collect();
         Self {
             init_lock: Mutex::new(()),
@@ -5512,11 +5903,9 @@ impl RowidAllocator {
         let slot = self.shards.get(shard).ok_or_else(|| {
             LimboError::InternalError("versioned storage: missing rowid allocator shard".into())
         })?;
-        // Bounded pause iterations before OS yield (derived from 1-bit shift doubling; never busy-locks
-        // a core if the rewinder is preempted).
         let mut spins = 0u32;
         loop {
-            let s = slot.load(Ordering::Acquire);
+            let s = slot.state.load(Ordering::Acquire);
             if (s & ROWID_REWINDING) != 0 {
                 #[cfg(shuttle)]
                 shuttle::thread::yield_now();
@@ -5536,6 +5925,7 @@ impl RowidAllocator {
                 .filter(|&n| (n & ROWID_REWINDING) == 0)
                 .ok_or(LimboError::IntegerOverflow)?;
             if slot
+                .state
                 .compare_exchange_weak(s, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -5551,7 +5941,7 @@ impl RowidAllocator {
             LimboError::InternalError("versioned storage: missing rowid allocator shard".into())
         })?;
         loop {
-            let s = slot.load(Ordering::Acquire);
+            let s = slot.state.load(Ordering::Acquire);
             let active = s & !ROWID_REWINDING;
             let Some(next_active) = active.checked_sub(1) else {
                 return Err(LimboError::InternalError(
@@ -5560,6 +5950,7 @@ impl RowidAllocator {
             };
             let next = (s & ROWID_REWINDING) | next_active;
             if slot
+                .state
                 .compare_exchange_weak(s, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -5578,6 +5969,34 @@ impl RowidAllocator {
         }
     }
 
+    /// Folds `rowid` into `self.max_rowid` monotonically.
+    #[inline]
+    fn raise_global_max_rowid(&self, rowid: i64) -> bool {
+        let mut cur = self.max_rowid.load(Ordering::Acquire);
+        while rowid > cur {
+            match self.max_rowid.compare_exchange_weak(
+                cur,
+                rowid,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+
+    /// Computes the maximum committed floor across the seed floor and every shard.
+    #[inline]
+    fn folded_committed_max(&self) -> i64 {
+        let mut floor = self.committed_max.load(Ordering::Acquire);
+        for s in &self.shards {
+            floor = floor.max(s.committed_max.load(Ordering::Acquire));
+        }
+        floor
+    }
+
     /// One-time lazy initialization from committed `seed`. Must be called ONLY while the caller
     /// holds an active-user registration (`active_users >= 1`) so no concurrent exclusive rewind
     /// can race initialization.
@@ -5585,28 +6004,58 @@ impl RowidAllocator {
         if !self.initialized.load(Ordering::Acquire) {
             let _guard = self.init_lock.lock();
             if !self.initialized.load(Ordering::Acquire) {
-                if let Some(seed) = seed {
+                let mut obs_floor = i64::MIN;
+                let mut comm_floor = self.committed_max.load(Ordering::Acquire);
+                for s in &self.shards {
+                    obs_floor = obs_floor.max(s.observed_max.load(Ordering::Acquire));
+                    comm_floor = comm_floor.max(s.committed_max.load(Ordering::Acquire));
+                }
+                let mut target = if let Some(seed) = seed {
                     self.committed_max.fetch_max(seed, Ordering::AcqRel);
-                    loop {
-                        let cur = self.max_rowid.load(Ordering::Acquire);
-                        let target = if !self.has_observed.load(Ordering::Acquire) && cur == 0 {
-                            seed
-                        } else {
-                            cur.max(seed)
-                        };
-                        if target == cur {
-                            break;
-                        }
-                        if self
-                            .max_rowid
-                            .compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            break;
-                        }
+                    comm_floor = comm_floor.max(seed);
+                    if !self.has_observed.load(Ordering::Acquire) && obs_floor == i64::MIN {
+                        seed
+                    } else {
+                        seed.max(obs_floor).max(comm_floor).max(0)
+                    }
+                } else {
+                    obs_floor.max(comm_floor).max(0)
+                };
+                if !self.has_observed.load(Ordering::Acquire) && seed.is_none() {
+                    target = target.max(0);
+                }
+                loop {
+                    let cur = self.max_rowid.load(Ordering::Acquire);
+                    let next = if !self.has_observed.load(Ordering::Acquire) && cur == 0 {
+                        target
+                    } else {
+                        cur.max(target)
+                    };
+                    if next == cur {
+                        break;
+                    }
+                    if self
+                        .max_rowid
+                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
                     }
                 }
-                self.initialized.store(true, Ordering::Release);
+                // Dekker barrier: publish `initialized = true` with `SeqCst` BEFORE sweeping
+                // shards a second time so any concurrent `observe_rowid_registered` either saw
+                // `initialized == true` and updated `max_rowid` directly or had its `observed_max`
+                // store visible to this post-barrier sweep.
+                self.initialized.store(true, Ordering::SeqCst);
+                let mut post_obs = i64::MIN;
+                for s in &self.shards {
+                    post_obs = post_obs
+                        .max(s.observed_max.load(Ordering::Acquire))
+                        .max(s.committed_max.load(Ordering::Acquire));
+                }
+                if post_obs > i64::MIN {
+                    let _ = self.raise_global_max_rowid(post_obs);
+                }
             }
         }
     }
@@ -5646,38 +6095,49 @@ impl RowidAllocator {
     }
 
     /// Observes an explicitly inserted table rowid while the caller holds an active-user
-    /// registration. Returns `true` iff `max_rowid` was advanced to `rowid`.
+    /// registration on `shard`. Touches zero shared cache lines while `initialized == false`.
     #[inline]
-    fn observe_rowid_registered(&self, rowid: i64) -> bool {
-        if !self.initialized.load(Ordering::Acquire) {
-            // Prevent a subsequent negative-seed `ensure_initialized` from lowering `max_rowid`
-            // from `0` below an already-observed negative rowid.
+    fn observe_rowid_registered(&self, shard: usize, rowid: i64) -> bool {
+        if !self.has_observed.load(Ordering::Relaxed) {
             self.has_observed.store(true, Ordering::Release);
         }
-        let mut cur = self.max_rowid.load(Ordering::Acquire);
-        while rowid > cur {
-            match self.max_rowid.compare_exchange_weak(
-                cur,
-                rowid,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
+        let mut advanced_local = false;
+        if let Some(slot) = self.shards.get(shard) {
+            if rowid > slot.observed_max.load(Ordering::Relaxed) {
+                let prev = slot.observed_max.fetch_max(rowid, Ordering::SeqCst);
+                advanced_local = rowid > prev;
             }
         }
-        false
+        if self.initialized.load(Ordering::Acquire) {
+            self.raise_global_max_rowid(rowid) || advanced_local
+        } else {
+            advanced_local
+        }
     }
 
-    /// Permanently raises the committed rowid floor on commit before releasing `active_users`.
+    /// Permanently raises the committed rowid floor on `shard` before releasing `active_users`.
+    /// Touches zero shared cache lines while `initialized == false`.
     #[inline]
-    fn note_committed_rowid(&self, rowid: i64) {
-        if self.committed_max.load(Ordering::Acquire) < rowid {
+    fn note_committed_rowid_on_shard(&self, shard: usize, rowid: i64) {
+        if let Some(slot) = self.shards.get(shard) {
+            if rowid > slot.committed_max.load(Ordering::Relaxed) {
+                slot.committed_max.fetch_max(rowid, Ordering::SeqCst);
+            }
+        } else if self.committed_max.load(Ordering::Acquire) < rowid {
             self.committed_max.fetch_max(rowid, Ordering::AcqRel);
         }
-        if self.max_rowid.load(Ordering::Acquire) < rowid {
+        if self.initialized.load(Ordering::Acquire)
+            && self.max_rowid.load(Ordering::Relaxed) < rowid
+        {
             self.max_rowid.fetch_max(rowid, Ordering::AcqRel);
         }
+    }
+
+    /// Permanently raises the committed rowid floor on this thread's shard.
+    #[inline]
+    fn note_committed_rowid(&self, rowid: i64) {
+        let shard = thread_stripe_index(self.shards.len());
+        self.note_committed_rowid_on_shard(shard, rowid);
     }
 
     /// Attempts to lock every shard exclusively iff total `active_users == 1` (owned by
@@ -5691,7 +6151,7 @@ impl RowidAllocator {
         if self
             .shards
             .get(owner_shard)
-            .is_none_or(|s| s.load(Ordering::Acquire) != 1)
+            .is_none_or(|s| s.state.load(Ordering::Acquire) != 1)
         {
             return None;
         }
@@ -5704,6 +6164,7 @@ impl RowidAllocator {
         for (i, slot) in self.shards.iter().enumerate() {
             let expected = if i == owner_shard { 1u64 } else { 0u64 };
             if slot
+                .state
                 .compare_exchange(
                     expected,
                     expected | ROWID_REWINDING,
@@ -5742,7 +6203,7 @@ impl RowidAllocator {
             drop(_rewind_lock);
             return self.leave_user(shard);
         };
-        let committed = self.committed_max.load(Ordering::Acquire);
+        let committed = self.folded_committed_max();
         match baseline {
             RowidBaseline::Initialized(init_max) => {
                 let target = init_max.max(committed);
@@ -5750,12 +6211,18 @@ impl RowidAllocator {
                 if target < cur {
                     self.max_rowid.store(target, Ordering::Release);
                 }
+                for s in &self.shards {
+                    s.observed_max.store(i64::MIN, Ordering::Release);
+                }
             }
             RowidBaseline::Uninitialized => {
                 let target = if committed != i64::MIN { committed } else { 0 };
                 let cur = self.max_rowid.load(Ordering::Acquire);
                 if target < cur {
                     self.max_rowid.store(target, Ordering::Release);
+                }
+                for s in &self.shards {
+                    s.observed_max.store(i64::MIN, Ordering::Release);
                 }
                 if committed == i64::MIN && !self.initialized.load(Ordering::Acquire) {
                     self.has_observed.store(false, Ordering::Release);
@@ -5780,7 +6247,7 @@ impl RowidAllocator {
         let Some(_guard) = self.try_acquire_exclusive_rewind(shard, false) else {
             return false;
         };
-        let committed = self.committed_max.load(Ordering::Acquire);
+        let committed = self.folded_committed_max();
         let target = match (baseline, saved_max_touched) {
             (RowidBaseline::Initialized(init_max), Some(saved)) => {
                 init_max.max(saved).max(committed)
@@ -5804,6 +6271,14 @@ impl RowidAllocator {
         let cur = self.max_rowid.load(Ordering::Acquire);
         if target < cur {
             self.max_rowid.store(target, Ordering::Release);
+        }
+        for s in &self.shards {
+            s.observed_max.store(i64::MIN, Ordering::Release);
+        }
+        if let Some(saved) = saved_max_touched {
+            if let Some(slot) = self.shards.get(shard) {
+                slot.observed_max.store(saved, Ordering::Release);
+            }
         }
         if matches!(baseline, RowidBaseline::Uninitialized)
             && committed == i64::MIN
@@ -5937,13 +6412,18 @@ impl VTree {
     }
 
     #[inline]
-    fn rowid_observe_registered(&self, rowid: i64) -> bool {
-        self.rowid_alloc.observe_rowid_registered(rowid)
+    fn rowid_observe_registered(&self, shard: usize, rowid: i64) -> bool {
+        self.rowid_alloc.observe_rowid_registered(shard, rowid)
     }
 
     #[inline]
     fn note_committed_rowid(&self, rowid: i64) {
         self.rowid_alloc.note_committed_rowid(rowid);
+    }
+
+    #[inline]
+    fn note_committed_rowid_on_shard(&self, shard: usize, rowid: i64) {
+        self.rowid_alloc.note_committed_rowid_on_shard(shard, rowid);
     }
 
     #[inline]
@@ -7098,15 +7578,12 @@ impl VTree {
                     let need = head_bytes.saturating_sub(pruned_bytes);
                     let cb = clock.budget.credit_budget();
                     if let Some(lease) = txn.credit_lease.as_mut() {
-                        if lease.available() >= need {
-                            lease.reserve("a row's version", need)?;
-                        } else {
-                            cb.take("a row's version", need)?;
-                        }
+                        lease.reserve("a row's version", need)?;
                     } else {
                         cb.take("a row's version", need)?;
                     }
                 }
+                txn.head_bytes_charged = txn.head_bytes_charged.saturating_add(head_bytes);
                 let noted_key = match txn.prepare_changed_push(key) {
                     Ok(k) => k,
                     Err(e) => {
@@ -7623,12 +8100,13 @@ impl VTree {
                 })
             }
             Op::Remove { key, .. } => self.tree.modify(pool, d, key, |_| Ok((Change::Remove, ()))),
-            Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } | Op::Header(_) => {
-                Err(LimboError::InternalError(
-                    "versioned storage: a tree DDL or header record replayed as a row change"
-                        .into(),
-                ))
-            }
+            Op::Made { .. }
+            | Op::Dropped { .. }
+            | Op::Ordered { .. }
+            | Op::Header(_)
+            | Op::EpochSeal { .. } => Err(LimboError::InternalError(
+                "versioned storage: a tree DDL or header record replayed as a row change".into(),
+            )),
         }
     }
 
@@ -8615,7 +9093,7 @@ impl Versioned {
             }
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
             if let Some(seen) = after {
-                let bumped = vt.rowid_observe_registered(seen);
+                let bumped = vt.rowid_observe_registered(track.shard, seen);
                 track.record(seen, bumped);
             }
             let allocated = vt.rowid_allocate_cas();
@@ -8638,7 +9116,7 @@ impl Versioned {
         self.with_tree(tree_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, Some(seed))?;
             if let Some(seen) = after {
-                let bumped = vt.rowid_observe_registered(seen);
+                let bumped = vt.rowid_observe_registered(track.shard, seen);
                 track.record(seen, bumped);
             }
             let allocated = vt.rowid_allocate_cas();
@@ -8714,7 +9192,7 @@ impl Versioned {
         rowid: i64,
     ) -> Result<()> {
         let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
-        let bumped = vt.rowid_observe_registered(rowid);
+        let bumped = vt.rowid_observe_registered(track.shard, rowid);
         track.record(rowid, bumped);
         Ok(())
     }
@@ -8917,14 +9395,19 @@ impl Versioned {
     /// `txn` back.
     pub fn commit_logged<P>(
         &self,
-        txn: Txn,
+        mut txn: Txn,
         d: &mut Descender,
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
         log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
     ) -> Result<Ts> {
-        self.commit_logged_inner(txn, d, false, false, prepare, |prepared| {
-            CommitLogTarget::Custom { prepared, log }
-        })
+        self.commit_logged_inner(
+            &mut txn,
+            d,
+            ScratchRecycle::Drop,
+            false,
+            prepare,
+            |prepared| CommitLogTarget::Custom { prepared, log },
+        )
         .map(|(ts, _, _)| ts)
     }
 
@@ -8932,12 +9415,32 @@ impl Versioned {
     /// commit success) for connection-level reuse across transactions.
     pub fn commit_logged_returning_scratch<P>(
         &self,
-        txn: Txn,
+        mut txn: Txn,
         d: &mut Descender,
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
         log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
     ) -> Result<(Ts, Option<TxnScratch>)> {
-        self.commit_logged_inner(txn, d, true, false, prepare, |prepared| {
+        self.commit_logged_inner(
+            &mut txn,
+            d,
+            ScratchRecycle::Extract,
+            false,
+            prepare,
+            |prepared| CommitLogTarget::Custom { prepared, log },
+        )
+        .map(|(ts, _, scratch)| (ts, scratch))
+    }
+
+    /// In-place [`Versioned::commit_logged`] operating directly on `&mut Txn` per `recycle`.
+    pub(crate) fn commit_logged_in_place<P>(
+        &self,
+        txn: &mut Txn,
+        d: &mut Descender,
+        recycle: ScratchRecycle,
+        prepare: impl FnOnce(&RedoBuf) -> Result<P>,
+        log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
+    ) -> Result<(Ts, Option<TxnScratch>)> {
+        self.commit_logged_inner(txn, d, recycle, false, prepare, |prepared| {
             CommitLogTarget::Custom { prepared, log }
         })
         .map(|(ts, _, scratch)| (ts, scratch))
@@ -8947,11 +9450,11 @@ impl Versioned {
     /// same validation, catalog check, `kept`, status publish, redo append, stamping, and `forget`
     /// pipeline, sequencing non-conflicting commits via the epoch-packed parallel path and
     /// read-validating commits via the built-in flat combiner (`AC-NS.2.1`).
-    pub(crate) fn commit_logged_fast_returning_scratch(
+    pub(crate) fn commit_logged_fast_in_place(
         &self,
-        txn: Txn,
+        txn: &mut Txn,
         d: &mut Descender,
-        keep_scratch: bool,
+        recycle: ScratchRecycle,
         defer_visible: bool,
         redo: &Arc<Redo>,
         fixed_lane: Option<LaneId>,
@@ -8960,7 +9463,7 @@ impl Versioned {
         let (ts, lane, scratch) = self.commit_logged_inner(
             txn,
             d,
-            keep_scratch,
+            recycle,
             defer_visible,
             prepare,
             move |(frame, payload)| {
@@ -9388,7 +9891,7 @@ impl Versioned {
                     if let Some(redo) = cached_redo.map(Arc::as_ref).or(fallback_redo.as_deref()) {
                         redo.note_published(batch_ts);
                     }
-                    self.clock.next_commit_ts.store(batch_ts, Ordering::Release);
+                    self.clock.epoch_base.store(batch_ts, Ordering::Release);
                     self.clock.visible.store(batch_ts, Ordering::Release);
                 }
                 batch_freed
@@ -9536,9 +10039,9 @@ impl Versioned {
 
     fn commit_logged_inner<'a, P, F, M>(
         &self,
-        mut txn: Txn,
+        txn: &mut Txn,
         d: &mut Descender,
-        keep_scratch: bool,
+        recycle: ScratchRecycle,
         defer_visible: bool,
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
         make_target: impl FnOnce(P) -> CommitLogTarget<'a, M, F>,
@@ -9547,18 +10050,18 @@ impl Versioned {
         F: FnOnce(Ts, &RedoBuf, M) -> Result<()>,
     {
         txn.check_budget(&self.clock.budget)?;
-        if let Err(e) = self.flush_buffered_arena(&mut txn, d) {
-            self.abort(txn, d)?;
+        if let Err(e) = self.flush_buffered_arena(txn, d) {
+            self.abort_in_place(txn, d, ScratchRecycle::Drop)?;
             return Err(e);
         }
-        if let Err(e) = self.put_back_unwritten(&mut txn, d) {
-            self.abort(txn, d)?;
+        if let Err(e) = self.put_back_unwritten(txn, d) {
+            self.abort_in_place(txn, d, ScratchRecycle::Drop)?;
             return Err(e);
         }
         let prepared = match prepare(&txn.redo) {
             Ok(p) => p,
             Err(e) => {
-                self.abort(txn, d)?;
+                self.abort_in_place(txn, d, ScratchRecycle::Drop)?;
                 return Err(e);
             }
         };
@@ -9566,10 +10069,10 @@ impl Versioned {
             && self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen
         {
             drop(prepared);
-            self.abort(txn, d)?;
+            self.abort_in_place(txn, d, ScratchRecycle::Drop)?;
             return Err(LimboError::SchemaConflict);
         }
-        let eff_validation = self.validation_of(&txn);
+        let eff_validation = self.validation_of(txn);
         let mut reads = std::mem::take(&mut txn.reads);
         // The reads' charge moves to the kept commit, or is released on abort / FWW pruning.
         let mut read_bytes = std::mem::take(&mut txn.read_bytes);
@@ -9619,7 +10122,7 @@ impl Versioned {
 
         let target = make_target(prepared);
         let has_changes = !txn.changed.is_empty();
-        let changes_catalog = self.changes_catalog(&txn);
+        let changes_catalog = self.changes_catalog(txn);
 
         // Parallel Lock-Free Epoch Commit Sequencer (`AC-NS.2.1`, `T-T1.3.1`, `no-shared-writes`):
         // A redo-only non-catalog write whose read set is empty (after FWW subsumption) has zero
@@ -9645,136 +10148,83 @@ impl Versioned {
                 payload,
             }) = remaining_target.take()
             {
-                let safe_ts_limit = STATUS_PENDING_BIT.min(TX).saturating_sub(
-                    u64::try_from(COMBINER_SLOTS)
-                        .unwrap_or(64)
-                        .saturating_mul(2),
-                );
-                if let Some(slot_idx) = self.combiner.try_claim_slot() {
-                    let pub_shared = self.clock.publish_gate.read();
-                    if self.clock.next_commit_ts.load(Ordering::Acquire) >= safe_ts_limit {
+                let pub_shared = self.clock.publish_gate.read();
+                let pre_check: Result<()> = (|| {
+                    if self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen {
+                        return Err(LimboError::SchemaConflict);
+                    }
+                    redo.usable()?;
+                    for tr in &txn.rowid_trees {
+                        self.with_tree_or_dropped_unpinned(tr.tree_id, |_| {})?;
+                    }
+                    Ok(())
+                })();
+                match pre_check {
+                    Err(e) => {
                         drop(pub_shared);
-                        if let Some(slot) = self.combiner.slots.get(slot_idx) {
-                            slot.busy.store(false, Ordering::Release);
+                        parallel_done = Some((Err(e), None));
+                    }
+                    Ok(()) => match self.clock.allocate_parallel_ts() {
+                        Err(e) => {
+                            drop(pub_shared);
+                            parallel_done = Some((Err(e), None));
                         }
-                        remaining_target = Some(CommitLogTarget::RedoFast {
-                            redo,
-                            fixed_lane,
-                            frame,
-                            payload,
-                        });
-                    } else {
-                        let pre_check: Result<()> = (|| {
-                            if self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen {
-                                return Err(LimboError::SchemaConflict);
-                            }
-                            redo.usable()?;
-                            for tr in &txn.rowid_trees {
-                                self.with_tree_or_dropped_unpinned(tr.tree_id, |_| {})?;
-                            }
-                            Ok(())
-                        })();
-                        match pre_check {
+                        Ok(ts) => match self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
                             Err(e) => {
                                 drop(pub_shared);
-                                if let Some(slot) = self.combiner.slots.get(slot_idx) {
-                                    slot.busy.store(false, Ordering::Release);
-                                }
                                 parallel_done = Some((Err(e), None));
                             }
                             Ok(()) => {
-                                let ts = self
-                                    .clock
-                                    .next_commit_ts
-                                    .fetch_add(1, Ordering::AcqRel)
-                                    .saturating_add(1);
-                                match self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
-                                    Err(e) => {
-                                        drop(pub_shared);
-                                        if let Some(slot) = self.combiner.slots.get(slot_idx) {
-                                            slot.busy.store(false, Ordering::Release);
-                                        }
-                                        parallel_done = Some((Err(e), None));
-                                    }
-                                    Ok(()) => {
-                                        let _ = redo.begin_in_flight(Some(slot_idx), ts);
-                                        let turn = redo.current_turn();
-                                        if !self.clock.epoch_dirty.load(Ordering::Relaxed) {
-                                            self.clock.epoch_dirty.store(true, Ordering::Release);
-                                        }
-                                        if !self.clock.any_parallel.load(Ordering::Relaxed) {
-                                            self.clock.any_parallel.store(true, Ordering::Release);
-                                        }
-                                        let lane =
-                                            fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                                        for tr in &txn.rowid_trees {
-                                            if let Some(max_touched) = tr.max_touched {
-                                                let _ = self.with_tree_or_dropped_unpinned(
-                                                    tr.tree_id,
-                                                    |t| {
-                                                        t.note_committed_rowid(max_touched);
-                                                    },
-                                                );
-                                            }
-                                        }
-                                        drop(pub_shared);
-
-                                        struct ParInFlightGuard<'r> {
-                                            redo: &'r Redo,
-                                            slot_idx: usize,
-                                            ts: Ts,
-                                        }
-                                        impl Drop for ParInFlightGuard<'_> {
-                                            fn drop(&mut self) {
-                                                self.redo
-                                                    .end_in_flight(Some(self.slot_idx), self.ts);
-                                            }
-                                        }
-                                        let slice: &[u8] = match &payload {
-                                            FastRedoPayload::Raw => txn.redo.as_bytes(),
-                                            FastRedoPayload::CompressedInline(buf) => {
-                                                buf.as_slice()
-                                            }
-                                        };
-                                        let append_res = {
-                                            let _inflight = ParInFlightGuard { redo, slot_idx, ts };
-                                            redo.ready_framed(lane, ts, &frame, slice).and_then(
-                                                |ready| redo.push_framed_parallel(ready, turn),
-                                            )
-                                        };
-                                        if let Some(slot) = self.combiner.slots.get(slot_idx) {
-                                            slot.busy.store(false, Ordering::Release);
-                                        }
-                                        match append_res {
-                                            Ok(()) => {
-                                                if !defer_visible
-                                                    && self.clock.visible.load(Ordering::Acquire)
-                                                        < ts
-                                                {
-                                                    let _ = self.clock.seal_if_dirty();
-                                                }
-                                                parallel_done = Some((Ok(ts), Some(lane)));
-                                            }
-                                            Err(e) => {
-                                                redo.poison();
-                                                txn.finalized = true;
-                                                let _ =
-                                                    self.leave_rowid_trees(&mut txn.rowid_trees);
-                                                return Err(e);
-                                            }
+                                let turn = redo.current_turn();
+                                if !self.clock.epoch_dirty.load(Ordering::Relaxed) {
+                                    self.clock.epoch_dirty.store(true, Ordering::Release);
+                                }
+                                if !self.clock.any_parallel.load(Ordering::Relaxed) {
+                                    self.clock.any_parallel.store(true, Ordering::Release);
+                                }
+                                let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                                let slice: &[u8] = match &payload {
+                                    FastRedoPayload::Raw => txn.redo.as_bytes(),
+                                    FastRedoPayload::CompressedInline(buf) => buf.as_slice(),
+                                };
+                                let append_res = redo
+                                    .ready_framed(lane, ts, &frame, slice)
+                                    .and_then(|ready| redo.push_framed_parallel(ready, turn));
+                                if append_res.is_ok() {
+                                    for tr in &txn.rowid_trees {
+                                        if let Some(max_touched) = tr.max_touched {
+                                            let _ = self.with_tree_or_dropped_unpinned(
+                                                tr.tree_id,
+                                                |t| {
+                                                    t.note_committed_rowid_on_shard(
+                                                        tr.shard,
+                                                        max_touched,
+                                                    );
+                                                },
+                                            );
                                         }
                                     }
                                 }
+                                drop(pub_shared);
+                                match append_res {
+                                    Ok(()) => {
+                                        if !defer_visible
+                                            && self.clock.visible.load(Ordering::Acquire) < ts
+                                        {
+                                            let _ = self.clock.seal_if_dirty();
+                                        }
+                                        parallel_done = Some((Ok(ts), Some(lane)));
+                                    }
+                                    Err(e) => {
+                                        redo.poison();
+                                        txn.finalized = true;
+                                        let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
+                                        return Err(e);
+                                    }
+                                }
                             }
-                        }
-                    }
-                } else {
-                    remaining_target = Some(CommitLogTarget::RedoFast {
-                        redo,
-                        fixed_lane,
-                        frame,
-                        payload,
-                    });
+                        },
+                    },
                 }
             }
         }
@@ -9783,7 +10233,7 @@ impl Versioned {
             done
         } else {
             let Some(target) = remaining_target else {
-                self.abort(txn, d)?;
+                self.abort_in_place(txn, d, ScratchRecycle::Drop)?;
                 return Err(LimboError::InternalError(
                     "versioned storage: missing commit log target".into(),
                 ));
@@ -9796,7 +10246,7 @@ impl Versioned {
                 reads.prepare_sorted(self);
             }
             let needs_sorted_writes = has_changes
-                && (self.keeps_reads(&txn)
+                && (self.keeps_reads(txn)
                     || matches!(self.validation, Validation::Precision | Validation::Ssi)
                     || matches!(eff_validation, Validation::Ssi));
             let mut prepared_writes = if needs_sorted_writes {
@@ -9809,7 +10259,7 @@ impl Versioned {
                         if read_bytes > 0 {
                             txn.release_credit(read_bytes);
                         }
-                        self.abort(txn, d)?;
+                        self.abort_in_place(txn, d, ScratchRecycle::Drop)?;
                         return Err(LimboError::OutOfMemory);
                     }
                     for (tree, key) in &txn.changed {
@@ -10101,7 +10551,7 @@ impl Versioned {
                             if !committed_rowids.is_empty() {
                                 self.apply_committed_rowids(&committed_rowids);
                             }
-                            self.clock.next_commit_ts.store(batch_ts, Ordering::Release);
+                            self.clock.epoch_base.store(batch_ts, Ordering::Release);
                             self.clock.visible.store(batch_ts, Ordering::Release);
                         }
                         (res, batch_freed)
@@ -10165,7 +10615,7 @@ impl Versioned {
                                     txn_write_mask,
                                 },
                                 &mut ctx,
-                                Some(&txn),
+                                Some(txn),
                                 |ts| log(ts, &txn.redo, prepared),
                             )
                         };
@@ -10173,7 +10623,7 @@ impl Versioned {
                             if !committed_rowids.is_empty() {
                                 self.apply_committed_rowids(&committed_rowids);
                             }
-                            self.clock.next_commit_ts.store(batch_ts, Ordering::Release);
+                            self.clock.epoch_base.store(batch_ts, Ordering::Release);
                             self.clock.visible.store(batch_ts, Ordering::Release);
                         }
                         (res, batch_freed)
@@ -10288,7 +10738,7 @@ impl Versioned {
                 }
             }
             Err(e) => {
-                self.abort(txn, d)?;
+                self.abort_in_place(txn, d, ScratchRecycle::Drop)?;
                 return Err(e);
             }
         };
@@ -10296,11 +10746,11 @@ impl Versioned {
         // on resolving.
         let stamped_all = stamping.is_ok();
         let released = if stamped_all {
-            self.clock.stamped(&txn)
+            self.clock.stamped(txn)
         } else {
             Ok(())
         };
-        let forgotten = self.clock.forget(&mut txn, keep_scratch, stamped_all);
+        let forgotten = self.clock.forget_with(txn, recycle, stamped_all);
         rowid_released?;
         stamping?;
         released?;
@@ -10324,7 +10774,8 @@ impl Versioned {
                     OpRef::Made { .. }
                     | OpRef::Dropped { .. }
                     | OpRef::Ordered { .. }
-                    | OpRef::Header(_) => {}
+                    | OpRef::Header(_)
+                    | OpRef::EpochSeal { .. } => {}
                 }
             }
             let mut back = FxHashSet::default();
@@ -11157,19 +11608,33 @@ impl Versioned {
         d: &mut Descender,
         keep_scratch: bool,
     ) -> Result<Option<TxnScratch>> {
+        let recycle = if keep_scratch {
+            ScratchRecycle::Extract
+        } else {
+            ScratchRecycle::Drop
+        };
+        self.abort_in_place(&mut txn, d, recycle)
+    }
+
+    pub(crate) fn abort_in_place(
+        &self,
+        txn: &mut Txn,
+        d: &mut Descender,
+        recycle: ScratchRecycle,
+    ) -> Result<Option<TxnScratch>> {
         txn.check_budget(&self.clock.budget)?;
         for (tree, key) in txn.changed.iter().rev() {
             // Unpinned slot lookup keeps abort immune to `op_workers` exhaustion; a tree already
             // dropped and reclaimed has no heads left to restore.
-            if let Some(restored) = self.with_tree_slot_unpinned(*tree, |t| {
-                t.restore(&self.pool, d, &self.clock, &txn, key)
-            }) {
+            if let Some(restored) = self
+                .with_tree_slot_unpinned(*tree, |t| t.restore(&self.pool, d, &self.clock, txn, key))
+            {
                 restored?;
             }
         }
-        self.clock.set_aborted(&mut txn)?;
+        self.clock.set_aborted(txn)?;
         let rowid_rewound = self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees);
-        let scratch = self.clock.forget(&mut txn, keep_scratch, true)?;
+        let scratch = self.clock.forget_with(txn, recycle, true)?;
         rowid_rewound?;
         Ok(scratch)
     }
@@ -11275,7 +11740,8 @@ impl Versioned {
                     OpRef::Made { .. }
                     | OpRef::Dropped { .. }
                     | OpRef::Ordered { .. }
-                    | OpRef::Header(_) => continue,
+                    | OpRef::Header(_)
+                    | OpRef::EpochSeal { .. } => continue,
                 }
             }
             if kept_count != sp.ops_count {
@@ -11295,7 +11761,8 @@ impl Versioned {
                     OpRef::Made { .. }
                     | OpRef::Dropped { .. }
                     | OpRef::Ordered { .. }
-                    | OpRef::Header(_) => continue,
+                    | OpRef::Header(_)
+                    | OpRef::EpochSeal { .. } => continue,
                 };
                 if fresh_rows.contains(&row) || !seen.insert(row) {
                     continue;
@@ -15299,7 +15766,7 @@ mod tests {
             matches!(err, LimboError::InternalError(_)),
             "expected typed InternalError on active_users underflow, got {err:?}"
         );
-        assert_eq!(alloc.shards[0].load(Ordering::Acquire), 0);
+        assert_eq!(alloc.shards[0].state.load(Ordering::Acquire), 0);
         // Invalid out-of-range shard index also returns typed error.
         let oob = alloc.leave_user(alloc.shards.len()).unwrap_err();
         assert!(matches!(oob, LimboError::InternalError(_)));
@@ -15315,8 +15782,8 @@ mod tests {
             "expected sharded RowidAllocator with >= 2 shards"
         );
         // Register owner on shard 0 and a concurrent user on distinct shard 1.
-        alloc.shards[0].store(1, Ordering::Release);
-        alloc.shards[1].store(1, Ordering::Release);
+        alloc.shards[0].state.store(1, Ordering::Release);
+        alloc.shards[1].state.store(1, Ordering::Release);
         alloc.ensure_initialized(Some(10));
         let baseline = alloc.capture_baseline();
         assert_eq!(alloc.allocate_cas(), Some((11, Some(10))));
@@ -15335,8 +15802,8 @@ mod tests {
             .try_exclusive_rewind_and_leave(0, baseline, true)
             .unwrap();
         assert_eq!(alloc.max_rowid.load(Ordering::Acquire), 10);
-        assert_eq!(alloc.shards[0].load(Ordering::Acquire), 0);
-        assert_eq!(alloc.shards[1].load(Ordering::Acquire), 0);
+        assert_eq!(alloc.shards[0].state.load(Ordering::Acquire), 0);
+        assert_eq!(alloc.shards[1].state.load(Ordering::Acquire), 0);
     }
 
     /// Wave-3 P4 (`AC-NS.2.1`): dropping an unfinalized `Txn` marks its transaction status aborted
@@ -15386,7 +15853,7 @@ mod tests {
             .rowid_alloc
             .shards
             .iter()
-            .map(|s| s.load(Ordering::Acquire))
+            .map(|s| s.state.load(Ordering::Acquire))
             .sum();
         assert_eq!(
             total_active, 0,

@@ -45,6 +45,7 @@ use super::seqlock_pool::{
     FrameId, FrameSlab, OptimisticFrame, PageId, ReadRefused, ReadSnapshot, WriteLatch,
 };
 use super::sieve_page::{EvictDecision, EvictStats, EvictionPolicy, EvictionRing, FrameMetaView};
+use super::version::{thread_stripe_index, CachePadded};
 use crate::error::LimboError;
 use crate::storage::machine_profile::MachineProfile;
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -308,6 +309,36 @@ impl Fit {
     }
 }
 
+/// Cache-line-isolated eviction shard holding a disjoint stripe of frames (`global = (local << shift) | shard`).
+#[repr(align(128))]
+struct EvictionShard {
+    ring: Mutex<EvictionRing>,
+    locks: AtomicU64,
+}
+
+impl EvictionShard {
+    fn new(policy: EvictionPolicy) -> Self {
+        Self {
+            ring: Mutex::new(EvictionRing::new_growable(policy)),
+            locks: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Largest power-of-two shard count `<= max_shards` keeping at least one hardware slab segment of
+/// frames per shard (`no-shared-writes`, `no-picked-constants`).
+fn eviction_shard_count(frames: usize, slab_align: usize, max_shards: usize) -> usize {
+    let min_frames_per_shard = slab_align.checked_div(PAGE_SIZE).unwrap_or(1).max(1);
+    let raw = frames
+        .checked_div(min_frames_per_shard)
+        .unwrap_or(1)
+        .clamp(1, max_shards.max(1));
+    let shift = usize::BITS
+        .saturating_sub(1)
+        .saturating_sub(raw.leading_zeros());
+    1usize.checked_shl(shift).unwrap_or(1)
+}
+
 /// The frames, the slots, and the next page number to hand out.
 pub struct Pool {
     /// Run `k` holds frames `2^k - 1` to `2^(k+1) - 2` (cut at the capacity), made when its first
@@ -318,25 +349,25 @@ pub struct Pool {
     /// [`MachineProfile::slab_align_bytes`], replacing per-page `Box<[u8]>` allocations and
     /// enabling lock-free seqlock reads.
     slab: FrameSlab,
-    /// Zero-lock `SIEVE` / `S3-FIFO` eviction ring over resident frames (locked only on cold
-    /// miss/evict/reclaim/policy-switch, never on read or write hits).
-    eviction: Mutex<EvictionRing>,
-    /// Lock-free mirror of `eviction.policy()` (`0 = Sieve`, `1 = S3Fifo`).
+    /// Cache-line-sharded `SIEVE` / `S3-FIFO` eviction rings over resident frames (locked only on
+    /// cold miss/evict/reclaim/policy-switch, never on read or write hits; `no-shared-writes`).
+    eviction_shards: Box<[EvictionShard]>,
+    eviction_shift: u32,
+    eviction_mask: usize,
+    /// Lock-free mirror of eviction policy (`0 = Sieve`, `1 = S3Fifo`).
     policy_bits: AtomicU8,
-    /// Total cold-path `eviction` mutex acquisitions (hot hits acquire zero eviction locks).
-    eviction_locks: AtomicU64,
     /// The frames the pool may make at most: the room's count, or its slots' width for a shared
     /// room, whose source decides at each run.
     capacity: usize,
     /// The source each run's bytes are taken from (a shared room); None: within `capacity`.
     source: Option<Arc<dyn Source>>,
     /// Frames in runs made: runs are made in order, so frames `0..made`.
-    made: AtomicUsize,
+    made: CachePadded<AtomicUsize>,
     /// Frames holding a page buffer now.
-    buffers: AtomicU64,
+    buffers: CachePadded<AtomicU64>,
     /// The bytes taken from `source` and not given back yet: given back as page buffers are let
     /// go, and the rest when the pool drops.
-    taken: AtomicU64,
+    taken: CachePadded<AtomicU64>,
     /// Bitmask of run indices `k` currently being reserved/allocated outside `growing`, paired
     /// with `run_ready` so concurrent misses for the same unmade run wait once instead of each
     /// reserving the run from `source`. Never held across `Source::take`, `Source::give`, or
@@ -347,7 +378,7 @@ pub struct Pool {
     /// Where evicted pages go and pages not resident come from; None: every page stays resident.
     disk: Option<Arc<dyn Disk>>,
     /// Pages handed out: page numbers `1..=allocated`.
-    allocated: AtomicU64,
+    allocated: CachePadded<AtomicU64>,
     /// The epoch writes fall in now: moved on only by a checkpoint's pause, when no page is
     /// written.
     epoch: AtomicU64,
@@ -359,14 +390,14 @@ pub struct Pool {
     /// [`Pool::settle`].
     settled: AtomicU64,
     /// The newest epoch in which any page was allocated or written (0: none since open).
-    dirty_epoch: AtomicU64,
+    dirty_epoch: CachePadded<AtomicU64>,
     /// The pages' bytes at the pause of the checkpoint copying now, kept by the first write after
     /// it: at most one copy a page written in the epoch, taken by [`Pool::copy_owed`].
     kept: Mutex<HashMap<u64, Box<[u8]>>>,
     /// A read-in of page `n` holds stripe `n % len`: two of one page load it once.
     loading: Box<[Mutex<()>]>,
     /// Frames never used yet.
-    unused: AtomicUsize,
+    unused: CachePadded<AtomicUsize>,
     /// Frames used that hold no page buffer: let go by [`Pool::reclaim`], or never used and
     /// refused a page ([`Pool::hand_back`]). A miss takes one before a never-used frame, so a pool
     /// that let pages go grows no further than it held. Each frame is listed at most once (only
@@ -393,13 +424,13 @@ pub struct Pool {
     reusable_skip: AtomicUsize,
     /// True once any slab frame has been detached/recycled via `finish_detach`; while false, fresh
     /// `take_unused` frames come straight from OS-zeroed mmap memory and skip 4 KiB `fill_zero`.
-    slab_recycled: AtomicBool,
+    slab_recycled: CachePadded<AtomicBool>,
     hand: AtomicUsize,
     /// The highest version any evicted frame reached: a page read in starts past it, so no copy a
     /// reader kept from an earlier stay of the page matches its frame's version.
-    evicted_version: AtomicU64,
+    evicted_version: CachePadded<AtomicU64>,
     misses: AtomicU64,
-    evictions: AtomicU64,
+    evictions: CachePadded<AtomicU64>,
     spilled: AtomicU64,
     reads: AtomicU64,
     ahead: AtomicU64,
@@ -735,20 +766,32 @@ fn decode_policy(raw: u8) -> EvictionPolicy {
 struct PoolFrameView<'a> {
     pool: &'a Pool,
     frame_count: usize,
+    shard_idx: usize,
+    shard_shift: u32,
     claimed: Option<Latched<'a>>,
 }
 
 impl<'a> PoolFrameView<'a> {
-    fn new(pool: &'a Pool, frame_count: usize) -> Self {
+    fn new(pool: &'a Pool, frame_count: usize, shard_idx: usize) -> Self {
         Self {
             pool,
             frame_count,
+            shard_idx,
+            shard_shift: pool.eviction_shift,
             claimed: None,
         }
     }
 
+    #[inline]
+    fn global_idx(&self, local: u32) -> Option<usize> {
+        usize::try_from(local)
+            .ok()?
+            .checked_shl(self.shard_shift)?
+            .checked_add(self.shard_idx)
+    }
+
     fn frame(&self, frame: u32) -> Option<&'a Frame> {
-        let i = usize::try_from(frame).ok()?;
+        let i = self.global_idx(frame)?;
         self.pool.frame_loaded(i)
     }
 
@@ -787,7 +830,7 @@ impl FrameMetaView for PoolFrameView<'_> {
 
     fn is_pinned(&mut self, frame: u32) -> Result<bool> {
         self.claimed = None;
-        let Ok(i) = usize::try_from(frame) else {
+        let Some(i) = self.global_idx(frame) else {
             return Ok(true);
         };
         let Some(fr) = self.pool.frame_loaded(i) else {
@@ -831,7 +874,7 @@ impl FrameMetaView for PoolFrameView<'_> {
     }
 
     fn try_claim(&mut self, frame: u32) -> Result<bool> {
-        let Ok(i) = usize::try_from(frame) else {
+        let Some(i) = self.global_idx(frame) else {
             return Ok(false);
         };
         if self.claimed.as_ref().is_some_and(|(idx, _)| *idx == i) {
@@ -951,39 +994,46 @@ impl Pool {
         let stripes = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
             .next_power_of_two();
+        let shard_count = eviction_shard_count(frames, effective_align, stripes);
+        let eviction_shards: Box<[EvictionShard]> = (0..shard_count)
+            .map(|_| EvictionShard::new(EvictionPolicy::Sieve))
+            .collect();
+        let eviction_shift = shard_count.trailing_zeros();
+        let eviction_mask = shard_count.saturating_sub(1);
         Self {
             runs,
             slab: FrameSlab::new(effective_align, slab_cap),
-            eviction: Mutex::new(EvictionRing::new_growable(EvictionPolicy::Sieve)),
+            eviction_shards,
+            eviction_shift,
+            eviction_mask,
             policy_bits: AtomicU8::new(encode_policy(EvictionPolicy::Sieve)),
-            eviction_locks: AtomicU64::new(0),
             capacity: frames,
             source,
-            made: AtomicUsize::new(0),
-            buffers: AtomicU64::new(0),
-            taken: AtomicU64::new(0),
+            made: CachePadded(AtomicUsize::new(0)),
+            buffers: CachePadded(AtomicU64::new(0)),
+            taken: CachePadded(AtomicU64::new(0)),
             growing: parking_lot::Mutex::new(0),
             run_ready: parking_lot::Condvar::new(),
             slots: Slots::new(),
             disk,
-            allocated: AtomicU64::new(0),
+            allocated: CachePadded(AtomicU64::new(0)),
             epoch: AtomicU64::new(1),
             copying: AtomicU64::new(0),
             settled: AtomicU64::new(1),
-            dirty_epoch: AtomicU64::new(0),
+            dirty_epoch: CachePadded(AtomicU64::new(0)),
             kept: Mutex::new(HashMap::new()),
             loading: (0..stripes).map(|_| Mutex::new(())).collect(),
-            unused: AtomicUsize::new(0),
+            unused: CachePadded(AtomicUsize::new(0)),
             empty: Mutex::new(Vec::new()),
             cleaned: AtomicU64::new(0),
             swept: AtomicU64::new(0),
             reusable_sweeping: AtomicBool::new(false),
             reusable_skip: AtomicUsize::new(0),
-            slab_recycled: AtomicBool::new(false),
+            slab_recycled: CachePadded(AtomicBool::new(false)),
             hand: AtomicUsize::new(0),
-            evicted_version: AtomicU64::new(0),
+            evicted_version: CachePadded(AtomicU64::new(0)),
             misses: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
+            evictions: CachePadded(AtomicU64::new(0)),
             spilled: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             ahead: AtomicU64::new(0),
@@ -1060,26 +1110,51 @@ impl Pool {
         decode_policy(self.policy_bits.load(Ordering::Acquire))
     }
 
+    #[inline]
+    fn eviction_shard_of(&self, frame_idx: usize) -> Result<(usize, &EvictionShard, u32)> {
+        let shard_idx = frame_idx & self.eviction_mask;
+        let local = u32::try_from(frame_idx >> self.eviction_shift)
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        let shard = self.eviction_shards.get(shard_idx).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing eviction shard".into())
+        })?;
+        Ok((shard_idx, shard, local))
+    }
+
     /// Switches eviction policy in place (`Sieve <-> S3Fifo`), keeping all resident frames.
     pub fn set_eviction_policy(&self, policy: EvictionPolicy) -> Result<()> {
-        let mut ring = self.eviction.lock();
-        let mut view = PoolFrameView::new(self, ring.frame_count());
-        ring.switch_policy_with(&mut view, policy)?;
+        for (shard_idx, shard) in self.eviction_shards.iter().enumerate() {
+            let mut ring = shard.ring.lock();
+            let mut view = PoolFrameView::new(self, ring.frame_count(), shard_idx);
+            ring.switch_policy_with(&mut view, policy)?;
+        }
         self.policy_bits
             .store(encode_policy(policy), Ordering::Release);
         Ok(())
     }
 
-    /// Eviction scan statistics from the underlying [`EvictionRing`].
+    /// Eviction scan statistics summed across all eviction ring shards.
     #[must_use]
     pub fn eviction_stats(&self) -> EvictStats {
-        self.eviction.lock().stats()
+        let mut total = EvictStats::default();
+        for shard in &self.eviction_shards {
+            let s = shard.ring.lock().stats();
+            total.scans = total.scans.saturating_add(s.scans);
+            total.steps = total.steps.saturating_add(s.steps);
+            total.evictions = total.evictions.saturating_add(s.evictions);
+            total.dirty_kicks = total.dirty_kicks.saturating_add(s.dirty_kicks);
+            total.busy = total.busy.saturating_add(s.busy);
+            total.max_scan_steps = total.max_scan_steps.max(s.max_scan_steps);
+        }
+        total
     }
 
-    /// Total cold-path `Pool::eviction` mutex acquisitions (hot read/write hits acquire zero).
+    /// Total cold-path `Pool::eviction_shards` mutex acquisitions (hot read/write hits acquire zero).
     #[must_use]
     pub fn eviction_lock_acquisitions(&self) -> u64 {
-        self.eviction_locks.load(Ordering::Acquire)
+        self.eviction_shards.iter().fold(0u64, |acc, s| {
+            acc.saturating_add(s.locks.load(Ordering::Acquire))
+        })
     }
 
     /// A new page's number, its frame zeroed. Without a disk, `DatabaseFull` once every frame
@@ -1763,20 +1838,16 @@ impl Pool {
         if page == 0 {
             return Ok(());
         }
-        let idx = u32::try_from(i).map_err(|_| LimboError::IntegerOverflow)?;
-        let mut ring = self.eviction.lock();
-        self.eviction_locks.fetch_add(1, Ordering::Relaxed);
-        if ring.is_resident(idx) {
+        let (shard_idx, shard, local) = self.eviction_shard_of(i)?;
+        let mut ring = shard.ring.lock();
+        shard.locks.fetch_add(1, Ordering::Relaxed);
+        if ring.is_resident(local) {
             return Ok(());
         }
-        let made = u32::try_from(self.frames_made()).map_err(|_| LimboError::IntegerOverflow)?;
-        let need = idx
-            .checked_add(1)
-            .ok_or(LimboError::IntegerOverflow)?
-            .max(made);
+        let need = local.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         ring.grow_to(need)?;
-        let mut view = PoolFrameView::new(self, ring.frame_count());
-        ring.admit_with(&mut view, idx, page)
+        let mut view = PoolFrameView::new(self, ring.frame_count(), shard_idx);
+        ring.admit_with(&mut view, local, page)
     }
 
     /// Page `page` put in a frame unless one holds it by now: zeroed and dirty if `zero` (a new
@@ -1896,10 +1967,10 @@ impl Pool {
             ))
         })?;
         if !already_unlinked {
-            if let Ok(idx) = u32::try_from(i) {
-                let mut ring = self.eviction.lock();
-                self.eviction_locks.fetch_add(1, Ordering::Relaxed);
-                let _ = ring.remove(idx, true)?;
+            if let Ok((_, shard, local)) = self.eviction_shard_of(i) {
+                let mut ring = shard.ring.lock();
+                shard.locks.fetch_add(1, Ordering::Relaxed);
+                let _ = ring.remove(local, true)?;
             }
         }
         let evicted_ver = wl.unlock_seq() >> 1;
@@ -1954,7 +2025,7 @@ impl Pool {
             )));
         };
         let pid = PageId::new(page).ok_or(LimboError::IntegerOverflow)?;
-        let idx = u32::try_from(i).map_err(|_| LimboError::IntegerOverflow)?;
+        let (shard_idx, shard, local) = self.eviction_shard_of(i)?;
         let at = u32::try_from(i.checked_add(1).ok_or(LimboError::IntegerOverflow)?)
             .map_err(|_| LimboError::IntegerOverflow)?;
         let opt = self.slab_frame(fid)?;
@@ -1978,14 +2049,9 @@ impl Pool {
         wl.advance_to_even(target_seq);
         wl.retag_page(Some(pid));
         {
-            let mut ring = self.eviction.lock();
-            self.eviction_locks.fetch_add(1, Ordering::Relaxed);
-            let made =
-                u32::try_from(self.frames_made()).map_err(|_| LimboError::IntegerOverflow)?;
-            let need = idx
-                .checked_add(1)
-                .ok_or(LimboError::IntegerOverflow)?
-                .max(made);
+            let mut ring = shard.ring.lock();
+            shard.locks.fetch_add(1, Ordering::Relaxed);
+            let need = local.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
             if let Err(err) = ring.grow_to(need) {
                 wl.retag_page(None);
                 drop(wl);
@@ -1993,8 +2059,8 @@ impl Pool {
                 self.release_unused_frame(i, fr, g);
                 return Err(err);
             }
-            let mut view = PoolFrameView::new(self, ring.frame_count());
-            if let Err(err) = ring.admit_with(&mut view, idx, page) {
+            let mut view = PoolFrameView::new(self, ring.frame_count(), shard_idx);
+            if let Err(err) = ring.admit_with(&mut view, local, page) {
                 wl.retag_page(None);
                 drop(wl);
                 drop(ring);
@@ -2276,40 +2342,59 @@ impl Pool {
     /// [`EvictDecision::KickDirtyWriteback`] and writing them to `File::Spill` strictly outside
     /// `Pool::eviction`.
     fn evict_ring(&self) -> Result<Option<Latched<'_>>> {
+        let shard_count = self.eviction_shards.len();
+        let start_shard = if shard_count == 1 {
+            0
+        } else {
+            thread_stripe_index(shard_count)
+        };
         let max_kicks = self.frames_made().max(1);
-        for _ in 0..max_kicks {
-            let kicked = {
-                let mut ring = self.eviction.lock();
-                self.eviction_locks.fetch_add(1, Ordering::Relaxed);
-                let mut view = PoolFrameView::new(self, ring.frame_count());
-                match ring.evict_with(&mut view) {
-                    Ok(EvictDecision::Evict { .. }) => {
-                        let picked = view.claimed.take();
-                        drop(ring);
-                        return Ok(picked);
+        for off in 0..shard_count {
+            let shard_idx = start_shard.wrapping_add(off) & self.eviction_mask;
+            let Some(shard) = self.eviction_shards.get(shard_idx) else {
+                continue;
+            };
+            for _ in 0..max_kicks {
+                let kicked = {
+                    let mut ring = shard.ring.lock();
+                    if ring.resident() == 0 {
+                        break;
                     }
-                    Ok(EvictDecision::KickDirtyWriteback { frame_idx }) => frame_idx,
-                    Err(LimboError::Busy) => return Ok(None),
-                    Err(err) => return Err(err),
+                    shard.locks.fetch_add(1, Ordering::Relaxed);
+                    let mut view = PoolFrameView::new(self, ring.frame_count(), shard_idx);
+                    match ring.evict_with(&mut view) {
+                        Ok(EvictDecision::Evict { .. }) => {
+                            let picked = view.claimed.take();
+                            drop(ring);
+                            return Ok(picked);
+                        }
+                        Ok(EvictDecision::KickDirtyWriteback { frame_idx }) => frame_idx,
+                        Err(LimboError::Busy) => break,
+                        Err(err) => return Err(err),
+                    }
+                };
+                let i = usize::try_from(kicked)
+                    .ok()
+                    .and_then(|l| l.checked_shl(self.eviction_shift))
+                    .and_then(|g| g.checked_add(shard_idx))
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let Some(fr) = self.frame_loaded(i) else {
+                    continue;
+                };
+                let Some(g) = fr.page.try_write() else {
+                    continue;
+                };
+                if g.is_none() || fr.tag.load(Ordering::Acquire) == 0 {
+                    continue;
                 }
-            };
-            let i = usize::try_from(kicked).map_err(|_| LimboError::IntegerOverflow)?;
-            let Some(fr) = self.frame_loaded(i) else {
-                continue;
-            };
-            let Some(g) = fr.page.try_write() else {
-                continue;
-            };
-            if g.is_none() || fr.tag.load(Ordering::Acquire) == 0 {
-                continue;
+                self.spill_frame(fr, &g)?;
+                {
+                    let mut ring = shard.ring.lock();
+                    shard.locks.fetch_add(1, Ordering::Relaxed);
+                    let _ = ring.remove_kicked(kicked)?;
+                }
+                return Ok(Some((i, g)));
             }
-            self.spill_frame(fr, &g)?;
-            {
-                let mut ring = self.eviction.lock();
-                self.eviction_locks.fetch_add(1, Ordering::Relaxed);
-                let _ = ring.remove_kicked(kicked)?;
-            }
-            return Ok(Some((i, g)));
         }
         Ok(None)
     }
@@ -4214,22 +4299,27 @@ mod tests {
             let mut w = pool.write(1).unwrap();
             w[0] = 0x55;
         }
-        assert!(pool.eviction.lock().is_resident(0));
+        let (shard0, local0) = pool.eviction_slot(0);
+        assert!(pool.eviction_shards[shard0].ring.lock().is_resident(local0));
 
         // Direct test of `restore_eviction_if_resident`: idempotent when resident, re-admits when unlinked.
         let fr0 = pool.frame(0).unwrap();
         pool.restore_eviction_if_resident(0, fr0).unwrap();
-        assert!(pool.eviction.lock().is_resident(0));
-        let _ = pool.eviction.lock().remove(0, false).unwrap();
-        assert!(!pool.eviction.lock().is_resident(0));
+        assert!(pool.eviction_shards[shard0].ring.lock().is_resident(local0));
+        let _ = pool.eviction_shards[shard0]
+            .ring
+            .lock()
+            .remove(local0, false)
+            .unwrap();
+        assert!(!pool.eviction_shards[shard0].ring.lock().is_resident(local0));
         pool.restore_eviction_if_resident(0, fr0).unwrap();
-        assert!(pool.eviction.lock().is_resident(0));
+        assert!(pool.eviction_shards[shard0].ring.lock().is_resident(local0));
 
         // Fail the next disk operation (spill write for page 1) during eviction for page 2.
         disk.crash_after(0);
         assert!(pool.read(2).is_err());
         assert!(
-            pool.eviction.lock().is_resident(0),
+            pool.eviction_shards[shard0].ring.lock().is_resident(local0),
             "failed spill must keep frame 0 in EvictionRing"
         );
         assert_eq!(pool.read(1).unwrap()[0], 0x55);

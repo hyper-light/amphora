@@ -632,15 +632,24 @@ enum ActiveTx {
     Txn(SharedTxn),
 }
 
+/// Explicit recycled `SharedTxn` state held on [`SwitchState`] (`no-implicit-states`).
+enum SpareTxn {
+    /// Empty `Arc<Mutex<Option<Txn>>>` shell ready to hold a newly constructed `Txn`.
+    Empty(SharedTxn),
+    /// Exclusively-owned `SharedTxn` holding an already-finalized warm `Txn` ready for zero-move
+    /// [`Database::rebegin_in_place`].
+    Warm(SharedTxn),
+}
+
 /// Per-connection mutable transaction, DDL, savepoint, and cached index-order state consolidated
 /// under one uncontended lock (`data-structures-first`), avoiding 8+ mutex acquisitions and
 /// per-transaction `Arc<Mutex<...>>` allocations on every autocommit statement.
 #[derive(Default)]
 struct SwitchState {
     tx: ActiveTx,
-    /// Recycled empty `SharedTxn` shell (`Arc::strong_count == 1`) reused across consecutive
-    /// transactions with zero heap allocation.
-    spare_txn: Option<SharedTxn>,
+    /// Recycled `SharedTxn` shell (`Arc::strong_count == 1`) reused across consecutive
+    /// transactions with zero heap allocation and (when `Warm`) zero `Txn` struct copies.
+    spare_txn: Option<SpareTxn>,
     statements: Vec<(Savepoint, Mark)>,
     made: Vec<u64>,
     dropped: Vec<u64>,
@@ -1347,14 +1356,62 @@ impl Switch {
         if let Some(error) = state.failed.take() {
             return Err(error);
         }
+        let mode = self.sync_mode();
+        let durable_ts = self.db.durable_published();
+        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write);
+        let header_at = self.header_at.load(Ordering::Acquire);
+
+        let spare_empty = match state.spare_txn.take() {
+            Some(SpareTxn::Warm(mut warm)) => {
+                let mut rebegun = false;
+                let mut rebegin_err: Option<LimboError> = None;
+                if let Some(slot_opt) = Arc::get_mut(&mut warm).map(Mutex::get_mut) {
+                    if let Some(txn) = slot_opt.as_mut() {
+                        if txn.can_rebegin_in_place() {
+                            match self.db.rebegin_in_place(
+                                txn,
+                                needs_latest,
+                                for_write && autocommit,
+                            ) {
+                                Ok(()) => {
+                                    if mode == SyncMode::Off && !for_write {
+                                        self.db.record_unflushed_external(txn.start);
+                                    }
+                                    if let Some(level) = state.level {
+                                        txn.isolate(level.rules());
+                                    }
+                                    if header_at != u64::MAX {
+                                        txn.schema_seen_by(header_at);
+                                    }
+                                    rebegun = true;
+                                }
+                                Err(e) => {
+                                    rebegin_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = rebegin_err {
+                    state.spare_txn = Some(SpareTxn::Warm(warm));
+                    return Err(err);
+                }
+                if rebegun {
+                    state.tx = ActiveTx::Txn(warm.clone());
+                    return Ok(warm);
+                }
+                *warm.lock() = None;
+                Some(warm)
+            }
+            Some(SpareTxn::Empty(empty)) => Some(empty),
+            None => None,
+        };
+
         let scratch = self
             .scratch
             .lock()
             .take()
             .unwrap_or_else(|| TxnScratch::new(self.db.v.clock.budget()));
-        let mode = self.sync_mode();
-        let durable_ts = self.db.durable_published();
-        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write);
         let mut began = if needs_latest {
             if for_write && autocommit {
                 self.db.begin_with_scratch_unsealed(scratch)?
@@ -1372,11 +1429,10 @@ impl Switch {
         }
         // Its statements' schema checks are as old as the pager's read they ran in (lane
         // g7s2-19, `AC-NS.2.1`).
-        let header_at = self.header_at.load(Ordering::Acquire);
         if header_at != u64::MAX {
             began.schema_seen_by(header_at);
         }
-        let txn = match state.spare_txn.take() {
+        let txn = match spare_empty {
             Some(spare) if Arc::strong_count(&spare) == 1 => {
                 *spare.lock() = Some(began);
                 spare
@@ -1976,51 +2032,32 @@ impl Switch {
             }
             ActiveTx::Txn(s) => (Some(s), None),
         };
-        let txn = shared.as_ref().and_then(|s| s.lock().take());
-        if let Some(shared) = shared {
-            if Arc::strong_count(&shared) == 1 {
-                let mut state = self.state.lock();
-                if state.spare_txn.is_none() {
-                    state.spare_txn = Some(shared);
-                }
-            }
-        }
         let mut returned_scratch: Option<TxnScratch> = None;
         let mut pending_durable_ts: Option<Ts> = None;
-        let ended = match txn {
-            Some(txn) => {
-                if rollback {
-                    let mut d = self.d.lock();
-                    match self.db.abort_returning_scratch(txn, &mut d) {
-                        Ok(scratch) => {
-                            returned_scratch = scratch;
-                            Ok(())
-                        }
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    let seen_ts = txn.max_seen_ts();
-                    let unwritten = match with {
-                        Some(_) => Ok((Some(txn), None)),
-                        None => self.db.end_unwritten_durable_if(txn, durable),
-                    };
-                    match unwritten {
-                        Ok((Some(txn), _)) => {
+        let mut in_place_done: Option<Result<()>> = None;
+        let mut shared = shared;
+        if !rollback && with.is_none() {
+            if let Some(mut s) = shared.take() {
+                let ran_in_place = if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut)
+                {
+                    if let Some(txn) = slot_opt.as_mut() {
+                        if txn.wrote() && txn.can_recycle_in_place() {
                             let durability = match mode {
-                                SyncMode::Full if with.is_none() => {
-                                    super::durable::CommitDurability::GroupFlusher
-                                }
-                                SyncMode::Full => super::durable::CommitDurability::SyncInline,
+                                SyncMode::Full => super::durable::CommitDurability::GroupFlusher,
                                 SyncMode::Deferred => super::durable::CommitDurability::Deferred,
                                 SyncMode::Off => super::durable::CommitDurability::Unflushed,
                             };
-                            let mut d = self.d.lock();
-                            self.db
-                                .commit_opt_with_routed_returning_scratch(
-                                    txn, &mut d, durability, with,
+                            let res = {
+                                let mut d = self.d.lock();
+                                self.db.commit_opt_with_routed_in_place(
+                                    txn,
+                                    &mut d,
+                                    durability,
+                                    None::<fn() -> Result<()>>,
                                 )
-                                .map(|(ts, _, scratch)| {
-                                    returned_scratch = scratch;
+                            };
+                            match res {
+                                Ok((ts, _)) => {
                                     self.last_commit_ts.store(ts, Ordering::Release);
                                     match durability {
                                         super::durable::CommitDurability::GroupFlusher => {
@@ -2035,31 +2072,128 @@ impl Switch {
                                             self.owes.fetch_max(ts, Ordering::Release);
                                         }
                                     }
-                                })
-                        }
-                        Ok((None, scratch)) => {
-                            returned_scratch = scratch;
-                            if mode == SyncMode::Off {
-                                self.db.record_unflushed_external(seen_ts);
-                            } else if durable && self.owes.load(Ordering::Acquire) != 0 {
-                                self.clear_owed_through(self.db.durable());
+                                    in_place_done = Some(Ok(()));
+                                    true
+                                }
+                                Err(e) => {
+                                    *slot_opt = None;
+                                    in_place_done = Some(Err(e));
+                                    true
+                                }
                             }
-                            Ok(())
+                        } else {
+                            false
                         }
-                        Err(e) => Err(e),
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if ran_in_place {
+                    let mut state = self.state.lock();
+                    if state.spare_txn.is_none() {
+                        state.spare_txn =
+                            Some(if in_place_done.as_ref().is_some_and(Result::is_ok) {
+                                SpareTxn::Warm(s)
+                            } else {
+                                SpareTxn::Empty(s)
+                            });
+                    }
+                } else {
+                    shared = Some(s);
+                }
+            }
+        }
+        let ended = if let Some(done) = in_place_done {
+            done
+        } else {
+            let txn = shared.as_ref().and_then(|s| s.lock().take());
+            if let Some(shared) = shared {
+                if Arc::strong_count(&shared) == 1 {
+                    let mut state = self.state.lock();
+                    if state.spare_txn.is_none() {
+                        state.spare_txn = Some(SpareTxn::Empty(shared));
                     }
                 }
             }
-            None if rollback => Ok(()),
-            None => {
-                if let Some(Some(seq_before)) = read_snap_ended {
-                    if self.db.v.clock.out_first_seq() != seq_before {
-                        Err(LimboError::SerializationFailure)
+            match txn {
+                Some(txn) => {
+                    if rollback {
+                        let mut d = self.d.lock();
+                        match self.db.abort_returning_scratch(txn, &mut d) {
+                            Ok(scratch) => {
+                                returned_scratch = scratch;
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        let seen_ts = txn.max_seen_ts();
+                        let unwritten = if with.is_some() || txn.wrote() {
+                            Ok((Some(txn), None))
+                        } else {
+                            self.db.end_unwritten_durable_if(txn, durable)
+                        };
+                        match unwritten {
+                            Ok((Some(txn), _)) => {
+                                let durability = match mode {
+                                    SyncMode::Full if with.is_none() => {
+                                        super::durable::CommitDurability::GroupFlusher
+                                    }
+                                    SyncMode::Full => super::durable::CommitDurability::SyncInline,
+                                    SyncMode::Deferred => {
+                                        super::durable::CommitDurability::Deferred
+                                    }
+                                    SyncMode::Off => super::durable::CommitDurability::Unflushed,
+                                };
+                                let mut d = self.d.lock();
+                                self.db
+                                    .commit_opt_with_routed_returning_scratch(
+                                        txn, &mut d, durability, with,
+                                    )
+                                    .map(|(ts, _, scratch)| {
+                                        returned_scratch = scratch;
+                                        self.last_commit_ts.store(ts, Ordering::Release);
+                                        match durability {
+                                            super::durable::CommitDurability::GroupFlusher => {
+                                                self.owes.fetch_max(ts, Ordering::Release);
+                                                pending_durable_ts = Some(ts);
+                                            }
+                                            super::durable::CommitDurability::SyncInline => {
+                                                self.clear_owed_through(ts);
+                                            }
+                                            super::durable::CommitDurability::Unflushed
+                                            | super::durable::CommitDurability::Deferred => {
+                                                self.owes.fetch_max(ts, Ordering::Release);
+                                            }
+                                        }
+                                    })
+                            }
+                            Ok((None, scratch)) => {
+                                returned_scratch = scratch;
+                                if mode == SyncMode::Off {
+                                    self.db.record_unflushed_external(seen_ts);
+                                } else if durable && self.owes.load(Ordering::Acquire) != 0 {
+                                    self.clear_owed_through(self.db.durable());
+                                }
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                None if rollback => Ok(()),
+                None => {
+                    if let Some(Some(seq_before)) = read_snap_ended {
+                        if self.db.v.clock.out_first_seq() != seq_before {
+                            Err(LimboError::SerializationFailure)
+                        } else {
+                            with.map_or(Ok(()), |with| with())
+                        }
                     } else {
                         with.map_or(Ok(()), |with| with())
                     }
-                } else {
-                    with.map_or(Ok(()), |with| with())
                 }
             }
         };
@@ -2415,14 +2549,21 @@ mod tests {
             conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
                 .unwrap();
 
+            let has_retained = || {
+                switch.scratch.lock().is_some()
+                    || matches!(
+                        switch.state.lock().spare_txn,
+                        Some(super::SpareTxn::Warm(_))
+                    )
+            };
             // Consecutive commit, rollback, and read-only transactions must retain the warmed
-            // `TxnScratch` on `Switch` after every completed transaction.
+            // `TxnScratch` (or warm in-place `Txn`) on `Switch` after every completed transaction.
             for i in 0..10i64 {
                 conn.execute(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
                     .unwrap();
                 assert!(
-                    switch.scratch.lock().is_some(),
-                    "Switch must retain recycled TxnScratch after commit {i}"
+                    has_retained(),
+                    "Switch must retain recycled scratch/warm Txn after commit {i}"
                 );
             }
             conn.execute("BEGIN").unwrap();
@@ -2430,15 +2571,15 @@ mod tests {
                 .unwrap();
             conn.execute("ROLLBACK").unwrap();
             assert!(
-                switch.scratch.lock().is_some(),
-                "Switch must retain recycled TxnScratch after ROLLBACK"
+                has_retained(),
+                "Switch must retain recycled scratch/warm Txn after ROLLBACK"
             );
             let mut stmt = conn.prepare("SELECT COUNT(*) FROM t").unwrap();
             let rows = stmt.run_collect_rows().unwrap();
             assert_eq!(rows, vec![vec![crate::Value::from_i64(10)]]);
             assert!(
-                switch.scratch.lock().is_some(),
-                "Switch must retain recycled TxnScratch after read-only SELECT"
+                has_retained(),
+                "Switch must retain recycled scratch/warm Txn after read-only SELECT"
             );
 
             // Atomic `Op::Header` update combined with SQL DML inside one transaction + monotonic

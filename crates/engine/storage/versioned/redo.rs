@@ -63,6 +63,14 @@ const KIND_MADE: u8 = 3;
 const KIND_DROPPED: u8 = 4;
 const KIND_ORDERED: u8 = 5;
 const KIND_HEADER: u8 = 6;
+const KIND_EPOCH_SEAL: u8 = 7;
+
+/// System tree ID reserved exclusively for [`Op::EpochSeal`] prefix-fence records (`T-T1.3.1`).
+pub const EPOCH_SEAL_TREE: u64 = u64::MAX;
+/// Exact encoded byte width of one [`Op::EpochSeal`] inside `ops_stream` (`13 + 8 = 21` bytes).
+const EPOCH_SEAL_OP_LEN: usize = MIN_OP_BYTES + size_of::<u64>();
+/// Exact wire byte width of a complete `MAGIC_V2` [`Op::EpochSeal`] frame (`41 + 21 = 62` bytes).
+const EPOCH_SEAL_RECORD_LEN: usize = HEAD_V2 + EPOCH_SEAL_OP_LEN;
 
 /// A row change, as a commit's record carries it and recovery replays it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -95,6 +103,11 @@ pub enum Op {
     /// monotonic `pg_next_oid`) encoded as a 28-byte LE CRC32C record on system tree
     /// [`HEADER_META_TREE`] (`docs/CONCURRENCY_DESIGN.md`, Phase 1 Item 1.5).
     Header(HeaderMetadata),
+    /// Prefix-completeness epoch fence (`T-T1.3.1`): certifies every published commit in
+    /// `(from_ts, record.ts)` across all lanes is durably flushed ahead of this marker.
+    EpochSeal {
+        from_ts: u64,
+    },
 }
 
 /// Zero-allocation borrowed view of one encoded [`Op`] inside a pure `ops_stream`.
@@ -120,6 +133,9 @@ pub enum OpRef<'a> {
         order: &'a [u8],
     },
     Header(HeaderMetadata),
+    EpochSeal {
+        from_ts: u64,
+    },
 }
 
 impl OpRef<'_> {
@@ -141,6 +157,7 @@ impl OpRef<'_> {
                 order: order.to_vec(),
             },
             Self::Header(meta) => Op::Header(meta),
+            Self::EpochSeal { from_ts } => Op::EpochSeal { from_ts },
         }
     }
 }
@@ -197,6 +214,7 @@ pub fn op_encoded_len(op: &Op) -> Result<usize> {
         Op::Made { .. } | Op::Dropped { .. } => Ok(MIN_OP_BYTES),
         Op::Ordered { order, .. } => remove_encoded_len(order.len()),
         Op::Header(_) => Ok(header_encoded_len()),
+        Op::EpochSeal { .. } => Ok(EPOCH_SEAL_OP_LEN),
     }
 }
 
@@ -270,7 +288,32 @@ pub fn encode_op_into(out: &mut Vec<u8>, op: &Op) -> Result<()> {
             Ok(())
         }
         Op::Header(meta) => encode_header_into(out, *meta),
+        Op::EpochSeal { from_ts } => {
+            out.extend_from_slice(&EPOCH_SEAL_TREE.to_le_bytes());
+            out.push(KIND_EPOCH_SEAL);
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&from_ts.to_le_bytes());
+            Ok(())
+        }
     }
+}
+
+/// Encodes one complete 62-byte `MAGIC_V2` [`Op::EpochSeal`] record on the stack (zero alloc).
+fn encode_epoch_seal_record(from_ts: u64, seal_ts: u64) -> [u8; EPOCH_SEAL_RECORD_LEN] {
+    let mut op = [0u8; EPOCH_SEAL_OP_LEN];
+    let mut at = 0usize;
+    write_fixed(&mut op, &mut at, &EPOCH_SEAL_TREE.to_le_bytes());
+    write_fixed(&mut op, &mut at, &[KIND_EPOCH_SEAL]);
+    write_fixed(&mut op, &mut at, &8u32.to_le_bytes());
+    write_fixed(&mut op, &mut at, &from_ts.to_le_bytes());
+    let body_hash = twox_hash::XxHash3_64::oneshot(&op);
+    let op_len_u32 = u32::try_from(EPOCH_SEAL_OP_LEN).unwrap_or(21);
+    let hdr = build_header(FLAG_RAW, 1, op_len_u32, op_len_u32, seal_ts, body_hash);
+    let mut out = [0u8; EPOCH_SEAL_RECORD_LEN];
+    let mut out_at = 0usize;
+    write_fixed(&mut out, &mut out_at, &hdr);
+    write_fixed(&mut out, &mut out_at, &op);
+    out
 }
 
 /// Builds the 41-byte `MAGIC_V2` header (`0..41`), hashing bytes `0..33` into `33..41`.
@@ -377,6 +420,12 @@ fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
         KIND_DROPPED if key.is_empty() => Ok(OpRef::Dropped { tree }),
         KIND_ORDERED => Ok(OpRef::Ordered { tree, order: key }),
         KIND_HEADER if tree == HEADER_META_TREE => Ok(OpRef::Header(HeaderMetadata::decode(key)?)),
+        KIND_EPOCH_SEAL if tree == EPOCH_SEAL_TREE && key.len() == size_of::<u64>() => {
+            let bytes: [u8; 8] = key.try_into().map_err(|_| bad())?;
+            Ok(OpRef::EpochSeal {
+                from_ts: u64::from_le_bytes(bytes),
+            })
+        }
         _ => Err(bad()),
     }
 }
@@ -2105,6 +2154,13 @@ pub struct ReadyFrame<'a> {
 pub struct LaneId(usize);
 
 impl LaneId {
+    #[inline]
+    pub(crate) const fn zero() -> Self {
+        Self(0)
+    }
+}
+
+impl LaneId {
     /// Zero-based lane index.
     pub fn index(self) -> usize {
         self.0
@@ -2511,6 +2567,9 @@ impl Redo {
             .routing_lanes
             .load(Ordering::Acquire)
             .clamp(1, self.lanes.len());
+        if width == 1 {
+            return LaneId(0);
+        }
         let width_u64 = u64::try_from(width).unwrap_or(1);
         let idx = ts
             .checked_rem(width_u64)
@@ -2903,6 +2962,37 @@ impl Redo {
         self.sync_lanes_arc(disk, None, ts)
     }
 
+    /// Makes every commit through `ts` durable across all dirty lanes and, when `seal` is
+    /// `Some((from_ts, seal_ts))`, atomically appends an [`Op::EpochSeal`] fence at `seal_ts`
+    /// (`T-T1.3.1`). Single-lane flushes fold the 62-byte seal into the same `write_sync` call;
+    /// multi-lane flushes sync all dirty data lanes through `seal_ts - 1` strictly before syncing
+    /// the seal on lane 0.
+    pub(crate) fn sync_all_arc_with_seal(
+        self: &Arc<Self>,
+        disk: &Arc<dyn Disk>,
+        ts: u64,
+        seal: Option<(u64, u64)>,
+    ) -> Result<()> {
+        let Some((from_ts, seal_ts)) = seal else {
+            return self.sync_lanes_arc(disk, None, ts);
+        };
+        self.usable()?;
+        self.note_published(ts);
+        self.wait_in_flight_through(ts)?;
+        let other_lane_dirty = self
+            .lanes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .any(|(_, lane)| !self.is_clean_for(lane, ts));
+        if !other_lane_dirty {
+            return self.flush_through_with_seal(&**disk, 0, ts, Some((from_ts, seal_ts)));
+        }
+        let data_ts = seal_ts.saturating_sub(1);
+        self.sync_lanes_arc(disk, None, data_ts)?;
+        self.flush_through_with_seal(&**disk, 0, ts, Some((from_ts, seal_ts)))
+    }
+
     fn sync_lanes_arc(
         self: &Arc<Self>,
         disk: &Arc<dyn Disk>,
@@ -3083,18 +3173,62 @@ impl Redo {
     /// into strictly ascending `ts` order into the reusable scratch buffer, writes and syncs once,
     /// and updates `durable` and stripe `dirty_since_ts` (`docs/design/engine.md §16.2`, `T-T1.3.1`).
     fn flush_through(&self, disk: &dyn Disk, i: usize, ts: u64) -> Result<()> {
+        self.flush_through_with_seal(disk, i, ts, None)
+    }
+
+    fn flush_through_with_seal(
+        &self,
+        disk: &dyn Disk,
+        i: usize,
+        ts: u64,
+        mut pending_seal: Option<(u64, u64)>,
+    ) -> Result<()> {
         let lane = self.get(i)?;
         loop {
-            if self.is_clean_for(lane, ts) {
+            if pending_seal.is_none() && self.is_clean_for(lane, ts) {
                 return Ok(());
             }
             let mut ends = lane.ends.lock();
             self.usable()?;
-            if self.is_clean_for(lane, ts) {
+            if pending_seal.is_none() && self.is_clean_for(lane, ts) {
                 return Ok(());
             }
             let current_turn = self.turn.load(Ordering::Acquire);
             let Some(t) = oldest_non_empty_turn(lane, current_turn) else {
+                if let Some((from_ts, seal_ts)) = pending_seal.take() {
+                    let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
+                    let end = ends.offsets.get(current_turn).copied().unwrap_or(0);
+                    let n = u64::try_from(seal_bytes.len()).map_err(|_| {
+                        self.poison();
+                        LimboError::IntegerOverflow
+                    })?;
+                    let next_end = end.checked_add(n).ok_or_else(|| {
+                        self.poison();
+                        LimboError::IntegerOverflow
+                    })?;
+                    let file = File::Redo {
+                        lane: i,
+                        turn: current_turn,
+                    };
+                    if let Err(e) = disk
+                        .preallocate(file, next_end)
+                        .and_then(|()| disk.write_sync(file, end, &seal_bytes))
+                    {
+                        self.poison();
+                        drop(ends);
+                        return Err(e);
+                    }
+                    if let Some(e) = ends.offsets.get_mut(current_turn) {
+                        *e = next_end;
+                    }
+                    if let Some(logged) = self.logged.get(current_turn) {
+                        logged.fetch_add(n, Ordering::AcqRel);
+                    }
+                    self.flushes.fetch_add(1, Ordering::Relaxed);
+                    self.flushed.fetch_add(1, Ordering::Relaxed);
+                    let d = lane.durable.load(Ordering::Acquire).max(seal_ts).max(ts);
+                    lane.durable.fetch_max(d, Ordering::AcqRel);
+                }
                 let d = lane.durable.load(Ordering::Acquire);
                 for stripe in &lane.stripes {
                     if stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
@@ -3123,7 +3257,12 @@ impl Redo {
             // then strictly cap drained records at `safe_ceiling = batch_ceiling` so commits
             // published concurrently while scanning stripes (`ts > batch_ceiling`) are NEVER
             // written ahead of a peer commit still in flight (`T-T1.3.1`).
-            let batch_ceiling = self.appended.fetch_max(ts, Ordering::AcqRel).max(ts);
+            let batch_ceiling = if let Some((_, seal_ts)) = pending_seal {
+                self.appended.fetch_max(seal_ts, Ordering::AcqRel);
+                seal_ts
+            } else {
+                self.appended.fetch_max(ts, Ordering::AcqRel).max(ts)
+            };
             if let Err(e) = self.wait_in_flight_through(batch_ceiling) {
                 drop(ends);
                 drop(ticket);
@@ -3203,11 +3342,19 @@ impl Redo {
                 }
             }
 
-            let through_t = if other_has_records {
+            let mut through_t = if other_has_records {
                 drained_last.min(safe_ceiling)
             } else {
                 batch_ceiling.max(drained_last).min(safe_ceiling)
             };
+
+            let mut seal_to_append: Option<(u64, u64)> = None;
+            if !other_has_records && t == current_turn {
+                if let Some((from_ts, seal_ts)) = pending_seal.take() {
+                    seal_to_append = Some((from_ts, seal_ts));
+                    through_t = through_t.max(seal_ts);
+                }
+            }
 
             ends.scratch.clear();
             if drained.len() == 1 && drained.first().is_some_and(|s| s.sorted) {
@@ -3273,6 +3420,24 @@ impl Redo {
                     st.clear_keep_cap();
                     reusable_stripes.push(st);
                 }
+            }
+
+            if let Some((from_ts, seal_ts)) = seal_to_append {
+                let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
+                if ends.scratch.try_reserve(seal_bytes.len()).is_err() {
+                    self.poison();
+                    drop(ends);
+                    drop(ticket);
+                    return Err(LimboError::OutOfMemory);
+                }
+                ends.scratch.extend_from_slice(&seal_bytes);
+                if let Some(logged) = self.logged.get(t) {
+                    logged.fetch_add(
+                        u64::try_from(seal_bytes.len()).unwrap_or(0),
+                        Ordering::AcqRel,
+                    );
+                }
+                records = records.saturating_add(1);
             }
 
             let write_len = ends.scratch.len();
@@ -3548,12 +3713,30 @@ pub struct Replay {
     pub ends: Vec<[u64; 2]>,
 }
 
-/// The commit-order merge: the lanes' records after checkpoint `t`, by timestamp, up to the first
-/// timestamp none holds. A file whose records aren't in timestamp order, or two records of one
-/// timestamp after `t`, are damage no append makes.
+/// Returns `Ok(Some(from_ts))` if `record` is a valid standalone [`Op::EpochSeal`], `Ok(None)` if
+/// it contains no seal ops, or `Err(Corrupt)` if a seal op is malformed or mixed with data ops.
+fn extract_epoch_seal(record: &Record) -> Result<Option<u64>> {
+    let mut found_seal: Option<u64> = None;
+    for op in &record.ops {
+        if let Op::EpochSeal { from_ts } = *op {
+            if found_seal.is_some() || record.ops.len() != 1 || from_ts >= record.ts {
+                return Err(corrupt("malformed epoch seal redo record"));
+            }
+            found_seal = Some(from_ts);
+        }
+    }
+    Ok(found_seal)
+}
+
+/// The commit-order merge: the lanes' records after checkpoint `t`, by timestamp, advancing across
+/// both legacy gap-free commits (`ts == prev + 1`) and sealed parallel epochs (`Op::EpochSeal`),
+/// and stopping cleanly at the first unsealed gap or torn tail epoch (`T-T1.3.1`). A file whose
+/// records aren't in strictly increasing timestamp order, two records of one timestamp in the
+/// recovered prefix, or a malformed epoch seal are damage no append makes.
 pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
-    let mut after: Vec<(u64, usize)> = Vec::new();
-    for (i, f) in found.iter().enumerate() {
+    let mut after: Vec<(u64, bool)> = Vec::new();
+    let mut seals: Vec<(u64, u64)> = Vec::new();
+    for f in &found {
         let mut last = 0u64;
         for (record, _) in &f.records {
             if record.ts <= last {
@@ -3563,24 +3746,61 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
                 )));
             }
             last = record.ts;
+            let seal_from = extract_epoch_seal(record)?;
             if record.ts > t {
-                after.push((record.ts, i));
+                if let Some(from_ts) = seal_from {
+                    seals.push((from_ts, record.ts));
+                    after.push((record.ts, true));
+                } else {
+                    after.push((record.ts, false));
+                }
             }
         }
     }
-    after.sort_unstable();
+    after.sort_unstable_by_key(|&(ts, _)| ts);
+    seals.sort_unstable_by_key(|&(from_ts, seal_ts)| (seal_ts, from_ts));
+
     let mut newest = t;
-    for (ts, _) in &after {
-        if *ts == newest {
-            return Err(LimboError::Corrupt(format!(
-                "versioned storage: two redo records of commit {ts}"
-            )));
+    let mut idx = 0usize;
+    loop {
+        let mut progressed = false;
+        // 1. Advance across any complete EpochSeal bridging `newest`.
+        for &(from_ts, seal_ts) in &seals {
+            if from_ts <= newest && seal_ts > newest {
+                newest = seal_ts;
+                progressed = true;
+            }
         }
-        if Some(*ts) != newest.checked_add(1) {
+        // Check duplicate timestamps within the newly bridged prefix `(prev..=newest]`.
+        while let Some(&(ts, _)) = after.get(idx) {
+            if ts > newest {
+                break;
+            }
+            if idx > 0 && after.get(idx.saturating_sub(1)).is_some_and(|p| p.0 == ts) {
+                return Err(LimboError::Corrupt(format!(
+                    "versioned storage: two redo records of commit {ts}"
+                )));
+            }
+            idx = idx.saturating_add(1);
+        }
+        // 2. Legacy gap-free contiguous step (`ts == newest + 1`).
+        if let Some(&(ts, is_seal)) = after.get(idx) {
+            if ts == newest {
+                return Err(LimboError::Corrupt(format!(
+                    "versioned storage: two redo records of commit {ts}"
+                )));
+            }
+            if !is_seal && Some(ts) == newest.checked_add(1) {
+                newest = ts;
+                idx = idx.saturating_add(1);
+                progressed = true;
+            }
+        }
+        if !progressed {
             break;
         }
-        newest = *ts;
     }
+
     let mut ends = vec![[0u64; 2]; lanes];
     let mut records = Vec::new();
     for f in found {
@@ -3590,7 +3810,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
                 break;
             }
             keep = end;
-            if record.ts > t {
+            if record.ts > t && extract_epoch_seal(&record)?.is_none() {
                 records.push(record);
             }
         }
