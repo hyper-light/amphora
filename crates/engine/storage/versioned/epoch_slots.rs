@@ -55,18 +55,18 @@ fn publish_stable(pin: &AtomicU64, visible: &AtomicU64, first: u64) -> Option<u6
 }
 
 /// Wait-free 1-pass snapshot publisher under high commit rates: when `visible` advances during the
-/// Dekker fence and no Steam compaction (`steam_epoch`) overlapped, publishing `ts1` once is
-/// already sound for every `gc_snapshot` watermark (scans before the first fence saw `vis <= ts1`,
-/// scans after saw `pin >= ts0 <= ts1`, and future Steam compactions see `pin == ts1`). Falls back
-/// to [`publish_stable`] whenever a Steam compaction overlaps.
+/// Dekker fence and no Steam window overlapped, publishing `ts1` once is already sound for every
+/// `gc_snapshot` watermark (scans before the first fence saw `vis <= ts1`, scans after saw
+/// `pin >= ts0 <= ts1`, and future Steam compactions see `pin == ts1`). Falls back to
+/// [`publish_stable`] whenever a Steam window overlaps.
 #[inline]
 fn publish_snapshot(
     pin: &AtomicU64,
     visible: &AtomicU64,
-    steam_epoch: &AtomicU64,
+    steam: &SteamWindows,
     first: u64,
 ) -> Option<u64> {
-    let ep0 = steam_epoch.load(Ordering::Acquire);
+    let gen0 = steam.generation();
     pin.store(first, Ordering::Release);
     atomic::fence(Ordering::SeqCst);
     let ts1 = visible.load(Ordering::Acquire);
@@ -78,11 +78,43 @@ fn publish_snapshot(
     }
     pin.store(ts1, Ordering::Release);
     atomic::fence(Ordering::SeqCst);
-    let ep1 = steam_epoch.load(Ordering::Acquire);
-    if (ep0 & 1) == 0 && ep1 == ep0 {
+    if steam.quiet_since(gen0) {
         return Some(ts1);
     }
     publish_stable(pin, visible, ts1)
+}
+
+/// Steam windows (a compaction under [`WorkerTable::enter_steam_window`], or an
+/// [`WorkerTable::open_starts`] scan): how many are open, and a generation every window's entry
+/// and exit bumps. A count can't cancel out the way one odd/even epoch does when two windows
+/// overlap, so a publish that sees no window open and an unchanged generation overlapped none.
+struct SteamWindows {
+    open: PaddedAtomicUsize,
+    generation: PaddedAtomicU64,
+}
+
+impl SteamWindows {
+    fn new() -> Self {
+        Self {
+            open: PaddedAtomicUsize(AtomicUsize::new(0)),
+            generation: PaddedAtomicU64(AtomicU64::new(0)),
+        }
+    }
+
+    fn enter(&self) -> SteamEpochGuard<'_> {
+        self.open.0.fetch_add(1, Ordering::SeqCst);
+        self.generation.0.fetch_add(1, Ordering::SeqCst);
+        SteamEpochGuard { windows: self }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.0.load(Ordering::Acquire)
+    }
+
+    /// No window is open and none opened or closed since `generation` was read.
+    fn quiet_since(&self, generation: u64) -> bool {
+        self.open.0.load(Ordering::Acquire) == 0 && self.generation() == generation
+    }
 }
 
 /// Power-of-two cache-line shard count derived from host hardware parallelism.
@@ -302,16 +334,18 @@ pub struct GcWatermark {
 /// Uses power-of-two doubling segments (`buckets`) so [`WorkerTable::new`] keeps a single fixed
 /// segment while [`WorkerTable::new_segmented`] starts at hardware parallelism and grows lazily
 /// without moving existing slots or taking any lock.
-/// RAII guard marking an active Steam interval compaction window (`steam_epoch` odd while held)
-/// so concurrent snapshot pins fall back to exact [`publish_stable`] convergence only during
-/// compaction.
+/// An open Steam window: concurrent snapshot pins fall back to exact [`publish_stable`]
+/// convergence while any is held.
 pub(super) struct SteamEpochGuard<'a> {
-    epoch: &'a AtomicU64,
+    windows: &'a SteamWindows,
 }
 
 impl Drop for SteamEpochGuard<'_> {
     fn drop(&mut self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        // The generation moves before the count falls, so a publish that reads the fallen count
+        // reads the moved generation too.
+        self.windows.generation.0.fetch_add(1, Ordering::SeqCst);
+        self.windows.open.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -332,8 +366,7 @@ pub struct WorkerTable {
     /// by `slot_index & open_txn_mask` so concurrent `begin`/`forget` never bounce one shared line.
     open_txn_shards: Box<[PaddedAtomicUsize]>,
     open_txn_mask: usize,
-    /// Monotonic odd/even Steam compaction epoch (odd while a Steam compaction is active).
-    steam_epoch: PaddedAtomicU64,
+    steam: SteamWindows,
     initial_cap: usize,
     max_cap: usize,
     bucket_count: usize,
@@ -394,7 +427,7 @@ impl WorkerTable {
             open_txn_state: PaddedAtomicU64(AtomicU64::new(OPEN_TXN_CLEAN)),
             open_txn_shards: open_txn_shards.into_boxed_slice(),
             open_txn_mask: shards.saturating_sub(1),
-            steam_epoch: PaddedAtomicU64(AtomicU64::new(0)),
+            steam: SteamWindows::new(),
             initial_cap,
             max_cap,
             bucket_count,
@@ -434,7 +467,7 @@ impl WorkerTable {
             open_txn_state: PaddedAtomicU64(AtomicU64::new(OPEN_TXN_CLEAN)),
             open_txn_shards,
             open_txn_mask: shards.saturating_sub(1),
-            steam_epoch: PaddedAtomicU64(AtomicU64::new(0)),
+            steam: SteamWindows::new(),
             initial_cap,
             max_cap: effective_max,
             bucket_count,
@@ -443,12 +476,9 @@ impl WorkerTable {
         }
     }
 
-    /// Enters a Steam compaction window (bumping `steam_epoch` odd until the guard drops).
+    /// Opens a Steam compaction window until the guard drops.
     pub(super) fn enter_steam_window(&self) -> SteamEpochGuard<'_> {
-        self.steam_epoch.0.fetch_add(1, Ordering::SeqCst);
-        SteamEpochGuard {
-            epoch: &self.steam_epoch.0,
-        }
+        self.steam.enter()
     }
 
     #[inline]
@@ -697,7 +727,7 @@ impl WorkerTable {
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         }
-        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam_epoch.0, v0) else {
+        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam, v0) else {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
@@ -791,7 +821,7 @@ impl WorkerTable {
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         }
-        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam_epoch.0, v0) else {
+        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam, v0) else {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             if slot.is_txn.swap(false, Ordering::AcqRel) {
                 if let Some(shard) = self.open_txn_shard(slot_index) {
@@ -815,7 +845,7 @@ impl WorkerTable {
         if v0 == TS_UNPINNED {
             return Err(LimboError::IntegerOverflow);
         }
-        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam_epoch.0, v0) else {
+        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam, v0) else {
             slot.snap_ts.store(prev, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         };
@@ -843,7 +873,7 @@ impl WorkerTable {
             slot.epq_snap_ts.store(cur_snap, Ordering::Release);
             atomic::fence(Ordering::SeqCst);
         }
-        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam_epoch.0, v0) else {
+        let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam, v0) else {
             slot.snap_ts.store(cur_snap, Ordering::Release);
             if !has_epq {
                 slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
@@ -946,7 +976,7 @@ impl WorkerTable {
     /// bounded above by `visible`.
     #[must_use]
     pub fn oldest_txn_ts(&self, visible: &AtomicU64) -> u64 {
-        let vis = visible.load(Ordering::Acquire);
+        let vis = visible.load(Ordering::SeqCst);
         let state = self.open_txn_state.0.load(Ordering::SeqCst);
         if (state & OPEN_TXN_STATE_MASK) == OPEN_TXN_CLEAN {
             return vis;
@@ -1013,7 +1043,7 @@ impl WorkerTable {
     /// `visible` commit timestamp sampled before the GC barrier (Steam version pruning).
     #[must_use]
     pub fn open_starts(&self, visible: &AtomicU64) -> (Vec<u64>, u64) {
-        self.steam_epoch.0.fetch_add(2, Ordering::SeqCst);
+        let _window = self.steam.enter();
         let vis = visible.load(Ordering::Acquire);
         asymmetric_gc_barrier();
 
@@ -2192,30 +2222,35 @@ impl TxnStatusTable {
         self.finalize(txn_id, STATUS_ABORTED)
     }
 
-    /// Accounts for never-begun transaction IDs `[start_id, end_id)` within one already-activated
-    /// slab when a connection drops its leased ID block early, allowing the slab to retire cleanly
-    /// once all begun transactions finish.
+    /// Accounts for never-begun transaction IDs `[start_id, end_id)` when a connection drops its
+    /// leased ID block early, allowing each already-activated slab the block covers to retire
+    /// cleanly once all its begun transactions finish. Each slab is credited only the IDs inside
+    /// it, so a block reaching past its slab's end can never retire that slab early.
     pub(super) fn abandon_unused(&self, start_id: u64, end_id: u64) {
-        if start_id >= end_id {
-            return;
+        let mut next = start_id;
+        while next < end_id {
+            let Some((slab_id, ring_idx, offset)) = self.locate(next) else {
+                return;
+            };
+            let in_slab = usize::try_from(end_id.saturating_sub(next))
+                .unwrap_or(usize::MAX)
+                .min(self.slab_len.saturating_sub(offset));
+            let Some(step) = u64::try_from(in_slab).ok().filter(|&n| n > 0) else {
+                return;
+            };
+            if let Some(slab) = self.slabs.get(ring_idx) {
+                if let Ok(pin) = Self::pin_active_slab(slab, slab_id, next) {
+                    let max_len = self.slab_len;
+                    let _ = slab.finalized_count.try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |cur| Some(cur.saturating_add(in_slab).min(max_len)),
+                    );
+                    drop(pin);
+                }
+            }
+            next = next.saturating_add(step);
         }
-        let Some((slab_id, ring_idx, _)) = self.locate(start_id) else {
-            return;
-        };
-        let Some(slab) = self.slabs.get(ring_idx) else {
-            return;
-        };
-        let Ok(pin) = Self::pin_active_slab(slab, slab_id, start_id) else {
-            return;
-        };
-        let count = usize::try_from(end_id.saturating_sub(start_id)).unwrap_or(0);
-        let max_len = self.slab_len;
-        let _ = slab
-            .finalized_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_add(count).min(max_len))
-            });
-        drop(pin);
     }
 
     fn finalize(&self, txn_id: u64, target_word: u64) -> Result<()> {
@@ -2558,5 +2593,61 @@ mod tests {
         table.commit(24, 300).unwrap();
         assert_eq!(table.resolve(24), TxnStatus::Committed(300));
         assert_eq!(table.occupied_slabs(), 1);
+    }
+
+    /// AC-T1.3.6. Do: open two overlapping Steam windows, publish a snapshot while both are open,
+    /// then close them one at a time, checking the generation that publish began from at each step.
+    /// Expect: the publish overlapped a window while either is open and for every generation read
+    /// before the last one closed (two windows never cancel out the way one odd/even epoch did), so
+    /// it takes the `publish_stable` path and still pins the newest `visible`.
+    #[test]
+    fn overlapping_steam_windows_never_read_as_quiet() {
+        let workers = WorkerTable::new(4).unwrap();
+        let steam = &workers.steam;
+        let before = steam.generation();
+        let outer = workers.enter_steam_window();
+        let inner = workers.enter_steam_window();
+        let both_open = steam.generation();
+        assert!(
+            !steam.quiet_since(both_open),
+            "two open windows read as none"
+        );
+
+        let pin = AtomicU64::new(TS_UNPINNED);
+        let visible = AtomicU64::new(9);
+        assert_eq!(publish_snapshot(&pin, &visible, steam, 5), Some(9));
+        assert_eq!(pin.load(Ordering::Acquire), 9);
+
+        drop(inner);
+        assert!(!steam.quiet_since(both_open), "one window is still open");
+        drop(outer);
+        assert!(
+            !steam.quiet_since(both_open),
+            "both windows closed after it began"
+        );
+        assert!(!steam.quiet_since(before));
+        let after = steam.generation();
+        assert!(steam.quiet_since(after), "no window opened or closed since");
+    }
+
+    /// AC-T1.3.6. Do: leave txn 0 open in slab 0, begin and commit txns 6 and 7 in slab 1, then
+    /// abandon the never-begun block `[1, 6)` that reaches from slab 0 into slab 1.
+    /// Expect: only slab 1 (every ID finished or abandoned) retires; slab 0 stays active so txn 0
+    /// still commits, and retires once it has.
+    #[test]
+    fn an_abandoned_block_credits_each_slab_only_its_own_ids() {
+        let workers = WorkerTable::new(4).unwrap();
+        let table = TxnStatusTable::new(4, 2).unwrap();
+        table.begin(0).unwrap();
+        for id in 6..8u64 {
+            table.begin(id).unwrap();
+            table.commit(id, id + 1).unwrap();
+        }
+        table.abandon_unused(1, 6);
+
+        assert_eq!(table.retire_completed_advancing(&workers).unwrap(), 1);
+        table.commit(0, 50).unwrap();
+        assert_eq!(table.resolve(0), TxnStatus::Committed(50));
+        assert_eq!(table.retire_completed_advancing(&workers).unwrap(), 1);
     }
 }
