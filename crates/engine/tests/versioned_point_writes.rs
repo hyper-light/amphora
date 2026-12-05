@@ -1303,3 +1303,62 @@ fn repeatable_read_scan_keeps_its_snapshot_postgres() {
 fn repeatable_read_point_keeps_its_snapshot_postgres() {
     repeatable_read_keeps_its_first_snapshot(true, "SELECT id FROM inventory WHERE id = 2", &[]);
 }
+
+/// AC-NS.2.1: one connection commits `kv` row 2 through the deferred (unsealed parallel epoch)
+/// path, then runs `statement`, which reads row 1 or writes it before it reaches row 2; expect it
+/// to succeed and `check` to read `expected`, as if row 2 had been sealed before it began.
+fn a_reading_statement_sees_its_connections_deferred_commit(
+    statement: &str,
+    check: &str,
+    expected: i64,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_dialect_db(&dir.path().join("multi.db"), false);
+    let writer = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let _other = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    writer
+        .execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, v INT)")
+        .unwrap();
+    writer
+        .execute("CREATE TABLE dst (id INTEGER PRIMARY KEY, v INT)")
+        .unwrap();
+    writer.execute("INSERT INTO kv VALUES (1, 10)").unwrap();
+    let store = writer.versioned_storage().unwrap();
+    store.sync_through(store.newest()).unwrap();
+    writer.set_versioned_deferred_sync(true);
+    writer.execute("INSERT INTO kv VALUES (2, 20)").unwrap();
+    writer.execute(statement).unwrap();
+    assert_eq!(int_column(&writer, check), [expected], "{statement}");
+}
+
+#[test]
+fn an_insert_reading_two_rows_sees_a_deferred_commit() {
+    a_reading_statement_sees_its_connections_deferred_commit(
+        "INSERT INTO dst VALUES (1, (SELECT v FROM kv WHERE id = 1) \
+         + COALESCE((SELECT v FROM kv WHERE id = 2), 0))",
+        "SELECT coalesce(sum(v), 0) FROM dst",
+        10 + 20,
+    );
+}
+
+#[test]
+fn an_update_writing_before_it_reads_a_deferred_commit_sees_it() {
+    a_reading_statement_sees_its_connections_deferred_commit(
+        "UPDATE kv SET v = v + 1 WHERE id IN (1, 2)",
+        "SELECT sum(v) FROM kv",
+        11 + 21,
+    );
+}
+
+#[test]
+fn a_join_reaching_a_deferred_commit_after_another_row_sees_it() {
+    a_reading_statement_sees_its_connections_deferred_commit(
+        "INSERT INTO dst SELECT a.id, b.v FROM kv a CROSS JOIN kv b WHERE a.id = 1 AND b.id = 2",
+        "SELECT coalesce(sum(v), 0) FROM dst",
+        20,
+    );
+}

@@ -616,6 +616,23 @@ pub(crate) enum FastRowidOutcome {
     Fallback,
 }
 
+/// How a statement opening a cursor stands to the transaction the open begins when none is open
+/// (`AC-NS.2.1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// Inside an explicit transaction, whose snapshot every one of its statements shares.
+    InTransaction,
+    /// Its own (autocommit) transaction: a write's snapshot takes every commit published as it
+    /// begins, the connection's own deferred ones among them, so all its reads see that one
+    /// snapshot.
+    Autocommit,
+    /// Its own (autocommit) transaction, a write whose only read of a row already there is the
+    /// probe of the key it writes (`vdbe::writes_blind`): it begins without sealing the open
+    /// parallel epoch, and that probe, its first access, renews into the epoch if it meets the
+    /// epoch's commits (`Txn::takes_unsealed_renewal`).
+    AutocommitBlindWrite,
+}
+
 /// Explicit active transaction/snapshot state on a connection's [`Switch`] (`no-implicit-states`):
 /// distinguishes no active transaction, a zero-`Txn` read-only autocommit durable snapshot
 /// (`Access::Read(Snapshot)`), and a full read/write or SSI-tracked transaction
@@ -1344,13 +1361,14 @@ impl Switch {
 
     /// The connection's transaction, begun if none is open (reusing a spare `SharedTxn` shell
     /// when available to avoid per-statement `Arc<Mutex<_>>` heap allocations). Write statements
-    /// (`for_write == true`) always begin at `visible`; clean read-only `FULL` statements begin at
+    /// (`for_write == true`) always begin at `visible`, sealed first unless the statement is an
+    /// [`Opening::AutocommitBlindWrite`]; clean read-only `FULL` statements begin at
     /// `durable_visible` whenever no external undurable state or schema change exists.
     fn txn_locked(
         &self,
         state: &mut SwitchState,
         for_write: bool,
-        autocommit: bool,
+        opening: Opening,
     ) -> Result<SharedTxn> {
         match &state.tx {
             ActiveTx::Txn(txn) => return Ok(txn.clone()),
@@ -1379,7 +1397,7 @@ impl Switch {
                             match self.db.rebegin_in_place(
                                 txn,
                                 needs_latest,
-                                for_write && autocommit,
+                                for_write && opening == Opening::AutocommitBlindWrite,
                             ) {
                                 Ok(()) => {
                                     if mode == SyncMode::Off && !for_write {
@@ -1421,7 +1439,7 @@ impl Switch {
             .take()
             .unwrap_or_else(|| TxnScratch::new(self.db.v.clock.budget()));
         let mut began = if needs_latest {
-            if for_write && autocommit {
+            if for_write && opening == Opening::AutocommitBlindWrite {
                 self.db.begin_with_scratch_unsealed(scratch)?
             } else {
                 self.db.begin_with_scratch(scratch)?
@@ -1459,7 +1477,7 @@ impl Switch {
         &self,
         state: &mut SwitchState,
         for_write: bool,
-        autocommit: bool,
+        opening: Opening,
     ) -> Result<Access> {
         match &state.tx {
             ActiveTx::Txn(txn) => return Ok(Access::Write(txn.clone())),
@@ -1472,7 +1490,7 @@ impl Switch {
             ActiveTx::None => {}
         }
         if !for_write
-            && autocommit
+            && opening != Opening::InTransaction
             && state.failed.is_none()
             && state.statements.is_empty()
             && state.named.is_empty()
@@ -1510,13 +1528,13 @@ impl Switch {
                 self.db.v.clock.close_snapshot_slot(slot);
             }
         }
-        self.txn_locked(state, for_write, autocommit)
+        self.txn_locked(state, for_write, opening)
             .map(Access::Write)
     }
 
     fn txn(&self) -> Result<SharedTxn> {
         let mut state = self.state.lock();
-        self.txn_locked(&mut state, true, false)
+        self.txn_locked(&mut state, true, Opening::InTransaction)
     }
 
     /// Rebinds a recycled [`VersionedCursor`] in place when it matches `(self.db, root_page)` at
@@ -1528,7 +1546,7 @@ impl Switch {
         cursor: &mut VersionedCursor,
         root_page: i64,
         for_write: bool,
-        autocommit: bool,
+        opening: Opening,
     ) -> Result<bool> {
         let tree = tree_of(root_page)?;
         let catalog_epoch = self.db.v.catalog_epoch();
@@ -1537,7 +1555,7 @@ impl Switch {
         }
         let access = {
             let mut state = self.state.lock();
-            self.access_for_open(&mut state, for_write, autocommit)?
+            self.access_for_open(&mut state, for_write, opening)?
         };
         cursor.rebind(access)?;
         Ok(true)
@@ -1659,11 +1677,11 @@ impl Switch {
         index: Option<Arc<IndexInfo>>,
         pager: Arc<Pager>,
     ) -> Result<VersionedCursor> {
-        self.cursor_with_access(root_page, index, pager, true, false)
+        self.cursor_with_access(root_page, index, pager, true, Opening::InTransaction)
     }
 
-    /// [`Switch::cursor`], passing whether the statement may write (`for_write`) and whether it is
-    /// executing in autocommit mode (`autocommit`): clean read-only autocommit `FULL` statements
+    /// [`Switch::cursor`], passing whether the statement may write (`for_write`) and how it stands
+    /// to its transaction ([`Opening`]): clean read-only autocommit `FULL` statements
     /// use `Access::Read(Snapshot)` with zero `Txn` allocation, zero per-row locks, and zero
     /// flushes, whereas write and explicit-transaction statements open a full `SharedTxn`.
     pub fn cursor_with_access(
@@ -1672,7 +1690,7 @@ impl Switch {
         index: Option<Arc<IndexInfo>>,
         pager: Arc<Pager>,
         for_write: bool,
-        autocommit: bool,
+        opening: Opening,
     ) -> Result<VersionedCursor> {
         let tree = tree_of(root_page)?;
         let (order, access) = {
@@ -1713,7 +1731,7 @@ impl Switch {
                     KeyOrder::rowid()
                 }
             };
-            let access = self.access_for_open(&mut state, for_write, autocommit)?;
+            let access = self.access_for_open(&mut state, for_write, opening)?;
             (order, access)
         };
         VersionedCursor::new(self.db.clone(), tree, order, access, pager)
@@ -1841,7 +1859,7 @@ impl Switch {
     /// journal), so the statement can be undone alone (`AC-NS.2.3`'s savepoints).
     pub fn begin_statement(&self) -> Result<()> {
         let mut state = self.state.lock();
-        let shared = self.txn_locked(&mut state, true, false)?;
+        let shared = self.txn_locked(&mut state, true, Opening::InTransaction)?;
         let sp = shared
             .lock()
             .as_ref()
@@ -1855,7 +1873,7 @@ impl Switch {
     /// Opens SQL's savepoint `name` (`SAVEPOINT name`) in the connection's transaction.
     pub fn push_named(&self, name: &str) -> Result<()> {
         let mut state = self.state.lock();
-        let shared = self.txn_locked(&mut state, true, false)?;
+        let shared = self.txn_locked(&mut state, true, Opening::InTransaction)?;
         let sp = shared
             .lock()
             .as_ref()

@@ -2747,10 +2747,52 @@ pub(crate) fn reads_pager_directly(insns: &[(Insn, usize)]) -> bool {
     })
 }
 
+/// Whether `insns` write blind: the only read of a row already there is one `NotExists` probe of
+/// the key written (`Opening::AutocommitBlindWrite`). Every other instruction is one that reads no
+/// row, runs no loop, and calls out to no function or subprogram that could; any instruction not
+/// named here makes the program reading, which costs at most a seal at its begin.
+pub(crate) fn writes_blind(insns: &[(Insn, usize)]) -> bool {
+    let mut probed = false;
+    insns.iter().all(|(insn, _)| match insn {
+        Insn::NotExists { .. } => !std::mem::replace(&mut probed, true),
+        Insn::Init { .. }
+        | Insn::Transaction { .. }
+        | Insn::Goto { .. }
+        | Insn::Halt { .. }
+        | Insn::HaltIfNull { .. }
+        | Insn::Noop
+        | Insn::Integer { .. }
+        | Insn::Int64 { .. }
+        | Insn::Real { .. }
+        | Insn::String8 { .. }
+        | Insn::Blob { .. }
+        | Insn::Null { .. }
+        | Insn::Variable { .. }
+        | Insn::Copy { .. }
+        | Insn::Affinity { .. }
+        | Insn::TypeCheck { .. }
+        | Insn::MustBeInt { .. }
+        | Insn::SoftNull { .. }
+        | Insn::RealAffinity { .. }
+        | Insn::Cast { .. }
+        | Insn::NotNull { .. }
+        | Insn::IsNull { .. }
+        | Insn::MakeRecord { .. }
+        | Insn::OpenWrite { .. }
+        | Insn::NewRowid { .. }
+        | Insn::Insert { .. }
+        | Insn::IdxInsert { .. }
+        | Insn::Close { .. } => true,
+        _ => false,
+    })
+}
+
 #[derive(Clone)]
 pub struct Program {
     pub(crate) prepared: Arc<PreparedProgram>,
     pub connection: Arc<Connection>,
+    /// [`writes_blind`] of the program's instructions, decided once as it is bound.
+    writes_blind: bool,
 }
 
 /// Captures connection settings at statement preparation time for cache invalidation.
@@ -2793,10 +2835,7 @@ impl PrepareContext {
 
 impl PreparedProgram {
     pub fn bind(self: Arc<Self>, connection: Arc<Connection>) -> Program {
-        Program {
-            prepared: self,
-            connection,
-        }
+        Program::from_prepared(self, connection)
     }
 
     pub fn is_compatible_with(&self, connection: &Connection) -> bool {
@@ -2816,15 +2855,30 @@ impl Program {
     }
 
     pub fn from_prepared(prepared: Arc<PreparedProgram>, connection: Arc<Connection>) -> Self {
+        let writes_blind = !prepared.is_readonly() && writes_blind(&prepared.insns);
         Self {
             prepared,
             connection,
+            writes_blind,
         }
     }
 
     #[inline]
     pub fn is_readonly(&self) -> bool {
         self.prepared().is_readonly()
+    }
+
+    /// How the program stands to the transaction its first versioned cursor begins.
+    #[inline]
+    pub(crate) fn opening(&self) -> crate::storage::versioned::switch::Opening {
+        use crate::storage::versioned::switch::Opening;
+        if !self.connection.get_auto_commit() {
+            Opening::InTransaction
+        } else if self.writes_blind {
+            Opening::AutocommitBlindWrite
+        } else {
+            Opening::Autocommit
+        }
     }
 }
 

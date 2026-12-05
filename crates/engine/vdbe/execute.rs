@@ -1430,9 +1430,9 @@ pub fn op_open_read(
     if *db == crate::MAIN_DB_ID {
         if let Some(switch) = program.connection.main_versioned() {
             let for_write = !program.is_readonly();
-            let autocommit = program.connection.get_auto_commit();
+            let opening = program.opening();
             if try_reuse_versioned_cursor(
-                state, *cursor_id, switch, *root_page, for_write, autocommit,
+                state, *cursor_id, switch, *root_page, for_write, opening,
             )? {
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
@@ -1444,7 +1444,7 @@ pub fn op_open_read(
                 *root_page,
                 &pager,
                 for_write,
-                autocommit,
+                opening,
             )? {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;
@@ -1453,10 +1453,8 @@ pub fn op_open_read(
         }
     } else if let Some(switch) = program.connection.versioned_for(*db) {
         let for_write = !program.is_readonly();
-        let autocommit = program.connection.get_auto_commit();
-        if try_reuse_versioned_cursor(
-            state, *cursor_id, &switch, *root_page, for_write, autocommit,
-        )? {
+        let opening = program.opening();
+        if try_reuse_versioned_cursor(state, *cursor_id, &switch, *root_page, for_write, opening)? {
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
@@ -1467,7 +1465,7 @@ pub fn op_open_read(
             *root_page,
             &pager,
             for_write,
-            autocommit,
+            opening,
         )? {
             replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
             state.pc += 1;
@@ -16481,7 +16479,7 @@ fn try_reuse_versioned_cursor(
     switch: &crate::storage::versioned::switch::Switch,
     root_page: i64,
     for_write: bool,
-    autocommit: bool,
+    opening: crate::storage::versioned::switch::Opening,
 ) -> Result<bool> {
     if let Some(mut kept) = state
         .versioned_kept
@@ -16492,7 +16490,7 @@ fn try_reuse_versioned_cursor(
             if let Some(vcursor) = (cursor.as_mut() as &mut dyn Any)
                 .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>(
             ) {
-                switch.try_rebind_cursor(vcursor, root_page, for_write, autocommit)?
+                switch.try_rebind_cursor(vcursor, root_page, for_write, opening)?
             } else {
                 false
             }
@@ -16516,7 +16514,7 @@ fn versioned_cursor(
     root_page: i64,
     pager: &Arc<Pager>,
     for_write: bool,
-    autocommit: bool,
+    opening: crate::storage::versioned::switch::Opening,
 ) -> Result<Option<Cursor>> {
     let index = match cursor_type {
         CursorType::BTreeTable(table) if table.has_rowid => None,
@@ -16533,7 +16531,7 @@ fn versioned_cursor(
         _ => return Ok(None),
     };
     let cursor = switch
-        .cursor_with_access(root_page, index, pager.clone(), for_write, autocommit)?
+        .cursor_with_access(root_page, index, pager.clone(), for_write, opening)?
         .watched_by(conn);
     Ok(Some(Cursor::new_btree_dyn(Box::new(cursor))))
 }
@@ -16636,10 +16634,9 @@ pub fn op_open_write(
         // By database, as in `op_open_read`.
         if *db == crate::MAIN_DB_ID {
             if let Some(switch) = program.connection.main_versioned() {
-                let autocommit = program.connection.get_auto_commit();
-                if try_reuse_versioned_cursor(
-                    state, *cursor_id, switch, root_page, true, autocommit,
-                )? {
+                let opening = program.opening();
+                if try_reuse_versioned_cursor(state, *cursor_id, switch, root_page, true, opening)?
+                {
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
                 }
@@ -16650,7 +16647,7 @@ pub fn op_open_write(
                     root_page,
                     &pager,
                     true,
-                    autocommit,
+                    opening,
                 )? {
                     replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                     state.pc += 1;
@@ -16658,9 +16655,8 @@ pub fn op_open_write(
                 }
             }
         } else if let Some(switch) = program.connection.versioned_for(*db) {
-            let autocommit = program.connection.get_auto_commit();
-            if try_reuse_versioned_cursor(state, *cursor_id, &switch, root_page, true, autocommit)?
-            {
+            let opening = program.opening();
+            if try_reuse_versioned_cursor(state, *cursor_id, &switch, root_page, true, opening)? {
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
             }
@@ -16671,7 +16667,7 @@ pub fn op_open_write(
                 root_page,
                 &pager,
                 true,
-                autocommit,
+                opening,
             )? {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;

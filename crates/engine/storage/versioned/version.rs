@@ -2055,7 +2055,7 @@ pub struct Txn {
     /// or snapshot shift (`renew`, `follow`) so cursors can detect self-writes in O(1).
     mutation_seq: u64,
     /// Its snapshot was pinned at `visible` without sealing the active parallel epoch (an
-    /// autocommit write statement's, [`Clock::begin_with_scratch_unsealed`]): only such a snapshot
+    /// autocommit blind write's, [`Clock::begin_with_scratch_unsealed`]): only such a snapshot
     /// may move forward before its first read or write ([`Txn::takes_unsealed_renewal`]); any
     /// other is fixed for the transaction's life, as REPEATABLE READ and SERIALIZABLE require.
     seal_deferred: bool,
@@ -4510,8 +4510,8 @@ impl Clock {
     }
 
     /// Like [`Clock::begin_with_scratch`], without sealing the active parallel write epoch first:
-    /// used strictly for autocommit write statements (`Switch::txn_locked`), which seal and renew
-    /// lazily if they scan or encounter a key committed in the active unsealed epoch.
+    /// used strictly for autocommit blind writes (`switch::Opening::AutocommitBlindWrite`), whose
+    /// one probe seals and renews lazily if it meets a key committed in the active unsealed epoch.
     pub(crate) fn begin_with_scratch_unsealed(&self, scratch: TxnScratch) -> Result<Txn> {
         let mut txn = self.begin_with_scratch_at_visible(scratch)?;
         txn.seal_deferred = self.has_unsealed_epoch();
