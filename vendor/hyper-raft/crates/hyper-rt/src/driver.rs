@@ -15,7 +15,8 @@ use crate::registry::SlotHolder;
 pub struct Completion {
     /// The word the submitter attached (a packed waker word, or a driver-private tag).
     pub user_data: u64,
-    /// The operation's result as the OS reports it (bytes, or a negated errno).
+    /// The operation's result as the OS reports it (bytes, or a negated errno); a handle's readiness
+    /// completion carries its news instead ([`crate::interests::HandleNews`]).
     pub result: i32,
 }
 
@@ -193,7 +194,9 @@ pub trait Driver {
     /// on Unix, a `SOCKET` on Windows): epoll `EPOLLIN`/`EPOLLOUT`, kqueue `EVFILT_READ`/`EVFILT_WRITE`, IOCP
     /// one AFD poll per socket. `tag` names the handle and its kind ([`crate::interests::socket_tag_of`]). A
     /// driver may make the registration in its next `wait` (kqueue on macOS); one the OS refuses there
-    /// arrives as a completion carrying `tag` and the negated OS error code, which refuses the handle's waits.
+    /// arrives as a completion carrying `tag` and the directions refused with the OS error code
+    /// ([`crate::interests::HandleNews`]), which refuses those directions' waits. Such a driver reports a
+    /// handle at most once a wait, its news merged.
     fn arm(&mut self, raw: i32, want: crate::interests::Readiness, tag: u64)
     -> Result<(), RtError>;
 

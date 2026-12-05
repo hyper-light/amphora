@@ -8,7 +8,7 @@
 //!   once and re-arms its socket once;
 //! - **pipelined**: `DEPTH` requests in one write, then their replies.
 //!
-//! over TCP on loopback and a local (Unix) stream, at 1, 8 and 32 clients. Each row reports round trips a
+//! over TCP on loopback and, on Unix (whose std client is `UnixStream`), a local stream, at 1, 8 and 32 clients. Each row reports round trips a
 //! second over the row and the client-side round-trip latency at p50, p99 and p99.9, from at least
 //! Wilks' 2,995 samples a row [WILKS], so the 99.9th percentile is a one-sided 95% bound. The clients are
 //! the same std code in every build; only the shard differs.
@@ -26,9 +26,11 @@
 )]
 
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[cfg(unix)]
 use hyper_rt::local::{LocalListener, LocalStream};
 use hyper_rt::runtime::{Runtime, RuntimeConfig};
 use hyper_rt::tcp::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -65,12 +67,56 @@ fn config(clients: usize) -> RuntimeConfig {
 #[derive(Clone, Copy)]
 enum Transport {
     Tcp,
+    #[cfg(unix)]
     Local,
+}
+
+/// The transports a run measures.
+const TRANSPORTS: &[Transport] = &[
+    Transport::Tcp,
+    #[cfg(unix)]
+    Transport::Local,
+];
+
+/// Where a row's server listens: its loopback port, or its local stream's socket file.
+#[derive(Clone)]
+enum Endpoint {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Local(PathBuf),
+}
+
+impl Endpoint {
+    fn connect(&self) -> Client {
+        match self {
+            Endpoint::Tcp(addr) => {
+                let s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_nodelay(true).unwrap();
+                Client::Tcp(s)
+            }
+            #[cfg(unix)]
+            Endpoint::Local(path) => {
+                Client::Local(std::os::unix::net::UnixStream::connect(path).unwrap())
+            }
+        }
+    }
+
+    /// Removes a local stream's socket file once its row is done.
+    fn remove(&self) {
+        match self {
+            Endpoint::Tcp(_) => {}
+            #[cfg(unix)]
+            Endpoint::Local(path) => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 }
 
 /// A client's blocking socket.
 enum Client {
     Tcp(std::net::TcpStream),
+    #[cfg(unix)]
     Local(std::os::unix::net::UnixStream),
 }
 
@@ -81,6 +127,7 @@ impl Client {
                 s.write_all(out).unwrap();
                 s.read_exact(back).unwrap();
             }
+            #[cfg(unix)]
             Client::Local(s) => {
                 s.write_all(out).unwrap();
                 s.read_exact(back).unwrap();
@@ -103,6 +150,7 @@ async fn echo_tcp(stream: TcpStream) {
     }
 }
 
+#[cfg(unix)]
 async fn echo_local(stream: LocalStream) {
     let mut buf = vec![0u8; REQUEST * DEPTH * 4];
     loop {
@@ -117,6 +165,7 @@ async fn echo_local(stream: LocalStream) {
     }
 }
 
+#[cfg(unix)]
 fn socket_path() -> PathBuf {
     let base = std::env::var_os("HOME").map_or_else(
         || PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
@@ -131,23 +180,25 @@ fn socket_path() -> PathBuf {
 /// Round trips a second and the sorted latencies, nanoseconds, of one row.
 fn row(transport: Transport, clients: usize, depth: usize) -> (f64, Vec<u64>) {
     let rt = Runtime::start(&config(clients)).unwrap();
-    let path = socket_path();
-    let (addr_tx, addr_rx) = std::sync::mpsc::channel::<Option<SocketAddr>>();
-    let at = path.clone();
+    let (at_tx, at_rx) = std::sync::mpsc::channel::<Endpoint>();
     let shard = rt.shard_ids()[0];
     rt.spawn_on(shard, async move {
         match transport {
             Transport::Tcp => {
                 let listener =
                     TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 1024).unwrap();
-                addr_tx.send(Some(listener.local_addr().unwrap())).unwrap();
+                at_tx
+                    .send(Endpoint::Tcp(listener.local_addr().unwrap()))
+                    .unwrap();
                 while let Ok(stream) = listener.accept().await {
                     hyper_rt::futures::spawn_detached(echo_tcp(stream)).unwrap();
                 }
             }
+            #[cfg(unix)]
             Transport::Local => {
-                let listener = LocalListener::bind(&at, 1024).unwrap();
-                addr_tx.send(None).unwrap();
+                let path = socket_path();
+                let listener = LocalListener::bind(&path, 1024).unwrap();
+                at_tx.send(Endpoint::Local(path)).unwrap();
                 while let Ok(stream) = listener.accept().await {
                     hyper_rt::futures::spawn_detached(echo_local(stream)).unwrap();
                 }
@@ -155,24 +206,15 @@ fn row(transport: Transport, clients: usize, depth: usize) -> (f64, Vec<u64>) {
         }
     })
     .unwrap();
-    let addr = addr_rx.recv().unwrap();
+    let endpoint = at_rx.recv().unwrap();
     let per_client = TRIPS.div_ceil(clients);
     let start = std::sync::Arc::new(std::sync::Barrier::new(clients + 1));
     let threads: Vec<_> = (0..clients)
         .map(|_| {
             let start = start.clone();
-            let path = path.clone();
+            let endpoint = endpoint.clone();
             std::thread::spawn(move || {
-                let mut client = match transport {
-                    Transport::Tcp => {
-                        let s = std::net::TcpStream::connect(addr.unwrap()).unwrap();
-                        s.set_nodelay(true).unwrap();
-                        Client::Tcp(s)
-                    }
-                    Transport::Local => {
-                        Client::Local(std::os::unix::net::UnixStream::connect(&path).unwrap())
-                    }
-                };
+                let mut client = endpoint.connect();
                 let out = vec![7u8; REQUEST * depth];
                 let mut back = vec![0u8; REQUEST * depth];
                 for _ in 0..WARM {
@@ -198,7 +240,7 @@ fn row(transport: Transport, clients: usize, depth: usize) -> (f64, Vec<u64>) {
         .collect();
     let elapsed = began.elapsed().as_secs_f64();
     drop(rt);
-    let _ = std::fs::remove_file(&path);
+    endpoint.remove();
     latencies.sort_unstable();
     ((latencies.len() * depth) as f64 / elapsed, latencies)
 }
@@ -210,12 +252,13 @@ fn quantile(sorted: &[u64], q: f64) -> u64 {
 
 fn main() {
     let label = std::env::var("PINGPONG_LABEL").unwrap_or_else(|_| "run".into());
-    for transport in [Transport::Tcp, Transport::Local] {
+    for &transport in TRANSPORTS {
         for depth in [1, DEPTH] {
             for clients in [1usize, 8, 32] {
                 let (rate, latencies) = row(transport, clients, depth);
                 let name = match transport {
                     Transport::Tcp => "tcp",
+                    #[cfg(unix)]
                     Transport::Local => "uds",
                 };
                 println!(

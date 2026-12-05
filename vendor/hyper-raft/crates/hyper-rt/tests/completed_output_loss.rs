@@ -85,9 +85,11 @@ fn completed_output_is_not_retained_by_the_owner_after_a_driver_loss_error() {
         let task =
             hyper_rt::futures::current_task().expect("the root owns its public task context");
         // A public interest queued by this poll is applied after its returned T was produced.
-        hyper_rt::registry::with_current(|ctx| ctx.register_interest(0, hyper_rt::interests::tag_of(0), false, task.0))
-            .unwrap()
-            .unwrap();
+        hyper_rt::registry::with_current(|ctx| {
+            ctx.register_interest(0, hyper_rt::interests::tag_of(0), false, task.0)
+        })
+        .unwrap()
+        .unwrap();
         output
     });
     let arm_lost = faults.try_recv().is_ok();

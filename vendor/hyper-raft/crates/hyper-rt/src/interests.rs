@@ -103,6 +103,90 @@ impl Readiness {
     }
 }
 
+/// What a handle's completion reports: the directions that fired, and the directions whose registration
+/// the OS refused ([`crate::driver::Driver::arm`]). A driver reports a handle at most once a wait, its news
+/// merged ([`HandleNews::merge`]), so the loop never arms again a direction that fires later in the same
+/// batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandleNews {
+    /// The directions that fired.
+    pub fired: Readiness,
+    /// The directions whose registration the OS refused, if any.
+    pub refused: Option<Refusal>,
+}
+
+/// Directions whose registration the OS refused, and the code it refused them with (an `errno`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The directions refused: both for a descriptor the OS does not hold open (`EBADF`), else the
+    /// direction whose filter it refused.
+    pub directions: Readiness,
+    /// The OS error code, positive.
+    pub code: i32,
+}
+
+/// Format: a refusal's `result` is negative, its magnitude the code above the refused directions' two bits
+/// above the fired directions' two.
+const REFUSED_SHIFT: u32 = 2;
+/// Format: see [`REFUSED_SHIFT`].
+const CODE_SHIFT: u32 = 4;
+
+impl HandleNews {
+    /// The news a completion's `result` carries: a non-negative `result` is the directions that fired.
+    pub fn of(result: i32) -> HandleNews {
+        if result >= 0 {
+            return HandleNews {
+                fired: Readiness::from_bits(result),
+                refused: None,
+            };
+        }
+        let packed = result.checked_neg().unwrap_or(i32::MAX);
+        HandleNews {
+            fired: Readiness::from_bits(packed),
+            refused: Some(Refusal {
+                directions: Readiness::from_bits(packed.checked_shr(REFUSED_SHIFT).unwrap_or(0)),
+                code: packed.checked_shr(CODE_SHIFT).unwrap_or(0),
+            }),
+        }
+    }
+
+    /// The `result` a completion carries this news in ([`HandleNews::of`]); a code past what it can carry
+    /// (no `errno` is) is carried as the largest it can.
+    pub fn result(self) -> i32 {
+        let Some(refusal) = self.refused else {
+            return self.fired.bits();
+        };
+        let code = refusal
+            .code
+            .clamp(1, i32::MAX.checked_shr(CODE_SHIFT).unwrap_or(1));
+        let packed = code.checked_shl(CODE_SHIFT).unwrap_or(0)
+            | refusal
+                .directions
+                .bits()
+                .checked_shl(REFUSED_SHIFT)
+                .unwrap_or(0)
+            | self.fired.bits();
+        packed.checked_neg().unwrap_or(i32::MIN)
+    }
+
+    /// Both news at once: the directions either fired, and the directions either refused, under the first
+    /// refusal's code.
+    #[must_use]
+    pub fn merge(self, other: HandleNews) -> HandleNews {
+        let refused = match (self.refused, other.refused) {
+            (Some(first), Some(second)) => Some(Refusal {
+                directions: first.directions.union(second.directions),
+                code: first.code,
+            }),
+            (first, second) => first.or(second),
+        };
+        HandleNews {
+            fired: self.fired.union(other.fired),
+            refused,
+        }
+    }
+}
+
 /// Format: the end of a list, and an empty table slot.
 const END: u32 = u32::MAX;
 

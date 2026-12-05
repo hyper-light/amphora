@@ -24,7 +24,7 @@ use crate::attribution::{self, Attribution, Tracker};
 use crate::control::Control;
 use crate::driver::{Completion, Driver, DriverKind, DriverSeed, Kick};
 use crate::error::RtError;
-use crate::interests::{self, Interests, Readiness};
+use crate::interests::{self, Interests};
 use crate::machine::wake::WakeTrack;
 use crate::mem::Encoded;
 use crate::park_cost::ParkCost;
@@ -993,22 +993,22 @@ impl Shard {
                 continue;
             };
             let desk = &self.desk;
-            if completion.result < 0 {
-                // The OS refused the registration the driver made for this handle (`Driver::arm`).
+            let news = interests::HandleNews::of(completion.result);
+            if let Some(refused) = news.refused {
+                // The OS refused the registration the driver made for this handle (`Driver::arm`), in the
+                // directions it names: a waiter in another direction keeps its registration.
                 count(&self.desk.live.interests_refused, 1);
                 let refusal = RtError::DriverRefused {
                     call: "readiness registration",
-                    code: completion.result.checked_neg(),
+                    code: Some(refused.code),
                 };
                 self.core
                     .waiting
-                    .fire(raw, Readiness::READ.union(Readiness::WRITE), |word, ticket| {
+                    .fire(raw, refused.directions, |word, ticket| {
                         desk.refuse_wait(ticket, Encoded::from_word(word), refusal.clone());
                     });
-                continue;
             }
-            let fired = Readiness::from_bits(completion.result);
-            let left = self.core.waiting.fire(raw, fired, |word, ticket| {
+            let left = self.core.waiting.fire(raw, news.fired, |word, ticket| {
                 desk.fire_wait(ticket, Encoded::from_word(word));
             });
             // Armed again with the tag it fired with, which names its kind as its registration did.

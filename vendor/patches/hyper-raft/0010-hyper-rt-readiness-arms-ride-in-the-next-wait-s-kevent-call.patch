@@ -1,5 +1,5 @@
 Subject: hyper-rt readiness arms ride in the next wait's kevent call and sockets skip the FIFO fstat
-Why: 1000X-W2, wall 3 of RES-1000X-ENGINE-WIRE: on macOS every WouldBlock made fstat plus a standalone kevent(EV_ADD|EV_ONESHOT) before the wait's own kevent. The arm's changes now ride in the next wait's changelist (one-shot as before, so a closed and reused descriptor is never mistaken for the one registered before it) and a socket the crate opened (interests::SOCKET_TAG) is never asked its kind, so a FIFO alone keeps its select path: 3 driver system calls a wait down to 1 (kqueue tests, red-first 128 kevent/64 fstat to 64/0 over 64 rounds). A registration the OS refuses inside the wait comes back as a negated code that refuses its handle's waits. Also AtomicU64::fetch_update to try_update (deprecated in Rust 1.99).
+Why: 1000X-W2, wall 3 of RES-1000X-ENGINE-WIRE: on macOS every WouldBlock made fstat plus a standalone kevent(EV_ADD|EV_ONESHOT) before the wait's own kevent. The arm's changes now ride in the next wait's changelist (one-shot as before, so a closed and reused descriptor is never mistaken for the one registered before it) and a socket the crate opened (interests::SOCKET_TAG) is never asked its kind, so a FIFO alone keeps its select path: 3 driver system calls a wait down to 1 (kqueue tests, red-first 128 kevent/64 fstat to 64/0 over 64 rounds). Changes made early ask their receipts (EV_RECEIPT) into a buffer with room for no more, so they drain no kick or readiness, and hold only refusals, one a handle; a wait reports each handle once, its directions merged; an arm takes back what an earlier arm left under its number; a refusal names its directions (HandleNews: both for EBADF, else the refused filter's); a failed kevent keeps its changes: REV-1000X-HYPER-RT's seven blockers, each red first. Also AtomicU64::fetch_update to try_update (deprecated in Rust 1.99).
 
 diff --git a/crates/hyper-rt/Cargo.toml b/crates/hyper-rt/Cargo.toml
 index aacf9457546da38eec8fa4b2b5d84b78ae5b2fdd..723b1efa3c4b991b18429f447ad4f5d6d313ade4 100644
@@ -15,10 +15,10 @@ index aacf9457546da38eec8fa4b2b5d84b78ae5b2fdd..723b1efa3c4b991b18429f447ad4f5d6
 +harness = false
 diff --git a/crates/hyper-rt/benches/socket_pingpong.rs b/crates/hyper-rt/benches/socket_pingpong.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686bf4086f74
+index 0000000000000000000000000000000000000000..1fbe76641da03acd4b0ccdf81a353c26d9f7652b
 --- /dev/null
 +++ b/crates/hyper-rt/benches/socket_pingpong.rs
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,274 @@
 +//! Request and reply over real sockets through one shard: `cargo bench -p hyper-rt --bench socket_pingpong`.
 +//!
 +//! One shard serves an echo task per connection (`read`, then `write_all` of what it read), each read
@@ -29,7 +29,7 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +//!   once and re-arms its socket once;
 +//! - **pipelined**: `DEPTH` requests in one write, then their replies.
 +//!
-+//! over TCP on loopback and a local (Unix) stream, at 1, 8 and 32 clients. Each row reports round trips a
++//! over TCP on loopback and, on Unix (whose std client is `UnixStream`), a local stream, at 1, 8 and 32 clients. Each row reports round trips a
 +//! second over the row and the client-side round-trip latency at p50, p99 and p99.9, from at least
 +//! Wilks' 2,995 samples a row [WILKS], so the 99.9th percentile is a one-sided 95% bound. The clients are
 +//! the same std code in every build; only the shard differs.
@@ -47,9 +47,11 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +)]
 +
 +use std::io::{Read, Write};
++#[cfg(unix)]
 +use std::path::PathBuf;
 +use std::time::Instant;
 +
++#[cfg(unix)]
 +use hyper_rt::local::{LocalListener, LocalStream};
 +use hyper_rt::runtime::{Runtime, RuntimeConfig};
 +use hyper_rt::tcp::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -86,12 +88,56 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +#[derive(Clone, Copy)]
 +enum Transport {
 +    Tcp,
++    #[cfg(unix)]
 +    Local,
++}
++
++/// The transports a run measures.
++const TRANSPORTS: &[Transport] = &[
++    Transport::Tcp,
++    #[cfg(unix)]
++    Transport::Local,
++];
++
++/// Where a row's server listens: its loopback port, or its local stream's socket file.
++#[derive(Clone)]
++enum Endpoint {
++    Tcp(SocketAddr),
++    #[cfg(unix)]
++    Local(PathBuf),
++}
++
++impl Endpoint {
++    fn connect(&self) -> Client {
++        match self {
++            Endpoint::Tcp(addr) => {
++                let s = std::net::TcpStream::connect(addr).unwrap();
++                s.set_nodelay(true).unwrap();
++                Client::Tcp(s)
++            }
++            #[cfg(unix)]
++            Endpoint::Local(path) => {
++                Client::Local(std::os::unix::net::UnixStream::connect(path).unwrap())
++            }
++        }
++    }
++
++    /// Removes a local stream's socket file once its row is done.
++    fn remove(&self) {
++        match self {
++            Endpoint::Tcp(_) => {}
++            #[cfg(unix)]
++            Endpoint::Local(path) => {
++                let _ = std::fs::remove_file(path);
++            }
++        }
++    }
 +}
 +
 +/// A client's blocking socket.
 +enum Client {
 +    Tcp(std::net::TcpStream),
++    #[cfg(unix)]
 +    Local(std::os::unix::net::UnixStream),
 +}
 +
@@ -102,6 +148,7 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +                s.write_all(out).unwrap();
 +                s.read_exact(back).unwrap();
 +            }
++            #[cfg(unix)]
 +            Client::Local(s) => {
 +                s.write_all(out).unwrap();
 +                s.read_exact(back).unwrap();
@@ -124,6 +171,7 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +    }
 +}
 +
++#[cfg(unix)]
 +async fn echo_local(stream: LocalStream) {
 +    let mut buf = vec![0u8; REQUEST * DEPTH * 4];
 +    loop {
@@ -138,6 +186,7 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +    }
 +}
 +
++#[cfg(unix)]
 +fn socket_path() -> PathBuf {
 +    let base = std::env::var_os("HOME").map_or_else(
 +        || PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
@@ -152,23 +201,25 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +/// Round trips a second and the sorted latencies, nanoseconds, of one row.
 +fn row(transport: Transport, clients: usize, depth: usize) -> (f64, Vec<u64>) {
 +    let rt = Runtime::start(&config(clients)).unwrap();
-+    let path = socket_path();
-+    let (addr_tx, addr_rx) = std::sync::mpsc::channel::<Option<SocketAddr>>();
-+    let at = path.clone();
++    let (at_tx, at_rx) = std::sync::mpsc::channel::<Endpoint>();
 +    let shard = rt.shard_ids()[0];
 +    rt.spawn_on(shard, async move {
 +        match transport {
 +            Transport::Tcp => {
 +                let listener =
 +                    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 1024).unwrap();
-+                addr_tx.send(Some(listener.local_addr().unwrap())).unwrap();
++                at_tx
++                    .send(Endpoint::Tcp(listener.local_addr().unwrap()))
++                    .unwrap();
 +                while let Ok(stream) = listener.accept().await {
 +                    hyper_rt::futures::spawn_detached(echo_tcp(stream)).unwrap();
 +                }
 +            }
++            #[cfg(unix)]
 +            Transport::Local => {
-+                let listener = LocalListener::bind(&at, 1024).unwrap();
-+                addr_tx.send(None).unwrap();
++                let path = socket_path();
++                let listener = LocalListener::bind(&path, 1024).unwrap();
++                at_tx.send(Endpoint::Local(path)).unwrap();
 +                while let Ok(stream) = listener.accept().await {
 +                    hyper_rt::futures::spawn_detached(echo_local(stream)).unwrap();
 +                }
@@ -176,24 +227,15 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +        }
 +    })
 +    .unwrap();
-+    let addr = addr_rx.recv().unwrap();
++    let endpoint = at_rx.recv().unwrap();
 +    let per_client = TRIPS.div_ceil(clients);
 +    let start = std::sync::Arc::new(std::sync::Barrier::new(clients + 1));
 +    let threads: Vec<_> = (0..clients)
 +        .map(|_| {
 +            let start = start.clone();
-+            let path = path.clone();
++            let endpoint = endpoint.clone();
 +            std::thread::spawn(move || {
-+                let mut client = match transport {
-+                    Transport::Tcp => {
-+                        let s = std::net::TcpStream::connect(addr.unwrap()).unwrap();
-+                        s.set_nodelay(true).unwrap();
-+                        Client::Tcp(s)
-+                    }
-+                    Transport::Local => {
-+                        Client::Local(std::os::unix::net::UnixStream::connect(&path).unwrap())
-+                    }
-+                };
++                let mut client = endpoint.connect();
 +                let out = vec![7u8; REQUEST * depth];
 +                let mut back = vec![0u8; REQUEST * depth];
 +                for _ in 0..WARM {
@@ -219,7 +261,7 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +        .collect();
 +    let elapsed = began.elapsed().as_secs_f64();
 +    drop(rt);
-+    let _ = std::fs::remove_file(&path);
++    endpoint.remove();
 +    latencies.sort_unstable();
 +    ((latencies.len() * depth) as f64 / elapsed, latencies)
 +}
@@ -231,12 +273,13 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +
 +fn main() {
 +    let label = std::env::var("PINGPONG_LABEL").unwrap_or_else(|_| "run".into());
-+    for transport in [Transport::Tcp, Transport::Local] {
++    for &transport in TRANSPORTS {
 +        for depth in [1, DEPTH] {
 +            for clients in [1usize, 8, 32] {
 +                let (rate, latencies) = row(transport, clients, depth);
 +                let name = match transport {
 +                    Transport::Tcp => "tcp",
++                    #[cfg(unix)]
 +                    Transport::Local => "uds",
 +                };
 +                println!(
@@ -251,22 +294,34 @@ index 0000000000000000000000000000000000000000..9e4ac45f70d01e84175158774b2c686b
 +    }
 +}
 diff --git a/crates/hyper-rt/src/driver.rs b/crates/hyper-rt/src/driver.rs
-index 2331b2b54d2cd394fcc6f6c3fea63f9e7576c33e..8607ec7904136e58e6228d42a26a31981437765d 100644
+index 2331b2b54d2cd394fcc6f6c3fea63f9e7576c33e..914da9f3960b5deeca15a11bc1d505286747760e 100644
 --- a/crates/hyper-rt/src/driver.rs
 +++ b/crates/hyper-rt/src/driver.rs
-@@ -191,7 +191,9 @@ pub trait Driver {
+@@ -15,7 +15,8 @@ use crate::registry::SlotHolder;
+ pub struct Completion {
+     /// The word the submitter attached (a packed waker word, or a driver-private tag).
+     pub user_data: u64,
+-    /// The operation's result as the OS reports it (bytes, or a negated errno).
++    /// The operation's result as the OS reports it (bytes, or a negated errno); a handle's readiness
++    /// completion carries its news instead ([`crate::interests::HandleNews`]).
+     pub result: i32,
+ }
+ 
+@@ -191,7 +192,11 @@ pub trait Driver {
      /// that fired (`result`, as [`crate::interests::Readiness`] bits) arrives on a following `wait`. The loop
      /// keeps the waiters per handle and arms the union (`crate::interests`). `raw` is the OS handle (a `RawFd`
      /// on Unix, a `SOCKET` on Windows): epoll `EPOLLIN`/`EPOLLOUT`, kqueue `EVFILT_READ`/`EVFILT_WRITE`, IOCP
 -    /// one AFD poll per socket.
 +    /// one AFD poll per socket. `tag` names the handle and its kind ([`crate::interests::socket_tag_of`]). A
 +    /// driver may make the registration in its next `wait` (kqueue on macOS); one the OS refuses there
-+    /// arrives as a completion carrying `tag` and the negated OS error code, which refuses the handle's waits.
++    /// arrives as a completion carrying `tag` and the directions refused with the OS error code
++    /// ([`crate::interests::HandleNews`]), which refuses those directions' waits. Such a driver reports a
++    /// handle at most once a wait, its news merged.
      fn arm(&mut self, raw: i32, want: crate::interests::Readiness, tag: u64)
      -> Result<(), RtError>;
  
 diff --git a/crates/hyper-rt/src/interests.rs b/crates/hyper-rt/src/interests.rs
-index e0cb10943037b8155f02417fe1975b2399439667..64c165fee58b6d3b95ba1bb6adc679c781ae6955 100644
+index e0cb10943037b8155f02417fe1975b2399439667..764e7a4e16056156eb7cd96a1b5aa007ccca0a16 100644
 --- a/crates/hyper-rt/src/interests.rs
 +++ b/crates/hyper-rt/src/interests.rs
 @@ -29,11 +29,27 @@ use crate::shard::Ticket;
@@ -297,8 +352,99 @@ index e0cb10943037b8155f02417fe1975b2399439667..64c165fee58b6d3b95ba1bb6adc679c7
  /// The handle a completion's tag names, if it is one.
  pub fn handle_of(user_data: u64) -> Option<i32> {
      if user_data & HANDLE_TAG == 0 {
+@@ -87,6 +103,90 @@ impl Readiness {
+     }
+ }
+ 
++/// What a handle's completion reports: the directions that fired, and the directions whose registration
++/// the OS refused ([`crate::driver::Driver::arm`]). A driver reports a handle at most once a wait, its news
++/// merged ([`HandleNews::merge`]), so the loop never arms again a direction that fires later in the same
++/// batch.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct HandleNews {
++    /// The directions that fired.
++    pub fired: Readiness,
++    /// The directions whose registration the OS refused, if any.
++    pub refused: Option<Refusal>,
++}
++
++/// Directions whose registration the OS refused, and the code it refused them with (an `errno`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Refusal {
++    /// The directions refused: both for a descriptor the OS does not hold open (`EBADF`), else the
++    /// direction whose filter it refused.
++    pub directions: Readiness,
++    /// The OS error code, positive.
++    pub code: i32,
++}
++
++/// Format: a refusal's `result` is negative, its magnitude the code above the refused directions' two bits
++/// above the fired directions' two.
++const REFUSED_SHIFT: u32 = 2;
++/// Format: see [`REFUSED_SHIFT`].
++const CODE_SHIFT: u32 = 4;
++
++impl HandleNews {
++    /// The news a completion's `result` carries: a non-negative `result` is the directions that fired.
++    pub fn of(result: i32) -> HandleNews {
++        if result >= 0 {
++            return HandleNews {
++                fired: Readiness::from_bits(result),
++                refused: None,
++            };
++        }
++        let packed = result.checked_neg().unwrap_or(i32::MAX);
++        HandleNews {
++            fired: Readiness::from_bits(packed),
++            refused: Some(Refusal {
++                directions: Readiness::from_bits(packed.checked_shr(REFUSED_SHIFT).unwrap_or(0)),
++                code: packed.checked_shr(CODE_SHIFT).unwrap_or(0),
++            }),
++        }
++    }
++
++    /// The `result` a completion carries this news in ([`HandleNews::of`]); a code past what it can carry
++    /// (no `errno` is) is carried as the largest it can.
++    pub fn result(self) -> i32 {
++        let Some(refusal) = self.refused else {
++            return self.fired.bits();
++        };
++        let code = refusal
++            .code
++            .clamp(1, i32::MAX.checked_shr(CODE_SHIFT).unwrap_or(1));
++        let packed = code.checked_shl(CODE_SHIFT).unwrap_or(0)
++            | refusal
++                .directions
++                .bits()
++                .checked_shl(REFUSED_SHIFT)
++                .unwrap_or(0)
++            | self.fired.bits();
++        packed.checked_neg().unwrap_or(i32::MIN)
++    }
++
++    /// Both news at once: the directions either fired, and the directions either refused, under the first
++    /// refusal's code.
++    #[must_use]
++    pub fn merge(self, other: HandleNews) -> HandleNews {
++        let refused = match (self.refused, other.refused) {
++            (Some(first), Some(second)) => Some(Refusal {
++                directions: first.directions.union(second.directions),
++                code: first.code,
++            }),
++            (first, second) => first.or(second),
++        };
++        HandleNews {
++            fired: self.fired.union(other.fired),
++            refused,
++        }
++    }
++}
++
+ /// Format: the end of a list, and an empty table slot.
+ const END: u32 = u32::MAX;
+ 
 diff --git a/crates/hyper-rt/src/kqueue.rs b/crates/hyper-rt/src/kqueue.rs
-index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea84d68455a 100644
+index 144eb317a8dc326f359b385916fbfb9a783c0153..d30fe34263c5b5d81d20208fe53d165f4c42ffce 100644
 --- a/crates/hyper-rt/src/kqueue.rs
 +++ b/crates/hyper-rt/src/kqueue.rs
 @@ -11,6 +11,13 @@
@@ -315,31 +461,60 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
  //! The queue is created and its kick event registered by [`prepare`] on whatever thread builds
  //! the shard's seed (the registry owns the descriptor and pins each foreign borrow);
  //! the driver itself, which holds an event buffer of raw kernel records, is built on the shard's
-@@ -72,6 +79,23 @@ pub struct KqueueDriver {
+@@ -31,7 +38,7 @@ use rustix::event::kqueue::{
+ 
+ use crate::driver::{Completion, Driver, DriverKind, Kick, nanos_since, refused};
+ use crate::error::RtError;
+-use crate::interests::Readiness;
++use crate::interests::{HandleNews, Readiness};
+ 
+ #[cfg(target_os = "macos")]
+ use rustix::event::{FdSetElement, FdSetIter, fd_set_insert, fd_set_num_elements};
+@@ -66,16 +73,41 @@ pub struct KqueueDriver {
+     /// They share this reactor's wait through unlimited select, including its kqueue FD.
+     #[cfg(target_os = "macos")]
+     fifos: Vec<Fifo>,
++    /// The handles the loop may wait on (`reserve_handles`): the most FIFO records, and the most refusals
++    /// held, one a handle (macOS).
+     #[cfg(target_os = "macos")]
+-    fifo_bound: usize,
++    handle_bound: usize,
+     #[cfg(target_os = "macos")]
      reads: Vec<FdSetElement>,
      #[cfg(target_os = "macos")]
      writes: Vec<FdSetElement>,
 +    /// Readiness changes the next wait's `kevent` call makes (macOS), at most [`KqueueDriver::change_room`].
 +    #[cfg(target_os = "macos")]
 +    changes: Vec<libc::kevent>,
-+    /// Completions a wait made early to make room for changes harvested, which the next wait returns.
++    /// The refusals of changes made early (`flush_changes`), one a handle, which the next wait returns
++    /// (macOS); at most `handle_bound`.
 +    #[cfg(target_os = "macos")]
 +    held: Vec<Completion>,
 +    /// The system calls the driver made (macOS).
 +    #[cfg(target_os = "macos")]
 +    syscalls: Syscalls,
-+}
-+
+ }
+ 
 +/// The system calls a driver made (macOS): its `kevent` calls and its descriptor-kind checks (`fstat`).
-+#[cfg(target_os = "macos")]
+ #[cfg(target_os = "macos")]
+-struct Fifo { raw: i32, want: Readiness, tag: u64, fired: Readiness }
 +#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 +struct Syscalls {
 +    kevent: u64,
 +    fstat: u64,
- }
++}
++
++#[cfg(target_os = "macos")]
++struct Fifo {
++    raw: i32,
++    want: Readiness,
++    tag: u64,
++    fired: Readiness,
++}
  
+ /// A timed wait's one-shot timer: whether one a wait armed has not yet fired.
  #[cfg(target_os = "macos")]
-@@ -100,9 +124,11 @@ fn timer_change(flags: u16, ns: u64) -> libc::kevent {
+@@ -100,9 +132,11 @@ fn timer_change(flags: u16, ns: u64) -> libc::kevent {
  
  impl std::fmt::Debug for KqueueDriver {
      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -354,19 +529,25 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
      }
  }
  
-@@ -159,9 +185,60 @@ impl KqueueDriver {
+@@ -154,20 +188,147 @@ impl KqueueDriver {
+             #[cfg(target_os = "macos")]
+             fifos: Vec::with_capacity(EVENTS_PER_WAIT),
+             #[cfg(target_os = "macos")]
+-            fifo_bound: EVENTS_PER_WAIT,
++            handle_bound: EVENTS_PER_WAIT,
+             #[cfg(target_os = "macos")]
              reads: Vec::new(),
              #[cfg(target_os = "macos")]
              writes: Vec::new(),
 +            #[cfg(target_os = "macos")]
 +            changes: Vec::with_capacity(EVENTS_PER_WAIT),
 +            #[cfg(target_os = "macos")]
-+            held: Vec::new(),
++            held: Vec::with_capacity(EVENTS_PER_WAIT),
 +            #[cfg(target_os = "macos")]
 +            syscalls: Syscalls::default(),
-         }
-     }
- 
++        }
++    }
++
 +    /// The readiness changes a wait's call may carry: one less than the records its buffer holds, the
 +    /// timer's change the last, so the kernel has room to report every change's error. XNU's
 +    /// `kevent_register` loop stops at the first error it has no room to report, leaving the rest unmade
@@ -374,16 +555,23 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
 +    /// enough room in the eventlist, then the event will be placed in the eventlist with EV_ERROR set").
 +    #[cfg(target_os = "macos")]
 +    fn change_room(&self) -> usize {
-+        self.events.capacity().min(self.changes.capacity()).saturating_sub(1)
++        self.events
++            .capacity()
++            .min(self.changes.capacity())
++            .saturating_sub(1)
 +    }
 +
 +    /// Queues `raw`'s one-shot registration in each direction `want` names for the next wait's call;
 +    /// with the changes at their room, a wait that takes nothing longer than it must makes them first.
 +    #[cfg(target_os = "macos")]
 +    fn queue_changes(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
-+        let ident = usize::try_from(raw).map_err(|_| refused("kevent(EV_ADD)", rustix::io::Errno::BADF))?;
++        let ident =
++            usize::try_from(raw).map_err(|_| refused("kevent(EV_ADD)", rustix::io::Errno::BADF))?;
 +        let udata = core::ptr::without_provenance_mut(usize::try_from(tag).unwrap_or(usize::MAX));
-+        for (direction, filter) in [(Readiness::READ, libc::EVFILT_READ), (Readiness::WRITE, libc::EVFILT_WRITE)] {
++        for (direction, filter) in [
++            (Readiness::READ, libc::EVFILT_READ),
++            (Readiness::WRITE, libc::EVFILT_WRITE),
++        ] {
 +            if !want.contains(direction) {
 +                continue;
 +            }
@@ -398,25 +586,123 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
 +                data: 0,
 +                udata,
 +            });
-+        }
+         }
 +        Ok(())
-+    }
-+
-+    /// Makes the queued changes now, in a wait that does not block; what it harvests the next wait
-+    /// returns first.
+     }
+ 
+-    /// Waits for events into `out`, for at most `timeout_ns` (none: until one).
++    /// Makes the queued changes now, each asking for its receipt (`EV_RECEIPT`) into a buffer with room for
++    /// no more, so the call drains nothing the next wait is owed, neither a kick nor any readiness
++    /// (kevent(2): `EV_RECEIPT` "is useful for making bulk changes to a kqueue without draining any pending
++    /// events"). A change the OS refused is held, its handle's refusal, for the next wait. A call that fails
++    /// leaves every change queued: each is an `EV_ADD` safe to make twice.
 +    #[cfg(target_os = "macos")]
 +    fn flush_changes(&mut self) -> Result<(), RtError> {
-+        let mut held = std::mem::take(&mut self.held);
-+        let flushed = self.collect_kqueue(Some(0), true, &mut held);
-+        self.held = held;
-+        flushed.map(|_| ())
++        use std::os::fd::AsRawFd;
++        let made = self.changes.len();
++        if made > self.events.capacity() {
++            return Err(RtError::Capacity {
++                what: "kevent receipts",
++                bound: self.events.capacity(),
++            });
++        }
++        let room = libc::c_int::try_from(made).map_err(|_| RtError::Capacity {
++            what: "kevent receipts",
++            bound: self.events.capacity(),
++        })?;
++        for change in &mut self.changes {
++            change.flags |= libc::EV_RECEIPT;
++        }
++        let zero = libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 0,
++        };
++        let changes = self.changes.as_ptr();
++        self.events.clear();
++        let receipts = self.events.as_mut_ptr();
++        let outcome = self.kq.with(|kq| {
++            // SAFETY: the change list is `room` valid records; the output buffer has room for `room`
++            // records (checked against its capacity above), which the kernel fills at most; the zero
++            // timeout is a live timespec read during the call.
++            unsafe {
++                libc::kevent(
++                    kq.as_raw_fd(),
++                    changes,
++                    room,
++                    receipts,
++                    room,
++                    &raw const zero,
++                )
++            }
++        });
++        for change in &mut self.changes {
++            change.flags &= !libc::EV_RECEIPT;
++        }
++        let outcome = outcome.ok_or(RtError::DriverLost)?;
++        self.syscalls.kevent = self.syscalls.kevent.saturating_add(1);
++        if outcome < 0 {
++            let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
++            return Err(match rustix::io::Errno::from_raw_os_error(raw) {
++                rustix::io::Errno::BADF => RtError::DriverLost,
++                other => refused("kevent(EV_RECEIPT)", other),
++            });
++        }
++        let filled = usize::try_from(outcome).unwrap_or(0);
++        if filled > made {
++            return Err(refused("kevent(EV_RECEIPT)", rustix::io::Errno::INVAL));
++        }
++        self.changes.clear();
++        // SAFETY: the kernel wrote `filled` records, at most the buffer's capacity (checked), into its
++        // first places.
++        unsafe { self.events.set_len(filled) };
++        let mut kept = Ok(());
++        for receipt in &self.events {
++            let code = i32::try_from(receipt.data).unwrap_or(libc::EINVAL);
++            if receipt.flags & libc::EV_ERROR == 0 || code == 0 {
++                continue;
++            }
++            if let Err(overflow) = hold(&mut self.held, self.handle_bound, refusal(receipt, code)) {
++                kept = Err(overflow);
++            }
++        }
++        kept
 +    }
 +
-     /// Waits for events into `out`, for at most `timeout_ns` (none: until one).
++    /// Waits for events into `out`, for at most `timeout_ns` (none: until one); its completions past
++    /// `from` are this wait's, each handle's once (`report`).
      #[cfg(not(target_os = "macos"))]
      fn collect(
-@@ -219,12 +296,14 @@ impl KqueueDriver {
+         &mut self,
+         timeout_ns: Option<u64>,
          out: &mut Vec<Completion>,
++        from: usize,
+     ) -> Result<(), RtError> {
+         let timeout = timeout_ns.map(Duration::from_nanos);
+         self.events.clear();
+@@ -199,10 +360,14 @@ impl KqueueDriver {
+                 EventFilter::Write(_) => Readiness::WRITE,
+                 _ => Readiness::READ,
+             };
+-            out.push(Completion {
+-                user_data: u64::try_from(ev.udata().addr()).unwrap_or(0),
+-                result: fired.bits(),
+-            });
++            report(
++                out,
++                from,
++                Completion {
++                    user_data: u64::try_from(ev.udata().addr()).unwrap_or(0),
++                    result: fired.bits(),
++                },
++            );
+         }
+         Ok(())
+     }
+@@ -217,14 +382,17 @@ impl KqueueDriver {
+         timeout_ns: Option<u64>,
+         dont_wait: bool,
+         out: &mut Vec<Completion>,
++        from: usize,
      ) -> Result<bool, RtError> {
          use std::os::fd::AsRawFd;
 -        let change = match timeout_ns {
@@ -431,7 +717,7 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
          let zero = libc::timespec {
              tv_sec: 0,
              tv_nsec: 0,
-@@ -234,8 +313,8 @@ impl KqueueDriver {
+@@ -234,8 +402,8 @@ impl KqueueDriver {
          } else {
              std::ptr::null()
          };
@@ -442,26 +728,58 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
          self.events.clear();
          let capacity = libc::c_int::try_from(self.events.capacity()).unwrap_or(libc::c_int::MAX);
          let events = self.events.as_mut_ptr();
-@@ -248,7 +327,7 @@ impl KqueueDriver {
+@@ -246,30 +414,36 @@ impl KqueueDriver {
+                 // for `capacity` records, which the kernel fills at most; the timeout, when given,
+                 // is a live timespec read during the call.
                  unsafe {
-                     libc::kevent(
-                         kq.as_raw_fd(),
+-                    libc::kevent(
+-                        kq.as_raw_fd(),
 -                        changes.as_ptr(),
-+                        changes,
-                         nchanges,
-                         events,
-                         capacity,
-@@ -257,7 +336,9 @@ impl KqueueDriver {
+-                        nchanges,
+-                        events,
+-                        capacity,
+-                        timeout,
+-                    )
++                    libc::kevent(kq.as_raw_fd(), changes, nchanges, events, capacity, timeout)
                  }
              })
              .ok_or(RtError::DriverLost)?;
 +        self.syscalls.kevent = self.syscalls.kevent.saturating_add(1);
++        if outcome < 0 {
++            let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
++            let errno = rustix::io::Errno::from_raw_os_error(raw);
++            if errno != rustix::io::Errno::INTR {
++                // The call failed outright, so which changes it made is unknown: each readiness change is
++                // an `EV_ADD` safe to make twice and stays for the next wait; the timer's goes, and the
++                // timer is as it was.
++                if timer.is_some() {
++                    self.changes.pop();
++                }
++                return Err(match errno {
++                    rustix::io::Errno::BADF => RtError::DriverLost,
++                    other => refused("kevent", other),
++                });
++            }
++        }
          // A change is applied before the call waits, so an interrupted wait applied it too.
 +        self.changes.clear();
          match timeout_ns {
              Some(0) => {}
              Some(_) => self.timer.armed = true,
-@@ -285,12 +366,20 @@ impl KqueueDriver {
+             None => self.timer.armed = false,
+         }
+         if outcome < 0 {
+-            let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+-            return match rustix::io::Errno::from_raw_os_error(raw) {
+-                rustix::io::Errno::INTR => Ok(true),
+-                rustix::io::Errno::BADF => Err(RtError::DriverLost),
+-                other => Err(refused("kevent", other)),
+-            };
++            return Ok(true);
+         }
+         let filled = usize::try_from(outcome).unwrap_or(0);
+         if filled > self.events.capacity() {
+@@ -285,12 +459,23 @@ impl KqueueDriver {
                  self.timer.armed = false;
                  continue;
              }
@@ -472,53 +790,334 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
 -                    "kevent change",
 -                    rustix::io::Errno::from_raw_os_error(i32::try_from(ev.data).unwrap_or(0)),
 -                ));
-+                let code = i32::try_from(ev.data).ok().filter(|code| *code > 0).unwrap_or(libc::EINVAL);
++                let code = i32::try_from(ev.data)
++                    .ok()
++                    .filter(|code| *code > 0)
++                    .unwrap_or(libc::EINVAL);
 +                if !readiness {
 +                    // The timer and the readiness registrations are the only changes made here.
-+                    return Err(refused("kevent change", rustix::io::Errno::from_raw_os_error(code)));
++                    return Err(refused(
++                        "kevent change",
++                        rustix::io::Errno::from_raw_os_error(code),
++                    ));
 +                }
-+                // A readiness registration the OS refused: the negated code, which refuses the
-+                // handle's waits (`Driver::arm`).
-+                out.push(Completion {
-+                    user_data: u64::try_from(ev.udata.addr()).unwrap_or(0),
-+                    result: 0_i32.saturating_sub(code),
-+                });
++                // A readiness registration the OS refused, which refuses the handle's waits in the
++                // directions it names (`Driver::arm`).
++                report(out, from, refusal(ev, code));
 +                continue;
              }
              // Kick events carry nothing; other filters become completions keyed by udata.
              let fired = match ev.filter {
-@@ -365,6 +454,7 @@ impl KqueueDriver {
+@@ -298,23 +483,33 @@ impl KqueueDriver {
+                 libc::EVFILT_WRITE => Readiness::WRITE,
+                 _ => Readiness::READ,
+             };
+-            out.push(Completion {
+-                user_data: u64::try_from(ev.udata.addr()).unwrap_or(0),
+-                result: fired.bits(),
+-            });
++            report(
++                out,
++                from,
++                Completion {
++                    user_data: u64::try_from(ev.udata.addr()).unwrap_or(0),
++                    result: fired.bits(),
++                },
++            );
+         }
+         Ok(filled != 0)
+     }
+ 
++    /// Waits into `out`, whose completions past `from` are this wait's: each handle's once (`report`).
+     #[cfg(target_os = "macos")]
+-    fn collect(&mut self, timeout_ns: Option<u64>, out: &mut Vec<Completion>) -> Result<(), RtError> {
++    fn collect(
++        &mut self,
++        timeout_ns: Option<u64>,
++        out: &mut Vec<Completion>,
++        from: usize,
++    ) -> Result<(), RtError> {
+         let hybrid = !self.fifos.is_empty();
+         // Arm the existing critical timer before the combined wait. An already queued kick,
+         // timer or completion must return this wait without parking again.
+-        let awake = self.collect_kqueue(timeout_ns, hybrid, out)?;
++        let awake = self.collect_kqueue(timeout_ns, hybrid, out, from)?;
+         if hybrid {
+             self.select_fifos(timeout_ns == Some(0) || awake || !out.is_empty(), out)?;
+-            self.collect_kqueue(Some(0), true, out)?;
++            self.collect_kqueue(Some(0), true, out, from)?;
+         }
+         Ok(())
+     }
+@@ -323,24 +518,44 @@ impl KqueueDriver {
+     fn select_fifos(&mut self, dont_wait: bool, out: &mut Vec<Completion>) -> Result<(), RtError> {
+         use std::os::fd::AsRawFd as _;
+         let queue = self.kq;
+-        let result = queue.with(|queue| {
+-            let nfds = self.fifo_sets(queue.as_raw_fd())?;
+-            let zero = rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 };
+-            // SAFETY: readiness waiters retain their descriptors until withdrawal. KickFd
+-            // pins the queue through this syscall; both sets cover every fd up to nfds.
+-            // Rustix uses select$DARWIN_EXTSN$NOCANCEL, without the fixed FD_SETSIZE limit.
+-            match unsafe { rustix::event::select(nfds, Some(&mut self.reads), Some(&mut self.writes), None, dont_wait.then_some(&zero)) } {
+-                Ok(_) => Ok(true),
+-                Err(rustix::io::Errno::INTR) => Ok(false),
+-                Err(error) => Err(refused("select(FIFO)", error)),
+-            }
+-        }).ok_or(RtError::DriverLost)?;
+-        if !result? { return Ok(()); }
++        let result = queue
++            .with(|queue| {
++                let nfds = self.fifo_sets(queue.as_raw_fd())?;
++                let zero = rustix::event::Timespec {
++                    tv_sec: 0,
++                    tv_nsec: 0,
++                };
++                // SAFETY: readiness waiters retain their descriptors until withdrawal. KickFd
++                // pins the queue through this syscall; both sets cover every fd up to nfds.
++                // Rustix uses select$DARWIN_EXTSN$NOCANCEL, without the fixed FD_SETSIZE limit.
++                match unsafe {
++                    rustix::event::select(
++                        nfds,
++                        Some(&mut self.reads),
++                        Some(&mut self.writes),
++                        None,
++                        dont_wait.then_some(&zero),
++                    )
++                } {
++                    Ok(_) => Ok(true),
++                    Err(rustix::io::Errno::INTR) => Ok(false),
++                    Err(error) => Err(refused("select(FIFO)", error)),
++                }
++            })
++            .ok_or(RtError::DriverLost)?;
++        if !result? {
++            return Ok(());
++        }
+         mark_fifos(&self.reads, Readiness::READ, &mut self.fifos);
+         mark_fifos(&self.writes, Readiness::WRITE, &mut self.fifos);
+         self.fifos.retain(|fifo| {
+-            if fifo.fired.is_empty() { return true; }
+-            out.push(Completion { user_data: fifo.tag, result: fifo.fired.bits() });
++            if fifo.fired.is_empty() {
++                return true;
++            }
++            out.push(Completion {
++                user_data: fifo.tag,
++                result: fifo.fired.bits(),
++            });
+             false
+         });
+         Ok(())
+@@ -349,49 +564,149 @@ impl KqueueDriver {
+     #[cfg(target_os = "macos")]
+     fn fifo_sets(&mut self, raw_queue: i32) -> Result<i32, RtError> {
+         let highest = self.fifos.iter().map(|f| f.raw).max().unwrap_or(0);
+-        let nfds = highest.max(raw_queue).checked_add(1).ok_or(RtError::Capacity { what: "FIFO descriptor range", bound: usize::try_from(i32::MAX).unwrap_or(usize::MAX) })?;
++        let nfds = highest
++            .max(raw_queue)
++            .checked_add(1)
++            .ok_or(RtError::Capacity {
++                what: "FIFO descriptor range",
++                bound: usize::try_from(i32::MAX).unwrap_or(usize::MAX),
++            })?;
+         let elements = fd_set_num_elements(self.fifos.len().saturating_add(1), nfds);
+         reset_set(&mut self.reads, elements)?;
+         reset_set(&mut self.writes, elements)?;
+         fd_set_insert(&mut self.reads, raw_queue);
+         for fifo in &self.fifos {
+-            if fifo.want.contains(Readiness::READ) { fd_set_insert(&mut self.reads, fifo.raw); }
+-            if fifo.want.contains(Readiness::WRITE) { fd_set_insert(&mut self.writes, fifo.raw); }
++            if fifo.want.contains(Readiness::READ) {
++                fd_set_insert(&mut self.reads, fifo.raw);
++            }
++            if fifo.want.contains(Readiness::WRITE) {
++                fd_set_insert(&mut self.writes, fifo.raw);
++            }
+         }
+         Ok(nfds)
+     }
+ 
++    /// Records `raw` for the select path when it is a named FIFO (`fstat`): whether it is.
+     #[cfg(target_os = "macos")]
      fn arm_fifo(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<bool, RtError> {
-         if want.is_empty() { self.disarm(raw); return Ok(true); }
+-        if want.is_empty() { self.disarm(raw); return Ok(true); }
          let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
 +        self.syscalls.fstat = self.syscalls.fstat.saturating_add(1);
          // SAFETY: the output pointer is valid and sized for stat. fstat accepts invalid raw
          // descriptors as ordinary EBADF errors; do not construct an I/O-safe borrow first.
          if unsafe { libc::fstat(raw, stat.as_mut_ptr()) } < 0 {
-@@ -433,6 +523,11 @@ impl Driver for KqueueDriver {
+-            return Err(refused("fstat(readiness)", rustix::io::Errno::from_raw_os_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EBADF))));
++            return Err(refused(
++                "fstat(readiness)",
++                rustix::io::Errno::from_raw_os_error(
++                    std::io::Error::last_os_error()
++                        .raw_os_error()
++                        .unwrap_or(libc::EBADF),
++                ),
++            ));
+         }
+         // SAFETY: a successful fstat initialized every field of the output structure.
+         let stat = unsafe { stat.assume_init() };
+         if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Fifo {
+-            self.fifos.retain(|fifo| fifo.raw != raw);
+             return Ok(false);
+         }
+-        let fifo = Fifo { raw, want, tag, fired: Readiness::NONE };
++        let fifo = Fifo {
++            raw,
++            want,
++            tag,
++            fired: Readiness::NONE,
++        };
+         match self.fifos.binary_search_by_key(&raw, |f| f.raw) {
+-            Ok(index) => { if let Some(saved) = self.fifos.get_mut(index) { *saved = fifo; } },
++            Ok(index) => {
++                if let Some(saved) = self.fifos.get_mut(index) {
++                    *saved = fifo;
++                }
++            }
+             Err(index) => {
+-                if self.fifos.len() >= self.fifo_bound { return Err(RtError::Capacity { what: "FIFO readiness handles", bound: self.fifo_bound }); }
++                if self.fifos.len() >= self.handle_bound {
++                    return Err(RtError::Capacity {
++                        what: "FIFO readiness handles",
++                        bound: self.handle_bound,
++                    });
++                }
+                 self.fifos.insert(index, fifo);
+-            },
++            }
+         }
+         Ok(true)
+     }
+ }
+ 
++/// Adds `completion` to `out`, merged into the completion for its handle already past `from`, if any: a
++/// wait reports each handle once, its directions together (`HandleNews`), so the loop never arms again a
++/// direction that fires later in the same batch.
++fn report(out: &mut Vec<Completion>, from: usize, completion: Completion) {
++    if let Some(first) = merge(out.get_mut(from..).unwrap_or_default(), completion) {
++        out.push(first);
++    }
++}
++
++/// Merges `completion` into the completion `reported` holds for its handle: `None` when it did, else the
++/// completion back, the first for its handle (or not a handle's).
++fn merge(reported: &mut [Completion], completion: Completion) -> Option<Completion> {
++    let raw = crate::interests::handle_of(completion.user_data)?;
++    let Some(same) = reported
++        .iter_mut()
++        .find(|done| crate::interests::handle_of(done.user_data) == Some(raw))
++    else {
++        return Some(completion);
++    };
++    same.result = HandleNews::of(same.result)
++        .merge(HandleNews::of(completion.result))
++        .result();
++    None
++}
++
++/// Holds a refusal for the next wait, merged into the one held for its handle. `Capacity` past `bound`
++/// handles: each refusal held is for a handle the loop waits on, which its table bounds
++/// (`reserve_handles`), so only a caller arming past that bound meets it, and its arm is refused.
++#[cfg(target_os = "macos")]
++fn hold(held: &mut Vec<Completion>, bound: usize, completion: Completion) -> Result<(), RtError> {
++    let Some(first) = merge(held, completion) else {
++        return Ok(());
++    };
++    if held.len() >= bound {
++        return Err(RtError::Capacity {
++            what: "held readiness refusals",
++            bound,
++        });
++    }
++    held.push(first);
++    Ok(())
++}
++
++/// The refusal an `EV_ERROR` record of a readiness registration reports, `code` the OS's: a descriptor it
++/// does not hold open (`EBADF`) refuses both directions, any other code only the filter's (a kqueue's own
++/// descriptor takes a read filter alone, so its write filter is refused while its read filter stands).
++#[cfg(target_os = "macos")]
++fn refusal(ev: &libc::kevent, code: i32) -> Completion {
++    let directions = if code == libc::EBADF {
++        Readiness::READ.union(Readiness::WRITE)
++    } else if ev.filter == libc::EVFILT_WRITE {
++        Readiness::WRITE
++    } else {
++        Readiness::READ
++    };
++    Completion {
++        user_data: u64::try_from(ev.udata.addr()).unwrap_or(0),
++        result: HandleNews {
++            fired: Readiness::NONE,
++            refused: Some(crate::interests::Refusal { directions, code }),
++        }
++        .result(),
++    }
++}
++
+ #[cfg(target_os = "macos")]
+ fn reset_set(set: &mut Vec<FdSetElement>, elements: usize) -> Result<(), RtError> {
+     if elements > set.len() {
+-        set.try_reserve(elements.saturating_sub(set.len())).map_err(|_| RtError::Capacity { what: "FIFO descriptor set", bound: elements })?;
++        set.try_reserve(elements.saturating_sub(set.len()))
++            .map_err(|_| RtError::Capacity {
++                what: "FIFO descriptor set",
++                bound: elements,
++            })?;
+         set.resize(elements, FdSetElement::default());
+     }
+     set.fill(FdSetElement::default());
+@@ -403,7 +718,9 @@ fn mark_fifos(set: &[FdSetElement], direction: Readiness, fifos: &mut [Fifo]) {
+     for raw in FdSetIter::new(set) {
+         if let Ok(index) = fifos.binary_search_by_key(&raw, |f| f.raw)
+             && let Some(fifo) = fifos.get_mut(index)
+-        { fifo.fired = fifo.fired.union(direction); }
++        {
++            fifo.fired = fifo.fired.union(direction);
++        }
+     }
+ }
+ 
+@@ -426,6 +743,7 @@ impl Driver for KqueueDriver {
+ 
+     fn wait(&mut self, timeout_ns: Option<u64>, out: &mut Vec<Completion>) -> Result<(), RtError> {
+         let mut timeout_ns = timeout_ns;
++        let from = out.len();
+         if !self.nops.is_empty() {
+             out.extend(self.nops.drain(..).map(|user_data| Completion {
+                 user_data,
+@@ -433,7 +751,12 @@ impl Driver for KqueueDriver {
              }));
              timeout_ns = Some(0);
          }
+-        self.collect(timeout_ns, out)
 +        #[cfg(target_os = "macos")]
 +        if !self.held.is_empty() {
 +            out.append(&mut self.held);
 +            timeout_ns = Some(0);
 +        }
-         self.collect(timeout_ns, out)
++        self.collect(timeout_ns, out, from)
      }
  
-@@ -441,9 +536,23 @@ impl Driver for KqueueDriver {
+     fn submit_nop(&mut self, user_data: u64) -> Result<(), RtError> {
+@@ -441,9 +764,26 @@ impl Driver for KqueueDriver {
          Ok(())
      }
  
 +    #[cfg(target_os = "macos")]
 +    fn arm(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
-+        if crate::interests::is_socket_tag(tag) {
-+            // A socket, never a FIFO: a record a closed FIFO left under its number is stale.
-+            if let Ok(index) = self.fifos.binary_search_by_key(&raw, |f| f.raw) {
-+                self.fifos.remove(index);
-+            }
-+        } else if self.arm_fifo(raw, want, tag)? {
++        // This arm names every direction waited on `raw`, and the next wait reports its registration's
++        // outcome: what an earlier arm left under the number (a FIFO record, queued changes, a held
++        // refusal) is stale, so a descriptor closed and its number reused takes none of it.
++        self.disarm(raw);
++        if want.is_empty() {
++            return Ok(());
++        }
++        // A socket, never a FIFO, takes the queue without asking the OS what it is.
++        if !crate::interests::is_socket_tag(tag) && self.arm_fifo(raw, want, tag)? {
 +            return Ok(());
 +        }
 +        // One filter per direction, each its own registration (ident and filter), so arming one never
@@ -533,23 +1132,40 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
          // One filter per direction, each its own registration (ident and filter), so arming one never
          // touches the other; a filter armed earlier and no longer wanted fires once, to no waiter.
          let udata = core::ptr::without_provenance_mut(usize::try_from(tag).unwrap_or(usize::MAX));
-@@ -474,8 +583,14 @@ impl Driver for KqueueDriver {
+@@ -474,17 +814,40 @@ impl Driver for KqueueDriver {
          Ok(())
      }
  
-+    /// No wait is left on `raw`: its FIFO record and the changes queued for it go.
++    /// No wait is left on `raw`: its FIFO record, the changes queued for it and the refusal held for it go.
      #[cfg(target_os = "macos")]
 -    fn disarm(&mut self, raw: i32) { self.fifos.retain(|fifo| fifo.raw != raw); }
 +    fn disarm(&mut self, raw: i32) {
-+        self.fifos.retain(|fifo| fifo.raw != raw);
++        if let Ok(index) = self.fifos.binary_search_by_key(&raw, |f| f.raw) {
++            self.fifos.remove(index);
++        }
 +        if let Ok(ident) = usize::try_from(raw) {
 +            self.changes.retain(|change| change.ident != ident);
 +        }
++        self.held
++            .retain(|done| crate::interests::handle_of(done.user_data) != Some(raw));
 +    }
  
      #[cfg(target_os = "macos")]
      fn reserve_handles(&mut self, handles: usize) -> Result<(), RtError> {
-@@ -485,6 +600,10 @@ impl Driver for KqueueDriver {
+-        self.fifos.try_reserve(handles.saturating_sub(self.fifos.len())).map_err(|_| RtError::Capacity { what: "FIFO readiness handles", bound: handles })?;
+-        self.fifo_bound = handles;
++        let refused = || RtError::Capacity {
++            what: "kqueue readiness handles",
++            bound: handles,
++        };
++        self.fifos
++            .try_reserve(handles.saturating_sub(self.fifos.len()))
++            .map_err(|_| refused())?;
++        self.held
++            .try_reserve(handles.saturating_sub(self.held.len()))
++            .map_err(|_| refused())?;
++        self.handle_bound = handles;
+         Ok(())
      }
  
      fn has_pending(&self) -> bool {
@@ -560,16 +1176,139 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
          !self.nops.is_empty()
      }
  }
-@@ -562,6 +681,114 @@ mod tests {
-         Ok(())
-     }
- 
+@@ -506,57 +869,600 @@ mod tests {
+     /// Empty named-FIFO EOF is not a kqueue event on Darwin. The same driver still wakes
+     /// for its kick/timer, withdraws stale waits, and reports data/EOF once per live owner.
+     #[test]
+-    fn a_named_fifo_reports_eof_without_losing_kqueue_wakeups() -> Result<(), Box<dyn std::error::Error>> {
++    fn a_named_fifo_reports_eof_without_losing_kqueue_wakeups()
++    -> Result<(), Box<dyn std::error::Error>> {
+         use std::io::{Read as _, Write as _};
+         use std::os::fd::AsRawFd as _;
+         use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
+-        let parent = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(".cache");
++        let parent = std::env::var_os("HOME")
++            .map(std::path::PathBuf::from)
++            .unwrap_or_else(std::env::temp_dir)
++            .join(".cache");
+         std::fs::create_dir_all(&parent)?;
+         let dir = parent.join(format!("hyper-rt-fifo-{}", std::process::id()));
+         std::fs::create_dir(&dir)?;
+         struct Remove(std::path::PathBuf);
+-        impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
++        impl Drop for Remove {
++            fn drop(&mut self) {
++                let _ = std::fs::remove_dir_all(&self.0);
++            }
++        }
+         let _remove = Remove(dir.clone());
+         let path = std::ffi::CString::new(dir.join("output").as_os_str().as_bytes())?;
+         // SAFETY: private NUL-terminated fixture path, no existing FIFO is replaced.
+-        if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 { return Err(std::io::Error::last_os_error().into()); }
+-        let mut reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(dir.join("output"))?;
+-        let mut writer = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(dir.join("output"))?;
++        if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
++            return Err(std::io::Error::last_os_error().into());
++        }
++        let mut reader = std::fs::OpenOptions::new()
++            .read(true)
++            .custom_flags(libc::O_NONBLOCK)
++            .open(dir.join("output"))?;
++        let mut writer = std::fs::OpenOptions::new()
++            .write(true)
++            .custom_flags(libc::O_NONBLOCK)
++            .open(dir.join("output"))?;
+         let mut byte = [0u8; 1];
+-        assert_eq!(reader.read(&mut byte).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
++        assert_eq!(
++            reader.read(&mut byte).unwrap_err().kind(),
++            std::io::ErrorKind::WouldBlock
++        );
+         let kq = prepare()?;
+-        let registration = crate::registry::register(2, 1, crate::runtime::register_kick(Some(kq)))?;
+-        let kick = crate::registry::with_entry(registration.shard(), |entry| entry.kick).ok_or("missing fixture kick")?;
+-        let Kick::Kqueue(fd) = kick else { return Err("wrong fixture driver".into()); };
++        let registration =
++            crate::registry::register(2, 1, crate::runtime::register_kick(Some(kq)))?;
++        let kick = crate::registry::with_entry(registration.shard(), |entry| entry.kick)
++            .ok_or("missing fixture kick")?;
++        let Kick::Kqueue(fd) = kick else {
++            return Err("wrong fixture driver".into());
++        };
+         let mut driver = KqueueDriver::from_prepared(fd);
+         driver.reserve_handles(2)?;
+-        assert!(driver.arm(-1, Readiness::READ, 9).is_err(), "invalid descriptors remain typed refusals");
++        assert!(
++            driver.arm(-1, Readiness::READ, 9).is_err(),
++            "invalid descriptors remain typed refusals"
++        );
+         let raw = reader.as_raw_fd();
+         driver.arm(raw, Readiness::READ, 10)?;
+         let mut out = Vec::new();
+         kick.kick();
+         driver.wait(Some(1_000_000_000), &mut out)?;
+-        assert!(out.is_empty() && driver.timer.armed, "the kick ends the hybrid wait without inventing FIFO data");
++        assert!(
++            out.is_empty() && driver.timer.armed,
++            "the kick ends the hybrid wait without inventing FIFO data"
++        );
+         driver.wait(Some(WAIT_NS), &mut out)?;
+-        assert!(out.is_empty() && !driver.timer.armed, "the existing critical timer still ends the combined wait");
++        assert!(
++            out.is_empty() && !driver.timer.armed,
++            "the existing critical timer still ends the combined wait"
++        );
+         driver.disarm(raw);
+         driver.arm(raw, Readiness::READ, 11)?;
+         writer.write_all(b"x")?;
+         driver.wait(Some(1_000_000_000), &mut out)?;
+         assert_eq!(out.len(), 1);
+-        assert!(out.iter().all(|event| event.user_data == 11 && event.result == Readiness::READ.bits()));
++        assert!(
++            out.iter()
++                .all(|event| event.user_data == 11 && event.result == Readiness::READ.bits())
++        );
+         assert_eq!(reader.read(&mut byte)?, 1);
+         assert_eq!(byte, *b"x");
+         out.clear();
+         driver.arm(raw, Readiness::READ, 12)?;
+         drop(writer);
+         driver.wait(Some(1_000_000_000), &mut out)?;
+-        assert_eq!(out.len(), 1, "writer close is real EOF even when kqueue has no event");
+-        assert!(out.iter().all(|event| event.user_data == 12 && event.result == Readiness::READ.bits()));
++        assert_eq!(
++            out.len(),
++            1,
++            "writer close is real EOF even when kqueue has no event"
++        );
++        assert!(
++            out.iter()
++                .all(|event| event.user_data == 12 && event.result == Readiness::READ.bits())
++        );
+         assert_eq!(reader.read(&mut byte)?, 0);
+         out.clear();
+         driver.wait(Some(0), &mut out)?;
+-        assert!(out.is_empty(), "one-shot FIFO readiness cannot outlive its wait");
++        assert!(
++            out.is_empty(),
++            "one-shot FIFO readiness cannot outlive its wait"
++        );
++        drop(driver);
++        drop(registration);
++        Ok(())
++    }
++
 +    /// A driver over a fresh queue, its registration held for the driver's life, and its kick.
-+    fn fixture() -> Result<(KqueueDriver, crate::registry::Registration, Kick), Box<dyn std::error::Error>> {
++    fn fixture()
++    -> Result<(KqueueDriver, crate::registry::Registration, Kick), Box<dyn std::error::Error>> {
 +        let kq = prepare()?;
-+        let registration = crate::registry::register(2, 1, crate::runtime::register_kick(Some(kq)))?;
-+        let kick = crate::registry::with_entry(registration.shard(), |entry| entry.kick).ok_or("missing fixture kick")?;
-+        let Kick::Kqueue(fd) = kick else { return Err("wrong fixture driver".into()) };
++        let registration =
++            crate::registry::register(2, 1, crate::runtime::register_kick(Some(kq)))?;
++        let kick = crate::registry::with_entry(registration.shard(), |entry| entry.kick)
++            .ok_or("missing fixture kick")?;
++        let Kick::Kqueue(fd) = kick else {
++            return Err("wrong fixture driver".into());
++        };
 +        Ok((KqueueDriver::from_prepared(fd), registration, kick))
 +    }
 +
@@ -579,7 +1318,8 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
 +    /// the arm inside it) and ask nothing of its kind, while an unknown descriptor is asked its kind once an
 +    /// arm (`fstat`), so a FIFO still takes its select path.
 +    #[test]
-+    fn a_sockets_arm_rides_in_the_waits_own_call_and_asks_nothing_of_its_kind() -> Result<(), Box<dyn std::error::Error>> {
++    fn a_sockets_arm_rides_in_the_waits_own_call_and_asks_nothing_of_its_kind()
++    -> Result<(), Box<dyn std::error::Error>> {
 +        use std::io::{Read as _, Write as _};
 +        use std::os::fd::AsRawFd as _;
 +        /// Shape: rounds of each kind.
@@ -590,19 +1330,38 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
 +        let raw = ours.as_raw_fd();
 +        let mut out = Vec::new();
 +        let mut byte = [0u8; 1];
-+        for (tag, fstat) in [(crate::interests::socket_tag_of(raw), 0), (crate::interests::tag_of(raw), ROUNDS)] {
++        for (tag, fstat) in [
++            (crate::interests::socket_tag_of(raw), 0),
++            (crate::interests::tag_of(raw), ROUNDS),
++        ] {
 +            driver.syscalls = Syscalls::default();
 +            for round in 0..ROUNDS {
-+                assert_eq!(ours.read(&mut byte).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
++                assert_eq!(
++                    ours.read(&mut byte).unwrap_err().kind(),
++                    std::io::ErrorKind::WouldBlock
++                );
 +                driver.arm(raw, Readiness::READ, tag)?;
 +                peer.write_all(&[u8::try_from(round)?])?;
 +                out.clear();
 +                driver.wait(Some(1_000_000_000), &mut out)?;
-+                assert_eq!(out, [Completion { user_data: tag, result: Readiness::READ.bits() }]);
++                assert_eq!(
++                    out,
++                    [Completion {
++                        user_data: tag,
++                        result: Readiness::READ.bits()
++                    }]
++                );
 +                assert_eq!(ours.read(&mut byte)?, 1);
 +                assert_eq!(u64::from(byte[0]), round);
 +            }
-+            assert_eq!(driver.syscalls, Syscalls { kevent: ROUNDS, fstat }, "one kevent a wait; fstat only for an unknown kind");
++            assert_eq!(
++                driver.syscalls,
++                Syscalls {
++                    kevent: ROUNDS,
++                    fstat
++                },
++                "one kevent a wait; fstat only for an unknown kind"
++            );
 +        }
 +        drop(driver);
 +        drop(registration);
@@ -614,7 +1373,8 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
 +    /// `EBADF`, which refuses its waits (`Driver::arm`), and the driver goes on: a later arm of a live
 +    /// socket wakes as before.
 +    #[test]
-+    fn a_registration_the_os_refuses_inside_the_wait_comes_back_as_its_handles_refusal() -> Result<(), Box<dyn std::error::Error>> {
++    fn a_registration_the_os_refuses_inside_the_wait_comes_back_as_its_handles_refusal()
++    -> Result<(), Box<dyn std::error::Error>> {
 +        use std::io::Write as _;
 +        use std::os::fd::AsRawFd as _;
 +        // Past the per-process descriptor limit (`kern.maxfilesperproc`), so never open here.
@@ -624,25 +1384,55 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
 +        driver.arm(closed, Readiness::READ, tag)?;
 +        let mut out = Vec::new();
 +        driver.wait(Some(1_000_000_000), &mut out)?;
-+        assert_eq!(out, [Completion { user_data: tag, result: -libc::EBADF }]);
++        // Hand-packed: -(EBADF 9 << 4 | both directions 0b11 << 2 | none fired).
++        assert_eq!(
++            out,
++            [Completion {
++                user_data: tag,
++                result: -(9 << 4 | 0b11 << 2)
++            }]
++        );
++        assert_eq!(
++            crate::interests::HandleNews::of(out[0].result),
++            crate::interests::HandleNews {
++                fired: Readiness::NONE,
++                refused: Some(crate::interests::Refusal {
++                    directions: Readiness::READ.union(Readiness::WRITE),
++                    code: libc::EBADF
++                }),
++            },
++            "a descriptor the OS does not hold open refuses both directions"
++        );
 +        let (ours, mut peer) = std::os::unix::net::UnixStream::pair()?;
 +        let live = crate::interests::socket_tag_of(ours.as_raw_fd());
 +        driver.arm(ours.as_raw_fd(), Readiness::READ, live)?;
 +        peer.write_all(b"x")?;
 +        out.clear();
 +        driver.wait(Some(1_000_000_000), &mut out)?;
-+        assert_eq!(out, [Completion { user_data: live, result: Readiness::READ.bits() }]);
-+        assert!(driver.arm(-1, Readiness::READ, crate::interests::socket_tag_of(-1)).is_err(), "a negative descriptor is refused at once");
++        assert_eq!(
++            out,
++            [Completion {
++                user_data: live,
++                result: Readiness::READ.bits()
++            }]
++        );
++        assert!(
++            driver
++                .arm(-1, Readiness::READ, crate::interests::socket_tag_of(-1))
++                .is_err(),
++            "a negative descriptor is refused at once"
++        );
 +        drop(driver);
 +        drop(registration);
 +        Ok(())
 +    }
 +
 +    /// Do: queue more readiness changes than one wait's call may carry, each for a live socket. Expect:
-+    /// the arm that finds the changes at their room makes them in a wait that does not block, the next
-+    /// wait returns what that one harvested, and every socket's readability arrives once.
++    /// the arm that finds the changes at their room makes them early, in one call, and every socket's
++    /// readability arrives once in the waits that follow.
 +    #[test]
-+    fn changes_past_one_waits_room_are_made_early_and_lose_nothing() -> Result<(), Box<dyn std::error::Error>> {
++    fn changes_past_one_waits_room_are_made_early_and_lose_nothing()
++    -> Result<(), Box<dyn std::error::Error>> {
 +        use std::io::Write as _;
 +        use std::os::fd::AsRawFd as _;
 +        let (mut driver, registration, _kick) = fixture()?;
@@ -652,19 +1442,32 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
 +        for (ours, peer) in &pairs {
 +            let mut peer = peer;
 +            peer.write_all(b"x")?;
-+            driver.arm(ours.as_raw_fd(), Readiness::READ, crate::interests::socket_tag_of(ours.as_raw_fd()))?;
++            driver.arm(
++                ours.as_raw_fd(),
++                Readiness::READ,
++                crate::interests::socket_tag_of(ours.as_raw_fd()),
++            )?;
 +        }
-+        assert!(driver.has_pending(), "the early wait's harvest is held for the next");
++        assert_eq!(
++            driver.syscalls.kevent, 1,
++            "the arm past the room made the changes early, in one call"
++        );
 +        let mut tags: Vec<u64> = Vec::new();
 +        let mut out = Vec::new();
 +        while tags.len() < pairs.len() {
 +            out.clear();
 +            driver.wait(Some(1_000_000_000), &mut out)?;
-+            assert!(!out.is_empty(), "every wait returns readiness until each socket's has arrived");
++            assert!(
++                !out.is_empty(),
++                "every wait returns readiness until each socket's has arrived"
++            );
 +            tags.extend(out.iter().map(|done| done.user_data));
 +        }
 +        tags.sort_unstable();
-+        let mut expected: Vec<u64> = pairs.iter().map(|(ours, _)| crate::interests::socket_tag_of(ours.as_raw_fd())).collect();
++        let mut expected: Vec<u64> = pairs
++            .iter()
++            .map(|(ours, _)| crate::interests::socket_tag_of(ours.as_raw_fd()))
++            .collect();
 +        expected.sort_unstable();
 +        assert_eq!(tags, expected, "each socket's readability once");
 +        drop(driver);
@@ -672,9 +1475,325 @@ index 144eb317a8dc326f359b385916fbfb9a783c0153..b9d03e1e588a28b89de11dcdcd62bea8
 +        Ok(())
 +    }
 +
-     /// Shape: a timed wait's timeout.
-     const WAIT_NS: u64 = 5_000_000;
- 
++    /// Shape: a wait's timeout long past anything the test waits for, so a wait the timer ends shows.
++    const LONG_NS: u64 = 5_000_000_000;
++
++    /// A socket pair whose first end sits at the descriptor number `at` (`dup2`, which replaces what the
++    /// number held in one step, so no other thread's descriptor takes it between), nonblocking.
++    fn pair_at(
++        at: i32,
++    ) -> Result<(std::os::fd::OwnedFd, std::os::unix::net::UnixStream), Box<dyn std::error::Error>>
++    {
++        use std::os::fd::{AsRawFd as _, FromRawFd as _};
++        let (ours, peer) = std::os::unix::net::UnixStream::pair()?;
++        ours.set_nonblocking(true)?;
++        // SAFETY: `ours` is open for the call; `at` is a number this test owns (`spare_number`).
++        if unsafe { libc::dup2(ours.as_raw_fd(), at) } != at {
++            return Err(std::io::Error::last_os_error().into());
++        }
++        // SAFETY: `dup2` succeeded, so `at` is an open descriptor no other owner holds.
++        Ok((unsafe { std::os::fd::OwnedFd::from_raw_fd(at) }, peer))
++    }
++
++    /// A descriptor number below the process's table size that nothing here opens in its own course (`open`
++    /// takes the lowest free number): near the top of the table or of 16 Ki numbers, distinct per `slot`.
++    fn spare_number(slot: i32) -> Result<i32, Box<dyn std::error::Error>> {
++        // SAFETY: no arguments; it reads the process's descriptor-table size.
++        let table = unsafe { libc::getdtablesize() };
++        if table < 64 {
++            return Err("descriptor table too small for a spare number".into());
++        }
++        Ok(table.min(1 << 14) - 1 - slot)
++    }
++
++    /// Do: kick the driver, then arm one socket more than a wait's call carries, so an arm makes the
++    /// changes early; then wait, long. Expect: the kick ends that wait, the timer it armed still armed:
++    /// the early call drained no kick the wait was owed (REV-1000X-HYPER-RT P1 3).
++    #[test]
++    fn a_kick_before_changes_made_early_still_ends_the_next_wait()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use std::os::fd::AsRawFd as _;
++        let (mut driver, registration, kick) = fixture()?;
++        let pairs = (0..=driver.change_room())
++            .map(|_| std::os::unix::net::UnixStream::pair())
++            .collect::<Result<Vec<_>, _>>()?;
++        kick.kick();
++        for (ours, _) in &pairs {
++            driver.arm(
++                ours.as_raw_fd(),
++                Readiness::READ,
++                crate::interests::socket_tag_of(ours.as_raw_fd()),
++            )?;
++        }
++        assert_eq!(driver.syscalls.kevent, 1, "an arm made the changes early");
++        let mut out = Vec::new();
++        driver.wait(Some(LONG_NS), &mut out)?;
++        assert!(out.is_empty(), "no socket was readable");
++        assert!(driver.timer.armed, "the kick ended the wait, not its timer");
++        drop(driver);
++        drop(registration);
++        Ok(())
++    }
++
++    /// Do: queue a socket's arm, close the socket, have a wait's room of other arms make the stale change
++    /// early (the OS refuses it: no such descriptor), then give a new socket the closed one's number, arm
++    /// it, and have its peer send. Expect: the next wait reports the new socket readable and nothing else:
++    /// an arm supersedes the refusal held for its number (REV-1000X-HYPER-RT P1 2, path 2B).
++    #[test]
++    fn a_refusal_held_for_a_closed_descriptor_never_refuses_the_socket_that_takes_its_number()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use std::io::Write as _;
++        use std::os::fd::AsRawFd as _;
++        let (mut driver, registration, _kick) = fixture()?;
++        driver.reserve_handles(driver.change_room().saturating_add(2))?;
++        let decoys = (0..driver.change_room())
++            .map(|_| std::os::unix::net::UnixStream::pair())
++            .collect::<Result<Vec<_>, _>>()?;
++        let number = spare_number(0)?;
++        let tag = crate::interests::socket_tag_of(number);
++        let (closed, _closed_peer) = pair_at(number)?;
++        driver.arm(number, Readiness::READ, tag)?;
++        drop(closed);
++        for (ours, _) in &decoys {
++            driver.arm(
++                ours.as_raw_fd(),
++                Readiness::READ,
++                crate::interests::socket_tag_of(ours.as_raw_fd()),
++            )?;
++        }
++        assert_eq!(
++            driver.syscalls.kevent, 1,
++            "the decoys' arms made the stale change early"
++        );
++        let (reused, mut peer) = pair_at(number)?;
++        driver.arm(number, Readiness::READ, tag)?;
++        peer.write_all(b"x")?;
++        let mut out = Vec::new();
++        driver.wait(Some(LONG_NS), &mut out)?;
++        assert_eq!(
++            out,
++            [Completion {
++                user_data: tag,
++                result: Readiness::READ.bits()
++            }],
++            "the new socket's readability, no refusal"
++        );
++        drop(reused);
++        drop(driver);
++        drop(registration);
++        Ok(())
++    }
++
++    /// Do: queue a socket's write arm (the loop's arm again of a direction another fires), close the
++    /// socket and give a named FIFO's read end its number, wait on the FIFO's readability, and close the
++    /// FIFO's writer. Expect: the wait reports the FIFO's end of file alone, under its own tag: the FIFO's
++    /// arm takes back what was queued under the number (REV-1000X-HYPER-RT P1 2, path 2A).
++    #[test]
++    fn a_change_queued_for_a_closed_socket_never_reaches_the_fifo_that_takes_its_number()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use std::os::fd::AsRawFd as _;
++        use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
++        let parent = std::env::var_os("HOME")
++            .map(std::path::PathBuf::from)
++            .unwrap_or_else(std::env::temp_dir)
++            .join(".cache");
++        std::fs::create_dir_all(&parent)?;
++        let dir = parent.join(format!("hyper-rt-fifo-reuse-{}", std::process::id()));
++        std::fs::create_dir(&dir)?;
++        struct Remove(std::path::PathBuf);
++        impl Drop for Remove {
++            fn drop(&mut self) {
++                let _ = std::fs::remove_dir_all(&self.0);
++            }
++        }
++        let _remove = Remove(dir.clone());
++        let path = std::ffi::CString::new(dir.join("fifo").as_os_str().as_bytes())?;
++        // SAFETY: private NUL-terminated fixture path, no existing FIFO is replaced.
++        if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
++            return Err(std::io::Error::last_os_error().into());
++        }
++        let (mut driver, registration, _kick) = fixture()?;
++        let number = spare_number(1)?;
++        let (socket, _peer) = pair_at(number)?;
++        driver.arm(
++            number,
++            Readiness::WRITE,
++            crate::interests::socket_tag_of(number),
++        )?;
++        drop(socket);
++        let reader = std::fs::OpenOptions::new()
++            .read(true)
++            .custom_flags(libc::O_NONBLOCK)
++            .open(dir.join("fifo"))?;
++        let writer = std::fs::OpenOptions::new()
++            .write(true)
++            .custom_flags(libc::O_NONBLOCK)
++            .open(dir.join("fifo"))?;
++        // SAFETY: `reader` is open; `number` is this test's own and closed (the socket dropped above).
++        if unsafe { libc::dup2(reader.as_raw_fd(), number) } != number {
++            return Err(std::io::Error::last_os_error().into());
++        }
++        // SAFETY: `dup2` succeeded, so `number` is an open descriptor no other owner holds.
++        let fifo = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(number) };
++        drop(reader);
++        let tag = crate::interests::tag_of(number);
++        driver.arm(number, Readiness::READ, tag)?;
++        drop(writer);
++        let mut out = Vec::new();
++        driver.wait(Some(LONG_NS), &mut out)?;
++        assert_eq!(
++            out,
++            [Completion {
++                user_data: tag,
++                result: Readiness::READ.bits()
++            }],
++            "the FIFO's end of file alone"
++        );
++        drop(fifo);
++        drop(driver);
++        drop(registration);
++        Ok(())
++    }
++
++    /// A kqueue of its own whose user event is triggered, so it is readable, and whose write filter the OS
++    /// refuses: a kqueue takes a read filter alone (XNU `kqueue_kqfilter`: `EINVAL` for any other).
++    fn readable_queue() -> Result<OwnedFd, Box<dyn std::error::Error>> {
++        let queue = prepare()?;
++        let fire = user_event(UserFlags::TRIGGER, EventFlags::empty());
++        let mut none: Vec<Event> = Vec::new();
++        // SAFETY: one valid change record on an open queue; the empty output vector receives nothing.
++        unsafe { kevent(&queue, &[fire], &mut none, None) }?;
++        Ok(queue)
++    }
++
++    /// Do: arm a readable kqueue's descriptor, watched as a socket, for both directions (the OS refuses
++    /// its write filter). Expect: only writability is refused, with a code other than `EBADF`, and
++    /// readability fires: the refusal of one filter leaves the other standing (REV-1000X-HYPER-RT P2 6).
++    #[test]
++    fn a_refused_filter_refuses_its_direction_alone() -> Result<(), Box<dyn std::error::Error>> {
++        use std::os::fd::AsRawFd as _;
++        let queue = readable_queue()?;
++        let (mut driver, registration, _kick) = fixture()?;
++        let raw = queue.as_raw_fd();
++        let tag = crate::interests::socket_tag_of(raw);
++        driver.arm(raw, Readiness::READ.union(Readiness::WRITE), tag)?;
++        let mut news = crate::interests::HandleNews::default();
++        let mut out = Vec::new();
++        // The call that reports a change's error drains nothing else, so readability may take a second wait.
++        for _ in 0..2 {
++            out.clear();
++            driver.wait(Some(LONG_NS), &mut out)?;
++            assert!(out.len() <= 1, "one completion a handle a wait: {out:?}");
++            for done in &out {
++                assert_eq!(done.user_data, tag);
++                news = news.merge(crate::interests::HandleNews::of(done.result));
++            }
++            if news.fired.contains(Readiness::READ) {
++                break;
++            }
++        }
++        assert_eq!(news.fired, Readiness::READ, "readability fired");
++        let refused = news.refused.ok_or("the write filter was refused")?;
++        assert_eq!(
++            refused.directions,
++            Readiness::WRITE,
++            "writability alone refused"
++        );
++        assert!(
++            refused.code > 0 && refused.code != libc::EBADF,
++            "a filter's refusal, not a descriptor's: {}",
++            refused.code
++        );
++        drop(queue);
++        drop(driver);
++        drop(registration);
++        Ok(())
++    }
++
++    /// Do: make a wait's call fail outright (its event buffer emptied, so the error a change makes has no
++    /// room and the call returns it), the failing change queued ahead of a readable socket's; then wait
++    /// again with the buffer back. Expect: the failed wait returns its typed refusal, and the next wait
++    /// still makes the socket's change and reports it readable: no change is dropped with a failed call
++    /// (REV-1000X-HYPER-RT P2 4).
++    #[test]
++    fn a_wait_whose_call_fails_keeps_its_changes_for_the_next()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use std::io::Write as _;
++        use std::os::fd::AsRawFd as _;
++        let queue = readable_queue()?;
++        let (ours, mut peer) = std::os::unix::net::UnixStream::pair()?;
++        let (mut driver, registration, _kick) = fixture()?;
++        let queue_tag = crate::interests::socket_tag_of(queue.as_raw_fd());
++        driver.arm(queue.as_raw_fd(), Readiness::WRITE, queue_tag)?;
++        let tag = crate::interests::socket_tag_of(ours.as_raw_fd());
++        driver.arm(ours.as_raw_fd(), Readiness::READ, tag)?;
++        peer.write_all(b"x")?;
++        let events = std::mem::take(&mut driver.events);
++        let mut out = Vec::new();
++        let failed = driver.wait(Some(LONG_NS), &mut out);
++        assert!(
++            matches!(failed, Err(RtError::DriverRefused { .. })),
++            "the failed call's refusal: {failed:?}"
++        );
++        assert!(!driver.timer.armed, "the failed call armed no timer");
++        driver.events = events;
++        let mut fired = Readiness::NONE;
++        // The wait that makes the changes again reports the refused one's error, which drains nothing else.
++        for _ in 0..3 {
++            out.clear();
++            driver.wait(Some(LONG_NS), &mut out)?;
++            for done in out.iter().filter(|done| done.user_data == tag) {
++                fired = fired.union(crate::interests::HandleNews::of(done.result).fired);
++            }
++            if fired.contains(Readiness::READ) {
++                break;
++            }
++        }
++        assert_eq!(
++            fired,
++            Readiness::READ,
++            "the socket's change survived the failed call"
++        );
++        drop(queue);
++        drop(driver);
++        drop(registration);
++        Ok(())
++    }
++
++    /// Do: reserve one handle, then arm a wait's room of descriptor numbers no process holds open and
++    /// one more, so the early call's every change is refused. Expect: one refusal held, and the arm that
++    /// would hold a second handle's is refused `Capacity`: the hold never grows past the handles the loop
++    /// reserved (REV-1000X-HYPER-RT P2 5).
++    #[test]
++    fn refusals_held_stop_at_the_handles_reserved() -> Result<(), Box<dyn std::error::Error>> {
++        let (mut driver, registration, _kick) = fixture()?;
++        driver.reserve_handles(1)?;
++        let room = i32::try_from(driver.change_room())?;
++        // Past the per-process descriptor limit (`kern.maxfilesperproc`), so never open here.
++        for offset in 1..=room {
++            let closed = i32::MAX - offset;
++            driver.arm(
++                closed,
++                Readiness::READ,
++                crate::interests::socket_tag_of(closed),
++            )?;
++        }
++        let last = i32::MAX - room - 1;
++        let refused = driver.arm(last, Readiness::READ, crate::interests::socket_tag_of(last));
++        assert!(
++            matches!(
++                refused,
++                Err(RtError::Capacity {
++                    what: "held readiness refusals",
++                    bound: 1
++                })
++            ),
++            "{refused:?}"
++        );
++        assert_eq!(driver.held.len(), 1, "one handle's refusal held");
+         drop(driver);
+         drop(registration);
+         Ok(())
 diff --git a/crates/hyper-rt/src/local.rs b/crates/hyper-rt/src/local.rs
 index 14ba57ca7a7dce6e2a43f31683b38fc2570d003f..0b609c55020f81ce28fd8fbd21a362aa79fcabf2 100644
 --- a/crates/hyper-rt/src/local.rs
@@ -868,9 +1987,18 @@ index 26faf2e2818b77e1baa77f132518d2f7e7ddee39..16a4abf0f63a7e42eec71a024251a3fa
          }
      }
 diff --git a/crates/hyper-rt/src/shard_loop.rs b/crates/hyper-rt/src/shard_loop.rs
-index 82360b273aff498c91e2dca471b7fe9945070c29..4d2340edc248b49b4b7a67952fb2cfd149bfb474 100644
+index 82360b273aff498c91e2dca471b7fe9945070c29..dc304a893395aae8b21303c20a7b8d490fec23bb 100644
 --- a/crates/hyper-rt/src/shard_loop.rs
 +++ b/crates/hyper-rt/src/shard_loop.rs
+@@ -24,7 +24,7 @@ use crate::attribution::{self, Attribution, Tracker};
+ use crate::control::Control;
+ use crate::driver::{Completion, Driver, DriverKind, DriverSeed, Kick};
+ use crate::error::RtError;
+-use crate::interests::{self, Interests, Readiness};
++use crate::interests::{self, Interests};
+ use crate::machine::wake::WakeTrack;
+ use crate::mem::Encoded;
+ use crate::park_cost::ParkCost;
 @@ -961,7 +961,7 @@ impl Shard {
              .and_then(|wanted| {
                  self.core
@@ -884,22 +2012,24 @@ index 82360b273aff498c91e2dca471b7fe9945070c29..4d2340edc248b49b4b7a67952fb2cfd1
                  continue;
              };
              let desk = &self.desk;
-+            if completion.result < 0 {
-+                // The OS refused the registration the driver made for this handle (`Driver::arm`).
+-            let fired = Readiness::from_bits(completion.result);
+-            let left = self.core.waiting.fire(raw, fired, |word, ticket| {
++            let news = interests::HandleNews::of(completion.result);
++            if let Some(refused) = news.refused {
++                // The OS refused the registration the driver made for this handle (`Driver::arm`), in the
++                // directions it names: a waiter in another direction keeps its registration.
 +                count(&self.desk.live.interests_refused, 1);
 +                let refusal = RtError::DriverRefused {
 +                    call: "readiness registration",
-+                    code: completion.result.checked_neg(),
++                    code: Some(refused.code),
 +                };
 +                self.core
 +                    .waiting
-+                    .fire(raw, Readiness::READ.union(Readiness::WRITE), |word, ticket| {
++                    .fire(raw, refused.directions, |word, ticket| {
 +                        desk.refuse_wait(ticket, Encoded::from_word(word), refusal.clone());
 +                    });
-+                continue;
 +            }
-             let fired = Readiness::from_bits(completion.result);
-             let left = self.core.waiting.fire(raw, fired, |word, ticket| {
++            let left = self.core.waiting.fire(raw, news.fired, |word, ticket| {
                  desk.fire_wait(ticket, Encoded::from_word(word));
              });
 +            // Armed again with the tag it fired with, which names its kind as its registration did.
@@ -982,18 +2112,24 @@ index 3f8f7fd8eb1d930c3c53d58f27a4a0a0d5a756b1..53d0bd0b9670e875172137276bd69b6b
              Inner::Moved => Target::Os(-1),
          }
 diff --git a/crates/hyper-rt/tests/completed_output_loss.rs b/crates/hyper-rt/tests/completed_output_loss.rs
-index 936d170f0709e691b6a3e412bf5fd174f96b9410..ee67797b1b5546a1b7d6845b8e83dd2516a0a38c 100644
+index 936d170f0709e691b6a3e412bf5fd174f96b9410..c6ed12c93185c7a1090cf6b020399add108ce869 100644
 --- a/crates/hyper-rt/tests/completed_output_loss.rs
 +++ b/crates/hyper-rt/tests/completed_output_loss.rs
-@@ -85,7 +85,7 @@ fn completed_output_is_not_retained_by_the_owner_after_a_driver_loss_error() {
+@@ -85,9 +85,11 @@ fn completed_output_is_not_retained_by_the_owner_after_a_driver_loss_error() {
          let task =
              hyper_rt::futures::current_task().expect("the root owns its public task context");
          // A public interest queued by this poll is applied after its returned T was produced.
 -        hyper_rt::registry::with_current(|ctx| ctx.register_interest(0, false, task.0))
-+        hyper_rt::registry::with_current(|ctx| ctx.register_interest(0, hyper_rt::interests::tag_of(0), false, task.0))
-             .unwrap()
-             .unwrap();
+-            .unwrap()
+-            .unwrap();
++        hyper_rt::registry::with_current(|ctx| {
++            ctx.register_interest(0, hyper_rt::interests::tag_of(0), false, task.0)
++        })
++        .unwrap()
++        .unwrap();
          output
+     });
+     let arm_lost = faults.try_recv().is_ok();
 diff --git a/crates/hyper-rt/tests/park_arm_loss.rs b/crates/hyper-rt/tests/park_arm_loss.rs
 index a3c3af3ce89d1cf9c7a074044528cc12ce0cca55..df0770823c586a1b81efdb3b9604bab1d11d761f 100644
 --- a/crates/hyper-rt/tests/park_arm_loss.rs
@@ -1011,16 +2147,16 @@ index a3c3af3ce89d1cf9c7a074044528cc12ce0cca55..df0770823c586a1b81efdb3b9604bab1
      // observed before owner Drop could hide a still-live task or a dead-driver operation.
 diff --git a/crates/hyper-rt/tests/readiness_arms.rs b/crates/hyper-rt/tests/readiness_arms.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..aba399c5e9cec6a0e07c539be63e9995356f378e
+index 0000000000000000000000000000000000000000..db5ec0731bd0e52062c33d69cd92ec8ad66eb454
 --- /dev/null
 +++ b/crates/hyper-rt/tests/readiness_arms.rs
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,428 @@
 +//! Readiness waits whose arms the driver makes inside its next wait (kqueue on macOS: the arm's
 +//! `EV_ADD | EV_ONESHOT` rides in the wait's own `kevent` call) wake every waiter: both directions of a
 +//! stream at once, through writes that block mid-frame and a half-close, and descriptors closed and their
-+//! numbers reused at once.
++//! numbers reused at once; a refusal of one direction's registration refuses that direction alone. Each
++//! test runs under a hang guard ([`HANG_NS`]), so a lost wake fails it instead of stalling the suite.
 +
-+#![cfg(unix)]
 +#![allow(
 +    clippy::unwrap_used,
 +    clippy::expect_used,
@@ -1038,10 +2174,27 @@ index 0000000000000000000000000000000000000000..aba399c5e9cec6a0e07c539be63e9995
 +use std::pin::pin;
 +use std::task::Poll;
 +
++use hyper_rt::RtError;
 +use hyper_rt::combine::join2;
++use hyper_rt::driver::{Completion, Driver, DriverKind, Kick};
++use hyper_rt::futures::{sleep, within, yield_now};
++use hyper_rt::interests::Readiness;
 +use hyper_rt::local::{LocalListener, LocalStream};
 +use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
 +use hyper_rt::tcp::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
++
++/// Shape: the hang guard every test runs under, nanoseconds: past fifteen times this file's whole run
++/// (0.33 s for its five tests in a debug build on an M-series Mac, measured 2026-12-05), so it ends a
++/// lost wake, never a slow run.
++const HANG_NS: u64 = 5_000_000_000;
++
++/// Runs `work` to its end on `rt` under the hang guard: its output, or a failure naming the hang.
++fn guarded<T: 'static>(rt: &mut LocalRuntime, work: impl Future<Output = T> + 'static) -> T {
++    rt.block_on(within(HANG_NS, work))
++        .unwrap()
++        .unwrap()
++        .expect("the work ended before the hang guard")
++}
 +
 +fn config() -> RuntimeConfig {
 +    RuntimeConfig {
@@ -1123,7 +2276,7 @@ index 0000000000000000000000000000000000000000..aba399c5e9cec6a0e07c539be63e9995
 +#[test]
 +fn both_directions_at_once_through_blocked_writes_and_half_close_lose_no_wake() {
 +    let mut rt = LocalRuntime::new(&config()).unwrap();
-+    rt.block_on(async {
++    guarded(&mut rt, async {
 +        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 4).unwrap();
 +        let ours = TcpStream::connect(listener.local_addr().unwrap())
 +            .await
@@ -1140,37 +2293,54 @@ index 0000000000000000000000000000000000000000..aba399c5e9cec6a0e07c539be63e9995
 +            our_blocked + their_blocked > 0,
 +            "a write found its buffer full"
 +        );
-+    })
-+    .unwrap();
++    });
 +}
 +
-+/// A socket path of this test's own under `~/.cache` (Cargo's test scratch directory without a home),
-+/// short enough for `sun_path` (104 bytes on macOS).
-+fn path(name: &str) -> PathBuf {
-+    let base = std::env::var_os("HOME").map_or_else(
-+        || PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
-+        |home| PathBuf::from(home).join(".cache"),
-+    );
-+    std::fs::create_dir_all(&base).unwrap();
-+    let path = base.join(format!("hrt-{}-{name}.sock", std::process::id()));
-+    let _ = std::fs::remove_file(&path);
-+    path
++/// A socket file of this test's own under `~/.cache` (Cargo's test scratch directory without a home),
++/// short enough for `sun_path` (104 bytes on macOS), removed when dropped.
++struct SocketFile(PathBuf);
++
++impl SocketFile {
++    fn new(name: &str) -> SocketFile {
++        let base = std::env::var_os("HOME").map_or_else(
++            || PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
++            |home| PathBuf::from(home).join(".cache"),
++        );
++        std::fs::create_dir_all(&base).unwrap();
++        let path = base.join(format!("hrt-{}-{name}.sock", std::process::id()));
++        let _ = std::fs::remove_file(&path);
++        SocketFile(path)
++    }
++}
++
++impl Drop for SocketFile {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_file(&self.0);
++    }
 +}
 +
 +/// Do: the same exchange over a local stream through its awaiting `read` and `write`, each end sending
 +/// 16 MiB (far past a local stream's buffer) while reading, then half-closing. Expect: every byte in
-+/// order at each end, and end of stream at each.
++/// order at each end, end of stream at each, and writes the buffer took short of their frame (it was
++/// full, so the run is not vacuous).
 +#[test]
 +fn a_local_stream_carries_both_directions_at_once_to_their_ends() {
-+    async fn send(stream: &LocalStream, side: u8) {
++    /// Sends `BURST` bytes, then shuts its half: how many writes the buffer took short of what they offered.
++    async fn send(stream: &LocalStream, side: u8) -> usize {
 +        let frame: Vec<u8> = (0..64 * 1024).map(|at| byte(side, at)).collect();
 +        let mut sent = 0;
++        let mut short = 0;
 +        while sent < BURST {
 +            let from = sent % frame.len();
 +            let upto = frame.len().min(from + (BURST - sent));
-+            sent += stream.write(&frame[from..upto]).await.unwrap();
++            let taken = stream.write(&frame[from..upto]).await.unwrap();
++            if taken < upto - from {
++                short += 1;
++            }
++            sent += taken;
 +        }
 +        stream.shutdown(Shutdown::Write).unwrap();
++        short
 +    }
 +    async fn receive(stream: &LocalStream, side: u8) -> usize {
 +        let mut buf = vec![0u8; 48 * 1024];
@@ -1186,52 +2356,61 @@ index 0000000000000000000000000000000000000000..aba399c5e9cec6a0e07c539be63e9995
 +            got += n;
 +        }
 +    }
-+    let path = path("both-ways");
++    let file = SocketFile::new("both-ways");
++    let at = file.0.clone();
 +    let mut rt = LocalRuntime::new(&config()).unwrap();
-+    let at = path.clone();
-+    rt.block_on(async move {
++    guarded(&mut rt, async move {
 +        let listener = LocalListener::bind(&at, 4).unwrap();
 +        let ours = LocalStream::connect(&at).await.unwrap();
 +        let theirs = listener.accept().await.unwrap();
-+        let ((_, our_got), (_, their_got)) = join2(
++        let ((our_short, our_got), (their_short, their_got)) = join2(
 +            join2(send(&ours, 1), receive(&ours, 2)),
 +            join2(send(&theirs, 2), receive(&theirs, 1)),
 +        )
 +        .await;
 +        assert_eq!(our_got, BURST);
 +        assert_eq!(their_got, BURST);
-+    })
-+    .unwrap();
-+    let _ = std::fs::remove_file(&path);
++        assert!(our_short + their_short > 0, "a write found its buffer full");
++    });
 +}
 +
-+/// Polls `future` once, then drops it: a read that registered its wait and was abandoned.
-+async fn poll_once_and_drop(future: impl Future) {
++/// Polls `future` until its wait is registered with the shard and armed in its driver, then drops it: a
++/// read that waited and was abandoned. The first poll asks for the wait; the yield lets the loop apply it
++/// (`Shard::apply` runs after every poll, arming the driver), and the second poll finds it still waiting.
++async fn arm_then_drop(future: impl Future) {
 +    let mut future = pin!(future);
-+    std::future::poll_fn(|cx| {
-+        let _ = future.as_mut().poll(cx);
-+        Poll::Ready(())
-+    })
-+    .await;
++    let first = std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await;
++    assert!(first, "the read waits: nothing was sent yet");
++    yield_now().await;
++    let still = std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await;
++    assert!(still, "the armed read still waits when abandoned");
 +}
 +
 +/// Do: round after round, open a TCP pair whose descriptors take the numbers the last round's closed
-+/// ones left, abandon a read wait on it, then exchange a request and a reply naming the round, and close
-+/// both ends. Expect: each round's reader wakes for its own round's bytes, none for another's.
++/// ones left, arm a read wait on it and abandon it, then exchange a request and a reply naming the
++/// round, and close both ends. Expect: each round's reader wakes for its own round's bytes, none for
++/// another's, and rounds did reuse a number the round before closed (the run is not vacuous).
 +#[test]
 +fn descriptors_closed_and_their_numbers_reused_at_once_take_only_their_own_wakes() {
 +    /// Shape: rounds of open, abandon, exchange and close.
 +    const ROUNDS: u32 = 200;
 +    let mut rt = LocalRuntime::new(&config()).unwrap();
-+    rt.block_on(async {
++    let reused = guarded(&mut rt, async {
 +        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 4).unwrap();
++        let mut closed: Vec<i32> = Vec::new();
++        let mut reused = 0;
 +        for round in 0..ROUNDS {
 +            let ours = TcpStream::connect(listener.local_addr().unwrap())
 +                .await
 +                .unwrap();
 +            let theirs = listener.accept().await.unwrap();
++            let numbers = [ours.readiness_handle(), theirs.readiness_handle()];
++            reused += numbers
++                .iter()
++                .filter(|number| closed.contains(number))
++                .count();
 +            let mut scratch = [0u8; 4];
-+            poll_once_and_drop(theirs.read(&mut scratch)).await;
++            arm_then_drop(theirs.read(&mut scratch)).await;
 +            let ((), reply) = join2(
 +                async {
 +                    let mut request = [0u8; 4];
@@ -1263,7 +2442,140 @@ index 0000000000000000000000000000000000000000..aba399c5e9cec6a0e07c539be63e9995
 +            assert_eq!(reply, round ^ u32::MAX, "the reply to this round");
 +            drop(ours);
 +            drop(theirs);
++            closed = numbers.to_vec();
 +        }
-+    })
++        reused
++    });
++    assert!(
++        reused > 0,
++        "a round's stream took a number the round before closed"
++    );
++    assert_eq!(
++        rt.counters().interests_refused,
++        0,
++        "no registration refused"
++    );
++}
++
++/// Do: round after round, on one TCP stream, wait for readability and writability at once while both
++/// hold (the peer sent a byte; the send buffer has room), so one wait reports both; read the byte, then
++/// close both ends and let the loop wait on its driver once more. Expect: both waits end each round, and
++/// no registration is ever refused: nothing is armed again for a direction that fired in the same wait,
++/// to outlive its descriptor (REV-1000X-HYPER-RT P1 2, path 2A).
++#[test]
++fn both_directions_firing_in_one_wait_leave_nothing_armed_past_close() {
++    /// Shape: rounds of open, both waits, close.
++    const ROUNDS: u32 = 16;
++    /// Shape: the sleep that makes the loop wait on its driver after a close, nanoseconds.
++    const SETTLE_NS: u64 = 1_000_000;
++    let mut rt = LocalRuntime::new(&config()).unwrap();
++    guarded(&mut rt, async {
++        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 4).unwrap();
++        for _ in 0..ROUNDS {
++            let ours = TcpStream::connect(listener.local_addr().unwrap())
++                .await
++                .unwrap();
++            let theirs = listener.accept().await.unwrap();
++            ours.write_all(b"x").await.unwrap();
++            let (read, write) = join2(theirs.readable(), theirs.writable()).await;
++            read.unwrap();
++            write.unwrap();
++            let mut byte = [0u8; 1];
++            assert_eq!(theirs.read(&mut byte).await.unwrap(), 1);
++            drop(ours);
++            drop(theirs);
++            sleep(SETTLE_NS).await.unwrap();
++        }
++    });
++    assert_eq!(
++        rt.counters().interests_refused,
++        0,
++        "no registration refused"
++    );
++}
++
++/// Format: the one handle [`SplitDriver`] serves, a driver's own name for it, never an OS descriptor.
++const HANDLE: i32 = 7;
++
++/// A driver whose one handle, armed for both directions, reports in one completion its readability fired
++/// and its writability's registration refused with `EINVAL` (22), hand-packed as a driver packs it
++/// ([`hyper_rt::interests::HandleNews`]): -(22 << 4 | write 0b10 << 2 | read 0b01).
++struct SplitDriver {
++    armed: Readiness,
++    tag: u64,
++    told: bool,
++}
++
++impl Driver for SplitDriver {
++    fn kind(&self) -> DriverKind {
++        DriverKind::Simulation
++    }
++    fn kick_handle(&self) -> Kick {
++        Kick::None
++    }
++    fn now_ns(&self) -> u64 {
++        0
++    }
++    fn wait(&mut self, _timeout: Option<u64>, out: &mut Vec<Completion>) -> Result<(), RtError> {
++        if !self.told && self.armed == Readiness::READ.union(Readiness::WRITE) {
++            self.told = true;
++            out.push(Completion {
++                user_data: self.tag,
++                result: -(22 << 4 | 0b10 << 2 | 0b01),
++            });
++        }
++        Ok(())
++    }
++    fn submit_nop(&mut self, _word: u64) -> Result<(), RtError> {
++        Ok(())
++    }
++    fn arm(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
++        if raw != HANDLE {
++            return Err(RtError::BadConfig {
++                what: "the split driver's one handle",
++            });
++        }
++        self.armed = want;
++        self.tag = tag;
++        Ok(())
++    }
++    fn has_pending(&self) -> bool {
++        !self.told && self.armed == Readiness::READ.union(Readiness::WRITE)
++    }
++}
++
++/// Do: wait on one handle's readability and writability at once, through a driver that reports in one
++/// completion readability fired and writability's registration refused (`EINVAL`). Expect: the read
++/// wait ends ready and the write wait alone is refused with that code: a refused filter refuses its
++/// direction, never the other's waiter (REV-1000X-HYPER-RT P2 6).
++#[test]
++fn a_refused_direction_refuses_its_own_waiters_alone() {
++    let mut rt = LocalRuntime::with_driver(
++        &config(),
++        Box::new(|_kick| {
++            Ok(Box::new(SplitDriver {
++                armed: Readiness::NONE,
++                tag: 0,
++                told: false,
++            }) as Box<dyn Driver>)
++        }),
++        Kick::None,
++    )
 +    .unwrap();
++    let (read, write) = guarded(&mut rt, async {
++        join2(
++            hyper_rt::readiness::readable(HANDLE),
++            hyper_rt::readiness::writable(HANDLE),
++        )
++        .await
++    });
++    assert_eq!(read, Ok(()), "readability fired");
++    assert_eq!(
++        write,
++        Err(RtError::DriverRefused {
++            call: "readiness registration",
++            code: Some(22),
++        }),
++        "writability alone refused"
++    );
 +}
