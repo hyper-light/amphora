@@ -1077,6 +1077,88 @@ fn s14_5_2_the_tcp_fallback_resumes_after_a_refused_handshake() {
     );
 }
 
+/// Two connections from node 1 to node 2 through `dialer` and `listener`, the second dialed and
+/// accepted while the first is open, each echoing a byte before either side hands a
+/// configuration back: node 1 in the order it dialed, node 2 the other way. Returns how each
+/// connection's handshake went, node 1's then node 2's.
+fn overlapping(
+    dialer: &network::Dialer,
+    listener: &network::Listener,
+) -> [[Option<HandshakeKind>; 2]; 2] {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    std::thread::scope(|scope| {
+        let served = scope.spawn(|| {
+            let open: Vec<_> = (0..2)
+                .map(|_| {
+                    let (accepted, _) = socket.accept().unwrap();
+                    let mut stream = listener.accept(accepted, until).unwrap();
+                    let mut byte = [0u8; 1];
+                    stream.read_exact(&mut byte).unwrap();
+                    stream.write_all(&byte).unwrap();
+                    stream.flush().unwrap();
+                    stream
+                })
+                .collect();
+            let mut kinds: Vec<_> = open
+                .into_iter()
+                .rev()
+                .map(|stream| {
+                    let kind = stream.conn.handshake_kind();
+                    listener.finish(stream).unwrap();
+                    kind
+                })
+                .collect();
+            kinds.reverse();
+            kinds
+        });
+        let open: Vec<_> = (0..2u8)
+            .map(|at| {
+                let socket = std::net::TcpStream::connect(address).unwrap();
+                let mut stream = dialer.connect(socket, &name(2), until).unwrap();
+                stream.write_all(&[at]).unwrap();
+                stream.flush().unwrap();
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, [at]);
+                stream
+            })
+            .collect();
+        let dialed: Vec<_> = open
+            .into_iter()
+            .map(|stream| {
+                let kind = stream.conn.handshake_kind();
+                dialer.finish(stream).unwrap();
+                kind
+            })
+            .collect();
+        let served = served.join().unwrap();
+        [[dialed[0], served[0]], [dialed[1], served[1]]]
+    })
+}
+
+/// S14.5.2 over the TCP fallback, do: node 1 dials node 2 twice, the second dial made while the
+/// first is open, and the connections end in opposite orders at the two nodes; then node 1 dials
+/// node 2 twice again the same way. Expect: the first two handshakes are full; each of the next
+/// two resumes, at both ends, though the listener's configurations no longer pair with the
+/// dialer's the way they did when the tickets were issued.
+#[test]
+fn s14_5_2_overlapping_tcp_fallback_dials_each_resume() {
+    let two = Two::new();
+    let dialer = quic::tcp_dialer(&two.network(1)).unwrap();
+    let listener = quic::tcp_listener(&two.network(2)).unwrap();
+    let (full, resumed) = (Some(HandshakeKind::Full), Some(HandshakeKind::Resumed));
+    assert_eq!(
+        overlapping(&dialer, &listener),
+        [[full, full], [full, full]]
+    );
+    assert_eq!(
+        overlapping(&dialer, &listener),
+        [[resumed, resumed], [resumed, resumed]]
+    );
+}
+
 /// The process's crypto provider for a client outside Amphora's own configuration.
 static PLAIN_PROVIDER: std::sync::LazyLock<hyper_tls::crypto::CryptoProvider> =
     std::sync::LazyLock::new(hyper_tls::crypto::aws_lc_rs::default_provider);
