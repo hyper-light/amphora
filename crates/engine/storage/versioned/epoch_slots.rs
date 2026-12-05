@@ -162,7 +162,22 @@ const TREE_RECLAIMED: u8 = 5;
 /// High bit set in `StatusSlab::slab_id` when a ring slot is unmapped and waiting exclusively
 /// for generation `slab_id & !SLAB_FREE_BIT`, preventing ABA and out-of-order slab stealing.
 const SLAB_FREE_BIT: u64 = 1u64 << 63;
+/// Transient exclusive claim tag held for two atomic ops while checking `min_claimable_slab`.
+const SLAB_CLAIMING: u64 = u64::MAX.saturating_sub(1);
 const SLAB_RECYCLING: u64 = u64::MAX;
+
+/// Low bit of `WorkerSlot::lease_state`: `1` while leased, `0` while free.
+const LEASE_IN_USE: u64 = 1;
+/// Monotonic per-slot release generation increment (`bit 1..63`), advanced on every slot release
+/// so [`WorkerTable::acquire_slot_index_hinted`] detects moving-hole slot churn with zero shared
+/// writes (`no-shared-writes`).
+const LEASE_GEN_STEP: u64 = 2;
+
+enum SlotAcquire {
+    Acquired,
+    Busy(u64),
+    Contended,
+}
 
 const PHASE_ACTIVE: u8 = 0;
 const PHASE_SEALING: u8 = 1;
@@ -228,8 +243,9 @@ pub struct WorkerSlot {
     epoch: AtomicU64,
     /// Lock-free active writer generation/bitset (0 = not writing).
     writing_gen: AtomicU64,
-    /// Ownership claim bit for [`WorkerTable::acquire`] / [`WorkerLease`].
-    in_use: AtomicBool,
+    /// Ownership claim bit (`bit 0`) packed with a monotonic per-slot release generation
+    /// (`bits 1..63`) for linearizable full-table exhaustion checks without shared writes.
+    lease_state: AtomicU64,
     /// Whether this slot pins a transaction snapshot (counted by [`WorkerTable::oldest_txn_ts`])
     /// rather than a read-only snapshot.
     is_txn: AtomicBool,
@@ -243,9 +259,55 @@ impl WorkerSlot {
             read_closable: AtomicU64::new(TS_UNPINNED),
             epoch: AtomicU64::new(EPOCH_UNPINNED),
             writing_gen: AtomicU64::new(0),
-            in_use: AtomicBool::new(false),
+            lease_state: AtomicU64::new(0),
             is_txn: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn try_acquire_fast(&self) -> bool {
+        let state = self.lease_state.load(Ordering::Relaxed);
+        (state & LEASE_IN_USE) == 0
+            && self
+                .lease_state
+                .compare_exchange(
+                    state,
+                    state | LEASE_IN_USE,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+
+    #[inline]
+    fn try_acquire_scan(&self) -> SlotAcquire {
+        let state = self.lease_state.load(Ordering::Acquire);
+        if (state & LEASE_IN_USE) != 0 {
+            return SlotAcquire::Busy(state.wrapping_shr(1));
+        }
+        if self
+            .lease_state
+            .compare_exchange(
+                state,
+                state | LEASE_IN_USE,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            SlotAcquire::Acquired
+        } else {
+            SlotAcquire::Contended
+        }
+    }
+
+    #[inline]
+    fn release_slot(&self) {
+        let cur = self.lease_state.load(Ordering::Relaxed);
+        self.lease_state.store(
+            (cur & !LEASE_IN_USE).wrapping_add(LEASE_GEN_STEP),
+            Ordering::Release,
+        );
     }
 
     /// Returns the currently pinned primary snapshot timestamp, or `None` if unpinned.
@@ -295,7 +357,7 @@ impl WorkerSlot {
     #[inline]
     #[must_use]
     pub fn is_in_use(&self) -> bool {
-        self.in_use.load(Ordering::Acquire)
+        (self.lease_state.load(Ordering::Acquire) & LEASE_IN_USE) != 0
     }
 }
 
@@ -556,16 +618,14 @@ impl WorkerTable {
     fn acquire_slot_index_hinted(&self, hint: Option<usize>) -> Result<usize> {
         if let Some(idx) = hint {
             if let Some(slot) = self.slot(idx) {
-                if !slot.in_use.load(Ordering::Relaxed)
-                    && slot
-                        .in_use
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_ok()
-                {
+                if slot.try_acquire_fast() {
                     return Ok(idx);
                 }
             }
         }
+        let mut prev_gen_sum: Option<u64> = None;
+        let mut rescan_passes = 0usize;
+        let max_rescans = self.max_cap.max(1);
         loop {
             let cap = self.allocated_cap.load(Ordering::Acquire);
             let start = self
@@ -574,6 +634,8 @@ impl WorkerTable {
                 .fetch_add(1, Ordering::Relaxed)
                 .checked_rem(cap)
                 .unwrap_or(0);
+            let mut gen_sum = 0u64;
+            let mut saw_transition = false;
             for offset in 0..cap {
                 let raw = start.saturating_add(offset);
                 let idx = if raw >= cap {
@@ -584,22 +646,40 @@ impl WorkerTable {
                 let Some(slot) = self.slot(idx) else {
                     continue;
                 };
-                if !slot.in_use.load(Ordering::Relaxed)
-                    && slot
-                        .in_use
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    return Ok(idx);
+                match slot.try_acquire_scan() {
+                    SlotAcquire::Acquired => return Ok(idx),
+                    SlotAcquire::Busy(gen) => {
+                        gen_sum = gen_sum.wrapping_add(gen);
+                    }
+                    SlotAcquire::Contended => {
+                        saw_transition = true;
+                    }
                 }
             }
             if cap >= self.max_cap {
-                return Err(LimboError::Busy);
+                // Two consecutive full scans with no CAS contention and identical monotone
+                // release-generation sums prove every slot remained continuously occupied across
+                // the boundary between the two scans (linearizable `Busy`).
+                if !saw_transition && prev_gen_sum == Some(gen_sum) {
+                    return Err(LimboError::Busy);
+                }
+                if rescan_passes >= max_rescans {
+                    return Err(LimboError::Busy);
+                }
+                prev_gen_sum = if saw_transition { None } else { Some(gen_sum) };
+                rescan_passes = rescan_passes.saturating_add(1);
+                #[cfg(shuttle)]
+                shuttle::thread::yield_now();
+                #[cfg(not(shuttle))]
+                std::hint::spin_loop();
+                continue;
             }
             let Some((next_bucket, _)) = self.locate_slot(cap) else {
                 return Err(LimboError::Busy);
             };
             let _ = self.ensure_bucket(next_bucket)?;
+            prev_gen_sum = None;
+            rescan_passes = 0;
         }
     }
 
@@ -674,7 +754,7 @@ impl WorkerTable {
         };
         let ep0 = self.global_epoch.0.load(Ordering::Acquire);
         if ep0 == EPOCH_UNPINNED {
-            slot.in_use.store(false, Ordering::Release);
+            slot.release_slot();
             return Err(LimboError::IntegerOverflow);
         }
         slot.epoch.store(ep0, Ordering::Release);
@@ -682,7 +762,7 @@ impl WorkerTable {
         let ep1 = self.global_epoch.0.load(Ordering::Acquire);
         if ep1 == EPOCH_UNPINNED {
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
-            slot.in_use.store(false, Ordering::Release);
+            slot.release_slot();
             return Err(LimboError::IntegerOverflow);
         }
         if ep1 != ep0 {
@@ -724,12 +804,12 @@ impl WorkerTable {
         slot.is_txn.store(false, Ordering::Release);
         let v0 = visible.load(Ordering::Acquire);
         if v0 == TS_UNPINNED {
-            slot.in_use.store(false, Ordering::Release);
+            slot.release_slot();
             return Err(LimboError::IntegerOverflow);
         }
         let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam, v0) else {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
-            slot.in_use.store(false, Ordering::Release);
+            slot.release_slot();
             return Err(LimboError::IntegerOverflow);
         };
         slot.read_closable.store(v1, Ordering::Release);
@@ -743,7 +823,7 @@ impl WorkerTable {
         if let Some(slot) = self.slot(slot_index) {
             slot.read_closable.store(TS_UNPINNED, Ordering::Release);
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
-            slot.in_use.store(false, Ordering::Release);
+            slot.release_slot();
         }
     }
 
@@ -765,7 +845,7 @@ impl WorkerTable {
                         .is_ok()
                 {
                     slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
-                    slot.in_use.store(false, Ordering::Release);
+                    slot.release_slot();
                     return;
                 }
             }
@@ -818,7 +898,7 @@ impl WorkerTable {
                     shard.0.fetch_sub(1, Ordering::Release);
                 }
             }
-            slot.in_use.store(false, Ordering::Release);
+            slot.release_slot();
             return Err(LimboError::IntegerOverflow);
         }
         let Some(v1) = publish_snapshot(&slot.snap_ts, visible, &self.steam, v0) else {
@@ -828,7 +908,7 @@ impl WorkerTable {
                     shard.0.fetch_sub(1, Ordering::Release);
                 }
             }
-            slot.in_use.store(false, Ordering::Release);
+            slot.release_slot();
             return Err(LimboError::IntegerOverflow);
         };
         Ok((slot_index, v1))
@@ -892,7 +972,7 @@ impl WorkerTable {
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
             let was_txn = slot.is_txn.swap(false, Ordering::AcqRel);
             slot.writing_gen.store(0, Ordering::Release);
-            slot.in_use.store(false, Ordering::Release);
+            slot.release_slot();
             if was_txn {
                 if let Some(shard) = self.open_txn_shard(slot_index) {
                     shard.0.fetch_sub(1, Ordering::Release);
@@ -933,7 +1013,7 @@ impl WorkerTable {
                 continue;
             };
             for slot in slice.iter() {
-                if slot.in_use.load(Ordering::Acquire) {
+                if slot.is_in_use() {
                     active_workers = active_workers.saturating_add(1);
                 }
                 if slot.writing_gen.load(Ordering::Acquire) != 0 {
@@ -970,6 +1050,29 @@ impl WorkerTable {
             active_workers,
             active_writers,
         }
+    }
+
+    /// Computes the minimum active reclamation epoch across all workers (`<= global_epoch`) with
+    /// the same barrier ordering as [`WorkerTable::gc_snapshot`], for callers reclaiming
+    /// epoch-retired state without a commit clock reference.
+    #[must_use]
+    pub(super) fn min_active_epoch(&self) -> u64 {
+        let cur_epoch = self.global_epoch.0.load(Ordering::Acquire);
+        asymmetric_gc_barrier();
+
+        let mut min_active = cur_epoch;
+        for cell in self.buckets.iter().take(self.bucket_count) {
+            let Some(slice) = cell.get() else {
+                continue;
+            };
+            for slot in slice.iter() {
+                let ep = slot.epoch.load(Ordering::Acquire);
+                if ep != EPOCH_UNPINNED {
+                    min_active = min_active.min(ep);
+                }
+            }
+        }
+        min_active
     }
 
     /// Computes the oldest active transaction snapshot timestamp (excluding read-only snapshots),
@@ -1125,7 +1228,7 @@ impl Drop for WorkerLease<'_> {
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
             slot.is_txn.store(false, Ordering::Release);
             slot.writing_gen.store(0, Ordering::Release);
-            slot.in_use.store(false, Ordering::Release);
+            slot.release_slot();
         }
     }
 }
@@ -1342,7 +1445,7 @@ impl Drop for EpochGuard<'_> {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
             if self.owns_slot {
-                slot.in_use.store(false, Ordering::Release);
+                slot.release_slot();
             }
         }
     }
@@ -1805,8 +1908,13 @@ fn check_commit_ts(ts: u64) -> Result<()> {
 #[repr(align(128))]
 struct StatusSlab {
     /// Active mapped `slab_id` (`< SLAB_FREE_BIT`), `SLAB_FREE_BIT | expected_slab_id` when free
-    /// and awaiting that exact monotonic generation, or `SLAB_RECYCLING` while wiping.
+    /// and awaiting that exact monotonic generation, `SLAB_CLAIMING` during advancing claim check,
+    /// or `SLAB_RECYCLING` while wiping.
     slab_id: AtomicU64,
+    /// Lowest `slab_id` allowed to claim this ring slot via `begin_advancing*`; raised to
+    /// `slab_id + 1` whenever an advancing caller spills `slab_id` to `OverflowStates`, so a
+    /// partially-spilled generation can never later be claimed and zombied.
+    min_claimable_slab: AtomicU64,
     phase: AtomicU8,
     open_count: AtomicUsize,
     finalized_count: AtomicUsize,
@@ -1818,6 +1926,7 @@ impl StatusSlab {
     fn new(initial_slab_id: u64) -> Self {
         Self {
             slab_id: AtomicU64::new(SLAB_FREE_BIT | initial_slab_id),
+            min_claimable_slab: AtomicU64::new(0),
             phase: AtomicU8::new(PHASE_ACTIVE),
             open_count: AtomicUsize::new(0),
             finalized_count: AtomicUsize::new(0),
@@ -2037,18 +2146,25 @@ impl TxnStatusTable {
     /// older slab or awaits another generation, [`LimboError::Conflict`] if `txn_id` was already
     /// begun, or [`LimboError::IntegerOverflow`] if `txn_id` maps past the representable slab range.
     pub fn begin(&self, txn_id: u64) -> Result<()> {
-        self.begin_inner(txn_id, false)
+        self.begin_inner(txn_id, false, false)
     }
 
-    /// [`TxnStatusTable::begin`] for a caller that never retries a refused generation on the ring
-    /// (the clock spills it to its overflow states and abandons the rest of its lease): a free
-    /// ring slot awaiting an older generation is claimed by `txn_id`'s later one, so the slot is
-    /// not stranded waiting for a generation no caller will begin.
+    /// [`TxnStatusTable::begin`] for a caller that skips generations already spilled to overflow:
+    /// a free ring slot awaiting an older generation is claimed by `txn_id`'s later one unless
+    /// that generation was poisoned by [`TxnStatusTable::begin_advancing_or_skip`].
     pub(crate) fn begin_advancing(&self, txn_id: u64) -> Result<()> {
-        self.begin_inner(txn_id, true)
+        self.begin_inner(txn_id, true, false)
     }
 
-    fn begin_inner(&self, txn_id: u64, allow_skip: bool) -> Result<()> {
+    /// Final advancing attempt before spilling `txn_id` to `OverflowStates`: if the ring slot
+    /// cannot accept `txn_id`'s slab, poisons `slab_id` in `min_claimable_slab` (with a `SeqCst`
+    /// handshake against concurrent claims) so no concurrent or future caller can claim a partial
+    /// slab whose `finalized_count` would stay below `slab_len` forever.
+    pub(crate) fn begin_advancing_or_skip(&self, txn_id: u64) -> Result<()> {
+        self.begin_inner(txn_id, true, true)
+    }
+
+    fn begin_inner(&self, txn_id: u64, allow_skip: bool, poison_on_busy: bool) -> Result<()> {
         let (slab_id, ring_idx, offset) = self.locate(txn_id).ok_or(LimboError::IntegerOverflow)?;
         let slab = self
             .slabs
@@ -2056,22 +2172,73 @@ impl TxnStatusTable {
             .ok_or_else(|| LimboError::InternalError("epoch_slots: missing status slab".into()))?;
         let entries = slab.ensure_entries(self.slab_len)?;
 
-        let cur = slab.slab_id.load(Ordering::Acquire);
-        let awaited = cur & !SLAB_FREE_BIT;
-        let claimable = awaited == slab_id || (allow_skip && awaited < slab_id);
-        if cur >= SLAB_FREE_BIT && cur != SLAB_RECYCLING && claimable {
-            match slab
-                .slab_id
-                .compare_exchange(cur, slab_id, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    self.occupied_slabs.fetch_add(1, Ordering::AcqRel);
-                }
-                Err(observed) if observed == slab_id => {}
-                Err(_) => return Err(LimboError::Busy),
+        let mut poisoned_retry = false;
+        loop {
+            let cur = slab.slab_id.load(Ordering::Acquire);
+            if cur == SLAB_CLAIMING {
+                #[cfg(shuttle)]
+                shuttle::thread::yield_now();
+                #[cfg(not(shuttle))]
+                std::hint::spin_loop();
+                continue;
             }
-        } else if cur != slab_id {
-            return Err(LimboError::Busy);
+            let awaited = cur & !SLAB_FREE_BIT;
+            let claimable = awaited == slab_id || (allow_skip && awaited < slab_id);
+            if cur >= SLAB_FREE_BIT && cur != SLAB_RECYCLING && claimable {
+                if allow_skip {
+                    if slab_id < slab.min_claimable_slab.load(Ordering::Acquire) {
+                        return Err(LimboError::Busy);
+                    }
+                    match slab.slab_id.compare_exchange(
+                        cur,
+                        SLAB_CLAIMING,
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            if slab_id < slab.min_claimable_slab.load(Ordering::SeqCst) {
+                                slab.slab_id.store(cur, Ordering::Release);
+                                return Err(LimboError::Busy);
+                            }
+                            slab.slab_id.store(slab_id, Ordering::SeqCst);
+                            self.occupied_slabs.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Err(observed) if observed == slab_id => {}
+                        Err(observed) if observed == SLAB_CLAIMING => continue,
+                        Err(_) => {
+                            if poison_on_busy && !poisoned_retry {
+                                slab.min_claimable_slab
+                                    .fetch_max(slab_id.saturating_add(1), Ordering::SeqCst);
+                                poisoned_retry = true;
+                                continue;
+                            }
+                            return Err(LimboError::Busy);
+                        }
+                    }
+                } else {
+                    match slab.slab_id.compare_exchange(
+                        cur,
+                        slab_id,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.occupied_slabs.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Err(observed) if observed == slab_id => {}
+                        Err(_) => return Err(LimboError::Busy),
+                    }
+                }
+            } else if cur != slab_id {
+                if poison_on_busy && !poisoned_retry {
+                    slab.min_claimable_slab
+                        .fetch_max(slab_id.saturating_add(1), Ordering::SeqCst);
+                    poisoned_retry = true;
+                    continue;
+                }
+                return Err(LimboError::Busy);
+            }
+            break;
         }
 
         // Dekker handshake with `retire_before`: increment `open_count` with `SeqCst` before
@@ -2704,5 +2871,78 @@ mod tests {
         table.commit(0, 50).unwrap();
         assert_eq!(table.resolve(0), TxnStatus::Committed(50));
         assert_eq!(table.retire_completed_advancing(&workers).unwrap(), 1);
+    }
+
+    /// S1.1.4 (v2-ring-pool-gate Blocker 2): after `begin_advancing_or_skip` spills offset 0 of a
+    /// wrapped generation while the ring slot is occupied, reclaiming the old slab must still keep
+    /// later offsets of that spilled generation from claiming a partial zombie slab, while the
+    /// next full generation claims and reclaims cleanly.
+    #[test]
+    fn begin_advancing_or_skip_poisons_spilled_slab_and_recovers_next_generation() {
+        let workers = WorkerTable::new(4).unwrap();
+        let table = TxnStatusTable::new(4, 2).unwrap();
+        for id in 0..4u64 {
+            table.begin_advancing(id).unwrap();
+            table.commit(id, id + 1).unwrap();
+        }
+        // Ring slot 0 still holds slab 0: spill offset 0 of slab 2 (id 8).
+        assert!(matches!(
+            table.begin_advancing_or_skip(8),
+            Err(LimboError::Busy)
+        ));
+        assert_eq!(table.retire_completed_advancing(&workers).unwrap(), 1);
+        let vis = AtomicU64::new(10);
+        assert_eq!(table.reclaim(workers.gc_snapshot(&vis).min_active_epoch), 1);
+        assert_eq!(table.occupied_slabs(), 0);
+
+        // Offset 1 of poisoned slab 2 (id 9) must be refused Busy instead of claiming a partial
+        // zombie slab whose finalized_count could never reach 4.
+        assert!(matches!(table.begin_advancing(9), Err(LimboError::Busy)));
+        assert_eq!(table.occupied_slabs(), 0);
+
+        // Next full generation (slab 4, ids 16..20) claims, commits, retires, and reclaims cleanly.
+        for id in 16..20u64 {
+            table.begin_advancing(id).unwrap();
+            table.commit(id, id + 10).unwrap();
+            assert_eq!(table.resolve(id), TxnStatus::Committed(id + 10));
+        }
+        assert_eq!(table.retire_completed_advancing(&workers).unwrap(), 1);
+        assert_eq!(table.reclaim(workers.gc_snapshot(&vis).min_active_epoch), 1);
+        assert_eq!(table.occupied_slabs(), 0);
+    }
+
+    /// S1.1.3 (v2-ring-pool-gate Blocker 6): exact-capacity `WorkerTable` (`2 * N` slots for `N`
+    /// persistent leases plus `N` concurrently churning pins) must never suffer false `Busy` from
+    /// moving-hole linear scans, while static full-table exhaustion still returns `Busy`.
+    #[test]
+    fn worker_table_exact_capacity_churn_never_returns_false_busy() {
+        const THREADS: usize = 6;
+        let workers = WorkerTable::new(THREADS * 2).unwrap();
+        let visible = AtomicU64::new(1);
+        let start = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let (workers, visible, start) = (&workers, &visible, &start);
+                scope.spawn(move || {
+                    let _lease = workers.acquire().unwrap();
+                    start.wait();
+                    for _ in 0..1_000 {
+                        let (slot, _ts) = workers.pin_txn_snapshot(visible).unwrap();
+                        workers.release_txn_slot(slot);
+                        let snap = workers.pin_read_snapshot(visible).unwrap();
+                        workers.close_read_snapshot(snap);
+                    }
+                });
+            }
+        });
+        assert_eq!(workers.gc_snapshot(&visible).active_workers, 0);
+
+        // Static exhaustion at exact capacity still returns `LimboError::Busy`.
+        let held: Vec<_> = (0..(THREADS * 2))
+            .map(|_| workers.acquire().unwrap())
+            .collect();
+        assert!(matches!(workers.acquire(), Err(LimboError::Busy)));
+        drop(held);
+        assert_eq!(workers.gc_snapshot(&visible).active_workers, 0);
     }
 }

@@ -63,7 +63,7 @@ use crate::error::LimboError;
 use crate::sync::atomic::{
     self, AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
-use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use crate::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use crate::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -225,11 +225,114 @@ const STATUS_SLAB_LEN: usize = page::PAGE_SIZE / size_of::<AtomicU64>();
 /// Status slab ring count derived from one database page of 128-byte cache-line slab headers.
 const STATUS_MAX_SLABS: usize = page::PAGE_SIZE / 128;
 
+struct OverflowInner {
+    states: FxHashMap<u64, u64>,
+    retired: VecDeque<(u64, u64)>,
+}
+
 /// Cold overflow transaction status map shared by `Clock` and any [`Txn`] begun while the bounded
-/// [`TxnStatusTable`] ring is full, so premature `Txn::drop` can clean up unfinalized entries.
+/// [`TxnStatusTable`] ring is full. Removed entries are retired behind `op_workers` reclamation
+/// epochs so concurrent readers holding an [`EpochGuard`] never lose a status mid-resolution.
 struct OverflowStates {
+    /// Exact count of entries currently resolvable in `inner.states` (live + retired awaiting
+    /// epoch drain).
     count: AtomicUsize,
-    states: Mutex<FxHashMap<u64, u64>>,
+    /// Number of retired entries queued in `inner.retired`, letting reclaim skip the lock in O(1)
+    /// when empty.
+    retired_count: AtomicUsize,
+    op_workers: Arc<WorkerTable>,
+    inner: Mutex<OverflowInner>,
+}
+
+impl OverflowStates {
+    fn new(op_workers: Arc<WorkerTable>) -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            retired_count: AtomicUsize::new(0),
+            op_workers,
+            inner: Mutex::new(OverflowInner {
+                states: FxHashMap::default(),
+                retired: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn insert_open(&self, raw: u64) {
+        let mut inner = self.inner.lock();
+        if inner.states.insert(raw, STATUS_OPEN).is_none() {
+            self.count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn set_status(&self, raw: u64, word: u64) {
+        let mut inner = self.inner.lock();
+        if inner.states.insert(raw, word).is_none() {
+            self.count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn get(&self, raw: u64) -> Option<u64> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.inner.lock().states.get(&raw).copied()
+    }
+
+    /// Retires `raw` behind an `op_workers` epoch advance after `stamp_writer` / `set_aborted` and
+    /// immediately drains retired entries whose epoch every active [`EpochGuard`] has passed.
+    fn retire_and_reclaim(&self, raw: u64) {
+        atomic::fence(Ordering::SeqCst);
+        let Ok(new_epoch) = self.op_workers.advance_epoch() else {
+            return;
+        };
+        let retire_epoch = new_epoch.saturating_sub(1);
+        {
+            let mut inner = self.inner.lock();
+            if !inner.states.contains_key(&raw) {
+                return;
+            }
+            let ordered_epoch = inner
+                .retired
+                .back()
+                .map_or(retire_epoch, |&(last, _)| retire_epoch.max(last));
+            inner.retired.push_back((ordered_epoch, raw));
+            self.retired_count.fetch_add(1, Ordering::AcqRel);
+        }
+        self.reclaim(self.op_workers.min_active_epoch());
+    }
+
+    /// Marks an unfinalized overflow transaction aborted on premature `Txn::drop`, then
+    /// epoch-retires it so concurrent readers resolve `Writer::Aborted` cleanly.
+    fn abort_and_retire(&self, raw: u64) {
+        self.set_status(raw, STATUS_ABORTED);
+        self.retire_and_reclaim(raw);
+    }
+
+    /// Removes retired entries whose retirement epoch is strictly below `min_active_epoch`.
+    fn reclaim(&self, min_active_epoch: u64) {
+        if self.retired_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        let mut drained = 0usize;
+        let mut removed = 0usize;
+        while let Some(&(retire_epoch, raw)) = inner.retired.front() {
+            if min_active_epoch <= retire_epoch {
+                break;
+            }
+            inner.retired.pop_front();
+            drained = drained.saturating_add(1);
+            if inner.states.remove(&raw).is_some() {
+                removed = removed.saturating_add(1);
+            }
+        }
+        if drained > 0 {
+            self.retired_count.fetch_sub(drained, Ordering::AcqRel);
+        }
+        if removed > 0 {
+            self.count.fetch_sub(removed, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Cache-line-isolated wrapper avoiding false sharing across 128-byte Apple Silicon L1/L2 cache
@@ -451,85 +554,74 @@ pub(super) fn thread_stripe_index(shards: usize) -> usize {
     }
 }
 
-/// Cache-line-sharded reader-writer gate (`no-shared-writes`): readers (page mutators and
-/// committing writers) lock only their thread's local L1-resident shard with zero cross-core
-/// atomic bouncing; exclusive writers (checkpoints and DDL) lock every shard in ascending order.
+/// Cache-line-sharded reader-writer gate (`no-shared-writes`): in steady state readers lock only
+/// their thread's local L1-resident shard with zero cross-core atomic bouncing; exclusive writers
+/// serialize on `exclusive`, raise `exclusive_active` with a `SeqCst` Dekker fence, and drain each
+/// shard in place with zero heap allocations, zero `Arc`s, zero TLS, and zero recursion
+/// (`CLAUDE.md §11`, `CLAUDE.md §12`).
 pub(super) struct ShardedGate {
-    /// Each shard's lock alone on its cache line (its `CachePadded` payload aligns it), shared with
-    /// the exclusive guards that hold it.
-    shards: Box<[std::sync::Arc<parking_lot::RwLock<CachePadded<()>>>]>,
-}
-
-type GateShardWriteGuard =
-    parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, CachePadded<()>>;
-
-thread_local! {
-    /// The emptied guard buffers of this thread's ended exclusive sections, each with room for a
-    /// gate's every shard, so a section (each custom-logged commit takes one) allocates nothing
-    /// once its thread has held one. At most as many as the thread ever held at once.
-    static SPARE_GATE_GUARDS: std::cell::RefCell<Vec<Vec<GateShardWriteGuard>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    exclusive_active: CachePadded<AtomicBool>,
+    exclusive: CachePadded<RwLock<()>>,
+    shards: Box<[CachePadded<RwLock<()>>]>,
 }
 
 pub(super) struct ShardedGateReadGuard<'a> {
-    _guard: Option<parking_lot::RwLockReadGuard<'a, CachePadded<()>>>,
+    _guard: RwLockReadGuard<'a, ()>,
 }
 
 pub(super) struct ShardedGateWriteGuard<'a> {
-    held: Vec<GateShardWriteGuard>,
-    _gate: std::marker::PhantomData<&'a ShardedGate>,
+    gate: &'a ShardedGate,
+    _exclusive: RwLockWriteGuard<'a, ()>,
 }
 
 impl Drop for ShardedGateWriteGuard<'_> {
     fn drop(&mut self) {
-        self.held.clear();
-        let emptied = std::mem::take(&mut self.held);
-        let _ = SPARE_GATE_GUARDS.try_with(|spare| {
-            if let Ok(mut spare) = spare.try_borrow_mut() {
-                spare.push(emptied);
-            }
-        });
+        self.gate.exclusive_active.store(false, Ordering::Release);
     }
 }
 
 impl ShardedGate {
     pub(super) fn new() -> Self {
         let shards = (0..contention_shard_count())
-            .map(|_| std::sync::Arc::new(parking_lot::RwLock::new(CachePadded(()))))
+            .map(|_| CachePadded(RwLock::new(())))
             .collect();
-        Self { shards }
+        Self {
+            exclusive_active: CachePadded(AtomicBool::new(false)),
+            exclusive: CachePadded(RwLock::new(())),
+            shards,
+        }
     }
 
     #[inline]
     pub(super) fn read(&self) -> ShardedGateReadGuard<'_> {
-        let idx = thread_stripe_index(self.shards.len());
-        let guard = self
-            .shards
-            .get(idx)
-            .or_else(|| self.shards.first())
-            .map(|s| s.read());
-        ShardedGateReadGuard { _guard: guard }
+        if !self.exclusive_active.load(Ordering::Acquire) {
+            let idx = thread_stripe_index(self.shards.len());
+            if let Some(shard) = self.shards.get(idx).or_else(|| self.shards.first()) {
+                let guard = shard.read();
+                atomic::fence(Ordering::SeqCst);
+                if !self.exclusive_active.load(Ordering::Acquire) {
+                    return ShardedGateReadGuard { _guard: guard };
+                }
+                drop(guard);
+            }
+        }
+        ShardedGateReadGuard {
+            _guard: self.exclusive.read(),
+        }
     }
 
     pub(super) fn write(&self) -> ShardedGateWriteGuard<'_> {
-        let mut held = SPARE_GATE_GUARDS
-            .try_with(|spare| {
-                spare
-                    .try_borrow_mut()
-                    .ok()
-                    .and_then(|mut spare| spare.pop())
-            })
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        held.reserve(self.shards.len());
-        for s in &self.shards {
-            held.push(s.write_arc());
+        let exclusive_guard = self.exclusive.write();
+        let guard = ShardedGateWriteGuard {
+            gate: self,
+            _exclusive: exclusive_guard,
+        };
+        self.exclusive_active.store(true, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        for shard in &self.shards {
+            drop(shard.write());
         }
-        ShardedGateWriteGuard {
-            held,
-            _gate: std::marker::PhantomData,
-        }
+        guard
     }
 }
 
@@ -4228,9 +4320,7 @@ impl Drop for Txn {
         if !self.finalized {
             let raw = self.id ^ TX;
             if let Some(overflow) = self.overflow.take() {
-                if overflow.states.lock().remove(&raw).is_some() {
-                    overflow.count.fetch_sub(1, Ordering::AcqRel);
-                }
+                overflow.abort_and_retire(raw);
             } else if let Some(ref statuses) = self.statuses {
                 let _ = statuses.abort(raw);
             }
@@ -4355,12 +4445,30 @@ impl Clock {
         &self.budget
     }
 
-    /// Reclaims completed status slabs whose retirement epoch has been passed by all active
-    /// operation guards (`op_workers`), never stalling behind long-lived SQL snapshots.
+    /// Reclaims completed status slabs and retired overflow entries whose retirement epoch has
+    /// been passed by all active operation guards (`op_workers`), never stalling behind
+    /// long-lived SQL snapshots.
     fn try_reclaim_status_slabs(&self) {
         let _ = self.statuses.retire_completed_advancing(&self.op_workers);
         let wm = self.op_workers.gc_snapshot(&self.visible);
         let _ = self.statuses.reclaim(wm.min_active_epoch);
+        if let Some(overflow) = self.overflow.get() {
+            overflow.reclaim(wm.min_active_epoch);
+        }
+    }
+
+    /// Advances `next_tx` past the end of `n`'s slab after a `Busy` spill to `OverflowStates`, so
+    /// subsequent callers move to the next generation instead of pulling further IDs from the
+    /// poisoned slab.
+    #[inline]
+    fn advance_next_tx_past_slab(&self, n: u64, slab_len_u64: u64) {
+        if let Some(slab_end) = n
+            .checked_div(slab_len_u64)
+            .and_then(|s| s.checked_add(1))
+            .and_then(|s| s.checked_mul(slab_len_u64))
+        {
+            self.next_tx.fetch_max(slab_end, Ordering::AcqRel);
+        }
     }
 
     /// The newest commit published now (lane g7s2-19, `AC-NS.2.1`). A commit's work under the
@@ -4703,9 +4811,10 @@ impl Clock {
             Ok(()) => None,
             Err(LimboError::Busy) => {
                 self.try_reclaim_status_slabs();
-                match self.statuses.begin_advancing(n) {
+                match self.statuses.begin_advancing_or_skip(n) {
                     Ok(()) => None,
                     Err(LimboError::Busy) => {
+                        self.advance_next_tx_past_slab(n, slab_len_u64);
                         if tx_next < tx_end {
                             if reused_from_slab {
                                 self.statuses.abandon_unused(n, tx_end);
@@ -4714,13 +4823,9 @@ impl Clock {
                             tx_end = 0;
                         }
                         let overflow = Arc::clone(self.overflow.get_or_init(|| {
-                            Arc::new(OverflowStates {
-                                count: AtomicUsize::new(0),
-                                states: Mutex::new(FxHashMap::default()),
-                            })
+                            Arc::new(OverflowStates::new(Arc::clone(&self.op_workers)))
                         }));
-                        overflow.states.lock().insert(n, STATUS_OPEN);
-                        overflow.count.fetch_add(1, Ordering::AcqRel);
+                        overflow.insert_open(n);
                         Some(overflow)
                     }
                     Err(e) => {
@@ -4859,12 +4964,10 @@ impl Clock {
             Ok(()) => None,
             Err(LimboError::Busy) => {
                 self.try_reclaim_status_slabs();
-                match self.statuses.begin_advancing(n) {
+                match self.statuses.begin_advancing_or_skip(n) {
                     Ok(()) => None,
                     Err(LimboError::Busy) => {
-                        // Never leave a partially-leased slab in `TxnScratch` after `Busy`, or
-                        // later slots would activate the slab with `finalized_count < slab_len`
-                        // and permanently zombie the ring slot.
+                        self.advance_next_tx_past_slab(n, slab_len_u64);
                         if tx_next < tx_end {
                             if reused_from_scratch.is_some() {
                                 self.statuses.abandon_unused(n, tx_end);
@@ -4873,13 +4976,9 @@ impl Clock {
                             tx_end = 0;
                         }
                         let overflow = Arc::clone(self.overflow.get_or_init(|| {
-                            Arc::new(OverflowStates {
-                                count: AtomicUsize::new(0),
-                                states: Mutex::new(FxHashMap::default()),
-                            })
+                            Arc::new(OverflowStates::new(Arc::clone(&self.op_workers)))
                         }));
-                        overflow.states.lock().insert(n, STATUS_OPEN);
-                        overflow.count.fetch_add(1, Ordering::AcqRel);
+                        overflow.insert_open(n);
                         Some(overflow)
                     }
                     Err(e) => {
@@ -5314,10 +5413,10 @@ impl Clock {
         match self.statuses.resolve(raw) {
             TxnStatus::Open => true,
             TxnStatus::Committed(_) | TxnStatus::Aborted => false,
-            TxnStatus::Unknown => self.overflow.get().is_some_and(|overflow| {
-                overflow.count.load(Ordering::Acquire) > 0
-                    && overflow.states.lock().get(&raw).copied() == Some(STATUS_OPEN)
-            }),
+            TxnStatus::Unknown => self
+                .overflow
+                .get()
+                .is_some_and(|overflow| overflow.get(raw) == Some(STATUS_OPEN)),
         }
     }
 
@@ -5398,14 +5497,12 @@ impl Clock {
             TxnStatus::Aborted => Ok(Writer::Aborted),
             TxnStatus::Unknown => {
                 if let Some(overflow) = self.overflow.get() {
-                    if overflow.count.load(Ordering::Acquire) > 0 {
-                        if let Some(word) = overflow.states.lock().get(&raw).copied() {
-                            return Ok(match word {
-                                STATUS_OPEN => Writer::Open(writer),
-                                STATUS_ABORTED => Writer::Aborted,
-                                ts => Writer::Committed(ts),
-                            });
-                        }
+                    if let Some(word) = overflow.get(raw) {
+                        return Ok(match word {
+                            STATUS_OPEN => Writer::Open(writer),
+                            STATUS_ABORTED => Writer::Aborted,
+                            ts => Writer::Committed(ts),
+                        });
                     }
                 }
                 Err(LimboError::InternalError(format!(
@@ -5415,6 +5512,26 @@ impl Clock {
         }
     }
 
+    /// Resolves `head`'s writer safely against concurrent shared-lock `stamp_writer` and
+    /// epoch-reclaimed status-slab / `OverflowStates` removal: fast-paths already-stamped
+    /// timestamps (`< TX`) with one `Acquire` load, and otherwise pins an `op_workers` reclamation
+    /// epoch BEFORE re-reading `head.writer_id()` so neither status slabs nor overflow entries can
+    /// be reclaimed while resolving an unstamped transaction ID.
+    #[inline]
+    fn resolve_head(&self, head: &Head) -> Result<Writer> {
+        let writer = head.writer_id();
+        if writer < TX {
+            return Ok(Writer::Committed(writer));
+        }
+        let guard = self.op_workers.enter_reclaim_epoch()?;
+        let writer = head.writer_id();
+        if writer < TX {
+            return Ok(Writer::Committed(writer));
+        }
+        self.resolve_pinned(writer, &guard)
+    }
+
+    #[cfg(test)]
     fn resolve(&self, writer: u64) -> Result<Writer> {
         if writer < TX {
             return Ok(Writer::Committed(writer));
@@ -5433,7 +5550,7 @@ impl Clock {
     ) -> Result<()> {
         let raw = txn_id ^ TX;
         if let Some(overflow) = overflow {
-            overflow.states.lock().insert(raw, ts);
+            overflow.set_status(raw, ts);
         } else {
             self.statuses.commit_pending(raw, ts)?;
         }
@@ -5489,7 +5606,7 @@ impl Clock {
         }
         let raw = txn.id ^ TX;
         if let Some(ref overflow) = txn.overflow {
-            overflow.states.lock().insert(raw, STATUS_ABORTED);
+            overflow.set_status(raw, STATUS_ABORTED);
         } else {
             self.statuses.abort(raw)?;
         }
@@ -5527,10 +5644,7 @@ impl Clock {
         }
         if release_overflow {
             if let Some(overflow) = txn.overflow.take() {
-                let raw = txn.id ^ TX;
-                if overflow.states.lock().remove(&raw).is_some() {
-                    overflow.count.fetch_sub(1, Ordering::AcqRel);
-                }
+                overflow.retire_and_reclaim(txn.id ^ TX);
             }
         }
         if !txn.slot_released {
@@ -6979,7 +7093,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer_id())? {
+        let cell_seen = match clock.resolve_head(head)? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -7025,7 +7139,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer_id())? {
+        let cell_seen = match clock.resolve_head(head)? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -7074,7 +7188,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer_id())? {
+        let cell_seen = match clock.resolve_head(head)? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -7127,7 +7241,7 @@ impl VTree {
                 "versioned storage: a versioned cell with no versions beside it".into(),
             ));
         };
-        let cell_seen = match clock.resolve(head.writer_id())? {
+        let cell_seen = match clock.resolve_head(head)? {
             Writer::Open(id) => snap.own == Some(id),
             Writer::Committed(ts) => ts <= snap.start,
             Writer::Aborted => false,
@@ -7327,7 +7441,7 @@ impl VTree {
                             "versioned storage: a versioned cell with no versions beside it".into(),
                         ));
                     };
-                    let cell_seen = match clock.resolve(head.writer_id())? {
+                    let cell_seen = match clock.resolve_head(head)? {
                         Writer::Open(id) => snap.own == Some(id),
                         Writer::Committed(ts) => ts <= snap.start,
                         Writer::Aborted => false,
@@ -7453,7 +7567,7 @@ impl VTree {
                     };
                     if check_unsealed
                         && matches!(
-                            clock.resolve(head.writer_id())?,
+                            clock.resolve_head(head)?,
                             Writer::Committed(ts) if ts > snap.start
                         )
                     {
@@ -7685,7 +7799,7 @@ impl VTree {
         clock.writes_to(txn, self.id)?;
         let lane_hint = txn.snap_slot;
         match heads.get_mut(key) {
-            Some(head) => match clock.resolve(head.writer_id())? {
+            Some(head) => match clock.resolve_head(head)? {
                 Writer::Open(id) if id == txn.id => {}
                 Writer::Open(id) => {
                     clock.observe_hot_key_conflict(self.id, key, txn.started_at);
@@ -7742,7 +7856,7 @@ impl VTree {
                     let before_len = heads.len();
                     heads.retain(|k, h| {
                         if !h.removed && h.undo_head.is_none() {
-                            if let Ok(Writer::Committed(ts)) = clock.resolve(h.writer_id()) {
+                            if let Ok(Writer::Committed(ts)) = clock.resolve_head(h) {
                                 if ts <= lwm {
                                     pruned_bytes = pruned_bytes.saturating_add(
                                         u64::try_from(head_entry_bytes(k.len())).unwrap_or(0),
@@ -7851,7 +7965,7 @@ impl VTree {
                 let shard = self.heads(key)?;
                 let mut heads = shard.write();
                 let newest = match heads.get(key) {
-                    Some(head) => match clock.resolve(head.writer_id())? {
+                    Some(head) => match clock.resolve_head(head)? {
                         Writer::Committed(ts) => ts,
                         Writer::Open(_) | Writer::Aborted => 0,
                     },
@@ -8141,8 +8255,7 @@ impl VTree {
                                     clock.advance_gc_floor(lwm);
                                     heads.retain(|k, h| {
                                         if !h.removed && h.undo_head.is_none() {
-                                            if let Ok(Writer::Committed(ts)) =
-                                                clock.resolve(h.writer_id())
+                                            if let Ok(Writer::Committed(ts)) = clock.resolve_head(h)
                                             {
                                                 if ts <= lwm {
                                                     pruned = pruned.saturating_add(
@@ -8264,7 +8377,7 @@ impl VTree {
             if !seen {
                 // Nothing to remove, unless the cell (or graveyard) holds another's newer change.
                 if let Some(head) = heads.get(key) {
-                    match clock.resolve(head.writer_id())? {
+                    match clock.resolve_head(head)? {
                         Writer::Open(id) if id != txn.id => {
                             clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                             return Err(txn.taken(Some(id)));
@@ -8388,7 +8501,7 @@ impl VTree {
                 if has_gy {
                     covered.insert(key.to_vec());
                 }
-                if matches!(clock.resolve(head.writer_id())?, Writer::Committed(w) if w <= ts) {
+                if matches!(clock.resolve_head(head)?, Writer::Committed(w) if w <= ts) {
                     continue;
                 }
                 let then = if head.undo_head.is_some() {
@@ -12169,7 +12282,7 @@ impl Versioned {
                     let mut heads = shard.write();
                     let mut ripe_live_keys: SmallVec<[ReadKey; 32]> = SmallVec::new();
                     for (key, head) in heads.iter() {
-                        if let Writer::Committed(ts) = self.clock.resolve(head.writer_id())? {
+                        if let Writer::Committed(ts) = self.clock.resolve_head(head)? {
                             if ts <= lwm {
                                 if head.removed {
                                     ripe_tombstones.push(key.clone());
@@ -12218,7 +12331,7 @@ impl Versioned {
                         let mut heads = shard.write();
                         let ripe = match heads.get(key_bytes) {
                             Some(head) => {
-                                matches!(self.clock.resolve(head.writer_id())?, Writer::Committed(ts) if ts <= lwm)
+                                matches!(self.clock.resolve_head(head)?, Writer::Committed(ts) if ts <= lwm)
                             }
                             None => false,
                         };
@@ -12265,7 +12378,7 @@ impl Versioned {
                         let Some(head) = heads.get(key_bytes) else {
                             return Ok((Change::Keep, false));
                         };
-                        let Writer::Committed(ts) = self.clock.resolve(head.writer_id())? else {
+                        let Writer::Committed(ts) = self.clock.resolve_head(head)? else {
                             return Ok((Change::Keep, false));
                         };
                         if ts <= lwm {
@@ -12308,7 +12421,7 @@ impl Versioned {
                         if head.undo_head.is_none() {
                             continue;
                         }
-                        let cell_ts = match self.clock.resolve(head.writer_id())? {
+                        let cell_ts = match self.clock.resolve_head(head)? {
                             Writer::Committed(ts) => Some(ts),
                             Writer::Open(_) | Writer::Aborted => None,
                         };
@@ -16221,5 +16334,243 @@ mod tests {
             101,
             "sole-user abort after dropped Txn must rewind back to pre-txn baseline"
         );
+    }
+
+    /// AC-T1.3.6 (v2-ring-pool-gate Blocker 1): force transactions into `OverflowStates` by
+    /// pinning every status ring slab, hold an `op_workers` reclamation guard while committing and
+    /// forgetting an overflow transaction, and also race concurrent overflow commits against
+    /// readers. Expect the retired overflow entry to stay resolvable until the guard drops, then
+    /// drain to zero on reclaim, and concurrent readers to see zero `InternalError`s.
+    #[test]
+    fn overflow_states_epoch_retire_keeps_concurrent_readers_resolvable_and_drains() {
+        let v = Arc::new(
+            Versioned::new(512, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+                .unwrap()
+                .with_validation(Validation::Snapshot),
+        );
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        {
+            let mut init = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut init, b"k", b"v0")
+                .unwrap();
+            v.commit(init, &mut d).unwrap();
+        }
+
+        // Pin one open transaction in every ring slab so every subsequent transaction spills to
+        // `OverflowStates`.
+        let max_slabs = status_max_slabs();
+        let mut pins = Vec::with_capacity(max_slabs);
+        for _ in 0..max_slabs {
+            pins.push(v.clock.begin().unwrap());
+            let rest = v
+                .clock
+                .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                .unwrap();
+            drop(rest);
+        }
+
+        // 1. Deterministic epoch-pinning oracle: an active `op_workers` EpochGuard keeps a
+        //    forgotten stamped overflow entry resolvable until the guard drops and reclaim runs.
+        let op_guard = v.clock.op_workers.enter_reclaim_epoch().unwrap();
+        let mut ov = v.clock.begin().unwrap();
+        assert!(ov.overflow.is_some());
+        let ov_id = ov.id;
+        let ts = v.clock.commit(&ov, |_, _| Ok(())).unwrap();
+        ov.finalized = true;
+        let _ = v.clock.forget(&mut ov, false, true).unwrap();
+        drop(ov);
+        assert_eq!(
+            v.clock.resolve_pinned(ov_id, &op_guard).unwrap(),
+            Writer::Committed(ts),
+            "retired overflow status must remain resolvable while an older EpochGuard is active"
+        );
+        drop(op_guard);
+        v.clock.try_reclaim_status_slabs();
+        assert!(
+            v.clock.resolve(ov_id).is_err(),
+            "retired overflow status must drain once every older EpochGuard has exited"
+        );
+        assert_eq!(
+            v.clock
+                .overflow
+                .get()
+                .unwrap()
+                .count
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // 2. Concurrent overflow commits + concurrent readers on the same hot key `b"k"`.
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let v = Arc::clone(&v);
+            let t = t.clone();
+            let stop = Arc::clone(&stop);
+            let reads = Arc::clone(&reads);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                let mut rd = Descender::new();
+                start.wait();
+                while !stop.load(Ordering::Acquire) {
+                    let snap = v.clock.snapshot().unwrap();
+                    let val = t.get(&v.pool, &mut rd, &v.clock, &snap, b"k").unwrap();
+                    assert!(val.is_some());
+                    v.clock.close(snap.start);
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        start.wait();
+        for i in 0..512u64 {
+            let mut w = v.clock.begin().unwrap();
+            assert!(w.overflow.is_some());
+            t.put(&v.pool, &mut d, &v.clock, &mut w, b"k", &i.to_le_bytes())
+                .unwrap();
+            v.commit(w, &mut d).unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(reads.load(Ordering::Acquire) > 0);
+        v.clock.try_reclaim_status_slabs();
+        assert_eq!(
+            v.clock
+                .overflow
+                .get()
+                .unwrap()
+                .count
+                .load(Ordering::Acquire),
+            0
+        );
+
+        for pin in pins {
+            v.abort(pin, &mut d).unwrap();
+        }
+    }
+
+    /// AC-T1.3.6 (v2-ring-pool-gate Blocker 2): trigger a `Busy` spill from single-ID
+    /// `Clock::begin()` across every ring slot, release and collect all pins, then run
+    /// `begin_with_scratch()` and verify zero slabs are zombied (`occupied_slabs() == 0` after
+    /// `collect()`, and subsequent `Clock::begin()` calls stay in `TxnStatusTable`, never
+    /// spilling to `OverflowStates`).
+    #[test]
+    fn clock_begin_transient_busy_spills_never_zombie_status_slabs() {
+        let v = Versioned::new(256, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Snapshot);
+        let mut d = Descender::new();
+        let max_slabs = status_max_slabs();
+        let batch = (max_slabs / 2).clamp(1, 512);
+        let mut done = 0usize;
+        while done < max_slabs {
+            let n = (max_slabs - done).min(batch);
+            let mut pins = Vec::with_capacity(n);
+            for _ in 0..n {
+                pins.push(v.clock.begin().unwrap());
+                let rest = v
+                    .clock
+                    .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                    .unwrap();
+                drop(rest);
+            }
+            for _ in 0..(max_slabs - n) {
+                let filler = v
+                    .clock
+                    .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                    .unwrap();
+                drop(filler);
+            }
+            for pin in pins {
+                let spill = v.clock.begin().unwrap();
+                drop(pin);
+                let _ = v.collect(&mut d).unwrap();
+                let next = v
+                    .clock
+                    .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                    .unwrap();
+                drop(next);
+                drop(spill);
+            }
+            done += n;
+        }
+        for _ in 0..4 {
+            let _ = v.collect(&mut d).unwrap();
+        }
+        assert_eq!(
+            v.clock.statuses.occupied_slabs(),
+            0,
+            "every status slab must reclaim cleanly with zero permanent zombies"
+        );
+        let fresh: Vec<_> = (0..STATUS_SLAB_LEN)
+            .map(|_| v.clock.begin().unwrap())
+            .collect();
+        assert!(
+            fresh.iter().all(|txn| txn.overflow.is_none()),
+            "post-recovery begins must use the reclaimed status ring rather than OverflowStates"
+        );
+        drop(fresh);
+        let _ = v.collect(&mut d).unwrap();
+        assert_eq!(v.clock.statuses.occupied_slabs(), 0);
+    }
+
+    /// AC-NS.2.1 (v2-ring-pool-gate Blocker 3): verify `ShardedGate` enforces strict mutual
+    /// exclusion between concurrent `read()` holders across threads and exclusive `write()`
+    /// sections with zero races.
+    #[test]
+    fn sharded_gate_enforces_reader_writer_mutual_exclusion() {
+        let gate = Arc::new(ShardedGate::new());
+        let active_readers = Arc::new(AtomicUsize::new(0));
+        let active_writers = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let gate = Arc::clone(&gate);
+            let active_readers = Arc::clone(&active_readers);
+            let active_writers = Arc::clone(&active_writers);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..1_000 {
+                    let _r = gate.read();
+                    active_readers.fetch_add(1, Ordering::AcqRel);
+                    assert_eq!(
+                        active_writers.load(Ordering::Acquire),
+                        0,
+                        "reader entered while exclusive writer was active"
+                    );
+                    active_readers.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let gate = Arc::clone(&gate);
+            let active_readers = Arc::clone(&active_readers);
+            let active_writers = Arc::clone(&active_writers);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..400 {
+                    let _w = gate.write();
+                    let prev_w = active_writers.fetch_add(1, Ordering::AcqRel);
+                    assert_eq!(prev_w, 0, "two exclusive writers overlapped");
+                    assert_eq!(
+                        active_readers.load(Ordering::Acquire),
+                        0,
+                        "exclusive writer entered while readers were active"
+                    );
+                    active_writers.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(active_readers.load(Ordering::Acquire), 0);
+        assert_eq!(active_writers.load(Ordering::Acquire), 0);
     }
 }

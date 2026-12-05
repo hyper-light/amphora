@@ -2087,3 +2087,27 @@ fn p2_scratch_contracts_read_set_capacity_after_small_transactions() {
         "TxnScratch held {freed} B of heap but its drop released only {released} B of charge"
     );
 }
+
+/// CLAUDE.md rule 2 (v2-ring-pool-gate Blocker 3): both cold (first-ever on thread) and warm
+/// exclusive sections on `Clock::at_publish` must perform zero heap allocations and retain zero
+/// uncharged TLS bytes, even under a zero-byte `Capped` memory source.
+#[test]
+fn p2_clock_at_publish_allocates_and_retains_zero_heap_cold_and_warm() {
+    let source = Arc::new(Capped::new(0));
+    let clock = Clock::within(VersionBudget::shared(source.clone()));
+    let cold_allocs = allocations_in(|| {
+        let _ = clock.at_publish(|ts| ts);
+    });
+    let warm_allocs = allocations_in(|| {
+        let _ = clock.at_publish(|ts| ts);
+    });
+    assert_eq!(
+        cold_allocs, 0,
+        "first exclusive Clock::at_publish section must allocate 0 bytes on heap"
+    );
+    assert_eq!(
+        warm_allocs, 0,
+        "warm exclusive Clock::at_publish section must allocate 0 bytes on heap"
+    );
+    assert_eq!(source.held(), 0);
+}

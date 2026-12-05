@@ -391,6 +391,12 @@ fn s1_1_1_steam_open_starts_never_prunes_a_version_a_pinned_snapshot_reads() {
             let (workers, visible, store, start) = (&workers, &visible, &store, &start);
             let (readers_done, reads_checked) = (&readers_done, &reads_checked);
             scope.spawn(move || {
+                struct DoneOnDrop<'a>(&'a AtomicUsize);
+                impl Drop for DoneOnDrop<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
                 let check = |snap: u64| {
                     for key in 0..KEY_COUNT {
                         let want = newest_at(key, snap);
@@ -404,6 +410,7 @@ fn s1_1_1_steam_open_starts_never_prunes_a_version_a_pinned_snapshot_reads() {
                 };
                 let mut lease = workers.acquire().unwrap();
                 start.wait();
+                let _done = DoneOnDrop(readers_done);
                 for step in 0..PINS_PER_READER {
                     match (r + step) % 3 {
                         0 => {
@@ -428,7 +435,6 @@ fn s1_1_1_steam_open_starts_never_prunes_a_version_a_pinned_snapshot_reads() {
                         }
                     }
                 }
-                readers_done.fetch_add(1, Ordering::AcqRel);
             });
         }
     });
