@@ -1041,7 +1041,7 @@ impl DurableFlusher {
             .any(|s| s.has_waiters.load(Ordering::SeqCst))
     }
 
-    fn wake_ready(&self, durable_ts: Ts, force_all: bool) {
+    fn wake_ready(&self, durable_ts: Ts, force_all: bool) -> bool {
         let mut ready: SmallVec<[Waker; 32]> = SmallVec::new();
         for shard in &self.waker_shards {
             if !shard.has_waiters.load(Ordering::Acquire) {
@@ -1062,6 +1062,7 @@ impl DurableFlusher {
                 shard.has_waiters.store(false, Ordering::Release);
             }
         }
+        let woke_async = !ready.is_empty();
         for w in ready {
             w.wake();
         }
@@ -1069,6 +1070,7 @@ impl DurableFlusher {
             let _g = self.work.lock();
             self.done_cv.notify_all();
         }
+        woke_async
     }
 
     #[inline]
@@ -1161,20 +1163,25 @@ impl DurableFlusher {
                 match res {
                     Ok(()) => {
                         db.v.clock.advance_durable(target);
-                        db.wake_background_collect();
                     }
                     Err(ref e) => {
                         self.record_error(e);
                     }
                 }
-                self.flush_epoch.fetch_add(1, Ordering::AcqRel);
                 let now_errored = self.has_error.load(Ordering::Acquire);
                 let now_durable = db.v.clock.durable_published();
-                self.wake_ready(now_durable, now_errored);
+                let woke_async = self.wake_ready(now_durable, now_errored);
+                // Advance `flush_epoch` AFTER `wake_ready` removes coalesced wakers so a statement
+                // polling `durable_flush_epoch()` before `register_durable_waker()` can never miss
+                // a re-registration when its coalesced waker was drained by this flush.
+                self.flush_epoch.fetch_add(1, Ordering::AcqRel);
+                if res.is_ok() && (woke_async || db.v.clock.has_deferred_writers()) {
+                    db.wake_background_collect_if_due();
+                }
                 drop(db);
                 continue;
             }
-            self.wake_ready(durable, errored);
+            let _ = self.wake_ready(durable, errored);
             let should_stop = {
                 let mut work = self.work.lock();
                 if work.stop {
@@ -1337,6 +1344,14 @@ impl Collection {
         }
         total
     }
+
+    fn peek_all_owed(&self) -> u64 {
+        let mut total = self.owed.load(Ordering::Acquire);
+        for s in &self.owed_shards {
+            total = total.saturating_add(s.0.load(Ordering::Relaxed));
+        }
+        total
+    }
 }
 
 /// What [`Database::collections`] counts: collections run, and refused (a refused one's changes
@@ -1352,11 +1367,37 @@ fn bytes_order() -> Comparator {
     Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
 }
 
+/// Explicit post-publish durability and amortized GC mode for a versioned commit (`no-implicit-states`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitDurability {
+    /// Flush redo inline before returning and run synchronous amortized GC.
+    SyncInline,
+    /// Caller awaits built-in [`DurableFlusher`] (`wait_durable` or `register_durable_waker`)
+    /// before exposing externally; never marks `unflushed_external` or wakes GC before durable.
+    GroupFlusher,
+    /// Internal `SyncMode::Deferred` group-commit mode; caller flushes via `sync_through`.
+    Deferred,
+    /// Exposed externally without a durability barrier (`PRAGMA synchronous = OFF` or raw
+    /// `Database::commit(..., durable = false)`).
+    Unflushed,
+}
+
+impl CommitDurability {
+    #[inline]
+    const fn from_durable_flag(durable: bool) -> Self {
+        if durable {
+            Self::SyncInline
+        } else {
+            Self::Unflushed
+        }
+    }
+}
+
 /// Per-commit routing, durability, scratch retention, and monotonic OID floor options.
 #[derive(Clone, Copy)]
 struct CommitOpts {
     fixed_lane: Option<LaneId>,
-    durable: bool,
+    durability: CommitDurability,
     keep_scratch: bool,
     oid_floor: u32,
 }
@@ -1848,7 +1889,7 @@ impl Database {
             d,
             CommitOpts {
                 fixed_lane: None,
-                durable: true,
+                durability: CommitDurability::SyncInline,
                 keep_scratch: false,
                 oid_floor: next_oid,
             },
@@ -2467,10 +2508,11 @@ impl Database {
         &self,
         txn: Txn,
         d: &mut Descender,
-        durable: bool,
+        durability: CommitDurability,
         with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
-        self.commit_inner_opt(txn, d, None, durable, true, with)
+        self.commit_inner_with_header_opt(txn, d, None, durability, true, with)
+            .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
     }
 
     fn commit_inner_opt(
@@ -2482,8 +2524,15 @@ impl Database {
         keep_scratch: bool,
         with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
-        self.commit_inner_with_header_opt(txn, d, fixed_lane, durable, keep_scratch, with)
-            .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
+        self.commit_inner_with_header_opt(
+            txn,
+            d,
+            fixed_lane,
+            CommitDurability::from_durable_flag(durable),
+            keep_scratch,
+            with,
+        )
+        .map(|(ts, lane, scratch, _)| (ts, lane, scratch))
     }
 
     fn commit_inner_with_header(
@@ -2495,7 +2544,14 @@ impl Database {
         keep_scratch: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
-        self.commit_inner_with_header_opt(txn, d, fixed_lane, durable, keep_scratch, Some(with))
+        self.commit_inner_with_header_opt(
+            txn,
+            d,
+            fixed_lane,
+            CommitDurability::from_durable_flag(durable),
+            keep_scratch,
+            Some(with),
+        )
     }
 
     fn commit_inner_with_header_opt(
@@ -2503,7 +2559,7 @@ impl Database {
         txn: Txn,
         d: &mut Descender,
         fixed_lane: Option<LaneId>,
-        durable: bool,
+        durability: CommitDurability,
         keep_scratch: bool,
         with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
@@ -2513,7 +2569,7 @@ impl Database {
             d,
             CommitOpts {
                 fixed_lane,
-                durable,
+                durability,
                 keep_scratch,
                 oid_floor: oid_hw,
             },
@@ -2704,15 +2760,26 @@ impl Database {
                 (self.v.commit_logged(txn, d, prepare, log)?, None)
             }
         };
-        if opts.durable {
-            self.redo.sync_arc(&self.disk, chosen_lane, ts)?;
-            self.v.clock.advance_durable(ts);
-            self.owe(changes, d);
-        } else {
-            if self.redo.durable() >= ts {
+        match opts.durability {
+            CommitDurability::SyncInline => {
+                self.redo.sync_arc(&self.disk, chosen_lane, ts)?;
                 self.v.clock.advance_durable(ts);
+                self.owe(changes, d);
             }
-            self.owe_deferred(changes);
+            CommitDurability::GroupFlusher | CommitDurability::Deferred => {
+                if self.redo.durable() >= ts {
+                    self.v.clock.advance_durable(ts);
+                }
+                self.record_owed_only(changes);
+            }
+            CommitDurability::Unflushed => {
+                if self.redo.durable() >= ts {
+                    self.v.clock.advance_durable(ts);
+                } else {
+                    self.v.clock.record_unflushed_external(ts);
+                }
+                self.owe(changes, d);
+            }
         }
         self.checkpoint_when_due();
         Ok((ts, chosen_lane, scratch, committed_header))
@@ -2938,30 +3005,19 @@ impl Database {
         }
     }
 
-    /// Sharded owed-change accounting for deferred/async commits: zero cross-core cache-line
-    /// bouncing, waking background collection once the thread's stripe reaches its share.
-    fn owe_deferred(&self, changes: usize) {
+    /// Sharded owed-change accounting for group-flushed/deferred commits: records owed changes on
+    /// the caller's own cache line without waking background GC before durability completes.
+    fn record_owed_only(&self, changes: usize) {
         if changes == 0 {
             return;
         }
         let c = &self.collection;
         let changes = u64::try_from(changes).unwrap_or(u64::MAX);
         let idx = thread_stripe_index(c.owed_shards.len());
-        let stripe_owed = c.owed_shards.get(idx).map_or(changes, |s| {
-            s.0.fetch_add(changes, Ordering::Relaxed)
-                .saturating_add(changes)
-        });
-        let shard_count = u64::try_from(c.owed_shards.len()).unwrap_or(1).max(1);
-        let per_shard_threshold = c
-            .kept
-            .load(Ordering::Acquire)
-            .checked_div(shard_count)
-            .unwrap_or(1)
-            .max(1);
-        if stripe_owed >= per_shard_threshold && !c.running.load(Ordering::Acquire) {
-            if let Some(bg) = self.bg_checkpoint.get() {
-                bg.wake_collect();
-            }
+        if let Some(s) = c.owed_shards.get(idx) {
+            s.0.fetch_add(changes, Ordering::Relaxed);
+        } else {
+            c.owed.fetch_add(changes, Ordering::Relaxed);
         }
     }
 
@@ -3266,12 +3322,20 @@ impl Database {
         self.redo.counters()
     }
 
-    /// Wakes the background checkpointer thread to collect ripe versions when enabled.
-    pub(crate) fn wake_background_collect(&self) {
-        if self.v.versioned_rows() > 0 && !self.collection.running.load(Ordering::Acquire) {
-            if let Some(bg) = self.bg_checkpoint.get() {
-                bg.wake_collect();
-            }
+    /// Wakes the background checkpointer thread to collect ripe versions once owed changes reach
+    /// the amortized threshold after durability completes.
+    pub(crate) fn wake_background_collect_if_due(&self) {
+        let c = &self.collection;
+        if self.v.versioned_rows() == 0 || c.running.load(Ordering::Acquire) {
+            return;
+        }
+        let owed = c.peek_all_owed();
+        let kept = c.kept.load(Ordering::Acquire);
+        if owed == 0 || owed < kept {
+            return;
+        }
+        if let Some(bg) = self.bg_checkpoint.get() {
+            bg.wake_collect();
         }
     }
 
@@ -3284,6 +3348,14 @@ impl Database {
             return;
         }
         let owed = c.drain_all_owed();
+        let kept = c.kept.load(Ordering::Acquire);
+        if owed == 0 || owed < kept {
+            if owed > 0 {
+                c.owed.fetch_add(owed, Ordering::AcqRel);
+            }
+            c.running.store(false, Ordering::Release);
+            return;
+        }
         match self.collect(d) {
             Ok(_) => {
                 let kept = self.v.versioned_rows().saturating_add(self.v.head_shards());
@@ -3310,7 +3382,7 @@ impl Database {
     pub fn sync_through(&self, ts: Ts) -> Result<()> {
         self.redo.sync_all_arc(&self.disk, ts)?;
         self.v.clock.advance_durable(ts);
-        self.wake_background_collect();
+        self.wake_background_collect_if_due();
         Ok(())
     }
 

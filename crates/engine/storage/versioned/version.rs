@@ -2538,6 +2538,21 @@ pub(crate) enum FastRedoPayload {
     CompressedInline(SmallVec<[u8; 256]>),
 }
 
+struct PublishCommitInput<'a> {
+    txn: &'a Txn,
+    reads: &'a mut Reads,
+    read_bytes: u64,
+    prepared_writes: &'a mut KeptWrites,
+    txn_write_mask: u64,
+}
+
+struct PublishBatchCtx<'a> {
+    batch_ts: &'a mut Ts,
+    recent: &'a mut VecDeque<Committed>,
+    committed_rowids: &'a mut SmallVec<[(u64, i64); 8]>,
+    d: &'a mut Descender,
+}
+
 /// Target sink for [`Versioned::commit_logged_inner`]: standard redo-only OLTP commits coalesce
 /// through the built-in flat combiner under the ONE `Clock::publish` + `recent` lock; DDL,
 /// atomic header updates, column feeds, and generic callers execute through the exact same
@@ -8114,21 +8129,23 @@ impl Versioned {
     /// Validates, logs, and publishes ONE commit under caller-held `Clock::publish` + `recent`
     /// write lock (shared by both single/custom commits and flat-combined micro-batches so every
     /// commit in Amphora obeys the exact same `AC-NS.2.1` strict-serializability proof).
-    #[allow(clippy::too_many_arguments)]
     fn publish_one_commit_locked(
         &self,
-        txn: &Txn,
-        reads: &mut Reads,
-        read_bytes: u64,
-        prepared_writes: &mut KeptWrites,
-        txn_write_mask: u64,
-        batch_ts: &mut Ts,
-        recent: &mut VecDeque<Committed>,
-        committed_rowids: &mut SmallVec<[(u64, i64); 8]>,
-        d: &mut Descender,
+        input: PublishCommitInput<'_>,
+        ctx: &mut PublishBatchCtx<'_>,
         log_fn: impl FnOnce(Ts, &RedoBuf) -> Result<()>,
     ) -> Result<Ts> {
-        let ts = batch_ts.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        let PublishCommitInput {
+            txn,
+            reads,
+            read_bytes,
+            prepared_writes,
+            txn_write_mask,
+        } = input;
+        let ts = ctx
+            .batch_ts
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
         if ts >= TX || ts >= STATUS_PENDING_BIT {
             reads.clear();
             self.clock.budget.credit_budget().give(read_bytes);
@@ -8156,8 +8173,8 @@ impl Versioned {
                 writes: prepared_writes.as_slice(),
                 tree_mask: txn_write_mask,
             },
-            recent,
-            d,
+            ctx.recent,
+            ctx.d,
             pre,
         ) {
             Ok(out_first) => out_first,
@@ -8208,7 +8225,7 @@ impl Versioned {
             return Err(e);
         }
         if let Some(c) = kept {
-            recent.push_back(c);
+            ctx.recent.push_back(c);
         }
         if out_first.is_some() {
             self.clock.record_out_first(ts);
@@ -8220,7 +8237,8 @@ impl Versioned {
         if txn.wrote() && !txn.rowid_trees.is_empty() {
             for track in &txn.rowid_trees {
                 if let Some(max_touched) = track.max_touched {
-                    if let Some((_, existing)) = committed_rowids
+                    if let Some((_, existing)) = ctx
+                        .committed_rowids
                         .iter_mut()
                         .find(|(tid, _)| *tid == track.tree_id)
                     {
@@ -8228,12 +8246,12 @@ impl Versioned {
                             *existing = max_touched;
                         }
                     } else {
-                        committed_rowids.push((track.tree_id, max_touched));
+                        ctx.committed_rowids.push((track.tree_id, max_touched));
                     }
                 }
             }
         }
-        *batch_ts = ts;
+        *ctx.batch_ts = ts;
         Ok(ts)
     }
 
@@ -8248,28 +8266,24 @@ impl Versioned {
     fn publish_one_fast_job_locked(
         &self,
         job: &mut CommitJob,
-        batch_ts: &mut Ts,
-        recent: &mut VecDeque<Committed>,
-        committed_rowids: &mut SmallVec<[(u64, i64); 8]>,
-        d: &mut Descender,
+        ctx: &mut PublishBatchCtx<'_>,
     ) -> Result<(Ts, LaneId)> {
         let mut chosen_lane = job
             .fixed_lane
-            .unwrap_or_else(|| job.redo.route_lane(*batch_ts));
+            .unwrap_or_else(|| job.redo.route_lane(*ctx.batch_ts));
         let redo = &job.redo;
         let fixed_lane = job.fixed_lane;
         let frame = &job.frame;
         let payload = &job.payload;
         let ts = self.publish_one_commit_locked(
-            &job.txn,
-            &mut job.reads,
-            job.read_bytes,
-            &mut job.prepared_writes,
-            job.write_tree_mask,
-            batch_ts,
-            recent,
-            committed_rowids,
-            d,
+            PublishCommitInput {
+                txn: &job.txn,
+                reads: &mut job.reads,
+                read_bytes: job.read_bytes,
+                prepared_writes: &mut job.prepared_writes,
+                txn_write_mask: job.write_tree_mask,
+            },
+            ctx,
             |ts, txn_redo| {
                 let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
                 chosen_lane = lane;
@@ -8346,25 +8360,21 @@ impl Versioned {
                 self.let_go(&mut recent);
                 let mut batch_ts = *last;
                 let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
-                for (_, job) in &mut slot_batch {
-                    let res = self.publish_one_fast_job_locked(
-                        job,
-                        &mut batch_ts,
-                        &mut recent,
-                        &mut committed_rowids,
+                {
+                    let mut ctx = PublishBatchCtx {
+                        batch_ts: &mut batch_ts,
+                        recent: &mut recent,
+                        committed_rowids: &mut committed_rowids,
                         d,
-                    );
-                    slot_results.push(res);
-                }
-                for job in &mut overflow_jobs {
-                    let res = self.publish_one_fast_job_locked(
-                        job,
-                        &mut batch_ts,
-                        &mut recent,
-                        &mut committed_rowids,
-                        d,
-                    );
-                    overflow_results.push(res);
+                    };
+                    for (_, job) in &mut slot_batch {
+                        let res = self.publish_one_fast_job_locked(job, &mut ctx);
+                        slot_results.push(res);
+                    }
+                    for job in &mut overflow_jobs {
+                        let res = self.publish_one_fast_job_locked(job, &mut ctx);
+                        overflow_results.push(res);
+                    }
                 }
                 if !committed_rowids.is_empty() {
                     self.apply_committed_rowids(&committed_rowids);
@@ -8662,18 +8672,25 @@ impl Versioned {
                 self.let_go(&mut recent);
                 let mut batch_ts = *last;
                 let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
-                let res = self.publish_one_commit_locked(
-                    &txn,
-                    &mut reads,
-                    read_bytes,
-                    &mut prepared_writes,
-                    txn_write_mask,
-                    &mut batch_ts,
-                    &mut recent,
-                    &mut committed_rowids,
-                    d,
-                    |ts, txn_redo| log(ts, txn_redo, prepared),
-                );
+                let res = {
+                    let mut ctx = PublishBatchCtx {
+                        batch_ts: &mut batch_ts,
+                        recent: &mut recent,
+                        committed_rowids: &mut committed_rowids,
+                        d,
+                    };
+                    self.publish_one_commit_locked(
+                        PublishCommitInput {
+                            txn: &txn,
+                            reads: &mut reads,
+                            read_bytes,
+                            prepared_writes: &mut prepared_writes,
+                            txn_write_mask,
+                        },
+                        &mut ctx,
+                        |ts, txn_redo| log(ts, txn_redo, prepared),
+                    )
+                };
                 if res.is_ok() {
                     if !committed_rowids.is_empty() {
                         self.apply_committed_rowids(&committed_rowids);
@@ -13516,5 +13533,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Wave-3 P4 (`CLAUDE.md §1, §3`): `RowidAllocator::leave_user` rejects active-user underflow
+    /// with a typed `LimboError::InternalError` and leaves the shard count at `0`.
+    #[test]
+    fn w3_p4_rowid_allocator_leave_user_rejects_underflow() {
+        let alloc = RowidAllocator::new();
+        let err = alloc.leave_user(0).unwrap_err();
+        assert!(
+            matches!(err, LimboError::InternalError(_)),
+            "expected typed InternalError on active_users underflow, got {err:?}"
+        );
+        assert_eq!(alloc.shards[0].load(Ordering::Acquire), 0);
+        // Invalid out-of-range shard index also returns typed error.
+        let oob = alloc.leave_user(alloc.shards.len()).unwrap_err();
+        assert!(matches!(oob, LimboError::InternalError(_)));
+    }
+
+    /// Wave-3 P4 (`AC-NS.2.1`): cross-shard sole-user rewind refuses while another shard holds an
+    /// active user, and rewinds back to baseline once every other shard drains to `0`.
+    #[test]
+    fn w3_p4_rowid_allocator_cross_shard_sole_user_rewind() {
+        let alloc = RowidAllocator::new();
+        assert!(
+            alloc.shards.len() >= 2,
+            "expected sharded RowidAllocator with >= 2 shards"
+        );
+        // Register owner on shard 0 and a concurrent user on distinct shard 1.
+        alloc.shards[0].store(1, Ordering::Release);
+        alloc.shards[1].store(1, Ordering::Release);
+        alloc.ensure_initialized(Some(10));
+        let baseline = alloc.capture_baseline();
+        assert_eq!(alloc.allocate_cas(), Some((11, Some(10))));
+        assert_eq!(alloc.max_rowid.load(Ordering::Acquire), 11);
+
+        // Concurrent user on shard 1 blocks sole-user rewind.
+        assert!(
+            !alloc.try_exclusive_rewind_staying(0, baseline, None),
+            "rewind must refuse while another shard holds an active user"
+        );
+        assert_eq!(alloc.max_rowid.load(Ordering::Acquire), 11);
+
+        // Once shard 1 leaves, shard 0 is sole user across ALL shards and rewinds cleanly.
+        alloc.leave_user(1).unwrap();
+        alloc
+            .try_exclusive_rewind_and_leave(0, baseline, true)
+            .unwrap();
+        assert_eq!(alloc.max_rowid.load(Ordering::Acquire), 10);
+        assert_eq!(alloc.shards[0].load(Ordering::Acquire), 0);
+        assert_eq!(alloc.shards[1].load(Ordering::Acquire), 0);
+    }
+
+    /// Wave-3 P4 (`AC-NS.2.1`): dropping an unfinalized `Txn` marks its transaction status aborted
+    /// BEFORE releasing its `RowidAllocator` active-user registration, leaving zero leaked shard
+    /// users so a subsequent sole-user rewind succeeds.
+    #[test]
+    fn w3_p4_txn_drop_aborts_status_before_releasing_rowid_allocator() {
+        let v = Versioned::new(512, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap();
+        let mut d = Descender::new();
+
+        // Seed committed rowid = 100.
+        let mut seed_tx = v.clock.begin().unwrap();
+        v.observe_rowid_for_txn(&mut seed_tx, 0, 100).unwrap();
+        v.tree(0)
+            .unwrap()
+            .put(&v.pool, &mut d, &v.clock, &mut seed_tx, &100i64.to_be_bytes(), b"v")
+            .unwrap();
+        v.commit(seed_tx, &mut d).unwrap();
+
+        // Begin an unfinalized transaction that allocates a rowid and drops without commit/abort.
+        let dropped_id = {
+            let mut abandoned = v.clock.begin().unwrap();
+            let id = abandoned.id;
+            let (next, _) = v
+                .init_and_next_rowid_after_for_txn(&mut abandoned, 0, Some(100), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next, 101);
+            id
+        };
+        assert_eq!(
+            v.clock.resolve(dropped_id).unwrap(),
+            Writer::Aborted,
+            "dropped unfinalized Txn must resolve as Aborted"
+        );
+
+        // Verify all shards drained to 0 and a fresh sole user can exclusively rewind its own bump.
+        let tree = v.tree(0).unwrap();
+        let total_active: u64 = tree
+            .rowid_alloc
+            .shards
+            .iter()
+            .map(|s| s.load(Ordering::Acquire))
+            .sum();
+        assert_eq!(
+            total_active, 0,
+            "Txn::drop must release all RowidAllocator shard registrations"
+        );
+        let mut next_tx = v.clock.begin().unwrap();
+        let (allocated, _) = v
+            .init_and_next_rowid_after_for_txn(&mut next_tx, 0, Some(100), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(allocated, 102);
+        v.abort(next_tx, &mut d).unwrap();
+        assert_eq!(
+            tree.rowid_alloc.max_rowid.load(Ordering::Acquire),
+            101,
+            "sole-user abort after dropped Txn must rewind back to pre-txn baseline"
+        );
     }
 }

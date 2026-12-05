@@ -88,6 +88,9 @@ pub struct Storage {
     /// ([`Switch::tell_next_publish_wait`]).
     #[cfg(test)]
     publish_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// Backing [`Simulated`] disk for deterministic fault-injection tests on in-memory storage.
+    #[cfg(test)]
+    sim: Option<Arc<Simulated>>,
 }
 
 /// RAII guard marking an in-flight pager header write on a versioned [`Storage`]: bumps
@@ -130,8 +133,15 @@ type BuildPause = (
 pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result<Arc<Storage>> {
     let source = source.unwrap_or_else(super::memory::machine);
     let lanes = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    #[cfg(test)]
+    let mut sim_handle: Option<Arc<Simulated>> = None;
     let disk: Arc<dyn Disk> = if memory || crate::database::is_memory_like(path) {
-        Arc::new(Simulated::new(0, lanes)?)
+        let sim = Arc::new(Simulated::new(0, lanes)?);
+        #[cfg(test)]
+        {
+            sim_handle = Some(Arc::clone(&sim));
+        }
+        sim
     } else {
         let dir = std::path::PathBuf::from(format!("{path}-versioned"));
         std::fs::create_dir_all(&dir).map_err(|e| {
@@ -179,6 +189,8 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         commit_pause: Mutex::new(None),
         #[cfg(test)]
         publish_wait: Mutex::new(None),
+        #[cfg(test)]
+        sim: sim_handle,
     }))
 }
 
@@ -794,7 +806,7 @@ impl Drop for Switch {
             == SyncMode::Deferred
         {
             self.db.v.clock.leave_deferred_writer();
-            self.db.wake_background_collect();
+            self.db.wake_background_collect_if_due();
         }
         let tx = std::mem::replace(&mut self.state.lock().tx, ActiveTx::None);
         if let ActiveTx::ReadOnlySnap { slot, .. } = tx {
@@ -2022,29 +2034,34 @@ impl Switch {
                     };
                     match unwritten {
                         Ok((Some(txn), _)) => {
-                            let use_group_flusher = durable && with.is_none();
-                            let inline_durable = durable && !use_group_flusher;
+                            let durability = match mode {
+                                SyncMode::Full if with.is_none() => {
+                                    super::durable::CommitDurability::GroupFlusher
+                                }
+                                SyncMode::Full => super::durable::CommitDurability::SyncInline,
+                                SyncMode::Deferred => super::durable::CommitDurability::Deferred,
+                                SyncMode::Off => super::durable::CommitDurability::Unflushed,
+                            };
                             let mut d = self.d.lock();
                             self.db
                                 .commit_opt_with_routed_returning_scratch(
                                     txn,
                                     &mut d,
-                                    inline_durable,
+                                    durability,
                                     with,
                                 )
                                 .map(|(ts, _, scratch)| {
                                     returned_scratch = scratch;
-                                    match mode {
-                                        SyncMode::Full if use_group_flusher => {
+                                    match durability {
+                                        super::durable::CommitDurability::GroupFlusher => {
                                             self.owes.fetch_max(ts, Ordering::Release);
                                             pending_durable_ts = Some(ts);
                                         }
-                                        SyncMode::Full => self.clear_owed_through(ts),
-                                        SyncMode::Off => {
-                                            self.owes.fetch_max(ts, Ordering::Release);
-                                            self.db.record_unflushed_external(ts);
+                                        super::durable::CommitDurability::SyncInline => {
+                                            self.clear_owed_through(ts);
                                         }
-                                        SyncMode::Deferred => {
+                                        super::durable::CommitDurability::Unflushed
+                                        | super::durable::CommitDurability::Deferred => {
                                             self.owes.fetch_max(ts, Ordering::Release);
                                         }
                                     }
@@ -3621,5 +3638,99 @@ mod tests {
             .run_collect_rows()
             .unwrap();
         assert_eq!(idx_cnt, vec![vec![crate::Value::from_i64(expected)]]);
+    }
+
+    /// T-T1.3.1, CLAUDE.md §3: a deterministic `Simulated` disk `SyncBarrier` failure inside the
+    /// built-in group-commit `DurableFlusher` MUST wake `Statement::step_with_waker` and surface
+    /// `Err` (never silently return `StepResult::Done`), and subsequent synchronous writes MUST
+    /// also refuse rather than acknowledging un-durable data.
+    #[test]
+    fn t_t1_3_1_durable_flusher_sync_fault_propagates_through_step_with_waker() {
+        use std::sync::{Condvar, Mutex as StdMutex};
+        use std::task::{Wake, Waker};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct TestWaker {
+            notified: StdMutex<bool>,
+            cv: Condvar,
+        }
+
+        impl TestWaker {
+            fn wait(&self, timeout: Duration) -> bool {
+                let mut g = self.notified.lock().unwrap();
+                if *g {
+                    *g = false;
+                    return true;
+                }
+                let (mut g, res) = self.cv.wait_timeout(g, timeout).unwrap();
+                let woke = *g || !res.timed_out();
+                *g = false;
+                woke
+            }
+        }
+
+        impl Wake for TestWaker {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                let mut g = self.notified.lock().unwrap();
+                *g = true;
+                self.cv.notify_all();
+            }
+        }
+
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, val TEXT)")
+            .unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        let sim = storage.sim.as_ref().expect("in-memory simulated disk");
+
+        // Inject a deterministic durability barrier fault before the next redo F_FULLFSYNC.
+        sim.inject_fault_after(0, super::super::io_ring::FaultStage::SyncBarrier);
+
+        let mut stmt = conn
+            .prepare("INSERT INTO kv(id, val) VALUES (1, 'must-fail')")
+            .unwrap();
+        let tw = Arc::new(TestWaker::default());
+        let waker = Waker::from(Arc::clone(&tw));
+
+        let mut saw_err: Option<LimboError> = None;
+        for _ in 0..8 {
+            match stmt.step_with_waker(&waker) {
+                Ok(crate::StepResult::IO) => {
+                    assert!(
+                        tw.wait(Duration::from_secs(5)),
+                        "DurableFlusher failed to wake step_with_waker after injected SyncBarrier fault"
+                    );
+                }
+                Ok(crate::StepResult::Done) => {
+                    panic!(
+                        "Statement::step_with_waker returned StepResult::Done despite SyncBarrier failure!"
+                    );
+                }
+                Ok(other) => panic!("unexpected step result: {other:?}"),
+                Err(e) => {
+                    saw_err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_err.is_some(),
+            "expected flush error from Statement::step_with_waker"
+        );
+
+        // Subsequent synchronous write MUST also refuse (poisoned redo log).
+        let sync_res = conn.execute("INSERT INTO kv(id, val) VALUES (2, 'after-poison')");
+        assert!(
+            sync_res.is_err(),
+            "synchronous write after poisoned flush must return Err, got {sync_res:?}"
+        );
     }
 }

@@ -6158,7 +6158,8 @@ pub fn op_transaction_inner(
                         // schema cookie matches `*schema_cookie`, skip `pager.begin_read_tx()` and
                         // page-1 header reads so reads and row writes avoid shared WAL read-lock
                         // contention across cores (`AC-NS.2.1`).
-                        if !program.writes_pager_header
+                        if conn.get_auto_commit()
+                            && !program.writes_pager_header
                             && !program.reads_pager_directly
                             && !conn.has_non_main_pagers.load(Ordering::Acquire)
                             && !pager.holds_read_lock()
@@ -6171,9 +6172,7 @@ pub fn op_transaction_inner(
                                     switch.pager_read_begins();
                                 }
                                 if switch.storage().schema_cookie_matches(*schema_cookie) {
-                                    if conn.get_auto_commit() {
-                                        state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
-                                    }
+                                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                                     conn.set_tx_state(new_transaction_state);
                                     *state.active_op_state.transaction() =
                                         OpTransactionState::BeginStatement;
