@@ -132,6 +132,38 @@ mod sim {
             Self::with_links(now, a, b, 0)
         }
 
+        /// `a`'s datagrams to `b` through a bottleneck that serializes `rate_bits_per_second`
+        /// and holds `queue_bytes` (drop-tail), `one_way` beyond it; `b`'s to `a` in `one_way`.
+        pub fn shaped(
+            now: Instant,
+            a: Node,
+            b: Node,
+            rate_bits_per_second: u64,
+            queue_bytes: u64,
+            one_way: Duration,
+        ) -> Self {
+            let mut net = Self::with_links(now, a, b, 2);
+            let one_way = u64::try_from(one_way.as_nanos()).unwrap();
+            let link = net
+                .wire
+                .add_link(hyper_sim::net::Link::drop_tail(
+                    rate_bits_per_second,
+                    queue_bytes,
+                ))
+                .unwrap();
+            net.wire
+                .set_pair_path(
+                    A,
+                    B,
+                    hyper_sim::net::Path::in_order(one_way, 0).through(link),
+                )
+                .unwrap();
+            net.wire
+                .set_pair_path(B, A, hyper_sim::net::Path::in_order(one_way, 0))
+                .unwrap();
+            net
+        }
+
         fn with_links(now: Instant, a: Node, b: Node, links: usize) -> Self {
             let limits = hyper_sim::Limits {
                 events: 1 << 12,
@@ -475,6 +507,10 @@ impl Asker {
         for at in 0..self.asked.len() {
             self.write(node, at);
         }
+    }
+
+    fn written(&self) -> u64 {
+        self.asked.iter().map(|a| a.written).sum()
     }
 }
 
@@ -889,4 +925,91 @@ fn s14_5_3_a_udp_blackhole_fails_over_to_tcp_and_loses_no_acknowledged_rpc() {
         paths.contains(&(2, Path::Tcp))
     });
     assert!(net.now.duration_since(now) <= quic::IDLE_TIMEOUT);
+}
+
+fn p99(mut rtts: Vec<Duration>) -> Duration {
+    rtts.sort();
+    // The nearest-rank percentile: the value at rank ⌈0.99 n⌉.
+    let at = (rtts.len() * 99).div_ceil(100) - 1;
+    rtts[at]
+}
+
+/// Vote round trips, in virtual time, on a 1 Gbps link with a 1 MiB drop-tail queue and 1 ms each
+/// way, while `flows` snapshot exchanges of `body` bytes each run from the same node.
+fn votes(seed: u64, flows: u64, body: u64, count: usize) -> Vec<Duration> {
+    let two = Two::new();
+    let now = start();
+    let a = two.node(1, Role::Member, Role::Member, now, seed);
+    let b = two.node(2, Role::Member, Role::Member, now, seed);
+    let mut net = Net::shaped(now, a, b, 1_000_000_000, 1 << 20, Duration::from_millis(1));
+    let (mut asker, mut server) = (Asker::default(), Server::default());
+    connect(&mut net, &mut asker, &mut server);
+    for _ in 0..flows {
+        asker
+            .ask(
+                &mut net.a,
+                net.now,
+                Kind::Snapshot,
+                Some(body),
+                Duration::from_secs(600),
+            )
+            .unwrap();
+    }
+    let total = flows * body;
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        asker.written() >= total / 4
+    });
+    let mut rtts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let started = net.now;
+        let vote = asker
+            .ask(
+                &mut net.a,
+                net.now,
+                Kind::Vote,
+                None,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        net.until(TURNS, |net| {
+            asker.drive(&mut net.a);
+            server.serve(&mut net.b);
+            asker.drive(&mut net.a);
+            asker.asked[vote].done
+        });
+        assert_eq!(asker.asked[vote].refused, None);
+        rtts.push(net.now.duration_since(started));
+    }
+    if flows > 0 {
+        assert!(
+            asker.written() < total,
+            "the flood still ran as the last vote was asked"
+        );
+    }
+    rtts
+}
+
+/// S14.5.1, do: from five seeds, 16 snapshot flows of 8 MiB flood a shaped 1 Gbps link while
+/// node 1 asks 100 votes. Expect: every vote is answered, none refused (no election a lost vote
+/// would start, no suspicion a late one would), and the votes' p99 round trip stays within 1.20×
+/// of the idle link's, on every seed.
+#[test]
+fn s14_5_1_votes_keep_their_idle_tail_under_a_bulk_flood() {
+    let ratios: Vec<(u64, Duration, Duration, f64)> = (0..5)
+        .map(|seed| {
+            let idle = p99(votes(seed, 0, 8 << 20, 100));
+            let flood = p99(votes(seed, 16, 8 << 20, 100));
+            let ratio = flood.as_secs_f64() / idle.as_secs_f64();
+            println!("S14.5.1 seed {seed}: idle p99 {idle:?} flood p99 {flood:?} ratio {ratio:.3}");
+            (seed, idle, flood, ratio)
+        })
+        .collect();
+    for (seed, idle, flood, ratio) in ratios {
+        assert!(
+            ratio <= 1.20,
+            "seed {seed}: idle {idle:?} flood {flood:?} ratio {ratio:.3}"
+        );
+    }
 }
