@@ -18,16 +18,18 @@
     )
 )]
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 
 use amphora::replication::bounded_clock::{LocalHlcClock, SimulatedBoundedClock};
 use amphora::schema_f1::{
-    BackfillContext, BackfillPaceBudget, BackfillResume, BackfillTarget, ElementOp,
-    ForegroundPressure, InMemoryMeta2SchemaStore, InstallOutcome, LeaseClock, LeaseGrant,
-    LeaseInstall, ScanEnd, SchemaCoordinator, SchemaElementKind, SchemaElementState, SchemaLease,
-    SchemaLeaseCache, SchemaRefusal, SchemaStore, SnapshotRow, StepOutcome, write_plan,
+    BackfillContext, BackfillCursor, BackfillPaceBudget, BackfillResume, BackfillTarget, ElementOp,
+    ForegroundPressure, InMemoryMeta2SchemaStore, InstallOutcome, JobGoal, LeaseClock, LeaseGrant,
+    LeaseInstall, RevertReason, ScanEnd, SchemaCoordinator, SchemaElementKind, SchemaElementState,
+    SchemaJob, SchemaLease, SchemaLeaseCache, SchemaRefusal, SchemaStore, SnapshotRow, StepOutcome,
+    StorageFence, StoragePhase, TableSchema, write_plan,
 };
 
 const TABLE: u64 = 1;
@@ -72,19 +74,18 @@ struct World {
     last_commit_hlc: u64,
     entries: BTreeMap<u64, (Option<u64>, u64)>,
     kind: Option<SchemaElementKind>,
-    /// The largest job id the element's storage has seen: its fence.
-    fence: u64,
+    /// The largest fence the element's storage has taken.
+    fenced_at: Option<StorageFence>,
 }
 
 impl World {
-    fn admit(&mut self, job_id: u64) -> Result<(), SchemaRefusal> {
-        if job_id < self.fence {
-            return Err(SchemaRefusal::JobFenced {
-                job_id,
-                current: self.fence,
-            });
+    fn admit(&mut self, fence: StorageFence) -> Result<(), SchemaRefusal> {
+        if let Some(current) = self.fenced_at
+            && fence < current
+        {
+            return Err(SchemaRefusal::StorageFenced { fence, current });
         }
-        self.fence = job_id;
+        self.fenced_at = Some(fence);
         Ok(())
     }
 
@@ -135,8 +136,16 @@ impl World {
 }
 
 impl BackfillTarget for World {
-    fn close_snapshot(&mut self, at_least_hlc: u64, job_id: u64) -> Result<u64, SchemaRefusal> {
-        self.admit(job_id)?;
+    fn fence(&mut self, fence: StorageFence) -> Result<(), SchemaRefusal> {
+        self.admit(fence)
+    }
+
+    fn close_snapshot(
+        &mut self,
+        at_least_hlc: u64,
+        fence: StorageFence,
+    ) -> Result<u64, SchemaRefusal> {
+        self.admit(fence)?;
         self.last_commit_hlc = self.last_commit_hlc.max(at_least_hlc);
         Ok(self.last_commit_hlc)
     }
@@ -172,9 +181,9 @@ impl BackfillTarget for World {
         &mut self,
         row: SnapshotRow,
         guard_hlc: u64,
-        job_id: u64,
+        fence: StorageFence,
     ) -> Result<InstallOutcome, SchemaRefusal> {
-        self.admit(job_id)?;
+        self.admit(fence)?;
         if let Some((key, hlc)) = self.entries.get(&row.primary_key) {
             if *hlc > guard_hlc {
                 return Ok(InstallOutcome::SkippedNewer);
@@ -193,8 +202,8 @@ impl BackfillTarget for World {
         Ok(InstallOutcome::Installed)
     }
 
-    fn purge(&mut self, job_id: u64) -> Result<u64, SchemaRefusal> {
-        self.admit(job_id)?;
+    fn purge(&mut self, fence: StorageFence) -> Result<u64, SchemaRefusal> {
+        self.admit(fence)?;
         let purged = u64::try_from(self.entries.len()).unwrap();
         self.entries.clear();
         Ok(purged)
@@ -1102,6 +1111,30 @@ fn s14_6_3_a_unique_violation_in_backfill_reverts_and_purges() {
     sim.assert_clean("unique violation");
 }
 
+/// One step of the element's job on `clock`, with the foreground idle for one row.
+fn step_on<S: SchemaStore + ?Sized>(
+    store: &S,
+    clock: &LocalHlcClock,
+    world: &mut World,
+    pace: &BackfillPaceBudget,
+    scratch: &mut Vec<SnapshotRow>,
+) -> Result<StepOutcome, SchemaRefusal> {
+    SchemaCoordinator::new(store).step(
+        TABLE,
+        ELEMENT,
+        clock,
+        BackfillContext {
+            target: world,
+            pace,
+            pressure: ForegroundPressure {
+                waiting_ops: 0,
+                idle_ns: ROW_COST_NS,
+            },
+            scratch,
+        },
+    )
+}
+
 fn drive_until(
     store: &InMemoryMeta2SchemaStore,
     clock: &LocalHlcClock,
@@ -1111,22 +1144,7 @@ fn drive_until(
     stop: fn(&StepOutcome) -> bool,
 ) -> StepOutcome {
     for _ in 0..256 {
-        let outcome = SchemaCoordinator::new(store)
-            .step(
-                TABLE,
-                ELEMENT,
-                clock,
-                BackfillContext {
-                    target: &mut *world,
-                    pace,
-                    pressure: ForegroundPressure {
-                        waiting_ops: 0,
-                        idle_ns: ROW_COST_NS,
-                    },
-                    scratch: &mut *scratch,
-                },
-            )
-            .unwrap();
+        let outcome = step_on(store, clock, world, pace, scratch).unwrap();
         if stop(&outcome) {
             return outcome;
         }
@@ -1196,17 +1214,498 @@ fn a_late_install_or_purge_from_an_ended_job_never_touches_the_next_jobs_index()
     ));
     assert_eq!(indexed(&world), [(1, 1), (2, 2), (3, 3)]);
 
-    let fenced = Err(SchemaRefusal::JobFenced {
+    let closed = StorageFence {
+        job_id: next.job_id,
+        phase: StoragePhase::Closed,
+    };
+    let late_install = StorageFence {
         job_id: ended.job_id,
-        current: next.job_id,
-    });
+        phase: StoragePhase::Backfill,
+    };
     assert_eq!(
-        world.install_unless_newer(stale, snapshot_hlc, ended.job_id),
-        fenced
+        world.install_unless_newer(stale, snapshot_hlc, late_install),
+        Err(SchemaRefusal::StorageFenced {
+            fence: late_install,
+            current: closed
+        })
     );
     assert_eq!(indexed(&world), [(1, 1), (2, 2), (3, 3)]);
-    assert_eq!(world.purge(ended.job_id), fenced.map(|_| 0));
+    let late_purge = StorageFence {
+        job_id: ended.job_id,
+        phase: StoragePhase::Purge,
+    };
+    assert_eq!(
+        world.purge(late_purge),
+        Err(SchemaRefusal::StorageFenced {
+            fence: late_purge,
+            current: closed
+        })
+    );
     assert_eq!(indexed(&world), [(1, 1), (2, 2), (3, 3)]);
+}
+
+/// A table of four rows, `pk -> pk`, committed at `START_NS`.
+fn four_rows() -> World {
+    let mut world = World::default();
+    for pk in 0..4 {
+        let ts = world.commit(START_NS);
+        world.rows.entry(pk).or_default().push((ts, Some(pk)));
+    }
+    world
+}
+
+/// What a rival coordinator commits to the store.
+type Rival<'a> = Box<dyn FnOnce(&InMemoryMeta2SchemaStore) + 'a>;
+
+/// A rival coordinator gets the store right after a step's first read of it, as a coordinator
+/// delayed between its reads would find it.
+struct Interleaved<'a> {
+    inner: &'a InMemoryMeta2SchemaStore,
+    rival: RefCell<Option<Rival<'a>>>,
+    fired: Cell<u32>,
+}
+
+impl<'a> Interleaved<'a> {
+    fn new(
+        inner: &'a InMemoryMeta2SchemaStore,
+        rival: impl FnOnce(&InMemoryMeta2SchemaStore) + 'a,
+    ) -> Self {
+        Self {
+            inner,
+            rival: RefCell::new(Some(Box::new(rival))),
+            fired: Cell::new(0),
+        }
+    }
+
+    fn after_read(&self) {
+        let rival = self.rival.borrow_mut().take();
+        if let Some(rival) = rival {
+            self.fired.set(self.fired.get() + 1);
+            rival(self.inner);
+        }
+    }
+}
+
+impl SchemaStore for Interleaved<'_> {
+    fn load(&self, table_id: u64) -> Result<TableSchema, SchemaRefusal> {
+        let read = self.inner.load(table_id);
+        self.after_read();
+        read
+    }
+
+    fn load_with_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+    ) -> Result<(TableSchema, Option<SchemaJob>), SchemaRefusal> {
+        let read = self.inner.load_with_job(table_id, element_id);
+        self.after_read();
+        read
+    }
+
+    fn grant_lease(
+        &self,
+        table_id: u64,
+        now_latest_hlc: u64,
+        term_ns: u64,
+    ) -> Result<LeaseGrant, SchemaRefusal> {
+        self.inner.grant_lease(table_id, now_latest_hlc, term_ns)
+    }
+
+    fn compare_and_advance(
+        &self,
+        table_id: u64,
+        expected_version: u64,
+        element_id: u64,
+        job_id: u64,
+        from: SchemaElementState,
+        to: SchemaElementState,
+    ) -> Result<TableSchema, SchemaRefusal> {
+        self.inner
+            .compare_and_advance(table_id, expected_version, element_id, job_id, from, to)
+    }
+
+    fn begin_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        kind: SchemaElementKind,
+        goal: JobGoal,
+    ) -> Result<SchemaJob, SchemaRefusal> {
+        self.inner.begin_job(table_id, element_id, kind, goal)
+    }
+
+    fn job(&self, table_id: u64, element_id: u64) -> Result<Option<SchemaJob>, SchemaRefusal> {
+        self.inner.job(table_id, element_id)
+    }
+
+    fn save_cursor(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        expected_version: u64,
+        expected: Option<BackfillCursor>,
+        next: BackfillCursor,
+    ) -> Result<(), SchemaRefusal> {
+        self.inner.save_cursor(
+            table_id,
+            element_id,
+            job_id,
+            expected_version,
+            expected,
+            next,
+        )
+    }
+
+    fn revert_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        reason: RevertReason,
+    ) -> Result<SchemaJob, SchemaRefusal> {
+        self.inner.revert_job(table_id, element_id, job_id, reason)
+    }
+
+    fn finish_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        expected_version: u64,
+        state: SchemaElementState,
+    ) -> Result<(), SchemaRefusal> {
+        self.inner
+            .finish_job(table_id, element_id, job_id, expected_version, state)
+    }
+}
+
+/// Moves job `job_id` through `steps` by direct store commits; returns the last version.
+fn commit_steps(
+    store: &InMemoryMeta2SchemaStore,
+    job_id: u64,
+    steps: &[(SchemaElementState, SchemaElementState)],
+) -> u64 {
+    let mut version = store.load(TABLE).unwrap().version;
+    for (from, to) in steps {
+        version = store
+            .compare_and_advance(TABLE, version, ELEMENT, job_id, *from, *to)
+            .unwrap()
+            .version;
+    }
+    version
+}
+
+/// An add taken public and finished by direct store commits, as a rival coordinator whose
+/// backfill had already built the index would.
+fn add_to_public(store: &InMemoryMeta2SchemaStore) {
+    use SchemaElementState::{Absent, DeleteOnly, Public, WriteOnly};
+    let job = store
+        .begin_job(TABLE, ELEMENT, SchemaElementKind::Index, JobGoal::Add)
+        .unwrap();
+    let write_only = commit_steps(
+        store,
+        job.job_id,
+        &[(Absent, DeleteOnly), (DeleteOnly, WriteOnly)],
+    );
+    let start = BackfillCursor::start(START_NS);
+    let done = BackfillCursor {
+        snapshot_hlc: START_NS,
+        resume: BackfillResume::Done,
+    };
+    store
+        .save_cursor(TABLE, ELEMENT, job.job_id, write_only, None, start)
+        .unwrap();
+    store
+        .save_cursor(TABLE, ELEMENT, job.job_id, write_only, Some(start), done)
+        .unwrap();
+    let version = commit_steps(store, job.job_id, &[(WriteOnly, Public)]);
+    store
+        .finish_job(TABLE, ELEMENT, job.job_id, version, Public)
+        .unwrap();
+}
+
+/// Counterexample A of a step's reads (REV-P14-6-F1-SCHEMA-R2 P0): a coordinator that read the
+/// descriptor while the element was `Absent`, before a rival took it public and opened its drop,
+/// never purges the public index: its step is refused and every entry stays.
+#[test]
+fn a_step_on_a_stale_descriptor_never_purges_a_public_index() {
+    let store = InMemoryMeta2SchemaStore::new(1, 1);
+    store.create_table(TABLE).unwrap();
+    let clock = LocalHlcClock::new(START_NS);
+    let mut world = four_rows();
+    let built: Vec<(u64, u64)> = (0..4).map(|pk| (pk, pk)).collect();
+    for (pk, value) in &built {
+        let ts = world.rows[pk][0].0;
+        world.entries.insert(*pk, (Some(*value), ts));
+    }
+    let pace = BackfillPaceBudget::new(NonZeroUsize::new(8).unwrap());
+    let mut scratch = Vec::with_capacity(8);
+    let interleaved = Interleaved::new(&store, |rival| {
+        add_to_public(rival);
+        rival
+            .begin_job(TABLE, ELEMENT, SchemaElementKind::Index, JobGoal::Drop)
+            .unwrap();
+    });
+    let stale = step_on(&interleaved, &clock, &mut world, &pace, &mut scratch);
+    assert_eq!(interleaved.fired.get(), 1, "the rival ran inside the step");
+    assert_eq!(
+        store.load(TABLE).unwrap().state_of(ELEMENT),
+        SchemaElementState::Public
+    );
+    assert_eq!(indexed(&world), built, "the public index lost entries");
+    assert_eq!(
+        stale,
+        Err(SchemaRefusal::NoJob {
+            table_id: TABLE,
+            element_id: ELEMENT
+        })
+    );
+}
+
+/// Counterexample B of a step's reads (REV-P14-6-F1-SCHEMA-R2 P0): a coordinator that read
+/// `WriteOnly` before a rival cancelled that add and opened the next never saves a backfill
+/// cursor for the next add while its element is `Absent`.
+#[test]
+fn a_step_on_a_stale_descriptor_never_starts_a_backfill_while_absent() {
+    use SchemaElementState::{Absent, DeleteOnly, WriteOnly};
+    let store = InMemoryMeta2SchemaStore::new(1, 1);
+    store.create_table(TABLE).unwrap();
+    let clock = LocalHlcClock::new(START_NS);
+    let mut world = four_rows();
+    let pace = BackfillPaceBudget::new(NonZeroUsize::new(8).unwrap());
+    let mut scratch = Vec::with_capacity(8);
+    let first = store
+        .begin_job(TABLE, ELEMENT, SchemaElementKind::Index, JobGoal::Add)
+        .unwrap();
+    let read_version = commit_steps(
+        &store,
+        first.job_id,
+        &[(Absent, DeleteOnly), (DeleteOnly, WriteOnly)],
+    );
+    let interleaved = Interleaved::new(&store, |rival| {
+        rival
+            .revert_job(TABLE, ELEMENT, first.job_id, RevertReason::Cancelled)
+            .unwrap();
+        let version = commit_steps(
+            rival,
+            first.job_id,
+            &[(WriteOnly, DeleteOnly), (DeleteOnly, Absent)],
+        );
+        rival
+            .finish_job(TABLE, ELEMENT, first.job_id, version, Absent)
+            .unwrap();
+        rival
+            .begin_job(TABLE, ELEMENT, SchemaElementKind::Index, JobGoal::Add)
+            .unwrap();
+    });
+    let stale = step_on(&interleaved, &clock, &mut world, &pace, &mut scratch);
+    assert_eq!(interleaved.fired.get(), 1, "the rival ran inside the step");
+    let next = store.job(TABLE, ELEMENT).unwrap().unwrap();
+    assert_eq!(
+        (store.load(TABLE).unwrap().state_of(ELEMENT), next.cursor),
+        (Absent, None),
+        "a backfill cursor was saved while the element is Absent: {stale:?}"
+    );
+    assert_eq!(
+        stale,
+        Err(SchemaRefusal::VersionConflict {
+            table_id: TABLE,
+            expected: read_version,
+            found: read_version + 2
+        })
+    );
+}
+
+/// Counterexample A of the storage fence (REV-P14-6-F1-SCHEMA-R2 P1): a backfill install of a
+/// cancelled add, delayed past that add's own purge, never installs. The row it read was deleted
+/// after, so its entry would sit in the next add's public index with no row behind it.
+#[test]
+fn a_backfill_install_delayed_past_its_own_jobs_purge_never_resurrects_a_row() {
+    let store = InMemoryMeta2SchemaStore::new(1, 1);
+    store.create_table(TABLE).unwrap();
+    let clock = LocalHlcClock::new(START_NS);
+    let mut world = four_rows();
+    let pace = BackfillPaceBudget::new(NonZeroUsize::new(8).unwrap());
+    let mut scratch = Vec::with_capacity(8);
+    let coordinator = SchemaCoordinator::new(&store);
+
+    let first = coordinator
+        .add(TABLE, ELEMENT, SchemaElementKind::Index)
+        .unwrap();
+    let StepOutcome::BackfillStarted { snapshot_hlc } =
+        drive_until(&store, &clock, &mut world, &pace, &mut scratch, |o| {
+            matches!(o, StepOutcome::BackfillStarted { .. })
+        })
+    else {
+        panic!("drive_until stops only at BackfillStarted")
+    };
+    let delayed = SnapshotRow {
+        primary_key: 0,
+        value: 0,
+        row_hlc: world.rows[&0][0].0,
+    };
+    coordinator.cancel(TABLE, ELEMENT).unwrap();
+    drive_until(&store, &clock, &mut world, &pace, &mut scratch, |o| {
+        matches!(o, StepOutcome::Finished { .. })
+    });
+    let ts = world.commit(START_NS);
+    world.rows.get_mut(&0).unwrap().push((ts, None));
+
+    let delayed_fence = StorageFence {
+        job_id: first.job_id,
+        phase: StoragePhase::Backfill,
+    };
+    let late = world.install_unless_newer(delayed, snapshot_hlc, delayed_fence);
+
+    coordinator
+        .add(TABLE, ELEMENT, SchemaElementKind::Index)
+        .unwrap();
+    let finished = drive_until(&store, &clock, &mut world, &pace, &mut scratch, |o| {
+        matches!(o, StepOutcome::Finished { .. })
+    });
+    assert!(matches!(
+        finished,
+        StepOutcome::Finished {
+            state: SchemaElementState::Public,
+            ..
+        }
+    ));
+    assert_eq!(
+        indexed(&world),
+        [(1, 1), (2, 2), (3, 3)],
+        "deleted row 0 is in the public index: {late:?}"
+    );
+    assert_eq!(
+        late,
+        Err(SchemaRefusal::StorageFenced {
+            fence: delayed_fence,
+            current: StorageFence {
+                job_id: first.job_id,
+                phase: StoragePhase::Purge
+            }
+        })
+    );
+}
+
+/// Counterexample B of the storage fence (REV-P14-6-F1-SCHEMA-R2 P1): a purge of an ended add,
+/// delayed until the next add is `WriteOnly`, never removes the entries gateways write for it.
+#[test]
+fn a_purge_delayed_until_the_next_add_is_write_only_never_removes_its_entries() {
+    let store = InMemoryMeta2SchemaStore::new(1, 1);
+    store.create_table(TABLE).unwrap();
+    let clock = LocalHlcClock::new(START_NS);
+    let mut world = four_rows();
+    let pace = BackfillPaceBudget::new(NonZeroUsize::new(8).unwrap());
+    let mut scratch = Vec::with_capacity(8);
+    let coordinator = SchemaCoordinator::new(&store);
+
+    let first = coordinator
+        .add(TABLE, ELEMENT, SchemaElementKind::Index)
+        .unwrap();
+    coordinator.cancel(TABLE, ELEMENT).unwrap();
+    drive_until(&store, &clock, &mut world, &pace, &mut scratch, |o| {
+        matches!(o, StepOutcome::Finished { .. })
+    });
+    let next = coordinator
+        .add(TABLE, ELEMENT, SchemaElementKind::Index)
+        .unwrap();
+    drive_until(&store, &clock, &mut world, &pace, &mut scratch, |o| {
+        matches!(
+            o,
+            StepOutcome::Advanced {
+                to: SchemaElementState::WriteOnly,
+                ..
+            }
+        )
+    });
+    let ts = world.commit(START_NS);
+    world.rows.entry(9).or_default().push((ts, Some(9)));
+    world.entries.insert(9, (Some(9), ts));
+
+    let delayed_fence = StorageFence {
+        job_id: first.job_id,
+        phase: StoragePhase::Purge,
+    };
+    let late = world.purge(delayed_fence);
+
+    assert_eq!(
+        indexed(&world),
+        [(9, 9)],
+        "a WriteOnly entry was purged: {late:?}"
+    );
+    assert_eq!(
+        late,
+        Err(SchemaRefusal::StorageFenced {
+            fence: delayed_fence,
+            current: StorageFence {
+                job_id: next.job_id,
+                phase: StoragePhase::Backfill
+            }
+        })
+    );
+    drive_until(&store, &clock, &mut world, &pace, &mut scratch, |o| {
+        matches!(o, StepOutcome::Finished { .. })
+    });
+    assert_eq!(indexed(&world), [(0, 0), (1, 1), (2, 2), (3, 3), (9, 9)]);
+}
+
+/// The lease wait before the backfill snapshot covers every version that skipped the element
+/// (REV-P14-6-F1-SCHEMA-R2 P2): under skewed clocks a lease on the version before `DeleteOnly`
+/// can outlast every `DeleteOnly` lease, and the snapshot still waits for it.
+#[test]
+fn the_backfill_snapshot_waits_out_a_lease_older_than_the_version_before() {
+    use SchemaElementState::{Absent, DeleteOnly, WriteOnly};
+    let store = InMemoryMeta2SchemaStore::new(1, 1);
+    store.create_table(TABLE).unwrap();
+    let absent_horizon = START_NS + 4 * TERM;
+    let delete_only_horizon = START_NS + TERM;
+    let fast = LocalHlcClock::new(absent_horizon + 1);
+    let slow = LocalHlcClock::new(delete_only_horizon + 1);
+    let mut world = World::default();
+    let pace = BackfillPaceBudget::new(NonZeroUsize::new(8).unwrap());
+    let mut scratch = Vec::with_capacity(8);
+    store
+        .grant_lease(TABLE, absent_horizon - TERM, TERM)
+        .unwrap();
+    SchemaCoordinator::new(&store)
+        .add(TABLE, ELEMENT, SchemaElementKind::Index)
+        .unwrap();
+    assert!(matches!(
+        step_on(&store, &fast, &mut world, &pace, &mut scratch),
+        Ok(StepOutcome::Advanced {
+            from: Absent,
+            to: DeleteOnly,
+            ..
+        })
+    ));
+    store
+        .grant_lease(TABLE, delete_only_horizon - TERM, TERM)
+        .unwrap();
+    assert!(matches!(
+        step_on(&store, &fast, &mut world, &pace, &mut scratch),
+        Ok(StepOutcome::Advanced {
+            from: DeleteOnly,
+            to: WriteOnly,
+            ..
+        })
+    ));
+    assert_eq!(
+        step_on(&store, &slow, &mut world, &pace, &mut scratch),
+        Ok(StepOutcome::WaitForLeases {
+            earliest_after_hlc: absent_horizon
+        })
+    );
+    assert_eq!(
+        store.load(TABLE).unwrap().prior_lease_horizon_hlc,
+        absent_horizon
+    );
+    let started = step_on(&store, &fast, &mut world, &pace, &mut scratch);
+    assert!(
+        matches!(started, Ok(StepOutcome::BackfillStarted { snapshot_hlc }) if snapshot_hlc > absent_horizon),
+        "{started:?}"
+    );
 }
 
 /// The per-statement check passes a valid lease on every clock, read directly and through the

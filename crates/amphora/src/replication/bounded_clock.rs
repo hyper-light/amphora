@@ -26,9 +26,10 @@ use amphora_engine::{LimboError, Result};
 /// always even).
 const UNINITIALIZED_SEQ: u64 = u64::MAX;
 
-/// Bounded lock-free spin budget for reading the internal [`HuygensClock`] calibration seqlock,
-/// matching the 64-byte cache-line geometry of [`ShmClockCell`].
-const CAL_SEQLOCK_BUDGET: usize = SHM_CLOCK_CELL_BYTES;
+/// Bounded lock-free spin budget for the internal seqlocks ([`HuygensClock`]'s calibration and
+/// [`ShmBoundedClock`]'s record): one attempt per byte of the [`ShmClockCell`] cache line, the
+/// derivation of the cell's own seqlock budget (`SEQLOCK_SPIN_BUDGET`, `shm_clock.rs:29`).
+const SEQLOCK_READ_BUDGET: usize = SHM_CLOCK_CELL_BYTES;
 
 /// Parts-per-million denominator (`10^6`) for deterministic clock drift math.
 const PPM_DENOM: i128 = 1_000_000;
@@ -172,9 +173,17 @@ impl ShmClockSource {
 /// (`seq != prev_seq && latest_ns > prev_lease_expiry_ns`, catching steps even across multiple
 /// daemon publications between polls), widening uncertainty and maintaining a strictly monotonic
 /// HLC floor without locks, syscalls, or allocations.
+///
+/// The reader's record of the last publication it judged (`last_seq`, `last_latest_ns`,
+/// `last_lease_expiry_ns`, `safe_earliest_ns`, `disrupted`) sits behind one internal seqlock,
+/// `state_seq` (Boehm, "Can seqlocks get along with programming language memory models?", MSPC
+/// 2012, Fig. 4): a reading decides from one consistent record, and only the reading that holds
+/// the writer bit records a new publication, writing every field before the next even generation.
 pub struct ShmBoundedClock {
     source: ShmClockSource,
     hlc_floor_ns: AtomicU64,
+    /// The record's seqlock word: odd while a reading records a publication.
+    state_seq: AtomicU64,
     safe_earliest_ns: AtomicU64,
     last_seq: AtomicU64,
     last_latest_ns: AtomicU64,
@@ -182,6 +191,22 @@ pub struct ShmBoundedClock {
     disrupted: AtomicBool,
     detected_steps: AtomicU64,
     lease_gap_widenings: AtomicU64,
+    /// Runs once inside the next recorded transition, before its record is published.
+    #[cfg(test)]
+    in_transition: TransitionHook,
+}
+
+#[cfg(test)]
+type TransitionHook = Mutex<Option<Box<dyn FnOnce(&ShmBoundedClock) + Send>>>;
+
+/// One consistent read of [`ShmBoundedClock`]'s record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Judged {
+    seq: u64,
+    latest_ns: u64,
+    lease_expiry_ns: u64,
+    safe_earliest_ns: u64,
+    disrupted: bool,
 }
 
 impl ShmBoundedClock {
@@ -189,6 +214,7 @@ impl ShmBoundedClock {
         Self {
             source,
             hlc_floor_ns: AtomicU64::new(0),
+            state_seq: AtomicU64::new(0),
             safe_earliest_ns: AtomicU64::new(0),
             last_seq: AtomicU64::new(UNINITIALIZED_SEQ),
             last_latest_ns: AtomicU64::new(0),
@@ -196,6 +222,16 @@ impl ShmBoundedClock {
             disrupted: AtomicBool::new(false),
             detected_steps: AtomicU64::new(0),
             lease_gap_widenings: AtomicU64::new(0),
+            #[cfg(test)]
+            in_transition: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn run_transition_hook(&self) {
+        let hook = self.in_transition.lock().ok().and_then(|mut h| h.take());
+        if let Some(hook) = hook {
+            hook(self);
         }
     }
 
@@ -279,159 +315,273 @@ impl ShmBoundedClock {
         }
     }
 
-    /// One observation: its interval and whether it was synchronized.
+    /// One observation: its interval and whether it was synchronized. A reading of an unchanged
+    /// publication decides from one consistent record and writes nothing to it; any other reading
+    /// takes the record's writer bit, judges a sample it reads under that bit (so a sample read
+    /// before another reading recorded a newer publication never moves the record back), and
+    /// publishes the whole record at once. A reading that can't get a consistent record or the
+    /// writer bit within the budget is refused as unsynchronized.
     fn observe(&self) -> (TimeInterval, bool) {
         let sample = self.source.read_interval();
-        let prev_floor = self.hlc_floor_ns.load(Ordering::Acquire);
-        let prev_earliest = self.safe_earliest_ns.load(Ordering::Acquire);
-        let prev_seq = self.last_seq.load(Ordering::Acquire);
-        let prev_latest = self.last_latest_ns.load(Ordering::Acquire);
-        let prev_lease = self.last_lease_expiry_ns.load(Ordering::Acquire);
-        let initialized = prev_seq != UNINITIALIZED_SEQ;
+        for _ in 0..SEQLOCK_READ_BUDGET {
+            if let Some((generation, state)) = self.try_read_state() {
+                let prev_floor = self.hlc_floor_ns.load(Ordering::Acquire);
+                if sample.seq == state.seq
+                    && !Self::invalid(&sample, prev_floor)
+                    && !Self::backward(&state, &sample, prev_floor)
+                {
+                    return self.reading_on(&state, &sample);
+                }
+                if self.claim(generation) {
+                    #[cfg(test)]
+                    self.run_transition_hook();
+                    let sample = self.source.read_interval();
+                    let prev_floor = self.hlc_floor_ns.load(Ordering::Acquire);
+                    let (next, reading) = self.judge(state, &sample, prev_floor);
+                    self.publish_state(generation, next);
+                    return reading;
+                }
+            }
+            std::hint::spin_loop();
+        }
+        self.contended(&sample)
+    }
 
-        let sample_invalid = sample.status != ShmClockStatus::Synchronized
+    /// One read of the record, or `None` while a transition writes it.
+    fn try_read_state(&self) -> Option<(u64, Judged)> {
+        let generation = self.state_seq.load(Ordering::Acquire);
+        if generation & 1 != 0 {
+            return None;
+        }
+        let state = Judged {
+            seq: self.last_seq.load(Ordering::Relaxed),
+            latest_ns: self.last_latest_ns.load(Ordering::Relaxed),
+            lease_expiry_ns: self.last_lease_expiry_ns.load(Ordering::Relaxed),
+            safe_earliest_ns: self.safe_earliest_ns.load(Ordering::Relaxed),
+            disrupted: self.disrupted.load(Ordering::Relaxed),
+        };
+        fence(Ordering::Acquire);
+        if self.state_seq.load(Ordering::Relaxed) == generation {
+            Some((generation, state))
+        } else {
+            None
+        }
+    }
+
+    /// Takes the writer bit, only if no transition began since `generation` was read.
+    fn claim(&self, generation: u64) -> bool {
+        self.state_seq
+            .compare_exchange(
+                generation,
+                generation | 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    /// Writes every field of `next`, then releases the writer bit as the next even generation.
+    fn publish_state(&self, generation: u64, next: Judged) {
+        fence(Ordering::Release);
+        self.last_seq.store(next.seq, Ordering::Relaxed);
+        self.last_latest_ns.store(next.latest_ns, Ordering::Relaxed);
+        self.last_lease_expiry_ns
+            .store(next.lease_expiry_ns, Ordering::Relaxed);
+        self.safe_earliest_ns
+            .store(next.safe_earliest_ns, Ordering::Relaxed);
+        self.disrupted.store(next.disrupted, Ordering::Relaxed);
+        self.state_seq
+            .store(generation.wrapping_add(2), Ordering::Release);
+    }
+
+    /// A sample that can't bound time: not synchronized, malformed, or past its own lease or
+    /// the floor's.
+    fn invalid(sample: &ShmClockSample, prev_floor: u64) -> bool {
+        sample.status != ShmClockStatus::Synchronized
             || sample.earliest_ns > sample.latest_ns
             || sample.latest_ns > MAX_HLC_OBSERVE_NS
             || sample.lease_expiry_ns == 0
             || sample.latest_ns >= sample.lease_expiry_ns
-            || prev_floor >= sample.lease_expiry_ns;
+            || prev_floor >= sample.lease_expiry_ns
+    }
 
-        if sample_invalid {
-            self.disrupted.store(true, Ordering::Release);
-            if sample.seq != prev_seq
-                && self
-                    .last_seq
-                    .compare_exchange(prev_seq, sample.seq, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                && initialized
-                && sample.status == ShmClockStatus::Synchronized
-                && sample.latest_ns < prev_floor
-            {
-                self.detected_steps.fetch_add(1, Ordering::AcqRel);
+    /// A sample behind the floor or the record's safe `earliest`.
+    fn backward(state: &Judged, sample: &ShmClockSample, prev_floor: u64) -> bool {
+        state.seq != UNINITIALIZED_SEQ
+            && (sample.latest_ns < prev_floor || sample.earliest_ns < state.safe_earliest_ns)
+    }
+
+    /// The reading `state` gives `sample` without changing: a disrupted record keeps `earliest`
+    /// at its safe floor and is not synchronized.
+    fn reading_on(&self, state: &Judged, sample: &ShmClockSample) -> (TimeInterval, bool) {
+        let latest_ns = atomic_raise_floor(&self.hlc_floor_ns, sample.latest_ns);
+        let earliest_ns = if state.disrupted {
+            state.safe_earliest_ns
+        } else {
+            sample.earliest_ns
+        };
+        (
+            TimeInterval {
+                earliest_ns: earliest_ns.min(latest_ns),
+                latest_ns,
+            },
+            !state.disrupted,
+        )
+    }
+
+    /// Judges `sample` against `state` for the reading that holds the writer bit: the record to
+    /// publish and this reading. Raises the HLC floor and counts a step or widening once per
+    /// recorded publication.
+    fn judge(
+        &self,
+        state: Judged,
+        sample: &ShmClockSample,
+        prev_floor: u64,
+    ) -> (Judged, (TimeInterval, bool)) {
+        let initialized = state.seq != UNINITIALIZED_SEQ;
+        let fresh = sample.seq != state.seq;
+        let prev_earliest = state.safe_earliest_ns;
+
+        if Self::invalid(sample, prev_floor) {
+            let mut next = Judged {
+                disrupted: true,
+                ..state
+            };
+            if fresh {
+                next.seq = sample.seq;
+                if initialized
+                    && sample.status == ShmClockStatus::Synchronized
+                    && sample.latest_ns < prev_floor
+                {
+                    self.detected_steps.fetch_add(1, Ordering::AcqRel);
+                }
             }
             let latest_ns = atomic_next_strict(&self.hlc_floor_ns, prev_floor);
             let earliest_ns = prev_earliest.min(latest_ns);
             return (
-                TimeInterval {
-                    earliest_ns,
-                    latest_ns,
-                },
-                false,
+                next,
+                (
+                    TimeInterval {
+                        earliest_ns,
+                        latest_ns,
+                    },
+                    false,
+                ),
             );
         }
 
-        // Any newly observed publication whose time horizon passed `prev_lease` cannot prove
+        // Any newly observed publication whose time horizon passed the prior lease cannot prove
         // continuity from the prior certified lease; widen uncertainty conservatively until the
         // next in-lease refresh stabilizes. Count proven steps (exceeding the maximum healthy
         // advance across the observed publication count) separately from idle-reader lease gaps.
         let past_prior_lease = initialized
-            && sample.seq != prev_seq
-            && prev_lease > 0
-            && sample.latest_ns > prev_lease;
-        let backward_step =
-            initialized && (sample.latest_ns < prev_floor || sample.earliest_ns < prev_earliest);
+            && fresh
+            && state.lease_expiry_ns > 0
+            && sample.latest_ns > state.lease_expiry_ns;
+        let backward_step = Self::backward(&state, sample, prev_floor);
 
         if past_prior_lease {
-            let prev_lease_len = prev_lease.saturating_sub(prev_latest);
+            let prev_lease_len = state.lease_expiry_ns.saturating_sub(state.latest_ns);
             let publications = sample
                 .seq
-                .checked_sub(prev_seq)
+                .checked_sub(state.seq)
                 .and_then(|delta| delta.checked_div(2))
                 .unwrap_or(0);
             let proven_forward_step = if publications <= 1 {
                 true
             } else {
                 let extra_leases = publications.saturating_sub(1);
-                let max_healthy_horizon =
-                    prev_lease.saturating_add(extra_leases.saturating_mul(prev_lease_len));
+                let max_healthy_horizon = state
+                    .lease_expiry_ns
+                    .saturating_add(extra_leases.saturating_mul(prev_lease_len));
                 sample.latest_ns > max_healthy_horizon
             };
-            if self
-                .last_seq
-                .compare_exchange(prev_seq, sample.seq, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                self.disrupted.store(true, Ordering::Release);
-                self.last_latest_ns
-                    .store(sample.latest_ns, Ordering::Release);
-                self.last_lease_expiry_ns
-                    .store(sample.lease_expiry_ns, Ordering::Release);
-                if proven_forward_step || backward_step {
-                    self.detected_steps.fetch_add(1, Ordering::AcqRel);
-                } else {
-                    self.lease_gap_widenings.fetch_add(1, Ordering::AcqRel);
-                }
+            if proven_forward_step || backward_step {
+                self.detected_steps.fetch_add(1, Ordering::AcqRel);
+            } else {
+                self.lease_gap_widenings.fetch_add(1, Ordering::AcqRel);
             }
             let latest_ns = atomic_raise_floor(&self.hlc_floor_ns, sample.latest_ns);
             let earliest_ns = prev_earliest.min(sample.earliest_ns).min(latest_ns);
-            self.safe_earliest_ns
-                .fetch_min(earliest_ns, Ordering::AcqRel);
+            let next = Judged {
+                seq: sample.seq,
+                latest_ns: sample.latest_ns,
+                lease_expiry_ns: sample.lease_expiry_ns,
+                safe_earliest_ns: earliest_ns,
+                disrupted: true,
+            };
             return (
-                TimeInterval {
-                    earliest_ns,
-                    latest_ns,
-                },
-                false,
+                next,
+                (
+                    TimeInterval {
+                        earliest_ns,
+                        latest_ns,
+                    },
+                    false,
+                ),
             );
         }
 
         if backward_step {
-            if sample.seq != prev_seq
-                && self
-                    .last_seq
-                    .compare_exchange(prev_seq, sample.seq, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                self.last_latest_ns
-                    .store(sample.latest_ns, Ordering::Release);
-                self.last_lease_expiry_ns
-                    .store(sample.lease_expiry_ns, Ordering::Release);
-                self.disrupted.store(true, Ordering::Release);
+            let mut next = Judged {
+                disrupted: true,
+                ..state
+            };
+            if fresh {
+                next.seq = sample.seq;
+                next.latest_ns = sample.latest_ns;
+                next.lease_expiry_ns = sample.lease_expiry_ns;
                 self.detected_steps.fetch_add(1, Ordering::AcqRel);
-            } else {
-                self.disrupted.store(true, Ordering::Release);
             }
             let latest_ns = atomic_next_strict(&self.hlc_floor_ns, prev_floor);
             let earliest_ns = prev_earliest.min(sample.earliest_ns).min(latest_ns);
-            self.safe_earliest_ns
-                .fetch_min(earliest_ns, Ordering::AcqRel);
+            next.safe_earliest_ns = earliest_ns;
             return (
-                TimeInterval {
-                    earliest_ns,
-                    latest_ns,
-                },
-                false,
+                next,
+                (
+                    TimeInterval {
+                        earliest_ns,
+                        latest_ns,
+                    },
+                    false,
+                ),
             );
         }
 
-        if sample.seq != prev_seq
-            && self
-                .last_seq
-                .compare_exchange(prev_seq, sample.seq, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.last_latest_ns
-                .store(sample.latest_ns, Ordering::Release);
-            self.last_lease_expiry_ns
-                .store(sample.lease_expiry_ns, Ordering::Release);
-            self.safe_earliest_ns
-                .store(sample.earliest_ns, Ordering::Release);
-            self.disrupted.store(false, Ordering::Release);
-        }
-
-        let latest_ns = atomic_raise_floor(&self.hlc_floor_ns, sample.latest_ns);
-        let disrupted = self.disrupted.load(Ordering::Acquire);
-        let earliest_ns = if disrupted {
-            self.safe_earliest_ns.load(Ordering::Acquire).min(latest_ns)
+        let next = if fresh {
+            Judged {
+                seq: sample.seq,
+                latest_ns: sample.latest_ns,
+                lease_expiry_ns: sample.lease_expiry_ns,
+                safe_earliest_ns: sample.earliest_ns,
+                disrupted: false,
+            }
         } else {
-            sample.earliest_ns.min(latest_ns)
+            state
         };
+        (next, self.reading_on(&next, sample))
+    }
+
+    /// A reading for which transitions held the record through every attempt: never
+    /// synchronized, with `earliest` no later than a safe floor some record held.
+    fn contended(&self, sample: &ShmClockSample) -> (TimeInterval, bool) {
+        let prev_floor = self.hlc_floor_ns.load(Ordering::Acquire);
+        let latest_ns = if Self::invalid(sample, prev_floor) {
+            atomic_next_strict(&self.hlc_floor_ns, prev_floor)
+        } else {
+            atomic_raise_floor(&self.hlc_floor_ns, sample.latest_ns)
+        };
+        let earliest_ns = self
+            .safe_earliest_ns
+            .load(Ordering::Acquire)
+            .min(sample.earliest_ns)
+            .min(latest_ns);
         (
             TimeInterval {
                 earliest_ns,
                 latest_ns,
             },
-            !disrupted,
+            false,
         )
     }
 }
@@ -642,7 +792,7 @@ impl HuygensClock {
 
     #[inline]
     fn read_calibration(&self) -> Option<(i64, i64)> {
-        for _ in 0..CAL_SEQLOCK_BUDGET {
+        for _ in 0..SEQLOCK_READ_BUDGET {
             let s1 = self.cal_seq.load(Ordering::Acquire);
             if (s1 & 1) != 0 {
                 std::hint::spin_loop();
@@ -998,5 +1148,155 @@ mod tests {
         let recovered = clock.now_bounds_checked().unwrap();
         assert!(recovered.latest_ns >= synchronized.latest_ns);
         assert!(!clock.is_disrupted());
+    }
+
+    /// The simulated daemon's lease and one in-lease tick, in simulated nanoseconds.
+    const LEASE: u64 = 1 << 16;
+    const TICK: u64 = 1 << 12;
+    /// A publication stepped past the prior lease carries `earliest == 1 (mod 4)`; every other
+    /// publication `0 (mod 4)`.
+    const STEPPED: u64 = 1;
+
+    /// Race C of REV-P14-6-F1-SCHEMA-R2 P1: a reading taken while another reading is recording a
+    /// publication stepped past the prior lease never accepts that publication as synchronized.
+    #[test]
+    fn a_reading_inside_anothers_transition_never_accepts_a_stepped_publication() {
+        let start = 1u64 << 34;
+        let cell = Arc::new(ShmClockCell::new_local(
+            start - 4,
+            start,
+            start + LEASE,
+            ShmClockStatus::Synchronized,
+        ));
+        let clock = ShmBoundedClock::from_cell(Arc::clone(&cell));
+        assert!(clock.now_bounds_checked().is_some());
+        let stepped = start + LEASE + TICK;
+        cell.publish(
+            stepped - 4 + STEPPED,
+            stepped,
+            stepped + LEASE,
+            ShmClockStatus::Synchronized,
+        )
+        .unwrap();
+        let inside = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&inside);
+        *clock.in_transition.lock().unwrap() = Some(Box::new(move |c: &ShmBoundedClock| {
+            seen.lock().unwrap().push(c.now_bounds_checked());
+        }));
+        assert_eq!(clock.now_bounds_checked(), None);
+        assert_eq!(
+            *inside.lock().unwrap(),
+            [None],
+            "the hook ran once, refused"
+        );
+        assert_eq!(clock.now_bounds_checked(), None);
+        let recovered = stepped + TICK;
+        cell.publish(
+            recovered - 4,
+            recovered,
+            recovered + LEASE,
+            ShmClockStatus::Synchronized,
+        )
+        .unwrap();
+        assert_eq!(
+            clock.now_bounds_checked(),
+            Some(TimeInterval {
+                earliest_ns: recovered - 4,
+                latest_ns: recovered
+            })
+        );
+    }
+
+    /// Readers on real threads racing a publisher that steps the clock past its prior lease and
+    /// then back into that lease never accept a stepped publication as synchronized, nor a bound
+    /// behind true time (REV-P14-6-F1-SCHEMA-R2 P1). The clock has judged the first publication
+    /// before any step: a reader with no prior lease has nothing to measure a step against.
+    #[test]
+    fn concurrent_readers_never_accept_a_stepped_publication() {
+        let start = 1u64 << 34;
+        let cell = Arc::new(ShmClockCell::new_local(
+            start - 4,
+            start,
+            start + LEASE,
+            ShmClockStatus::Synchronized,
+        ));
+        let clock = ShmBoundedClock::from_cell(Arc::clone(&cell));
+        assert!(clock.now_bounds_checked().is_some());
+        let truth = AtomicU64::new(start - 4);
+        let reads = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        let readers = 4u64;
+        let (accepted, refused) = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..readers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (mut accepted, mut refused) = (0u64, 0u64);
+                        while !done.load(Ordering::Acquire) {
+                            let at_start = truth.load(Ordering::SeqCst);
+                            match clock.now_bounds_checked() {
+                                Some(bounds) => {
+                                    assert_ne!(
+                                        bounds.earliest_ns % 4,
+                                        STEPPED,
+                                        "a stepped publication was accepted: {bounds:?}"
+                                    );
+                                    assert!(
+                                        bounds.latest_ns >= at_start,
+                                        "latest {} accepted at true time {at_start}",
+                                        bounds.latest_ns
+                                    );
+                                    accepted += 1;
+                                }
+                                None => refused += 1,
+                            }
+                            reads.fetch_add(1, Ordering::AcqRel);
+                        }
+                        (accepted, refused)
+                    })
+                })
+                .collect();
+            let wait_for_reads = || {
+                let seen = reads.load(Ordering::Acquire);
+                while reads.load(Ordering::Acquire) < seen + readers
+                    && !handles.iter().any(|h| h.is_finished())
+                {
+                    std::hint::spin_loop();
+                }
+            };
+            let mut lease = start + LEASE;
+            for _ in 0..20_000u64 {
+                let stepped = lease + TICK;
+                lease = stepped + LEASE;
+                cell.publish(
+                    stepped - 4 + STEPPED,
+                    stepped,
+                    lease,
+                    ShmClockStatus::Synchronized,
+                )
+                .unwrap();
+                truth.store(stepped - 4 + STEPPED, Ordering::SeqCst);
+                wait_for_reads();
+                let recovered = stepped + TICK;
+                lease = recovered + LEASE;
+                cell.publish(
+                    recovered - 4,
+                    recovered,
+                    lease,
+                    ShmClockStatus::Synchronized,
+                )
+                .unwrap();
+                truth.store(recovered - 4, Ordering::SeqCst);
+                wait_for_reads();
+            }
+            done.store(true, Ordering::Release);
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .fold((0, 0), |(a, r), (x, y)| (a + x, r + y))
+        });
+        assert!(
+            accepted > 0 && refused > 0,
+            "{accepted} accepted, {refused} refused"
+        );
     }
 }

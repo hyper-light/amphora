@@ -8,10 +8,12 @@
 //!   ([`SchemaLease::assert_valid`]), at statement begin and again at commit. Since
 //!   `t <= latest`, a node uses a lease only while `t < lease_expiry_hlc`.
 //! - Leases on version `v` are granted only while `v` is current, so the largest expiry ever
-//!   granted on `v` is fixed the moment `v + 1` commits; the store freezes it into the next
-//!   descriptor as `prior_lease_horizon_hlc`.
+//!   granted on `v` is fixed the moment `v + 1` commits; the store raises the next descriptor's
+//!   `prior_lease_horizon_hlc` to it and never lowers it, so it bounds every earlier version's
+//!   leases (under skewed clocks, `v`'s can outlast all of `v + 1`'s).
 //! - The coordinator commits `v + 2` only once its own `earliest > prior_lease_horizon_hlc` of
-//!   `v + 1` (the horizon of `v`). Since `earliest <= t`, by then `t` is past every lease on `v`.
+//!   `v + 1` (at least the horizon of `v`). Since `earliest <= t`, by then `t` is past every lease
+//!   on `v`.
 //!
 //! So when `v + 2` commits no node can still use `v`: the versions in use are always one current
 //! version and the one before it, adjacent states of one element. The argument uses only each
@@ -21,6 +23,7 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
+use super::backfill::StorageFence;
 use crate::replication::bounded_clock::{
     BoundedClock, LocalHlcClock, ShmBoundedClock, SimulatedBoundedClock, TimeInterval,
 };
@@ -135,6 +138,28 @@ pub enum SchemaRefusal {
     /// write is fenced off.
     #[error("schema job {job_id} is fenced off by job {current}")]
     JobFenced { job_id: u64, current: u64 },
+    /// A write to the element's storage carried a fence below one the storage already took: a
+    /// delayed write of an earlier job, or of an earlier phase of the same job.
+    #[error("storage write at {fence:?} is fenced off by {current:?}")]
+    StorageFenced {
+        fence: StorageFence,
+        current: StorageFence,
+    },
+    /// A backfill cursor exists only while the element is `WriteOnly`.
+    #[error("element {element_id} of table {table_id} is {state:?}, not WriteOnly")]
+    NotWriteOnly {
+        table_id: u64,
+        element_id: u64,
+        state: SchemaElementState,
+    },
+    /// A drop named the element as another kind than the table lists it as.
+    #[error("element {element_id} of table {table_id} is a {listed:?}, not a {requested:?}")]
+    ElementKindMismatch {
+        table_id: u64,
+        element_id: u64,
+        listed: SchemaElementKind,
+        requested: SchemaElementKind,
+    },
     /// A row breaks the unique index or check constraint being added.
     #[error("row {primary_key} breaks element {element_id} of table {table_id}")]
     ConstraintViolation {
@@ -213,7 +238,7 @@ impl LeaseClock for LocalHlcClock {
     }
 }
 
-/// Marks a free slot; [`SchemaLeaseCache::install`] refuses it as a table id.
+/// Marks a free slot, so it names no table: every lookup of it is refused.
 const FREE_SLOT: u64 = u64::MAX;
 
 /// Reads of a slot before refusing with [`SchemaRefusal::LeaseContended`] rather than waiting on
@@ -267,8 +292,12 @@ impl SchemaLeaseCache {
         }
     }
 
-    /// The table's slot, claiming a free one when `claim`.
+    /// The table's slot, claiming a free one when `claim`. `FREE_SLOT` is refused: it would
+    /// match a free slot a concurrent install may be claiming for another table.
     fn slot(&self, table_id: u64, claim: bool) -> Result<Option<&LeaseSlot>, SchemaRefusal> {
+        if table_id == FREE_SLOT {
+            return Err(SchemaRefusal::ReservedTableId { table_id });
+        }
         let len = self.slots.len();
         let len_u64 = u64::try_from(len).map_err(|_| SchemaRefusal::Overflow)?;
         let home = table_id
@@ -352,11 +381,6 @@ impl SchemaLeaseCache {
 
     /// Installs a granted lease unless a newer one is held.
     pub fn install(&self, lease: SchemaLease) -> Result<LeaseInstall, SchemaRefusal> {
-        if lease.table_id == FREE_SLOT {
-            return Err(SchemaRefusal::ReservedTableId {
-                table_id: lease.table_id,
-            });
-        }
         let Some(slot) = self.slot(lease.table_id, true)? else {
             return Err(SchemaRefusal::LeaseTableFull {
                 capacity: self.slots.len(),
@@ -507,6 +531,39 @@ mod tests {
                 table_id: FREE_SLOT
             })
         );
+    }
+
+    /// The free-slot marker names no table: looking it up or checking it is refused as reserved,
+    /// also while installs claim the very slots its probe walks (REV-P14-6-F1-SCHEMA-R2 P2).
+    #[test]
+    fn the_free_slot_marker_is_refused_as_a_table_while_slots_are_claimed() {
+        let clock = LocalHlcClock::new(1);
+        let reserved = Err(SchemaRefusal::ReservedTableId {
+            table_id: FREE_SLOT,
+        });
+        let caches: Vec<SchemaLeaseCache> = (0..20_000).map(|_| cache(1)).collect();
+        assert_eq!(caches[0].lease(FREE_SLOT), reserved);
+        assert_eq!(caches[0].check(FREE_SLOT, &clock), reserved);
+        let lease = SchemaLease {
+            table_id: 0,
+            version: 1,
+            lease_expiry_hlc: u64::MAX - 1,
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for leases in &caches {
+                    assert_eq!(leases.install(lease), Ok(LeaseInstall::Installed));
+                }
+            });
+            for leases in &caches {
+                assert_eq!(leases.lease(FREE_SLOT), reserved);
+                assert_eq!(leases.check(FREE_SLOT, &clock), reserved);
+            }
+        });
+        for leases in &caches {
+            assert_eq!(leases.lease(0), Ok(lease));
+            assert_eq!(leases.lease(FREE_SLOT), reserved);
+        }
     }
 
     /// Readers racing a renewer on real threads never see a torn lease: every read is a pair

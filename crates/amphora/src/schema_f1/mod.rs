@@ -15,7 +15,7 @@ pub mod lease;
 
 pub use backfill::{
     BackfillCursor, BackfillPaceBudget, BackfillResume, BackfillTarget, BatchResult,
-    ForegroundPressure, InstallOutcome, ScanEnd, SnapshotRow,
+    ForegroundPressure, InstallOutcome, ScanEnd, SnapshotRow, StorageFence, StoragePhase,
 };
 pub use coordinator::{
     BackfillContext, CatalogRow, ElementOp, ElementSchema, InMemoryMeta2SchemaStore, JobGoal,

@@ -74,18 +74,44 @@ pub enum InstallOutcome {
     Violates,
 }
 
-/// The table and the element's storage, as backfill needs them.
-///
-/// Every call that writes the element's storage carries the calling job's `job_id`, a fencing
-/// token (job ids only grow): the storage refuses with [`SchemaRefusal::JobFenced`] a call whose
-/// `job_id` is below the largest it has seen, so a coordinator delayed inside an ended job can
-/// never install into, or purge, the entries the element's next job maintains.
+/// The phases of one job's writes to an element's storage, in the order the job makes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoragePhase {
+    /// The snapshot and its installs, from just before the element goes `WriteOnly`.
+    Backfill = 0,
+    /// Removing every entry of an element that ended `Absent`.
+    Purge = 1,
+    /// The element went public: the job writes nothing more.
+    Closed = 2,
+}
+
+/// The fencing token every write to an element's storage carries, ordered by job and then by
+/// phase (job ids only grow). The storage refuses with [`SchemaRefusal::StorageFenced`] a write
+/// whose fence is below the largest it has taken, and takes the larger one otherwise: a delayed
+/// write of an ended job, or of a phase its own job has moved past, never lands, and a retry at
+/// the same fence does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StorageFence {
+    pub job_id: u64,
+    pub phase: StoragePhase,
+}
+
+/// The table and the element's storage, as backfill needs them. Every write carries a
+/// [`StorageFence`].
 pub trait BackfillTarget {
+    /// Takes `fence` and writes nothing else: once an element is maintained under a job, no
+    /// earlier job's delayed write may touch its entries.
+    fn fence(&mut self, fence: StorageFence) -> Result<(), SchemaRefusal>;
+
     /// Closes the table's timestamps at `at_least_hlc` or later and returns the snapshot `S`:
     /// every commit after this call is stamped above `S`, and every commit stamped at or below
     /// `S` is visible to [`BackfillTarget::scan_visible`] at `S` (in a cluster, the storage's
-    /// safe time has reached `S`). Raises the storage's fence to `job_id`.
-    fn close_snapshot(&mut self, at_least_hlc: u64, job_id: u64) -> Result<u64, SchemaRefusal>;
+    /// safe time has reached `S`).
+    fn close_snapshot(
+        &mut self,
+        at_least_hlc: u64,
+        fence: StorageFence,
+    ) -> Result<u64, SchemaRefusal>;
 
     /// Appends to `out` at most `limit` rows visible at `snapshot_hlc` after `resume`, in
     /// primary-key order, and says whether rows remain past them.
@@ -103,11 +129,11 @@ pub trait BackfillTarget {
         &mut self,
         row: SnapshotRow,
         guard_hlc: u64,
-        job_id: u64,
+        fence: StorageFence,
     ) -> Result<InstallOutcome, SchemaRefusal>;
 
     /// Removes every entry the element holds and returns how many there were.
-    fn purge(&mut self, job_id: u64) -> Result<u64, SchemaRefusal>;
+    fn purge(&mut self, fence: StorageFence) -> Result<u64, SchemaRefusal>;
 }
 
 /// The foreground's load as the shell measures it before a batch.
@@ -196,10 +222,14 @@ pub fn run_batch<T: BackfillTarget + ?Sized>(
     }
     scratch.clear();
     let end = target.scan_visible(cursor.resume, cursor.snapshot_hlc, rows, scratch)?;
+    let fence = StorageFence {
+        job_id,
+        phase: StoragePhase::Backfill,
+    };
     let (mut installed, mut already_present, mut skipped_newer) = (0u64, 0u64, 0u64);
     let mut last = None;
     for row in scratch.iter() {
-        let counter = match target.install_unless_newer(*row, cursor.snapshot_hlc, job_id)? {
+        let counter = match target.install_unless_newer(*row, cursor.snapshot_hlc, fence)? {
             InstallOutcome::Installed => &mut installed,
             InstallOutcome::AlreadyPresent => &mut already_present,
             InstallOutcome::SkippedNewer => &mut skipped_newer,
@@ -266,7 +296,15 @@ mod tests {
     struct Rewinding;
 
     impl BackfillTarget for Rewinding {
-        fn close_snapshot(&mut self, at_least_hlc: u64, _: u64) -> Result<u64, SchemaRefusal> {
+        fn fence(&mut self, _: StorageFence) -> Result<(), SchemaRefusal> {
+            Ok(())
+        }
+
+        fn close_snapshot(
+            &mut self,
+            at_least_hlc: u64,
+            _: StorageFence,
+        ) -> Result<u64, SchemaRefusal> {
             Ok(at_least_hlc)
         }
 
@@ -289,12 +327,12 @@ mod tests {
             &mut self,
             _: SnapshotRow,
             _: u64,
-            _: u64,
+            _: StorageFence,
         ) -> Result<InstallOutcome, SchemaRefusal> {
             Ok(InstallOutcome::AlreadyPresent)
         }
 
-        fn purge(&mut self, _: u64) -> Result<u64, SchemaRefusal> {
+        fn purge(&mut self, _: StorageFence) -> Result<u64, SchemaRefusal> {
             Ok(0)
         }
     }
