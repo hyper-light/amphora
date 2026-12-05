@@ -2833,11 +2833,6 @@ const SLOT_PARKED: u8 = 3;
 /// `overflow`).
 const COMBINER_SLOTS: usize = u64::BITS as usize;
 
-/// Bounded user-space spin iterations on the thread's own private L1 cache line (`slot.state`)
-/// before falling back to `Condvar` park (`COMBINER_SLOTS * u32::BITS` = 2048 iterations,
-/// covering one full 64-slot publish micro-batch without stalling oversubscribed threads).
-const COMBINER_SPIN_LIMIT: usize = COMBINER_SLOTS * (u32::BITS as usize);
-
 #[inline]
 fn pack_lane_turn(lane: LaneId, turn: usize) -> u64 {
     let lane_u64 = u64::try_from(lane.index()).unwrap_or(0);
@@ -2882,7 +2877,9 @@ impl CommitWaiter {
 
     fn wait(&self, versioned: &Versioned) -> WaiterOutcome {
         loop {
-            for _ in 0..COMBINER_SPIN_LIMIT {
+            let deadline = versioned.combiner.spin_deadline();
+            let mut spin = 0usize;
+            loop {
                 if self.state.load(Ordering::Acquire) == SLOT_DONE {
                     if let Some(out) = self.outcome.lock().take() {
                         self.state.store(SLOT_IDLE, Ordering::Release);
@@ -2904,7 +2901,11 @@ impl CommitWaiter {
                         }
                     }
                 }
+                if (spin & 63) == 63 && CommitCombiner::spin_expired(deadline) {
+                    break;
+                }
                 std::hint::spin_loop();
+                spin = spin.wrapping_add(1);
             }
             let mut guard = self.outcome.lock();
             if let Some(out) = guard.take() {
@@ -3104,6 +3105,8 @@ struct CommitCombiner {
     cached_redo: OnceLock<Arc<Redo>>,
     overflow_nonempty: AtomicBool,
     overflow: parking_lot::Mutex<Vec<FastPublishReq>>,
+    /// Wall time of the newest combine pass, in nanoseconds.
+    pass_nanos: CachePadded<AtomicU64>,
 }
 
 impl Default for CommitCombiner {
@@ -3120,11 +3123,25 @@ impl Default for CommitCombiner {
             cached_redo: OnceLock::new(),
             overflow_nonempty: AtomicBool::new(false),
             overflow: parking_lot::Mutex::new(Vec::new()),
+            pass_nanos: CachePadded(AtomicU64::new(0)),
         }
     }
 }
 
 impl CommitCombiner {
+    /// When a committer submitting now stops spinning on its own slot's cache line and parks: a
+    /// slot submitted just after a pass took the pending word waits out that pass and then the one
+    /// that takes it, so it spins for two passes as long as the newest one measured (`None`: park
+    /// at once).
+    fn spin_deadline(&self) -> Option<Instant> {
+        let pass = std::time::Duration::from_nanos(self.pass_nanos.load(Ordering::Relaxed));
+        Instant::now().checked_add(pass.checked_mul(2)?)
+    }
+
+    fn spin_expired(deadline: Option<Instant>) -> bool {
+        deadline.is_none_or(|at| Instant::now() >= at)
+    }
+
     #[inline]
     fn try_claim_slot(&self) -> Option<usize> {
         static NEXT_COMBINER_SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -9949,7 +9966,12 @@ impl Versioned {
             combiner: &self.combiner,
             held: true,
         };
-        let mut passes = 0u32;
+        // One drain sweeps the pending-slot word once: it hands the combiner role off when a slot it
+        // already served this drain submits again (every committer then waiting has been served)
+        // or it has served a full word of requests, unless a committer is parked on it.
+        let mut served_slots = 0u64;
+        let mut served = 0usize;
+        let mut swept = false;
         loop {
             let mut mask = self.combiner.pending_mask.swap(0, Ordering::SeqCst);
             let mut overflow_jobs: Vec<FastPublishReq> =
@@ -9968,7 +9990,7 @@ impl Versioned {
                 // Dekker fence: `combiner_active = false` (SeqCst) happened-before reading
                 // `pending_mask` / `overflow_nonempty` (SeqCst).
                 if self.combiner.has_pending_work()
-                    && (passes < 8 || self.combiner.parked_count.load(Ordering::SeqCst) > 0)
+                    && (!swept || self.combiner.parked_count.load(Ordering::SeqCst) > 0)
                     && self
                         .combiner
                         .combiner_active
@@ -9980,6 +10002,12 @@ impl Versioned {
                 }
                 return;
             }
+            swept = swept || mask & served_slots != 0;
+            served_slots |= mask;
+            served = served
+                .saturating_add(usize::try_from(mask.count_ones()).unwrap_or(COMBINER_SLOTS))
+                .saturating_add(overflow_jobs.len());
+            swept = swept || served >= COMBINER_SLOTS;
 
             let mut slot_indices = [0u8; COMBINER_SLOTS];
             let mut slot_count = 0usize;
@@ -10006,9 +10034,13 @@ impl Versioned {
             };
             let cached_redo = self.combiner.cached_redo.get();
 
+            // Timed from when the pass holds the publish locks, so a wait for them (a checkpoint's)
+            // never stretches how long committers spin.
+            let pass_start;
             let batch_freed = {
                 let (_pub_guard, last) = self.clock.lock_publish_exclusive();
                 let mut recent = self.recent.write();
+                pass_start = Instant::now();
                 let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
                     self.clock.parallel_max_ts()
                 } else {
@@ -10125,9 +10157,12 @@ impl Versioned {
                     waiter.deliver(WaiterOutcome { result: res });
                 }
             }
-            passes = passes.saturating_add(1);
+            self.combiner.pass_nanos.store(
+                u64::try_from(pass_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
             let done_combining = !parked_slots.is_empty()
-                || (passes >= 8 && self.combiner.parked_count.load(Ordering::Acquire) == 0);
+                || (swept && self.combiner.parked_count.load(Ordering::Acquire) == 0);
             if done_combining {
                 active_guard.release();
                 for idx in parked_slots {
@@ -10170,24 +10205,31 @@ impl Versioned {
             }
         };
         loop {
-            for spin in 0..COMBINER_SPIN_LIMIT {
+            let deadline = self.combiner.spin_deadline();
+            let mut spin = 0usize;
+            loop {
                 if slot.state.load(Ordering::Acquire) == SLOT_DONE {
                     return read_done(slot);
                 }
-                if (spin & 63) == 63
-                    && !self.combiner.combiner_active.load(Ordering::Acquire)
-                    && self
-                        .combiner
-                        .combiner_active
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
-                    self.drain_combiner_slots();
-                    if slot.state.load(Ordering::Acquire) == SLOT_DONE {
-                        return read_done(slot);
+                if (spin & 63) == 63 {
+                    if !self.combiner.combiner_active.load(Ordering::Acquire)
+                        && self
+                            .combiner
+                            .combiner_active
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        self.drain_combiner_slots();
+                        if slot.state.load(Ordering::Acquire) == SLOT_DONE {
+                            return read_done(slot);
+                        }
+                    }
+                    if CommitCombiner::spin_expired(deadline) {
+                        break;
                     }
                 }
                 std::hint::spin_loop();
+                spin = spin.wrapping_add(1);
             }
 
             let mut guard = slot.park_lock.lock();
