@@ -1694,3 +1694,53 @@ fn w3_seams_retire_completed_advancing_protects_active_guards_and_dekker_pin_pre
     assert_eq!(aba_table.active_slabs(), 0);
     assert_eq!(aba_table.retired_slabs(), 0);
 }
+
+/// AC-T1.3.6 (rev6-v2 Blocker 3): as many threads as a `WorkerTable` has slots, each holding at
+/// most one lease at a time, churn `acquire` leases, then `pin_txn_snapshot` leases. At every
+/// instant at least one slot is free to the thread asking, so expect zero `Busy`; with every slot
+/// held by another lease, expect `Busy`.
+#[test]
+fn rev6_exact_capacity_churn_never_refuses_a_free_slot() {
+    const CAP: usize = 4;
+    const ITERS: usize = 200_000;
+    let workers = WorkerTable::new(CAP).unwrap();
+    let visible = AtomicU64::new(1);
+    for pin_txn in [false, true] {
+        let busy = AtomicUsize::new(0);
+        let start = Barrier::new(CAP);
+        thread::scope(|scope| {
+            for _ in 0..CAP {
+                let (workers, visible, busy, start) = (&workers, &visible, &busy, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..ITERS {
+                        let got = if pin_txn {
+                            workers
+                                .pin_txn_snapshot(visible)
+                                .map(|(slot, _)| workers.release_txn_slot(slot))
+                        } else {
+                            workers.acquire().map(drop)
+                        };
+                        match got {
+                            Ok(()) => {}
+                            Err(LimboError::Busy) => {
+                                busy.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => panic!("unexpected error: {e:?}"),
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            busy.load(Ordering::Relaxed),
+            0,
+            "a free slot was refused (pin_txn={pin_txn})"
+        );
+    }
+
+    let held: Vec<_> = (0..CAP).map(|_| workers.acquire().unwrap()).collect();
+    assert!(matches!(workers.acquire(), Err(LimboError::Busy)));
+    drop(held);
+    assert!(workers.acquire().is_ok());
+}

@@ -615,7 +615,21 @@ impl WorkerTable {
         self.acquire_slot_index_hinted(None)
     }
 
+    /// Claims a free slot, probing `hint` first and otherwise scanning from this thread's own
+    /// starting offset (`no-shared-writes`: the shared `acquire_hint` is written once per thread,
+    /// to seed that offset).
+    ///
+    /// Refuses with [`LimboError::Busy`] on the linearizable proof that every slot was held at
+    /// one instant (two consecutive full scans, no claim contention, unchanged release
+    /// generations). A scan that instead saw slots turning over retries: `max_cap` spinning
+    /// passes, then `max_cap` passes yielding the CPU so the holders it raced finish; a table
+    /// still turning over after a full rotation of every slot's holder is oversubscribed by
+    /// acquirers and refuses with `Busy` (the bound `CLAUDE.md §2` requires).
     fn acquire_slot_index_hinted(&self, hint: Option<usize>) -> Result<usize> {
+        thread_local! {
+            static LOCAL_SCAN_START: std::cell::Cell<usize> =
+                const { std::cell::Cell::new(usize::MAX) };
+        }
         if let Some(idx) = hint {
             if let Some(slot) = self.slot(idx) {
                 if slot.try_acquire_fast() {
@@ -623,17 +637,17 @@ impl WorkerTable {
                 }
             }
         }
+        let mut scan_start = LOCAL_SCAN_START.with(std::cell::Cell::get);
+        if scan_start == usize::MAX {
+            scan_start = self.acquire_hint.0.fetch_add(1, Ordering::Relaxed);
+        }
         let mut prev_gen_sum: Option<u64> = None;
-        let mut rescan_passes = 0usize;
-        let max_rescans = self.max_cap.max(1);
+        let mut turnover_passes = 0usize;
+        let spin_passes = self.max_cap.max(1);
+        let turnover_budget = spin_passes.saturating_mul(2);
         loop {
             let cap = self.allocated_cap.load(Ordering::Acquire);
-            let start = self
-                .acquire_hint
-                .0
-                .fetch_add(1, Ordering::Relaxed)
-                .checked_rem(cap)
-                .unwrap_or(0);
+            let start = scan_start.checked_rem(cap).unwrap_or(0);
             let mut gen_sum = 0u64;
             let mut saw_transition = false;
             for offset in 0..cap {
@@ -647,7 +661,10 @@ impl WorkerTable {
                     continue;
                 };
                 match slot.try_acquire_scan() {
-                    SlotAcquire::Acquired => return Ok(idx),
+                    SlotAcquire::Acquired => {
+                        LOCAL_SCAN_START.with(|c| c.set(idx));
+                        return Ok(idx);
+                    }
                     SlotAcquire::Busy(gen) => {
                         gen_sum = gen_sum.wrapping_add(gen);
                     }
@@ -663,15 +680,25 @@ impl WorkerTable {
                 if !saw_transition && prev_gen_sum == Some(gen_sum) {
                     return Err(LimboError::Busy);
                 }
-                if rescan_passes >= max_rescans {
-                    return Err(LimboError::Busy);
-                }
+                let turned_over = saw_transition || prev_gen_sum.is_some();
                 prev_gen_sum = if saw_transition { None } else { Some(gen_sum) };
-                rescan_passes = rescan_passes.saturating_add(1);
+                scan_start = scan_start.wrapping_add(1);
+                if turned_over {
+                    turnover_passes = turnover_passes.saturating_add(1);
+                    if turnover_passes > turnover_budget {
+                        return Err(LimboError::Busy);
+                    }
+                }
                 #[cfg(shuttle)]
                 shuttle::thread::yield_now();
                 #[cfg(not(shuttle))]
-                std::hint::spin_loop();
+                {
+                    if turnover_passes > spin_passes {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
                 continue;
             }
             let Some((next_bucket, _)) = self.locate_slot(cap) else {
@@ -679,7 +706,7 @@ impl WorkerTable {
             };
             let _ = self.ensure_bucket(next_bucket)?;
             prev_gen_sum = None;
-            rescan_passes = 0;
+            turnover_passes = 0;
         }
     }
 
@@ -2174,7 +2201,13 @@ impl TxnStatusTable {
 
         let mut poisoned_retry = false;
         loop {
-            let cur = slab.slab_id.load(Ordering::Acquire);
+            // After poisoning, this load is the second half of the Dekker handshake with a
+            // claimer's `SeqCst` CAS then `min_claimable_slab` load, so it must be `SeqCst` too.
+            let cur = slab.slab_id.load(if poisoned_retry {
+                Ordering::SeqCst
+            } else {
+                Ordering::Acquire
+            });
             if cur == SLAB_CLAIMING {
                 #[cfg(shuttle)]
                 shuttle::thread::yield_now();

@@ -434,8 +434,8 @@ pub struct Clock {
     next_tx: CachePadded<AtomicU64>,
     /// Lock-free direct-indexed transaction status ring (`epoch_slots::TxnStatusTable`).
     statuses: Arc<TxnStatusTable>,
-    /// Cold overflow status map touched only when open transactions pin all `STATUS_MAX_SLABS`
-    /// ring slabs simultaneously.
+    /// Cold overflow status map touched only when open transactions pin all
+    /// [`status_max_slabs`] ring slabs simultaneously.
     overflow: OnceLock<Arc<OverflowStates>>,
     /// Lock-free 128B cache-line-isolated worker table pinning long-lived snapshots & transactions.
     snap_workers: Arc<WorkerTable>,
@@ -2205,7 +2205,7 @@ pub struct Txn {
     tx_end: u64,
     finalized: bool,
     slot_released: bool,
-    /// `Some` only for the cold overflow path when all `STATUS_MAX_SLABS` slabs are pinned;
+    /// `Some` only for the cold overflow path when all [`status_max_slabs`] slabs are pinned;
     /// `None` in steady state (zero `Arc` cloning or dropping).
     overflow: Option<Arc<OverflowStates>>,
     changed: Vec<(u64, Vec<u8>)>,
@@ -4320,7 +4320,14 @@ impl Drop for Txn {
         if !self.finalized {
             let raw = self.id ^ TX;
             if let Some(overflow) = self.overflow.take() {
-                overflow.abort_and_retire(raw);
+                // A row this transaction wrote still names `raw` until collection stamps it, so
+                // the id stays resolvable (as `Writer::Aborted`) rather than retired, as
+                // `Versioned::commit` keeps it when stamping is cut short.
+                if self.changed.is_empty() {
+                    overflow.abort_and_retire(raw);
+                } else {
+                    overflow.set_status(raw, STATUS_ABORTED);
+                }
             } else if let Some(ref statuses) = self.statuses {
                 let _ = statuses.abort(raw);
             }
@@ -16334,6 +16341,60 @@ mod tests {
             101,
             "sole-user abort after dropped Txn must rewind back to pre-txn baseline"
         );
+    }
+
+    /// AC-T1.3.6 (rev6-v2 Blocker 1): an overflow transaction that wrote a row and is dropped
+    /// unfinished leaves that row's head naming its id. Expect the id to keep resolving as
+    /// aborted after reclaim, and the key to keep reading its committed value, rather than
+    /// failing with an id the clock no longer knows.
+    #[test]
+    fn a_dropped_overflow_writer_leaves_its_rows_readable() {
+        let v = Versioned::new(512, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Snapshot);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        {
+            let mut init = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut init, b"k", b"v0")
+                .unwrap();
+            v.commit(init, &mut d).unwrap();
+        }
+        let max_slabs = status_max_slabs();
+        let mut pins = Vec::with_capacity(max_slabs);
+        for _ in 0..max_slabs {
+            pins.push(v.clock.begin().unwrap());
+            let rest = v
+                .clock
+                .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+                .unwrap();
+            drop(rest);
+        }
+
+        let mut ov = v.clock.begin().unwrap();
+        assert!(ov.overflow.is_some());
+        let ov_id = ov.id;
+        t.put(&v.pool, &mut d, &v.clock, &mut ov, b"k", b"dropped")
+            .unwrap();
+        drop(ov);
+        v.clock.try_reclaim_status_slabs();
+        assert_eq!(v.clock.resolve(ov_id).unwrap(), Writer::Aborted);
+
+        let snap = v.clock.snapshot().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap, b"k").unwrap(),
+            Some(b"v0".to_vec())
+        );
+        v.clock.close(snap.start);
+        drop(pins);
+        v.clock.try_reclaim_status_slabs();
+
+        let snap = v.clock.snapshot().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap, b"k").unwrap(),
+            Some(b"v0".to_vec())
+        );
+        v.clock.close(snap.start);
     }
 
     /// AC-T1.3.6 (v2-ring-pool-gate Blocker 1): force transactions into `OverflowStates` by
