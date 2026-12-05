@@ -529,6 +529,8 @@ struct Server {
     asked: Vec<(PeerId, Kind, Class)>,
     answered: u64,
     connected: bool,
+    /// Body bytes read, over every request
+    read: u64,
 }
 
 impl Server {
@@ -565,7 +567,10 @@ impl Server {
                 node.release(into);
                 match got {
                     Ok(0) => break,
-                    Ok(got) => serving.read += got as u64,
+                    Ok(got) => {
+                        serving.read += got as u64;
+                        self.read += got as u64;
+                    }
                     Err(_) => {
                         serving.replied = true;
                         break;
@@ -934,14 +939,26 @@ fn p99(mut rtts: Vec<Duration>) -> Duration {
     rtts[at]
 }
 
+/// The shaped link S14.5.1 floods: 1 Gbps
+const FLOODED_LINK_BITS_PER_SECOND: u64 = 1_000_000_000;
+
 /// Vote round trips, in virtual time, on a 1 Gbps link with a 1 MiB drop-tail queue and 1 ms each
-/// way, while `flows` snapshot exchanges of `body` bytes each run from the same node.
-fn votes(seed: u64, flows: u64, body: u64, count: usize) -> Vec<Duration> {
+/// way, while `flows` snapshot exchanges of `body` bytes each run from the same node; and the
+/// bodies' goodput while the votes ran, in bits a second: the body bytes node 2 read from the first
+/// vote asked to the last answered, over that time.
+fn votes(seed: u64, flows: u64, body: u64, count: usize) -> (Vec<Duration>, f64) {
     let two = Two::new();
     let now = start();
     let a = two.node(1, Role::Member, Role::Member, now, seed);
     let b = two.node(2, Role::Member, Role::Member, now, seed);
-    let mut net = Net::shaped(now, a, b, 1_000_000_000, 1 << 20, Duration::from_millis(1));
+    let mut net = Net::shaped(
+        now,
+        a,
+        b,
+        FLOODED_LINK_BITS_PER_SECOND,
+        1 << 20,
+        Duration::from_millis(1),
+    );
     let (mut asker, mut server) = (Asker::default(), Server::default());
     connect(&mut net, &mut asker, &mut server);
     for _ in 0..flows {
@@ -962,6 +979,7 @@ fn votes(seed: u64, flows: u64, body: u64, count: usize) -> Vec<Duration> {
         asker.written() >= total / 4
     });
     let mut rtts = Vec::with_capacity(count);
+    let (first_asked, read_before) = (net.now, server.read);
     for _ in 0..count {
         let started = net.now;
         let vote = asker
@@ -988,28 +1006,43 @@ fn votes(seed: u64, flows: u64, body: u64, count: usize) -> Vec<Duration> {
             "the flood still ran as the last vote was asked"
         );
     }
-    rtts
+    let read = (server.read - read_before) as f64;
+    (
+        rtts,
+        read * 8.0 / net.now.duration_since(first_asked).as_secs_f64(),
+    )
 }
 
 /// S14.5.1, do: from five seeds, 16 snapshot flows of 8 MiB flood a shaped 1 Gbps link while
 /// node 1 asks 100 votes. Expect: every vote is answered, none refused (no election a lost vote
 /// would start, no suspicion a late one would), and the votes' p99 round trip stays within 1.20×
-/// of the idle link's, on every seed.
+/// of the idle link's, on every seed; and the flood's goodput while the votes ran is at least 80%
+/// of the link's rate, so the votes' tail isn't bought by starving the bulk.
 #[test]
 fn s14_5_1_votes_keep_their_idle_tail_under_a_bulk_flood() {
-    let ratios: Vec<(u64, Duration, Duration, f64)> = (0..5)
+    let runs: Vec<(u64, Duration, Duration, f64, f64)> = (0..5)
         .map(|seed| {
-            let idle = p99(votes(seed, 0, 8 << 20, 100));
-            let flood = p99(votes(seed, 16, 8 << 20, 100));
+            let idle = p99(votes(seed, 0, 8 << 20, 100).0);
+            let (flood, goodput) = votes(seed, 16, 8 << 20, 100);
+            let flood = p99(flood);
             let ratio = flood.as_secs_f64() / idle.as_secs_f64();
-            println!("S14.5.1 seed {seed}: idle p99 {idle:?} flood p99 {flood:?} ratio {ratio:.3}");
-            (seed, idle, flood, ratio)
+            println!(
+                "S14.5.1 seed {seed}: idle p99 {idle:?} flood p99 {flood:?} ratio {ratio:.3} \
+                 goodput {:.1} Mbit/s",
+                goodput / 1e6
+            );
+            (seed, idle, flood, ratio, goodput)
         })
         .collect();
-    for (seed, idle, flood, ratio) in ratios {
+    let floor = FLOODED_LINK_BITS_PER_SECOND as f64 * 0.8;
+    for (seed, idle, flood, ratio, goodput) in runs {
         assert!(
             ratio <= 1.20,
             "seed {seed}: idle {idle:?} flood {flood:?} ratio {ratio:.3}"
+        );
+        assert!(
+            goodput >= floor,
+            "seed {seed}: goodput {goodput:.0} bit/s under {floor:.0}"
         );
     }
 }
