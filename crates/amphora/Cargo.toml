@@ -32,6 +32,20 @@ required-features = ["server"]
 name = "sqlite_wire_bench_smoke"
 required-features = ["cli"]
 
+# The command line's tests run the `amphora` binary or its `reply`, both the cli feature's; the
+# native listener's tests reach `amphora::serve`, the server feature's.
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
+[[test]]
+name = "daemon_lifecycle"
+required-features = ["cli"]
+
+[[test]]
+name = "serve"
+required-features = ["server"]
+
 [dependencies]
 amphora-api = { path = "../api" }
 amphora-engine-parser.workspace = true
