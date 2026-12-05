@@ -24,11 +24,37 @@ struct Cached {
 
 /// How a request's transaction ended when it didn't commit.
 enum Failed {
-    /// Another transaction wrote what this one did first: nothing of it was written, and the same
-    /// request asked again runs on the newer state.
+    /// Another transaction wrote what this one did first, or committed under what it read: nothing
+    /// of it was written, and the same request asked again runs on the newer state.
     Conflict(LimboError),
-    /// Refused for what it is: nothing of it was written.
+    /// Refused for what it is: nothing of it was written, unless the refusal is
+    /// [`Refusal::UnknownOutcome`].
     Refused(Refusal),
+}
+
+impl Failed {
+    /// How the statement at `idx` (or the `COMMIT` after them) ended the transaction.
+    fn of(ran: Ran, idx: usize) -> Self {
+        match ran {
+            Ran::Engine(error) if conflicts(&error) => Self::Conflict(error),
+            ran => Self::Refused(ran.refusal(idx)),
+        }
+    }
+}
+
+/// Amphora's own transaction-control statements, compiled once per session. Never validated: no
+/// client sent them.
+struct Controls {
+    begin: Statement,
+    commit: Statement,
+    rollback: Statement,
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Begin,
+    Commit,
+    Rollback,
 }
 
 /// One `Q` connection's SQL session on a [`SqliteVersionedDb`]: its own engine connection, used
@@ -39,6 +65,8 @@ pub(crate) struct Session {
     conn: Arc<Connection>,
     storage: Arc<Storage>,
     budget: Arc<Budget>,
+    /// Boxed: three compiled statements would make a session, and what holds one, kilobytes wide.
+    controls: Box<Controls>,
     cache: HashMap<String, Cached>,
     clock: u64,
 }
@@ -49,10 +77,17 @@ impl Session {
         let storage = conn.versioned_storage().ok_or_else(|| {
             Refusal::Unavailable("SQLite database: connection is not on versioned storage".into())
         })?;
+        let compile = |sql: &str| conn.prepare(sql).map_err(|e| Ran::Engine(e).refusal(0));
+        let controls = Box::new(Controls {
+            begin: compile("BEGIN")?,
+            commit: compile("COMMIT")?,
+            rollback: compile("ROLLBACK")?,
+        });
         Ok(Self {
             conn,
             storage,
             budget,
+            controls,
             cache: HashMap::new(),
             clock: 0,
         })
@@ -94,25 +129,25 @@ impl Session {
         if let [only] = statements {
             return match self.one(only).await {
                 Ok(table) => Ok(vec![table]),
-                Err(Ran::Engine(error)) if conflicts(&error) => Err(Failed::Conflict(error)),
-                Err(ran) => Err(Failed::Refused(ran.refusal(0))),
+                Err(ran) => Err(Failed::of(ran, 0)),
             };
         }
-        self.control("BEGIN").await.map_err(Failed::Refused)?;
+        self.control(Control::Begin)
+            .await
+            .map_err(|ran| Failed::Refused(ran.refusal(0)))?;
         let ran = self.run_in_transaction(statements).await;
-        match ran {
-            Ok(tables) => match self.control("COMMIT").await {
-                Ok(()) => Ok(tables),
-                Err(refusal) => {
-                    self.roll_back().await;
-                    Err(Failed::Refused(refusal))
-                }
-            },
-            Err(failed) => {
-                self.roll_back().await;
-                Err(failed)
-            }
+        let committed = match ran {
+            Ok(tables) => self
+                .control(Control::Commit)
+                .await
+                .map(|()| tables)
+                .map_err(|ran| Failed::of(ran, statements.len())),
+            Err(failed) => Err(failed),
+        };
+        if committed.is_err() {
+            self.roll_back().await;
         }
+        committed
     }
 
     async fn run_in_transaction(
@@ -121,13 +156,11 @@ impl Session {
     ) -> Result<Vec<Table>, Failed> {
         let mut tables = Vec::with_capacity(statements.len());
         for (idx, statement) in statements.iter().enumerate() {
-            match self.one(statement).await {
-                Ok(table) => tables.push(table),
-                Err(Ran::Engine(error)) if conflicts(&error) => {
-                    return Err(Failed::Conflict(error));
-                }
-                Err(ran) => return Err(Failed::Refused(ran.refusal(idx))),
-            }
+            let table = self
+                .one(statement)
+                .await
+                .map_err(|ran| Failed::of(ran, idx))?;
+            tables.push(table);
         }
         Ok(tables)
     }
@@ -144,22 +177,27 @@ impl Session {
     async fn roll_back(&mut self) {
         if !self.conn.get_auto_commit() {
             // The transaction is refused already; a rollback that fails leaves nothing committed.
-            let _ = self.control("ROLLBACK").await;
+            let _ = self.control(Control::Rollback).await;
         }
     }
 
-    /// Steps a transaction-control statement of Amphora's own (never validated: no client sent it).
-    async fn control(&mut self, sql: &'static str) -> Result<(), Refusal> {
-        let mut statement = self
-            .conn
-            .prepare(sql)
-            .map_err(|e| Ran::Engine(e).refusal(0))?;
+    async fn control(&mut self, control: Control) -> Result<(), Ran> {
+        let Controls {
+            begin,
+            commit,
+            rollback,
+        } = &mut *self.controls;
+        let statement = match control {
+            Control::Begin => begin,
+            Control::Commit => commit,
+            Control::Rollback => rollback,
+        };
+        statement.reset().map_err(Ran::Engine)?;
         let mut sink = Rows::default();
-        let before = self.conn.last_versioned_commit_ts();
         let (conn, storage) = (&self.conn, &self.storage);
-        poll_fn(|cx| drive(conn, storage, &mut statement, before, &mut sink, cx))
-            .await
-            .map_err(|ran| ran.refusal(0))
+        let before = conn.last_versioned_commit_ts();
+        let ran = poll_fn(|cx| drive(conn, storage, statement, before, &mut sink, cx)).await;
+        settled(conn, before, ran)
     }
 
     async fn one(&mut self, request: &WireStatement) -> Result<Table, Ran> {
@@ -190,13 +228,7 @@ impl Session {
         let columns = (0..statement.num_columns())
             .map(|i| statement.get_column_name(i).into_owned())
             .collect();
-        if let Err(Ran::Engine(error)) = &ran
-            && conn.last_versioned_commit_ts() > before
-        {
-            tracing::error!(target: "amphora.sqlite_wire", event = "commit_not_durable", %error);
-            return Err(Ran::Refused(Refusal::UnknownOutcome));
-        }
-        ran?;
+        settled(conn, before, ran)?;
         Ok(Table {
             columns,
             rows: rows.rows,
@@ -285,16 +317,30 @@ impl Rows {
     }
 }
 
-/// Whether `error` says another transaction wrote first.
+/// Whether `error` says another transaction wrote first, or (`SerializationFailure`, the versioned
+/// storage's validation at `COMMIT`) committed under what this one read.
 fn conflicts(error: &LimboError) -> bool {
     matches!(
         error,
         LimboError::Busy
             | LimboError::BusySnapshot
             | LimboError::WriteWriteConflict
+            | LimboError::SerializationFailure
             | LimboError::RowTaken(_)
             | LimboError::Conflict(_)
     )
+}
+
+/// How a step that began at commit `before` ended: one that failed after taking its commit may
+/// have written it, so it is answered [`Refusal::UnknownOutcome`], never as refused.
+fn settled(conn: &Connection, before: u64, ran: Result<(), Ran>) -> Result<(), Ran> {
+    match ran {
+        Err(Ran::Engine(error)) if conn.last_versioned_commit_ts() > before => {
+            tracing::error!(target: "amphora.sqlite_wire", event = "commit_not_durable", %error);
+            Err(Ran::Refused(Refusal::UnknownOutcome))
+        }
+        ran => ran,
+    }
 }
 
 /// Steps `statement` to its end. Its commit's durability is the engine's to wait for: stepped with

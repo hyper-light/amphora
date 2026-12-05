@@ -218,6 +218,71 @@ fn a_kept_select_answers_with_the_schema_after_each_change() {
     );
 }
 
+/// AC-T1.8.R2, AC-NS.2.1: write skew over the wire. Two balances; 8 TCP clients on 4 shards each
+/// send 40 two-statement writes that read one balance and add 1 to the other, so two overlapping
+/// writes skew and the versioned engine's serializable validation refuses one of them at `COMMIT`.
+/// Expect every write acknowledged (a write refused at `COMMIT` for another's commit is run again
+/// on the newer state, as one refused at a statement is) and the balances to sum to exactly the
+/// writes sent.
+#[test]
+fn a_write_refused_at_commit_for_skew_is_run_again_until_it_commits() {
+    const CLIENTS: i64 = 8;
+    const WRITES: i64 = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![
+            st(
+                "CREATE TABLE balance (k INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+                vec![],
+            ),
+            st("INSERT INTO balance VALUES (1, 0), (2, 0)", vec![]),
+        ])
+        .unwrap();
+    let refusals: Vec<String> = std::thread::scope(|scope| {
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                let mut conn = tcp(&daemon);
+                scope.spawn(move || {
+                    let (read, add) = if client % 2 == 0 { (1, 2) } else { (2, 1) };
+                    (0..WRITES)
+                        .filter_map(|_| {
+                            conn.write(vec![
+                                st(
+                                    "SELECT v FROM balance WHERE k = ?1",
+                                    vec![Value::Integer(read)],
+                                ),
+                                st(
+                                    "UPDATE balance SET v = v + 1 WHERE k = ?1",
+                                    vec![Value::Integer(add)],
+                                ),
+                            ])
+                            .err()
+                            .map(|error| format!("{error:#}"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        clients
+            .into_iter()
+            .flat_map(|client| client.join().unwrap())
+            .collect()
+    });
+    assert!(
+        refusals.is_empty(),
+        "{} of {} writes refused, first: {:?}",
+        refusals.len(),
+        CLIENTS * WRITES,
+        refusals.first()
+    );
+    let sum = setup
+        .read(st("SELECT sum(v) FROM balance", vec![]))
+        .unwrap();
+    assert_eq!(sum.rows, vec![vec![Value::Integer(CLIENTS * WRITES)]]);
+}
+
 fn refused(result: anyhow::Result<impl std::fmt::Debug>) -> Refusal {
     let error = result.expect_err("the statement is refused");
     error
