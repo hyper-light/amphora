@@ -1155,11 +1155,13 @@ impl FrameSlab {
     pub(crate) fn release(&self, id: FrameId) {
         let shard_idx = usize::try_from(id.0).unwrap_or(0) & self.free_mask;
         if let Some(shard) = self.free_shards.get(shard_idx) {
+            // Counted under the list's lock and before its count is published, so no `try_pop_free`
+            // can take the frame (and decrement) before it is counted: `free_total` never reads 0
+            // while a shard holds a free frame.
             let mut list = shard.list.lock();
             list.push(id);
+            self.free_total.0.fetch_add(1, Ordering::AcqRel);
             shard.count.store(list.len(), Ordering::Release);
-            drop(list);
-            self.free_total.0.fetch_add(1, Ordering::Release);
         }
     }
 

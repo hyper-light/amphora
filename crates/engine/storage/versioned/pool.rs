@@ -325,6 +325,16 @@ impl EvictionShard {
     }
 }
 
+/// One shard ring's eviction decision ([`Pool::evict_from_shard`]).
+enum ShardEviction<'a> {
+    /// A clean frame claimed under its exclusive latch (`None` if the claim was lost).
+    Clean(Option<Latched<'a>>),
+    /// The shard-local index of a dirty frame that must go to the spill file before it is taken.
+    Dirty(u32),
+    /// Nothing resident, or every frame pinned.
+    None,
+}
+
 /// Largest power-of-two shard count `<= max_shards` keeping at least one hardware slab segment of
 /// frames per shard (`no-shared-writes`, `no-picked-constants`).
 fn eviction_shard_count(frames: usize, slab_align: usize, max_shards: usize) -> usize {
@@ -2401,55 +2411,93 @@ impl Pool {
         } else {
             thread_stripe_index(shard_count)
         };
+        // Each shard's ring names a dirty victim only when it holds no clean one, so every shard
+        // is asked for a clean frame before any dirty one goes to the spill file, as one ring
+        // over every frame would; the first dirty frame named is the one spilled.
+        let mut first_kick: Option<(usize, u32)> = None;
+        for off in 0..shard_count {
+            let shard_idx = start_shard.wrapping_add(off) & self.eviction_mask;
+            match self.evict_from_shard(shard_idx)? {
+                ShardEviction::Clean(picked) => return Ok(picked),
+                ShardEviction::Dirty(kicked) => {
+                    first_kick.get_or_insert((shard_idx, kicked));
+                }
+                ShardEviction::None => {}
+            }
+        }
+        let Some((kick_shard, kicked)) = first_kick else {
+            return Ok(None);
+        };
+        if let Some(spilled) = self.spill_kicked(kick_shard, kicked)? {
+            return Ok(Some(spilled));
+        }
         let max_kicks = self.frames_made().max(1);
         for off in 0..shard_count {
             let shard_idx = start_shard.wrapping_add(off) & self.eviction_mask;
-            let Some(shard) = self.eviction_shards.get(shard_idx) else {
-                continue;
-            };
             for _ in 0..max_kicks {
-                let kicked = {
-                    let mut ring = shard.ring.lock();
-                    if ring.resident() == 0 {
-                        break;
-                    }
-                    shard.locks.fetch_add(1, Ordering::Relaxed);
-                    let mut view = PoolFrameView::new(self, ring.frame_count(), shard_idx);
-                    match ring.evict_with(&mut view) {
-                        Ok(EvictDecision::Evict { .. }) => {
-                            let picked = view.claimed.take();
-                            drop(ring);
-                            return Ok(picked);
+                match self.evict_from_shard(shard_idx)? {
+                    ShardEviction::Clean(picked) => return Ok(picked),
+                    ShardEviction::Dirty(kicked) => {
+                        if let Some(spilled) = self.spill_kicked(shard_idx, kicked)? {
+                            return Ok(Some(spilled));
                         }
-                        Ok(EvictDecision::KickDirtyWriteback { frame_idx }) => frame_idx,
-                        Err(LimboError::Busy) => break,
-                        Err(err) => return Err(err),
                     }
-                };
-                let i = usize::try_from(kicked)
-                    .ok()
-                    .and_then(|l| l.checked_shl(self.eviction_shift))
-                    .and_then(|g| g.checked_add(shard_idx))
-                    .ok_or(LimboError::IntegerOverflow)?;
-                let Some(fr) = self.frame_loaded(i) else {
-                    continue;
-                };
-                let Some(g) = fr.page.try_write() else {
-                    continue;
-                };
-                if g.is_none() || fr.tag.load(Ordering::Acquire) == 0 {
-                    continue;
+                    ShardEviction::None => break,
                 }
-                self.spill_frame(fr, &g)?;
-                {
-                    let mut ring = shard.ring.lock();
-                    shard.locks.fetch_add(1, Ordering::Relaxed);
-                    let _ = ring.remove_kicked(kicked)?;
-                }
-                return Ok(Some((i, g)));
             }
         }
         Ok(None)
+    }
+
+    /// One `EvictionRing` decision in shard `shard_idx`.
+    fn evict_from_shard(&self, shard_idx: usize) -> Result<ShardEviction<'_>> {
+        let Some(shard) = self.eviction_shards.get(shard_idx) else {
+            return Ok(ShardEviction::None);
+        };
+        let mut ring = shard.ring.lock();
+        if ring.resident() == 0 {
+            return Ok(ShardEviction::None);
+        }
+        shard.locks.fetch_add(1, Ordering::Relaxed);
+        let mut view = PoolFrameView::new(self, ring.frame_count(), shard_idx);
+        match ring.evict_with(&mut view) {
+            Ok(EvictDecision::Evict { .. }) => Ok(ShardEviction::Clean(view.claimed.take())),
+            Ok(EvictDecision::KickDirtyWriteback { frame_idx }) => {
+                Ok(ShardEviction::Dirty(frame_idx))
+            }
+            Err(LimboError::Busy) => Ok(ShardEviction::None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Spills shard `shard_idx`'s kicked dirty frame `kicked` and takes it, under its exclusive
+    /// latch; `None` when it can no longer be had (latched, emptied or released meanwhile).
+    fn spill_kicked(&self, shard_idx: usize, kicked: u32) -> Result<Option<Latched<'_>>> {
+        let shard = self
+            .eviction_shards
+            .get(shard_idx)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let i = usize::try_from(kicked)
+            .ok()
+            .and_then(|l| l.checked_shl(self.eviction_shift))
+            .and_then(|g| g.checked_add(shard_idx))
+            .ok_or(LimboError::IntegerOverflow)?;
+        let Some(fr) = self.frame_loaded(i) else {
+            return Ok(None);
+        };
+        let Some(g) = fr.page.try_write() else {
+            return Ok(None);
+        };
+        if g.is_none() || fr.tag.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        self.spill_frame(fr, &g)?;
+        {
+            let mut ring = shard.ring.lock();
+            shard.locks.fetch_add(1, Ordering::Relaxed);
+            let _ = ring.remove_kicked(kicked)?;
+        }
+        Ok(Some((i, g)))
     }
 
     /// A frame to load into, under its exclusive latch, plus whether it has already been unlinked
