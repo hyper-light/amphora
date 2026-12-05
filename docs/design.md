@@ -293,6 +293,15 @@ SQLite is [p13] with one framed protocol between processes [p22] [p23], is
 | backup | – | Cuts across machines: each cross-group step carries a hybrid logical clock, so a decision is stamped after the writes it decides | [backup.md](design/backup.md#cuts-across-machines) |
 | backup | – | Incremental bases: a new base keeps the latest's chunks the log left unchanged | [backup.md](design/backup.md#incremental-bases) |
 | backup | – | Continuous restore drills: checks on by default, within a budget measured on the machine, at random seconds | [backup.md](design/backup.md#continuous-restore-drills) |
+| DISTRIBUTED | 1 | Five-role sovereign disaggregation (`--role all, gateway, resolver, log, cache, chunk`) and built-in LRC / Clay-code chunk mesh with cell-local Raft CAS manifests | [DISTRIBUTED.md](design/DISTRIBUTED.md#1-five-role-sovereign-disaggregation-and-built-in-lrc--clay-code-chunk-mesh) |
+| DISTRIBUTED | 2 | Three-level meta-range directory (`Meta0`–`Meta2`), autonomous 500–2,000-node cells, copyset placement (`max_peers <= 64`), and load-aware shard management | [DISTRIBUTED.md](design/DISTRIBUTED.md#2-three-level-meta-range-directory-autonomous-cells-copysets-and-load-aware-shard-management) |
+| DISTRIBUTED | 3 | Expander-graph cell membership (Rapid) paired with copyset Lifeguard (`hyper-liveness`) and Late Homework (`RoundBudget`) | [DISTRIBUTED.md](design/DISTRIBUTED.md#3-expander-graph-cell-membership-rapid-paired-with-copyset-lifeguard-and-late-homework) |
+| DISTRIBUTED | 4 | Sovereign sub-microsecond global time (PTP, Graham thermal modeling, Sundial backup trees, and Huygens mesh) over `BoundedClock` | [DISTRIBUTED.md](design/DISTRIBUTED.md#4-sovereign-sub-microsecond-global-time-ptp-graham-thermal-modeling-sundial-and-huygens) |
+| DISTRIBUTED | 5 | Commodity-Ethernet incast-proof transports (`hyper-quic` 0-RTT and UEC 1.0 / Falcon multipath spraying) | [DISTRIBUTED.md](design/DISTRIBUTED.md#5-commodity-ethernet-incast-proof-transports-hyper-quic-and-uec-10--falcon-multipath-spraying) |
+| DISTRIBUTED | 6 | Geo-scale speculative transactions (Mako watermarks), PigPaxos observer relays, and pluggable loglets | [DISTRIBUTED.md](design/DISTRIBUTED.md#6-geo-scale-speculative-transactions-mako-observer-relays-pigpaxos-and-pluggable-loglets) |
+| DISTRIBUTED | 7 | Pod-scale CXL 3.0 pooled memory with `SIDLE` node-grained tiering and shared-fate awareness | [DISTRIBUTED.md](design/DISTRIBUTED.md#7-pod-scale-cxl-30-pooled-memory-with-sidle-node-grained-tiering) |
+| DISTRIBUTED | 8 | Distributed MPP query execution, `FastLanes` / Arrow Flight shuffles, storage pushdown, and optional `AnyBlox` archival codecs | [DISTRIBUTED.md](design/DISTRIBUTED.md#8-distributed-mpp-query-execution-fastlanes--arrow-flight-shuffles-and-anyblox-archival-codecs) |
+| DISTRIBUTED | 9 | Zero-global-lock sovereign control plane (F1 lease schema, cell-scoped `Application Floor`, SPIFFE PQ-mTLS, hierarchical telemetry, and multi-cell `hyper-sim`) | [DISTRIBUTED.md](design/DISTRIBUTED.md#9-zero-global-lock-sovereign-control-plane-f1-schema-spiffe-pq-mtls-hierarchical-telemetry-and-multi-cell-hyper-sim) |
 
 ## Sections that are not decisions
 
@@ -309,3 +318,12 @@ SQLite is [p13] with one framed protocol between processes [p22] [p23], is
 - xgroup: Evidence so far ([xgroup.md](design/xgroup.md#evidence-so-far))
 - xgroup: Metrics (proposed; names to agree with kiln's Observe owner) ([xgroup.md](design/xgroup.md#metrics-proposed-names-to-agree-with-kilns-observe-owner))
 - xgroup: Falsified by ([xgroup.md](design/xgroup.md#falsified-by))
+- DISTRIBUTED: Why 1,000,000 Nodes Is a Phase Transition in Physics ([DISTRIBUTED.md](design/DISTRIBUTED.md#why-1000000-nodes-is-a-phase-transition-in-physics))
+- DISTRIBUTED: System Topology: 100% Sovereign 5-Role Cellular Fabric ([DISTRIBUTED.md](design/DISTRIBUTED.md#system-topology-100-sovereign-5-role-cellular-fabric))
+- DISTRIBUTED: Phased Implementation Roadmap (Phases 14–18) ([DISTRIBUTED.md](design/DISTRIBUTED.md#phased-implementation-roadmap-phases-1418))
+- DISTRIBUTED: Phase 14: Sovereign Multi-Rack & Multi-AZ Foundation (50 to 2,000 Nodes) ([DISTRIBUTED.md](design/DISTRIBUTED.md#phase-14-sovereign-multi-rack--multi-az-foundation-50-to-2000-nodes))
+- DISTRIBUTED: Phase 15: Five-Role Disaggregation, Shared NVMe Cache & Consistent Cell Membership (2,000 to 20,000 Nodes) ([DISTRIBUTED.md](design/DISTRIBUTED.md#phase-15-five-role-disaggregation-shared-nvme-cache--consistent-cell-membership-2000-to-20000-nodes))
+- DISTRIBUTED: Phase 16: Sovereign Global Time, Distributed MPP HTAP & Geo-Scale Speculative Transactions (20,000 to 100,000 Nodes) ([DISTRIBUTED.md](design/DISTRIBUTED.md#phase-16-sovereign-global-time-distributed-mpp-htap--geo-scale-speculative-transactions-20000-to-100000-nodes))
+- DISTRIBUTED: Phase 17: Planet-Scale Autonomous Cellular Fabric (100,000 to 1,000,000+ Nodes) ([DISTRIBUTED.md](design/DISTRIBUTED.md#phase-17-planet-scale-autonomous-cellular-fabric-100000-to-1000000-nodes))
+- DISTRIBUTED: Phase 18: Multi-Cell Deterministic Chaos Simulation, Red-Team Audit & Falsification Ledger ([DISTRIBUTED.md](design/DISTRIBUTED.md#phase-18-multi-cell-deterministic-chaos-simulation-red-team-audit--falsification-ledger))
+- DISTRIBUTED: References (Primary Sources — Distributed & Planet-Scale) ([DISTRIBUTED.md](design/DISTRIBUTED.md#references-primary-sources--distributed--planet-scale))
