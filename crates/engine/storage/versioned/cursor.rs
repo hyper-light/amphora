@@ -969,6 +969,7 @@ impl VersionedCursor {
     /// The largest rowid of the table's rows, read as a reading cursor reads it: the transaction keeps
     /// no read of it, so no insert past it refuses its commit (`Dialect::next_rowid`).
     pub(crate) fn largest_rowid(&mut self) -> Result<Option<i64>> {
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
         let txn = self.txn.take();
         let rowid = match self.last_before(&Point::Last) {
             Ok(true) => self.rowid_now(),
@@ -986,6 +987,7 @@ impl VersionedCursor {
     /// uncommitted writes) without recording an SSI tail span, so `RowidAllocator` lazy seeding
     /// never populates `committed_max` with an uncommitted rowid.
     fn largest_committed_rowid(&mut self) -> Result<Option<i64>> {
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
         let txn = self.txn.take();
         let saved_snap = self.snap;
         self.snap = saved_snap.committed_only();

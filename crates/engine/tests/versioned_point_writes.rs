@@ -1435,3 +1435,43 @@ fn ac_ns_2_1_blind_writes_see_their_deferred_commit_across_a_concurrent_seal() {
     );
 }
 
+/// AC-NS.2.1: a PostgreSQL insert that takes the next rowid (`NewRowid`) after the connection's
+/// own deferred commits allocates past them, never over one. Do: under deferred sync, insert
+/// rowid 2 explicitly and one row by `NewRowid`, make them durable, then insert another by
+/// `NewRowid`. Expect: three rows, every value kept, and the secondary index answering as the
+/// table does.
+#[test]
+fn ac_ns_2_1_pg_new_rowid_after_deferred_commits_overwrites_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_dialect_db(&dir.path().join("pg_rowid.db"), true);
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    conn.execute("CREATE TABLE t (v TEXT NOT NULL)").unwrap();
+    conn.execute("CREATE INDEX t_v ON t(v)").unwrap();
+    let store = conn.versioned_storage().unwrap();
+    store.sync_through(store.newest()).unwrap();
+    conn.set_versioned_deferred_sync(true);
+    conn.execute("INSERT INTO t(rowid, v) VALUES (2, 'precious_data')")
+        .unwrap();
+    conn.execute("INSERT INTO t(v) VALUES ('row1')").unwrap();
+    store.sync_through(store.newest()).unwrap();
+    conn.execute("INSERT INTO t(v) VALUES ('row2')").unwrap();
+    let rows = conn
+        .prepare("SELECT rowid, v FROM t ORDER BY rowid")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let values: Vec<String> = rows
+        .iter()
+        .map(|r| r[1].to_text().unwrap().to_owned())
+        .collect();
+    assert_eq!(values, ["precious_data", "row1", "row2"], "{rows:?}");
+    for v in ["precious_data", "row1", "row2"] {
+        assert_eq!(
+            int_column(&conn, &format!("SELECT count(*) FROM t WHERE v = '{v}'")),
+            [1],
+            "index lookup of {v}"
+        );
+    }
+}
