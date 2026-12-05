@@ -1423,18 +1423,26 @@ impl Drop for Connection {
             // This prevents deadlocks if a connection is dropped (e.g., due to a panic)
             // while holding a read or write lock.
             let pager = self.pager.load();
+            // AC-NS.2.1. A writer abandoned by its connection must release its versions and wake
+            // table waiters before another connection acquires its WAL locks: every versioned
+            // transaction it holds, a nested statement's or an autocommit statement's cut short
+            // among them, whatever the connection's own transaction state says.
+            if let Err(error) = self.each_versioned(|switch| {
+                if switch.is_idle_clean() {
+                    Ok(())
+                } else {
+                    switch.finish(true)
+                }
+            }) {
+                tracing::error!(
+                    %error,
+                    "failed to roll back open versioned transaction on connection drop"
+                );
+            }
             if self.versioned.is_some() && self.get_tx_state() != TransactionState::None {
-                // AC-NS.2.1. A writer abandoned by its connection must release its versions
-                // and wake table waiters before another connection acquires its WAL locks.
                 pager.rollback_tx(self);
                 self.rollback_attached_wal_txns();
             } else if self.versioned.is_some() && !self.get_auto_commit() {
-                if let Err(error) = self.each_versioned(|switch| switch.finish(true)) {
-                    tracing::error!(
-                        %error,
-                        "failed to roll back open versioned transaction on connection drop"
-                    );
-                }
                 self.rollback_attached_wal_txns();
             }
             if let Err(error) = self.each_versioned(|switch| switch.sync()) {

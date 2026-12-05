@@ -5378,7 +5378,7 @@ pub fn open_ring_file(path: &Path, create: bool) -> Result<std::fs::File> {
         opts.custom_flags(FILE_FLAG_OVERLAPPED);
     }
     opts.open(path)
-        .map_err(|e| LimboError::InternalError(format!("io_ring open {}: {e}", path.display())))
+        .map_err(|e| crate::error::io_error(e, "an open"))
 }
 
 /// Opens the best native [`IoRingBackend`] available on this host, falling back automatically
@@ -5485,6 +5485,26 @@ pub fn open_backend_with_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Do: open a ring file under a directory that does not exist. Expect: the disk's own I/O
+    /// error, typed as `CompletionError::IOError(NotFound, "an open")` on every platform, so the
+    /// redo log keeps it as the disk's rather than an internal error (AC-NS.2.1).
+    #[test]
+    fn open_ring_file_under_a_missing_directory_is_the_disks_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir").join("ring.dat");
+        let res = open_ring_file(&missing, true);
+        assert!(
+            matches!(
+                res,
+                Err(LimboError::CompletionError(CompletionError::IOError(
+                    std::io::ErrorKind::NotFound,
+                    "an open"
+                )))
+            ),
+            "{res:?}"
+        );
+    }
 
     /// Every backend's `flush_and_wait` hands completions out through this one drain. Do: drain
     /// three ready completions into a two-slot `out`, twice, then once more. Expect: the oldest

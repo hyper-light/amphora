@@ -893,6 +893,13 @@ pub struct Switch {
 
 impl Drop for Switch {
     fn drop(&mut self) {
+        // AC-NS.2.1: a transaction still open here rolls back, so its versions, its count among
+        // each tree's writers, and the waits on it end with it.
+        if !self.is_idle_clean() {
+            if let Err(error) = self.finish(true) {
+                tracing::error!(target: "amphora.versioned", event = "rollback_failed", %error);
+            }
+        }
         if SyncMode::from_u8(self.sync_mode.swap(SyncMode::Full as u8, Ordering::AcqRel))
             == SyncMode::Deferred
         {
@@ -2666,6 +2673,80 @@ mod tests {
             stmt.run_collect_rows().unwrap(),
             vec![vec![crate::Value::from_i64(1000)]]
         );
+    }
+
+    /// AC-NS.2.1: do: a switch beside the connection's holds a transaction that wrote a row of
+    /// `t`, and is dropped with it still open. Expect: the transaction rolled back as the switch
+    /// goes: `t` counted with one writer before, none after, so no wait for `t`'s writers to end
+    /// is left waiting on it, and `t` still empty to the connection.
+    #[test]
+    fn a_switch_dropped_with_its_transaction_open_rolls_it_back() {
+        let (conn, tree) = conn_with_t();
+        let main = conn.versioned.as_ref().unwrap().clone();
+        let beside = super::Switch::new(main.storage.clone());
+        hold_a_write(&beside, tree);
+        drop(beside);
+        assert_eq!(main.db.v.clock.writers_of(tree), 0);
+        let rows = conn
+            .prepare("SELECT count(*) FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, vec![vec![crate::Value::from_i64(0)]]);
+    }
+
+    /// AC-NS.2.1: do: a connection in autocommit, with no transaction of its own begun, is
+    /// dropped while its switch holds an open transaction that wrote a row of `t` (a nested or
+    /// cut-short statement's), the switch kept alive past the connection. Expect: the
+    /// connection's drop rolls that transaction back: `t` counted with one writer before, none
+    /// after.
+    #[test]
+    fn a_connection_dropped_with_its_switchs_transaction_open_rolls_it_back() {
+        let (conn, tree) = conn_with_t();
+        let main = conn.versioned.as_ref().unwrap().clone();
+        hold_a_write(&main, tree);
+        assert!(conn.get_auto_commit());
+        drop(conn);
+        assert_eq!(main.db.v.clock.writers_of(tree), 0);
+    }
+
+    /// A connection on versioned storage with a table `t`, and `t`'s tree.
+    fn conn_with_t() -> (Arc<crate::Connection>, u64) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y TEXT)")
+            .unwrap();
+        let rows = conn
+            .prepare("SELECT rootpage FROM sqlite_schema WHERE name = 't'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let root = (1..64)
+            .find(|n| rows.first().and_then(|r| r.first()) == Some(&crate::Value::from_i64(*n)))
+            .unwrap();
+        (conn, super::tree_of(root).unwrap())
+    }
+
+    /// Makes `switch`'s transaction an open one that wrote a row of tree `tree`.
+    fn hold_a_write(switch: &super::Switch, tree: u64) {
+        let v = &switch.db.v;
+        let t = v.tree(tree).unwrap();
+        let mut d = super::Descender::new();
+        let mut txn = v.clock.begin().unwrap();
+        t.put(
+            &v.pool,
+            &mut d,
+            &v.clock,
+            &mut txn,
+            &7u64.to_be_bytes(),
+            b"x",
+        )
+        .unwrap();
+        assert_eq!(v.clock.writers_of(tree), 1);
+        switch.state.lock().tx = super::ActiveTx::Txn(Arc::new(super::Mutex::new(Some(txn))));
     }
 
     /// AUDIT 2.4, AC-NS.2.1: do autocommit SELECTs, then an INSERT; expect the SELECTs to log
