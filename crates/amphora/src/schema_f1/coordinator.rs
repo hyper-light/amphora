@@ -75,6 +75,9 @@ pub enum JobGoal {
 /// A schema change in flight: at most one per element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaJob {
+    /// Allocated by [`SchemaStore::begin_job`], larger than every earlier job's: the fencing
+    /// token every later write of the job carries.
+    pub job_id: u64,
     pub table_id: u64,
     pub element_id: u64,
     pub kind: SchemaElementKind,
@@ -149,12 +152,15 @@ pub trait SchemaStore {
     ) -> Result<LeaseGrant, SchemaRefusal>;
 
     /// Moves the element from `from` to `to` as version `expected_version + 1`, freezing the
-    /// current version's lease horizon as the new version's prior horizon.
+    /// current version's lease horizon as the new version's prior horizon, only while job
+    /// `job_id` is the element's job and [`next_phase`] of its goal, the element's state and its
+    /// cursor is that very step.
     fn compare_and_advance(
         &self,
         table_id: u64,
         expected_version: u64,
         element_id: u64,
+        job_id: u64,
         from: SchemaElementState,
         to: SchemaElementState,
     ) -> Result<TableSchema, SchemaRefusal>;
@@ -170,25 +176,36 @@ pub trait SchemaStore {
 
     fn job(&self, table_id: u64, element_id: u64) -> Result<Option<SchemaJob>, SchemaRefusal>;
 
-    /// Saves the backfill cursor if the saved one is still `expected`.
+    /// Saves job `job_id`'s backfill cursor if the saved one is still `expected`.
     fn save_cursor(
         &self,
         table_id: u64,
         element_id: u64,
+        job_id: u64,
         expected: Option<BackfillCursor>,
         next: BackfillCursor,
     ) -> Result<(), SchemaRefusal>;
 
-    /// Turns an add that hasn't gone public into a revert.
+    /// Turns job `job_id`, an add that hasn't gone public, into a revert.
     fn revert_job(
         &self,
         table_id: u64,
         element_id: u64,
+        job_id: u64,
         reason: RevertReason,
     ) -> Result<SchemaJob, SchemaRefusal>;
 
-    /// Ends the job; an element that ended `Absent` leaves the descriptor.
-    fn finish_job(&self, table_id: u64, element_id: u64) -> Result<(), SchemaRefusal>;
+    /// Ends job `job_id` once the table is still at `expected_version` with the element in
+    /// `state` and [`next_phase`] says the job is finished there; an element that ended `Absent`
+    /// leaves the descriptor.
+    fn finish_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        expected_version: u64,
+        state: SchemaElementState,
+    ) -> Result<(), SchemaRefusal>;
 }
 
 struct TableRecord {
@@ -196,9 +213,28 @@ struct TableRecord {
     jobs: BTreeMap<u64, SchemaJob>,
 }
 
+impl TableRecord {
+    /// The element's job, if it is still job `job_id`.
+    fn job(&mut self, element_id: u64, job_id: u64) -> Result<&mut SchemaJob, SchemaRefusal> {
+        let table_id = self.schema.table_id;
+        let job = self.jobs.get_mut(&element_id).ok_or(SchemaRefusal::NoJob {
+            table_id,
+            element_id,
+        })?;
+        if job.job_id != job_id {
+            return Err(SchemaRefusal::JobFenced {
+                job_id,
+                current: job.job_id,
+            });
+        }
+        Ok(job)
+    }
+}
+
 #[derive(Default)]
 struct StoreState {
     tables: BTreeMap<u64, TableRecord>,
+    last_job_id: u64,
     healthy_ops: u64,
     unavailable_ops: u64,
     lost_races: u64,
@@ -311,6 +347,7 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
         let record = state.table(table_id)?;
         let expiry = now_latest_hlc
             .checked_add(term_ns)
+            .filter(|expiry| *expiry != u64::MAX)
             .ok_or(SchemaRefusal::Overflow)?;
         record.schema.lease_horizon_hlc = record.schema.lease_horizon_hlc.max(expiry);
         Ok(LeaseGrant {
@@ -328,6 +365,7 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
         table_id: u64,
         expected_version: u64,
         element_id: u64,
+        job_id: u64,
         from: SchemaElementState,
         to: SchemaElementState,
     ) -> Result<TableSchema, SchemaRefusal> {
@@ -344,12 +382,7 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
                 found,
             });
         }
-        if !record.jobs.contains_key(&element_id) {
-            return Err(SchemaRefusal::NoJob {
-                table_id,
-                element_id,
-            });
-        }
+        let job = *record.job(element_id, job_id)?;
         let version = found.checked_add(1).ok_or(SchemaRefusal::Overflow)?;
         let element = record
             .schema
@@ -360,7 +393,9 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
                 table_id,
                 element_id,
             })?;
-        if element.state != from || from == to || !from.adjacent(to) {
+        if next_phase(job.goal, element.state, job.cursor)?
+            != (SchemaJobPhase::Advance { from, to })
+        {
             return Err(SchemaRefusal::IllegalTransition {
                 from: element.state,
                 to,
@@ -383,6 +418,10 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
         let max_elements = self.max_elements;
         let mut state = self.lock()?;
         state.take_fault()?;
+        let job_id = state
+            .last_job_id
+            .checked_add(1)
+            .ok_or(SchemaRefusal::Overflow)?;
         let record = state.table(table_id)?;
         if record.jobs.contains_key(&element_id) {
             return Err(SchemaRefusal::TransitionInFlight {
@@ -432,6 +471,7 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
             }
         }
         let job = SchemaJob {
+            job_id,
             table_id,
             element_id,
             kind,
@@ -439,6 +479,7 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
             cursor: None,
         };
         record.jobs.insert(element_id, job);
+        state.last_job_id = job_id;
         Ok(job)
     }
 
@@ -452,19 +493,13 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
         &self,
         table_id: u64,
         element_id: u64,
+        job_id: u64,
         expected: Option<BackfillCursor>,
         next: BackfillCursor,
     ) -> Result<(), SchemaRefusal> {
         let mut state = self.lock()?;
         state.take_fault()?;
-        let job = state
-            .table(table_id)?
-            .jobs
-            .get_mut(&element_id)
-            .ok_or(SchemaRefusal::NoJob {
-                table_id,
-                element_id,
-            })?;
+        let job = state.table(table_id)?.job(element_id, job_id)?;
         if job.cursor != expected || job.goal != JobGoal::Add {
             return Err(SchemaRefusal::CursorConflict {
                 table_id,
@@ -479,19 +514,14 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
         &self,
         table_id: u64,
         element_id: u64,
+        job_id: u64,
         reason: RevertReason,
     ) -> Result<SchemaJob, SchemaRefusal> {
         let mut state = self.lock()?;
         state.take_fault()?;
         let record = state.table(table_id)?;
         let current = record.schema.state_of(element_id);
-        let job = record
-            .jobs
-            .get_mut(&element_id)
-            .ok_or(SchemaRefusal::NoJob {
-                table_id,
-                element_id,
-            })?;
+        let job = record.job(element_id, job_id)?;
         match job.goal {
             JobGoal::Add if current != SchemaElementState::Public => {
                 job.goal = JobGoal::Revert(reason);
@@ -505,17 +535,37 @@ impl SchemaStore for InMemoryMeta2SchemaStore {
         }
     }
 
-    fn finish_job(&self, table_id: u64, element_id: u64) -> Result<(), SchemaRefusal> {
-        let mut state = self.lock()?;
-        state.take_fault()?;
-        let record = state.table(table_id)?;
-        if record.jobs.remove(&element_id).is_none() {
-            return Err(SchemaRefusal::NoJob {
+    fn finish_job(
+        &self,
+        table_id: u64,
+        element_id: u64,
+        job_id: u64,
+        expected_version: u64,
+        state: SchemaElementState,
+    ) -> Result<(), SchemaRefusal> {
+        let mut store = self.lock()?;
+        store.take_fault()?;
+        let record = store.table(table_id)?;
+        let found = record.schema.version;
+        if found != expected_version {
+            return Err(SchemaRefusal::VersionConflict {
                 table_id,
-                element_id,
+                expected: expected_version,
+                found,
             });
         }
-        if record.schema.state_of(element_id) == SchemaElementState::Absent {
+        let job = *record.job(element_id, job_id)?;
+        let current = record.schema.state_of(element_id);
+        if current != state
+            || next_phase(job.goal, current, job.cursor)? != SchemaJobPhase::Finish(state)
+        {
+            return Err(SchemaRefusal::IllegalTransition {
+                from: current,
+                to: state,
+            });
+        }
+        record.jobs.remove(&element_id);
+        if current == SchemaElementState::Absent {
             record
                 .schema
                 .elements
@@ -599,21 +649,34 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
             .begin_job(table_id, element_id, kind, JobGoal::Add)
     }
 
-    /// `DROP COLUMN`, `DROP INDEX` or `DROP CONSTRAINT` of a public element.
-    pub fn drop_element(
-        &self,
-        table_id: u64,
-        element_id: u64,
-        kind: SchemaElementKind,
-    ) -> Result<SchemaJob, SchemaRefusal> {
+    /// `DROP COLUMN`, `DROP INDEX` or `DROP CONSTRAINT` of a public element, of the kind the
+    /// table's descriptor lists it as.
+    pub fn drop_element(&self, table_id: u64, element_id: u64) -> Result<SchemaJob, SchemaRefusal> {
+        let kind = self
+            .store
+            .load(table_id)?
+            .element(element_id)
+            .ok_or(SchemaRefusal::UnknownElement {
+                table_id,
+                element_id,
+            })?
+            .kind;
         self.store
             .begin_job(table_id, element_id, kind, JobGoal::Drop)
     }
 
-    /// `CANCEL` of an add not yet public: it reverses to `Absent` through `DeleteOnly`.
+    /// `CANCEL` of the element's add in flight, if not yet public: it reverses to `Absent`
+    /// through `DeleteOnly`.
     pub fn cancel(&self, table_id: u64, element_id: u64) -> Result<SchemaJob, SchemaRefusal> {
+        let job = self
+            .store
+            .job(table_id, element_id)?
+            .ok_or(SchemaRefusal::NoJob {
+                table_id,
+                element_id,
+            })?;
         self.store
-            .revert_job(table_id, element_id, RevertReason::Cancelled)
+            .revert_job(table_id, element_id, job.job_id, RevertReason::Cancelled)
     }
 
     /// The lease wait, on one clock reading.
@@ -657,6 +720,7 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
                     table_id,
                     schema.version,
                     element_id,
+                    job.job_id,
                     from,
                     to,
                 )?;
@@ -671,10 +735,11 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
                     LeaseWait::Passed { earliest_ns } => earliest_ns,
                     LeaseWait::Held(wait) => return Ok(wait),
                 };
-                let snapshot_hlc = backfill.target.close_snapshot(earliest_ns)?;
+                let snapshot_hlc = backfill.target.close_snapshot(earliest_ns, job.job_id)?;
                 self.store.save_cursor(
                     table_id,
                     element_id,
+                    job.job_id,
                     None,
                     BackfillCursor::start(snapshot_hlc),
                 )?;
@@ -687,6 +752,7 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
                     backfill.pressure,
                     backfill.scratch,
                     cursor,
+                    job.job_id,
                 )? {
                     BatchResult::Paused => Ok(StepOutcome::Paused),
                     BatchResult::Advanced {
@@ -695,8 +761,13 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
                         already_present,
                         skipped_newer,
                     } => {
-                        self.store
-                            .save_cursor(table_id, element_id, Some(cursor), next)?;
+                        self.store.save_cursor(
+                            table_id,
+                            element_id,
+                            job.job_id,
+                            Some(cursor),
+                            next,
+                        )?;
                         let rows = installed
                             .checked_add(already_present)
                             .and_then(|r| r.checked_add(skipped_newer))
@@ -711,6 +782,7 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
                         self.store.revert_job(
                             table_id,
                             element_id,
+                            job.job_id,
                             RevertReason::ConstraintViolation { primary_key },
                         )?;
                         Ok(StepOutcome::Reverting { primary_key })
@@ -722,11 +794,12 @@ impl<'s, S: SchemaStore + ?Sized> SchemaCoordinator<'s, S> {
                     if let LeaseWait::Held(wait) = Self::lease_wait(clock, &schema)? {
                         return Ok(wait);
                     }
-                    backfill.target.purge()?
+                    backfill.target.purge(job.job_id)?
                 } else {
                     0
                 };
-                self.store.finish_job(table_id, element_id)?;
+                self.store
+                    .finish_job(table_id, element_id, job.job_id, schema.version, state)?;
                 Ok(StepOutcome::Finished {
                     state,
                     purged_entries,
@@ -962,7 +1035,7 @@ mod tests {
     fn the_store_refuses_skips_stale_versions_and_a_second_job() {
         let store = InMemoryMeta2SchemaStore::new(1, 2);
         store.create_table(1).unwrap();
-        store
+        let job = store
             .begin_job(1, 9, SchemaElementKind::Index, JobGoal::Add)
             .unwrap();
         assert_eq!(
@@ -973,7 +1046,7 @@ mod tests {
             })
         );
         assert_eq!(
-            store.compare_and_advance(1, 1, 9, Absent, WriteOnly),
+            store.compare_and_advance(1, 1, 9, job.job_id, Absent, WriteOnly),
             Err(SchemaRefusal::IllegalTransition {
                 from: Absent,
                 to: WriteOnly
@@ -982,11 +1055,11 @@ mod tests {
         let grant = store.grant_lease(1, 100, 50).unwrap();
         assert_eq!(grant.lease.lease_expiry_hlc, 150);
         let next = store
-            .compare_and_advance(1, 1, 9, Absent, DeleteOnly)
+            .compare_and_advance(1, 1, 9, job.job_id, Absent, DeleteOnly)
             .unwrap();
         assert_eq!((next.version, next.prior_lease_horizon_hlc), (2, 150));
         assert_eq!(
-            store.compare_and_advance(1, 1, 9, DeleteOnly, WriteOnly),
+            store.compare_and_advance(1, 1, 9, job.job_id, DeleteOnly, WriteOnly),
             Err(SchemaRefusal::VersionConflict {
                 table_id: 1,
                 expected: 1,
@@ -997,6 +1070,107 @@ mod tests {
             store.create_table(2),
             Err(SchemaRefusal::TableCapacity { capacity: 1 })
         );
+    }
+
+    /// `u64::MAX` is no expiry a lease can be granted: a grant reaching it is refused.
+    #[test]
+    fn a_grant_whose_expiry_reaches_u64_max_is_refused() {
+        let store = InMemoryMeta2SchemaStore::new(1, 1);
+        store.create_table(1).unwrap();
+        assert_eq!(
+            store.grant_lease(1, u64::MAX - 5, 5).map(|g| g.lease),
+            Err(SchemaRefusal::Overflow)
+        );
+        assert_eq!(
+            store
+                .grant_lease(1, u64::MAX - 6, 5)
+                .map(|g| g.lease.lease_expiry_hlc),
+            Ok(u64::MAX - 1)
+        );
+    }
+
+    /// Counterexample A: a backfill that hasn't finished never lets the element go public, and
+    /// a `CANCEL` committed between a coordinator's read of `WriteOnly -> Public` and its commit
+    /// wins: the stale step is refused and the element stays `WriteOnly` for the revert.
+    #[test]
+    fn neither_an_unfinished_backfill_nor_a_cancelled_add_goes_public() {
+        let store = InMemoryMeta2SchemaStore::new(1, 1);
+        store.create_table(1).unwrap();
+        let job = store
+            .begin_job(1, 9, SchemaElementKind::Index, JobGoal::Add)
+            .unwrap();
+        store
+            .compare_and_advance(1, 1, 9, job.job_id, Absent, DeleteOnly)
+            .unwrap();
+        store
+            .compare_and_advance(1, 2, 9, job.job_id, DeleteOnly, WriteOnly)
+            .unwrap();
+        let refused = Err(SchemaRefusal::IllegalTransition {
+            from: WriteOnly,
+            to: Public,
+        });
+        assert_eq!(
+            store.compare_and_advance(1, 3, 9, job.job_id, WriteOnly, Public),
+            refused
+        );
+        let start = BackfillCursor::start(5);
+        store.save_cursor(1, 9, job.job_id, None, start).unwrap();
+        let done = BackfillCursor {
+            snapshot_hlc: 5,
+            resume: crate::schema_f1::backfill::BackfillResume::Done,
+        };
+        store
+            .save_cursor(1, 9, job.job_id, Some(start), done)
+            .unwrap();
+        store
+            .revert_job(1, 9, job.job_id, RevertReason::Cancelled)
+            .unwrap();
+        assert_eq!(
+            store.compare_and_advance(1, 3, 9, job.job_id, WriteOnly, Public),
+            refused
+        );
+        assert_eq!(store.load(1).unwrap().state_of(9), WriteOnly);
+    }
+
+    /// Counterexample B: a coordinator's late `finish_job` of a job another coordinator already
+    /// ended never ends the element's next job.
+    #[test]
+    fn a_late_finish_of_an_ended_job_never_ends_the_next_one() {
+        let store = InMemoryMeta2SchemaStore::new(1, 1);
+        store.create_table(1).unwrap();
+        let add = store
+            .begin_job(1, 9, SchemaElementKind::Index, JobGoal::Add)
+            .unwrap();
+        store
+            .compare_and_advance(1, 1, 9, add.job_id, Absent, DeleteOnly)
+            .unwrap();
+        store
+            .compare_and_advance(1, 2, 9, add.job_id, DeleteOnly, WriteOnly)
+            .unwrap();
+        let start = BackfillCursor::start(5);
+        store.save_cursor(1, 9, add.job_id, None, start).unwrap();
+        let done = BackfillCursor {
+            snapshot_hlc: 5,
+            resume: crate::schema_f1::backfill::BackfillResume::Done,
+        };
+        store
+            .save_cursor(1, 9, add.job_id, Some(start), done)
+            .unwrap();
+        store
+            .compare_and_advance(1, 3, 9, add.job_id, WriteOnly, Public)
+            .unwrap();
+        store.finish_job(1, 9, add.job_id, 4, Public).unwrap();
+        let drop = store
+            .begin_job(1, 9, SchemaElementKind::Index, JobGoal::Drop)
+            .unwrap();
+        assert_eq!(
+            store.finish_job(1, 9, add.job_id, 4, Public),
+            Err(SchemaRefusal::JobFenced {
+                job_id: add.job_id,
+                current: drop.job_id
+            })
+        );
+        assert_eq!(store.job(1, 9).unwrap(), Some(drop));
     }
 
     /// Writes remove before they add, and a public element is the only readable one, in both

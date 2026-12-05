@@ -75,12 +75,17 @@ pub enum InstallOutcome {
 }
 
 /// The table and the element's storage, as backfill needs them.
+///
+/// Every call that writes the element's storage carries the calling job's `job_id`, a fencing
+/// token (job ids only grow): the storage refuses with [`SchemaRefusal::JobFenced`] a call whose
+/// `job_id` is below the largest it has seen, so a coordinator delayed inside an ended job can
+/// never install into, or purge, the entries the element's next job maintains.
 pub trait BackfillTarget {
     /// Closes the table's timestamps at `at_least_hlc` or later and returns the snapshot `S`:
     /// every commit after this call is stamped above `S`, and every commit stamped at or below
     /// `S` is visible to [`BackfillTarget::scan_visible`] at `S` (in a cluster, the storage's
-    /// safe time has reached `S`).
-    fn close_snapshot(&mut self, at_least_hlc: u64) -> Result<u64, SchemaRefusal>;
+    /// safe time has reached `S`). Raises the storage's fence to `job_id`.
+    fn close_snapshot(&mut self, at_least_hlc: u64, job_id: u64) -> Result<u64, SchemaRefusal>;
 
     /// Appends to `out` at most `limit` rows visible at `snapshot_hlc` after `resume`, in
     /// primary-key order, and says whether rows remain past them.
@@ -98,10 +103,11 @@ pub trait BackfillTarget {
         &mut self,
         row: SnapshotRow,
         guard_hlc: u64,
+        job_id: u64,
     ) -> Result<InstallOutcome, SchemaRefusal>;
 
     /// Removes every entry the element holds and returns how many there were.
-    fn purge(&mut self) -> Result<u64, SchemaRefusal>;
+    fn purge(&mut self, job_id: u64) -> Result<u64, SchemaRefusal>;
 }
 
 /// The foreground's load as the shell measures it before a batch.
@@ -113,10 +119,12 @@ pub struct ForegroundPressure {
     pub idle_ns: u64,
 }
 
-/// Closed-loop pacing: backfill runs only on time the foreground left idle and yields whenever
-/// a foreground operation waits, so foreground work never queues behind it. A batch is sized from
-/// the measured cost of the last one; with no measurement yet it is one row, which measures it.
-/// The scratch buffer's capacity bounds a batch's memory.
+/// Closed-loop pacing: backfill runs only while the foreground leaves the storage idle and yields
+/// whenever a foreground operation waits, so foreground work never queues behind it. A batch is
+/// sized from the measured cost of the last one, and is never less than one row, the probe that
+/// measures it: with no measurement yet, or after a stalled batch whose cost no idle gap covers,
+/// the probe's own measurement replaces the stale one. The scratch buffer's capacity bounds a
+/// batch's memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackfillPaceBudget {
     row_cost_ns: Option<u64>,
@@ -146,7 +154,7 @@ impl BackfillPaceBudget {
             .checked_div(cost.max(1))
             .and_then(|rows| usize::try_from(rows).ok())
             .unwrap_or(self.max_rows.get());
-        affordable.min(self.max_rows.get())
+        affordable.clamp(1, self.max_rows.get())
     }
 
     /// Records a batch of `rows` that took `elapsed_ns`.
@@ -172,14 +180,15 @@ pub enum BatchResult {
     Violation { primary_key: u64 },
 }
 
-/// One batch: scan from the cursor at its snapshot, install each row unless a newer write holds
-/// its key, and return the cursor to save.
+/// One batch of job `job_id`: scan from the cursor at its snapshot, install each row unless a
+/// newer write holds its key, and return the cursor to save.
 pub fn run_batch<T: BackfillTarget + ?Sized>(
     target: &mut T,
     pace: &BackfillPaceBudget,
     pressure: ForegroundPressure,
     scratch: &mut Vec<SnapshotRow>,
     cursor: BackfillCursor,
+    job_id: u64,
 ) -> Result<BatchResult, SchemaRefusal> {
     let rows = pace.rows_for(pressure);
     if rows == 0 {
@@ -190,7 +199,7 @@ pub fn run_batch<T: BackfillTarget + ?Sized>(
     let (mut installed, mut already_present, mut skipped_newer) = (0u64, 0u64, 0u64);
     let mut last = None;
     for row in scratch.iter() {
-        let counter = match target.install_unless_newer(*row, cursor.snapshot_hlc)? {
+        let counter = match target.install_unless_newer(*row, cursor.snapshot_hlc, job_id)? {
             InstallOutcome::Installed => &mut installed,
             InstallOutcome::AlreadyPresent => &mut already_present,
             InstallOutcome::SkippedNewer => &mut skipped_newer,
@@ -203,10 +212,17 @@ pub fn run_batch<T: BackfillTarget + ?Sized>(
         *counter = counter.checked_add(1).ok_or(SchemaRefusal::Overflow)?;
         last = Some(row.primary_key);
     }
+    let moved = |primary_key: u64| match cursor.resume {
+        BackfillResume::Start => true,
+        BackfillResume::After(previous) => primary_key > previous,
+        BackfillResume::Done => false,
+    };
     let resume = match (end, last) {
         (ScanEnd::Exhausted, _) => BackfillResume::Done,
-        (ScanEnd::More, Some(primary_key)) => BackfillResume::After(primary_key),
-        (ScanEnd::More, None) => return Err(SchemaRefusal::BackfillStalled),
+        (ScanEnd::More, Some(primary_key)) if moved(primary_key) => {
+            BackfillResume::After(primary_key)
+        }
+        (ScanEnd::More, _) => return Err(SchemaRefusal::BackfillStalled),
     };
     Ok(BatchResult::Advanced {
         cursor: BackfillCursor {
@@ -246,6 +262,98 @@ mod tests {
 
     /// The first batch is a one-row probe; later batches fill the idle time at the measured
     /// cost, never past the scratch capacity.
+    /// A scan that says rows remain but hands back none past the cursor.
+    struct Rewinding;
+
+    impl BackfillTarget for Rewinding {
+        fn close_snapshot(&mut self, at_least_hlc: u64, _: u64) -> Result<u64, SchemaRefusal> {
+            Ok(at_least_hlc)
+        }
+
+        fn scan_visible(
+            &self,
+            _: BackfillResume,
+            snapshot_hlc: u64,
+            _: usize,
+            out: &mut Vec<SnapshotRow>,
+        ) -> Result<ScanEnd, SchemaRefusal> {
+            out.push(SnapshotRow {
+                primary_key: 4,
+                value: 1,
+                row_hlc: snapshot_hlc,
+            });
+            Ok(ScanEnd::More)
+        }
+
+        fn install_unless_newer(
+            &mut self,
+            _: SnapshotRow,
+            _: u64,
+            _: u64,
+        ) -> Result<InstallOutcome, SchemaRefusal> {
+            Ok(InstallOutcome::AlreadyPresent)
+        }
+
+        fn purge(&mut self, _: u64) -> Result<u64, SchemaRefusal> {
+            Ok(0)
+        }
+    }
+
+    /// A batch whose last row is not past the cursor is refused as stalled rather than saving a
+    /// cursor that never moves (or moves back).
+    #[test]
+    fn a_scan_that_does_not_move_past_the_cursor_is_refused_as_stalled() {
+        let pace = budget(4);
+        let idle = ForegroundPressure {
+            waiting_ops: 0,
+            idle_ns: 1,
+        };
+        let mut scratch = Vec::with_capacity(4);
+        let from_start = run_batch(
+            &mut Rewinding,
+            &pace,
+            idle,
+            &mut scratch,
+            BackfillCursor::start(9),
+            1,
+        );
+        assert!(matches!(
+            from_start,
+            Ok(BatchResult::Advanced {
+                cursor: BackfillCursor {
+                    resume: BackfillResume::After(4),
+                    ..
+                },
+                ..
+            })
+        ));
+        for resume in [BackfillResume::After(4), BackfillResume::After(7)] {
+            let cursor = BackfillCursor {
+                snapshot_hlc: 9,
+                resume,
+            };
+            assert_eq!(
+                run_batch(&mut Rewinding, &pace, idle, &mut scratch, cursor, 1),
+                Err(SchemaRefusal::BackfillStalled)
+            );
+        }
+    }
+
+    /// One stalled batch never starves backfill: while the foreground leaves any idle time, the
+    /// next batch is at least the one-row probe, whose measurement replaces the stalled cost.
+    #[test]
+    fn a_stalled_batch_is_followed_by_a_probe_that_recovers_the_pace() {
+        let mut pace = budget(64);
+        let idle = ForegroundPressure {
+            waiting_ops: 0,
+            idle_ns: 5_000,
+        };
+        pace.observe(1, 1_000_000);
+        assert_eq!(pace.rows_for(idle), 1);
+        pace.observe(1, 250);
+        assert_eq!(pace.rows_for(idle), 20);
+    }
+
     #[test]
     fn batches_follow_the_measured_row_cost_within_the_buffer() {
         let mut pace = budget(64);

@@ -265,8 +265,22 @@ impl ShmBoundedClock {
     }
 }
 
-impl BoundedClock for ShmBoundedClock {
-    fn now_bounds(&self) -> TimeInterval {
+impl ShmBoundedClock {
+    /// The interval of one observation, or `None` when that same observation could not bound
+    /// time (an invalid or disrupted sample, a step, or a widening not yet stabilized). The answer
+    /// and the interval come from one observation, so another reader recovering the clock can't
+    /// make a frozen floor pass as a bound.
+    #[inline]
+    #[must_use]
+    pub fn now_bounds_checked(&self) -> Option<TimeInterval> {
+        match self.observe() {
+            (bounds, true) => Some(bounds),
+            (_, false) => None,
+        }
+    }
+
+    /// One observation: its interval and whether it was synchronized.
+    fn observe(&self) -> (TimeInterval, bool) {
         let sample = self.source.read_interval();
         let prev_floor = self.hlc_floor_ns.load(Ordering::Acquire);
         let prev_earliest = self.safe_earliest_ns.load(Ordering::Acquire);
@@ -297,10 +311,13 @@ impl BoundedClock for ShmBoundedClock {
             }
             let latest_ns = atomic_next_strict(&self.hlc_floor_ns, prev_floor);
             let earliest_ns = prev_earliest.min(latest_ns);
-            return TimeInterval {
-                earliest_ns,
-                latest_ns,
-            };
+            return (
+                TimeInterval {
+                    earliest_ns,
+                    latest_ns,
+                },
+                false,
+            );
         }
 
         // Any newly observed publication whose time horizon passed `prev_lease` cannot prove
@@ -349,10 +366,13 @@ impl BoundedClock for ShmBoundedClock {
             let earliest_ns = prev_earliest.min(sample.earliest_ns).min(latest_ns);
             self.safe_earliest_ns
                 .fetch_min(earliest_ns, Ordering::AcqRel);
-            return TimeInterval {
-                earliest_ns,
-                latest_ns,
-            };
+            return (
+                TimeInterval {
+                    earliest_ns,
+                    latest_ns,
+                },
+                false,
+            );
         }
 
         if backward_step {
@@ -375,10 +395,13 @@ impl BoundedClock for ShmBoundedClock {
             let earliest_ns = prev_earliest.min(sample.earliest_ns).min(latest_ns);
             self.safe_earliest_ns
                 .fetch_min(earliest_ns, Ordering::AcqRel);
-            return TimeInterval {
-                earliest_ns,
-                latest_ns,
-            };
+            return (
+                TimeInterval {
+                    earliest_ns,
+                    latest_ns,
+                },
+                false,
+            );
         }
 
         if sample.seq != prev_seq
@@ -397,15 +420,26 @@ impl BoundedClock for ShmBoundedClock {
         }
 
         let latest_ns = atomic_raise_floor(&self.hlc_floor_ns, sample.latest_ns);
-        let earliest_ns = if self.disrupted.load(Ordering::Acquire) {
+        let disrupted = self.disrupted.load(Ordering::Acquire);
+        let earliest_ns = if disrupted {
             self.safe_earliest_ns.load(Ordering::Acquire).min(latest_ns)
         } else {
             sample.earliest_ns.min(latest_ns)
         };
-        TimeInterval {
-            earliest_ns,
-            latest_ns,
-        }
+        (
+            TimeInterval {
+                earliest_ns,
+                latest_ns,
+            },
+            !disrupted,
+        )
+    }
+}
+
+impl BoundedClock for ShmBoundedClock {
+    #[inline]
+    fn now_bounds(&self) -> TimeInterval {
+        self.observe().0
     }
 }
 
@@ -910,6 +944,13 @@ impl SimulatedBoundedClock {
         self.reader.is_disrupted()
     }
 
+    /// [`ShmBoundedClock::now_bounds_checked`] on the underlying reader.
+    #[inline]
+    #[must_use]
+    pub fn now_bounds_checked(&self) -> Option<TimeInterval> {
+        self.reader.now_bounds_checked()
+    }
+
     /// Total proven anomalous clock steps detected by the underlying [`ShmBoundedClock`].
     #[inline]
     #[must_use]
@@ -936,5 +977,26 @@ impl BoundedClock for SimulatedBoundedClock {
     #[inline]
     fn now_bounds(&self) -> TimeInterval {
         self.reader.now_bounds()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A checked reading answers for its own observation: `None` while the sample is disrupted,
+    /// whatever a later reading does to the shared flag, and `Some` once synchronized again.
+    #[test]
+    fn a_checked_reading_answers_for_its_own_observation() {
+        let clock = SimulatedBoundedClock::new(1_000, 10, 1_000_000).unwrap();
+        let synchronized = clock.now_bounds_checked().unwrap();
+        assert!(synchronized.earliest_ns <= synchronized.latest_ns);
+        clock.set_disrupted(true);
+        assert_eq!(clock.now_bounds_checked(), None);
+        clock.set_disrupted(false);
+        clock.advance_ns(100);
+        let recovered = clock.now_bounds_checked().unwrap();
+        assert!(recovered.latest_ns >= synchronized.latest_ns);
+        assert!(!clock.is_disrupted());
     }
 }

@@ -131,6 +131,10 @@ pub enum SchemaRefusal {
     TransitionInFlight { table_id: u64, element_id: u64 },
     #[error("element {element_id} of table {table_id} has no schema change in flight")]
     NoJob { table_id: u64, element_id: u64 },
+    /// A step of job `job_id` arrived after job `current` replaced it: a delayed coordinator's
+    /// write is fenced off.
+    #[error("schema job {job_id} is fenced off by job {current}")]
+    JobFenced { job_id: u64, current: u64 },
     /// A row breaks the unique index or check constraint being added.
     #[error("row {primary_key} breaks element {element_id} of table {table_id}")]
     ConstraintViolation {
@@ -189,22 +193,16 @@ pub trait LeaseClock: BoundedClock {
 impl LeaseClock for ShmBoundedClock {
     #[inline]
     fn reading(&self) -> Result<TimeInterval, SchemaRefusal> {
-        let bounds = self.now_bounds();
-        if self.is_disrupted() {
-            return Err(SchemaRefusal::ClockDisrupted);
-        }
-        Ok(bounds)
+        self.now_bounds_checked()
+            .ok_or(SchemaRefusal::ClockDisrupted)
     }
 }
 
 impl LeaseClock for SimulatedBoundedClock {
     #[inline]
     fn reading(&self) -> Result<TimeInterval, SchemaRefusal> {
-        let bounds = self.now_bounds();
-        if self.is_disrupted() {
-            return Err(SchemaRefusal::ClockDisrupted);
-        }
-        Ok(bounds)
+        self.now_bounds_checked()
+            .ok_or(SchemaRefusal::ClockDisrupted)
     }
 }
 
@@ -218,10 +216,10 @@ impl LeaseClock for LocalHlcClock {
 /// Marks a free slot; [`SchemaLeaseCache::install`] refuses it as a table id.
 const FREE_SLOT: u64 = u64::MAX;
 
-/// A read and one retry. Leases are rewritten by one renewer, a lease term apart, so a read that
-/// overlaps a rewrite twice has caught the renewer stalled inside one; it refuses rather than
-/// wait on it.
-const READ_ATTEMPTS: usize = 2;
+/// Reads of a slot before refusing with [`SchemaRefusal::LeaseContended`] rather than waiting on
+/// a stalled writer: one per byte of the slot, the derivation of the shm clock cell's seqlock
+/// spin budget (`SEQLOCK_SPIN_BUDGET`, `crates/engine/storage/versioned/shm_clock.rs:29`).
+const READ_ATTEMPTS: usize = std::mem::size_of::<LeaseSlot>();
 
 struct LeaseSlot {
     table_id: AtomicU64,
@@ -376,9 +374,10 @@ impl SchemaLeaseCache {
                 version: slot.version.load(Ordering::Relaxed),
                 lease_expiry_hlc: slot.expiry.load(Ordering::Relaxed),
             };
+            fence(Ordering::Acquire);
             let newer =
                 (held.version, held.lease_expiry_hlc) >= (lease.version, lease.lease_expiry_hlc);
-            if newer && slot.seq.load(Ordering::Acquire) == before {
+            if newer && slot.seq.load(Ordering::Relaxed) == before {
                 return Ok(LeaseInstall::KeptNewer { held });
             }
         }
@@ -554,6 +553,125 @@ mod tests {
                 .fold((0, 0), |(a, b), (r, c)| (a + r, b + c))
         });
         assert!(reads >= 3, "{reads} reads, {contended} contended");
+    }
+
+    /// Installers racing on one slot never report a torn held lease: every `KeptNewer` holds a
+    /// pair one installer wrote (`expiry == 2 * version`).
+    #[test]
+    fn concurrent_installers_never_report_a_torn_held_lease() {
+        let leases = cache(1);
+        let lease = |version: u64| SchemaLease {
+            table_id: 3,
+            version,
+            lease_expiry_hlc: version * 2,
+        };
+        leases.install(lease(1)).unwrap();
+        let (upward, stale, per_writer) = (2u64, 2u64, 100_000u64);
+        let kept = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..upward + stale)
+                .map(|writer| {
+                    let leases = &leases;
+                    scope.spawn(move || {
+                        let mut kept = 0u64;
+                        for i in 0..per_writer {
+                            let version = if writer < upward {
+                                2 + i * upward + writer
+                            } else {
+                                1
+                            };
+                            match leases.install(lease(version)) {
+                                Ok(LeaseInstall::KeptNewer { held }) => {
+                                    assert_eq!(held.lease_expiry_hlc, held.version * 2, "torn");
+                                    kept += 1;
+                                }
+                                Ok(LeaseInstall::Installed)
+                                | Err(SchemaRefusal::LeaseContended { table_id: 3 }) => {}
+                                Err(other) => panic!("{other:?}"),
+                            }
+                        }
+                        kept
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).sum::<u64>()
+        });
+        assert!(kept > 0, "no install raced a newer lease");
+    }
+
+    /// A reading whose own observation found the clock disrupted is refused even when another
+    /// reader recovers the clock before the reading returns: every reading accepted bounds true
+    /// time as it stood when the reading began (`latest >= truth`).
+    #[test]
+    fn a_disrupted_observation_is_refused_even_when_another_reader_recovers_the_clock() {
+        use amphora_engine::storage::versioned::shm_clock::{ShmClockCell, ShmClockStatus};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        const STEP: u64 = 1 << 32;
+        const LEASE: u64 = 1 << 40;
+        let start = 1u64 << 34;
+        let cell = Arc::new(ShmClockCell::new_local(
+            start - 1,
+            start,
+            start + LEASE,
+            ShmClockStatus::Synchronized,
+        ));
+        let clock = ShmBoundedClock::from_cell(Arc::clone(&cell));
+        let truth = AtomicU64::new(start);
+        let reads = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        let (passed, refused) = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let (mut passed, mut refused) = (0u64, 0u64);
+                while !done.load(Ordering::Acquire) {
+                    let at_start = truth.load(Ordering::SeqCst);
+                    match clock.reading() {
+                        Ok(bounds) => {
+                            assert!(
+                                bounds.latest_ns >= at_start,
+                                "latest {} accepted at true time {at_start}",
+                                bounds.latest_ns
+                            );
+                            passed += 1;
+                        }
+                        Err(SchemaRefusal::ClockDisrupted) => refused += 1,
+                        Err(other) => panic!("{other:?}"),
+                    }
+                    reads.fetch_add(1, Ordering::AcqRel);
+                }
+                (passed, refused)
+            });
+            let mut latest = start;
+            for _ in 0..20_000u64 {
+                cell.publish(
+                    latest - 1,
+                    latest,
+                    latest + LEASE,
+                    ShmClockStatus::Disrupted,
+                )
+                .unwrap();
+                truth.store(latest + STEP / 2, Ordering::SeqCst);
+                let seen = reads.load(Ordering::Acquire);
+                while reads.load(Ordering::Acquire) < seen + 2 && !reader.is_finished() {
+                    std::hint::spin_loop();
+                }
+                latest += STEP;
+                cell.publish(
+                    latest - 1,
+                    latest,
+                    latest + LEASE,
+                    ShmClockStatus::Synchronized,
+                )
+                .unwrap();
+                let _ = clock.now_bounds();
+            }
+            done.store(true, Ordering::Release);
+            reader.join().unwrap()
+        });
+        assert!(
+            passed > 0 && refused > 0,
+            "{passed} passed, {refused} refused"
+        );
     }
 
     #[test]

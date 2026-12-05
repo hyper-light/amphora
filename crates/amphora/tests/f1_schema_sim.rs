@@ -72,9 +72,22 @@ struct World {
     last_commit_hlc: u64,
     entries: BTreeMap<u64, (Option<u64>, u64)>,
     kind: Option<SchemaElementKind>,
+    /// The largest job id the element's storage has seen: its fence.
+    fence: u64,
 }
 
 impl World {
+    fn admit(&mut self, job_id: u64) -> Result<(), SchemaRefusal> {
+        if job_id < self.fence {
+            return Err(SchemaRefusal::JobFenced {
+                job_id,
+                current: self.fence,
+            });
+        }
+        self.fence = job_id;
+        Ok(())
+    }
+
     fn latest(&self, pk: u64) -> Option<u64> {
         self.rows
             .get(&pk)
@@ -122,7 +135,8 @@ impl World {
 }
 
 impl BackfillTarget for World {
-    fn close_snapshot(&mut self, at_least_hlc: u64) -> Result<u64, SchemaRefusal> {
+    fn close_snapshot(&mut self, at_least_hlc: u64, job_id: u64) -> Result<u64, SchemaRefusal> {
+        self.admit(job_id)?;
         self.last_commit_hlc = self.last_commit_hlc.max(at_least_hlc);
         Ok(self.last_commit_hlc)
     }
@@ -158,7 +172,9 @@ impl BackfillTarget for World {
         &mut self,
         row: SnapshotRow,
         guard_hlc: u64,
+        job_id: u64,
     ) -> Result<InstallOutcome, SchemaRefusal> {
+        self.admit(job_id)?;
         if let Some((key, hlc)) = self.entries.get(&row.primary_key) {
             if *hlc > guard_hlc {
                 return Ok(InstallOutcome::SkippedNewer);
@@ -177,7 +193,8 @@ impl BackfillTarget for World {
         Ok(InstallOutcome::Installed)
     }
 
-    fn purge(&mut self) -> Result<u64, SchemaRefusal> {
+    fn purge(&mut self, job_id: u64) -> Result<u64, SchemaRefusal> {
+        self.admit(job_id)?;
         let purged = u64::try_from(self.entries.len()).unwrap();
         self.entries.clear();
         Ok(purged)
@@ -604,7 +621,7 @@ impl Sim {
             }
             Some(e) => {
                 assert_eq!(e.state, SchemaElementState::Public);
-                coordinator.drop_element(TABLE, ELEMENT, e.kind).unwrap();
+                coordinator.drop_element(TABLE, ELEMENT).unwrap();
             }
         }
     }
@@ -1053,7 +1070,7 @@ fn s14_6_3_cancel_mid_backfill_reverses_through_delete_only_and_leaks_nothing() 
         })
     );
     SchemaCoordinator::new(&sim.store)
-        .drop_element(TABLE, ELEMENT, SchemaElementKind::Index)
+        .drop_element(TABLE, ELEMENT)
         .unwrap();
     assert_eq!(
         SchemaCoordinator::new(&sim.store).cancel(TABLE, ELEMENT),
@@ -1085,11 +1102,117 @@ fn s14_6_3_a_unique_violation_in_backfill_reverts_and_purges() {
     sim.assert_clean("unique violation");
 }
 
-/// Item 14.6's lease-cost criterion: the per-statement check, measured here only for the report
-/// (release builds; no timing is asserted).
+fn drive_until(
+    store: &InMemoryMeta2SchemaStore,
+    clock: &LocalHlcClock,
+    world: &mut World,
+    pace: &BackfillPaceBudget,
+    scratch: &mut Vec<SnapshotRow>,
+    stop: fn(&StepOutcome) -> bool,
+) -> StepOutcome {
+    for _ in 0..256 {
+        let outcome = SchemaCoordinator::new(store)
+            .step(
+                TABLE,
+                ELEMENT,
+                clock,
+                BackfillContext {
+                    target: &mut *world,
+                    pace,
+                    pressure: ForegroundPressure {
+                        waiting_ops: 0,
+                        idle_ns: ROW_COST_NS,
+                    },
+                    scratch: &mut *scratch,
+                },
+            )
+            .unwrap();
+        if stop(&outcome) {
+            return outcome;
+        }
+    }
+    panic!("the job never reached its stop");
+}
+
+fn indexed(world: &World) -> Vec<(u64, u64)> {
+    world
+        .entries
+        .iter()
+        .filter_map(|(pk, (value, _))| value.map(|v| (*pk, v)))
+        .collect()
+}
+
+/// Counterexample C: a coordinator delayed inside an ended job's backfill or purge never touches
+/// the storage the element's next job built: its late install would index a deleted row, and its
+/// late purge would empty a public index.
 #[test]
-fn lease_check_cost_report() {
-    let iterations = 4_000_000u64;
+fn a_late_install_or_purge_from_an_ended_job_never_touches_the_next_jobs_index() {
+    let store = InMemoryMeta2SchemaStore::new(1, 1);
+    store.create_table(TABLE).unwrap();
+    let clock = LocalHlcClock::new(START_NS);
+    let mut world = World::default();
+    for pk in 0..4 {
+        let ts = world.commit(START_NS);
+        world.rows.entry(pk).or_default().push((ts, Some(pk)));
+    }
+    let pace = BackfillPaceBudget::new(NonZeroUsize::new(8).unwrap());
+    let mut scratch = Vec::with_capacity(8);
+    let coordinator = SchemaCoordinator::new(&store);
+
+    let ended = coordinator
+        .add(TABLE, ELEMENT, SchemaElementKind::Index)
+        .unwrap();
+    let StepOutcome::BackfillStarted { snapshot_hlc } =
+        drive_until(&store, &clock, &mut world, &pace, &mut scratch, |o| {
+            matches!(o, StepOutcome::BackfillStarted { .. })
+        })
+    else {
+        panic!("drive_until stops only at BackfillStarted")
+    };
+    let stale = SnapshotRow {
+        primary_key: 0,
+        value: 0,
+        row_hlc: world.rows[&0][0].0,
+    };
+    coordinator.cancel(TABLE, ELEMENT).unwrap();
+    drive_until(&store, &clock, &mut world, &pace, &mut scratch, |o| {
+        matches!(o, StepOutcome::Finished { .. })
+    });
+    let ts = world.commit(START_NS);
+    world.rows.get_mut(&0).unwrap().push((ts, None));
+
+    let next = coordinator
+        .add(TABLE, ELEMENT, SchemaElementKind::Index)
+        .unwrap();
+    let finished = drive_until(&store, &clock, &mut world, &pace, &mut scratch, |o| {
+        matches!(o, StepOutcome::Finished { .. })
+    });
+    assert!(matches!(
+        finished,
+        StepOutcome::Finished {
+            state: SchemaElementState::Public,
+            ..
+        }
+    ));
+    assert_eq!(indexed(&world), [(1, 1), (2, 2), (3, 3)]);
+
+    let fenced = Err(SchemaRefusal::JobFenced {
+        job_id: ended.job_id,
+        current: next.job_id,
+    });
+    assert_eq!(
+        world.install_unless_newer(stale, snapshot_hlc, ended.job_id),
+        fenced
+    );
+    assert_eq!(indexed(&world), [(1, 1), (2, 2), (3, 3)]);
+    assert_eq!(world.purge(ended.job_id), fenced.map(|_| 0));
+    assert_eq!(indexed(&world), [(1, 1), (2, 2), (3, 3)]);
+}
+
+/// The per-statement check passes a valid lease on every clock, read directly and through the
+/// lease cache; the check's cost is a benchmark's to measure (`bench/`), not a test's.
+#[test]
+fn the_per_statement_check_passes_a_valid_lease_on_every_clock() {
     let local = LocalHlcClock::new(START_NS);
     let simulated = clock(START_NS, 0, 1_000);
     let leases = SchemaLeaseCache::new(NonZeroUsize::new(4).unwrap());
@@ -1099,46 +1222,8 @@ fn lease_check_cost_report() {
         lease_expiry_hlc: START_NS + TERM,
     };
     leases.install(lease).unwrap();
-    let mut ok = 0u64;
-    let started = std::time::Instant::now();
-    for i in 0..iterations {
-        ok += u64::from(
-            lease
-                .assert_valid(std::hint::black_box(START_NS + (i & 1023)))
-                .is_ok(),
-        );
-    }
-    let raw = started.elapsed();
-    let started = std::time::Instant::now();
-    for _ in 0..iterations {
-        ok += u64::from(
-            std::hint::black_box(&lease)
-                .assert_valid_with_clock(&local)
-                .is_ok(),
-        );
-    }
-    let local_clock = started.elapsed();
-    let started = std::time::Instant::now();
-    for _ in 0..iterations {
-        ok += u64::from(leases.check(TABLE, std::hint::black_box(&local)).is_ok());
-    }
-    let cached = started.elapsed();
-    let started = std::time::Instant::now();
-    for _ in 0..iterations {
-        ok += u64::from(
-            leases
-                .check(TABLE, std::hint::black_box(&simulated))
-                .is_ok(),
-        );
-    }
-    let shm = started.elapsed();
-    assert_eq!(ok, 4 * iterations);
-    let per = |d: std::time::Duration| d.as_nanos() as f64 / iterations as f64;
-    eprintln!(
-        "lease check ns/op: assert_valid {:.2}, with LocalHlcClock {:.2}, cache+LocalHlcClock {:.2}, cache+ShmBoundedClock {:.2}",
-        per(raw),
-        per(local_clock),
-        per(cached),
-        per(shm)
-    );
+    assert_eq!(lease.assert_valid(START_NS + TERM - 1), Ok(()));
+    assert_eq!(lease.assert_valid_with_clock(&local), Ok(()));
+    assert_eq!(leases.check(TABLE, &local), Ok(lease));
+    assert_eq!(leases.check(TABLE, &simulated), Ok(lease));
 }
