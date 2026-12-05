@@ -283,6 +283,62 @@ fn a_write_refused_at_commit_for_skew_is_run_again_until_it_commits() {
     assert_eq!(sum.rows, vec![vec![Value::Integer(CLIENTS * WRITES)]]);
 }
 
+/// AC-NS.2.1: a connection's multi-statement writes (its transaction control compiled once for the
+/// connection) on either side of schema changes, its own and another connection's. Expect each
+/// write acknowledged and every row written, with the new columns' values.
+#[test]
+fn multi_statement_writes_go_on_across_schema_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut a = tcp(&daemon);
+    let mut b = tcp(&daemon);
+    a.write(vec![
+        st("CREATE TABLE t (x INTEGER PRIMARY KEY)", vec![]),
+        st("INSERT INTO t VALUES (1)", vec![]),
+    ])
+    .unwrap();
+    b.write(vec![
+        st("ALTER TABLE t ADD COLUMN y INTEGER DEFAULT 0", vec![]),
+        st("INSERT INTO t VALUES (2, 2)", vec![]),
+    ])
+    .unwrap();
+    a.write(vec![
+        st("INSERT INTO t VALUES (3, 3)", vec![]),
+        st("UPDATE t SET y = 10 WHERE x = 1", vec![]),
+    ])
+    .unwrap();
+    a.write(vec![
+        st("ALTER TABLE t ADD COLUMN z TEXT DEFAULT 'z'", vec![]),
+        st("INSERT INTO t VALUES (4, 4, 'four')", vec![]),
+    ])
+    .unwrap();
+    b.write(vec![
+        st("INSERT INTO t VALUES (5, 5, 'five')", vec![]),
+        st("UPDATE t SET z = 'two' WHERE x = 2", vec![]),
+    ])
+    .unwrap();
+    let all = a
+        .read(st("SELECT x, y, z FROM t ORDER BY x", vec![]))
+        .unwrap();
+    let row = |x: i64, y: i64, z: &str| {
+        vec![
+            Value::Integer(x),
+            Value::Integer(y),
+            Value::Text(z.to_owned()),
+        ]
+    };
+    assert_eq!(
+        all.rows,
+        vec![
+            row(1, 10, "z"),
+            row(2, 2, "two"),
+            row(3, 3, "z"),
+            row(4, 4, "four"),
+            row(5, 5, "five"),
+        ]
+    );
+}
+
 fn refused(result: anyhow::Result<impl std::fmt::Debug>) -> Refusal {
     let error = result.expect_err("the statement is refused");
     error
