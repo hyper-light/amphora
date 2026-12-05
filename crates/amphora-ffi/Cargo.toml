@@ -17,5 +17,9 @@ parking_lot.workspace = true
 amphora-engine-parser = { path = "../engine-parser" }
 miette.workspace = true
 
+[[bench]]
+name = "handle_scaling"
+harness = false
+
 [lints]
 workspace = true
