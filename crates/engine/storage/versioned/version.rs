@@ -12644,7 +12644,11 @@ mod tests {
         v.abort(filler, &mut d).unwrap();
         v.collect(&mut d).unwrap();
         assert_eq!(v.versioned_rows(), 0);
-        assert_eq!(v.budget_held(), baseline, "credit kept after every transaction ended");
+        assert_eq!(
+            v.budget_held(),
+            baseline,
+            "credit kept after every transaction ended"
+        );
     }
 
     /// S1.5.4 (v1-gemini P1 #5b): buffer a header with OID 100, take a savepoint, buffer one with
