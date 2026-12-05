@@ -1,0 +1,1354 @@
+//! pgbench over Amphora's SQLite wire (SQLITE-W1): pgbench's schema and its `select_only`,
+//! `simple_update` and `tpcb` workloads, each client on its own connection, over TCP
+//! ([`SqlClient`]) or the local socket ([`LocalOwnerClient`]), against a spawned `amphora start`.
+//! Every acknowledged write enters a ledger. After the runs the ledger is checked against the
+//! database; then the server is killed (`SIGKILL` on Unix), restarted on its files and checked
+//! again: no acknowledged write may be lost (T-T1.3.1).
+//!
+//! One JSON line per run and per check on stdout; a Markdown table on stderr.
+//!
+//! `cargo run --release -p amphora --example sqlite_wire_bench -- --amphora-bin <amphora>
+//! --data <empty folder> (--duration-s S | --ops N) [--clients 1,8,32,64] [--scale 1]
+//! [--transport tcp,uds] [--workloads select_only,simple_update,tpcb] [--protocol v2] [--seed 1]`
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead as _, BufReader, Read, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{RwLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use amphora::daemon::{LocalOwnerClient, ServerSpec};
+use amphora::serve::{Keys, SqlClient, Table};
+use amphora_api::{Statement, Value};
+use anyhow::{Context as _, anyhow, bail, ensure};
+
+/// pgbench's scale: one branch, 10 tellers and 100,000 accounts a scale step
+/// (<https://www.postgresql.org/docs/current/pgbench.html>, "-s scale_factor").
+pub const ACCOUNTS_PER_BRANCH: i64 = 100_000;
+pub const TELLERS_PER_BRANCH: i64 = 10;
+/// pgbench's built-in scripts draw `delta` from `random(-5000, 5000)` (pgbench docs, "Built-in
+/// Scripts"). Zero is left out: a dropped write of a zero delta would leave every sum unchanged,
+/// hiding the loss from the ledger's check.
+pub const DELTA_MAX: i64 = 5_000;
+/// SQLite's default bound on one statement's parameters, `SQLITE_MAX_VARIABLE_NUMBER`
+/// (<https://www.sqlite.org/limits.html>, limit 9): the loader's multi-row inserts stay within it
+/// so the same statements run on SQLite 3.54.1.
+pub const SQLITE_MAX_VARIABLES: usize = 32_766;
+
+pub const SELECT_ONLY: &str = "SELECT abalance FROM pgbench_accounts WHERE aid = ?1";
+pub const UPDATE_ACCOUNT: &str =
+    "UPDATE pgbench_accounts SET abalance = abalance + ?1 WHERE aid = ?2";
+pub const UPDATE_TELLER: &str =
+    "UPDATE pgbench_tellers SET tbalance = tbalance + ?1 WHERE tid = ?2";
+pub const UPDATE_BRANCH: &str =
+    "UPDATE pgbench_branches SET bbalance = bbalance + ?1 WHERE bid = ?2";
+pub const INSERT_HISTORY: &str =
+    "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES (?1, ?2, ?3, ?4, ?5)";
+
+pub const SCHEMA: [&str; 4] = [
+    "CREATE TABLE pgbench_branches(bid INTEGER PRIMARY KEY, bbalance INTEGER NOT NULL, filler TEXT)",
+    "CREATE TABLE pgbench_tellers(tid INTEGER PRIMARY KEY, bid INTEGER NOT NULL, tbalance INTEGER NOT NULL, filler TEXT)",
+    "CREATE TABLE pgbench_accounts(aid INTEGER PRIMARY KEY, bid INTEGER NOT NULL, abalance INTEGER NOT NULL, filler TEXT)",
+    "CREATE TABLE pgbench_history(tid INTEGER, bid INTEGER, aid INTEGER, delta INTEGER, mtime INTEGER, filler TEXT)",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Tcp,
+    Uds,
+}
+
+impl Transport {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Uds => "uds",
+        }
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        match text {
+            "tcp" => Ok(Self::Tcp),
+            "uds" => Ok(Self::Uds),
+            other => bail!("unknown transport {other:?}: expected tcp or uds"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workload {
+    SelectOnly,
+    SimpleUpdate,
+    Tpcb,
+}
+
+impl Workload {
+    pub const ALL: [Self; 3] = [Self::SelectOnly, Self::SimpleUpdate, Self::Tpcb];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SelectOnly => "select_only",
+            Self::SimpleUpdate => "simple_update",
+            Self::Tpcb => "tpcb",
+        }
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|w| w.name() == text)
+            .ok_or_else(|| {
+                anyhow!("unknown workload {text:?}: expected select_only, simple_update or tpcb")
+            })
+    }
+}
+
+/// When a client stops: after a wall-clock span, or after a count of its own operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    For(Duration),
+    Ops(u64),
+}
+
+/// The scale's row counts: `scale` branches, 10 tellers and 100,000 accounts a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scale {
+    pub branches: i64,
+    pub tellers: i64,
+    pub accounts: i64,
+}
+
+impl Scale {
+    pub fn new(scale: i64) -> anyhow::Result<Self> {
+        ensure!(scale >= 1, "--scale is at least 1, got {scale}");
+        let tellers = scale
+            .checked_mul(TELLERS_PER_BRANCH)
+            .ok_or_else(|| anyhow!("--scale {scale} overflows the teller count"))?;
+        let accounts = scale
+            .checked_mul(ACCOUNTS_PER_BRANCH)
+            .ok_or_else(|| anyhow!("--scale {scale} overflows the account count"))?;
+        Ok(Self {
+            branches: scale,
+            tellers,
+            accounts,
+        })
+    }
+}
+
+/// SplitMix64 (Steele, Lea, Flood, "Fast splittable pseudorandom number generators", OOPSLA 2014):
+/// one seeded stream per client, so a run's operations replay exactly.
+#[derive(Debug, Clone)]
+pub struct SplitMix64(u64);
+
+impl SplitMix64 {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ z.wrapping_shr(30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ z.wrapping_shr(27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ z.wrapping_shr(31)
+    }
+
+    /// Uniform in `1..=n` by Lemire's multiply-shift ("Fast Random Integer Generation in an
+    /// Interval", ACM TOMACS 2019), whose bias is at most `n / 2^64`.
+    pub fn one_to(&mut self, n: i64) -> anyhow::Result<i64> {
+        let span = u64::try_from(n).context("a draw's bound is positive")?;
+        ensure!(span >= 1, "a draw's bound is positive, got {n}");
+        let wide = u128::from(self.next_u64()).wrapping_mul(u128::from(span));
+        let below = u64::try_from(wide.wrapping_shr(64)).context("a draw past 64 bits")?;
+        i64::try_from(below)
+            .ok()
+            .and_then(|b| b.checked_add(1))
+            .ok_or_else(|| anyhow!("a draw past i64"))
+    }
+
+    /// A non-zero delta in `-DELTA_MAX..=DELTA_MAX`.
+    pub fn delta(&mut self) -> anyhow::Result<i64> {
+        let magnitude = self.one_to(DELTA_MAX)?;
+        Ok(if self.next_u64() & 1 == 0 {
+            magnitude
+        } else {
+            magnitude.checked_neg().unwrap_or(magnitude)
+        })
+    }
+}
+
+/// Latencies in nanoseconds in HdrHistogram's log-linear buckets (<http://hdrhistogram.org>):
+/// each power of two split into `2^SUB_BITS` linear buckets, so each reported quantile is within
+/// `2^-SUB_BITS` (0.78%) above a recorded value, finer than the run-to-run spread a benchmark on a
+/// shared host resolves. Fixed memory: one counter a bucket, whatever the run's length.
+#[derive(Debug, Clone)]
+pub struct Histogram {
+    counts: Vec<u64>,
+    total: u64,
+    max: u64,
+}
+
+const SUB_BITS: u32 = 7;
+
+fn bucket_of(v: u64) -> usize {
+    let msb = u64::BITS
+        .saturating_sub(1)
+        .saturating_sub(v.leading_zeros());
+    if msb <= SUB_BITS {
+        return usize::try_from(v).unwrap_or(usize::MAX);
+    }
+    let shift = msb.saturating_sub(SUB_BITS);
+    let top = v.wrapping_shr(shift);
+    let index = u64::from(shift).wrapping_shl(SUB_BITS).saturating_add(top);
+    usize::try_from(index).unwrap_or(usize::MAX)
+}
+
+fn bucket_high(index: usize) -> u64 {
+    let i = u64::try_from(index).unwrap_or(u64::MAX);
+    if i < 2u64.saturating_pow(SUB_BITS.saturating_add(1)) {
+        return i;
+    }
+    let shift = i.wrapping_shr(SUB_BITS).saturating_sub(1);
+    let top = i.saturating_sub(shift.wrapping_shl(SUB_BITS));
+    let shift = u32::try_from(shift).unwrap_or(u32::MAX);
+    let high = u128::from(top)
+        .saturating_add(1)
+        .checked_shl(shift)
+        .map_or(u128::MAX, |h| h.saturating_sub(1));
+    u64::try_from(high).unwrap_or(u64::MAX)
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Histogram {
+    pub fn new() -> Self {
+        let len = bucket_of(u64::MAX).saturating_add(1);
+        Self {
+            counts: vec![0; len],
+            total: 0,
+            max: 0,
+        }
+    }
+
+    pub fn record(&mut self, nanos: u64) {
+        if let Some(c) = self.counts.get_mut(bucket_of(nanos)) {
+            *c = c.saturating_add(1);
+            self.total = self.total.saturating_add(1);
+            self.max = self.max.max(nanos);
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        for (mine, theirs) in self.counts.iter_mut().zip(&other.counts) {
+            *mine = mine.saturating_add(*theirs);
+        }
+        self.total = self.total.saturating_add(other.total);
+        self.max = self.max.max(other.max);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.total
+    }
+
+    pub fn max(&self) -> u64 {
+        self.max
+    }
+
+    /// The value at `per_10k / 10,000` of the recorded count (nearest rank), in nanoseconds.
+    pub fn quantile(&self, per_10k: u64) -> u64 {
+        if self.total == 0 {
+            return 0;
+        }
+        let wanted = u128::from(self.total)
+            .saturating_mul(u128::from(per_10k))
+            .saturating_add(9_999)
+            .checked_div(10_000)
+            .unwrap_or(0)
+            .max(1);
+        let mut seen = 0u128;
+        for (index, count) in self.counts.iter().enumerate() {
+            seen = seen.saturating_add(u128::from(*count));
+            if seen >= wanted {
+                return bucket_high(index).min(self.max);
+            }
+        }
+        self.max
+    }
+}
+
+/// What the acknowledged writes add up to: each account's, teller's and branch's sum of deltas,
+/// and the history rows they inserted. `uncertain` counts writes whose outcome the client never
+/// learned (a cut connection, a timeout): with any, the ledger can't be exact.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ledger {
+    pub accounts: HashMap<i64, i64>,
+    pub tellers: HashMap<i64, i64>,
+    pub branches: HashMap<i64, i64>,
+    pub history_rows: u64,
+    pub history_delta: i64,
+    pub acked_writes: u64,
+    pub uncertain: u64,
+}
+
+fn credit(map: &mut HashMap<i64, i64>, key: i64, delta: i64) -> anyhow::Result<()> {
+    let sum = map.entry(key).or_insert(0);
+    *sum = sum
+        .checked_add(delta)
+        .ok_or_else(|| anyhow!("the ledger's sum for {key} overflows"))?;
+    Ok(())
+}
+
+impl Ledger {
+    pub fn merge(&mut self, other: &Self) -> anyhow::Result<()> {
+        for (map, theirs) in [
+            (&mut self.accounts, &other.accounts),
+            (&mut self.tellers, &other.tellers),
+            (&mut self.branches, &other.branches),
+        ] {
+            for (&key, &delta) in theirs {
+                credit(map, key, delta)?;
+            }
+        }
+        self.history_rows = self.history_rows.saturating_add(other.history_rows);
+        self.history_delta = self
+            .history_delta
+            .checked_add(other.history_delta)
+            .ok_or_else(|| anyhow!("the ledger's history sum overflows"))?;
+        self.acked_writes = self.acked_writes.saturating_add(other.acked_writes);
+        self.uncertain = self.uncertain.saturating_add(other.uncertain);
+        Ok(())
+    }
+}
+
+/// Where the database disagrees with the ledger of acknowledged writes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Mismatch {
+    #[error("account {id}: balance {found}, its acknowledged deltas sum to {expected}")]
+    Account { id: i64, expected: i64, found: i64 },
+    #[error("teller {id}: balance {found}, its acknowledged deltas sum to {expected}")]
+    Teller { id: i64, expected: i64, found: i64 },
+    #[error("branch {id}: balance {found}, its acknowledged deltas sum to {expected}")]
+    Branch { id: i64, expected: i64, found: i64 },
+    #[error(
+        "history: {found_rows} rows summing {found_delta}, acknowledged {expected_rows} summing {expected_delta}"
+    )]
+    History {
+        expected_rows: u64,
+        found_rows: u64,
+        expected_delta: i64,
+        found_delta: i64,
+    },
+}
+
+/// A spawned `amphora start`, killed when dropped. Started with the PostgreSQL listener off, the
+/// native `Q` listener on an ephemeral loopback port, and the local socket in its data folder.
+pub struct Server {
+    child: Child,
+    bin: PathBuf,
+    data: PathBuf,
+    native: SocketAddr,
+    local: PathBuf,
+    keys: Keys,
+    deadline: Duration,
+}
+
+/// The server's stderr, copied to `log` line by line; its `amphora: serving ..` line also sent to
+/// `ready` (a channel of one, so the copy never waits on a reader that has gone).
+fn copy_stderr(stderr: impl Read, log: &Path, ready: &mpsc::SyncSender<String>) {
+    let Ok(mut file) = std::fs::File::create(log) else {
+        return;
+    };
+    for line in BufReader::new(stderr).lines() {
+        let Ok(line) = line else {
+            return;
+        };
+        if line.starts_with("amphora: serving ") {
+            let _ = ready.try_send(line.clone());
+        }
+        if writeln!(file, "{line}").is_err() {
+            return;
+        }
+    }
+}
+
+impl Server {
+    pub fn start(bin: &Path, data: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(data)
+            .with_context(|| format!("creating the data folder {}", data.display()))?;
+        // The client waits on a request as long as the server's own default deadline does.
+        let deadline = ServerSpec::local(data.to_path_buf()).deadline;
+        let local = data.join("amphora.sock");
+        let mut child = Command::new(bin)
+            .arg("start")
+            .arg("--data")
+            .arg(data)
+            .args(["--pg", "off", "--listen", "127.0.0.1:0", "--local"])
+            .arg(&local)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawning {} start", bin.display()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("the server's stderr was not piped"))?;
+        let log = data.join("server.log");
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let log_for_copy = log.clone();
+        std::thread::Builder::new()
+            .name("amphora-stderr".to_owned())
+            .spawn(move || copy_stderr(stderr, &log_for_copy, &ready_tx))
+            .context("spawning the server's stderr copier")?;
+        let line = match ready_rx.recv_timeout(deadline) {
+            Ok(line) => line,
+            Err(why) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "the server never said it was serving ({why}); its log: {}",
+                    log.display()
+                );
+            }
+        };
+        let mut native = None;
+        for field in line.split_whitespace() {
+            if let Some(addr) = field.strip_prefix("native=") {
+                native = Some(addr.parse::<SocketAddr>().context("the native address")?);
+            }
+        }
+        let Some(native) = native else {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("the server's ready line names no native listener: {line}");
+        };
+        let mut secret =
+            std::fs::read(data.join("secret")).context("reading the server's cluster secret")?;
+        while secret.last().is_some_and(u8::is_ascii_whitespace) {
+            secret.pop();
+        }
+        Ok(Self {
+            child,
+            bin: bin.to_path_buf(),
+            data: data.to_path_buf(),
+            native,
+            local,
+            keys: Keys::plain(secret),
+            deadline,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn connect(&self, transport: Transport) -> anyhow::Result<Client> {
+        match transport {
+            Transport::Tcp => {
+                SqlClient::connect(&self.native.to_string(), &self.keys, self.deadline)
+                    .map(|c| Client::Tcp(Box::new(c)))
+            }
+            Transport::Uds => LocalOwnerClient::connect(&self.local, self.deadline)
+                .map(|c| Client::Uds(Box::new(c))),
+        }
+    }
+
+    /// The server's resident set, as `ps` reads it (in KiB on macOS and Linux).
+    pub fn rss_bytes(&self) -> anyhow::Result<u64> {
+        if cfg!(windows) {
+            bail!("reading the server's resident set needs ps, which Windows lacks");
+        }
+        let out = Command::new("ps")
+            .args(["-o", "rss=", "-p"])
+            .arg(self.pid().to_string())
+            .output()
+            .context("running ps")?;
+        ensure!(out.status.success(), "ps -o rss= failed: {}", out.status);
+        let kib: u64 = String::from_utf8(out.stdout)
+            .context("ps output")?
+            .trim()
+            .parse()
+            .context("ps rss")?;
+        kib.checked_mul(1024)
+            .ok_or_else(|| anyhow!("an RSS past u64 bytes"))
+    }
+
+    /// Kills the server without warning (`SIGKILL` on Unix), waits for it to end, and starts it
+    /// again on the same files: what was acknowledged before the kill must still be there.
+    pub fn kill_and_restart(mut self) -> anyhow::Result<Self> {
+        self.child.kill().context("killing the server")?;
+        self.child.wait().context("waiting for the killed server")?;
+        let (bin, data) = (self.bin.clone(), self.data.clone());
+        drop(self);
+        Self::start(&bin, &data)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One connection, over either transport.
+pub enum Client {
+    Tcp(Box<SqlClient>),
+    Uds(Box<LocalOwnerClient>),
+}
+
+impl Client {
+    pub fn write(&mut self, statements: Vec<Statement>) -> anyhow::Result<Vec<Table>> {
+        match self {
+            Self::Tcp(c) => c.write(statements),
+            Self::Uds(c) => c.write(statements),
+        }
+    }
+
+    pub fn read(&mut self, statement: Statement) -> anyhow::Result<Table> {
+        match self {
+            Self::Tcp(c) => c.read(statement),
+            Self::Uds(c) => c.read(statement),
+        }
+    }
+}
+
+pub fn statement(sql: &str, params: Vec<Value>) -> Statement {
+    Statement {
+        sql: sql.to_owned(),
+        params,
+    }
+}
+
+/// Loads `rows` rows of bound values (made by `values`) with `head` and one `tuple` a row. An
+/// insert binds at most the smaller of SQLite's parameter bound and the wire's (one statement's
+/// parameters are bounded at `amphora_api::TX_MAX`, transport/bounded.rs); a write carries at most
+/// `TX_MAX` inserts, each write one transaction.
+fn load(
+    client: &mut Client,
+    head: &str,
+    tuple: &str,
+    rows: i64,
+    values: impl Fn(i64) -> Vec<Value>,
+) -> anyhow::Result<()> {
+    let width = values(1).len().max(1);
+    let per_insert = amphora_api::TX_MAX
+        .min(SQLITE_MAX_VARIABLES)
+        .checked_div(width)
+        .unwrap_or(1)
+        .max(1);
+    let per_insert = i64::try_from(per_insert).context("rows an insert")?;
+    let mut batch = Vec::new();
+    let mut first = 1i64;
+    while first <= rows {
+        let last = first.saturating_add(per_insert.saturating_sub(1)).min(rows);
+        let mut sql = String::from(head);
+        let mut params = Vec::new();
+        let mut id = first;
+        while id <= last {
+            if id > first {
+                sql.push_str(", ");
+            }
+            sql.push_str(tuple);
+            params.extend(values(id));
+            id = id.saturating_add(1);
+        }
+        batch.push(statement(&sql, params));
+        if batch.len() >= amphora_api::TX_MAX {
+            client
+                .write(std::mem::take(&mut batch))
+                .with_context(|| format!("loading rows up to {last}: {head}"))?;
+        }
+        first = last.saturating_add(1);
+    }
+    if !batch.is_empty() {
+        client
+            .write(batch)
+            .with_context(|| format!("loading the last rows: {head}"))?;
+    }
+    Ok(())
+}
+
+/// Creates pgbench's four tables and fills them for `scale`: every balance 0, history empty.
+pub fn init(client: &mut Client, scale: Scale) -> anyhow::Result<()> {
+    client
+        .write(
+            SCHEMA
+                .iter()
+                .map(|sql| statement(sql, Vec::new()))
+                .collect(),
+        )
+        .context("creating pgbench's tables")?;
+    load(
+        client,
+        "INSERT INTO pgbench_branches(bid, bbalance, filler) VALUES ",
+        "(?, 0, '')",
+        scale.branches,
+        |bid| vec![Value::Integer(bid)],
+    )?;
+    load(
+        client,
+        "INSERT INTO pgbench_tellers(tid, bid, tbalance, filler) VALUES ",
+        "(?, ?, 0, '')",
+        scale.tellers,
+        |tid| {
+            let bid = tid
+                .saturating_sub(1)
+                .checked_div(TELLERS_PER_BRANCH)
+                .unwrap_or(0)
+                .saturating_add(1);
+            vec![Value::Integer(tid), Value::Integer(bid)]
+        },
+    )?;
+    load(
+        client,
+        "INSERT INTO pgbench_accounts(aid, bid, abalance, filler) VALUES ",
+        "(?, ?, 0, '')",
+        scale.accounts,
+        |aid| {
+            let bid = aid
+                .saturating_sub(1)
+                .checked_div(ACCOUNTS_PER_BRANCH)
+                .unwrap_or(0)
+                .saturating_add(1);
+            vec![Value::Integer(aid), Value::Integer(bid)]
+        },
+    )
+}
+
+fn integer(table: &Table, row: usize, column: usize) -> anyhow::Result<i64> {
+    match table.rows.get(row).and_then(|r| r.get(column)) {
+        Some(Value::Integer(v)) => Ok(*v),
+        Some(Value::Null) => Ok(0),
+        other => bail!("expected an integer at row {row} column {column}, got {other:?}"),
+    }
+}
+
+fn balances(client: &mut Client, sql: &str) -> anyhow::Result<BTreeMap<i64, i64>> {
+    let table = client.read(statement(sql, Vec::new()))?;
+    let mut out = BTreeMap::new();
+    for row in 0..table.rows.len() {
+        out.insert(integer(&table, row, 0)?, integer(&table, row, 1)?);
+    }
+    Ok(out)
+}
+
+fn compare(
+    expected: &HashMap<i64, i64>,
+    found: &BTreeMap<i64, i64>,
+    mismatch: fn(i64, i64, i64) -> Mismatch,
+    out: &mut Vec<Mismatch>,
+) {
+    let mut ids: Vec<i64> = expected
+        .iter()
+        .filter(|(_, sum)| **sum != 0)
+        .map(|(id, _)| *id)
+        .chain(found.keys().copied())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        let want = expected.get(&id).copied().unwrap_or(0);
+        let got = found.get(&id).copied().unwrap_or(0);
+        if want != got {
+            out.push(mismatch(id, want, got));
+        }
+    }
+}
+
+/// Every way the database disagrees with `ledger`; empty when every acknowledged write is there
+/// and nothing else moved a balance.
+pub fn verify(client: &mut Client, ledger: &Ledger) -> anyhow::Result<Vec<Mismatch>> {
+    let mut out = Vec::new();
+    let accounts = balances(
+        client,
+        "SELECT aid, abalance FROM pgbench_accounts WHERE abalance <> 0 ORDER BY aid",
+    )?;
+    compare(
+        &ledger.accounts,
+        &accounts,
+        |id, expected, found| Mismatch::Account {
+            id,
+            expected,
+            found,
+        },
+        &mut out,
+    );
+    let tellers = balances(
+        client,
+        "SELECT tid, tbalance FROM pgbench_tellers WHERE tbalance <> 0 ORDER BY tid",
+    )?;
+    compare(
+        &ledger.tellers,
+        &tellers,
+        |id, expected, found| Mismatch::Teller {
+            id,
+            expected,
+            found,
+        },
+        &mut out,
+    );
+    let branches = balances(
+        client,
+        "SELECT bid, bbalance FROM pgbench_branches WHERE bbalance <> 0 ORDER BY bid",
+    )?;
+    compare(
+        &ledger.branches,
+        &branches,
+        |id, expected, found| Mismatch::Branch {
+            id,
+            expected,
+            found,
+        },
+        &mut out,
+    );
+    let history = client.read(statement(
+        "SELECT COUNT(*), SUM(delta) FROM pgbench_history",
+        Vec::new(),
+    ))?;
+    let found_rows = u64::try_from(integer(&history, 0, 0)?).context("history row count")?;
+    let found_delta = integer(&history, 0, 1)?;
+    if found_rows != ledger.history_rows || found_delta != ledger.history_delta {
+        out.push(Mismatch::History {
+            expected_rows: ledger.history_rows,
+            found_rows,
+            expected_delta: ledger.history_delta,
+            found_delta,
+        });
+    }
+    Ok(out)
+}
+
+/// One run: a workload over a transport by `clients` connections until `stop`.
+#[derive(Debug, Clone, Copy)]
+pub struct RunSpec {
+    pub workload: Workload,
+    pub transport: Transport,
+    pub clients: usize,
+    pub stop: Stop,
+    pub scale: Scale,
+    pub seed: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunResult {
+    pub spec: RunSpec,
+    pub ops: u64,
+    pub errors: u64,
+    pub first_error: Option<String>,
+    pub elapsed: Duration,
+    pub latency: Histogram,
+    pub ledger: Ledger,
+    /// The sum of the balances the reads returned: consumed so no read is skipped unseen.
+    pub read_sum: i64,
+    pub server_rss_bytes: u64,
+}
+
+impl RunResult {
+    pub fn per_second(&self) -> f64 {
+        let secs = self.elapsed.as_secs_f64();
+        if secs > 0.0 {
+            self.ops as f64 / secs
+        } else {
+            0.0
+        }
+    }
+}
+
+struct ClientOutcome {
+    ops: u64,
+    errors: u64,
+    first_error: Option<String>,
+    latency: Histogram,
+    ledger: Ledger,
+    read_sum: i64,
+    finished: Instant,
+}
+
+impl ClientOutcome {
+    fn new() -> Self {
+        Self {
+            ops: 0,
+            errors: 0,
+            first_error: None,
+            latency: Histogram::new(),
+            ledger: Ledger::default(),
+            read_sum: 0,
+            finished: Instant::now(),
+        }
+    }
+}
+
+fn now_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_micros()).ok())
+        .unwrap_or(0)
+}
+
+fn affected_one(tables: &[Table], index: usize, what: &str) -> anyhow::Result<()> {
+    let table = tables
+        .get(index)
+        .ok_or_else(|| anyhow!("{what}: no table {index} in the answer"))?;
+    ensure!(
+        table.affected == 1,
+        "{what} changed {} rows, not 1",
+        table.affected
+    );
+    Ok(())
+}
+
+/// One operation of `workload`; `Ok(balance read)` once acknowledged, its writes entered in
+/// `ledger`.
+fn operate(
+    client: &mut Client,
+    workload: Workload,
+    scale: Scale,
+    rng: &mut SplitMix64,
+    ledger: &mut Ledger,
+) -> anyhow::Result<i64> {
+    let aid = rng.one_to(scale.accounts)?;
+    match workload {
+        Workload::SelectOnly => {
+            let table = client.read(statement(SELECT_ONLY, vec![Value::Integer(aid)]))?;
+            ensure!(
+                table.rows.len() == 1,
+                "account {aid}: {} rows",
+                table.rows.len()
+            );
+            integer(&table, 0, 0)
+        }
+        Workload::SimpleUpdate => {
+            let delta = rng.delta()?;
+            let tables = client.write(vec![statement(
+                UPDATE_ACCOUNT,
+                vec![Value::Integer(delta), Value::Integer(aid)],
+            )])?;
+            affected_one(&tables, 0, "the account update")?;
+            credit(&mut ledger.accounts, aid, delta)?;
+            ledger.acked_writes = ledger.acked_writes.saturating_add(1);
+            Ok(0)
+        }
+        Workload::Tpcb => {
+            let bid = rng.one_to(scale.branches)?;
+            let tid = rng.one_to(scale.tellers)?;
+            let delta = rng.delta()?;
+            let tables = client.write(vec![
+                statement(
+                    UPDATE_ACCOUNT,
+                    vec![Value::Integer(delta), Value::Integer(aid)],
+                ),
+                statement(SELECT_ONLY, vec![Value::Integer(aid)]),
+                statement(
+                    UPDATE_TELLER,
+                    vec![Value::Integer(delta), Value::Integer(tid)],
+                ),
+                statement(
+                    UPDATE_BRANCH,
+                    vec![Value::Integer(delta), Value::Integer(bid)],
+                ),
+                statement(
+                    INSERT_HISTORY,
+                    vec![
+                        Value::Integer(tid),
+                        Value::Integer(bid),
+                        Value::Integer(aid),
+                        Value::Integer(delta),
+                        Value::Integer(now_micros()),
+                    ],
+                ),
+            ])?;
+            affected_one(&tables, 0, "the account update")?;
+            affected_one(&tables, 2, "the teller update")?;
+            affected_one(&tables, 3, "the branch update")?;
+            affected_one(&tables, 4, "the history insert")?;
+            let read = tables
+                .get(1)
+                .ok_or_else(|| anyhow!("no balance read in the answer"))?;
+            let balance = integer(read, 0, 0)?;
+            credit(&mut ledger.accounts, aid, delta)?;
+            credit(&mut ledger.tellers, tid, delta)?;
+            credit(&mut ledger.branches, bid, delta)?;
+            ledger.history_rows = ledger.history_rows.saturating_add(1);
+            ledger.history_delta = ledger
+                .history_delta
+                .checked_add(delta)
+                .ok_or_else(|| anyhow!("the history sum overflows"))?;
+            ledger.acked_writes = ledger.acked_writes.saturating_add(1);
+            Ok(balance)
+        }
+    }
+}
+
+/// One client's operations, begun once `gate` opens; none if it opens closed.
+fn client_loop(
+    mut client: Client,
+    spec: RunSpec,
+    index: usize,
+    gate: &RwLock<bool>,
+) -> ClientOutcome {
+    let index = u64::try_from(index).unwrap_or(u64::MAX);
+    let mut rng = SplitMix64::new(spec.seed ^ index.wrapping_mul(0xA24B_AED4_963E_E407));
+    let mut out = ClientOutcome::new();
+    let open = gate.read().map(|go| *go).unwrap_or(false);
+    if !open {
+        return out;
+    }
+    let began = Instant::now();
+    let end = match spec.stop {
+        Stop::For(span) => began.checked_add(span),
+        Stop::Ops(_) => None,
+    };
+    loop {
+        let done = match spec.stop {
+            Stop::Ops(n) => out.ops >= n,
+            Stop::For(_) => end.is_none_or(|end| Instant::now() >= end),
+        };
+        if done {
+            break;
+        }
+        let sent = Instant::now();
+        match operate(
+            &mut client,
+            spec.workload,
+            spec.scale,
+            &mut rng,
+            &mut out.ledger,
+        ) {
+            Ok(balance) => {
+                let nanos = u64::try_from(sent.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                out.latency.record(nanos);
+                out.ops = out.ops.saturating_add(1);
+                out.read_sum = out.read_sum.wrapping_add(balance);
+            }
+            Err(why) => {
+                // A failed exchange leaves its connection unusable, and a failed write's outcome
+                // unknown: the client stops, and the ledger can no longer be exact.
+                out.errors = out.errors.saturating_add(1);
+                if spec.workload != Workload::SelectOnly {
+                    out.ledger.uncertain = out.ledger.uncertain.saturating_add(1);
+                }
+                out.first_error = Some(format!("{why:#}"));
+                break;
+            }
+        }
+    }
+    out.finished = Instant::now();
+    out
+}
+
+/// A client's thread: it connects (a local-socket client keeps its runtime on the thread that
+/// made it), says so on `connected`, and operates once the gate opens.
+fn client_thread(
+    server: &Server,
+    spec: RunSpec,
+    index: usize,
+    gate: &RwLock<bool>,
+    connected: mpsc::Sender<anyhow::Result<()>>,
+) -> ClientOutcome {
+    match server.connect(spec.transport) {
+        Ok(client) => {
+            let _ = connected.send(Ok(()));
+            drop(connected);
+            client_loop(client, spec, index, gate)
+        }
+        Err(why) => {
+            let _ = connected.send(Err(why.context(format!(
+                "connecting client {index} over {}",
+                spec.transport.name()
+            ))));
+            ClientOutcome::new()
+        }
+    }
+}
+
+/// Runs `spec` against `server`. The gate is held shut until every client has connected, so all
+/// begin together and no connecting is timed; a client that can't connect, or a thread that
+/// can't spawn, opens it shut and no client operates.
+pub fn run_one(server: &Server, spec: RunSpec) -> anyhow::Result<RunResult> {
+    ensure!(spec.clients >= 1, "a run needs at least one client");
+    let gate = RwLock::new(false);
+    let (connected_tx, connected_rx) = mpsc::channel();
+    let outcomes = std::thread::scope(|scope| -> anyhow::Result<(Instant, Vec<ClientOutcome>)> {
+        let mut held = gate
+            .write()
+            .map_err(|_| anyhow!("the start gate is poisoned"))?;
+        let mut handles = Vec::with_capacity(spec.clients);
+        let mut refused: Option<anyhow::Error> = None;
+        for i in 0..spec.clients {
+            let (gate, connected) = (&gate, connected_tx.clone());
+            match std::thread::Builder::new()
+                .name(format!("bench-client-{i}"))
+                .spawn_scoped(scope, move || {
+                    client_thread(server, spec, i, gate, connected)
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(why) => {
+                    refused = Some(anyhow::Error::new(why).context("spawning a client thread"));
+                    break;
+                }
+            }
+        }
+        drop(connected_tx);
+        for _ in 0..handles.len() {
+            match connected_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(why)) => {
+                    refused.get_or_insert(why);
+                }
+                Err(_) => {
+                    refused.get_or_insert(anyhow!("a client thread ended before connecting"));
+                    break;
+                }
+            }
+        }
+        *held = refused.is_none();
+        drop(held);
+        let began = Instant::now();
+        let mut outcomes = Vec::with_capacity(handles.len());
+        for handle in handles {
+            outcomes.push(
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("a client thread panicked"))?,
+            );
+        }
+        if let Some(why) = refused {
+            return Err(why);
+        }
+        Ok((began, outcomes))
+    })?;
+    let (began, outcomes) = outcomes;
+    let mut result = RunResult {
+        spec,
+        ops: 0,
+        errors: 0,
+        first_error: None,
+        elapsed: Duration::ZERO,
+        latency: Histogram::new(),
+        ledger: Ledger::default(),
+        read_sum: 0,
+        server_rss_bytes: server.rss_bytes()?,
+    };
+    let mut last = began;
+    for outcome in outcomes {
+        result.ops = result.ops.saturating_add(outcome.ops);
+        result.errors = result.errors.saturating_add(outcome.errors);
+        if result.first_error.is_none() {
+            result.first_error = outcome.first_error;
+        }
+        result.latency.merge(&outcome.latency);
+        result.ledger.merge(&outcome.ledger)?;
+        result.read_sum = result.read_sum.wrapping_add(outcome.read_sum);
+        last = last.max(outcome.finished);
+    }
+    result.elapsed = last.saturating_duration_since(began);
+    Ok(result)
+}
+
+/// Everything a benchmark run is told, parsed once from its arguments.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub amphora_bin: PathBuf,
+    pub data: PathBuf,
+    pub clients: Vec<usize>,
+    pub scale: Scale,
+    pub stop: Stop,
+    pub transports: Vec<Transport>,
+    pub workloads: Vec<Workload>,
+    pub seed: u64,
+}
+
+fn list<T>(text: &str, parse: impl Fn(&str) -> anyhow::Result<T>) -> anyhow::Result<Vec<T>> {
+    let items = text
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(parse)
+        .collect::<anyhow::Result<Vec<T>>>()?;
+    ensure!(!items.is_empty(), "an empty list: {text:?}");
+    Ok(items)
+}
+
+pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
+    let mut flags: HashMap<&str, &str> = HashMap::new();
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let name = flag.as_str();
+        ensure!(
+            matches!(
+                name,
+                "--amphora-bin"
+                    | "--data"
+                    | "--clients"
+                    | "--scale"
+                    | "--duration-s"
+                    | "--ops"
+                    | "--transport"
+                    | "--workloads"
+                    | "--protocol"
+                    | "--seed"
+            ),
+            "unknown argument {name:?}"
+        );
+        let value = rest.next().ok_or_else(|| anyhow!("{name} needs a value"))?;
+        ensure!(
+            flags.insert(name, value.as_str()).is_none(),
+            "{name} given twice"
+        );
+    }
+    let required = |name: &str| {
+        flags
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow!("{name} is required"))
+    };
+    let protocol = flags.get("--protocol").copied().unwrap_or("v2");
+    ensure!(
+        protocol == "v2",
+        "--protocol {protocol}: only v2 (one request in flight a connection) is served; \
+         prepared, pipelined v3 is SQLITE-W3's"
+    );
+    let stop = match (flags.get("--duration-s"), flags.get("--ops")) {
+        (Some(secs), None) => {
+            let secs: f64 = secs.parse().context("--duration-s")?;
+            Stop::For(Duration::try_from_secs_f64(secs).context("--duration-s")?)
+        }
+        (None, Some(ops)) => Stop::Ops(ops.parse().context("--ops")?),
+        _ => bail!("give exactly one of --duration-s and --ops"),
+    };
+    let clients = list(
+        flags.get("--clients").copied().unwrap_or("1,8,32,64"),
+        |c| {
+            let n: usize = c.parse().with_context(|| format!("--clients {c}"))?;
+            ensure!(n >= 1, "--clients counts are at least 1");
+            Ok(n)
+        },
+    )?;
+    Ok(Config {
+        amphora_bin: PathBuf::from(required("--amphora-bin")?),
+        data: PathBuf::from(required("--data")?),
+        clients,
+        scale: Scale::new(
+            flags
+                .get("--scale")
+                .copied()
+                .unwrap_or("1")
+                .parse()
+                .context("--scale")?,
+        )?,
+        stop,
+        transports: list(
+            flags.get("--transport").copied().unwrap_or("tcp,uds"),
+            Transport::parse,
+        )?,
+        workloads: list(
+            flags
+                .get("--workloads")
+                .copied()
+                .unwrap_or("select_only,simple_update,tpcb"),
+            Workload::parse,
+        )?,
+        seed: flags
+            .get("--seed")
+            .copied()
+            .unwrap_or("1")
+            .parse()
+            .context("--seed")?,
+    })
+}
+
+/// The ledger checked against the database while the server ran, and again after it was killed
+/// and restarted on its files.
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub runs: Vec<RunResult>,
+    pub ledger: Ledger,
+    pub live: Vec<Mismatch>,
+    pub after_restart: Vec<Mismatch>,
+}
+
+impl Report {
+    pub fn passed(&self) -> bool {
+        self.runs.iter().all(|r| r.errors == 0)
+            && self.ledger.uncertain == 0
+            && self.live.is_empty()
+            && self.after_restart.is_empty()
+    }
+}
+
+fn stop_text(stop: Stop) -> String {
+    match stop {
+        Stop::For(span) => format!("{}s", span.as_secs_f64()),
+        Stop::Ops(n) => format!("{n} ops/client"),
+    }
+}
+
+pub fn run_json(r: &RunResult) -> String {
+    let us = |ns: u64| ns as f64 / 1_000.0;
+    format!(
+        "{{\"bench\":\"sqlite_wire\",\"workload\":\"{}\",\"transport\":\"{}\",\"protocol\":\"v2\",\
+         \"clients\":{},\"scale\":{},\"stop\":\"{}\",\"ops\":{},\"errors\":{},\"elapsed_s\":{:.6},\
+         \"per_second\":{:.1},\"p50_us\":{:.1},\"p95_us\":{:.1},\"p99_us\":{:.1},\"p999_us\":{:.1},\
+         \"max_us\":{:.1},\"acked_writes\":{},\"read_sum\":{},\"server_rss_bytes\":{}}}",
+        r.spec.workload.name(),
+        r.spec.transport.name(),
+        r.spec.clients,
+        r.spec.scale.branches,
+        stop_text(r.spec.stop),
+        r.ops,
+        r.errors,
+        r.elapsed.as_secs_f64(),
+        r.per_second(),
+        us(r.latency.quantile(5_000)),
+        us(r.latency.quantile(9_500)),
+        us(r.latency.quantile(9_900)),
+        us(r.latency.quantile(9_990)),
+        us(r.latency.max()),
+        r.ledger.acked_writes,
+        r.read_sum,
+        r.server_rss_bytes,
+    )
+}
+
+pub fn verify_json(phase: &str, ledger: &Ledger, mismatches: &[Mismatch]) -> String {
+    format!(
+        "{{\"bench\":\"sqlite_wire_verify\",\"phase\":\"{phase}\",\"acked_writes\":{},\
+         \"uncertain_writes\":{},\"history_rows\":{},\"accounts_moved\":{},\"mismatches\":{},\
+         \"ok\":{}}}",
+        ledger.acked_writes,
+        ledger.uncertain,
+        ledger.history_rows,
+        ledger.accounts.values().filter(|d| **d != 0).count(),
+        mismatches.len(),
+        mismatches.is_empty() && ledger.uncertain == 0,
+    )
+}
+
+pub fn markdown(report: &Report) -> String {
+    let mut out = String::from(
+        "| workload | transport | clients | ops | errors | per second | p50 µs | p95 µs | p99 µs | p99.9 µs | max µs | server RSS MiB |\n\
+         |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+    );
+    for r in &report.runs {
+        let us = |ns: u64| ns as f64 / 1_000.0;
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} |\n",
+            r.spec.workload.name(),
+            r.spec.transport.name(),
+            r.spec.clients,
+            r.ops,
+            r.errors,
+            r.per_second(),
+            us(r.latency.quantile(5_000)),
+            us(r.latency.quantile(9_500)),
+            us(r.latency.quantile(9_900)),
+            us(r.latency.quantile(9_990)),
+            us(r.latency.max()),
+            r.server_rss_bytes as f64 / 1_048_576.0,
+        ));
+    }
+    out.push_str(&format!(
+        "\nacknowledged writes {}, history rows {}, uncertain {}; live check: {} mismatches; \
+         after kill and restart: {} mismatches\n",
+        report.ledger.acked_writes,
+        report.ledger.history_rows,
+        report.ledger.uncertain,
+        report.live.len(),
+        report.after_restart.len(),
+    ));
+    for m in report.live.iter().chain(&report.after_restart) {
+        out.push_str(&format!("- {m}\n"));
+    }
+    out
+}
+
+/// Starts the server, loads the scale, runs every (transport, workload, clients) in that order,
+/// checks the ledger, kills and restarts the server, and checks it again. Each run's JSON line goes
+/// to `jsonl` as it ends.
+pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
+    let admin_transport = config
+        .transports
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow!("no transport to run"))?;
+    let server = Server::start(&config.amphora_bin, &config.data)?;
+    init(&mut server.connect(admin_transport)?, config.scale)?;
+    let mut ledger = Ledger::default();
+    let mut runs = Vec::new();
+    for &transport in &config.transports {
+        for &workload in &config.workloads {
+            for &clients in &config.clients {
+                let result = run_one(
+                    &server,
+                    RunSpec {
+                        workload,
+                        transport,
+                        clients,
+                        stop: config.stop,
+                        scale: config.scale,
+                        seed: config.seed
+                            ^ u64::try_from(runs.len())
+                                .unwrap_or(u64::MAX)
+                                .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    },
+                )?;
+                ledger.merge(&result.ledger)?;
+                writeln!(jsonl, "{}", run_json(&result))?;
+                runs.push(result);
+            }
+        }
+    }
+    let live = verify(&mut server.connect(admin_transport)?, &ledger)?;
+    writeln!(jsonl, "{}", verify_json("live", &ledger, &live))?;
+    let server = server.kill_and_restart()?;
+    let after_restart = verify(&mut server.connect(admin_transport)?, &ledger)?;
+    writeln!(
+        jsonl,
+        "{}",
+        verify_json("after_kill_restart", &ledger, &after_restart)
+    )?;
+    drop(server);
+    Ok(Report {
+        runs,
+        ledger,
+        live,
+        after_restart,
+    })
+}
+
+pub fn main() -> ExitCode {
+    let args: Option<Vec<String>> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string().ok())
+        .collect();
+    let outcome = args
+        .ok_or_else(|| anyhow!("an argument that isn't Unicode"))
+        .and_then(|args| parse_args(&args))
+        .and_then(|config| run(&config, &mut std::io::stdout().lock()));
+    let mut stderr = std::io::stderr().lock();
+    match outcome {
+        Ok(report) => {
+            let _ = write!(stderr, "{}", markdown(&report));
+            if report.passed() {
+                ExitCode::SUCCESS
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "sqlite_wire_bench: FAILED (errors, uncertain writes, or lost writes above)"
+                );
+                ExitCode::from(1)
+            }
+        }
+        Err(why) => {
+            let _ = writeln!(stderr, "sqlite_wire_bench: {why:#}");
+            ExitCode::from(2)
+        }
+    }
+}
