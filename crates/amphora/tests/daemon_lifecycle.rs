@@ -1268,13 +1268,15 @@ fn pg_plaintext_pipelined_after_ssl_request_is_refused_08p01() {
     tcp.write_all(&sent).unwrap();
     let mut answered = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
+    let ended = loop {
         match tcp.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break Ok(()),
             Ok(n) => answered.extend_from_slice(&chunk[..n]),
+            Err(error) => break Err(error.kind()),
         }
-    }
+    };
     assert_eq!(answered.first(), Some(&b'E'), "answer: {answered:?}");
+    assert_eq!(ended, Ok(()), "the refusal ends in a close, not a reset");
     let len = usize::try_from(u32::from_be_bytes(answered[1..5].try_into().unwrap())).unwrap();
     assert_eq!(answered.len(), len + 1, "nothing follows the refusal");
     let fields = pg_error_fields(&answered[5..]);

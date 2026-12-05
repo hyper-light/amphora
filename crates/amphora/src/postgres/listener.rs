@@ -1000,15 +1000,21 @@ enum Drive {
     FinishCommit,
 }
 
+/// The bytes a PostgreSQL backend takes from its socket in one read (`PQ_RECV_BUFFER_SIZE`,
+/// REL_19_0 src/backend/libpq/pqcomm.c): all it holds of what came with an `SSLRequest`.
+const PQ_RECV_BUFFER_SIZE: usize = 8192;
+
 /// Whether the client sent bytes along with its `SSLRequest`: read ahead into `input`, or already
 /// waiting in the socket. A client sends nothing more until it reads the request's answer, so a
-/// byte there now came with the request.
+/// byte there now came with the request. They are taken as PostgreSQL's one read takes them, so
+/// the refusal's close is not a reset (RFC 1122 4.2.2.13) that a client may answer by dropping
+/// the refusal unread.
 fn sent_with_ssl_request(plain: &TcpStream, input: &[u8]) -> Result<bool, hyper_rt::RtError> {
     if !input.is_empty() {
         return Ok(true);
     }
-    let mut probe = [0u8; 1];
-    Ok(matches!(plain.try_read(&mut probe)?, Some(read) if read > 0))
+    let mut sent = [0u8; PQ_RECV_BUFFER_SIZE];
+    Ok(matches!(plain.try_read(&mut sent)?, Some(read) if read > 0))
 }
 
 /// Waits until the off-thread commit that returned [`Next::WaitCommit`] finishes. Never arms
