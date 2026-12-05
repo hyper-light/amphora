@@ -34,7 +34,7 @@ use super::blink::{Comparator, Descender, Leaf};
 use super::durable::Database;
 use super::durable::RowLock;
 use super::overflow;
-use super::version::{GetIntoState, LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree};
+use super::version::{GetIntoCtx, GetIntoState, LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree};
 use crate::error::LimboError;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::cursor::CursorYieldPoint;
@@ -1219,27 +1219,18 @@ impl VersionedCursor {
             self.rows.at.clear();
             self.rows.exact = false;
             self.rows.bytes.extend_from_slice(&key);
+            let ctx = GetIntoCtx {
+                pool: &self.db.v.pool,
+                clock: &self.db.v.clock,
+                snap: &self.snap,
+                check_unsealed,
+            };
             let outcome = if self.db.v.catalog_epoch() == self.catalog_epoch {
-                self.vtree.get_into_checked(
-                    &self.db.v.pool,
-                    &mut self.d,
-                    &self.db.v.clock,
-                    &self.snap,
-                    &key,
-                    &mut self.rows.bytes,
-                    check_unsealed,
-                )?
+                self.vtree
+                    .get_into_checked(ctx, &mut self.d, &key, &mut self.rows.bytes)?
             } else {
                 self.db.v.with_tree(self.tree, |vt| {
-                    vt.get_into_checked(
-                        &self.db.v.pool,
-                        &mut self.d,
-                        &self.db.v.clock,
-                        &self.snap,
-                        &key,
-                        &mut self.rows.bytes,
-                        check_unsealed,
-                    )
+                    vt.get_into_checked(ctx, &mut self.d, &key, &mut self.rows.bytes)
                 })?
             };
             match outcome {

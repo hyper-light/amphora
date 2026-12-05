@@ -38,9 +38,9 @@ use super::pool::{Pool, Room};
 use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{
-    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, FastRedoPayload,
-    Locked, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot, Ts, Txn, TxnScratch,
-    Versioned,
+    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, FastCommitOpts,
+    FastRedoPayload, Locked, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot, Ts, Txn,
+    TxnScratch, Versioned,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -2592,9 +2592,12 @@ impl Database {
         let (ts, lane, _) = self.commit_inner_with_header_opt(
             &mut txn,
             d,
-            None,
-            durability,
-            ScratchRecycle::Extract,
+            CommitOpts {
+                fixed_lane: None,
+                durability,
+                recycle: ScratchRecycle::Extract,
+                oid_floor: 0,
+            },
             Some(&mut scratch),
             with,
         )?;
@@ -2613,9 +2616,12 @@ impl Database {
         self.commit_inner_with_header_opt(
             txn,
             d,
-            None,
-            durability,
-            ScratchRecycle::KeepInPlace,
+            CommitOpts {
+                fixed_lane: None,
+                durability,
+                recycle: ScratchRecycle::KeepInPlace,
+                oid_floor: 0,
+            },
             None,
             with,
         )
@@ -2640,9 +2646,12 @@ impl Database {
         let (ts, lane, _) = self.commit_inner_with_header_opt(
             &mut txn,
             d,
-            fixed_lane,
-            CommitDurability::from_durable_flag(durable),
-            recycle,
+            CommitOpts {
+                fixed_lane,
+                durability: CommitDurability::from_durable_flag(durable),
+                recycle,
+                oid_floor: 0,
+            },
             if keep_scratch {
                 Some(&mut scratch)
             } else {
@@ -2671,9 +2680,12 @@ impl Database {
         let (ts, lane, header) = self.commit_inner_with_header_opt(
             &mut txn,
             d,
-            fixed_lane,
-            CommitDurability::from_durable_flag(durable),
-            recycle,
+            CommitOpts {
+                fixed_lane,
+                durability: CommitDurability::from_durable_flag(durable),
+                recycle,
+                oid_floor: 0,
+            },
             if keep_scratch {
                 Some(&mut scratch)
             } else {
@@ -2684,30 +2696,17 @@ impl Database {
         Ok((ts, lane, scratch, header))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn commit_inner_with_header_opt(
         &self,
         txn: &mut Txn,
         d: &mut Descender,
-        fixed_lane: Option<LaneId>,
-        durability: CommitDurability,
-        recycle: ScratchRecycle,
+        mut opts: CommitOpts,
         scratch_out: Option<&mut Option<TxnScratch>>,
         with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<HeaderMetadata>)> {
         let oid_hw = txn.pg_next_oid_high_water();
-        match self.commit_once(
-            txn,
-            d,
-            CommitOpts {
-                fixed_lane,
-                durability,
-                recycle,
-                oid_floor: oid_hw,
-            },
-            scratch_out,
-            with,
-        ) {
+        opts.oid_floor = opts.oid_floor.max(oid_hw);
+        match self.commit_once(txn, d, opts, scratch_out, with) {
             Ok(ok) => Ok(ok),
             Err(e) => {
                 // S1.5.4: a failed commit that spent OIDs returns with its high-water mark durable,
@@ -2755,10 +2754,12 @@ impl Database {
                 let (ts, lane, scratch) = self.v.commit_logged_fast_in_place(
                     txn,
                     d,
-                    opts.recycle,
-                    defer_visible,
+                    FastCommitOpts {
+                        recycle: opts.recycle,
+                        defer_visible,
+                        fixed_lane: opts.fixed_lane,
+                    },
                     &self.redo,
-                    opts.fixed_lane,
                     |redo| {
                         changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
                         Lz4ScratchInner::prepare_frame_fast_inline(

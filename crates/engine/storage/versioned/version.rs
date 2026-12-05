@@ -203,6 +203,15 @@ pub(crate) enum GetIntoState {
     NewerCommitted,
 }
 
+/// Read context and unsealed-epoch check option for [`VTree::get_into_checked`].
+#[derive(Clone, Copy)]
+pub(crate) struct GetIntoCtx<'a> {
+    pub(crate) pool: &'a Pool,
+    pub(crate) clock: &'a Clock,
+    pub(crate) snap: &'a Snapshot,
+    pub(crate) check_unsealed: bool,
+}
+
 /// What a version's writer is, resolved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Writer {
@@ -2679,6 +2688,14 @@ pub(crate) enum FastRedoPayload<'a> {
     Raw,
     /// Small LZ4-compressed frame payload borrowed from caller stack scratch.
     Slice(&'a [u8]),
+}
+
+/// Per-commit options for [`Versioned::commit_logged_fast_in_place`].
+#[derive(Clone, Copy)]
+pub(crate) struct FastCommitOpts {
+    pub(crate) recycle: ScratchRecycle,
+    pub(crate) defer_visible: bool,
+    pub(crate) fixed_lane: Option<LaneId>,
 }
 
 /// Validation commit history guarded by `Versioned::recent`, tracking the exact count of kept
@@ -7203,26 +7220,39 @@ impl VTree {
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         Ok(matches!(
-            self.get_into_checked(pool, d, clock, snap, key, out, false)?,
+            self.get_into_checked(
+                GetIntoCtx {
+                    pool,
+                    clock,
+                    snap,
+                    check_unsealed: false,
+                },
+                d,
+                key,
+                out,
+            )?,
             GetIntoState::Found
         ))
     }
 
     /// Like [`VTree::get_into`], optionally reporting [`GetIntoState::NewerCommitted`] when
-    /// `check_unsealed` is true, an unsealed parallel commit epoch is active, and the probed key
-    /// carries a committed head newer than `snap.start` so autocommit writes can seal & renew
-    /// lazily for exact read-your-writes semantics without penalizing disjoint inserts.
-    #[allow(clippy::too_many_arguments)]
+    /// `ctx.check_unsealed` is true, an unsealed parallel commit epoch is active, and the probed
+    /// key carries a committed head newer than `ctx.snap.start` so autocommit writes can seal &
+    /// renew lazily for exact read-your-writes semantics without penalizing disjoint inserts.
+    #[inline]
     pub(crate) fn get_into_checked(
         &self,
-        pool: &Pool,
+        ctx: GetIntoCtx<'_>,
         d: &mut Descender,
-        clock: &Clock,
-        snap: &Snapshot,
         key: &[u8],
         out: &mut Vec<u8>,
-        check_unsealed: bool,
     ) -> Result<GetIntoState> {
+        let GetIntoCtx {
+            pool,
+            clock,
+            snap,
+            check_unsealed,
+        } = ctx;
         let out_start = out.len();
         let h0 = self.head_state.load(Ordering::Acquire);
         let clean_before = (h0 & HEAD_ANY_BIT) == 0;
@@ -9525,17 +9555,20 @@ impl Versioned {
     /// same validation, catalog check, `kept`, status publish, redo append, stamping, and `forget`
     /// pipeline, sequencing non-conflicting commits via the epoch-packed parallel path and
     /// read-validating commits via the built-in flat combiner (`AC-NS.2.1`).
-    #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn commit_logged_fast_in_place<'a>(
         &self,
         txn: &mut Txn,
         d: &mut Descender,
-        recycle: ScratchRecycle,
-        defer_visible: bool,
+        opts: FastCommitOpts,
         redo: &'a Arc<Redo>,
-        fixed_lane: Option<LaneId>,
         prepare: impl FnOnce(&RedoBuf) -> Result<(PreparedFrame, FastRedoPayload<'a>)>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
+        let FastCommitOpts {
+            recycle,
+            defer_visible,
+            fixed_lane,
+        } = opts;
         let (ts, lane, scratch) = self.commit_logged_inner(
             txn,
             d,
