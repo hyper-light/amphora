@@ -335,10 +335,10 @@ enum ShardEviction<'a> {
     None,
 }
 
-/// Largest power-of-two shard count `<= max_shards` keeping at least one hardware slab segment of
-/// frames per shard (`no-shared-writes`, `no-picked-constants`).
-fn eviction_shard_count(frames: usize, slab_align: usize, max_shards: usize) -> usize {
-    let min_frames_per_shard = slab_align.checked_div(PAGE_SIZE).unwrap_or(1).max(1);
+/// Largest power-of-two shard count `<= max_shards` keeping at least `min_shard_bytes` of frames
+/// per shard (`no-shared-writes`, `no-picked-constants`).
+fn eviction_shard_count(frames: usize, min_shard_bytes: usize, max_shards: usize) -> usize {
+    let min_frames_per_shard = min_shard_bytes.checked_div(PAGE_SIZE).unwrap_or(1).max(1);
     let raw = frames
         .checked_div(min_frames_per_shard)
         .unwrap_or(1)
@@ -1042,9 +1042,8 @@ impl Pool {
             .collect();
         // A machine whose profile can't be read aligns slabs to the page: the alignment every
         // frame needs whatever the machine, so the pool still works, without its huge-page slabs.
-        let slab_align = MachineProfile::current()
-            .map(|profile| profile.slab_align_bytes())
-            .unwrap_or(PAGE_SIZE);
+        let profile = MachineProfile::current().ok();
+        let slab_align = profile.map_or(PAGE_SIZE, |profile| profile.slab_align_bytes());
         let effective_align = match &source {
             Some(src) => {
                 let room_bytes = src.room().unwrap_or(u64::MAX);
@@ -1057,7 +1056,14 @@ impl Pool {
         let stripes = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
             .next_power_of_two();
-        let shard_count = eviction_shard_count(frames, effective_align, stripes);
+        // A thread evicts from its own shard first ([`Pool::evict_ring`]), so a shard must hold a
+        // working set worth sweeping: at least a core's private cache of frames (its L2, else its
+        // L1d, where the system says them), and never less than a slab segment. A pool under two
+        // such shards keeps one global ring.
+        let min_shard_bytes = profile
+            .and_then(|profile| profile.l2_bytes.or(profile.l1d_bytes))
+            .map_or(effective_align, |cache| cache.get().max(effective_align));
+        let shard_count = eviction_shard_count(frames, min_shard_bytes, stripes);
         let eviction_shards: Box<[EvictionShard]> = (0..shard_count)
             .map(|_| EvictionShard::new(EvictionPolicy::Sieve))
             .collect();
@@ -4484,5 +4490,35 @@ mod tests {
             buffers_after < buffers_before + 128,
             "expected settled clean frames to be reused (before={buffers_before}, after={buffers_after})"
         );
+    }
+
+    /// `AC-NS.2.1`. Do: size eviction shards for pools of 8 frames up to a million at a 4 MiB
+    /// per-shard minimum (1,024 frames), then open an 8-frame pool, fill it with pages 1 to 8,
+    /// read 2 to 8 again and read page 9. Expect: 1 shard below 2,048 frames, 2 at 2,048, all 32
+    /// at a million; the 8-frame pool keeps one ring, so page 9 takes page 1's frame, the one page
+    /// not read since it came in, whichever thread reads.
+    #[test]
+    fn small_pools_keep_one_eviction_ring_and_large_pools_shard_per_l2() {
+        let four_mib = 4 << 20;
+        assert_eq!(eviction_shard_count(8, four_mib, 32), 1);
+        assert_eq!(eviction_shard_count(2_047, four_mib, 32), 1);
+        assert_eq!(eviction_shard_count(2_048, four_mib, 32), 2);
+        assert_eq!(eviction_shard_count(1 << 20, four_mib, 32), 32);
+        assert_eq!(eviction_shard_count(1 << 20, four_mib, 1), 1);
+
+        let pool = Pool::backed(8, data_disk(9), 9).unwrap();
+        pool.set_read_ahead(false);
+        assert_eq!(pool.eviction_shards.len(), 1);
+        for p in 1..=8 {
+            let _ = pool.read(p).unwrap();
+        }
+        for p in 2..=8 {
+            let _ = pool.read(p).unwrap();
+        }
+        let _ = pool.read(9).unwrap();
+        assert_eq!(pool.version(1).unwrap(), u64::MAX);
+        for p in 2..=9 {
+            assert_ne!(pool.version(p).unwrap(), u64::MAX, "page {p}");
+        }
     }
 }
