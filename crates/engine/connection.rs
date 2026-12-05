@@ -2537,8 +2537,11 @@ impl Connection {
         self.prepare_context_generation.load(Ordering::Acquire)
     }
 
+    /// A count of this connection's main-schema mutations, replacements and rollbacks, each
+    /// bracketed by a [`SchemaMutationGuard`]: unchanged exactly while its schema is, so a cache of
+    /// what the schema answers holds while this does.
     #[inline]
-    pub(crate) fn schema_generation(&self) -> u64 {
+    pub fn schema_generation(&self) -> u64 {
         self.temp.main_schema_generation.load(Ordering::Acquire)
     }
 

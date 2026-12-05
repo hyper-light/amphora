@@ -13,7 +13,6 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 
 use amphora_engine::dialect::postgres::{from_engine, to_engine};
-use amphora_engine::schema::Schema;
 use amphora_engine::storage::versioned::memory::Source;
 use amphora_engine::storage::versioned::switch::Level;
 use amphora_engine::storage::versioned::txn_policy::TxnPolicy;
@@ -166,16 +165,14 @@ struct Catalog {
     reads: Cell<u64>,
 }
 
-/// What the catalog answered of one schema of the connection's (19's relcache,
+/// What the catalog answered of the connection's schema at one of its generations (19's relcache,
 /// src/backend/utils/cache/relcache.c, emptied by `RelationCacheInvalidate`): each answer is a
-/// function of the schema alone,
-/// since `pg_class` and `pg_attribute` are the built-in rows and the schema's tables. A schema is
-/// never changed in place while a `Weak` to it is held (`Schema::try_make_mut` copies it, as
-/// `Arc::get_mut` refuses), and the `Weak` keeps a later schema from taking its address, so the
-/// answers hold exactly while the connection's schema is the one they were given of.
+/// function of the schema alone, since `pg_class` and `pg_attribute` are the built-in rows and the
+/// schema's tables, and [`Connection::schema_generation`] changes with every mutation, replacement
+/// and rollback of the schema and never repeats, so the answers hold exactly while it is unchanged.
 #[derive(Default)]
 struct Answers {
-    schema: Weak<Schema>,
+    generation: Option<u64>,
     namespaces: BTreeMap<String, Option<u32>>,
     relations: BTreeMap<u32, BTreeMap<String, Option<u32>>>,
     names: BTreeMap<u32, Option<(u32, String)>>,
@@ -201,24 +198,24 @@ impl Catalog {
     fn answers(&self) -> Option<RefMut<'_, Answers>> {
         let conn = self.conn.as_ref()?;
         conn.maybe_update_schema();
-        let schema = conn.current_schema();
+        let generation = Some(conn.schema_generation());
         let mut answers = self.answers.try_borrow_mut().ok()?;
-        if !std::ptr::eq(answers.schema.as_ptr(), Arc::as_ptr(&schema)) {
+        if answers.generation != generation {
             *answers = Answers {
-                schema: Arc::downgrade(&schema),
+                generation,
                 ..Answers::default()
             };
         }
         Some(answers)
     }
 
-    /// Keeps an answer read of schema `of`, `bytes` of the caches', when `of` is still the
-    /// connection's and the budget has room: an answer it has no room for is read again when asked.
-    fn keep(&self, of: &Weak<Schema>, bytes: usize, keep: impl FnOnce(&mut Answers)) {
+    /// Keeps an answer read at schema generation `of`, `bytes` of the caches', when that is still
+    /// the connection's and the budget has room: an answer it has no room for is read again.
+    fn keep(&self, of: Option<u64>, bytes: usize, keep: impl FnOnce(&mut Answers)) {
         let Some(mut answers) = self.answers() else {
             return;
         };
-        if !answers.schema.ptr_eq(of) {
+        if of.is_none() || answers.generation != of {
             return;
         }
         if let Some(budget) = &self.budget {
@@ -259,9 +256,9 @@ impl Relations for Catalog {
         let of = match self.answers() {
             Some(answers) => match answers.namespaces.get(name) {
                 Some(found) => return *found,
-                None => Weak::clone(&answers.schema),
+                None => answers.generation,
             },
-            None => Weak::new(),
+            None => None,
         };
         let rows = self.rows(
             "SELECT oid FROM pg_namespace WHERE nspname = ?1",
@@ -269,7 +266,7 @@ impl Relations for Catalog {
         )?;
         let found = rows.first().and_then(|row| oid_of(row.first()));
         let bytes = kept_bytes::<(String, Option<u32>)>(name.len());
-        self.keep(&of, bytes, |answers| {
+        self.keep(of, bytes, |answers| {
             answers.namespaces.insert(name.to_owned(), found);
         });
         found
@@ -289,10 +286,10 @@ impl Relations for Catalog {
                     .and_then(|named| named.get(name))
                 {
                     Some(found) => return *found,
-                    None => Weak::clone(&answers.schema),
+                    None => answers.generation,
                 }
             }
-            None => Weak::new(),
+            None => None,
         };
         let rows = self.rows(
             "SELECT oid FROM pg_class WHERE relname = ?1 AND relnamespace = ?2",
@@ -300,7 +297,7 @@ impl Relations for Catalog {
         )?;
         let found = rows.first().and_then(|row| oid_of(row.first()));
         let bytes = kept_bytes::<(u32, String, Option<u32>)>(name.len());
-        self.keep(&of, bytes, |answers| {
+        self.keep(of, bytes, |answers| {
             answers
                 .relations
                 .entry(namespace)
@@ -317,9 +314,9 @@ impl Relations for Catalog {
         let of = match self.answers() {
             Some(answers) => match answers.names.get(&oid) {
                 Some(found) => return found.clone(),
-                None => Weak::clone(&answers.schema),
+                None => answers.generation,
             },
-            None => Weak::new(),
+            None => None,
         };
         let rows = self.rows(
             "SELECT relnamespace, relname FROM pg_class WHERE oid = ?1",
@@ -330,7 +327,7 @@ impl Relations for Catalog {
             .and_then(|row| Some((oid_of(row.first())?, text_of(row.get(1))?)));
         let text = found.as_ref().map_or(0, |(_, name)| name.len());
         self.keep(
-            &of,
+            of,
             kept_bytes::<(u32, Option<(u32, String)>)>(text),
             |answers| {
                 answers.names.insert(oid, found.clone());
@@ -343,9 +340,9 @@ impl Relations for Catalog {
         let of = match self.answers() {
             Some(answers) => match answers.namespace_names.get(&oid) {
                 Some(found) => return found.clone(),
-                None => Weak::clone(&answers.schema),
+                None => answers.generation,
             },
-            None => Weak::new(),
+            None => None,
         };
         let rows = self.rows(
             "SELECT nspname FROM pg_namespace WHERE oid = ?1",
@@ -353,7 +350,7 @@ impl Relations for Catalog {
         )?;
         let found = rows.first().and_then(|row| text_of(row.first()));
         let text = found.as_ref().map_or(0, String::len);
-        self.keep(&of, kept_bytes::<(u32, Option<String>)>(text), |answers| {
+        self.keep(of, kept_bytes::<(u32, Option<String>)>(text), |answers| {
             answers.namespace_names.insert(oid, found.clone());
         });
         found
@@ -372,9 +369,9 @@ impl Relations for Catalog {
         let of = match self.answers() {
             Some(answers) => match answers.columns.get(&oid) {
                 Some(found) => return found.clone(),
-                None => Weak::clone(&answers.schema),
+                None => answers.generation,
             },
-            None => Weak::new(),
+            None => None,
         };
         let Some(rows) = self.rows(
             "SELECT attname, atttypid, atttypmod, attnotnull FROM pg_attribute WHERE attrelid = ?1 AND attnum > 0 AND attisdropped = 0 ORDER BY attnum",
@@ -387,7 +384,7 @@ impl Relations for Catalog {
             .iter()
             .map(|column| kept_bytes::<Column>(column.name.len()))
             .fold(kept_bytes::<(u32, Vec<Column>)>(0), usize::saturating_add);
-        self.keep(&of, bytes, |answers| {
+        self.keep(of, bytes, |answers| {
             answers.columns.insert(oid, columns.clone());
         });
         columns
