@@ -397,15 +397,20 @@ impl PgTransport {
         }
     }
 
-    /// Reads until `input` holds `total` bytes: `false` when the peer closed first.
+    /// Reads until `input` holds `total` bytes, each read taking whatever the socket has until
+    /// `input` holds `window` bytes (at least `total`), so frames a client sent together arrive in
+    /// one read: `false` when the peer closed first.
     pub(crate) async fn fill(
         &mut self,
         input: &mut Vec<u8>,
         total: usize,
+        window: usize,
     ) -> Result<bool, TlsIoError> {
+        let window = window.max(total);
         while input.len() < total {
             let filled = input.len();
-            input.resize(total, 0);
+            input.reserve_exact(window.saturating_sub(filled));
+            input.resize(window, 0);
             let slice = input.get_mut(filled..).unwrap_or_default();
             let read = match self {
                 Self::Plain(stream) => stream.read(slice).await.map_err(TlsIoError::Socket),
@@ -796,13 +801,16 @@ pub(crate) async fn drive_pg_session<R: Roles>(
 ) -> Ended {
     let mut transport = Some(PgTransport::Plain(stream));
     let mut input = Vec::new();
+    // Where the frames not yet stepped start in `input`: the frames read ahead are stepped in
+    // place and the rest moved to the front once, before the next read.
+    let mut start = 0usize;
     let mut out = Vec::new();
     let mut held: Option<Charge> = None;
     let mut drive = Drive::Step;
     let mut auth_timer = policy.auth_deadline.map(|d| Box::pin(sleep(nanos(d))));
     loop {
         let step = match drive {
-            Drive::Step => session.step(&input, roles, &mut out),
+            Drive::Step => session.step(input.get(start..).unwrap_or_default(), roles, &mut out),
             Drive::ResumeWait => session.resume(&mut out),
             Drive::FinishCommit => session.finish_commit(&mut out),
         };
@@ -811,7 +819,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
             Ok(step) => step,
             Err(error) => return Ended::Unwritable(error),
         };
-        input.drain(..step.consumed.min(input.len()));
+        start = start.saturating_add(step.consumed).min(input.len());
         if policy.auth_done.as_ref().is_some_and(|done| done.get()) {
             auth_timer = None;
         }
@@ -862,9 +870,14 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 if let Err(error) = conn.flush(&mut out).await {
                     return map_tls_err(error);
                 }
-                if policy.charge_frames {
+                input.drain(..start);
+                start = 0;
+                // The frame waited for is charged before it is held; a charge already that size
+                // (the next message's header, query after query) is kept rather than taken again.
+                let charge = u64::try_from(total).unwrap_or(u64::MAX);
+                if policy.charge_frames && held.as_ref().is_none_or(|c| c.bytes() != charge) {
                     drop(held.take());
-                    match budget.take(Use::Sessions, u64::try_from(total).unwrap_or(u64::MAX)) {
+                    match budget.take(Use::Sessions, charge) {
                         Ok(charge) => held = Some(charge),
                         Err(refusal) => {
                             let error = PgError::fatal(SqlState::OUT_OF_MEMORY, "out of memory")
@@ -879,7 +892,10 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                         }
                     }
                 }
-                match race_auth_deadline(conn.fill(&mut input, total), &mut auth_timer).await {
+                let window = read_window(total, input.capacity());
+                match race_auth_deadline(conn.fill(&mut input, total, window), &mut auth_timer)
+                    .await
+                {
                     Some(Ok(true)) => {}
                     Some(Ok(false)) => {
                         return Ended::PeerClosed {
@@ -906,6 +922,12 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                     }
                     out.clear();
                 }
+                input.drain(..start);
+                start = 0;
+                // Bytes read past an `SSLRequest` came before the handshake, unencrypted, and
+                // may be a man-in-the-middle's: PostgreSQL ends the connection
+                // (`src/backend/tcop/backend_startup.c`, `ProcessSSLStartup`).
+                let unencrypted = !direct && !input.is_empty();
                 let initial = if direct {
                     std::mem::take(&mut input)
                 } else {
@@ -917,6 +939,22 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 )
                 .await
                 {
+                    Some(Ok((mut tls_stream, _))) if unencrypted => {
+                        let error = PgError::fatal(
+                            SqlState::PROTOCOL_VIOLATION,
+                            "received unencrypted data after SSL request",
+                        )
+                        .with_detail(
+                            "This could be either a client-software bug or evidence of an \
+                             attempted man-in-the-middle attack.",
+                        );
+                        if let Err(unwritable) = wire::error_response(&mut out, &error) {
+                            return Ended::Unwritable(unwritable);
+                        }
+                        let _ = tls_stream.write_all(&out).await;
+                        let _ = tls_stream.shutdown().await;
+                        return Ended::Logged(error);
+                    }
                     Some(Ok((tls_stream, trailing))) => {
                         input.extend_from_slice(&trailing);
                         transport = Some(PgTransport::Tls(Box::new(tls_stream)));
@@ -996,6 +1034,18 @@ async fn waited_out(session: &mut Session) -> Result<(), RtError> {
 
 fn nanos(span: Duration) -> u64 {
     u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The room a session's input holds while it reads toward a frame `total` bytes long: the room it
+/// holds already, doubled when the frame needs more (CLRS §17.4, the growth a `Vec` makes), so a
+/// session keeps about twice its largest frame and each read takes whatever of the frames a client
+/// sent together fits that room.
+fn read_window(total: usize, room: usize) -> usize {
+    if total <= room {
+        room
+    } else {
+        total.max(room.saturating_mul(2))
+    }
 }
 
 /// What a session holds before it reads: its state machine, its executor and its socket.
