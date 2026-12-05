@@ -83,6 +83,16 @@ hyper-timing = "0.1.0"
 hyper-tls = "0.1.0"
 hyper-log = "0.1.0"
 hyper-block = "0.1.0"
+# QUIC as a sans-io state machine, for the transport between nodes. Its default `qlog` feature
+# turns on serde_json's `preserve_order` for the whole build (hyper-quic's Cargo.toml), so it stays
+# off.
+hyper-quic = { version = "0.1.0", default-features = false }
+# Liveness judged per node pair from heartbeats over the sealed datagram plane.
+hyper-liveness = "0.1.0"
+hyper-datagram = "0.1.0"
+# Sealing at rest (its crate docs, vendor/hyper-raft/crates/hyper-seal/src/lib.rs): files and logs
+# sealed by AES-256-GCM under a key hierarchy, and keys wrapped to another machine's ML-KEM-1024 key.
+hyper-seal = "0.1.0"
 # The filesystem's free bytes a replica's database log may grow into (statvfs, GetDiskFreeSpaceExW):
 # the version tantivy already brings.
 fs4 = { version = "=0.13.1", default-features = false, features = ["sync"] }
@@ -109,6 +119,10 @@ tempfile = "3"
 # The network endpoint's tests issue certificates from a test authority, as hyper-transport's do.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tracing-subscriber.workspace = true
+# The transport's chaos tests: a seeded world with virtual time and a lossy network, and the
+# allocator's counts of what a run cost.
+hyper-sim = "0.1.0"
+hyper-measure = "0.1.0"
 
 [lints]
 workspace = true
