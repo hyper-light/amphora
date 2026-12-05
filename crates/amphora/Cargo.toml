@@ -33,6 +33,11 @@ test = true
 name = "sqlite_wire_bench_smoke"
 required-features = ["cli"]
 
+# Runs the `amphora` binary and its daemon over the SQLite wire, as the smoke test does.
+[[test]]
+name = "sqlite_wire_versioned"
+required-features = ["cli"]
+
 # The command line's tests run the `amphora` binary or its `reply`, and the native listener's tests
 # its `serve::command`: each the cli feature's.
 [[test]]

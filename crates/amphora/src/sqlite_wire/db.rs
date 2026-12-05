@@ -15,8 +15,9 @@ use crate::memory::{Budget, StorageMemory};
 
 /// A SQLite-dialect database whose B-trees are on the versioned storage (`<path>` and
 /// `<path>-versioned/`), opened with the store's options (`WITHOUT ROWID` tables on, as SQLite's).
-/// Every connection of it shares one storage and its group-commit flusher; statements run at
-/// `PRAGMA synchronous = FULL`, the engine's default, so a commit stepped to its end is durable.
+/// Every connection of it shares one storage and its group-commit flusher. A session's commits
+/// return once made, before they are durable (`set_versioned_deferred_sync`): its answers wait on
+/// [`Durability`] instead.
 pub struct SqliteVersionedDb {
     engine: Arc<Database>,
     memory: Arc<dyn Source>,
@@ -129,21 +130,29 @@ impl Durability {
         if waiting.closing {
             return Poll::Ready(Err(Refusal::Unavailable("the database is closing".into())));
         }
+        // The earliest commit a task asked for is kept: waking it early only has it ask again,
+        // while waking it late would hold an answer that may go.
         match waiting
             .wakers
             .iter_mut()
             .find(|(_, waker)| waker.will_wake(cx.waker()))
         {
-            Some(entry) => entry.0 = ts,
+            Some(entry) => entry.0 = entry.0.min(ts),
             None => waiting.wakers.push((ts, cx.waker().clone())),
         }
         drop(waiting);
         self.asked.notify_one();
-        // A flush that ended before the entry was listed woke no one for it.
-        match self.settled(ts) {
-            Some(ready) => Poll::Ready(ready),
-            None => Poll::Pending,
+        // A flush that ended before the entry was listed woke no one for it, and leaves the
+        // entry for no one: it goes.
+        let Some(ready) = self.settled(ts) else {
+            return Poll::Pending;
+        };
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting
+                .wakers
+                .retain(|(asked, waker)| !(*asked <= ts && waker.will_wake(cx.waker())));
         }
+        Poll::Ready(ready)
     }
 
     /// Whether commit `ts` is settled: durable, or a flush failed.

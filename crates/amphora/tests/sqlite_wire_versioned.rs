@@ -699,6 +699,65 @@ fn pipelined_writes_from_tcp_and_uds_clients_keep_every_acknowledged_row_across_
     );
 }
 
+/// V2 P1 #3 (protocol 4, T-T1.3.1): 64 prepared reads over the local socket, each sent with a
+/// 256-byte text parameter and answered with a 256-byte text row, sent in one pipeline: together
+/// more than an `AF_UNIX` socket buffers either way (8 KiB on macOS), so a client that writes every
+/// request before reading any answer waits on a server that waits on it. Expect all 64 answers,
+/// each with exactly its key's row; the 120 s receive only guards the test against that hang.
+#[test]
+fn a_local_pipeline_larger_than_the_socket_buffers_is_answered_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = versioned_server(&data);
+    let pad = |id: i64| format!("{id:0>256}");
+    let mut setup = server.connect(Transport::Tcp).unwrap();
+    setup
+        .write(vec![st(
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, v TEXT NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    let rows: Vec<Statement> = (1..=64)
+        .map(|id| {
+            st(
+                "INSERT INTO wide (id, v) VALUES (?1, ?2)",
+                vec![Value::Integer(id), Value::Text(pad(id))],
+            )
+        })
+        .collect();
+    setup.write(rows).unwrap();
+    let socket = data.join("amphora.sock");
+    let (sent, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let run = || -> anyhow::Result<Vec<SqlAnswer>> {
+            let mut conn =
+                amphora::daemon::LocalOwnerClient::connect(&socket, Duration::from_secs(30))?;
+            let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+            let (select, _) = pipe.prepare("SELECT v FROM wide WHERE id = ?1 AND v = ?2")?;
+            let requests: Vec<SqlRequest> = (1..=64)
+                .map(|id| SqlRequest::ExecRead {
+                    id: select,
+                    params: vec![Value::Integer(id), Value::Text(pad(id))],
+                })
+                .collect();
+            pipe.pipeline(&requests)
+        };
+        let _ = sent.send(run());
+    });
+    let answers = answered
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the pipeline was never answered")
+        .unwrap();
+    assert_eq!(answers.len(), 64);
+    for (id, answer) in (1..=64).zip(answers) {
+        assert_eq!(
+            table_of(answer).rows,
+            [[Value::Text(pad(id))]],
+            "answer {id} is its key's row"
+        );
+    }
+}
+
 /// Protocol 4 (SQLITE-W3B, T-T1.3.1): over TCP and the local socket, one pipeline of 32 pairs, a
 /// prepared insert then a prepared read of the row it inserts, sent in one write; the server is
 /// killed the moment the last answer is read and restarted. Expect each read answered after its

@@ -230,6 +230,7 @@ fn the_check_reports_a_loaded_row_the_database_lost() {
             workload: Workload::SimpleUpdate,
             transport: Transport::Uds,
             clients: 1,
+            pipeline: 1,
             stop: Stop::Ops(5),
             scale,
             seed: 11,

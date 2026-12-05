@@ -125,6 +125,25 @@ fn parses(sql: &str) -> usize {
 }
 
 pub(crate) fn validate(sql: &str, batch: bool) -> Result<()> {
+    validate_in(sql, batch, Savepoints::Nested)
+}
+
+/// `sql` validated as one statement for a session that runs each request in autocommit
+/// (`sqlite_wire::Session`): beside what [`validate`] refuses, a savepoint, its release and a
+/// rollback to it, which would open or end a transaction no request ends, as `database.rs`'s
+/// `validate_sql` refuses them.
+pub(crate) fn validate_autocommit(sql: &str) -> Result<()> {
+    validate_in(sql, false, Savepoints::Refused)
+}
+
+/// Whether a request's savepoints have a transaction of Amphora's to nest in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Savepoints {
+    Nested,
+    Refused,
+}
+
+fn validate_in(sql: &str, batch: bool, savepoints: Savepoints) -> Result<()> {
     #[cfg(test)]
     {
         *PARSED
@@ -161,11 +180,18 @@ pub(crate) fn validate(sql: &str, batch: bool) -> Result<()> {
                     | Stmt::Detach { .. }
                     | Stmt::Vacuum { .. }
                     | Stmt::Pragma { .. }
-            );
-            if prohibited {
-                return Err(failed(
-                    "transaction and connection control belongs to Amphora; nested savepoints are supported",
+            ) || (savepoints == Savepoints::Refused
+                && matches!(
+                    statement,
+                    Stmt::Savepoint { .. } | Stmt::Release { .. } | Stmt::Rollback { .. }
                 ));
+            if prohibited {
+                return Err(failed(match savepoints {
+                    Savepoints::Nested => {
+                        "transaction and connection control belongs to Amphora; nested savepoints are supported"
+                    }
+                    Savepoints::Refused => "transaction and connection control belongs to Amphora",
+                }));
             }
         }
     }

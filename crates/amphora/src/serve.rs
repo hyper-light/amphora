@@ -1058,6 +1058,9 @@ impl PreparedSql {
     }
 
     /// `request` with its prepared ids replaced by their SQL: the request the store's engine runs.
+    /// Its SQL is bounded as a request sent whole is (`REQUEST_MAX`), counted before any is
+    /// copied: ids are a few bytes each, so a request of them must not copy more SQL than the
+    /// client could have sent.
     pub(crate) fn resolve(&self, request: SqlRequest) -> Result<SqlRequest, Refusal> {
         let statement = |id: u32, params: Vec<Value>| -> Result<Statement, Refusal> {
             Ok(Statement {
@@ -1068,11 +1071,22 @@ impl PreparedSql {
         Ok(match request {
             SqlRequest::ExecRead { id, params } => SqlRequest::Read(statement(id, params)?),
             SqlRequest::ExecWrite { id, params } => SqlRequest::Write(vec![statement(id, params)?]),
-            SqlRequest::ExecWriteTx { ops } => SqlRequest::Write(
-                ops.into_iter()
-                    .map(|(id, params)| statement(id, params))
-                    .collect::<Result<_, _>>()?,
-            ),
+            SqlRequest::ExecWriteTx { ops } => {
+                let mut bytes = 0usize;
+                for (id, _) in &ops {
+                    bytes = bytes.saturating_add(self.sql(*id)?.len());
+                    amphora_api::bound(
+                        "a SQL request's prepared statements",
+                        bytes,
+                        amphora_api::REQUEST_MAX,
+                    )?;
+                }
+                SqlRequest::Write(
+                    ops.into_iter()
+                        .map(|(id, params)| statement(id, params))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
             other => other,
         })
     }
@@ -2991,6 +3005,32 @@ pub fn command(args: &[String], ready: impl FnOnce(&str)) -> Option<crate::Reply
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V2 P1 #5 (CLAUDE.md §2): an `ExecWriteTx` of a few bytes an op naming one prepared
+    /// statement of 600 KiB 100 times would copy 60 MB of SQL. Expect it refused `TooLarge` by
+    /// the bound a request sent whole meets (`REQUEST_MAX`), and 10 such ops (6 MB) resolved to
+    /// 10 statements of that SQL.
+    #[test]
+    fn resolving_prepared_ids_copies_no_more_sql_than_a_request_holds() {
+        // A test input: a machine whose limit reads 4 GiB, nothing resident yet.
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let mut prepared = PreparedSql::default();
+        let sql = format!("SELECT '{}'", "x".repeat(600 << 10));
+        let id = prepared.hold(&budget, sql.clone()).unwrap();
+        let ops = |n: usize| SqlRequest::ExecWriteTx {
+            ops: (0..n).map(|_| (id, Vec::new())).collect(),
+        };
+        assert!(matches!(
+            prepared.resolve(ops(100)),
+            Err(Refusal::TooLarge { .. })
+        ));
+        let Ok(SqlRequest::Write(statements)) = prepared.resolve(ops(10)) else {
+            panic!("10 ops resolved to no write");
+        };
+        assert_eq!(statements.len(), 10);
+        assert!(statements.iter().all(|statement| statement.sql == sql));
+    }
 
     const GOOD: &str = "node = 2\nmembers = 1@a:7401, 2@b:7401,3@c:7401 # three machines\ndata = /d\nclass = persisted\nsecret_file = /s\ndeadline_ms = 5000\n";
 

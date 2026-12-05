@@ -105,7 +105,7 @@ impl FrameReader {
         let held = self.buf.len().saturating_sub(room);
         self.buf.truncate(held.saturating_add(read));
         if read == room {
-            self.burst = room.saturating_mul(2).min(self.max);
+            self.burst = self.burst.max(room.saturating_mul(2)).min(self.max);
         }
     }
 }
@@ -174,12 +174,18 @@ const REAL: u64 = 2;
 const TEXT: u64 = 3;
 const BLOB: u64 = 4;
 
+/// The most rows one table of an answer holds: what a client's decoder takes
+/// (`transport::bounded::rows`, `RESULT_MAX / 32`).
+pub(crate) const ROWS_MAX: usize = amphora_api::RESULT_MAX / 32;
+
 /// A table being encoded straight into a [`FrameWriter`] as the one table of a `Tables` answer:
-/// where its frame starts, where its rows start, and how many have been encoded.
+/// where its frame starts, where its rows start, how many have been encoded, and the bytes they
+/// take once decoded (`crate::sql::row_bytes`, as `transport::bounded::rows` counts them).
 pub(crate) struct TableFrame {
     at: usize,
     rows_at: usize,
     rows: u64,
+    decoded: usize,
 }
 
 impl FrameWriter {
@@ -313,22 +319,35 @@ impl FrameWriter {
             at,
             rows_at: self.buf.len(),
             rows: 0,
+            decoded: 0,
         }
     }
 
     /// One row of `table`, its values encoded as `amphora_api::Value`s: past the API's result
-    /// bound, TooLarge (the caller answers the table another way).
+    /// bound, on the wire or once decoded, or past the rows a decoder takes, TooLarge (the caller
+    /// answers the table another way).
     pub(crate) fn row<'v>(
         &mut self,
         table: &mut TableFrame,
         count: usize,
         values: impl Iterator<Item = &'v amphora_engine::Value>,
     ) -> Result<(), Refusal> {
+        table.rows = table.rows.saturating_add(1);
+        amphora_api::bound(
+            "a SQL answer's rows",
+            usize::try_from(table.rows).unwrap_or(usize::MAX),
+            ROWS_MAX,
+        )?;
         varint(&mut self.buf, u64::try_from(count).unwrap_or(u64::MAX));
+        let mut decoded = std::mem::size_of::<Vec<amphora_api::Value>>();
         for value in values {
+            decoded = decoded
+                .saturating_add(std::mem::size_of::<amphora_api::Value>())
+                .saturating_add(payload(value));
             encode_value(&mut self.buf, value);
         }
-        table.rows = table.rows.saturating_add(1);
+        table.decoded = table.decoded.saturating_add(decoded);
+        amphora_api::bound("a SQL answer", table.decoded, amphora_api::RESULT_MAX)?;
         let size = self.buf.len().saturating_sub(table.at);
         amphora_api::bound("a SQL answer", size, amphora_api::RESULT_MAX)
     }
@@ -360,6 +379,17 @@ impl FrameWriter {
         varint(&mut self.buf, zigzag(last_insert_rowid));
         let size = self.seal(table.at)?;
         amphora_api::bound("a SQL answer", size, amphora_api::RESULT_MAX)
+    }
+}
+
+/// The bytes `value`'s payload takes once decoded beside its `amphora_api::Value`: a text's or a
+/// blob's length (`crate::sql::row_bytes`).
+fn payload(value: &amphora_engine::Value) -> usize {
+    use amphora_engine::Value as Native;
+    match value {
+        Native::Text(text) => text.as_str().len(),
+        Native::Blob(blob) => blob.len(),
+        Native::Null | Native::Numeric(_) => 0,
     }
 }
 
