@@ -3142,13 +3142,14 @@ impl Connection {
         self.path.rtt.pto_base().saturating_add(max_ack_delay)
     }
 
-    /// Whether the path-degrading detection may run (quiche's `ShouldDetectPathDegrading`): on a
-    /// client, the side that can go elsewhere, once its handshake is confirmed (its Handshake keys
-    /// discarded on HANDSHAKE_DONE, RFC 9001 §4.1.2 and §4.9.2), while no degrading path told waits
-    /// for the peer's next acknowledgement
+    /// Whether the path-degrading detection may run (quiche's `ShouldDetectPathDegrading`): on
+    /// either side once its handshake is confirmed (its Handshake keys discarded, RFC 9001 §4.1.2
+    /// and §4.9.2), while no degrading path told waits for the peer's next acknowledgement. quiche
+    /// runs it on a client alone, the side that can migrate (RFC 9000 §9); between peers, as
+    /// hyper-transport's nodes are, the side that accepted can go elsewhere too, by another
+    /// transport to the same peer, and a UDP path lost both ways is lost to both
     fn detects_path_degrading(&self) -> bool {
-        self.side.is_client()
-            && !self.state.is_closed()
+        !self.state.is_closed()
             && !self.path_degrading
             && self.spaces.get(SpaceId::Handshake).crypto.is_none()
             && self.spaces.get(SpaceId::Data).crypto.is_some()
