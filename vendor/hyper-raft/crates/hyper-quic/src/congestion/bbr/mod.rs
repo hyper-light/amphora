@@ -82,15 +82,15 @@ pub struct Bbr {
 }
 
 impl Bbr {
-    /// Construct a state using the given `config` and current time `now`, its gain cycle's
-    /// starting phase drawn at random
+    /// Construct a state using the given `config`, its waits between bandwidth probes drawn at
+    /// random
     pub fn new(config: BbrConfig, current_mtu: u16) -> Self {
         Self::seeded(config, current_mtu, rand::rng().random())
     }
 
-    /// [`Bbr::new`] with its gain cycle's starting phases drawn from `seed`: a connection seeds it
-    /// from its own seed, so a run seeded whole replays whole. Paced at its model's rate, the
-    /// phase ProbeBW starts in moves what it sends, which the window's pacing hid.
+    /// [`Bbr::new`] with its waits between bandwidth probes (`BBRPickProbeWait`) drawn from
+    /// `seed`: a connection seeds it from its own seed, so a run seeded whole replays whole. Paced
+    /// at its model's rate, when ProbeBW probes moves what it sends.
     pub fn seeded(config: BbrConfig, current_mtu: u16, seed: u64) -> Self {
         let window = config
             .initial_window
@@ -201,7 +201,7 @@ impl Bbr {
     /// the cruise refill once a probe is due; the descent cruises once what it has in flight is
     /// no more than the bandwidth-delay product, nothing left queued (`BBRIsTimeToCruise`, its
     /// headroom unbounded without a loss-learned `inflight_longterm`); the refill climbs after a
-    /// round trip; and the climb descends once it has added the headroom to what it had in flight.
+    /// round trip; and the climb descends once it is done ([`Bbr::is_time_to_go_down`]).
     ///
     /// The draft's climb lasts a least round trip and until it has 1.25 times the product in
     /// flight (draft-cardwell-iccrg-bbr-congestion-control-02 §4.3.3.6, "Estimated queue"; Linux
@@ -227,15 +227,39 @@ impl Bbr {
                 self.start_probe_bw(ProbeBw::Cruise, now);
             }
             ProbeBw::Refill if is_round_start => {
-                self.start_probe_bw(ProbeBw::Up { from: in_flight }, now);
+                let climb = ProbeBw::Up {
+                    from: in_flight,
+                    round: self.round_count,
+                };
+                self.start_probe_bw(climb, now);
             }
-            ProbeBw::Up { from }
-                if in_flight.saturating_sub(from) > self.get_target_cwnd(HEADROOM) =>
-            {
+            ProbeBw::Up { from, round } if self.is_time_to_go_down(from, round, in_flight) => {
                 self.start_probe_bw(ProbeBw::Down, now);
             }
             ProbeBw::Down | ProbeBw::Cruise | ProbeBw::Refill | ProbeBw::Up { .. } => {}
         }
+    }
+
+    /// Whether ProbeBW's climb, begun with `from` bytes in flight in round `round`, is done
+    /// (`BBRIsTimeToGoDown`): it has added the headroom ([`Bbr::probe_headroom`]) in flight; or
+    /// it lost a packet, past which BBRv3 bounds its next climbs (its loss-learned
+    /// `inflight_longterm`, not modelled here) and here ends this one, as BBRv1's cycle moved on at
+    /// a loss; or its last delivery-rate sample was of a phase the application limited, which sent
+    /// nothing at the climb's gain to measure; or it has climbed for [`PROBE_UP_ROUNDS`] round
+    /// trips, whatever held it under its pacing rate (its window, the peer's flow control).
+    fn is_time_to_go_down(&self, from: u64, round: u64, in_flight: u64) -> bool {
+        in_flight.saturating_sub(from) > self.probe_headroom()
+            || self.loss_state.has_losses()
+            || self.last_sample_app_limited
+            || self.round_count.saturating_sub(round) >= PROBE_UP_ROUNDS
+    }
+
+    /// What ProbeBW's climb adds in flight before it is done: `BBR.Headroom` of the
+    /// bandwidth-delay product, and no less than a datagram, the least a climb can add; never the
+    /// window's floor of four datagrams ([`calculate_min_window`]), which on a path whose product
+    /// is a few datagrams, or whose datagrams are jumbo, is more than the climb's window lets it add.
+    fn probe_headroom(&self) -> u64 {
+        self.bdp_by(HEADROOM).max(self.current_mtu)
     }
 
     fn update_recovery_state(&mut self, is_round_start: bool) {
@@ -362,14 +386,19 @@ impl Bbr {
         self.exiting_quiescence = false;
     }
 
-    fn get_target_cwnd(&self, gain: f32) -> u64 {
+    /// `gain` times the bandwidth-delay product the model holds, in bytes: zero before it has a
+    /// bandwidth sample
+    fn bdp_by(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get();
         // Byte counts: saturating holds them at a size no connection reaches
         let bdp = u64::try_from(self.min_rtt.as_micros())
             .unwrap_or(u64::MAX)
             .saturating_mul(bw);
-        let bdpf = bdp as f64;
-        let cwnd = float::saturating_u64((gain as f64 * bdpf) / 1_000_000f64);
+        float::saturating_u64((gain as f64 * bdp as f64) / 1_000_000f64)
+    }
+
+    fn get_target_cwnd(&self, gain: f32) -> u64 {
+        let cwnd = self.bdp_by(gain);
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
             return self.init_cwnd;
@@ -766,9 +795,10 @@ enum ProbeBw {
     Down,
     Cruise,
     Refill,
-    /// The climb, `from` the bytes in flight as it began
+    /// The climb, `from` the bytes in flight as it began, in `round`
     Up {
         from: u64,
+        round: u64,
     },
 }
 
@@ -847,6 +877,13 @@ const BW_PROBE_MAX_ROUNDS: u64 = 63;
 /// loss-learned bound on what it has in flight (draft-ietf-ccwg-bbr, `BBR.Headroom`); here, the
 /// share of the bandwidth-delay product ProbeBW's climb adds in flight at most
 const HEADROOM: f32 = 0.15;
+/// The most round trips ProbeBW's climb lasts, 2, from its gain and the headroom: paced at 1.25,
+/// it adds a quarter of the product a round trip to what a full path holds, so the headroom
+/// (0.15) within its first round trip, ⌈0.15 / 0.25⌉; and that round trip's packets, the probe's
+/// delivery-rate samples, are acknowledged within the next. A climb that has added less by then
+/// was held under its rate by something other than the path: its window, or its peer's flow
+/// control, which a longer climb would not move
+const PROBE_UP_ROUNDS: u64 = 2;
 
 /// The bandwidth growth per round that keeps STARTUP going, 25% (BBR draft §4.3.2.2)
 const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
@@ -878,16 +915,24 @@ mod tests {
         rtt: RttEstimator,
         in_flight: u64,
         sent: u64,
+        /// Each packet's bytes, the path's datagram
+        packet: u64,
     }
 
     impl Sender {
         fn new() -> Self {
+            Self::sized(BASE_DATAGRAM_SIZE as u16)
+        }
+
+        /// A sender whose packets are each a datagram of `mtu` bytes
+        fn sized(mtu: u16) -> Self {
             Self {
-                bbr: Bbr::seeded(BbrConfig::default(), BASE_DATAGRAM_SIZE as u16, 0),
+                bbr: Bbr::seeded(BbrConfig::default(), mtu, 0),
                 delivery: Delivery::default(),
                 rtt: RttEstimator::new(Duration::from_millis(333)),
                 in_flight: 0,
                 sent: 0,
+                packet: u64::from(mtu),
             }
         }
 
@@ -895,8 +940,8 @@ mod tests {
         fn send(&mut self, now: Instant) -> (Snapshot, bool, u64) {
             let (snapshot, app_limited) = self.delivery.on_sent(now, self.in_flight);
             let number = self.sent;
-            self.bbr.on_sent(now, PACKET, number);
-            self.in_flight += PACKET;
+            self.bbr.on_sent(now, self.packet, number);
+            self.in_flight += self.packet;
             self.sent += 1;
             (snapshot, app_limited, number)
         }
@@ -904,12 +949,12 @@ mod tests {
         /// The packet `number`, sent at `sent` with `snapshot`, is acknowledged at `now`: its
         /// round trip
         fn ack(&mut self, (now, sent, snapshot, app_limited, number): Due) -> Duration {
-            self.in_flight -= PACKET;
-            self.bbr.on_ack(now, sent, PACKET, false, &self.rtt);
+            self.in_flight -= self.packet;
+            self.bbr.on_ack(now, sent, self.packet, false, &self.rtt);
             let round_trip = now - sent;
             self.rtt.update(Duration::ZERO, round_trip);
             self.delivery
-                .on_acked(now, sent, PACKET, snapshot, app_limited);
+                .on_acked(now, sent, self.packet, snapshot, app_limited);
             if let Some(sample) = self.delivery.sample(now, self.rtt.min()) {
                 self.bbr.on_delivered(now, &sample);
             }
@@ -1160,5 +1205,210 @@ mod tests {
         assert_eq!((set.window(), set.initial_window()), (30_000, 30_000));
         set.on_mtu_update(1_452);
         assert_eq!(set.initial_window(), 30_000);
+    }
+
+    /// A bottleneck: its rate in bytes a second, its propagation each way, and its datagram
+    #[derive(Clone, Copy)]
+    struct Link {
+        rate: u64,
+        propagation: Duration,
+        mtu: u16,
+    }
+
+    impl Link {
+        /// Its bandwidth-delay product, in bytes: the rate over a datagram's round trip alone
+        fn bdp(&self) -> u64 {
+            let alone = 2 * self.propagation.as_nanos() as u64
+                + u64::from(self.mtu) * 1_000_000_000 / self.rate;
+            self.rate * alone / 1_000_000_000
+        }
+    }
+
+    /// ProbeBW's climbs over a run: how many began, and the most round trips one lasted
+    #[derive(Debug, Default)]
+    struct Climbs {
+        began: u64,
+        longest: u64,
+        since: Option<u64>,
+    }
+
+    impl Climbs {
+        /// The controller after an acknowledgement
+        fn saw(&mut self, bbr: &Bbr) {
+            let climbing = matches!(bbr.mode, Mode::ProbeBw(ProbeBw::Up { .. }));
+            match (climbing, self.since) {
+                (true, None) => {
+                    self.began += 1;
+                    self.since = Some(bbr.round_count);
+                }
+                (false, Some(since)) => {
+                    self.longest = self.longest.max(bbr.round_count - since);
+                    self.since = None;
+                }
+                _ => {}
+            }
+        }
+
+        /// The longest climb, one still under way counted to `bbr`'s round
+        fn longest(&self, bbr: &Bbr) -> u64 {
+            self.since.map_or(self.longest, |since| {
+                self.longest.max(bbr.round_count - since)
+            })
+        }
+    }
+
+    /// A bulk sender of `packets` through `link`, held by its window and, if `paced`, paced at
+    /// the rate the controller states. Returns the sender, its climbs over the run, and when the
+    /// last acknowledgement came.
+    fn through(link: Link, packets: u64, paced: bool) -> (Sender, Climbs, Instant) {
+        let mut sender = Sender::sized(link.mtu);
+        let packet = sender.packet;
+        let serialize = Duration::from_nanos(packet * 1_000_000_000 / link.rate);
+        let mut now = start();
+        let (mut free, mut next_send) = (now, now);
+        let mut due: VecDeque<Due> = VecDeque::new();
+        let mut climbs = Climbs::default();
+        while sender.sent < packets || !due.is_empty() {
+            let open = sender.in_flight + packet <= sender.bbr.window() && sender.sent < packets;
+            if open && now >= next_send {
+                let (snapshot, app_limited, number) = sender.send(now);
+                free = free.max(now) + serialize;
+                due.push_back((
+                    free + 2 * link.propagation,
+                    now,
+                    snapshot,
+                    app_limited,
+                    number,
+                ));
+                if let Some(rate) = sender.bbr.pacing_rate().filter(|_| paced) {
+                    next_send = now + Duration::from_nanos(packet * 1_000_000_000 / rate);
+                }
+                continue;
+            }
+            if open && due.front().is_none_or(|(at, ..)| next_send < *at) {
+                now = next_send;
+                continue;
+            }
+            let next = due.pop_front().unwrap();
+            now = now.max(next.0);
+            sender.ack(next);
+            climbs.saw(&sender.bbr);
+        }
+        (sender, climbs, now)
+    }
+
+    /// The most round trips a climb may last, `PROBE_UP_ROUNDS` as its comment derives it
+    const CLIMB_ROUNDS: u64 = 2;
+
+    /// A window-held sender on a 40 µs path, a product of 2.2 kB under BBR's floor of four
+    /// datagrams, climbs and descends: its climb ends within two round trips. The headroom was
+    /// the window's floor, 4.8 kB, more than the climb's window of 2.25 products let it add, so
+    /// the climb never ended
+    #[test]
+    fn a_climb_on_a_path_of_a_few_datagrams_ends() {
+        let link = Link {
+            rate: RATE,
+            propagation: Duration::from_micros(40),
+            mtu: PACKET as u16,
+        };
+        assert!(link.bdp() < 4 * PACKET);
+        let (sender, climbs, _) = through(link, 8_000, false);
+        assert!(climbs.began > 1, "{climbs:?}");
+        assert!(
+            climbs.longest(&sender.bbr) <= CLIMB_ROUNDS,
+            "a climb lasted {} round trips: {climbs:?}",
+            climbs.longest(&sender.bbr)
+        );
+    }
+
+    /// A paced sender of 8,954-byte jumbo datagrams on a 1 Gbit/s link 100 µs each way, a product
+    /// of about four of them, climbs and descends: its climb ends within two round trips, where
+    /// the window's floor of four jumbo datagrams, 35.8 kB, held it climbing
+    #[test]
+    fn a_climb_with_jumbo_datagrams_ends() {
+        let link = Link {
+            rate: 125_000_000,
+            propagation: Duration::from_micros(100),
+            mtu: 8_954,
+        };
+        assert!(link.bdp() < 5 * 8_954);
+        let (sender, climbs, _) = through(link, 20_000, true);
+        assert!(climbs.began > 1, "{climbs:?}");
+        assert!(
+            climbs.longest(&sender.bbr) <= CLIMB_ROUNDS,
+            "a climb lasted {} round trips: {climbs:?}",
+            climbs.longest(&sender.bbr)
+        );
+    }
+
+    /// A climb that loses a packet before it adds the headroom, as through a buffer shallower than
+    /// the headroom, which drops what the climb adds first, ends at the acknowledgement that tells
+    /// the loss. Nothing ended it: it climbed at 1.25 through every loss
+    #[test]
+    fn a_loss_ends_a_climb() {
+        let link = Link {
+            rate: RATE,
+            propagation: Duration::from_millis(1),
+            mtu: PACKET as u16,
+        };
+        let (mut sender, _, mut now) = through(link, 4_000, true);
+        let round_trip = 2 * link.propagation;
+        let mut due: VecDeque<Due> = VecDeque::new();
+        for _ in 0..link.bdp() / sender.packet {
+            let (snapshot, app_limited, number) = sender.send(now);
+            due.push_back((now + round_trip, now, snapshot, app_limited, number));
+        }
+        sender.bbr.mode = Mode::ProbeBw(ProbeBw::Up {
+            from: sender.in_flight,
+            round: sender.bbr.round_count,
+        });
+        let (at, sent, ..) = due.pop_front().unwrap();
+        sender.in_flight -= sender.packet;
+        sender
+            .bbr
+            .on_congestion_event(at, sent, false, sender.packet);
+        // The next acknowledgement tells the loss, a packet sent for the one it acknowledges
+        let next = due.pop_front().unwrap();
+        now = next.0;
+        sender.send(now);
+        sender.ack(next);
+        assert_eq!(sender.bbr.mode, Mode::ProbeBw(ProbeBw::Down));
+    }
+
+    /// A sender out of a bulk run that then sends an eighth of the product a round trip, its
+    /// application limiting it, still probes when a probe is due: each climb ends within two round
+    /// trips, at its first sample of the application. Such a sender never adds the headroom, and
+    /// its samples never expire its least round trip, so nothing ended the climb
+    #[test]
+    fn an_app_limited_climb_ends() {
+        let link = Link {
+            rate: RATE,
+            propagation: Duration::from_millis(1),
+            mtu: PACKET as u16,
+        };
+        let (mut sender, _, mut now) = through(link, 4_000, true);
+        assert!(matches!(sender.bbr.mode, Mode::ProbeBw(_)));
+        let round_trip = 2 * link.propagation;
+        let burst = (link.bdp() / 8 / sender.packet).max(1);
+        let mut climbs = Climbs::default();
+        let mut due: VecDeque<Due> = VecDeque::new();
+        for _ in 0..2 * BW_PROBE_MAX_ROUNDS + 10 {
+            for _ in 0..burst {
+                let (snapshot, app_limited, number) = sender.send(now);
+                due.push_back((now + round_trip, now, snapshot, app_limited, number));
+            }
+            sender.delivery.on_app_limited(sender.in_flight);
+            now += round_trip;
+            while due.front().is_some_and(|(at, ..)| *at <= now) {
+                sender.ack(due.pop_front().unwrap());
+                climbs.saw(&sender.bbr);
+            }
+        }
+        assert!(climbs.began > 0, "no probe came due: {climbs:?}");
+        assert!(
+            climbs.longest(&sender.bbr) <= CLIMB_ROUNDS,
+            "a climb lasted {} round trips: {climbs:?}",
+            climbs.longest(&sender.bbr)
+        );
     }
 }
