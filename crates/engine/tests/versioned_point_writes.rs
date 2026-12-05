@@ -1511,3 +1511,53 @@ fn t_t1_3_1_flusher_stats_count_the_commits_its_flushes_carried() {
         "{start:?} -> {end:?}"
     );
 }
+
+/// T-T1.3.1 (rev2-v3-codex `returning_reset.rs`): under `SyncMode::Full`, an `INSERT ...
+/// RETURNING` stepped to its row, synchronously or with a waker, then reset, dropped, or stepped
+/// to its end. Expect: when the call returns, the row is committed and durable
+/// (`durable_published() >= last_versioned_commit_ts()`), and the redo log holds a record more.
+#[test]
+fn t_t1_3_1_returning_insert_is_durable_when_reset_drop_or_finish_returns() {
+    for mode in ["async-reset", "async-drop", "sync-reset", "async-finish"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_dialect_db(&dir.path().join("returning.db"), false);
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)")
+            .unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        let before = storage.log_counters();
+        let mut stmt = conn
+            .prepare("INSERT INTO items VALUES (1, 20) RETURNING id")
+            .unwrap();
+        let first = if mode == "sync-reset" {
+            stmt.step()
+        } else {
+            stmt.step_with_waker(Waker::noop())
+        }
+        .unwrap();
+        assert!(matches!(first, StepResult::Row), "{mode}: {first:?}");
+        match mode {
+            "async-reset" | "sync-reset" => stmt.reset().unwrap(),
+            "async-drop" => {}
+            _ => assert!(matches!(stmt.step().unwrap(), StepResult::Done), "{mode}"),
+        }
+        drop(stmt);
+        let (committed, durable) = (conn.last_versioned_commit_ts(), storage.durable_published());
+        assert!(committed > 0, "{mode}: nothing committed");
+        assert!(
+            durable >= committed,
+            "{mode}: returned with commit {committed} not durable ({durable})"
+        );
+        assert!(
+            storage.log_counters().records > before.records,
+            "{mode}: no redo record flushed"
+        );
+        assert_eq!(
+            int_column(&conn, "SELECT qty FROM items WHERE id = 1"),
+            [20]
+        );
+    }
+}

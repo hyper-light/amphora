@@ -2516,6 +2516,9 @@ impl Statement {
                 // With ephemeral-buffered RETURNING, ALL DML completed before any
                 // rows were yielded. The remaining work is just the scan-back
                 // (in-memory) + Halt. Commit the transaction via halt().
+                // Amphora (T-T1.3.1): no later step waits on a durability barrier handed off
+                // to the statement, so this commit is made durable before reset returns.
+                self.state.async_commit_durability = false;
                 let mut halt_completed = false;
                 loop {
                     match vdbe::execute::halt(
