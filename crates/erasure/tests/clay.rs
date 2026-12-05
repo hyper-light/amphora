@@ -116,6 +116,15 @@ fn clay_refuses_what_it_cannot_rebuild() {
             actual: 513
         })
     );
+    // REV-P14-4A-ERASURE P3: a stripe no shard of which is lost is still refused when its shards
+    // are not whole sub-chunks.
+    assert_eq!(
+        clay.reconstruct(&mut views(&mut uneven), ShardMask::EMPTY),
+        Err(ErasureError::InvalidShardLength {
+            expected: 768,
+            actual: 513
+        })
+    );
     assert_eq!(
         Clay::new(0, 4).unwrap_err(),
         ErasureError::InvalidGeometry {

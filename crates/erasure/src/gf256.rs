@@ -10,7 +10,7 @@
 //! a time by shift-and-add instead (`portable`), which the compiler vectorizes with no lookup; the
 //! byte shuffle that would vectorize the tables needs an `unsafe` call site.
 
-use crate::ErasureError;
+use crate::{ErasureError, reserved};
 
 /// x^8 + x^4 + x^3 + x^2 + 1, its x^8 term included.
 pub const POLYNOMIAL: u16 = 0x11D;
@@ -119,11 +119,13 @@ pub fn pow(a: u8, exponent: usize) -> u8 {
         .map_or(0, |e| exp(e % GROUP_ORDER))
 }
 
-/// The products of one coefficient with every low nibble and every high nibble.
+/// One coefficient as the kernels read it: its products with every low nibble and every high
+/// nibble, and its bits as the vector kernel's lane masks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MulTable {
     low: [u8; LANES],
     high: [u8; LANES],
+    bits: lanes::Bits,
 }
 
 impl MulTable {
@@ -135,7 +137,11 @@ impl MulTable {
             *low = mul(coefficient, nibble);
             *high = mul(coefficient, nibble.wrapping_shl(4));
         }
-        Self { low, high }
+        Self {
+            low,
+            high,
+            bits: lanes::Bits::new(coefficient),
+        }
     }
 
     /// `coefficient · x`.
@@ -159,11 +165,10 @@ pub fn mul_add_slice(dst: &mut [u8], src: &[u8], table: &MulTable) -> Result<(),
             actual: src.len(),
         });
     }
-    let shuffles = lanes::Shuffles::new(table);
     let (dst_blocks, dst_tail) = dst.as_chunks_mut::<LANES>();
     let (src_blocks, src_tail) = src.as_chunks::<LANES>();
     for (dst, src) in dst_blocks.iter_mut().zip(src_blocks) {
-        let sum = lanes::mul_xor(lanes::load(dst), lanes::load(src), &shuffles);
+        let sum = lanes::mul_xor(lanes::load(dst), lanes::load(src), &table.bits);
         lanes::store(sum, dst);
     }
     for (dst, &src) in dst_tail.iter_mut().zip(src_tail) {
@@ -182,8 +187,10 @@ struct Term {
 /// A matrix of coefficients mapping `inputs` slices to one output slice per row, its zero entries
 /// left out.
 #[derive(Clone, Debug)]
-pub struct Coefficients {
+pub(crate) struct Coefficients {
     inputs: usize,
+    /// The most terms in any row: the sources one combination reads at a time.
+    widest: usize,
     rows: Vec<Vec<Term>>,
 }
 
@@ -202,17 +209,26 @@ impl Coefficients {
                     })
                     .collect()
             })
-            .collect();
-        Self { inputs, rows }
+            .collect::<Vec<Vec<Term>>>();
+        let widest = rows.iter().map(Vec::len).max().unwrap_or(0);
+        Self {
+            inputs,
+            widest,
+            rows,
+        }
     }
 }
 
 /// `outputs[r] = Σ_j coefficients(r, j) · inputs[j]`, all slices one length.
-pub fn linear_combine(
-    outputs: &mut [&mut [u8]],
-    inputs: &[&[u8]],
+pub(crate) fn linear_combine<O, I>(
+    outputs: &mut [O],
+    inputs: &[I],
     coefficients: &Coefficients,
-) -> Result<(), ErasureError> {
+) -> Result<(), ErasureError>
+where
+    O: AsRef<[u8]> + AsMut<[u8]>,
+    I: AsRef<[u8]>,
+{
     if outputs.len() != coefficients.rows.len() {
         return Err(ErasureError::WrongShardCount {
             expected: coefficients.rows.len(),
@@ -225,11 +241,15 @@ pub fn linear_combine(
             actual: inputs.len(),
         });
     }
-    let length = outputs.first().map_or(0, |output| output.len());
+    let length = outputs
+        .first()
+        .map(|output| output.as_ref().len())
+        .or_else(|| inputs.first().map(|input| input.as_ref().len()))
+        .unwrap_or(0);
     let mismatched = outputs
         .iter()
-        .map(|output| output.len())
-        .chain(inputs.iter().map(|input| input.len()))
+        .map(|output| output.as_ref().len())
+        .chain(inputs.iter().map(|input| input.as_ref().len()))
         .find(|&len| len != length);
     if let Some(actual) = mismatched {
         return Err(ErasureError::InvalidShardLength {
@@ -237,43 +257,45 @@ pub fn linear_combine(
             actual,
         });
     }
+    let mut sources = reserved(coefficients.widest)?;
     for (output, row) in outputs.iter_mut().zip(&coefficients.rows) {
-        combine_row(output, inputs, row)?;
+        sources.clear();
+        for term in row {
+            let input = inputs.get(term.input).map(AsRef::as_ref).ok_or(
+                ErasureError::ShardIndexOutOfRange {
+                    index: term.input,
+                    shards: inputs.len(),
+                },
+            )?;
+            let (blocks, tail) = input.as_chunks::<LANES>();
+            sources.push(Source {
+                blocks,
+                tail,
+                table: &term.table,
+            });
+        }
+        combine_row(output.as_mut(), &sources);
     }
     Ok(())
 }
 
-/// A row's input as the kernel reads it: whole vectors, the bytes after them, and the shuffles.
+/// A term's input as the kernel reads it: whole vectors, the bytes after them, and the
+/// coefficient.
 struct Source<'a> {
     blocks: &'a [[u8; LANES]],
     tail: &'a [u8],
-    shuffles: lanes::Shuffles,
-    table: MulTable,
+    table: &'a MulTable,
 }
 
-fn combine_row(output: &mut [u8], inputs: &[&[u8]], row: &[Term]) -> Result<(), ErasureError> {
-    let mut sources = Vec::with_capacity(row.len());
-    for term in row {
-        let input = inputs
-            .get(term.input)
-            .ok_or(ErasureError::ShardIndexOutOfRange {
-                index: term.input,
-                shards: inputs.len(),
-            })?;
-        let (blocks, tail) = input.as_chunks::<LANES>();
-        sources.push(Source {
-            blocks,
-            tail,
-            shuffles: lanes::Shuffles::new(&term.table),
-            table: term.table,
-        });
-    }
+/// One output of [`linear_combine`]: each whole vector summed over the row's sources, then each
+/// byte after the last vector.
+fn combine_row(output: &mut [u8], sources: &[Source<'_>]) {
     let (out_blocks, out_tail) = output.as_chunks_mut::<LANES>();
     for (index, out) in out_blocks.iter_mut().enumerate() {
         let mut sum = lanes::zero();
-        for source in &sources {
+        for source in sources {
             if let Some(block) = source.blocks.get(index) {
-                sum = lanes::mul_xor(sum, lanes::load(block), &source.shuffles);
+                sum = lanes::mul_xor(sum, lanes::load(block), &source.table.bits);
             }
         }
         lanes::store(sum, out);
@@ -286,7 +308,6 @@ fn combine_row(output: &mut [u8], inputs: &[&[u8]], row: &[Term]) -> Result<(), 
                 .map_or(0, |&byte| source.table.product(byte))
         });
     }
-    Ok(())
 }
 
 use portable as lanes;
@@ -297,20 +318,19 @@ use portable as lanes;
 /// lookup (NEON `TBL`, SSSE3 `PSHUFB`) would need an `unsafe` call site, and this crate has none.
 /// The steps stop at the coefficient's highest set bit, which depends on the coefficient only.
 mod portable {
-    use super::{LANES, MulTable, REDUCTION};
+    use super::{LANES, REDUCTION};
 
     pub(super) type Vector = [u8; LANES];
 
     /// The coefficient's bits as lane masks, and how many of them reach its highest set bit.
-    #[derive(Clone, Copy)]
-    pub(super) struct Shuffles {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Bits {
         masks: [u8; 8],
         steps: usize,
     }
 
-    impl Shuffles {
-        pub(super) fn new(table: &MulTable) -> Self {
-            let coefficient = table.product(1);
+    impl Bits {
+        pub(super) fn new(coefficient: u8) -> Self {
             let mut masks = [0u8; 8];
             for (bit, mask) in (0u32..).zip(masks.iter_mut()) {
                 *mask = 0u8.wrapping_sub(coefficient.wrapping_shr(bit) & 1);
@@ -341,10 +361,10 @@ mod portable {
         out
     }
 
-    pub(super) fn mul_xor(sum: Vector, x: Vector, shuffles: &Shuffles) -> Vector {
+    pub(super) fn mul_xor(sum: Vector, x: Vector, bits: &Bits) -> Vector {
         let mut out = sum;
         let mut power = x;
-        for (step, &mask) in shuffles.masks.iter().take(shuffles.steps).enumerate() {
+        for (step, &mask) in bits.masks.iter().take(bits.steps).enumerate() {
             if step != 0 {
                 power = double(power);
             }
@@ -436,12 +456,13 @@ mod tests {
         }
     }
 
-    // The vector kernel equals the byte-at-a-time definition at every length around the 16-byte
-    // vector boundary, so the NEON lanes and the portable lanes compute one function.
+    // The slice kernel (shift-and-add over 16-byte vectors, nibble tables for the bytes after the
+    // last vector) equals the byte-at-a-time definition for every coefficient at every length
+    // around the vector boundary.
     #[test]
-    fn mul_add_slice_matches_bytewise_reference_at_every_boundary() {
+    fn mul_add_slice_matches_bytewise_reference_for_every_coefficient() {
         for len in [0, 1, 15, 16, 17, 31, 32, 33, 255, 1000] {
-            for coefficient in [0u8, 1, 2, 0x1D, 0x80, 0xFF] {
+            for coefficient in 0..=255u8 {
                 let src = bytes(len as u64 + 7, len);
                 let mut dst = bytes(len as u64 + 99, len);
                 let expected: Vec<u8> = dst
@@ -473,6 +494,23 @@ mod tests {
                 assert_eq!(byte, expected, "row {row} byte {at}");
             }
         }
+    }
+
+    // REV-P14-4A-ERASURE P3: a combination with no outputs takes its length from its inputs.
+    #[test]
+    fn a_combination_with_no_outputs_accepts_inputs_of_one_length() {
+        let coefficients = Coefficients::from_fn(0, 2, |_, _| 1);
+        let mut outputs: [&mut [u8]; 0] = [];
+        let inputs: [&[u8]; 2] = [&[1, 2, 3], &[4, 5, 6]];
+        assert_eq!(linear_combine(&mut outputs, &inputs, &coefficients), Ok(()));
+        let ragged: [&[u8]; 2] = [&[1, 2, 3], &[4, 5]];
+        assert_eq!(
+            linear_combine(&mut outputs, &ragged, &coefficients),
+            Err(ErasureError::InvalidShardLength {
+                expected: 3,
+                actual: 2
+            })
+        );
     }
 
     #[test]

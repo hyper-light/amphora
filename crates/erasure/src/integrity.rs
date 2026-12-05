@@ -56,6 +56,30 @@ impl ShardDigests {
         }
     }
 
+    /// Digests recorded earlier, one per shard in stripe order, as [`ShardDigests::as_slice`]
+    /// gave them.
+    #[must_use]
+    pub fn from_digests(digests: Vec<u32>) -> Self {
+        Self { digests }
+    }
+
+    /// One digest per shard, in stripe order: what a writer stores beside the stripe.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.digests
+    }
+
+    /// The shards of the stripe these digests were taken of.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.digests.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.digests.is_empty()
+    }
+
     /// Refuses `shard` when its bytes are not the ones recorded for index `index`.
     pub fn verify(&self, index: usize, shard: &[u8]) -> Result<(), ErasureError> {
         let recorded = self
@@ -72,8 +96,15 @@ impl ShardDigests {
         }
     }
 
-    /// The shards among `shards` that no longer match their digests.
+    /// The shards among `shards` that no longer match their digests; a stripe of more shards than
+    /// a [`ShardMask`] holds is refused at the first index it cannot name.
     pub fn corrupted(&self, shards: &[&[u8]]) -> Result<ShardMask, ErasureError> {
+        if self.digests.len() > ShardMask::CAPACITY {
+            return Err(ErasureError::ShardIndexOutOfRange {
+                index: ShardMask::CAPACITY,
+                shards: ShardMask::CAPACITY,
+            });
+        }
         if shards.len() != self.digests.len() {
             return Err(ErasureError::WrongShardCount {
                 expected: self.digests.len(),
@@ -90,6 +121,12 @@ impl ShardDigests {
                     Err(other) => Err(other),
                 }
             })
+    }
+}
+
+impl From<Vec<u32>> for ShardDigests {
+    fn from(digests: Vec<u32>) -> Self {
+        Self::from_digests(digests)
     }
 }
 
@@ -131,6 +168,24 @@ mod tests {
             Err(ErasureError::WrongShardCount {
                 expected: 4,
                 actual: 3
+            })
+        );
+    }
+
+    // REV-P14-4A-ERASURE P4: a stripe of more shards than a ShardMask holds is refused whole, even
+    // when every shard is sound, never judged up to the first index the mask cannot name.
+    #[test]
+    fn digests_of_more_shards_than_a_mask_holds_are_refused() {
+        let shards: Vec<Vec<u8>> = (0..=ShardMask::CAPACITY)
+            .map(|i| vec![u8::try_from(i).unwrap(); 8])
+            .collect();
+        let views: Vec<&[u8]> = shards.iter().map(Vec::as_slice).collect();
+        let digests = ShardDigests::of(&views);
+        assert_eq!(
+            digests.corrupted(&views),
+            Err(ErasureError::ShardIndexOutOfRange {
+                index: 32,
+                shards: 32
             })
         );
     }

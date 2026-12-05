@@ -67,6 +67,7 @@ fn single_core_throughput() {
     report("LRC(12,2,2) encode (data bytes)", 12 * shard, seconds);
     let original = shards.clone();
     let lost = ShardMask::from_indices([4]).unwrap();
+    shards[4].fill(0xA5);
     let seconds = best(|| {
         lrc.reconstruct(&mut views(black_box(&mut shards)), lost)
             .unwrap();

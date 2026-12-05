@@ -251,16 +251,28 @@ impl Lrc {
     ) -> Result<RepairPlan, ErasureError> {
         stripe_length(shards, self.profile.total_shards())?;
         let plan = self.plan(lost)?;
+        self.reconstruct_with(shards, &plan)?;
+        Ok(plan)
+    }
+
+    /// Rebuilds `plan`'s lost shards in place: `plan` is one this codec made, and `shards` a
+    /// stripe its callers have checked.
+    fn reconstruct_with(
+        &self,
+        shards: &mut [&mut [u8]],
+        plan: &RepairPlan,
+    ) -> Result<(), ErasureError> {
         for step in [&plan.data, &plan.parity].into_iter().flatten() {
             let (mut outputs, inputs) = split_shards(shards, step.outputs, step.inputs);
             linear_combine(&mut outputs, &inputs, &step.coefficients)?;
         }
-        Ok(plan)
+        Ok(())
     }
 
     /// Reads shard `shard` as a reader would: checks it against its digest and, when damaged,
     /// rebuilds it from peers that are themselves checked first, widening the rebuild to any peer
-    /// found damaged too, at most once per shard of the stripe.
+    /// found damaged too, at most once per shard of the stripe. Digests of a stripe of another
+    /// shard count are refused before any shard is judged by them.
     pub fn heal_shard(
         &self,
         shards: &mut [&mut [u8]],
@@ -269,6 +281,12 @@ impl Lrc {
     ) -> Result<Healing, ErasureError> {
         let total = self.profile.total_shards();
         stripe_length(shards, total)?;
+        if digests.len() != total {
+            return Err(ErasureError::WrongShardCount {
+                expected: total,
+                actual: digests.len(),
+            });
+        }
         let wanted = shards
             .get(shard)
             .ok_or(ErasureError::ShardIndexOutOfRange {
@@ -294,15 +312,17 @@ impl Lrc {
                     index: peer,
                     shards: total,
                 })?;
-                if digests.verify(peer, bytes).is_err() {
-                    damaged = damaged.with(peer)?;
+                match digests.verify(peer, bytes) {
+                    Ok(()) => {}
+                    Err(ErasureError::CorruptedShard { .. }) => damaged = damaged.with(peer)?,
+                    Err(other) => return Err(other),
                 }
             }
             if !damaged.is_empty() {
                 lost = lost.union(damaged);
                 continue;
             }
-            self.reconstruct(shards, lost)?;
+            self.reconstruct_with(shards, &plan)?;
             for rebuilt in lost.iter() {
                 let bytes = shards
                     .get(rebuilt)

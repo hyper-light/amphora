@@ -1,46 +1,12 @@
 [package]
 name = "amphora-erasure"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-rust-version = "1.99.1"
-repository = "https://github.com/hyper-light/amphora"
-publish = false
 description = "Amphora's erasure codes over GF(2^8): LRC(12,2,2), LRC(4,2,1) and Clay(14,10)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
 
-# A workspace of its own until the root Cargo.toml names it (that file belongs to another lane this
-# wave); the lints and release profile below are the root workspace's, so it builds to the same bar.
-[workspace]
-
-[lints.rust]
-unsafe_code = "forbid"
-unsafe_op_in_unsafe_fn = "deny"
-unused_must_use = "deny"
-
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
-panic = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-unreachable = "deny"
-indexing_slicing = "deny"
-arithmetic_side_effects = "deny"
-string_slice = "deny"
-cast_possible_truncation = "deny"
-cast_sign_loss = "deny"
-cast_possible_wrap = "deny"
-disallowed_macros = "deny"
-disallowed_methods = "deny"
-disallowed_types = "deny"
-undocumented_unsafe_blocks = "deny"
-mem_forget = "deny"
-exit = "deny"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-overflow-checks = true
-debug = "line-tables-only"
+[lints]
+workspace = true

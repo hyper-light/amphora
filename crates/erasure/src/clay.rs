@@ -23,7 +23,7 @@
 
 use crate::gf256::{self, Coefficients, MulTable, linear_combine, mul_add_slice};
 use crate::matrix::Matrix;
-use crate::{ErasureError, ShardMask, check_mask, scratch, stripe_length};
+use crate::{ErasureError, ShardMask, check_mask, reserved, scratch, stripe_length};
 
 /// The coupling coefficient: the pair transform `[[1, γ], [γ, 1]]` and its 2×2 minors are nonzero
 /// exactly when `γ ∉ {0, 1}` in characteristic 2 (Vajha et al.); 2 is the smallest such element.
@@ -243,14 +243,24 @@ impl Clay {
             .ok_or(self.geometry_error())
     }
 
+    /// Bytes per sub-chunk of a shard of `length` bytes; a length that is not a whole number of
+    /// sub-chunks is refused naming the multiple of α above it, or the one below when none above
+    /// fits in a `usize`.
     fn sub_chunk_bytes(&self, length: usize) -> Result<usize, ErasureError> {
-        match length.checked_rem(self.alpha) {
-            Some(0) => length.checked_div(self.alpha).ok_or(self.geometry_error()),
-            _ => Err(ErasureError::InvalidShardLength {
-                expected: length.div_ceil(self.alpha).saturating_mul(self.alpha),
-                actual: length,
-            }),
+        let remainder = length
+            .checked_rem(self.alpha)
+            .ok_or(self.geometry_error())?;
+        if remainder == 0 {
+            return length.checked_div(self.alpha).ok_or(self.geometry_error());
         }
+        let expected = length
+            .checked_next_multiple_of(self.alpha)
+            .or_else(|| length.checked_sub(remainder))
+            .ok_or(self.geometry_error())?;
+        Err(ErasureError::InvalidShardLength {
+            expected,
+            actual: length,
+        })
     }
 
     /// Computes the parity shards from the data shards; every shard's length is a multiple of
@@ -275,10 +285,10 @@ impl Clay {
                 tolerable: self.parity_shards,
             });
         }
+        let sub = self.sub_chunk_bytes(length)?;
         if lost.is_empty() {
             return Ok(());
         }
-        let sub = self.sub_chunk_bytes(length)?;
         let mut coupled: Vec<Option<&[u8]>> = vec![None; self.nodes];
         let mut outputs: Vec<(usize, &mut [u8])> = Vec::with_capacity(lost.count());
         for (shard, bytes) in shards.iter_mut().enumerate() {
@@ -318,13 +328,14 @@ impl Clay {
         }))
     }
 
-    /// Layer indices, those with fewer lost nodes unpaired (`z_y = x`) first.
+    /// Layer indices, those with fewer lost nodes unpaired (`z_y = x`) first, ascending within a
+    /// score.
     fn layers_by_score(&self, erased: &[usize]) -> Result<Vec<usize>, ErasureError> {
         let positions = erased
             .iter()
             .map(|&node| self.position(node))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); erased.len().saturating_add(1)];
+        let mut scores = reserved(self.alpha)?;
         for z in 0..self.alpha {
             let mut score = 0usize;
             for &(x, y) in &positions {
@@ -332,9 +343,19 @@ impl Clay {
                     score = score.saturating_add(1);
                 }
             }
-            buckets.get_mut(score).ok_or(self.geometry_error())?.push(z);
+            scores.push(score);
         }
-        Ok(buckets.concat())
+        let mut order = reserved(self.alpha)?;
+        for score in 0..=erased.len() {
+            order.extend(
+                scores
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &layer_score)| layer_score == score)
+                    .map(|(z, _)| z),
+            );
+        }
+        Ok(order)
     }
 
     fn decode(
@@ -371,12 +392,11 @@ impl Clay {
             for (buffer, &node) in layer.iter_mut().zip(&known) {
                 self.uncoupled_known(node, z, sub, &state, buffer)?;
             }
-            let inputs: Vec<&[u8]> = layer.iter().map(Vec::as_slice).collect();
             let mut targets = uncoupled_erased
                 .iter_mut()
                 .map(|uncoupled| sub_chunk_mut(uncoupled, z, sub))
                 .collect::<Result<Vec<_>, _>>()?;
-            linear_combine(&mut targets, &inputs, &mds)?;
+            linear_combine(&mut targets, &layer, &mds)?;
         }
         for ((node, out), own) in outputs.iter_mut().zip(&uncoupled_erased) {
             let (x, y) = self.position(*node)?;
@@ -481,7 +501,11 @@ impl Clay {
     /// which the lost node is unpaired.
     pub fn repair_layers(&self, lost: usize) -> Result<Vec<usize>, ErasureError> {
         let (x, y) = self.position(self.grid_node(lost)?)?;
-        let mut layers = Vec::new();
+        let mut layers = reserved(
+            self.alpha
+                .checked_div(self.parity_shards)
+                .ok_or(self.geometry_error())?,
+        )?;
         for z in 0..self.alpha {
             if self.digit(z, y)? == x {
                 layers.push(z);
@@ -516,7 +540,8 @@ impl Clay {
                 actual: helper.len(),
             });
         }
-        let mut rank: Vec<Option<usize>> = vec![None; self.alpha];
+        let mut rank = reserved(self.alpha)?;
+        rank.resize(self.alpha, None);
         for (position, &z) in layers.iter().enumerate() {
             *rank.get_mut(z).ok_or(self.geometry_error())? = Some(position);
         }
@@ -582,10 +607,7 @@ impl Clay {
                     mul_add_slice(buffer, partner_coupled, &self.pair.partner)?;
                 }
             }
-            let inputs: Vec<&[u8]> = layer.iter().map(Vec::as_slice).collect();
-            let mut targets: Vec<&mut [u8]> =
-                column_uncoupled.iter_mut().map(Vec::as_mut_slice).collect();
-            linear_combine(&mut targets, &inputs, &mds)?;
+            linear_combine(&mut column_uncoupled, &layer, &mds)?;
             for (x, uncoupled) in column_uncoupled.iter().enumerate() {
                 if x == x0 {
                     copy(sub_chunk_mut(out, z, sub)?, uncoupled);
@@ -601,5 +623,32 @@ impl Clay {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // REV-P14-4A-ERASURE P4: a shard length is refused naming the nearest whole number of
+    // sub-chunks: the multiple of α above it, or the one below when none above fits in a usize.
+    #[test]
+    fn a_ragged_length_names_the_nearest_whole_sub_chunk_length() {
+        let clay = Clay::new(10, 4).unwrap();
+        assert_eq!(clay.sub_chunk_bytes(512), Ok(2));
+        assert_eq!(
+            clay.sub_chunk_bytes(513),
+            Err(ErasureError::InvalidShardLength {
+                expected: 768,
+                actual: 513
+            })
+        );
+        assert_eq!(
+            clay.sub_chunk_bytes(usize::MAX),
+            Err(ErasureError::InvalidShardLength {
+                expected: usize::MAX - 255,
+                actual: usize::MAX
+            })
+        );
     }
 }

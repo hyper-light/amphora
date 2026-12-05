@@ -126,4 +126,48 @@ mod tests {
         let matrix = Matrix::from_fn(2, 2, |_, col| [3, 5][col]);
         assert_eq!(matrix.inverse(), None);
     }
+
+    // The empty system has the empty inverse, and chains only with shapes of zero inner size.
+    #[test]
+    fn empty_matrix_is_its_own_inverse() {
+        let empty = Matrix::from_fn(0, 0, |_, _| 1);
+        assert_eq!(empty.inverse(), Some(empty.clone()));
+        assert_eq!(empty.product(&empty), Some(empty.clone()));
+        assert_eq!(empty.product(&Matrix::from_fn(1, 1, |_, _| 1)), None);
+    }
+
+    // [a]⁻¹ is [a⁻¹]: 0x8E·2 = 1 under 0x11D (0x8E·2 = 0x11C, reduced by 0x11D to 1).
+    #[test]
+    fn one_by_one_inverse_is_the_field_inverse() {
+        let two = Matrix::from_fn(1, 1, |_, _| 2);
+        assert_eq!(two.inverse(), Some(Matrix::from_fn(1, 1, |_, _| 0x8E)));
+        assert_eq!(Matrix::from_fn(1, 1, |_, _| 0).inverse(), None);
+    }
+
+    // A non-square matrix has no inverse; its product is defined only when the shapes chain.
+    #[test]
+    fn non_square_matrix_has_no_inverse_and_chains_by_shape() {
+        let wide = Matrix::from_fn(2, 3, |row, col| u8::try_from(row * 3 + col + 1).unwrap());
+        assert_eq!(wide.inverse(), None);
+        assert_eq!(wide.product(&wide), None);
+        let tall = Matrix::from_fn(3, 1, |_, _| 1);
+        // Row sums by XOR: 1 ^ 2 ^ 3 = 0 and 4 ^ 5 ^ 6 = 7.
+        assert_eq!(
+            wide.product(&tall),
+            Some(Matrix::from_fn(2, 1, |row, _| [0, 7][row]))
+        );
+    }
+
+    // A zero on the diagonal makes elimination swap rows: [[0, 1], [1, 0]] is its own inverse, and
+    // [[0, 3], [5, 7]]'s inverse checks out both ways.
+    #[test]
+    fn a_zero_pivot_is_found_by_swapping_rows() {
+        let swap = Matrix::from_fn(2, 2, |row, col| u8::from(row != col));
+        assert_eq!(swap.inverse(), Some(swap.clone()));
+        let matrix = Matrix::from_fn(2, 2, |row, col| [[0, 3], [5, 7]][row][col]);
+        let inverse = matrix.inverse().unwrap();
+        let identity = Matrix::from_fn(2, 2, |row, col| u8::from(row == col));
+        assert_eq!(inverse.product(&matrix).unwrap(), identity);
+        assert_eq!(matrix.product(&inverse).unwrap(), identity);
+    }
 }

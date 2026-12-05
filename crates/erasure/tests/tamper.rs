@@ -12,30 +12,15 @@
     )
 )]
 
-use amphora_erasure::{ErasureError, Lrc, LrcProfile, ShardDigests, ShardMask};
+mod common;
 
-fn stripe(len: usize) -> Vec<Vec<u8>> {
-    (0..16)
-        .map(|shard| {
-            if shard < 12 {
-                (0..len)
-                    .map(|i| u8::try_from((i * 31 + shard * 101 + 7) % 256).unwrap())
-                    .collect()
-            } else {
-                vec![0; len]
-            }
-        })
-        .collect()
-}
-
-fn views(shards: &mut [Vec<u8>]) -> Vec<&mut [u8]> {
-    shards.iter_mut().map(Vec::as_mut_slice).collect()
-}
+use amphora_erasure::{ErasureError, Lrc, LrcProfile, ShardDigests, ShardMask, crc32c};
+use common::{stripe, views};
 
 const LEN: usize = 96;
 
 fn sealed(lrc: &Lrc) -> (Vec<Vec<u8>>, ShardDigests) {
-    let mut shards = stripe(LEN);
+    let mut shards = stripe(21, 12, 16, LEN);
     lrc.encode(&mut views(&mut shards)).unwrap();
     let digests = ShardDigests::of(&shards.iter().map(Vec::as_slice).collect::<Vec<_>>());
     (shards, digests)
@@ -108,4 +93,68 @@ fn damage_beyond_the_code_is_refused() {
         ),
         "{result:?}"
     );
+}
+
+// REV-P14-4A-ERASURE P2: digests written out as little-endian words when the stripe was sealed
+// (another host, or before a restart) and read back heal a damaged shard.
+#[test]
+fn digests_read_back_from_storage_heal_a_damaged_shard() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let (original, digests) = sealed(&lrc);
+    let stored: Vec<u8> = digests
+        .as_slice()
+        .iter()
+        .flat_map(|digest| digest.to_le_bytes())
+        .collect();
+    let (words, rest) = stored.as_chunks::<4>();
+    assert!(rest.is_empty());
+    let words: Vec<u32> = words.iter().map(|&word| u32::from_le_bytes(word)).collect();
+    let restored = ShardDigests::from_digests(words.clone());
+    assert_eq!(restored.len(), 16);
+    assert!(!restored.is_empty());
+    for (shard, &digest) in original.iter().zip(restored.as_slice()) {
+        assert_eq!(digest, crc32c(shard));
+    }
+    assert_eq!(ShardDigests::from(words), restored);
+    assert!(ShardDigests::from_digests(Vec::new()).is_empty());
+
+    let mut shards = original.clone();
+    shards[9][40] ^= 0x08;
+    let healing = lrc
+        .heal_shard(&mut views(&mut shards), 9, &restored)
+        .unwrap();
+    assert_eq!(healing.rebuilt, ShardMask::from_indices([9]).unwrap());
+    assert_eq!(shards, original);
+}
+
+// REV-P14-4A-ERASURE P2: digests of a stripe with 7 or 20 shards are refused for a 16-shard
+// LRC(12,2,2) stripe before any shard is judged by them, whether the shard read is sound or
+// damaged, and nothing is written.
+#[test]
+fn digests_of_another_shard_count_are_refused() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let (original, _) = sealed(&lrc);
+    let mut longer = original.clone();
+    longer.extend(stripe(22, 4, 4, LEN));
+    for wrong in [&original[..7], &longer[..]] {
+        let digests = ShardDigests::of(&wrong.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        for damaged in [false, true] {
+            let mut shards = original.clone();
+            if damaged {
+                shards[4][0] ^= 1;
+            }
+            let before = shards.clone();
+            assert_eq!(
+                lrc.heal_shard(&mut views(&mut shards), 4, &digests)
+                    .unwrap_err(),
+                ErasureError::WrongShardCount {
+                    expected: 16,
+                    actual: wrong.len()
+                },
+                "{} digests, damaged {damaged}",
+                wrong.len()
+            );
+            assert_eq!(shards, before, "{} digests, damaged {damaged}", wrong.len());
+        }
+    }
 }

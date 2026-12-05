@@ -12,8 +12,10 @@
 //!   traffic where Reed-Solomon reads 10.
 //! - [`ShardDigests`]: CRC-32C per shard, so a reader finds a damaged shard and rebuilds it.
 //!
-//! Every slice operation runs through [`gf256`]'s nibble-table multiply, one code path on every
-//! target, with no `unsafe`.
+//! Every slice operation runs through [`gf256`]'s portable kernel: shift-and-add over 16-byte
+//! vectors, and the coefficient's nibble tables ([`gf256::MulTable`]) for the bytes after the last
+//! whole vector. It is one code path on every target, with no `unsafe`.
+#![forbid(unsafe_code)]
 #![cfg_attr(
     test,
     allow(
@@ -223,12 +225,21 @@ fn split_shards<'a>(
     (written, read)
 }
 
+/// An empty vector with room for `count` items, or the typed refusal when the allocator cannot
+/// supply it; a request past `usize::MAX` bytes reports `usize::MAX`.
+fn reserved<T>(count: usize) -> Result<Vec<T>, ErasureError> {
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(count)
+        .map_err(|_| ErasureError::ScratchUnavailable {
+            bytes: count.saturating_mul(size_of::<T>()),
+        })?;
+    Ok(items)
+}
+
 /// A zeroed buffer of `bytes`, or the typed refusal when the allocator cannot supply it.
 fn scratch(bytes: usize) -> Result<Vec<u8>, ErasureError> {
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(bytes)
-        .map_err(|_| ErasureError::ScratchUnavailable { bytes })?;
+    let mut buffer = reserved(bytes)?;
     buffer.resize(bytes, 0);
     Ok(buffer)
 }
