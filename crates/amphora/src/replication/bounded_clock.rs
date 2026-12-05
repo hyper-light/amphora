@@ -524,7 +524,8 @@ impl ShmBoundedClock {
         }
 
         // The record keeps its pre-step `latest` and lease, so every publication behind them is
-        // judged a step until the clock regains them.
+        // judged a step until the clock regains them; a publication behind `latest` is not
+        // trusted to extend the lease.
         if backward_step {
             let mut next = Judged {
                 disrupted: true,
@@ -533,10 +534,13 @@ impl ShmBoundedClock {
             if fresh {
                 next.seq = sample.seq;
                 next.latest_ns = state.latest_ns.max(sample.latest_ns);
-                next.lease_expiry_ns = state.lease_expiry_ns.max(sample.lease_expiry_ns);
+                if sample.latest_ns >= state.latest_ns {
+                    next.lease_expiry_ns = state.lease_expiry_ns.max(sample.lease_expiry_ns);
+                }
                 self.detected_steps.fetch_add(1, Ordering::AcqRel);
             }
-            let latest_ns = atomic_next_strict(&self.hlc_floor_ns, prev_floor);
+            let latest_ns =
+                atomic_next_strict(&self.hlc_floor_ns, prev_floor.max(sample.latest_ns));
             let earliest_ns = prev_earliest.min(sample.earliest_ns).min(latest_ns);
             next.safe_earliest_ns = earliest_ns;
             return (
@@ -1392,5 +1396,71 @@ mod tests {
             accepted > 0 && refused > 0,
             "{accepted} accepted, {refused} refused"
         );
+    }
+
+    /// REV-P14-6-F1-SCHEMA-R4 P3: a publication whose `latest` moves forward inside the lease
+    /// while its `earliest` falls behind the safe floor is refused, and every reading of it
+    /// reports that publication's `latest`, never the floor it held before.
+    #[test]
+    fn an_earliest_only_step_back_reports_one_latest_on_every_reading() {
+        let start = 1u64 << 34;
+        let cell = Arc::new(ShmClockCell::new_local(
+            start - 4,
+            start,
+            start + LEASE,
+            ShmClockStatus::Synchronized,
+        ));
+        let clock = ShmBoundedClock::from_cell(Arc::clone(&cell));
+        assert!(clock.now_bounds_checked().is_some());
+        let next = start + TICK;
+        cell.publish(start - 8, next, next + LEASE, ShmClockStatus::Synchronized)
+            .unwrap();
+        for call in 1..=2 {
+            assert_eq!(
+                clock.now_bounds(),
+                TimeInterval {
+                    earliest_ns: start - 8,
+                    latest_ns: next
+                },
+                "call {call}"
+            );
+        }
+        assert_eq!(clock.now_bounds_checked(), None);
+        assert_eq!(clock.detected_steps(), 1);
+    }
+
+    /// REV-P14-6-F1-SCHEMA-R4 P4: a publication behind the record's `latest` can't extend the
+    /// lease later publications are measured against, so a leap past the last trusted lease is
+    /// still caught as a step.
+    #[test]
+    fn a_step_back_with_a_far_lease_never_hides_a_later_leap_past_the_trusted_lease() {
+        let start = 1u64 << 34;
+        let cell = Arc::new(ShmClockCell::new_local(
+            start - 4,
+            start,
+            start + LEASE,
+            ShmClockStatus::Synchronized,
+        ));
+        let clock = ShmBoundedClock::from_cell(Arc::clone(&cell));
+        assert!(clock.now_bounds_checked().is_some());
+        let back = start - TICK;
+        cell.publish(back - 4, back, u64::MAX, ShmClockStatus::Synchronized)
+            .unwrap();
+        assert_eq!(clock.now_bounds_checked(), None, "a step back");
+        assert_eq!(clock.detected_steps(), 1);
+        let leap = start + LEASE + TICK;
+        cell.publish(
+            leap - 4 + STEPPED,
+            leap,
+            leap + LEASE,
+            ShmClockStatus::Synchronized,
+        )
+        .unwrap();
+        assert_eq!(
+            clock.now_bounds_checked(),
+            None,
+            "a leap past the trusted lease"
+        );
+        assert_eq!(clock.detected_steps(), 2);
     }
 }

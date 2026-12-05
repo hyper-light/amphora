@@ -954,6 +954,7 @@ fn s14_6_3_a_replacement_coordinator_resumes_from_every_step_boundary() {
         sim.stats.advanced + sim.stats.waits + sim.stats.installed
     };
     let (mut total_store_faults, mut total_rerun_rows, mut unsaved_batches) = (0, 0, 0);
+    let (mut handoff_start, mut handoff_after, mut handoff_done, mut handoff_public) = (0, 0, 0, 0);
     for crash_after in 0..reference {
         let mut sim = Sim::new(0x3, 3, 2, TERM / 4);
         sim.seed_rows(KEYS / 2);
@@ -962,18 +963,19 @@ fn s14_6_3_a_replacement_coordinator_resumes_from_every_step_boundary() {
         SchemaCoordinator::new(&sim.store)
             .add(TABLE, ELEMENT, SchemaElementKind::Index)
             .unwrap();
-        for _ in 0..crash_after {
+        for step in 0..crash_after {
             if !sim.job_in_flight() {
                 break;
             }
             sim.tick(TERM / 8);
             let pressure = sim.idle();
-            if sim
-                .store
-                .job(TABLE, ELEMENT)
-                .unwrap()
-                .and_then(|j| j.cursor)
-                .is_some()
+            if step + 1 == crash_after
+                && sim
+                    .store
+                    .job(TABLE, ELEMENT)
+                    .unwrap()
+                    .and_then(|j| j.cursor)
+                    .is_some()
             {
                 sim.store.inject_unavailable(1, 1).unwrap();
             }
@@ -984,6 +986,19 @@ fn s14_6_3_a_replacement_coordinator_resumes_from_every_step_boundary() {
                 unsaved_batches += 1;
             }
             sim.store.inject_unavailable(0, 0).unwrap();
+        }
+        let element = sim.store.load(TABLE).unwrap().state_of(ELEMENT);
+        let handoff = sim
+            .store
+            .job(TABLE, ELEMENT)
+            .unwrap()
+            .map(|j| j.cursor.map(|c| c.resume));
+        match (handoff, element) {
+            (Some(_), SchemaElementState::Public) => handoff_public += 1,
+            (Some(Some(BackfillResume::Start)), _) => handoff_start += 1,
+            (Some(Some(BackfillResume::After(_))), _) => handoff_after += 1,
+            (Some(Some(BackfillResume::Done)), _) => handoff_done += 1,
+            (Some(None) | None, _) => {}
         }
         sim.run_job(1, 4_000);
         let end = sim.store.load(TABLE).unwrap();
@@ -997,6 +1012,11 @@ fn s14_6_3_a_replacement_coordinator_resumes_from_every_step_boundary() {
         total_store_faults > 0 && total_rerun_rows > 0 && unsaved_batches > 0,
         "store faults: {total_store_faults}, batches installed whose cursor never saved: \
          {unsaved_batches}, rows found already present: {total_rerun_rows}"
+    );
+    assert!(
+        handoff_start > 0 && handoff_after > 0 && handoff_done > 0 && handoff_public > 0,
+        "coordinator 1 took over a job at its backfill's start {handoff_start}, midway \
+         {handoff_after}, end {handoff_done}, and with the element public {handoff_public} times"
     );
 }
 
