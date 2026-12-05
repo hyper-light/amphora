@@ -1,0 +1,1989 @@
+Subject: hyper-rt: lazy page-chunked shard tables
+Why: SWARM-HYPER-RT-LAZY-SLABS: amphora start idle at ulimit -n 1,048,576 held 686.4 MiB resident, 97% of it hyper-rt's per-shard tables built whole and initialized at the build (tasks, timers, waits, their free stacks and rings, the run queue, the loop's task slots, the wheel, the readiness handle table). They now grow a base page (RuntimeConfig::page_bytes) at a time as their slots are first handed out, the configured counts kept as the exact refusal ceiling, growth refused with a typed error where a task asked, never in the loop.
+
+diff --git a/crates/hyper-rt/src/cells.rs b/crates/hyper-rt/src/cells.rs
+index c0b02c22ff8eafeb14f2dcd53b70e28c941a16f9..59cc84bd16721abc75a3b794a8beb47cad0cc281 100644
+--- a/crates/hyper-rt/src/cells.rs
++++ b/crates/hyper-rt/src/cells.rs
+@@ -1,11 +1,465 @@
+-//! The two shapes a shard's desk is built from (docs/runtime.md §3.4): a bounded first-in-first-out
+-//! ring and a bounded stack, both of `Cell`s, both sized once at the shard's build and never grown.
++//! The shapes a shard's desk is built from (docs/runtime.md §3.4): a bounded first-in-first-out ring, a
++//! bounded stack, and a bounded table grown a page at a time ([`Slab`], [`SlotTable`]).
+ //!
+-//! A value is moved in by `set` and moved out by `take`: no reference into either structure ever
+-//! escapes a call, so there is no borrow to check and nothing to refuse but "full" and "empty". They
++//! A ring or stack value is moved in by `set` and moved out by `take`: no reference into either structure
++//! ever escapes a call, so there is no borrow to check and nothing to refuse but "full" and "empty". They
+ //! are single-threaded (`Cell` is `!Sync`): only the shard's own thread touches a desk.
++//!
++//! A table's bound is the shard's configured count, but its memory is the slots it has handed out, rounded
++//! up to whole base pages: a shard sized for half a million descriptors and holding a dozen tasks keeps a
++//! page of each table, not the bound's worth of initialized slots (686 MiB idle at `ulimit -n` 1,048,576,
++//! research note `idle_rss_hyper_rt_slabs.md`).
++
++use std::cell::{Cell, OnceCell};
++use std::collections::VecDeque;
++
++use crate::error::RtError;
++use crate::mem::MemError;
++
++/// How many slots of `slot_bytes` a chunk holds, as a shift: the largest power of two whose slots fit one
++/// base page of `page_bytes` (at least one slot), so a chunk is a page or less and an index splits into
++/// its chunk and place by a shift and a mask.
++fn chunk_shift(page_bytes: usize, slot_bytes: usize) -> u32 {
++    let slots = page_bytes.checked_div(slot_bytes).unwrap_or(1).max(1);
++    slots.ilog2()
++}
++
++/// What growing a chunk of `slots` slots of `T` would have asked the allocator for, for its refusal.
++fn chunk_bytes<T>(slots: usize) -> usize {
++    slots.saturating_mul(std::mem::size_of::<T>())
++}
++
++/// `slots` values made by `make`, or the allocator's refusal: a chunk is reserved before it is filled.
++fn try_chunk<T>(slots: usize, mut make: impl FnMut() -> T) -> Result<Box<[T]>, RtError> {
++    let mut values = Vec::new();
++    values.try_reserve_exact(slots).map_err(|_| {
++        RtError::Mem(MemError::RegionRefused {
++            len: chunk_bytes::<T>(slots),
++            code: None,
++        })
++    })?;
++    values.extend(std::iter::repeat_with(&mut make).take(slots));
++    Ok(values.into_boxed_slice())
++}
++
++/// A table of at most `capacity` values, grown a chunk at a time as its slots are first used. Index `i` is
++/// in chunk `i >> shift`, at `i & mask`; the chunk directory is sized once, at the build, one pointer a
++/// chunk, and a grown chunk never moves or shrinks, so a reference into it lives as long as the table.
++pub(crate) struct Slab<T> {
++    chunks: Box<[OnceCell<Box<[T]>>]>,
++    shift: u32,
++    capacity: usize,
++}
++
++impl<T> std::fmt::Debug for Slab<T> {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("Slab")
++            .field("capacity", &self.capacity)
++            .field("chunk", &self.chunk_slots())
++            .field("grown", &self.grown_chunks())
++            .finish()
++    }
++}
++
++impl<T> Slab<T> {
++    /// A table of at most `capacity` values in chunks of one base page of `page_bytes`; nothing grown.
++    pub(crate) fn new(capacity: usize, page_bytes: usize) -> Self {
++        let shift = chunk_shift(page_bytes, std::mem::size_of::<T>());
++        let chunk = 1usize.checked_shl(shift).unwrap_or(usize::MAX);
++        Self {
++            chunks: (0..capacity.div_ceil(chunk))
++                .map(|_| OnceCell::new())
++                .collect(),
++            shift,
++            capacity,
++        }
++    }
++
++    /// A table grown whole: `values` in one chunk.
++    pub(crate) fn whole(values: Box<[T]>) -> Self {
++        let capacity = values.len();
++        let shift = capacity
++            .max(1)
++            .checked_next_power_of_two()
++            .map_or(usize::BITS.saturating_sub(1), usize::ilog2);
++        let chunk = OnceCell::new();
++        let _ = chunk.set(values);
++        Self {
++            chunks: Box::new([chunk]),
++            shift,
++            capacity,
++        }
++    }
++
++    /// The values it may hold.
++    pub(crate) fn capacity(&self) -> usize {
++        self.capacity
++    }
++
++    /// Slots a chunk holds.
++    pub(crate) fn chunk_slots(&self) -> usize {
++        1usize.checked_shl(self.shift).unwrap_or(usize::MAX)
++    }
++
++    /// Chunks grown so far.
++    pub(crate) fn grown_chunks(&self) -> usize {
++        self.chunks
++            .iter()
++            .filter(|chunk| chunk.get().is_some())
++            .count()
++    }
++
++    fn mask(&self) -> usize {
++        self.chunk_slots().wrapping_sub(1)
++    }
++
++    /// Slots chunk `chunk` holds: a whole chunk, or what is left of the capacity for the last.
++    fn chunk_len(&self, chunk: usize) -> usize {
++        let start = chunk.checked_shl(self.shift).unwrap_or(usize::MAX);
++        self.capacity.saturating_sub(start).min(self.chunk_slots())
++    }
++
++    /// The value at `index`, if its chunk is grown.
++    #[inline]
++    pub(crate) fn get(&self, index: usize) -> Option<&T> {
++        self.chunks
++            .get(index.checked_shr(self.shift)?)?
++            .get()?
++            .get(index & self.mask())
++    }
++
++    /// The value at `index`, if its chunk is grown.
++    #[inline]
++    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
++        let mask = self.mask();
++        self.chunks
++            .get_mut(index.checked_shr(self.shift)?)?
++            .get_mut()?
++            .get_mut(index & mask)
++    }
++
++    /// Grows the chunk holding `index`, its values made by `make`, unless it is grown: `Capacity` past the
++    /// table's bound, `Mem` when the allocator refuses the chunk.
++    pub(crate) fn grow(&self, index: usize, make: impl FnMut() -> T) -> Result<&T, RtError> {
++        let refused = RtError::Capacity {
++            what: "slab slots",
++            bound: self.capacity,
++        };
++        if index >= self.capacity {
++            return Err(refused);
++        }
++        let chunk = index.checked_shr(self.shift).unwrap_or(usize::MAX);
++        let cell = self.chunks.get(chunk).ok_or(refused)?;
++        if cell.get().is_none() {
++            let _ = cell.set(try_chunk(self.chunk_len(chunk), make)?);
++        }
++        cell.get()
++            .and_then(|values| values.get(index & self.mask()))
++            .ok_or(RtError::Capacity {
++                what: "slab slots",
++                bound: self.capacity,
++            })
++    }
++
++    /// The grown values with their indices, in index order.
++    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
++        let shift = self.shift;
++        self.chunks
++            .iter()
++            .enumerate()
++            .filter_map(|(chunk, values)| Some((chunk, values.get()?)))
++            .flat_map(move |(chunk, values)| {
++                let start = chunk.checked_shl(shift).unwrap_or(usize::MAX);
++                values
++                    .iter()
++                    .enumerate()
++                    .map(move |(at, value)| (start.saturating_add(at), value))
++            })
++    }
++
++    /// The grown values with their indices, in index order.
++    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut T)> {
++        let shift = self.shift;
++        self.chunks
++            .iter_mut()
++            .enumerate()
++            .filter_map(|(chunk, values)| Some((chunk, values.get_mut()?)))
++            .flat_map(move |(chunk, values)| {
++                let start = chunk.checked_shl(shift).unwrap_or(usize::MAX);
++                values
++                    .iter_mut()
++                    .enumerate()
++                    .map(move |(at, value)| (start.saturating_add(at), value))
++            })
++    }
++}
++
++/// A table of slots handed out and given back: [`Slab`]'s values, the slots given back (taken again last
++/// in, first out, as a stack full of every slot was), and the slots never yet handed out above a high-water
++/// mark, so a fresh slot's chunk is grown when it is first handed out. The given-back stack's room grows in
++/// the same step, so giving a slot back never asks the allocator and is never refused.
++pub(crate) struct SlotTable<T> {
++    slots: Slab<T>,
++    returned: Cell<Vec<u32>>,
++    /// Slots ever handed out: `0..fresh`.
++    fresh: Cell<usize>,
++}
++
++impl<T> std::fmt::Debug for SlotTable<T> {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("SlotTable")
++            .field("slots", &self.slots)
++            .field("fresh", &self.fresh.get())
++            .finish()
++    }
++}
+ 
+-use std::cell::Cell;
++impl<T> SlotTable<T> {
++    /// A table of at most `capacity` slots in chunks of one base page of `page_bytes`; nothing grown.
++    pub(crate) fn new(capacity: usize, page_bytes: usize) -> Self {
++        Self {
++            slots: Slab::new(capacity, page_bytes),
++            returned: Cell::new(Vec::new()),
++            fresh: Cell::new(0),
++        }
++    }
++
++    /// The slots it may hand out.
++    pub(crate) fn capacity(&self) -> usize {
++        self.slots.capacity()
++    }
++
++    /// Slots handed out and not given back.
++    pub(crate) fn held(&self) -> usize {
++        let returned = self.returned.take();
++        let held = self.fresh.get().saturating_sub(returned.len());
++        self.returned.set(returned);
++        held
++    }
++
++    /// Slots ever handed out: every slot below it has its chunk grown.
++    pub(crate) fn high_water(&self) -> usize {
++        self.fresh.get()
++    }
++
++    /// The slot `slot`'s value, once it was ever handed out.
++    #[inline]
++    pub(crate) fn get(&self, slot: u32) -> Option<&T> {
++        self.slots.get(usize::try_from(slot).ok()?)
++    }
++
++    /// The handed-out values with their slots, in slot order.
++    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
++        self.slots.iter()
++    }
++
++    /// Grows the chunk of the next fresh slot and the given-back stack's room for it, and tells `fresh` its
++    /// number, without handing it out: the build grows each table's first chunk so a shard's first slots
++    /// cost no allocation where they are taken.
++    pub(crate) fn grow_next(
++        &self,
++        make: impl FnMut() -> T,
++        fresh: impl FnOnce(usize) -> Result<(), RtError>,
++    ) -> Result<(), RtError> {
++        let next = self.fresh.get();
++        if next >= self.slots.capacity() {
++            return Ok(());
++        }
++        self.slots.grow(next, make)?;
++        self.reserve_returned(next)?;
++        fresh(next)
++    }
++
++    /// Room on the given-back stack for every slot of the chunk holding `next`.
++    fn reserve_returned(&self, next: usize) -> Result<(), RtError> {
++        let mut returned = self.returned.take();
++        let room = returned.capacity();
++        let grown = if room <= next {
++            let want = next
++                .saturating_add(self.slots.chunk_slots())
++                .min(self.slots.capacity());
++            returned
++                .try_reserve_exact(want.saturating_sub(returned.len()))
++                .map_err(|_| {
++                    RtError::Mem(MemError::RegionRefused {
++                        len: chunk_bytes::<u32>(want.saturating_sub(room)),
++                        code: None,
++                    })
++                })
++        } else {
++            Ok(())
++        };
++        self.returned.set(returned);
++        grown
++    }
++
++    /// Hands out a slot: the last given back, or the next fresh one, whose chunk `make` fills when it is the
++    /// chunk's first, and whose number `fresh` is told before it is handed out (the structures sized by the
++    /// slots handed out grow there). `Ok(None)` when every slot is held; `Err` when growing was refused, the
++    /// slot then not handed out.
++    pub(crate) fn take(
++        &self,
++        make: impl FnMut() -> T,
++        fresh: impl FnOnce(usize) -> Result<(), RtError>,
++    ) -> Result<Option<u32>, RtError> {
++        let mut returned = self.returned.take();
++        let given_back = returned.pop();
++        self.returned.set(returned);
++        if given_back.is_some() {
++            return Ok(given_back);
++        }
++        let next = self.fresh.get();
++        if next >= self.slots.capacity() {
++            return Ok(None);
++        }
++        let Ok(slot) = u32::try_from(next) else {
++            return Ok(None);
++        };
++        self.slots.grow(next, make)?;
++        self.reserve_returned(next)?;
++        fresh(next)?;
++        self.fresh.set(next.saturating_add(1));
++        Ok(Some(slot))
++    }
++
++    /// Gives `slot` back, to be handed out again; a slot never handed out is handed back as refused.
++    pub(crate) fn give_back(&self, slot: u32) -> Result<(), u32> {
++        let index = usize::try_from(slot).unwrap_or(usize::MAX);
++        if index >= self.fresh.get() {
++            return Err(slot);
++        }
++        let mut returned = self.returned.take();
++        let pushed = if returned.len() < returned.capacity() {
++            returned.push(slot);
++            Ok(())
++        } else {
++            Err(slot)
++        };
++        self.returned.set(returned);
++        pushed
++    }
++}
++
++/// A chunk grown and not yet adopted, or none.
++type StagedChunk<T> = Cell<Option<Box<[T]>>>;
++
++/// Chunks of a table the shard's loop owns, grown by the desk as it hands out the first slot each holds and
++/// moved into the loop's [`Slab`] at the loop's next look ([`Stage::adopt_into`]): the growth happens where a
++/// refusal can be returned to the task asking, and the loop never asks the allocator for a slot. Its
++/// chunks are the loop's table's, the same values in a base page.
++pub(crate) struct Stage<T> {
++    chunks: Box<[StagedChunk<T>]>,
++    shift: u32,
++    capacity: usize,
++    /// Chunks grown so far, in order: slots are handed out in order, so chunk `n` is grown after `n - 1`.
++    grown: Cell<usize>,
++    /// Whether a grown chunk waits to be adopted.
++    pending: Cell<bool>,
++    make: fn() -> T,
++}
++
++impl<T> std::fmt::Debug for Stage<T> {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("Stage")
++            .field("capacity", &self.capacity)
++            .field("grown", &self.grown.get())
++            .finish()
++    }
++}
++
++impl<T> Stage<T> {
++    /// Chunks of a table of at most `capacity` values in base pages of `page_bytes`, each value made by
++    /// `make`; nothing grown.
++    pub(crate) fn new(capacity: usize, page_bytes: usize, make: fn() -> T) -> Self {
++        let shift = chunk_shift(page_bytes, std::mem::size_of::<T>());
++        let chunk = 1usize.checked_shl(shift).unwrap_or(usize::MAX);
++        Self {
++            chunks: (0..capacity.div_ceil(chunk))
++                .map(|_| Cell::new(None))
++                .collect(),
++            shift,
++            capacity,
++            grown: Cell::new(0),
++            pending: Cell::new(false),
++            make,
++        }
++    }
++
++    /// A table the loop owns with this stage's chunks: empty until it adopts them.
++    pub(crate) fn table(&self) -> Slab<T> {
++        Slab {
++            chunks: (0..self.chunks.len()).map(|_| OnceCell::new()).collect(),
++            shift: self.shift,
++            capacity: self.capacity,
++        }
++    }
++
++    /// Grows the chunk holding `index`, unless it was grown: `Capacity` past the bound, `Mem` when the
++    /// allocator refuses the chunk.
++    pub(crate) fn grow(&self, index: usize) -> Result<(), RtError> {
++        let refused = RtError::Capacity {
++            what: "slab slots",
++            bound: self.capacity,
++        };
++        if index >= self.capacity {
++            return Err(refused);
++        }
++        let chunk = index.checked_shr(self.shift).unwrap_or(usize::MAX);
++        if chunk < self.grown.get() {
++            return Ok(());
++        }
++        let cell = self.chunks.get(chunk).ok_or(refused)?;
++        let start = chunk.checked_shl(self.shift).unwrap_or(usize::MAX);
++        let slots = self
++            .capacity
++            .saturating_sub(start)
++            .min(1usize.checked_shl(self.shift).unwrap_or(usize::MAX));
++        cell.set(Some(try_chunk(slots, self.make)?));
++        self.grown.set(chunk.saturating_add(1));
++        self.pending.set(true);
++        Ok(())
++    }
++
++    /// Moves every chunk grown since the last look into `table`, which [`Stage::table`] made: one load when
++    /// none was.
++    #[inline]
++    pub(crate) fn adopt_into(&self, table: &mut Slab<T>) {
++        if !self.pending.replace(false) {
++            return;
++        }
++        for (staged, owned) in self.chunks.iter().zip(table.chunks.iter_mut()) {
++            if let Some(values) = staged.take() {
++                let _ = owned.set(values);
++            }
++        }
++    }
++}
++
++/// Room for `slots` more values in `deque`, grown to at least one base page of values past `at_least`
++/// and at most `bound`: the step a desk's ring grows by when a fresh slot raises what it may hold.
++pub(crate) fn reserve_ring<T>(
++    deque: &mut VecDeque<T>,
++    at_least: usize,
++    bound: usize,
++    page_bytes: usize,
++) -> Result<(), RtError> {
++    let room = deque.capacity();
++    if room >= at_least.min(bound) {
++        return Ok(());
++    }
++    let step = 1usize
++        .checked_shl(chunk_shift(page_bytes, std::mem::size_of::<T>()))
++        .unwrap_or(1);
++    let want = at_least.max(room.saturating_add(step)).min(bound);
++    deque
++        .try_reserve_exact(want.saturating_sub(deque.len()))
++        .map_err(|_| {
++            RtError::Mem(MemError::RegionRefused {
++                len: chunk_bytes::<T>(want.saturating_sub(room)),
++                code: None,
++            })
++        })
++}
+ 
+ /// A value alone on its cache line: the largest line the runtime targets, Apple silicon's 128 bytes (64 on
+ /// the x86_64 and other aarch64 cores it runs on). A word one set of threads writes, kept off a line another
+@@ -14,78 +468,76 @@ use std::cell::Cell;
+ #[derive(Debug, Default)]
+ pub(crate) struct Padded<T>(pub(crate) T);
+ 
+-/// A bounded first-in-first-out ring of `T`: values are copied in and out, so a pop reads its slot and
+-/// leaves it as it was, and the indices wrap by a comparison, never a division (a remainder a push and a
+-/// pop was a hardware divide on the run queue's every listing and taking).
++/// A bounded first-in-first-out ring of `T`, its room grown with the slots that may list in it
++/// ([`CellRing::reserve`]): a push never asks the allocator, and is refused only when the ring holds as
++/// many values as it has room for.
+ pub(crate) struct CellRing<T: Copy> {
+-    slots: Box<[Cell<Option<T>>]>,
+-    /// The index of the oldest value.
+-    head: Cell<usize>,
+-    /// Values held.
+-    len: Cell<usize>,
++    values: Cell<VecDeque<T>>,
++    bound: usize,
++    page_bytes: usize,
+ }
+ 
+ impl<T: Copy> std::fmt::Debug for CellRing<T> {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("CellRing")
+-            .field("capacity", &self.slots.len())
+-            .field("len", &self.len.get())
++            .field("bound", &self.bound)
++            .field("len", &self.len())
+             .finish()
+     }
+ }
+ 
+ impl<T: Copy> CellRing<T> {
+-    /// A ring that holds at most `capacity` values.
+-    pub(crate) fn new(capacity: usize) -> Self {
++    /// A ring that holds at most `bound` values, with no room yet: [`CellRing::reserve`] grows it a base
++    /// page of `page_bytes` at a time.
++    pub(crate) fn new(bound: usize, page_bytes: usize) -> Self {
+         Self {
+-            slots: (0..capacity).map(|_| Cell::new(None)).collect(),
+-            head: Cell::new(0),
+-            len: Cell::new(0),
++            values: Cell::new(VecDeque::new()),
++            bound,
++            page_bytes,
+         }
+     }
+ 
+-    /// The values it can hold.
++    /// The values it may ever hold.
+     pub(crate) fn capacity(&self) -> usize {
+-        self.slots.len()
++        self.bound
++    }
++
++    /// Values held now.
++    pub(crate) fn len(&self) -> usize {
++        let values = self.values.take();
++        let len = values.len();
++        self.values.set(values);
++        len
++    }
++
++    /// Room for at least `at_least` values (at most the bound): `Mem` when the allocator refuses it.
++    pub(crate) fn reserve(&self, at_least: usize) -> Result<(), RtError> {
++        let mut values = self.values.take();
++        let reserved = reserve_ring(&mut values, at_least, self.bound, self.page_bytes);
++        self.values.set(values);
++        reserved
+     }
+ 
+     /// Appends `value`, or hands it back when the ring is full.
++    #[inline]
+     pub(crate) fn push(&self, value: T) -> Result<(), T> {
+-        let len = self.len.get();
+-        let capacity = self.slots.len();
+-        if len >= capacity {
+-            return Err(value);
+-        }
+-        // `head` and `len` are each below the capacity, so their sum is below twice it: one subtraction wraps it.
+-        let Some(end) = self.head.get().checked_add(len) else {
+-            return Err(value);
+-        };
+-        let at = if end >= capacity {
+-            end.wrapping_sub(capacity)
++        let mut values = self.values.take();
++        let pushed = if values.len() < values.capacity().min(self.bound) {
++            values.push_back(value);
++            Ok(())
+         } else {
+-            end
+-        };
+-        let Some(slot) = self.slots.get(at) else {
+-            return Err(value);
++            Err(value)
+         };
+-        slot.set(Some(value));
+-        self.len.set(len.saturating_add(1));
+-        Ok(())
++        self.values.set(values);
++        pushed
+     }
+ 
+     /// Takes the oldest value.
++    #[inline]
+     pub(crate) fn pop(&self) -> Option<T> {
+-        let len = self.len.get();
+-        if len == 0 {
+-            return None;
+-        }
+-        let head = self.head.get();
+-        let value = self.slots.get(head)?.get();
+-        // `head` is below the capacity, so the next index is at most the capacity: it wraps by a comparison.
+-        let next = head.wrapping_add(1);
+-        self.head
+-            .set(if next >= self.slots.len() { 0 } else { next });
+-        self.len.set(len.wrapping_sub(1));
++        let mut values = self.values.take();
++        let value = values.pop_front();
++        self.values.set(values);
+         value
+     }
+ }
+@@ -116,11 +568,6 @@ impl<T: Copy> CellStack<T> {
+         }
+     }
+ 
+-    /// Values held now.
+-    pub(crate) fn len(&self) -> usize {
+-        self.len.get()
+-    }
+-
+     /// Takes the most recently pushed value.
+     pub(crate) fn pop(&self) -> Option<T> {
+         let len = self.len.get().checked_sub(1)?;
+@@ -147,7 +594,8 @@ mod tests {
+ 
+     #[test]
+     fn a_ring_is_first_in_first_out_and_refuses_past_its_capacity() {
+-        let ring = CellRing::new(3);
++        let ring = CellRing::new(3, 4096);
++        ring.reserve(3).unwrap();
+         for value in 0..3 {
+             ring.push(value).unwrap();
+         }
+@@ -158,17 +606,186 @@ mod tests {
+             std::iter::from_fn(|| ring.pop()).collect::<Vec<_>>(),
+             [1, 2, 3]
+         );
+-        assert_eq!(ring.len.get(), 0);
++        assert_eq!(ring.len(), 0);
+         assert_eq!(ring.pop(), None);
+     }
+ 
+     #[test]
+     fn a_ring_of_no_capacity_refuses_everything() {
+-        let ring = CellRing::new(0);
++        let ring = CellRing::new(0, 4096);
++        ring.reserve(3).unwrap();
+         assert_eq!(ring.push(1), Err(1));
+         assert_eq!(ring.pop(), None);
+     }
+ 
++    /// The two base pages the tests grow across: 4 KiB (x86_64, most aarch64 Linux) and 64 KiB (aarch64
++    /// Linux built for 64 KiB pages).
++    const PAGES: [usize; 2] = [4096, 65536];
++
++    /// T-T1-RT-SLAB-1: do grow a table of `u64` across three whole chunks and a partial fourth, one index at
++    /// a time; expect each chunk to hold one base page of values (4096 / 8 = 512, 65536 / 8 = 8192), only
++    /// the chunks touched to be grown, every index below the capacity readable once its chunk is, and the
++    /// first index past the capacity refused as `Capacity` naming the bound.
++    #[test]
++    fn a_slab_grows_a_page_of_slots_at_a_time_and_refuses_past_its_capacity() {
++        for page in PAGES {
++            let chunk = page / 8;
++            let capacity = 3 * chunk + 5;
++            let slab: Slab<u64> = Slab::new(capacity, page);
++            assert_eq!(slab.chunk_slots(), chunk);
++            assert_eq!(slab.grown_chunks(), 0, "nothing grown at the build");
++            assert!(slab.get(0).is_none());
++            assert_eq!(*slab.grow(0, || 7).unwrap(), 7);
++            assert_eq!(slab.grown_chunks(), 1);
++            assert!(slab.get(chunk - 1).is_some(), "the whole first chunk");
++            assert!(slab.get(chunk).is_none(), "and nothing past it");
++            assert_eq!(*slab.grow(capacity - 1, || 9).unwrap(), 9);
++            assert_eq!(
++                slab.grown_chunks(),
++                2,
++                "the last chunk alone, not those between"
++            );
++            assert!(slab.get(2 * chunk).is_none());
++            assert!(slab.get(capacity - 1).is_some());
++            assert!(slab.get(capacity).is_none());
++            assert_eq!(
++                slab.grow(capacity, || 0).unwrap_err(),
++                RtError::Capacity {
++                    what: "slab slots",
++                    bound: capacity
++                }
++            );
++            assert_eq!(
++                slab.iter().map(|(index, _)| index).collect::<Vec<_>>(),
++                (0..chunk).chain(3 * chunk..capacity).collect::<Vec<_>>(),
++                "the grown slots, in order"
++            );
++        }
++    }
++
++    /// T-T1-RT-SLAB-2: do take every slot of a table spanning several chunks, give back one from the
++    /// first chunk and one from the last, then take twice more and once past the bound; expect fresh slots in
++    /// order `0..capacity`, each chunk grown when its first slot is taken (the hook told each fresh slot
++    /// once), the given-back slots taken again last in first out, and `Ok(None)` when every slot is held.
++    #[test]
++    fn a_slot_table_hands_out_fresh_slots_in_order_and_reuses_given_back_ones_across_chunks() {
++        for page in PAGES {
++            let chunk = page / 8;
++            let capacity = 2 * chunk + 3;
++            let table: SlotTable<u64> = SlotTable::new(capacity, page);
++            let told = Cell::new(0usize);
++            for expected in 0..capacity {
++                let slot = table
++                    .take(
++                        || 0,
++                        |fresh| {
++                            assert_eq!(fresh, expected);
++                            told.set(told.get() + 1);
++                            Ok(())
++                        },
++                    )
++                    .unwrap();
++                assert_eq!(slot, Some(u32::try_from(expected).unwrap()));
++                assert_eq!(table.slots.grown_chunks(), expected / chunk + 1);
++            }
++            assert_eq!(told.get(), capacity);
++            assert_eq!(
++                table.take(|| 0, |_| Ok(())).unwrap(),
++                None,
++                "every slot held"
++            );
++            assert_eq!(table.held(), capacity);
++            let (first, last) = (3u32, u32::try_from(capacity - 1).unwrap());
++            table.give_back(first).unwrap();
++            table.give_back(last).unwrap();
++            assert_eq!(table.held(), capacity - 2);
++            let no_fresh = |_| {
++                Err(RtError::Capacity {
++                    what: "a given-back slot grows nothing",
++                    bound: 0,
++                })
++            };
++            assert_eq!(table.take(|| 0, no_fresh).unwrap(), Some(last));
++            assert_eq!(table.take(|| 0, no_fresh).unwrap(), Some(first));
++            assert_eq!(table.take(|| 0, |_| Ok(())).unwrap(), None);
++            assert_eq!(
++                table.give_back(u32::try_from(capacity).unwrap()),
++                Err(u32::try_from(capacity).unwrap()),
++                "a slot never handed out is refused"
++            );
++        }
++    }
++
++    /// T-T1-RT-SLAB-3: do refuse a fresh slot's growth in the hook, then take again; expect the refusal
++    /// returned, the slot not handed out (`held` unchanged), and the next take handing out that same slot.
++    #[test]
++    fn a_refused_growth_hands_out_nothing_and_the_next_take_retries_the_same_slot() {
++        let table: SlotTable<u64> = SlotTable::new(4, 4096);
++        assert_eq!(table.take(|| 0, |_| Ok(())).unwrap(), Some(0));
++        let refusal = RtError::Capacity {
++            what: "test",
++            bound: 1,
++        };
++        assert_eq!(
++            table.take(|| 0, |_| Err(refusal.clone())).unwrap_err(),
++            refusal
++        );
++        assert_eq!(table.held(), 1);
++        assert_eq!(table.take(|| 0, |_| Ok(())).unwrap(), Some(1));
++    }
++
++    /// T-T1-RT-SLAB-4: do reserve a ring of `u32` a step at a time and push past its room; expect a push
++    /// refused once the ring holds as many values as it has room for, its room growing at least a base
++    /// page of values (4096 / 4 = 1024) a step and never past its bound, and first-in-first-out order kept
++    /// across a growth while the ring is wrapped.
++    #[test]
++    fn a_ring_grows_its_room_by_reserve_alone_and_keeps_its_order_across_a_growth() {
++        let ring = CellRing::new(3000, 4096);
++        assert_eq!(ring.push(1), Err(1), "no room before a reserve");
++        ring.reserve(1).unwrap();
++        for value in 0..1024 {
++            ring.push(value).unwrap();
++        }
++        assert_eq!(ring.push(9999), Err(9999), "a page of values, then full");
++        for value in 0..10 {
++            assert_eq!(ring.pop(), Some(value));
++        }
++        for value in 1024..1034 {
++            ring.push(value).unwrap();
++        }
++        ring.reserve(1035).unwrap();
++        ring.push(1034).unwrap();
++        assert_eq!(
++            std::iter::from_fn(|| ring.pop()).collect::<Vec<_>>(),
++            (10..1035).collect::<Vec<_>>()
++        );
++        ring.reserve(usize::MAX).unwrap();
++        for value in 0..3000 {
++            ring.push(value).unwrap();
++        }
++        assert_eq!(ring.push(3000), Err(3000), "never past its bound");
++    }
++
++    /// T-T1-RT-SLAB-5: do grow a stage's chunks for the first slot of two chunks and adopt them into the
++    /// loop's table; expect the table to read nothing before the adoption, every slot of both chunks
++    /// after, and a second growth for a slot of an already grown chunk to allocate nothing more.
++    #[test]
++    fn a_stage_grows_chunks_the_loops_table_adopts_whole() {
++        let stage: Stage<u64> = Stage::new(1500, 4096, || 5);
++        let mut table = stage.table();
++        stage.grow(0).unwrap();
++        stage.grow(512).unwrap();
++        assert!(table.get(0).is_none(), "nothing before the adoption");
++        stage.adopt_into(&mut table);
++        assert_eq!(table.get(511), Some(&5));
++        assert_eq!(table.get(1023), Some(&5));
++        assert!(table.get(1024).is_none());
++        stage.grow(700).unwrap();
++        stage.adopt_into(&mut table);
++        assert_eq!(table.grown_chunks(), 2);
++        assert!(stage.grow(1500).is_err(), "past the bound");
++    }
++
+     #[test]
+     fn a_stack_hands_back_what_was_pushed_last_and_refuses_past_its_capacity() {
+         let stack = CellStack::full_of([1u32, 2, 3].into_iter());
+diff --git a/crates/hyper-rt/src/futures.rs b/crates/hyper-rt/src/futures.rs
+index c5d783cea4d56b935d9d4435393fb64ed747320a..f9538240d3098813155a432bff994627ce610d6b 100644
+--- a/crates/hyper-rt/src/futures.rs
++++ b/crates/hyper-rt/src/futures.rs
+@@ -327,8 +327,9 @@ impl Future for Sleep {
+             return Poll::Pending;
+         }
+         let taken = registry::with_current(|ctx| match ctx.arm_timer(deadline, word.word()) {
+-            Some(id) => Ok(Some(id)),
+-            None => ctx.wait_for_timer(word).map(|()| None),
++            Ok(Some(id)) => Ok(Some(id)),
++            Ok(None) => ctx.wait_for_timer(word).map(|()| None),
++            Err(refusal) => Err(refusal),
+         });
+         match taken {
+             Some(Ok(id)) => {
+diff --git a/crates/hyper-rt/src/interests.rs b/crates/hyper-rt/src/interests.rs
+index 5c6d338df4c3333096a217588c23d76f82653829..37dafd04098fdf2058fc128b948f76a5d049e234 100644
+--- a/crates/hyper-rt/src/interests.rs
++++ b/crates/hyper-rt/src/interests.rs
+@@ -256,12 +256,29 @@ const VACANT: Entry = Entry {
+ pub(crate) struct Interests {
+     nodes: Vec<Node>,
+     free: Vec<u32>,
++    /// The handle table, open-addressed at a load of a half or less: a base page of slots at the build,
++    /// doubled as handles come, to at most `max_slots`.
+     handles: Box<[Entry]>,
++    /// The slots the table grows to for `bound` handles.
++    max_slots: usize,
+     /// Handles in the table now.
+     used: usize,
+     bound: usize,
+ }
+ 
++/// A handle table of `slots` vacant slots, or the allocator's refusal.
++fn vacant_table(slots: usize) -> Result<Box<[Entry]>, RtError> {
++    let mut handles = Vec::new();
++    handles.try_reserve_exact(slots).map_err(|_| {
++        RtError::Mem(crate::mem::MemError::RegionRefused {
++            len: slots.saturating_mul(std::mem::size_of::<Entry>()),
++            code: None,
++        })
++    })?;
++    handles.resize(slots, VACANT);
++    Ok(handles.into_boxed_slice())
++}
++
+ /// The table's home slot for `raw` among `slots` (a power of two): Fibonacci hashing of the handle's
+ /// bits (Knuth, TAOCP vol. 3 §6.4), so consecutive descriptors spread instead of clustering.
+ fn home(raw: i32, slots: usize) -> usize {
+@@ -272,8 +289,9 @@ fn home(raw: i32, slots: usize) -> usize {
+ }
+ 
+ impl Interests {
+-    /// A table for at most `bound` waiters, reserved now. `Capacity` when the reservation fails.
+-    pub(crate) fn new(bound: usize) -> Result<Interests, RtError> {
++    /// A table for at most `bound` waiters, its nodes reserved now and its handle table a base page of
++    /// `page_bytes`, grown as handles come. `Capacity` when the reservation fails.
++    pub(crate) fn new(bound: usize, page_bytes: usize) -> Result<Interests, RtError> {
+         let refused = || RtError::Capacity {
+             what: "readiness waiters",
+             bound,
+@@ -283,23 +301,53 @@ impl Interests {
+         let mut free = Vec::new();
+         free.try_reserve_exact(bound).map_err(|_| refused())?;
+         // At most `bound` handles at a load of a half or less: probes stay short and one is always vacant.
+-        let slots = bound
++        let max_slots = bound
+             .max(1)
+             .checked_mul(2)
+             .and_then(usize::checked_next_power_of_two)
+             .ok_or_else(refused)?;
+-        let mut handles = Vec::new();
+-        handles.try_reserve_exact(slots).map_err(|_| refused())?;
+-        handles.resize(slots, VACANT);
++        let page_slots = page_bytes
++            .checked_div(std::mem::size_of::<Entry>())
++            .unwrap_or(1)
++            .max(2);
++        let slots = (1usize << page_slots.ilog2()).min(max_slots);
+         Ok(Interests {
+             nodes,
+             free,
+-            handles: handles.into_boxed_slice(),
++            handles: vacant_table(slots).map_err(|_| refused())?,
++            max_slots,
+             used: 0,
+             bound,
+         })
+     }
+ 
++    /// Doubles the handle table when one more handle would load it past a half: every handle moved to its
++    /// place in the larger table. `Mem` when the allocator refuses the larger table.
++    fn grow_for_one_more(&mut self) -> Result<(), RtError> {
++        let slots = self.handles.len();
++        if self.used.saturating_add(1).saturating_mul(2) <= slots || slots >= self.max_slots {
++            return Ok(());
++        }
++        let grown = slots.saturating_mul(2).min(self.max_slots);
++        let mut table = vacant_table(grown)?;
++        let mask = grown.saturating_sub(1);
++        for entry in self.handles.iter().filter(|entry| entry.used) {
++            let mut at = home(entry.raw, grown);
++            for _ in 0..grown {
++                let Some(slot) = table.get_mut(at) else {
++                    break;
++                };
++                if !slot.used {
++                    *slot = *entry;
++                    break;
++                }
++                at = at.wrapping_add(1) & mask;
++            }
++        }
++        self.handles = table;
++        Ok(())
++    }
++
+     /// Whether no task waits on any handle: then nothing is armed in the driver for this table, and the
+     /// driver has no readiness to report but a fire to no one (`remove`'s note).
+     pub(crate) fn is_empty(&self) -> bool {
+@@ -361,6 +409,7 @@ impl Interests {
+         if self.used >= self.bound {
+             return Err(refused);
+         }
++        self.grow_for_one_more()?;
+         let slots = self.handles.len();
+         let mask = slots.checked_sub(1).ok_or(refused.clone())?;
+         let mut at = home(raw, slots);
+@@ -658,7 +707,7 @@ mod tests {
+ 
+     #[test]
+     fn a_reader_and_a_writer_of_one_handle_each_get_their_wake() {
+-        let mut table = Interests::new(8).unwrap();
++        let mut table = Interests::new(8, 4096).unwrap();
+         assert_eq!(table.add(5, false, 100, t(0)).unwrap(), Readiness::READ);
+         assert_eq!(
+             table.add(5, true, 200, t(1)).unwrap(),
+@@ -678,7 +727,7 @@ mod tests {
+     /// nodes; withdrawing one leaves the other to fire.
+     #[test]
+     fn one_tasks_two_waits_on_a_handle_are_two_nodes() {
+-        let mut table = Interests::new(8).unwrap();
++        let mut table = Interests::new(8, 4096).unwrap();
+         table.add(3, false, 1, t(0)).unwrap();
+         table.add(3, false, 1, t(1)).unwrap();
+         assert_eq!(table.len(), 2);
+@@ -696,7 +745,7 @@ mod tests {
+ 
+     #[test]
+     fn a_dropped_wait_leaves_and_the_bound_holds() {
+-        let mut table = Interests::new(2).unwrap();
++        let mut table = Interests::new(2, 4096).unwrap();
+         table.add(1, false, 10, t(0)).unwrap();
+         table.add(2, true, 20, t(1)).unwrap();
+         assert!(matches!(
+@@ -719,7 +768,7 @@ mod tests {
+     #[test]
+     fn the_handle_table_agrees_with_a_model_under_churn() {
+         const BOUND: usize = 64;
+-        let mut table = Interests::new(BOUND).unwrap();
++        let mut table = Interests::new(BOUND, 64).unwrap();
+         let mut model = std::collections::BTreeMap::new();
+         let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+         for round in 0..20_000u32 {
+diff --git a/crates/hyper-rt/src/queue.rs b/crates/hyper-rt/src/queue.rs
+index 1ff7e7277faca309bc7ab758a6c8b2f01cf7dd24..fdc246883fec68f62c836353a0f43d58c6be11d5 100644
+--- a/crates/hyper-rt/src/queue.rs
++++ b/crates/hyper-rt/src/queue.rs
+@@ -21,79 +21,22 @@
+ 
+ use std::cell::Cell;
+ 
+-/// A first-in-first-out ring of slot numbers, one entry per slot at most: [`crate::cells::CellRing`]'s
+-/// shape with the numbers held bare, since a slot is read only between the head and the length, so no entry
+-/// needs a mark of its own.
+-struct SlotRing {
+-    slots: Box<[Cell<u32>]>,
+-    /// The index of the oldest number.
+-    head: Cell<usize>,
+-    /// Numbers held.
+-    len: Cell<usize>,
+-}
++use crate::cells::{CellRing, Slab};
++use crate::error::RtError;
+ 
+-impl SlotRing {
+-    /// A ring that holds at most `capacity` numbers.
+-    fn new(capacity: usize) -> Self {
+-        Self {
+-            slots: (0..capacity).map(|_| Cell::new(0)).collect(),
+-            head: Cell::new(0),
+-            len: Cell::new(0),
+-        }
+-    }
+-
+-    fn len(&self) -> usize {
+-        self.len.get()
+-    }
++/// A first-in-first-out ring of slot numbers, one entry per slot at most.
++type SlotRing = CellRing<u32>;
+ 
++impl SlotRing {
+     fn is_empty(&self) -> bool {
+-        self.len.get() == 0
+-    }
+-
+-    /// Appends `slot`, or hands it back when the ring is full.
+-    #[inline]
+-    fn push(&self, slot: u32) -> Result<(), u32> {
+-        let len = self.len.get();
+-        let capacity = self.slots.len();
+-        if len >= capacity {
+-            return Err(slot);
+-        }
+-        // `head` and `len` are each below the capacity, so their sum is below twice it: one subtraction wraps it.
+-        let end = self.head.get().wrapping_add(len);
+-        let at = if end >= capacity {
+-            end.wrapping_sub(capacity)
+-        } else {
+-            end
+-        };
+-        let Some(cell) = self.slots.get(at) else {
+-            return Err(slot);
+-        };
+-        cell.set(slot);
+-        self.len.set(len.wrapping_add(1));
+-        Ok(())
+-    }
+-
+-    /// Takes the oldest number.
+-    #[inline]
+-    fn pop(&self) -> Option<u32> {
+-        let len = self.len.get();
+-        if len == 0 {
+-            return None;
+-        }
+-        let head = self.head.get();
+-        let slot = self.slots.get(head)?.get();
+-        // `head` is below the capacity, so the next index is at most the capacity: it wraps by a comparison.
+-        let next = head.wrapping_add(1);
+-        self.head
+-            .set(if next >= self.slots.len() { 0 } else { next });
+-        self.len.set(len.wrapping_sub(1));
+-        Some(slot)
++        self.len() == 0
+     }
+ }
+ 
+ /// The queue.
+ pub struct LocalQueue {
+-    pending: Box<[Cell<bool>]>,
++    /// One flag per slot handed out, grown with the slots ([`LocalQueue::reserve`]).
++    pending: Slab<Cell<bool>>,
+     /// The two lists, each holding one entry per slot: `lists[ready]` the ready FIFO, the other the slots
+     /// that woke themselves since the loop last released them. A release onto an empty ready FIFO swaps the
+     /// lists' roles rather than moving each entry, the case of a round of yields whose batch drained the FIFO
+@@ -109,7 +52,7 @@ pub struct LocalQueue {
+ impl std::fmt::Debug for LocalQueue {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("LocalQueue")
+-            .field("capacity", &self.pending.len())
++            .field("capacity", &self.pending.capacity())
+             .field("ready", &self.ready_list().len())
+             .field("yielded", &self.yielded_list().len())
+             .finish()
+@@ -117,17 +60,31 @@ impl std::fmt::Debug for LocalQueue {
+ }
+ 
+ impl LocalQueue {
+-    /// A queue for an arena of `capacity` slots.
+-    pub fn new(capacity: usize) -> Self {
++    /// A queue for an arena of at most `capacity` slots, with room for none yet: [`LocalQueue::reserve`]
++    /// grows it a base page of `page_bytes` at a time as the arena hands its slots out.
++    pub fn new(capacity: usize, page_bytes: usize) -> Self {
+         Self {
+-            pending: (0..capacity).map(|_| Cell::new(false)).collect(),
+-            lists: [SlotRing::new(capacity), SlotRing::new(capacity)],
++            pending: Slab::new(capacity, page_bytes),
++            lists: [
++                SlotRing::new(capacity, page_bytes),
++                SlotRing::new(capacity, page_bytes),
++            ],
+             ready: Cell::new(0),
+             listed: Cell::new(0),
+             overflow: Cell::new(0),
+         }
+     }
+ 
++    /// Room for slot `slot` and every slot below it: its pending flag, and an entry in each list. `Mem` when
++    /// the allocator refuses; the queue is unchanged for the slots it had room for.
++    pub fn reserve(&self, slot: usize) -> Result<(), RtError> {
++        self.pending.grow(slot, || Cell::new(false))?;
++        let room = slot.saturating_add(1);
++        let [first, second] = &self.lists;
++        first.reserve(room)?;
++        second.reserve(room)
++    }
++
+     /// The ready FIFO.
+     #[inline]
+     fn ready_list(&self) -> &SlotRing {
+@@ -270,7 +227,8 @@ mod tests {
+ 
+     #[test]
+     fn duplicates_collapse_and_drain_returns_in_order() {
+-        let q = LocalQueue::new(4);
++        let q = LocalQueue::new(4, 4096);
++        q.reserve(4 - 1).unwrap();
+         q.push(2);
+         q.push(0);
+         q.push(2);
+@@ -284,7 +242,8 @@ mod tests {
+ 
+     #[test]
+     fn a_slot_beyond_the_arena_is_counted_not_listed() {
+-        let q = LocalQueue::new(2);
++        let q = LocalQueue::new(2, 4096);
++        q.reserve(2 - 1).unwrap();
+         q.push(9);
+         assert_eq!(q.overflow(), 1);
+         assert!(q.is_empty());
+@@ -292,7 +251,8 @@ mod tests {
+ 
+     #[test]
+     fn a_wake_during_a_drain_lands_in_the_next_batch() {
+-        let q = LocalQueue::new(3);
++        let q = LocalQueue::new(3, 4096);
++        q.reserve(3 - 1).unwrap();
+         q.push(1);
+         let n = q.batch(usize::MAX);
+         assert_eq!(n, 1);
+@@ -305,7 +265,8 @@ mod tests {
+     /// waits does not list it twice. Do: yield 1, wake 2 and 1, release, wake 3. Expect: 2, 1, 3.
+     #[test]
+     fn a_yielded_slot_goes_behind_what_was_ready_at_its_release() {
+-        let q = LocalQueue::new(4);
++        let q = LocalQueue::new(4, 4096);
++        q.reserve(4 - 1).unwrap();
+         q.defer(1);
+         assert!(!q.is_empty(), "a yielded slot is work");
+         assert_eq!(q.pop(), None, "but not before its release");
+@@ -324,7 +285,8 @@ mod tests {
+     /// the first two, then the other three in order, then the new one.
+     #[test]
+     fn a_drain_takes_at_most_its_batch_and_the_rest_keep_their_places() {
+-        let q = LocalQueue::new(8);
++        let q = LocalQueue::new(8, 4096);
++        q.reserve(8 - 1).unwrap();
+         for slot in 0..5 {
+             q.push(slot);
+         }
+diff --git a/crates/hyper-rt/src/shard.rs b/crates/hyper-rt/src/shard.rs
+index 8ab40b86ebbffa8babfbf971baa884a01783a39d..612ec4321619efcb0cdb2f3089ff7c1696f980f0 100644
+--- a/crates/hyper-rt/src/shard.rs
++++ b/crates/hyper-rt/src/shard.rs
+@@ -5,13 +5,15 @@
+ //! ([`crate::shard_loop::Shard`]) and lent `&mut` down the step; no task holds a reference to it. What a
+ //! polled task may ask of its shard, it asks here, through [`ShardContext`]: spawn, cancel, detach, join,
+ //! arm and disarm a timer, register readiness interest, wake a task. Each request is an **intent** written
+-//! into a structure sized at the shard's build, which the loop applies between polls and before it parks.
+-//! Nothing nests and nothing is borrowed: every field is a `Cell` (or a [`CellRing`] / [`CellStack`] of
+-//! them), values moved in and out, and the only refusals are a full or an empty structure.
++//! into a structure bounded at the shard's build and grown a base page at a time as its slots are first
++//! handed out ([`crate::cells`]), which the loop applies between polls and before it parks. Nothing nests
++//! and nothing is borrowed: every field is a `Cell` (or a [`CellRing`] / [`SlotTable`] of them), values
++//! moved in and out, and the only refusals are a full or an empty structure, or a growth the allocator
++//! refused where the task asked.
+ //!
+ //! Two requests must be answered at once, so they are not intents: a spawn returns its [`TaskId`], and a
+-//! sleep its [`TimerId`], before the loop runs again. Each identifier is popped from a free stack the loop
+-//! refills (slates kept the free lists inside its `RefCell`-borrowed slab).
++//! sleep its [`TimerId`], before the loop runs again. Each identifier is taken from its table's given-back
++//! slots, or is the next fresh one (slates kept the free lists inside its `RefCell`-borrowed slab).
+ //!
+ //! A task reaches the desk through the thread's current-shard pointer, valid for the span of a step
+ //! ([`crate::registry::with_current`]).
+@@ -19,12 +21,12 @@
+ use std::cell::Cell;
+ use std::task::Poll;
+ 
+-use crate::cells::{CellRing, CellStack};
++use crate::cells::{CellRing, SlotTable, Stage};
+ use crate::error::RtError;
+ use crate::mem::Encoded;
+ use crate::queue::LocalQueue;
+ use crate::registry::{self, Entry, SlotHolder};
+-use crate::task::{BoxedFuture, Outcome, TaskFuture};
++use crate::task::{BoxedFuture, Outcome, TaskFuture, TaskSlot};
+ 
+ /// A shard's process-wide id.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+@@ -138,6 +140,40 @@ pub(crate) struct TimerCell {
+     pub(crate) dirty: Cell<bool>,
+ }
+ 
++impl TimerCell {
++    /// A slot no sleep ever held.
++    fn free() -> Self {
++        Self {
++            generation: Cell::new(0),
++            phase: Cell::new(TimerPhase::Free),
++            deadline_ns: Cell::new(0),
++            word: Cell::new(0),
++            dirty: Cell::new(false),
++        }
++    }
++}
++
++impl TaskCell {
++    /// A slot no task ever held, its first task's generation `generation`.
++    fn free(generation: u32) -> Self {
++        Self {
++            generation: Cell::new(generation),
++            phase: Cell::new(Phase::Free),
++            outcome: Cell::new(None),
++            joiner: Cell::new(None),
++            asks: Cell::new(0),
++            dirty: Cell::new(false),
++            incoming: Cell::new(None),
++            poller: Cell::new(None),
++            waits_for_timer: Cell::new(false),
++            service: Cell::new(false),
++            cancelled: Cell::new(false),
++            cancel_children: Cell::new(false),
++            parented: Cell::new(false),
++        }
++    }
++}
++
+ /// A readiness registration a task asked for, or the withdrawal of one whose wait dropped.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) struct Interest {
+@@ -241,6 +277,25 @@ struct WaitCell {
+     last: Cell<u32>,
+ }
+ 
++impl WaitCell {
++    /// A slot no wait ever held.
++    fn free() -> Self {
++        Self {
++            generation: Cell::new(0),
++            phase: Cell::new(WaitPhase::Free),
++            refusal: Cell::new(None),
++            raw: Cell::new(None),
++            writable: Cell::new(false),
++            word: Cell::new(None),
++            group: Cell::new(None),
++            key: Cell::new(0),
++            listed: Cell::new(false),
++            next: Cell::new(NO_WAIT),
++            last: Cell::new(NO_WAIT),
++        }
++    }
++}
++
+ /// The values a shard keeps for its life, filled before its first step and immutable afterwards (slates'
+ /// per-shard singletons: a socket's demultiplexer, a fleet identity), dropped with the shard last-in
+ /// first-out.
+@@ -373,11 +428,9 @@ pub struct ShardContext {
+     /// The loop's counters, which it counts here in place (`crate::shard_loop::LiveCounters`).
+     pub(crate) live: crate::shard_loop::LiveCounters,
+     // What a task asks the loop: the intents and their tables.
+-    pub(crate) tasks: Box<[TaskCell]>,
+-    pub(crate) free_tasks: CellStack<u32>,
++    pub(crate) tasks: SlotTable<TaskCell>,
+     pub(crate) dirty_tasks: CellRing<u32>,
+-    pub(crate) timers: Box<[TimerCell]>,
+-    pub(crate) free_timers: CellStack<u32>,
++    pub(crate) timers: SlotTable<TimerCell>,
+     pub(crate) dirty_timers: CellRing<u32>,
+     pub(crate) timer_waiters: CellRing<u32>,
+     /// Registrations and withdrawals for the loop, drained after every poll. Twice the wait slots: one
+@@ -386,8 +439,15 @@ pub struct ShardContext {
+     /// never refused and a withdrawal never lost (mantle's final review, finding 2).
+     pub(crate) interests: CellRing<Interest>,
+     /// The readiness waits, one slot each, bounded by `interests_per_shard`.
+-    waits: Box<[WaitCell]>,
+-    free_waits: CellStack<u32>,
++    waits: SlotTable<WaitCell>,
++    /// The loop's task slots, a chunk grown here as the desk hands out its first slot and moved into the
++    /// loop's table at the loop's next look: a growth the allocator refuses is the spawn's refusal, and the
++    /// loop never asks the allocator for a slot.
++    pub(crate) core_tasks: Stage<TaskSlot>,
++    /// The wheel's entries, grown with the timer slots as `core_tasks` is with the task slots.
++    pub(crate) wheel_entries: Stage<crate::timer::Entry>,
++    /// What a task slot's desk side starts from: the registry slot's next generation at the build.
++    generation_base: u32,
+     // What admission, the root, the clock's overrun, spawns and the simulation touch.
+     /// When the server last served a client's work here, opening the idle window (`note_activity`).
+     pub(crate) activity_ns: Cell<Option<u64>>,
+@@ -433,6 +493,8 @@ pub(crate) struct DeskShape {
+     pub(crate) interests: usize,
+     pub(crate) generation_base: u32,
+     pub(crate) timer_tick_ns: u64,
++    /// The base page, in bytes: the step every table grows by.
++    pub(crate) page_bytes: usize,
+ }
+ 
+ impl ShardContext {
+@@ -443,67 +505,21 @@ impl ShardContext {
+         is_sim: bool,
+         clock: crate::driver::Clock,
+     ) -> Self {
+-        let slot_ids = |count: usize| {
+-            (0..count)
+-                .rev()
+-                .filter_map(|slot| u32::try_from(slot).ok())
+-                .collect::<Vec<u32>>()
+-        };
+-        let task_ids = slot_ids(shape.tasks);
+-        let timer_ids = slot_ids(shape.timers);
+-        let wait_ids = slot_ids(shape.interests);
++        let page_bytes = shape.page_bytes;
+         Self {
+             id,
+-            local: LocalQueue::new(shape.tasks),
++            local: LocalQueue::new(shape.tasks, page_bytes),
+             frames: crate::frames::Frames::new(shape.tasks),
+-            tasks: (0..shape.tasks)
+-                .map(|_| TaskCell {
+-                    generation: Cell::new(shape.generation_base),
+-                    phase: Cell::new(Phase::Free),
+-                    outcome: Cell::new(None),
+-                    joiner: Cell::new(None),
+-                    asks: Cell::new(0),
+-                    dirty: Cell::new(false),
+-                    incoming: Cell::new(None),
+-                    poller: Cell::new(None),
+-                    waits_for_timer: Cell::new(false),
+-                    service: Cell::new(false),
+-                    cancelled: Cell::new(false),
+-                    cancel_children: Cell::new(false),
+-                    parented: Cell::new(false),
+-                })
+-                .collect(),
+-            free_tasks: CellStack::full_of(task_ids.into_iter()),
+-            dirty_tasks: CellRing::new(shape.tasks),
+-            timers: (0..shape.timers)
+-                .map(|_| TimerCell {
+-                    generation: Cell::new(0),
+-                    phase: Cell::new(TimerPhase::Free),
+-                    deadline_ns: Cell::new(0),
+-                    word: Cell::new(0),
+-                    dirty: Cell::new(false),
+-                })
+-                .collect(),
+-            free_timers: CellStack::full_of(timer_ids.into_iter()),
+-            dirty_timers: CellRing::new(shape.timers),
+-            timer_waiters: CellRing::new(shape.tasks),
+-            interests: CellRing::new(shape.interests.saturating_mul(2)),
+-            waits: (0..shape.interests)
+-                .map(|_| WaitCell {
+-                    generation: Cell::new(0),
+-                    phase: Cell::new(WaitPhase::Free),
+-                    refusal: Cell::new(None),
+-                    raw: Cell::new(None),
+-                    writable: Cell::new(false),
+-                    word: Cell::new(None),
+-                    group: Cell::new(None),
+-                    key: Cell::new(0),
+-                    listed: Cell::new(false),
+-                    next: Cell::new(NO_WAIT),
+-                    last: Cell::new(NO_WAIT),
+-                })
+-                .collect(),
+-            free_waits: CellStack::full_of(wait_ids.into_iter()),
++            tasks: SlotTable::new(shape.tasks, page_bytes),
++            dirty_tasks: CellRing::new(shape.tasks, page_bytes),
++            timers: SlotTable::new(shape.timers, page_bytes),
++            dirty_timers: CellRing::new(shape.timers, page_bytes),
++            timer_waiters: CellRing::new(shape.tasks, page_bytes),
++            interests: CellRing::new(shape.interests.saturating_mul(2), page_bytes),
++            waits: SlotTable::new(shape.interests, page_bytes),
++            core_tasks: Stage::new(shape.tasks, page_bytes, TaskSlot::empty),
++            wheel_entries: Stage::new(shape.timers, page_bytes, crate::timer::Entry::idle),
++            generation_base: shape.generation_base,
+             asked: Cell::new(false),
+             current: Cell::new(NO_TASK),
+             accepting: Cell::new(true),
+@@ -777,11 +793,24 @@ impl ShardContext {
+         {
+             return Err(RtError::ShardGone { shard: self.id });
+         }
+-        let capacity = self.tasks.len();
+-        let Some(slot) = self.free_tasks.pop() else {
+-            self.refused_spawns
+-                .set(self.refused_spawns.get().saturating_add(1));
+-            return Err(RtError::TooManyTasks { capacity });
++        let capacity = self.tasks.capacity();
++        let generation_base = self.generation_base;
++        let taken = self.tasks.take(
++            || TaskCell::free(generation_base),
++            |slot| self.grow_for_task(slot),
++        );
++        let slot = match taken {
++            Ok(Some(slot)) => slot,
++            Ok(None) => {
++                self.refused_spawns
++                    .set(self.refused_spawns.get().saturating_add(1));
++                return Err(RtError::TooManyTasks { capacity });
++            }
++            Err(refusal) => {
++                self.refused_spawns
++                    .set(self.refused_spawns.get().saturating_add(1));
++                return Err(refusal);
++            }
+         };
+         let Some(cell) = self.task(slot) else {
+             return Err(RtError::TooManyTasks { capacity });
+@@ -831,7 +860,7 @@ impl ShardContext {
+         self.generation_high
+             .set(self.generation_high.get().max(next));
+         if next < Encoded::TASK_GENERATION_LIMIT {
+-            let _ = self.free_tasks.push(slot);
++            let _ = self.tasks.give_back(slot);
+         }
+     }
+ 
+@@ -888,22 +917,30 @@ impl ShardContext {
+         }
+     }
+ 
+-    /// Takes a timer slot for `word` at `deadline_ns`; the loop arms it before the shard next waits. `None`
+-    /// when every timer is taken (the sleep then waits for one to free, [`Self::wait_for_timer`]).
+-    pub fn arm_timer(&self, deadline_ns: u64, word: u64) -> Option<TimerId> {
++    /// Takes a timer slot for `word` at `deadline_ns`; the loop arms it before the shard next waits.
++    /// `Ok(None)` when every timer is taken (the sleep then waits for one to free,
++    /// [`Self::wait_for_timer`]); `Err` when the table could not grow to a fresh slot.
++    pub fn arm_timer(&self, deadline_ns: u64, word: u64) -> Result<Option<TimerId>, RtError> {
+         if self.driver_lost() {
+-            return None;
++            return Ok(None);
+         }
+-        let slot = self.free_timers.pop()?;
+-        let cell = self.timer(slot)?;
++        let Some(slot) = self
++            .timers
++            .take(TimerCell::free, |slot| self.grow_for_timer(slot))?
++        else {
++            return Ok(None);
++        };
++        let Some(cell) = self.timer(slot) else {
++            return Ok(None);
++        };
+         cell.phase.set(TimerPhase::Claimed);
+         cell.deadline_ns.set(deadline_ns);
+         cell.word.set(word);
+         self.timer_dirty(slot, cell);
+-        Some(TimerId {
++        Ok(Some(TimerId {
+             slot,
+             generation: cell.generation.get(),
+-        })
++        }))
+     }
+ 
+     /// Lets a timer go: it is free again at once (a sleep later in the same poll may take it), and the loop
+@@ -927,7 +964,7 @@ impl ShardContext {
+     pub(crate) fn release_timer(&self, slot: u32, cell: &TimerCell) {
+         cell.generation.set(cell.generation.get().wrapping_add(1));
+         cell.phase.set(TimerPhase::Free);
+-        let _ = self.free_timers.push(slot);
++        let _ = self.timers.give_back(slot);
+         while let Some(waiter) = self.timer_waiters.pop() {
+             let Some(task) = self.task(waiter) else {
+                 continue;
+@@ -992,13 +1029,16 @@ impl ShardContext {
+             return Err(RtError::DriverLost);
+         }
+         let owner = self.incarnation.ok_or(RtError::NotOnShardThread)?;
+-        let slot = self.free_waits.pop().ok_or(RtError::Capacity {
+-            what: "readiness waits",
+-            bound: self.waits.len(),
+-        })?;
++        let slot = self
++            .waits
++            .take(WaitCell::free, |slot| self.grow_for_wait(slot))?
++            .ok_or(RtError::Capacity {
++                what: "readiness waits",
++                bound: self.waits.capacity(),
++            })?;
+         let cell = self.wait_cell(slot).ok_or(RtError::Capacity {
+             what: "readiness waits",
+-            bound: self.waits.len(),
++            bound: self.waits.capacity(),
+         })?;
+         cell.phase.set(WaitPhase::Armed);
+         cell.raw.set(raw);
+@@ -1012,7 +1052,7 @@ impl ShardContext {
+     }
+ 
+     fn wait_cell(&self, slot: u32) -> Option<&WaitCell> {
+-        self.waits.get(usize::try_from(slot).ok()?)
++        self.waits.get(slot)
+     }
+ 
+     /// The cell `ticket` names, while that wait holds it: a ticket of another desk names nothing here.
+@@ -1097,8 +1137,8 @@ impl ShardContext {
+             cell.listed.set(false);
+             cell.next.set(NO_WAIT);
+             cell.last.set(NO_WAIT);
+-            // The slot came off this stack, which holds every slot: room for it.
+-            let _ = self.free_waits.push(ticket.slot);
++            // The table handed the slot out, and its given-back stack has room for every slot it handed out.
++            let _ = self.waits.give_back(ticket.slot);
+         }
+     }
+ 
+@@ -1184,7 +1224,7 @@ impl ShardContext {
+             WaitPhase::Armed => return None,
+             WaitPhase::Refused => Err(cell.refusal.take().unwrap_or(RtError::Capacity {
+                 what: "readiness registrations",
+-                bound: self.waits.len(),
++                bound: self.waits.capacity(),
+             })),
+             WaitPhase::Fired | WaitPhase::Free | WaitPhase::Abandoned => Ok(()),
+             // A group's slot is no lone wait's: it reads as fired, and only its group frees it.
+@@ -1358,7 +1398,7 @@ impl ShardContext {
+             return Ok(None);
+         };
+         // Bounded: each turn takes one member off the list, which holds at most the table's slots.
+-        for _ in 0..self.waits.len() {
++        for _ in 0..self.waits.capacity() {
+             let Some((slot, cell)) = self.unlist_first(head) else {
+                 return Ok(None);
+             };
+@@ -1371,7 +1411,7 @@ impl ShardContext {
+                 WaitPhase::Fired => Ok(()),
+                 WaitPhase::Refused => Err(cell.refusal.take().unwrap_or(RtError::Capacity {
+                     what: "readiness registrations",
+-                    bound: self.waits.len(),
++                    bound: self.waits.capacity(),
+                 })),
+                 // Abandoned while listed: its owner is gone.
+                 _ => {
+@@ -1415,7 +1455,7 @@ impl ShardContext {
+         };
+         // Bounded: each turn lets one listed member go, of at most the table's slots. Each is fired,
+         // refused or abandoned: none is in the loop's table any more.
+-        for _ in 0..self.waits.len() {
++        for _ in 0..self.waits.capacity() {
+             let Some((slot, cell)) = self.unlist_first(head) else {
+                 break;
+             };
+@@ -1444,7 +1484,7 @@ impl ShardContext {
+ 
+     /// Wait slots held now (a test's view of the table's bound).
+     pub fn waits_held(&self) -> usize {
+-        self.waits.len().saturating_sub(self.free_waits.len())
++        self.waits.held()
+     }
+ 
+     /// Registers `task` as a poller: the loop wakes it whenever `ready` says so (slates' client rings).
+@@ -1473,12 +1513,51 @@ impl ShardContext {
+ 
+     // ------------------------------------------------------------------ helpers
+ 
++    /// Grows the first chunk of every table and what each needs, as the first slots handed out would: a
++    /// shard's first page of tasks, timers and waits then costs no allocation where it is taken. `Mem` when
++    /// the allocator refuses.
++    pub(crate) fn grow_first(&self) -> Result<(), RtError> {
++        let generation_base = self.generation_base;
++        self.tasks.grow_next(
++            || TaskCell::free(generation_base),
++            |slot| self.grow_for_task(slot),
++        )?;
++        self.timers
++            .grow_next(TimerCell::free, |slot| self.grow_for_timer(slot))?;
++        self.waits
++            .grow_next(WaitCell::free, |slot| self.grow_for_wait(slot))
++    }
++
++    /// Grows what a fresh task slot `slot` needs before it is handed out: its run-queue entries, its room on
++    /// the dirty and timer-waiter rings (a slot is listed on each at most once), and the loop's slot.
++    fn grow_for_task(&self, slot: usize) -> Result<(), RtError> {
++        let room = slot.saturating_add(1);
++        self.local.reserve(slot)?;
++        self.dirty_tasks.reserve(room)?;
++        self.timer_waiters.reserve(room)?;
++        self.core_tasks.grow(slot)
++    }
++
++    /// Grows what a fresh timer slot `slot` needs before it is handed out: its room on the dirty ring and
++    /// its wheel entry.
++    fn grow_for_timer(&self, slot: usize) -> Result<(), RtError> {
++        self.dirty_timers.reserve(slot.saturating_add(1))?;
++        self.wheel_entries.grow(slot)
++    }
++
++    /// Grows what a fresh wait slot `slot` needs before it is handed out: room for its two intents on the
++    /// interest ring.
++    fn grow_for_wait(&self, slot: usize) -> Result<(), RtError> {
++        self.interests
++            .reserve(slot.saturating_add(1).saturating_mul(2))
++    }
++
+     pub(crate) fn task(&self, slot: u32) -> Option<&TaskCell> {
+-        self.tasks.get(usize::try_from(slot).ok()?)
++        self.tasks.get(slot)
+     }
+ 
+     pub(crate) fn timer(&self, slot: u32) -> Option<&TimerCell> {
+-        self.timers.get(usize::try_from(slot).ok()?)
++        self.timers.get(slot)
+     }
+ 
+     /// The slot of a live or terminal task `id` names, or its refusal.
+diff --git a/crates/hyper-rt/src/shard_loop.rs b/crates/hyper-rt/src/shard_loop.rs
+index dc304a893395aae8b21303c20a7b8d490fec23bb..7c1010d54b4240ead9035ace7b3ddfc03b2d98d5 100644
+--- a/crates/hyper-rt/src/shard_loop.rs
++++ b/crates/hyper-rt/src/shard_loop.rs
+@@ -248,7 +248,7 @@ struct Poller {
+ #[repr(C)]
+ struct Core {
+     // First: what a poll, a batch and the input read's test read.
+-    tasks: Box<[TaskSlot]>,
++    tasks: crate::cells::Slab<TaskSlot>,
+     /// The configured poll count a step's batch may make (`config.batch`, at least one), kept here so a
+     /// batch reads it from the first line rather than from the configuration's.
+     batch: usize,
+@@ -343,7 +343,7 @@ impl Drop for Shard {
+         // actual unwind permits this exceptional classification; ordinary missing
+         // ownership is never silently treated as completed service cleanup.
+         if std::thread::panicking() {
+-            for index in 0..self.core.tasks.len() {
++            for index in 0..self.desk.tasks.high_water() {
+                 let Ok(slot) = u32::try_from(index) else {
+                     continue;
+                 };
+@@ -363,14 +363,14 @@ impl Drop for Shard {
+         // dropped because a poll count expired; only its Ready proves retirement.
+         self.finish_cancelled();
+         let entered = registry::enter(&self.desk);
+-        for task in self.core.tasks.iter_mut() {
++        for (_, task) in self.core.tasks.iter_mut() {
+             if let Some(future) = task.future.take() {
+                 // A future's drop is its task's code: inside an unwind boundary of the shard's own.
+                 let _ = crate::unwind::contained(move || drop(future));
+             }
+         }
+         // A future still on the desk, its task never installed, is its task's code as much.
+-        for cell in self.desk.tasks.iter() {
++        for (_, cell) in self.desk.tasks.iter() {
+             if let Some(incoming) = cell.incoming.take() {
+                 let _ = crate::unwind::contained(move || drop(incoming));
+             }
+@@ -401,23 +401,23 @@ impl Shard {
+                 generation_base,
+                 // The wheel's own tick (`Wheel::new` takes at least a nanosecond).
+                 timer_tick_ns: config.timer_tick_ns.max(1),
++                page_bytes: config.page_bytes,
+             },
+             is_sim,
+             driver.clock(),
+         ));
++        desk.grow_first()?;
+         let times_wakes = config.wake_tracking.is_some() && !is_sim;
+         if times_wakes && let Some(entry) = registry::entry(seed.id) {
+             entry.parking.time_wakes();
+         }
+         let now_ns = driver.now_ns();
+         let core = Core {
+-            tasks: (0..config.tasks_per_shard)
+-                .map(|_| TaskSlot::empty())
+-                .collect(),
+-            timers: Wheel::new(config.timer_tick_ns, config.timers_per_shard, now_ns),
++            tasks: desk.core_tasks.table(),
++            timers: Wheel::staged(config.timer_tick_ns, &desk.wheel_entries, now_ns),
+             fired: Vec::with_capacity(config.timers_per_shard),
+             completions: Vec::with_capacity(config.ring_entries),
+-            waiting: Interests::new(config.interests_per_shard)?,
++            waiting: Interests::new(config.interests_per_shard, config.page_bytes)?,
+             pollers: Vec::new(),
+             shutting_down: false,
+             exited: false,
+@@ -506,7 +506,7 @@ impl Shard {
+         self.desk
+             .tasks
+             .iter()
+-            .filter(|cell| cell.phase.get() == Phase::Live)
++            .filter(|(_, cell)| cell.phase.get() == Phase::Live)
+             .count()
+     }
+ 
+@@ -515,7 +515,7 @@ impl Shard {
+         self.desk
+             .tasks
+             .iter()
+-            .filter(|cell| cell.phase.get() != Phase::Free)
++            .filter(|(_, cell)| cell.phase.get() != Phase::Free)
+             .count()
+     }
+ 
+@@ -703,9 +703,11 @@ impl Shard {
+     #[inline(never)]
+     fn apply_asked(&mut self) {
+         self.desk.asked.set(false);
++        self.desk.core_tasks.adopt_into(&mut self.core.tasks);
+         while let Some(slot) = self.desk.dirty_tasks.pop() {
+             self.apply_task(slot);
+         }
++        self.core.timers.adopt(&self.desk.wheel_entries);
+         while let Some(slot) = self.desk.dirty_timers.pop() {
+             self.apply_timer(slot);
+         }
+@@ -1419,7 +1421,7 @@ impl Shard {
+     /// invoking step recursively, or waiting for a receiver. Service ownership and
+     /// any hard parent's live service children remain until their own Ready.
+     fn finish_hard_cancelled(&mut self) {
+-        for index in 0..self.core.tasks.len() {
++        for index in 0..self.desk.tasks.high_water() {
+             let Ok(slot) = u32::try_from(index) else {
+                 break;
+             };
+@@ -1902,7 +1904,7 @@ impl Shard {
+         current: Option<registry::CurrentCell<'_>>,
+     ) -> Option<(TaskFuture, bool, Encoded)> {
+         // A task listed at its spawn, with no parent, is installed as it is first polled (`ShardContext::claim`).
+-        if slot_mut(&mut self.core.tasks, slot)?.state == State::Done {
++        if self.task_mut(slot)?.state == State::Done {
+             let incoming = self.desk.task(slot)?.incoming.take()?;
+             self.install_slot(slot, incoming);
+         }
+@@ -2044,7 +2046,7 @@ impl Shard {
+         }
+         let mut child = first_child;
+         // Bounded by the task table: a child list never holds more than every other slot.
+-        let mut budget = self.core.tasks.len();
++        let mut budget = self.core.tasks.capacity();
+         while child != NO_LINK && budget > 0 {
+             budget = budget.saturating_sub(1);
+             let (next, done) = match self.task_mut(child) {
+@@ -2075,7 +2077,7 @@ impl Shard {
+     /// detached, reaps it if detached, and completes the parent if it was waiting on this child.
+     fn complete(&mut self, slot: u32) {
+         let mut current = Some(slot);
+-        let mut budget = self.core.tasks.len();
++        let mut budget = self.core.tasks.capacity();
+         while let Some(slot) = current
+             && budget > 0
+         {
+@@ -2180,7 +2182,7 @@ impl Shard {
+             return;
+         }
+         let mut child = self.task_mut(slot).map_or(NO_LINK, |task| task.first_child);
+-        let mut budget = self.core.tasks.len();
++        let mut budget = self.core.tasks.capacity();
+         while child != NO_LINK && budget > 0 {
+             budget = budget.saturating_sub(1);
+             let Some(next) = self.task_mut(child).map(|task| task.next_sibling) else {
+@@ -2192,7 +2194,7 @@ impl Shard {
+     }
+ 
+     fn cancel_all(&mut self) {
+-        for (slot, task) in self.core.tasks.iter_mut().enumerate() {
++        for (slot, task) in self.core.tasks.iter_mut() {
+             let Ok(slot) = u32::try_from(slot) else {
+                 continue;
+             };
+@@ -2218,8 +2220,13 @@ impl Shard {
+             .is_some_and(|cell| cell.phase.get() == Phase::Live)
+     }
+ 
++    /// The loop's slot `slot`, taking in the chunks the desk grew since the loop last looked.
+     fn task_mut(&mut self, slot: u32) -> Option<&mut TaskSlot> {
+-        self.core.tasks.get_mut(usize::try_from(slot).ok()?)
++        let index = usize::try_from(slot).ok()?;
++        if self.core.tasks.get(index).is_none() {
++            self.desk.core_tasks.adopt_into(&mut self.core.tasks);
++        }
++        self.core.tasks.get_mut(index)
+     }
+ }
+ 
+@@ -2249,11 +2256,11 @@ fn count(counter: &std::cell::Cell<u64>, by: u64) {
+     counter.set(counter.get().saturating_add(by));
+ }
+ 
+-fn slot_mut(tasks: &mut [TaskSlot], slot: u32) -> Option<&mut TaskSlot> {
++fn slot_mut(tasks: &mut crate::cells::Slab<TaskSlot>, slot: u32) -> Option<&mut TaskSlot> {
+     tasks.get_mut(usize::try_from(slot).ok()?)
+ }
+ 
+-fn link_child(tasks: &mut [TaskSlot], parent: u32, child: u32) {
++fn link_child(tasks: &mut crate::cells::Slab<TaskSlot>, parent: u32, child: u32) {
+     let old_first = match slot_mut(tasks, parent) {
+         Some(p) => {
+             let old = p.first_child;
+@@ -2274,7 +2281,7 @@ fn link_child(tasks: &mut [TaskSlot], parent: u32, child: u32) {
+     }
+ }
+ 
+-fn unlink_child(tasks: &mut [TaskSlot], parent: u32, child: u32) {
++fn unlink_child(tasks: &mut crate::cells::Slab<TaskSlot>, parent: u32, child: u32) {
+     let (prev, next) = match slot_mut(tasks, child) {
+         Some(c) => {
+             let links = (c.prev_sibling, c.next_sibling);
+diff --git a/crates/hyper-rt/src/timer.rs b/crates/hyper-rt/src/timer.rs
+index 68bab7e9c5741224af0e7416bfbe0101d4a54c67..ae98d71bed2af2daaab359542cbcde31f93992ba 100644
+--- a/crates/hyper-rt/src/timer.rs
++++ b/crates/hyper-rt/src/timer.rs
+@@ -7,13 +7,16 @@
+ //! the measured mean wake (docs/runtime.md §3.6).
+ //!
+ //! **Identifiers come from outside.** A timer is named by a slot index the caller allocates (the shard's
+-//! desk hands them to tasks, §3.4), and the wheel keeps one entry per index, allocated once: arming,
+-//! disarming, cascading and firing never allocate.
++//! desk hands them to tasks, §3.4), and the wheel keeps one entry per index: arming, disarming, cascading
++//! and firing never allocate. [`Wheel::new`] allocates every entry at once; a shard's wheel takes its
++//! entries a base page at a time from its desk, which grows them as it hands out the timer slots they
++//! hold ([`crate::cells::Stage`]).
+ //!
+ //! **The next event in O(levels).** Each level keeps a 64-bit occupancy word, one bit per slot, so the
+ //! next tick at which some level has work is found with a rotate and a `trailing_zeros` per level. slates
+ //! rescanned every armed entry after a fire or a cancel of the earliest (docs/runtime.md §3.6).
+ 
++use crate::cells::{Slab, Stage};
+ use crate::error::RtError;
+ 
+ /// Format: slots per level, one bit each in a level's occupancy word.
+@@ -29,7 +32,7 @@ const NONE: u32 = u32::MAX;
+ 
+ /// A timer entry.
+ #[derive(Clone, Copy, Debug)]
+-struct Entry {
++pub(crate) struct Entry {
+     /// The deadline in ticks.
+     deadline: u64,
+     /// The word to report when the deadline passes.
+@@ -52,6 +55,11 @@ impl Entry {
+         slot: 0,
+         armed: false,
+     };
++
++    /// An unarmed entry, as a constructor.
++    pub(crate) const fn idle() -> Entry {
++        Entry::IDLE
++    }
+ }
+ 
+ /// The wheel.
+@@ -63,7 +71,7 @@ pub struct Wheel {
+     /// found by a compare where the tick's number takes a division (the loop advances at every reading of its
+     /// inputs, many within a tick).
+     next_tick_ns: u64,
+-    entries: Box<[Entry]>,
++    entries: Slab<Entry>,
+     heads: Box<[u32]>,
+     occupied: [u64; LEVELS],
+     armed: usize,
+@@ -74,13 +82,33 @@ pub struct Wheel {
+ impl Wheel {
+     /// A wheel with `tick_ns` per tick, room for timers `0..capacity`, starting at `now_ns`.
+     pub fn new(tick_ns: u64, capacity: usize, now_ns: u64) -> Self {
++        Self::over(
++            tick_ns,
++            Slab::whole(vec![Entry::IDLE; capacity].into_boxed_slice()),
++            now_ns,
++        )
++    }
++
++    /// A wheel over `entries`, which a desk's [`Stage`] grows ([`Wheel::adopt`]).
++    pub(crate) fn staged(tick_ns: u64, entries: &Stage<Entry>, now_ns: u64) -> Self {
++        Self::over(tick_ns, entries.table(), now_ns)
++    }
++
++    /// Takes in the entries `stage` grew since the last look: before the wheel arms a timer slot the desk
++    /// handed out since.
++    #[inline]
++    pub(crate) fn adopt(&mut self, stage: &Stage<Entry>) {
++        stage.adopt_into(&mut self.entries);
++    }
++
++    fn over(tick_ns: u64, entries: Slab<Entry>, now_ns: u64) -> Self {
+         let tick_ns = tick_ns.max(1);
+         let now_tick = now_ns.checked_div(tick_ns).unwrap_or(0);
+         Self {
+             tick_ns,
+             now_tick,
+             next_tick_ns: now_tick.saturating_add(1).saturating_mul(tick_ns),
+-            entries: vec![Entry::IDLE; capacity].into_boxed_slice(),
++            entries,
+             heads: vec![NONE; SLOTS_PER_LEVEL.saturating_mul(LEVELS)].into_boxed_slice(),
+             occupied: [0; LEVELS],
+             armed: 0,
+@@ -105,7 +133,7 @@ impl Wheel {
+ 
+     /// The timers it has room for.
+     pub fn capacity(&self) -> usize {
+-        self.entries.len()
++        self.entries.capacity()
+     }
+ 
+     /// Arms timer `id` to report `word` at `deadline_ns` (no earlier than the next tick). Refused for an id
+diff --git a/crates/hyper-rt/tests/lazy_slabs.rs b/crates/hyper-rt/tests/lazy_slabs.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d78d0c224d86f50d9db79887427b0b01829278b7
+--- /dev/null
++++ b/crates/hyper-rt/tests/lazy_slabs.rs
+@@ -0,0 +1,76 @@
++//! A shard's tables grow a base page at a time as their slots are first handed out, and keep the
++//! configured counts as their exact refusal ceiling (`idle_rss_hyper_rt_slabs.md`: the eager tables cost
++//! 686 MiB idle at `ulimit -n` 1,048,576). T-T1-RT-SLAB-6.
++#![allow(
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::panic,
++    clippy::indexing_slicing,
++    clippy::arithmetic_side_effects
++)]
++
++use std::cell::Cell;
++use std::rc::Rc;
++
++use hyper_rt::RtError;
++use hyper_rt::futures::sleep;
++use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
++
++/// A one-shard configuration of `tasks` task slots and timers, on base pages of `page_bytes`.
++fn config(tasks: usize, page_bytes: usize) -> RuntimeConfig {
++    RuntimeConfig {
++        shards: 1,
++        tasks_per_shard: tasks,
++        timers_per_shard: tasks,
++        interests_per_shard: 64,
++        ring_entries: 64,
++        step_budget_ns: 1_000_000_000,
++        timer_tick_ns: 100_000,
++        batch: 64,
++        pin: false,
++        cores: Vec::new(),
++        page_bytes,
++        spin_ns: 0,
++        wake_tracking: None,
++        latency_objective_ns: None,
++    }
++}
++
++/// Do fill a shard of 2,000 task slots (dozens of 4 KiB or several 64 KiB chunks of each table) with
++/// tasks that each sleep, spawn one more, let them all finish, then fill it again. Expect every slot up to
++/// the configured count admitted, the next spawn refused `TooManyTasks` naming exactly that count, every
++/// sleeping task woken by its own timer, and the slots handed back reused for a second fill of the same
++/// size with the same exact refusal.
++#[test]
++fn a_shard_grows_to_its_configured_tasks_and_timers_and_refuses_exactly_past_them() {
++    const TASKS: usize = 2_000;
++    for page_bytes in [4096, 65536] {
++        let mut rt = LocalRuntime::new(&config(TASKS, page_bytes)).unwrap();
++        for round in 0..2 {
++            let woken = Rc::new(Cell::new(0usize));
++            let mut admitted = 0usize;
++            let refusal = loop {
++                let woken = Rc::clone(&woken);
++                match rt.spawn(async move {
++                    sleep(1).await.unwrap();
++                    woken.set(woken.get() + 1);
++                }) {
++                    Ok(task) => {
++                        rt.context().detach(task).unwrap();
++                        admitted += 1;
++                    }
++                    Err(refusal) => break refusal,
++                }
++                assert!(admitted <= TASKS, "past the configured count");
++            };
++            assert_eq!(admitted, TASKS, "page {page_bytes} round {round}");
++            assert_eq!(refusal, RtError::TooManyTasks { capacity: TASKS });
++            rt.run_until_idle();
++            assert_eq!(
++                woken.get(),
++                TASKS,
++                "every sleep woke, page {page_bytes} round {round}"
++            );
++        }
++    }
++}

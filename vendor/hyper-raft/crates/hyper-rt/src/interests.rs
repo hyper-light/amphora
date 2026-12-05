@@ -256,10 +256,27 @@ const VACANT: Entry = Entry {
 pub(crate) struct Interests {
     nodes: Vec<Node>,
     free: Vec<u32>,
+    /// The handle table, open-addressed at a load of a half or less: a base page of slots at the build,
+    /// doubled as handles come, to at most `max_slots`.
     handles: Box<[Entry]>,
+    /// The slots the table grows to for `bound` handles.
+    max_slots: usize,
     /// Handles in the table now.
     used: usize,
     bound: usize,
+}
+
+/// A handle table of `slots` vacant slots, or the allocator's refusal.
+fn vacant_table(slots: usize) -> Result<Box<[Entry]>, RtError> {
+    let mut handles = Vec::new();
+    handles.try_reserve_exact(slots).map_err(|_| {
+        RtError::Mem(crate::mem::MemError::RegionRefused {
+            len: slots.saturating_mul(std::mem::size_of::<Entry>()),
+            code: None,
+        })
+    })?;
+    handles.resize(slots, VACANT);
+    Ok(handles.into_boxed_slice())
 }
 
 /// The table's home slot for `raw` among `slots` (a power of two): Fibonacci hashing of the handle's
@@ -272,8 +289,9 @@ fn home(raw: i32, slots: usize) -> usize {
 }
 
 impl Interests {
-    /// A table for at most `bound` waiters, reserved now. `Capacity` when the reservation fails.
-    pub(crate) fn new(bound: usize) -> Result<Interests, RtError> {
+    /// A table for at most `bound` waiters, its nodes reserved now and its handle table a base page of
+    /// `page_bytes`, grown as handles come. `Capacity` when the reservation fails.
+    pub(crate) fn new(bound: usize, page_bytes: usize) -> Result<Interests, RtError> {
         let refused = || RtError::Capacity {
             what: "readiness waiters",
             bound,
@@ -283,21 +301,51 @@ impl Interests {
         let mut free = Vec::new();
         free.try_reserve_exact(bound).map_err(|_| refused())?;
         // At most `bound` handles at a load of a half or less: probes stay short and one is always vacant.
-        let slots = bound
+        let max_slots = bound
             .max(1)
             .checked_mul(2)
             .and_then(usize::checked_next_power_of_two)
             .ok_or_else(refused)?;
-        let mut handles = Vec::new();
-        handles.try_reserve_exact(slots).map_err(|_| refused())?;
-        handles.resize(slots, VACANT);
+        let page_slots = page_bytes
+            .checked_div(std::mem::size_of::<Entry>())
+            .unwrap_or(1)
+            .max(2);
+        let slots = (1usize << page_slots.ilog2()).min(max_slots);
         Ok(Interests {
             nodes,
             free,
-            handles: handles.into_boxed_slice(),
+            handles: vacant_table(slots).map_err(|_| refused())?,
+            max_slots,
             used: 0,
             bound,
         })
+    }
+
+    /// Doubles the handle table when one more handle would load it past a half: every handle moved to its
+    /// place in the larger table. `Mem` when the allocator refuses the larger table.
+    fn grow_for_one_more(&mut self) -> Result<(), RtError> {
+        let slots = self.handles.len();
+        if self.used.saturating_add(1).saturating_mul(2) <= slots || slots >= self.max_slots {
+            return Ok(());
+        }
+        let grown = slots.saturating_mul(2).min(self.max_slots);
+        let mut table = vacant_table(grown)?;
+        let mask = grown.saturating_sub(1);
+        for entry in self.handles.iter().filter(|entry| entry.used) {
+            let mut at = home(entry.raw, grown);
+            for _ in 0..grown {
+                let Some(slot) = table.get_mut(at) else {
+                    break;
+                };
+                if !slot.used {
+                    *slot = *entry;
+                    break;
+                }
+                at = at.wrapping_add(1) & mask;
+            }
+        }
+        self.handles = table;
+        Ok(())
     }
 
     /// Whether no task waits on any handle: then nothing is armed in the driver for this table, and the
@@ -361,6 +409,7 @@ impl Interests {
         if self.used >= self.bound {
             return Err(refused);
         }
+        self.grow_for_one_more()?;
         let slots = self.handles.len();
         let mask = slots.checked_sub(1).ok_or(refused.clone())?;
         let mut at = home(raw, slots);
@@ -658,7 +707,7 @@ mod tests {
 
     #[test]
     fn a_reader_and_a_writer_of_one_handle_each_get_their_wake() {
-        let mut table = Interests::new(8).unwrap();
+        let mut table = Interests::new(8, 4096).unwrap();
         assert_eq!(table.add(5, false, 100, t(0)).unwrap(), Readiness::READ);
         assert_eq!(
             table.add(5, true, 200, t(1)).unwrap(),
@@ -678,7 +727,7 @@ mod tests {
     /// nodes; withdrawing one leaves the other to fire.
     #[test]
     fn one_tasks_two_waits_on_a_handle_are_two_nodes() {
-        let mut table = Interests::new(8).unwrap();
+        let mut table = Interests::new(8, 4096).unwrap();
         table.add(3, false, 1, t(0)).unwrap();
         table.add(3, false, 1, t(1)).unwrap();
         assert_eq!(table.len(), 2);
@@ -696,7 +745,7 @@ mod tests {
 
     #[test]
     fn a_dropped_wait_leaves_and_the_bound_holds() {
-        let mut table = Interests::new(2).unwrap();
+        let mut table = Interests::new(2, 4096).unwrap();
         table.add(1, false, 10, t(0)).unwrap();
         table.add(2, true, 20, t(1)).unwrap();
         assert!(matches!(
@@ -719,7 +768,7 @@ mod tests {
     #[test]
     fn the_handle_table_agrees_with_a_model_under_churn() {
         const BOUND: usize = 64;
-        let mut table = Interests::new(BOUND).unwrap();
+        let mut table = Interests::new(BOUND, 64).unwrap();
         let mut model = std::collections::BTreeMap::new();
         let mut state: u64 = 0x2545_F491_4F6C_DD1D;
         for round in 0..20_000u32 {

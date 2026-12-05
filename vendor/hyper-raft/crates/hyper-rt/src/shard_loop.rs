@@ -248,7 +248,7 @@ struct Poller {
 #[repr(C)]
 struct Core {
     // First: what a poll, a batch and the input read's test read.
-    tasks: Box<[TaskSlot]>,
+    tasks: crate::cells::Slab<TaskSlot>,
     /// The configured poll count a step's batch may make (`config.batch`, at least one), kept here so a
     /// batch reads it from the first line rather than from the configuration's.
     batch: usize,
@@ -343,7 +343,7 @@ impl Drop for Shard {
         // actual unwind permits this exceptional classification; ordinary missing
         // ownership is never silently treated as completed service cleanup.
         if std::thread::panicking() {
-            for index in 0..self.core.tasks.len() {
+            for index in 0..self.desk.tasks.high_water() {
                 let Ok(slot) = u32::try_from(index) else {
                     continue;
                 };
@@ -363,14 +363,14 @@ impl Drop for Shard {
         // dropped because a poll count expired; only its Ready proves retirement.
         self.finish_cancelled();
         let entered = registry::enter(&self.desk);
-        for task in self.core.tasks.iter_mut() {
+        for (_, task) in self.core.tasks.iter_mut() {
             if let Some(future) = task.future.take() {
                 // A future's drop is its task's code: inside an unwind boundary of the shard's own.
                 let _ = crate::unwind::contained(move || drop(future));
             }
         }
         // A future still on the desk, its task never installed, is its task's code as much.
-        for cell in self.desk.tasks.iter() {
+        for (_, cell) in self.desk.tasks.iter() {
             if let Some(incoming) = cell.incoming.take() {
                 let _ = crate::unwind::contained(move || drop(incoming));
             }
@@ -401,23 +401,23 @@ impl Shard {
                 generation_base,
                 // The wheel's own tick (`Wheel::new` takes at least a nanosecond).
                 timer_tick_ns: config.timer_tick_ns.max(1),
+                page_bytes: config.page_bytes,
             },
             is_sim,
             driver.clock(),
         ));
+        desk.grow_first()?;
         let times_wakes = config.wake_tracking.is_some() && !is_sim;
         if times_wakes && let Some(entry) = registry::entry(seed.id) {
             entry.parking.time_wakes();
         }
         let now_ns = driver.now_ns();
         let core = Core {
-            tasks: (0..config.tasks_per_shard)
-                .map(|_| TaskSlot::empty())
-                .collect(),
-            timers: Wheel::new(config.timer_tick_ns, config.timers_per_shard, now_ns),
+            tasks: desk.core_tasks.table(),
+            timers: Wheel::staged(config.timer_tick_ns, &desk.wheel_entries, now_ns),
             fired: Vec::with_capacity(config.timers_per_shard),
             completions: Vec::with_capacity(config.ring_entries),
-            waiting: Interests::new(config.interests_per_shard)?,
+            waiting: Interests::new(config.interests_per_shard, config.page_bytes)?,
             pollers: Vec::new(),
             shutting_down: false,
             exited: false,
@@ -506,7 +506,7 @@ impl Shard {
         self.desk
             .tasks
             .iter()
-            .filter(|cell| cell.phase.get() == Phase::Live)
+            .filter(|(_, cell)| cell.phase.get() == Phase::Live)
             .count()
     }
 
@@ -515,7 +515,7 @@ impl Shard {
         self.desk
             .tasks
             .iter()
-            .filter(|cell| cell.phase.get() != Phase::Free)
+            .filter(|(_, cell)| cell.phase.get() != Phase::Free)
             .count()
     }
 
@@ -703,9 +703,11 @@ impl Shard {
     #[inline(never)]
     fn apply_asked(&mut self) {
         self.desk.asked.set(false);
+        self.desk.core_tasks.adopt_into(&mut self.core.tasks);
         while let Some(slot) = self.desk.dirty_tasks.pop() {
             self.apply_task(slot);
         }
+        self.core.timers.adopt(&self.desk.wheel_entries);
         while let Some(slot) = self.desk.dirty_timers.pop() {
             self.apply_timer(slot);
         }
@@ -1419,7 +1421,7 @@ impl Shard {
     /// invoking step recursively, or waiting for a receiver. Service ownership and
     /// any hard parent's live service children remain until their own Ready.
     fn finish_hard_cancelled(&mut self) {
-        for index in 0..self.core.tasks.len() {
+        for index in 0..self.desk.tasks.high_water() {
             let Ok(slot) = u32::try_from(index) else {
                 break;
             };
@@ -1902,7 +1904,7 @@ impl Shard {
         current: Option<registry::CurrentCell<'_>>,
     ) -> Option<(TaskFuture, bool, Encoded)> {
         // A task listed at its spawn, with no parent, is installed as it is first polled (`ShardContext::claim`).
-        if slot_mut(&mut self.core.tasks, slot)?.state == State::Done {
+        if self.task_mut(slot)?.state == State::Done {
             let incoming = self.desk.task(slot)?.incoming.take()?;
             self.install_slot(slot, incoming);
         }
@@ -2044,7 +2046,7 @@ impl Shard {
         }
         let mut child = first_child;
         // Bounded by the task table: a child list never holds more than every other slot.
-        let mut budget = self.core.tasks.len();
+        let mut budget = self.core.tasks.capacity();
         while child != NO_LINK && budget > 0 {
             budget = budget.saturating_sub(1);
             let (next, done) = match self.task_mut(child) {
@@ -2075,7 +2077,7 @@ impl Shard {
     /// detached, reaps it if detached, and completes the parent if it was waiting on this child.
     fn complete(&mut self, slot: u32) {
         let mut current = Some(slot);
-        let mut budget = self.core.tasks.len();
+        let mut budget = self.core.tasks.capacity();
         while let Some(slot) = current
             && budget > 0
         {
@@ -2180,7 +2182,7 @@ impl Shard {
             return;
         }
         let mut child = self.task_mut(slot).map_or(NO_LINK, |task| task.first_child);
-        let mut budget = self.core.tasks.len();
+        let mut budget = self.core.tasks.capacity();
         while child != NO_LINK && budget > 0 {
             budget = budget.saturating_sub(1);
             let Some(next) = self.task_mut(child).map(|task| task.next_sibling) else {
@@ -2192,7 +2194,7 @@ impl Shard {
     }
 
     fn cancel_all(&mut self) {
-        for (slot, task) in self.core.tasks.iter_mut().enumerate() {
+        for (slot, task) in self.core.tasks.iter_mut() {
             let Ok(slot) = u32::try_from(slot) else {
                 continue;
             };
@@ -2218,8 +2220,13 @@ impl Shard {
             .is_some_and(|cell| cell.phase.get() == Phase::Live)
     }
 
+    /// The loop's slot `slot`, taking in the chunks the desk grew since the loop last looked.
     fn task_mut(&mut self, slot: u32) -> Option<&mut TaskSlot> {
-        self.core.tasks.get_mut(usize::try_from(slot).ok()?)
+        let index = usize::try_from(slot).ok()?;
+        if self.core.tasks.get(index).is_none() {
+            self.desk.core_tasks.adopt_into(&mut self.core.tasks);
+        }
+        self.core.tasks.get_mut(index)
     }
 }
 
@@ -2249,11 +2256,11 @@ fn count(counter: &std::cell::Cell<u64>, by: u64) {
     counter.set(counter.get().saturating_add(by));
 }
 
-fn slot_mut(tasks: &mut [TaskSlot], slot: u32) -> Option<&mut TaskSlot> {
+fn slot_mut(tasks: &mut crate::cells::Slab<TaskSlot>, slot: u32) -> Option<&mut TaskSlot> {
     tasks.get_mut(usize::try_from(slot).ok()?)
 }
 
-fn link_child(tasks: &mut [TaskSlot], parent: u32, child: u32) {
+fn link_child(tasks: &mut crate::cells::Slab<TaskSlot>, parent: u32, child: u32) {
     let old_first = match slot_mut(tasks, parent) {
         Some(p) => {
             let old = p.first_child;
@@ -2274,7 +2281,7 @@ fn link_child(tasks: &mut [TaskSlot], parent: u32, child: u32) {
     }
 }
 
-fn unlink_child(tasks: &mut [TaskSlot], parent: u32, child: u32) {
+fn unlink_child(tasks: &mut crate::cells::Slab<TaskSlot>, parent: u32, child: u32) {
     let (prev, next) = match slot_mut(tasks, child) {
         Some(c) => {
             let links = (c.prev_sibling, c.next_sibling);

@@ -7,13 +7,16 @@
 //! the measured mean wake (docs/runtime.md §3.6).
 //!
 //! **Identifiers come from outside.** A timer is named by a slot index the caller allocates (the shard's
-//! desk hands them to tasks, §3.4), and the wheel keeps one entry per index, allocated once: arming,
-//! disarming, cascading and firing never allocate.
+//! desk hands them to tasks, §3.4), and the wheel keeps one entry per index: arming, disarming, cascading
+//! and firing never allocate. [`Wheel::new`] allocates every entry at once; a shard's wheel takes its
+//! entries a base page at a time from its desk, which grows them as it hands out the timer slots they
+//! hold ([`crate::cells::Stage`]).
 //!
 //! **The next event in O(levels).** Each level keeps a 64-bit occupancy word, one bit per slot, so the
 //! next tick at which some level has work is found with a rotate and a `trailing_zeros` per level. slates
 //! rescanned every armed entry after a fire or a cancel of the earliest (docs/runtime.md §3.6).
 
+use crate::cells::{Slab, Stage};
 use crate::error::RtError;
 
 /// Format: slots per level, one bit each in a level's occupancy word.
@@ -29,7 +32,7 @@ const NONE: u32 = u32::MAX;
 
 /// A timer entry.
 #[derive(Clone, Copy, Debug)]
-struct Entry {
+pub(crate) struct Entry {
     /// The deadline in ticks.
     deadline: u64,
     /// The word to report when the deadline passes.
@@ -52,6 +55,11 @@ impl Entry {
         slot: 0,
         armed: false,
     };
+
+    /// An unarmed entry, as a constructor.
+    pub(crate) const fn idle() -> Entry {
+        Entry::IDLE
+    }
 }
 
 /// The wheel.
@@ -63,7 +71,7 @@ pub struct Wheel {
     /// found by a compare where the tick's number takes a division (the loop advances at every reading of its
     /// inputs, many within a tick).
     next_tick_ns: u64,
-    entries: Box<[Entry]>,
+    entries: Slab<Entry>,
     heads: Box<[u32]>,
     occupied: [u64; LEVELS],
     armed: usize,
@@ -74,13 +82,33 @@ pub struct Wheel {
 impl Wheel {
     /// A wheel with `tick_ns` per tick, room for timers `0..capacity`, starting at `now_ns`.
     pub fn new(tick_ns: u64, capacity: usize, now_ns: u64) -> Self {
+        Self::over(
+            tick_ns,
+            Slab::whole(vec![Entry::IDLE; capacity].into_boxed_slice()),
+            now_ns,
+        )
+    }
+
+    /// A wheel over `entries`, which a desk's [`Stage`] grows ([`Wheel::adopt`]).
+    pub(crate) fn staged(tick_ns: u64, entries: &Stage<Entry>, now_ns: u64) -> Self {
+        Self::over(tick_ns, entries.table(), now_ns)
+    }
+
+    /// Takes in the entries `stage` grew since the last look: before the wheel arms a timer slot the desk
+    /// handed out since.
+    #[inline]
+    pub(crate) fn adopt(&mut self, stage: &Stage<Entry>) {
+        stage.adopt_into(&mut self.entries);
+    }
+
+    fn over(tick_ns: u64, entries: Slab<Entry>, now_ns: u64) -> Self {
         let tick_ns = tick_ns.max(1);
         let now_tick = now_ns.checked_div(tick_ns).unwrap_or(0);
         Self {
             tick_ns,
             now_tick,
             next_tick_ns: now_tick.saturating_add(1).saturating_mul(tick_ns),
-            entries: vec![Entry::IDLE; capacity].into_boxed_slice(),
+            entries,
             heads: vec![NONE; SLOTS_PER_LEVEL.saturating_mul(LEVELS)].into_boxed_slice(),
             occupied: [0; LEVELS],
             armed: 0,
@@ -105,7 +133,7 @@ impl Wheel {
 
     /// The timers it has room for.
     pub fn capacity(&self) -> usize {
-        self.entries.len()
+        self.entries.capacity()
     }
 
     /// Arms timer `id` to report `word` at `deadline_ns` (no earlier than the next tick). Refused for an id

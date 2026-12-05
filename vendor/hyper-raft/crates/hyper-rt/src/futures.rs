@@ -327,8 +327,9 @@ impl Future for Sleep {
             return Poll::Pending;
         }
         let taken = registry::with_current(|ctx| match ctx.arm_timer(deadline, word.word()) {
-            Some(id) => Ok(Some(id)),
-            None => ctx.wait_for_timer(word).map(|()| None),
+            Ok(Some(id)) => Ok(Some(id)),
+            Ok(None) => ctx.wait_for_timer(word).map(|()| None),
+            Err(refusal) => Err(refusal),
         });
         match taken {
             Some(Ok(id)) => {

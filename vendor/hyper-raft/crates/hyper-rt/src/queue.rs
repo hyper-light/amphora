@@ -21,79 +21,22 @@
 
 use std::cell::Cell;
 
-/// A first-in-first-out ring of slot numbers, one entry per slot at most: [`crate::cells::CellRing`]'s
-/// shape with the numbers held bare, since a slot is read only between the head and the length, so no entry
-/// needs a mark of its own.
-struct SlotRing {
-    slots: Box<[Cell<u32>]>,
-    /// The index of the oldest number.
-    head: Cell<usize>,
-    /// Numbers held.
-    len: Cell<usize>,
-}
+use crate::cells::{CellRing, Slab};
+use crate::error::RtError;
+
+/// A first-in-first-out ring of slot numbers, one entry per slot at most.
+type SlotRing = CellRing<u32>;
 
 impl SlotRing {
-    /// A ring that holds at most `capacity` numbers.
-    fn new(capacity: usize) -> Self {
-        Self {
-            slots: (0..capacity).map(|_| Cell::new(0)).collect(),
-            head: Cell::new(0),
-            len: Cell::new(0),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.len.get()
-    }
-
     fn is_empty(&self) -> bool {
-        self.len.get() == 0
-    }
-
-    /// Appends `slot`, or hands it back when the ring is full.
-    #[inline]
-    fn push(&self, slot: u32) -> Result<(), u32> {
-        let len = self.len.get();
-        let capacity = self.slots.len();
-        if len >= capacity {
-            return Err(slot);
-        }
-        // `head` and `len` are each below the capacity, so their sum is below twice it: one subtraction wraps it.
-        let end = self.head.get().wrapping_add(len);
-        let at = if end >= capacity {
-            end.wrapping_sub(capacity)
-        } else {
-            end
-        };
-        let Some(cell) = self.slots.get(at) else {
-            return Err(slot);
-        };
-        cell.set(slot);
-        self.len.set(len.wrapping_add(1));
-        Ok(())
-    }
-
-    /// Takes the oldest number.
-    #[inline]
-    fn pop(&self) -> Option<u32> {
-        let len = self.len.get();
-        if len == 0 {
-            return None;
-        }
-        let head = self.head.get();
-        let slot = self.slots.get(head)?.get();
-        // `head` is below the capacity, so the next index is at most the capacity: it wraps by a comparison.
-        let next = head.wrapping_add(1);
-        self.head
-            .set(if next >= self.slots.len() { 0 } else { next });
-        self.len.set(len.wrapping_sub(1));
-        Some(slot)
+        self.len() == 0
     }
 }
 
 /// The queue.
 pub struct LocalQueue {
-    pending: Box<[Cell<bool>]>,
+    /// One flag per slot handed out, grown with the slots ([`LocalQueue::reserve`]).
+    pending: Slab<Cell<bool>>,
     /// The two lists, each holding one entry per slot: `lists[ready]` the ready FIFO, the other the slots
     /// that woke themselves since the loop last released them. A release onto an empty ready FIFO swaps the
     /// lists' roles rather than moving each entry, the case of a round of yields whose batch drained the FIFO
@@ -109,7 +52,7 @@ pub struct LocalQueue {
 impl std::fmt::Debug for LocalQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalQueue")
-            .field("capacity", &self.pending.len())
+            .field("capacity", &self.pending.capacity())
             .field("ready", &self.ready_list().len())
             .field("yielded", &self.yielded_list().len())
             .finish()
@@ -117,15 +60,29 @@ impl std::fmt::Debug for LocalQueue {
 }
 
 impl LocalQueue {
-    /// A queue for an arena of `capacity` slots.
-    pub fn new(capacity: usize) -> Self {
+    /// A queue for an arena of at most `capacity` slots, with room for none yet: [`LocalQueue::reserve`]
+    /// grows it a base page of `page_bytes` at a time as the arena hands its slots out.
+    pub fn new(capacity: usize, page_bytes: usize) -> Self {
         Self {
-            pending: (0..capacity).map(|_| Cell::new(false)).collect(),
-            lists: [SlotRing::new(capacity), SlotRing::new(capacity)],
+            pending: Slab::new(capacity, page_bytes),
+            lists: [
+                SlotRing::new(capacity, page_bytes),
+                SlotRing::new(capacity, page_bytes),
+            ],
             ready: Cell::new(0),
             listed: Cell::new(0),
             overflow: Cell::new(0),
         }
+    }
+
+    /// Room for slot `slot` and every slot below it: its pending flag, and an entry in each list. `Mem` when
+    /// the allocator refuses; the queue is unchanged for the slots it had room for.
+    pub fn reserve(&self, slot: usize) -> Result<(), RtError> {
+        self.pending.grow(slot, || Cell::new(false))?;
+        let room = slot.saturating_add(1);
+        let [first, second] = &self.lists;
+        first.reserve(room)?;
+        second.reserve(room)
     }
 
     /// The ready FIFO.
@@ -270,7 +227,8 @@ mod tests {
 
     #[test]
     fn duplicates_collapse_and_drain_returns_in_order() {
-        let q = LocalQueue::new(4);
+        let q = LocalQueue::new(4, 4096);
+        q.reserve(4 - 1).unwrap();
         q.push(2);
         q.push(0);
         q.push(2);
@@ -284,7 +242,8 @@ mod tests {
 
     #[test]
     fn a_slot_beyond_the_arena_is_counted_not_listed() {
-        let q = LocalQueue::new(2);
+        let q = LocalQueue::new(2, 4096);
+        q.reserve(2 - 1).unwrap();
         q.push(9);
         assert_eq!(q.overflow(), 1);
         assert!(q.is_empty());
@@ -292,7 +251,8 @@ mod tests {
 
     #[test]
     fn a_wake_during_a_drain_lands_in_the_next_batch() {
-        let q = LocalQueue::new(3);
+        let q = LocalQueue::new(3, 4096);
+        q.reserve(3 - 1).unwrap();
         q.push(1);
         let n = q.batch(usize::MAX);
         assert_eq!(n, 1);
@@ -305,7 +265,8 @@ mod tests {
     /// waits does not list it twice. Do: yield 1, wake 2 and 1, release, wake 3. Expect: 2, 1, 3.
     #[test]
     fn a_yielded_slot_goes_behind_what_was_ready_at_its_release() {
-        let q = LocalQueue::new(4);
+        let q = LocalQueue::new(4, 4096);
+        q.reserve(4 - 1).unwrap();
         q.defer(1);
         assert!(!q.is_empty(), "a yielded slot is work");
         assert_eq!(q.pop(), None, "but not before its release");
@@ -324,7 +285,8 @@ mod tests {
     /// the first two, then the other three in order, then the new one.
     #[test]
     fn a_drain_takes_at_most_its_batch_and_the_rest_keep_their_places() {
-        let q = LocalQueue::new(8);
+        let q = LocalQueue::new(8, 4096);
+        q.reserve(8 - 1).unwrap();
         for slot in 0..5 {
             q.push(slot);
         }

@@ -5,13 +5,15 @@
 //! ([`crate::shard_loop::Shard`]) and lent `&mut` down the step; no task holds a reference to it. What a
 //! polled task may ask of its shard, it asks here, through [`ShardContext`]: spawn, cancel, detach, join,
 //! arm and disarm a timer, register readiness interest, wake a task. Each request is an **intent** written
-//! into a structure sized at the shard's build, which the loop applies between polls and before it parks.
-//! Nothing nests and nothing is borrowed: every field is a `Cell` (or a [`CellRing`] / [`CellStack`] of
-//! them), values moved in and out, and the only refusals are a full or an empty structure.
+//! into a structure bounded at the shard's build and grown a base page at a time as its slots are first
+//! handed out ([`crate::cells`]), which the loop applies between polls and before it parks. Nothing nests
+//! and nothing is borrowed: every field is a `Cell` (or a [`CellRing`] / [`SlotTable`] of them), values
+//! moved in and out, and the only refusals are a full or an empty structure, or a growth the allocator
+//! refused where the task asked.
 //!
 //! Two requests must be answered at once, so they are not intents: a spawn returns its [`TaskId`], and a
-//! sleep its [`TimerId`], before the loop runs again. Each identifier is popped from a free stack the loop
-//! refills (slates kept the free lists inside its `RefCell`-borrowed slab).
+//! sleep its [`TimerId`], before the loop runs again. Each identifier is taken from its table's given-back
+//! slots, or is the next fresh one (slates kept the free lists inside its `RefCell`-borrowed slab).
 //!
 //! A task reaches the desk through the thread's current-shard pointer, valid for the span of a step
 //! ([`crate::registry::with_current`]).
@@ -19,12 +21,12 @@
 use std::cell::Cell;
 use std::task::Poll;
 
-use crate::cells::{CellRing, CellStack};
+use crate::cells::{CellRing, SlotTable, Stage};
 use crate::error::RtError;
 use crate::mem::Encoded;
 use crate::queue::LocalQueue;
 use crate::registry::{self, Entry, SlotHolder};
-use crate::task::{BoxedFuture, Outcome, TaskFuture};
+use crate::task::{BoxedFuture, Outcome, TaskFuture, TaskSlot};
 
 /// A shard's process-wide id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -138,6 +140,40 @@ pub(crate) struct TimerCell {
     pub(crate) dirty: Cell<bool>,
 }
 
+impl TimerCell {
+    /// A slot no sleep ever held.
+    fn free() -> Self {
+        Self {
+            generation: Cell::new(0),
+            phase: Cell::new(TimerPhase::Free),
+            deadline_ns: Cell::new(0),
+            word: Cell::new(0),
+            dirty: Cell::new(false),
+        }
+    }
+}
+
+impl TaskCell {
+    /// A slot no task ever held, its first task's generation `generation`.
+    fn free(generation: u32) -> Self {
+        Self {
+            generation: Cell::new(generation),
+            phase: Cell::new(Phase::Free),
+            outcome: Cell::new(None),
+            joiner: Cell::new(None),
+            asks: Cell::new(0),
+            dirty: Cell::new(false),
+            incoming: Cell::new(None),
+            poller: Cell::new(None),
+            waits_for_timer: Cell::new(false),
+            service: Cell::new(false),
+            cancelled: Cell::new(false),
+            cancel_children: Cell::new(false),
+            parented: Cell::new(false),
+        }
+    }
+}
+
 /// A readiness registration a task asked for, or the withdrawal of one whose wait dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Interest {
@@ -239,6 +275,25 @@ struct WaitCell {
     next: Cell<u32>,
     /// A group's last member listed (`NO_WAIT`: none).
     last: Cell<u32>,
+}
+
+impl WaitCell {
+    /// A slot no wait ever held.
+    fn free() -> Self {
+        Self {
+            generation: Cell::new(0),
+            phase: Cell::new(WaitPhase::Free),
+            refusal: Cell::new(None),
+            raw: Cell::new(None),
+            writable: Cell::new(false),
+            word: Cell::new(None),
+            group: Cell::new(None),
+            key: Cell::new(0),
+            listed: Cell::new(false),
+            next: Cell::new(NO_WAIT),
+            last: Cell::new(NO_WAIT),
+        }
+    }
 }
 
 /// The values a shard keeps for its life, filled before its first step and immutable afterwards (slates'
@@ -373,11 +428,9 @@ pub struct ShardContext {
     /// The loop's counters, which it counts here in place (`crate::shard_loop::LiveCounters`).
     pub(crate) live: crate::shard_loop::LiveCounters,
     // What a task asks the loop: the intents and their tables.
-    pub(crate) tasks: Box<[TaskCell]>,
-    pub(crate) free_tasks: CellStack<u32>,
+    pub(crate) tasks: SlotTable<TaskCell>,
     pub(crate) dirty_tasks: CellRing<u32>,
-    pub(crate) timers: Box<[TimerCell]>,
-    pub(crate) free_timers: CellStack<u32>,
+    pub(crate) timers: SlotTable<TimerCell>,
     pub(crate) dirty_timers: CellRing<u32>,
     pub(crate) timer_waiters: CellRing<u32>,
     /// Registrations and withdrawals for the loop, drained after every poll. Twice the wait slots: one
@@ -386,8 +439,15 @@ pub struct ShardContext {
     /// never refused and a withdrawal never lost (mantle's final review, finding 2).
     pub(crate) interests: CellRing<Interest>,
     /// The readiness waits, one slot each, bounded by `interests_per_shard`.
-    waits: Box<[WaitCell]>,
-    free_waits: CellStack<u32>,
+    waits: SlotTable<WaitCell>,
+    /// The loop's task slots, a chunk grown here as the desk hands out its first slot and moved into the
+    /// loop's table at the loop's next look: a growth the allocator refuses is the spawn's refusal, and the
+    /// loop never asks the allocator for a slot.
+    pub(crate) core_tasks: Stage<TaskSlot>,
+    /// The wheel's entries, grown with the timer slots as `core_tasks` is with the task slots.
+    pub(crate) wheel_entries: Stage<crate::timer::Entry>,
+    /// What a task slot's desk side starts from: the registry slot's next generation at the build.
+    generation_base: u32,
     // What admission, the root, the clock's overrun, spawns and the simulation touch.
     /// When the server last served a client's work here, opening the idle window (`note_activity`).
     pub(crate) activity_ns: Cell<Option<u64>>,
@@ -433,6 +493,8 @@ pub(crate) struct DeskShape {
     pub(crate) interests: usize,
     pub(crate) generation_base: u32,
     pub(crate) timer_tick_ns: u64,
+    /// The base page, in bytes: the step every table grows by.
+    pub(crate) page_bytes: usize,
 }
 
 impl ShardContext {
@@ -443,67 +505,21 @@ impl ShardContext {
         is_sim: bool,
         clock: crate::driver::Clock,
     ) -> Self {
-        let slot_ids = |count: usize| {
-            (0..count)
-                .rev()
-                .filter_map(|slot| u32::try_from(slot).ok())
-                .collect::<Vec<u32>>()
-        };
-        let task_ids = slot_ids(shape.tasks);
-        let timer_ids = slot_ids(shape.timers);
-        let wait_ids = slot_ids(shape.interests);
+        let page_bytes = shape.page_bytes;
         Self {
             id,
-            local: LocalQueue::new(shape.tasks),
+            local: LocalQueue::new(shape.tasks, page_bytes),
             frames: crate::frames::Frames::new(shape.tasks),
-            tasks: (0..shape.tasks)
-                .map(|_| TaskCell {
-                    generation: Cell::new(shape.generation_base),
-                    phase: Cell::new(Phase::Free),
-                    outcome: Cell::new(None),
-                    joiner: Cell::new(None),
-                    asks: Cell::new(0),
-                    dirty: Cell::new(false),
-                    incoming: Cell::new(None),
-                    poller: Cell::new(None),
-                    waits_for_timer: Cell::new(false),
-                    service: Cell::new(false),
-                    cancelled: Cell::new(false),
-                    cancel_children: Cell::new(false),
-                    parented: Cell::new(false),
-                })
-                .collect(),
-            free_tasks: CellStack::full_of(task_ids.into_iter()),
-            dirty_tasks: CellRing::new(shape.tasks),
-            timers: (0..shape.timers)
-                .map(|_| TimerCell {
-                    generation: Cell::new(0),
-                    phase: Cell::new(TimerPhase::Free),
-                    deadline_ns: Cell::new(0),
-                    word: Cell::new(0),
-                    dirty: Cell::new(false),
-                })
-                .collect(),
-            free_timers: CellStack::full_of(timer_ids.into_iter()),
-            dirty_timers: CellRing::new(shape.timers),
-            timer_waiters: CellRing::new(shape.tasks),
-            interests: CellRing::new(shape.interests.saturating_mul(2)),
-            waits: (0..shape.interests)
-                .map(|_| WaitCell {
-                    generation: Cell::new(0),
-                    phase: Cell::new(WaitPhase::Free),
-                    refusal: Cell::new(None),
-                    raw: Cell::new(None),
-                    writable: Cell::new(false),
-                    word: Cell::new(None),
-                    group: Cell::new(None),
-                    key: Cell::new(0),
-                    listed: Cell::new(false),
-                    next: Cell::new(NO_WAIT),
-                    last: Cell::new(NO_WAIT),
-                })
-                .collect(),
-            free_waits: CellStack::full_of(wait_ids.into_iter()),
+            tasks: SlotTable::new(shape.tasks, page_bytes),
+            dirty_tasks: CellRing::new(shape.tasks, page_bytes),
+            timers: SlotTable::new(shape.timers, page_bytes),
+            dirty_timers: CellRing::new(shape.timers, page_bytes),
+            timer_waiters: CellRing::new(shape.tasks, page_bytes),
+            interests: CellRing::new(shape.interests.saturating_mul(2), page_bytes),
+            waits: SlotTable::new(shape.interests, page_bytes),
+            core_tasks: Stage::new(shape.tasks, page_bytes, TaskSlot::empty),
+            wheel_entries: Stage::new(shape.timers, page_bytes, crate::timer::Entry::idle),
+            generation_base: shape.generation_base,
             asked: Cell::new(false),
             current: Cell::new(NO_TASK),
             accepting: Cell::new(true),
@@ -777,11 +793,24 @@ impl ShardContext {
         {
             return Err(RtError::ShardGone { shard: self.id });
         }
-        let capacity = self.tasks.len();
-        let Some(slot) = self.free_tasks.pop() else {
-            self.refused_spawns
-                .set(self.refused_spawns.get().saturating_add(1));
-            return Err(RtError::TooManyTasks { capacity });
+        let capacity = self.tasks.capacity();
+        let generation_base = self.generation_base;
+        let taken = self.tasks.take(
+            || TaskCell::free(generation_base),
+            |slot| self.grow_for_task(slot),
+        );
+        let slot = match taken {
+            Ok(Some(slot)) => slot,
+            Ok(None) => {
+                self.refused_spawns
+                    .set(self.refused_spawns.get().saturating_add(1));
+                return Err(RtError::TooManyTasks { capacity });
+            }
+            Err(refusal) => {
+                self.refused_spawns
+                    .set(self.refused_spawns.get().saturating_add(1));
+                return Err(refusal);
+            }
         };
         let Some(cell) = self.task(slot) else {
             return Err(RtError::TooManyTasks { capacity });
@@ -831,7 +860,7 @@ impl ShardContext {
         self.generation_high
             .set(self.generation_high.get().max(next));
         if next < Encoded::TASK_GENERATION_LIMIT {
-            let _ = self.free_tasks.push(slot);
+            let _ = self.tasks.give_back(slot);
         }
     }
 
@@ -888,22 +917,30 @@ impl ShardContext {
         }
     }
 
-    /// Takes a timer slot for `word` at `deadline_ns`; the loop arms it before the shard next waits. `None`
-    /// when every timer is taken (the sleep then waits for one to free, [`Self::wait_for_timer`]).
-    pub fn arm_timer(&self, deadline_ns: u64, word: u64) -> Option<TimerId> {
+    /// Takes a timer slot for `word` at `deadline_ns`; the loop arms it before the shard next waits.
+    /// `Ok(None)` when every timer is taken (the sleep then waits for one to free,
+    /// [`Self::wait_for_timer`]); `Err` when the table could not grow to a fresh slot.
+    pub fn arm_timer(&self, deadline_ns: u64, word: u64) -> Result<Option<TimerId>, RtError> {
         if self.driver_lost() {
-            return None;
+            return Ok(None);
         }
-        let slot = self.free_timers.pop()?;
-        let cell = self.timer(slot)?;
+        let Some(slot) = self
+            .timers
+            .take(TimerCell::free, |slot| self.grow_for_timer(slot))?
+        else {
+            return Ok(None);
+        };
+        let Some(cell) = self.timer(slot) else {
+            return Ok(None);
+        };
         cell.phase.set(TimerPhase::Claimed);
         cell.deadline_ns.set(deadline_ns);
         cell.word.set(word);
         self.timer_dirty(slot, cell);
-        Some(TimerId {
+        Ok(Some(TimerId {
             slot,
             generation: cell.generation.get(),
-        })
+        }))
     }
 
     /// Lets a timer go: it is free again at once (a sleep later in the same poll may take it), and the loop
@@ -927,7 +964,7 @@ impl ShardContext {
     pub(crate) fn release_timer(&self, slot: u32, cell: &TimerCell) {
         cell.generation.set(cell.generation.get().wrapping_add(1));
         cell.phase.set(TimerPhase::Free);
-        let _ = self.free_timers.push(slot);
+        let _ = self.timers.give_back(slot);
         while let Some(waiter) = self.timer_waiters.pop() {
             let Some(task) = self.task(waiter) else {
                 continue;
@@ -992,13 +1029,16 @@ impl ShardContext {
             return Err(RtError::DriverLost);
         }
         let owner = self.incarnation.ok_or(RtError::NotOnShardThread)?;
-        let slot = self.free_waits.pop().ok_or(RtError::Capacity {
-            what: "readiness waits",
-            bound: self.waits.len(),
-        })?;
+        let slot = self
+            .waits
+            .take(WaitCell::free, |slot| self.grow_for_wait(slot))?
+            .ok_or(RtError::Capacity {
+                what: "readiness waits",
+                bound: self.waits.capacity(),
+            })?;
         let cell = self.wait_cell(slot).ok_or(RtError::Capacity {
             what: "readiness waits",
-            bound: self.waits.len(),
+            bound: self.waits.capacity(),
         })?;
         cell.phase.set(WaitPhase::Armed);
         cell.raw.set(raw);
@@ -1012,7 +1052,7 @@ impl ShardContext {
     }
 
     fn wait_cell(&self, slot: u32) -> Option<&WaitCell> {
-        self.waits.get(usize::try_from(slot).ok()?)
+        self.waits.get(slot)
     }
 
     /// The cell `ticket` names, while that wait holds it: a ticket of another desk names nothing here.
@@ -1097,8 +1137,8 @@ impl ShardContext {
             cell.listed.set(false);
             cell.next.set(NO_WAIT);
             cell.last.set(NO_WAIT);
-            // The slot came off this stack, which holds every slot: room for it.
-            let _ = self.free_waits.push(ticket.slot);
+            // The table handed the slot out, and its given-back stack has room for every slot it handed out.
+            let _ = self.waits.give_back(ticket.slot);
         }
     }
 
@@ -1184,7 +1224,7 @@ impl ShardContext {
             WaitPhase::Armed => return None,
             WaitPhase::Refused => Err(cell.refusal.take().unwrap_or(RtError::Capacity {
                 what: "readiness registrations",
-                bound: self.waits.len(),
+                bound: self.waits.capacity(),
             })),
             WaitPhase::Fired | WaitPhase::Free | WaitPhase::Abandoned => Ok(()),
             // A group's slot is no lone wait's: it reads as fired, and only its group frees it.
@@ -1358,7 +1398,7 @@ impl ShardContext {
             return Ok(None);
         };
         // Bounded: each turn takes one member off the list, which holds at most the table's slots.
-        for _ in 0..self.waits.len() {
+        for _ in 0..self.waits.capacity() {
             let Some((slot, cell)) = self.unlist_first(head) else {
                 return Ok(None);
             };
@@ -1371,7 +1411,7 @@ impl ShardContext {
                 WaitPhase::Fired => Ok(()),
                 WaitPhase::Refused => Err(cell.refusal.take().unwrap_or(RtError::Capacity {
                     what: "readiness registrations",
-                    bound: self.waits.len(),
+                    bound: self.waits.capacity(),
                 })),
                 // Abandoned while listed: its owner is gone.
                 _ => {
@@ -1415,7 +1455,7 @@ impl ShardContext {
         };
         // Bounded: each turn lets one listed member go, of at most the table's slots. Each is fired,
         // refused or abandoned: none is in the loop's table any more.
-        for _ in 0..self.waits.len() {
+        for _ in 0..self.waits.capacity() {
             let Some((slot, cell)) = self.unlist_first(head) else {
                 break;
             };
@@ -1444,7 +1484,7 @@ impl ShardContext {
 
     /// Wait slots held now (a test's view of the table's bound).
     pub fn waits_held(&self) -> usize {
-        self.waits.len().saturating_sub(self.free_waits.len())
+        self.waits.held()
     }
 
     /// Registers `task` as a poller: the loop wakes it whenever `ready` says so (slates' client rings).
@@ -1473,12 +1513,51 @@ impl ShardContext {
 
     // ------------------------------------------------------------------ helpers
 
+    /// Grows the first chunk of every table and what each needs, as the first slots handed out would: a
+    /// shard's first page of tasks, timers and waits then costs no allocation where it is taken. `Mem` when
+    /// the allocator refuses.
+    pub(crate) fn grow_first(&self) -> Result<(), RtError> {
+        let generation_base = self.generation_base;
+        self.tasks.grow_next(
+            || TaskCell::free(generation_base),
+            |slot| self.grow_for_task(slot),
+        )?;
+        self.timers
+            .grow_next(TimerCell::free, |slot| self.grow_for_timer(slot))?;
+        self.waits
+            .grow_next(WaitCell::free, |slot| self.grow_for_wait(slot))
+    }
+
+    /// Grows what a fresh task slot `slot` needs before it is handed out: its run-queue entries, its room on
+    /// the dirty and timer-waiter rings (a slot is listed on each at most once), and the loop's slot.
+    fn grow_for_task(&self, slot: usize) -> Result<(), RtError> {
+        let room = slot.saturating_add(1);
+        self.local.reserve(slot)?;
+        self.dirty_tasks.reserve(room)?;
+        self.timer_waiters.reserve(room)?;
+        self.core_tasks.grow(slot)
+    }
+
+    /// Grows what a fresh timer slot `slot` needs before it is handed out: its room on the dirty ring and
+    /// its wheel entry.
+    fn grow_for_timer(&self, slot: usize) -> Result<(), RtError> {
+        self.dirty_timers.reserve(slot.saturating_add(1))?;
+        self.wheel_entries.grow(slot)
+    }
+
+    /// Grows what a fresh wait slot `slot` needs before it is handed out: room for its two intents on the
+    /// interest ring.
+    fn grow_for_wait(&self, slot: usize) -> Result<(), RtError> {
+        self.interests
+            .reserve(slot.saturating_add(1).saturating_mul(2))
+    }
+
     pub(crate) fn task(&self, slot: u32) -> Option<&TaskCell> {
-        self.tasks.get(usize::try_from(slot).ok()?)
+        self.tasks.get(slot)
     }
 
     pub(crate) fn timer(&self, slot: u32) -> Option<&TimerCell> {
-        self.timers.get(usize::try_from(slot).ok()?)
+        self.timers.get(slot)
     }
 
     /// The slot of a live or terminal task `id` names, or its refusal.
