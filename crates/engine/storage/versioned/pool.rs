@@ -349,6 +349,31 @@ fn eviction_shard_count(frames: usize, min_shard_bytes: usize, max_shards: usize
     1usize.checked_shl(shift).unwrap_or(1)
 }
 
+/// Derives eviction shard count from `frames` and hardware topology: shards only when the machine
+/// reports a cache size (`l2_bytes` or `l1d_bytes`) or a large-page slab (`> os_page_bytes`) that
+/// establishes a minimum per-shard working set; otherwise keeps one global SIEVE ring so tiny
+/// pools are never fragmented into 1-frame shards (`no-picked-constants`).
+fn eviction_shard_count_for_profile(
+    frames: usize,
+    profile: Option<MachineProfile>,
+    effective_align: usize,
+    max_shards: usize,
+) -> usize {
+    let min_shard_bytes = profile.and_then(|p| {
+        if let Some(cache) = p.l2_bytes.or(p.l1d_bytes) {
+            Some(cache.get().max(effective_align))
+        } else if p.large_page_bytes.is_some() && effective_align > p.os_page_bytes {
+            Some(effective_align)
+        } else {
+            None
+        }
+    });
+    match min_shard_bytes {
+        Some(bytes) => eviction_shard_count(frames, bytes, max_shards),
+        None => 1,
+    }
+}
+
 /// The frames, the slots, and the next page number to hand out.
 pub struct Pool {
     /// Run `k` holds frames `2^k - 1` to `2^(k+1) - 2` (cut at the capacity), made when its first
@@ -1044,26 +1069,33 @@ impl Pool {
         // frame needs whatever the machine, so the pool still works, without its huge-page slabs.
         let profile = MachineProfile::current().ok();
         let slab_align = profile.map_or(PAGE_SIZE, |profile| profile.slab_align_bytes());
-        let effective_align = match &source {
-            Some(src) => {
-                let room_bytes = src.room().unwrap_or(u64::MAX);
-                let room_usize = usize::try_from(room_bytes).unwrap_or(usize::MAX);
-                slab_align.min(room_usize).max(PAGE_SIZE)
-            }
-            None => slab_align,
+        let (effective_align, shard_frames) = match &source {
+            Some(src) => match src.room() {
+                Ok(room_bytes) => {
+                    let room_usize = usize::try_from(room_bytes).unwrap_or(usize::MAX);
+                    let align = slab_align.min(room_usize).max(PAGE_SIZE);
+                    let frame_bytes = state_bytes().saturating_add(page_bytes()).max(1);
+                    let approx_frames =
+                        usize::try_from(room_bytes.checked_div(frame_bytes).unwrap_or(1))
+                            .unwrap_or(usize::MAX)
+                            .clamp(1, frames);
+                    (align, approx_frames)
+                }
+                Err(_) => (slab_align, 1),
+            },
+            None => (slab_align, frames),
         };
         let slab_cap = u32::try_from(frames).unwrap_or(u32::MAX);
         let stripes = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
             .next_power_of_two();
         // A thread evicts from its own shard first ([`Pool::evict_ring`]), so a shard must hold a
-        // working set worth sweeping: at least a core's private cache of frames (its L2, else its
-        // L1d, where the system says them), and never less than a slab segment. A pool under two
-        // such shards keeps one global ring.
-        let min_shard_bytes = profile
-            .and_then(|profile| profile.l2_bytes.or(profile.l1d_bytes))
-            .map_or(effective_align, |cache| cache.get().max(effective_align));
-        let shard_count = eviction_shard_count(frames, min_shard_bytes, stripes);
+        // working set worth sweeping: at least the reported L2 (else L1d) cache size (or a
+        // large-page slab when cache sizes are absent), and never less than `effective_align`.
+        // Pools under two such shards, or on machines reporting neither cache sizes nor large
+        // pages, keep one global ring.
+        let shard_count =
+            eviction_shard_count_for_profile(shard_frames, profile, effective_align, stripes);
         let eviction_shards: Box<[EvictionShard]> = (0..shard_count)
             .map(|_| EvictionShard::new(EvictionPolicy::Sieve))
             .collect();
@@ -4519,6 +4551,88 @@ mod tests {
         assert_eq!(pool.version(1).unwrap(), u64::MAX);
         for p in 2..=9 {
             assert_ne!(pool.version(p).unwrap(), u64::MAX, "page {p}");
+        }
+    }
+
+    /// `AC-NS.2.1` (v2-ring-pool-gate Blockers 4 & 5). Do: size shards for an 8-frame
+    /// `Room::Shared` pool and for synthetic `MachineProfile`s missing `l2_bytes`/`l1d_bytes`
+    /// (with and without `large_page_bytes`). Expect: an 8-frame `Room::Shared` pool keeps one
+    /// global ring and evicts cold page 1 regardless of thread; missing cache info without large
+    /// pages defaults to 1 shard (never fragmenting tiny pools), while large-page slabs and
+    /// cache-reported profiles still shard large pools cleanly.
+    #[test]
+    fn shared_small_pool_and_missing_cache_profile_keep_one_eviction_ring() {
+        use crate::storage::machine_profile::DurabilityKind;
+        use std::num::NonZeroUsize;
+
+        // Missing profile or missing cache sizes with no large-page floor keep one global ring.
+        assert_eq!(eviction_shard_count_for_profile(8, None, PAGE_SIZE, 32), 1);
+        assert_eq!(
+            eviction_shard_count_for_profile(1 << 20, None, PAGE_SIZE, 32),
+            1
+        );
+        let no_cache = MachineProfile {
+            cores: 16,
+            os_page_bytes: 16_384,
+            memory_limit_bytes: 64 << 30,
+            l1d_bytes: None,
+            l2_bytes: None,
+            large_page_bytes: None,
+            durability_kind: DurabilityKind::MacOsFullFsync,
+        };
+        assert_eq!(
+            eviction_shard_count_for_profile(8, Some(no_cache), 16_384, 32),
+            1
+        );
+        assert_eq!(
+            eviction_shard_count_for_profile(1 << 20, Some(no_cache), 16_384, 32),
+            1
+        );
+
+        // Large-page floor (`effective_align > os_page_bytes`) still keeps small pools at 1 and
+        // shards large pools.
+        let with_large = MachineProfile {
+            large_page_bytes: NonZeroUsize::new(2 << 20),
+            ..no_cache
+        };
+        assert_eq!(
+            eviction_shard_count_for_profile(8, Some(with_large), 2 << 20, 32),
+            1
+        );
+        assert_eq!(
+            eviction_shard_count_for_profile(1 << 20, Some(with_large), 2 << 20, 32),
+            32
+        );
+
+        // `Room::Shared` sized for 8 resident frames derives its shard frame budget from
+        // `src.room()` instead of `SLOT_FRAMES`, keeping 1 global SIEVE ring.
+        let probe_src = Arc::new(super::super::memory::Capped::new(1 << 20));
+        let probe = Pool::backed_in(Room::Shared(probe_src.clone()), data_disk(9), 9).unwrap();
+        probe.set_read_ahead(false);
+        let pins: Vec<_> = (1..=8).map(|p| probe.read(p).unwrap()).collect();
+        let exact_8_bytes = probe_src.held();
+        drop(pins);
+        drop(probe);
+
+        let shared_src = Arc::new(super::super::memory::Capped::new(exact_8_bytes));
+        let shared = Pool::backed_in(Room::Shared(shared_src), data_disk(9), 9).unwrap();
+        shared.set_read_ahead(false);
+        assert_eq!(shared.eviction_shards.len(), 1);
+        {
+            let mut held = Vec::with_capacity(8);
+            for p in 2..=8 {
+                held.push(shared.read(p).unwrap());
+            }
+            held.push(shared.read(1).unwrap());
+            assert_eq!(held.len(), 8);
+        }
+        for p in 2..=8 {
+            let _ = shared.read(p).unwrap();
+        }
+        let _ = shared.read(9).unwrap();
+        assert_eq!(shared.version(1).unwrap(), u64::MAX);
+        for p in 2..=9 {
+            assert_ne!(shared.version(p).unwrap(), u64::MAX, "shared page {p}");
         }
     }
 }
