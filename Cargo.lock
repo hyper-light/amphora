@@ -106,10 +106,12 @@ dependencies = [
  "hyper-quic",
  "hyper-raft",
  "hyper-rt",
+ "hyper-rt-transport",
  "hyper-seal",
  "hyper-sim",
  "hyper-timing",
  "hyper-tls",
+ "hyper-transport",
  "memory-stats",
  "postcard",
  "private-fs",
@@ -1576,6 +1578,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyper-rt-transport"
+version = "0.1.0"
+dependencies = [
+ "hyper-datagram",
+ "hyper-rt",
+ "hyper-transport",
+]
+
+[[package]]
 name = "hyper-seal"
 version = "0.1.0"
 dependencies = [
@@ -1608,6 +1619,18 @@ dependencies = [
  "subtle",
  "zeroize",
  "zlib-rs",
+]
+
+[[package]]
+name = "hyper-transport"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "crc-fast",
+ "hyper-quic",
+ "hyper-timing",
+ "thiserror",
 ]
 
 [[package]]

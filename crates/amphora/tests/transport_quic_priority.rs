@@ -1,0 +1,892 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
+//! S14.5.1 to S14.5.4 (docs/design/DISTRIBUTED.md, item 14.5): Amphora's priority classes over
+//! hyper-transport, two real endpoints on hyper-sim's network in virtual time, driven by
+//! hyper-transport's own test network (its `tests/common`), and the TCP fallback over loopback.
+
+/// Two endpoints joined by hyper-sim's network on its world, in virtual time: the shape of
+/// hyper-transport's own test network (its `tests/common`, `Net`), for Amphora's endpoints. Node 0
+/// is `a`, node 1 is `b`; a datagram moves in the order sent, and time moves only to the next timer
+/// or arrival when nothing is due.
+mod sim {
+    use super::Node;
+    use hyper_transport::tls::{CertificateDer, Credentials, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use hyper_transport::{AdmissionLimits, Limits, PeerId};
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    /// Format: the most a datagram carries on an Ethernet link: its MTU (1,500, IEEE 802.3) less
+    /// IPv4's 20-byte header (RFC 791) and UDP's 8 (RFC 768). One past it is dropped on the wire.
+    pub const LINK_PAYLOAD: usize = 1_472;
+
+    /// The bytes of each body write and read, as hyper-transport's tests take them.
+    pub const PIECE: usize = 64 << 10;
+
+    /// The deployment's authority, issuing one Ed25519 certificate per node (one signature length,
+    /// so a handshake's sizes are the same from run to run).
+    pub struct Pki {
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+        pub root: Vec<u8>,
+    }
+
+    impl Pki {
+        pub fn new() -> Self {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+            let root = params.self_signed(&key).unwrap().der().to_vec();
+            Self {
+                issuer: rcgen::Issuer::new(params, key),
+                root,
+            }
+        }
+
+        /// A certificate for `name` and its PKCS #8 key, both DER.
+        pub fn issue(&self, name: &str) -> (Vec<u8>, Vec<u8>) {
+            let params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+            let certificate = params.signed_by(&key, &self.issuer).unwrap();
+            (certificate.der().to_vec(), key.serialize_der())
+        }
+    }
+
+    pub fn credentials(root: &[u8], certificate: &[u8], key: &[u8]) -> Credentials {
+        Credentials {
+            chain: vec![CertificateDer::from(certificate.to_vec())],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+            roots: vec![CertificateDer::from(root.to_vec())],
+        }
+    }
+
+    /// The name a node's certificate carries.
+    pub fn name(peer: PeerId) -> String {
+        format!("node-{peer}")
+    }
+
+    /// hyper-transport's test bounds (its `tests/common`, `limits`): small enough to reach, large
+    /// enough to work.
+    pub fn limits() -> Limits {
+        Limits {
+            admission: AdmissionLimits {
+                pending: 8,
+                identities: 8,
+                connections: 16,
+                per_identity: 2,
+            },
+            streams_per_connection: 16,
+            stream_credit: hyper_transport::StreamCredit::Fixed,
+            ask_queue: hyper_transport::AskQueue::Table,
+            exchanges: 64,
+            lanes_per_peer: 4,
+            lane_window: 128,
+            lossless_lane_window: 1,
+            max_head: 16 << 10,
+            window_ceiling: 16 << 20,
+            serve_period: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(10),
+            keep_alive: Some(Duration::from_secs(2)),
+            max_responses: 16,
+            receive_chunks: (16 << 20) / hyper_transport::RECEIVE_CHUNK + 1,
+            retry_bytes: None,
+            acknowledgement: hyper_transport::Acknowledgement::Decimated,
+            fec_window: None,
+        }
+    }
+
+    /// What the network schedules on the world: a datagram's arrival.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Arrival {
+        Datagram(hyper_sim::net::Ticket),
+    }
+
+    const A: hyper_sim::NodeId = hyper_sim::NodeId(0);
+    const B: hyper_sim::NodeId = hyper_sim::NodeId(1);
+
+    pub struct Net {
+        pub now: Instant,
+        pub a: Node,
+        pub b: Node,
+        a_address: SocketAddr,
+        pub b_address: SocketAddr,
+        /// Whether datagrams to `b` are lost: every one, from now on.
+        pub b_dead: bool,
+        start: Instant,
+        world: hyper_sim::World<Arrival>,
+        wire: hyper_sim::net::Net<Vec<u8>>,
+        spare: Vec<Vec<u8>>,
+        out: Vec<u8>,
+    }
+
+    impl Net {
+        /// The zero path both ways: a datagram arrives the instant it is sent.
+        pub fn new(now: Instant, a: Node, b: Node) -> Self {
+            Self::with_links(now, a, b, 0)
+        }
+
+        fn with_links(now: Instant, a: Node, b: Node, links: usize) -> Self {
+            let limits = hyper_sim::Limits {
+                events: 1 << 12,
+                nodes: 2,
+                streams: 8,
+                steps: u64::MAX,
+                trace_words: 0,
+            };
+            let mut world = hyper_sim::World::new(
+                hyper_sim::Source::Seed(0),
+                hyper_sim::Discipline::Ordered,
+                limits,
+            )
+            .unwrap();
+            world.node(hyper_sim::Clock::default()).unwrap();
+            world.node(hyper_sim::Clock::default()).unwrap();
+            let wire = hyper_sim::net::Net::new(hyper_sim::net::NetLimits {
+                flows: 2,
+                links,
+                nats: 0,
+                link_messages: if links == 0 { 0 } else { 1 << 12 },
+                messages: 1 << 12,
+                bytes: 1 << 26,
+            });
+            Self {
+                now,
+                a,
+                b,
+                a_address: "127.0.0.1:4433".parse().unwrap(),
+                b_address: "127.0.0.1:4434".parse().unwrap(),
+                b_dead: false,
+                start: now,
+                world,
+                wire,
+                spare: Vec::with_capacity(64),
+                out: Vec::with_capacity(1500),
+            }
+        }
+
+        /// Hands every datagram one side has to the network; whether there was any.
+        fn send_all(&mut self, from_a: bool) -> bool {
+            let mut any = false;
+            loop {
+                let transmit = if from_a {
+                    self.a.poll_transmit(self.now, &mut self.out)
+                } else {
+                    self.b.poll_transmit(self.now, &mut self.out)
+                };
+                let Some(transmit) = transmit else {
+                    return any;
+                };
+                any = true;
+                if transmit.size > LINK_PAYLOAD {
+                    continue;
+                }
+                let mut bytes = self.spare.pop().unwrap_or_default();
+                bytes.clear();
+                bytes.extend_from_slice(&self.out[..transmit.size]);
+                let pair = if from_a { (A, B) } else { (B, A) };
+                self.wire
+                    .send(
+                        &mut self.world,
+                        pair,
+                        bytes,
+                        transmit.size,
+                        Arrival::Datagram,
+                    )
+                    .unwrap();
+            }
+        }
+
+        /// Delivers every datagram due now, in the order sent; whether there was any.
+        fn deliver_due(&mut self) -> bool {
+            let mut any = false;
+            while self
+                .world
+                .earliest()
+                .is_some_and(|due| due <= self.world.now())
+            {
+                let hyper_sim::Step::Event {
+                    node,
+                    event: Arrival::Datagram(ticket),
+                } = self.world.next(&mut hyper_sim::Fifo).unwrap()
+                else {
+                    panic!("only datagrams are scheduled");
+                };
+                let delivery = self
+                    .wire
+                    .deliver(&mut self.world, ticket, Arrival::Datagram)
+                    .unwrap()
+                    .unwrap();
+                if node == B {
+                    if !self.b_dead {
+                        self.b
+                            .handle_datagram(self.now, self.a_address, None, &delivery.payload);
+                    }
+                } else {
+                    self.a
+                        .handle_datagram(self.now, self.b_address, None, &delivery.payload);
+                }
+                self.spare.push(delivery.payload);
+                any = true;
+            }
+            any
+        }
+
+        /// Moves every datagram until neither side has any; whether any moved.
+        fn exchange(&mut self) -> bool {
+            let mut moved = false;
+            for _ in 0..1_000_000 {
+                let sent_a = self.send_all(true);
+                let sent_b = self.send_all(false);
+                let delivered = self.deliver_due();
+                if !(sent_a || sent_b || delivered) {
+                    return moved;
+                }
+                moved = true;
+            }
+            panic!("the network never went quiet");
+        }
+
+        /// Fires the earliest timer of either side, or delivers the earliest datagram in flight,
+        /// moving the clock to it.
+        fn advance(&mut self) -> bool {
+            let in_flight = self
+                .world
+                .earliest()
+                .map(|at| self.start + Duration::from_nanos(at));
+            let b = if self.b_dead {
+                None
+            } else {
+                self.b.poll_timeout()
+            };
+            let Some(next) = [self.a.poll_timeout(), b, in_flight]
+                .into_iter()
+                .flatten()
+                .min()
+            else {
+                return false;
+            };
+            let at = u64::try_from(next.saturating_duration_since(self.start).as_nanos()).unwrap();
+            self.world.advance(at.max(self.world.now())).unwrap();
+            self.now = self.now.max(next);
+            self.a.handle_timeout(self.now);
+            if !self.b_dead {
+                self.b.handle_timeout(self.now);
+            }
+            true
+        }
+
+        /// Runs the network until `done` holds, asked after every exchange so it can poll events
+        /// and act on them. Panics after `turns` turns of the clock: a protocol that never ends.
+        pub fn until(&mut self, turns: usize, mut done: impl FnMut(&mut Self) -> bool) {
+            for _ in 0..turns {
+                self.exchange();
+                if done(self) {
+                    return;
+                }
+                if !self.exchange() && !self.advance() {
+                    assert!(done(self), "nothing is left to happen");
+                    return;
+                }
+            }
+            panic!("the condition never held in {turns} turns");
+        }
+    }
+}
+
+use amphora::transport::network;
+use amphora::transport::quic::{
+    self, Amphora, AuthRefusal, Class, Kind, Member, Members, Path, Role,
+};
+use hyper_tls::HandshakeKind;
+use hyper_transport::tls::Tls;
+use hyper_transport::{
+    Classes, Endpoint, Event, ExchangeId, Fixed, PeerId, Progress, Refusal, Reservation,
+};
+use sim::{LINK_PAYLOAD, Net, Pki, credentials, limits, name};
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+type Node = quic::Node<Fixed>;
+
+/// A bound on the turns of a run: a protocol that never ends fails, not hangs.
+const TURNS: usize = 50_000_000;
+
+/// The size of each body write and read: the harness's piece.
+const PIECE: usize = sim::PIECE;
+
+struct Two {
+    pki: Pki,
+    one: (Vec<u8>, Vec<u8>),
+    two: (Vec<u8>, Vec<u8>),
+}
+
+impl Two {
+    fn new() -> Self {
+        let pki = Pki::new();
+        let one = pki.issue(&name(1));
+        let two = pki.issue(&name(2));
+        Self { pki, one, two }
+    }
+
+    /// The directory each node keeps: node 1 named `one_as`, node 2 a member.
+    fn members(&self, one_as: Role) -> Members {
+        Members::new([
+            Member {
+                certificate: self.one.0.clone(),
+                peer: 1,
+                role: one_as,
+                name: name(1),
+            },
+            Member {
+                certificate: self.two.0.clone(),
+                peer: 2,
+                role: Role::Member,
+                name: name(2),
+            },
+        ])
+        .unwrap()
+    }
+
+    fn tls(&self, which: PeerId) -> Tls {
+        let (certificate, key) = if which == 1 { &self.one } else { &self.two };
+        Tls::mutual(&credentials(&self.pki.root, certificate, key), true).unwrap()
+    }
+
+    /// Node `which`, configured as `claims`, whose directory names node 1 `one_as`.
+    fn node(&self, which: PeerId, claims: Role, one_as: Role, now: Instant, seed: u64) -> Node {
+        let config = quic::config(self.tls(which), claims, limits());
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&which.to_le_bytes());
+        bytes[8..16].copy_from_slice(&seed.to_le_bytes());
+        let mut node = Endpoint::new_seeded(
+            config,
+            Fixed::new(1 << 30, 64),
+            self.members(one_as),
+            now,
+            bytes,
+        )
+        .unwrap();
+        node.set_default_path_ceiling(u16::try_from(LINK_PAYLOAD).unwrap());
+        node
+    }
+
+    fn network(&self, which: PeerId) -> network::Credentials {
+        let (certificate, key) = if which == 1 { &self.one } else { &self.two };
+        network::Credentials {
+            chain: vec![network::CertificateDer::from(certificate.clone())],
+            key: network::PrivateKeyDer::Pkcs8(network::PrivatePkcs8KeyDer::from(key.clone())),
+            roots: vec![network::CertificateDer::from(self.pki.root.clone())],
+        }
+    }
+}
+
+fn start() -> Instant {
+    hyper_sim::Anchor::new().instant(0).unwrap()
+}
+
+/// What one exchange node 1 asked came to.
+#[derive(Debug)]
+struct Asked {
+    exchange: ExchangeId,
+    body: u64,
+    written: u64,
+    done: bool,
+    refused: Option<(Refusal, bool)>,
+}
+
+/// Node 1's side: opens exchanges, writes their bodies as credit allows, and takes the replies.
+#[derive(Default)]
+struct Asker {
+    asked: Vec<Asked>,
+    connected: bool,
+    piece: Vec<u8>,
+    paths: Vec<(PeerId, Path)>,
+}
+
+impl Asker {
+    fn ask(
+        &mut self,
+        node: &mut Node,
+        now: Instant,
+        kind: Kind,
+        body: Option<u64>,
+        period: Duration,
+    ) -> Result<usize, Refusal> {
+        let exchange = node.open(now, 2, kind, &[7], body, Progress::new(period).unwrap())?;
+        self.asked.push(Asked {
+            exchange,
+            body: body.unwrap_or(0),
+            written: 0,
+            done: false,
+            refused: None,
+        });
+        let at = self.asked.len() - 1;
+        self.write(node, at);
+        Ok(at)
+    }
+
+    fn write(&mut self, node: &mut Node, at: usize) {
+        if self.piece.is_empty() {
+            self.piece = vec![0x5a; PIECE];
+        }
+        let asked = &mut self.asked[at];
+        while !asked.done && asked.written < asked.body {
+            let length = usize::try_from((asked.body - asked.written).min(PIECE as u64)).unwrap();
+            match node.write_body(asked.exchange, &self.piece[..length]) {
+                Ok(0) | Err(_) => break,
+                Ok(took) => asked.written += took as u64,
+            }
+        }
+    }
+
+    fn drive(&mut self, node: &mut Node) {
+        while let Some(event) = node.poll_event() {
+            if let Some(path) = quic::path_of(&event) {
+                self.paths.push(path);
+            }
+            match event {
+                Event::Connected { peer: 2, .. } => self.connected = true,
+                Event::Reply { exchange, .. } => {
+                    if let Some(asked) = self.asked.iter_mut().find(|a| a.exchange == exchange) {
+                        asked.done = true;
+                    }
+                    node.end(exchange);
+                }
+                Event::Refused {
+                    exchange,
+                    refusal,
+                    by_peer,
+                } => {
+                    if let Some(asked) = self.asked.iter_mut().find(|a| a.exchange == exchange) {
+                        asked.done = true;
+                        asked.refused = Some((refusal, by_peer));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for at in 0..self.asked.len() {
+            self.write(node, at);
+        }
+    }
+}
+
+struct Serving {
+    exchange: ExchangeId,
+    class: Class,
+    body: u64,
+    read: u64,
+    replied: bool,
+}
+
+/// Node 2's side: reads every request's body and replies `ok` once it is whole.
+#[derive(Default)]
+struct Server {
+    serving: Vec<Serving>,
+    asked: Vec<(PeerId, Kind, Class)>,
+    answered: u64,
+    connected: bool,
+}
+
+impl Server {
+    fn serve(&mut self, node: &mut Node) {
+        while let Some(event) = node.poll_event() {
+            match event {
+                Event::Connected { peer: 1, .. } => self.connected = true,
+                Event::Request {
+                    exchange,
+                    peer,
+                    kind,
+                    class,
+                    body,
+                    ..
+                } => {
+                    self.asked.push((peer, kind, class));
+                    self.serving.push(Serving {
+                        exchange,
+                        class,
+                        body: body.unwrap_or(0),
+                        read: 0,
+                        replied: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+        for serving in &mut self.serving {
+            while serving.read < serving.body {
+                let Ok(mut into) = node.reserve(serving.class, PIECE as u64) else {
+                    break;
+                };
+                let got = node.read_body(serving.exchange, &mut into);
+                node.release(into);
+                match got {
+                    Ok(0) => break,
+                    Ok(got) => serving.read += got as u64,
+                    Err(_) => {
+                        serving.replied = true;
+                        break;
+                    }
+                }
+            }
+            if serving.replied || serving.read < serving.body {
+                continue;
+            }
+            if serving.body > 0 && !node.body_complete(serving.exchange) {
+                let mut empty = Reservation::default();
+                let _ = node.read_body(serving.exchange, &mut empty);
+                if !node.body_complete(serving.exchange) {
+                    continue;
+                }
+            }
+            // A reply without a body is whole once given, and the exchange is the server's until
+            // it ends it (hyper-transport `Endpoint::end`).
+            if node.reply(serving.exchange, b"ok", None).is_ok() {
+                self.answered += 1;
+            }
+            node.end(serving.exchange);
+            serving.replied = true;
+        }
+        self.serving.retain(|s| !s.replied);
+    }
+}
+
+fn connect(net: &mut Net, asker: &mut Asker, server: &mut Server) {
+    let address = net.b_address;
+    net.a.connect(net.now, 2, address).unwrap();
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        asker.connected && server.connected
+    });
+}
+
+/// How one exchange node 1 opened ended: `Ok` for a reply, or the refusal and whether node 2 said
+/// it.
+type Ended = (Kind, Result<(), (Refusal, bool)>);
+
+/// Opens every kind from node 1 to node 2 and runs until each has ended; returns what node 2 was
+/// asked and how each exchange ended at node 1: `Ok` for a reply, the refusal and whether node 2
+/// said it otherwise.
+fn ask_each(net: &mut Net) -> (Vec<(PeerId, Kind, Class)>, Vec<Ended>) {
+    let (mut asker, mut server) = (Asker::default(), Server::default());
+    connect(net, &mut asker, &mut server);
+    let kinds = [
+        Kind::Heartbeat,
+        Kind::Vote,
+        Kind::Append,
+        Kind::Query,
+        Kind::Snapshot,
+        Kind::Repair,
+    ];
+    let mut opened = Vec::new();
+    let mut ended = Vec::new();
+    for kind in kinds {
+        match asker.ask(&mut net.a, net.now, kind, None, Duration::from_secs(2)) {
+            Ok(at) => opened.push((kind, at)),
+            Err(refusal) => ended.push((kind, Err((refusal, false)))),
+        }
+    }
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        opened.iter().all(|(_, at)| asker.asked[*at].done)
+    });
+    for (kind, at) in opened {
+        let asked = &asker.asked[at];
+        ended.push((kind, asked.refused.map_or(Ok(()), Err)));
+    }
+    ended.sort_by_key(|(kind, _)| Amphora::kind_code(*kind));
+    (server.asked, ended)
+}
+
+/// S14.5.4, do: a gateway, configured as one, opens every kind to a member. Expect: it may open
+/// only a query, served at P2; every other kind is refused before a byte is sent, the role
+/// refusal.
+#[test]
+fn s14_5_4_a_gateway_may_ask_queries_alone() {
+    let two = Two::new();
+    let now = start();
+    let mut net = Net::new(
+        now,
+        two.node(1, Role::Gateway, Role::Gateway, now, 0),
+        two.node(2, Role::Member, Role::Gateway, now, 0),
+    );
+    let (asked, ended) = ask_each(&mut net);
+    assert_eq!(asked, vec![(1, Kind::Query, Class::Query)]);
+    let refused = (Refusal::Kind, false);
+    assert_eq!(
+        ended,
+        vec![
+            (Kind::Heartbeat, Err(refused)),
+            (Kind::Vote, Err(refused)),
+            (Kind::Append, Err(refused)),
+            (Kind::Query, Ok(())),
+            (Kind::Snapshot, Err(refused)),
+            (Kind::Repair, Err(refused)),
+        ]
+    );
+    assert_eq!(
+        AuthRefusal::of(refused.0),
+        Some(AuthRefusal::RoleNotAuthorized)
+    );
+}
+
+/// S14.5.4, do: a gateway forges a member's role in its own configuration and sends appends,
+/// votes, heartbeats and bulk. Expect: the member refuses each itself (`by_peer`), from the role
+/// its own directory gives the gateway's certificate, with the role refusal; the query alone is
+/// served, at P2.
+#[test]
+fn s14_5_4_a_forged_member_role_is_refused_by_the_peer() {
+    let two = Two::new();
+    let now = start();
+    let mut net = Net::new(
+        now,
+        two.node(1, Role::Member, Role::Gateway, now, 0),
+        two.node(2, Role::Member, Role::Gateway, now, 0),
+    );
+    let (asked, ended) = ask_each(&mut net);
+    assert_eq!(asked, vec![(1, Kind::Query, Class::Query)]);
+    let refused = (Refusal::Kind, true);
+    assert_eq!(
+        ended,
+        vec![
+            (Kind::Heartbeat, Err(refused)),
+            (Kind::Vote, Err(refused)),
+            (Kind::Append, Err(refused)),
+            (Kind::Query, Ok(())),
+            (Kind::Snapshot, Err(refused)),
+            (Kind::Repair, Err(refused)),
+        ]
+    );
+    assert_eq!(
+        AuthRefusal::of(refused.0),
+        Some(AuthRefusal::RoleNotAuthorized)
+    );
+}
+
+/// S14.5.4, do: a member sends every kind. Expect: each is served, in the class the table gives.
+#[test]
+fn s14_5_4_a_member_is_served_every_kind_in_its_class() {
+    let two = Two::new();
+    let now = start();
+    let mut net = Net::new(
+        now,
+        two.node(1, Role::Member, Role::Member, now, 0),
+        two.node(2, Role::Member, Role::Member, now, 0),
+    );
+    let (mut asked, ended) = ask_each(&mut net);
+    asked.sort_by_key(|(_, kind, _)| Amphora::kind_code(*kind));
+    assert_eq!(
+        asked,
+        vec![
+            (1, Kind::Heartbeat, Class::Control),
+            (1, Kind::Vote, Class::ConsensusOltp),
+            (1, Kind::Append, Class::ConsensusOltp),
+            (1, Kind::Query, Class::Query),
+            (1, Kind::Snapshot, Class::Bulk),
+            (1, Kind::Repair, Class::Bulk),
+        ]
+    );
+    assert!(ended.iter().all(|(_, r)| r.is_ok()), "{ended:?}");
+}
+
+/// Connects node 1 to node 2 and returns the handshake bytes node 1 received, past the warm-up
+/// padding node 2 sent, and the connection's epoch.
+fn handshake(net: &mut Net) -> (u64, u64) {
+    let (mut asker, mut server) = (Asker::default(), Server::default());
+    connect(net, &mut asker, &mut server);
+    let stats = net.a.connection_stats(2).unwrap();
+    let warm = net.b.connection_stats(1).unwrap().path.sent_warm_up_bytes;
+    let epoch = net.a.connection_generation();
+    (stats.udp_rx.bytes - warm, epoch)
+}
+
+/// S14.5.2, do: node 1 connects to node 2, disconnects, and connects again. Expect: both sides
+/// hold early data off (`max_early_data_size` 0, no early data offered), so nothing a resumed
+/// session sends is replayable; each connection runs AES-256-GCM under a hybrid ML-KEM group; and
+/// the second handshake resumes the first's session, its server flight without the certificate
+/// chain, so node 1 receives fewer handshake bytes.
+#[test]
+fn s14_5_2_a_reconnect_resumes_in_one_round_trip_without_early_data() {
+    let two = Two::new();
+    let tls = two.tls(2);
+    assert_eq!(tls.server.as_ref().map(|s| s.max_early_data_size), Some(0));
+    assert!(!tls.client.enable_early_data);
+    let now = start();
+    let mut net = Net::new(
+        now,
+        two.node(1, Role::Member, Role::Member, now, 0),
+        two.node(2, Role::Member, Role::Member, now, 0),
+    );
+    let first = handshake(&mut net);
+    let (suite, group) = net.a.negotiated(2).unwrap();
+    assert_eq!(
+        suite,
+        hyper_quic::rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+    );
+    let group = format!("{group:?}");
+    assert!(group.contains("MLKEM"), "{group}");
+    net.a.disconnect(net.now, 2);
+    let (mut closed_a, mut closed_b) = (false, false);
+    net.until(TURNS, |net| {
+        while let Some(event) = net.a.poll_event() {
+            closed_a |= matches!(event, Event::Closed { peer: 2, .. });
+        }
+        while let Some(event) = net.b.poll_event() {
+            closed_b |= matches!(event, Event::Closed { peer: 1, .. });
+        }
+        closed_a && closed_b
+    });
+    let second = handshake(&mut net);
+    assert!(second.1 > first.1, "a new connection: {first:?} {second:?}");
+    assert!(second.0 < first.0, "first {first:?} second {second:?}");
+}
+
+/// The TCP leg: node 1 dials node 2 over loopback in mutual TLS and asks `request`; node 2 answers
+/// it back, and each side hands its connection's configuration back. Returns the reply and how
+/// each side's handshake went, node 1's then node 2's.
+fn over_tcp(
+    dialer: &network::Dialer,
+    listener: &network::Listener,
+    request: &[u8],
+) -> (Vec<u8>, [Option<HandshakeKind>; 2]) {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    std::thread::scope(|scope| {
+        let served = scope.spawn(|| {
+            let (accepted, _) = socket.accept().unwrap();
+            let mut stream = listener.accept(accepted, until).unwrap();
+            assert_eq!(stream.config.max_early_data_size, 0);
+            let kind = stream.conn.handshake_kind();
+            let mut asked = vec![0u8; request.len()];
+            stream.read_exact(&mut asked).unwrap();
+            stream.write_all(&asked).unwrap();
+            stream.flush().unwrap();
+            listener.finish(stream).unwrap();
+            kind
+        });
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        let mut stream = dialer.connect(socket, &name(2), until).unwrap();
+        assert!(!stream.config.enable_early_data);
+        stream.write_all(request).unwrap();
+        stream.flush().unwrap();
+        let mut reply = vec![0u8; request.len()];
+        stream.read_exact(&mut reply).unwrap();
+        let kind = stream.conn.handshake_kind();
+        dialer.finish(stream).unwrap();
+        (reply, [kind, served.join().unwrap()])
+    })
+}
+
+/// S14.5.2 over the TCP fallback, do: node 1 dials node 2 twice through one dialer and one
+/// listener. Expect: early data off on both sides; the first handshake full, the second resumed
+/// on both sides (one round trip, no certificate chain), and both requests answered.
+#[test]
+fn s14_5_2_the_tcp_fallback_resumes_its_session_without_early_data() {
+    let two = Two::new();
+    let dialer = two.network(1).dialer(b"amphora-test").unwrap();
+    let listener = two.network(2).listener(b"amphora-test").unwrap();
+    let full = Some(HandshakeKind::Full);
+    let resumed = Some(HandshakeKind::Resumed);
+    assert_eq!(
+        over_tcp(&dialer, &listener, b"first"),
+        (b"first".to_vec(), [full, full])
+    );
+    assert_eq!(
+        over_tcp(&dialer, &listener, b"second"),
+        (b"second".to_vec(), [resumed, resumed])
+    );
+}
+
+/// S14.5.3, do: node 1 asks node 2 three votes, each acknowledged by its reply; then every
+/// datagram to node 2 is lost and node 1 asks a fourth. Expect: node 1's transport tells the path
+/// degrading, which moves node 2 to TCP; the three acknowledged votes were each served once; the
+/// fourth is carried over mutual TLS on TCP and answered. And a dial that is blackholed from the
+/// start moves its peer to TCP no later than QUIC's idle timeout of three initial probe timeouts.
+#[test]
+fn s14_5_3_a_udp_blackhole_fails_over_to_tcp_and_loses_no_acknowledged_rpc() {
+    let two = Two::new();
+    let now = start();
+    let mut net = Net::new(
+        now,
+        two.node(1, Role::Member, Role::Member, now, 0),
+        two.node(2, Role::Member, Role::Member, now, 0),
+    );
+    let (mut asker, mut server) = (Asker::default(), Server::default());
+    connect(&mut net, &mut asker, &mut server);
+    for _ in 0..3 {
+        let at = asker
+            .ask(
+                &mut net.a,
+                net.now,
+                Kind::Vote,
+                None,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        net.until(TURNS, |net| {
+            asker.drive(&mut net.a);
+            server.serve(&mut net.b);
+            asker.asked[at].done
+        });
+        assert_eq!(asker.asked[at].refused, None);
+    }
+    assert_eq!(server.answered, 3);
+    net.b_dead = true;
+    asker.paths.clear();
+    let blackholed = net.now;
+    let fourth = asker
+        .ask(
+            &mut net.a,
+            net.now,
+            Kind::Vote,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        asker.paths.contains(&(2, Path::Tcp))
+    });
+    assert!(net.now.duration_since(blackholed) <= quic::IDLE_TIMEOUT);
+    assert!(
+        !asker.asked[fourth].done,
+        "the fourth vote has no QUIC answer"
+    );
+    assert_eq!(server.answered, 3, "each acknowledged vote served once");
+
+    let dialer = two.network(1).dialer(b"amphora-test").unwrap();
+    let listener = two.network(2).listener(b"amphora-test").unwrap();
+    assert_eq!(over_tcp(&dialer, &listener, b"vote 4").0, b"vote 4");
+
+    let now = start();
+    let mut net = Net::new(
+        now,
+        two.node(1, Role::Member, Role::Member, now, 1),
+        two.node(2, Role::Member, Role::Member, now, 1),
+    );
+    net.b_dead = true;
+    let address = net.b_address;
+    net.a.connect(net.now, 2, address).unwrap();
+    let mut paths = Vec::new();
+    net.until(TURNS, |net| {
+        while let Some(event) = net.a.poll_event() {
+            if let Event::Unreachable { refusal, .. } = event {
+                assert_eq!(refusal, None);
+            }
+            paths.extend(quic::path_of(&event));
+        }
+        paths.contains(&(2, Path::Tcp))
+    });
+    assert!(net.now.duration_since(now) <= quic::IDLE_TIMEOUT);
+}

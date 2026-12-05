@@ -107,3 +107,5 @@ hyper-sim = { path = "vendor/hyper-raft/crates/hyper-sim" }
 hyper-liveness = { path = "vendor/hyper-raft/crates/hyper-liveness" }
 hyper-datagram = { path = "vendor/hyper-raft/crates/hyper-datagram" }
 hyper-measure = { path = "vendor/hyper-raft/crates/hyper-measure" }
+hyper-transport = { path = "vendor/hyper-raft/crates/hyper-transport" }
+hyper-rt-transport = { path = "vendor/hyper-raft/crates/hyper-rt-transport" }

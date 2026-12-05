@@ -87,6 +87,11 @@ hyper-block = "0.1.0"
 # turns on serde_json's `preserve_order` for the whole build (hyper-quic's Cargo.toml), so it stays
 # off.
 hyper-quic = { version = "0.1.0", default-features = false }
+# The application layer over hyper-quic between nodes: exchanges in priority classes P0..P3, the class
+# decided by the message kind and the sender's directory role (transport/quic.rs, item 14.5).
+hyper-transport = "0.1.0"
+# Drives a hyper-transport endpoint on a hyper-rt shard, owning its batched UDP sockets and timers.
+hyper-rt-transport = "0.1.0"
 # Liveness judged per node pair from heartbeats over the sealed datagram plane.
 hyper-liveness = "0.1.0"
 hyper-datagram = "0.1.0"

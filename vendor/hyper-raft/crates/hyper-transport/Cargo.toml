@@ -8,7 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-hyper-quic = { path = "../hyper-quic" }
+# hyper-quic's `qlog` turns on serde_json's `preserve_order` for every build this crate is in
+# (hyper-quic's Cargo.toml); the transport never writes qlog, so it takes hyper-quic without it.
+hyper-quic = { path = "../hyper-quic", default-features = false }
 hyper-timing = { path = "../hyper-timing" }
 # The key an endpoint keeps across its restarts is expanded by HKDF into its reset key, an HMAC key
 # (`RestartKey`), the provider hyper-quic's reset tokens are made with.
