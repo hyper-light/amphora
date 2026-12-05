@@ -1980,53 +1980,127 @@ impl Switch {
     ) -> Result<Option<Ts>> {
         let mode = self.sync_mode();
         let durable = mode == SyncMode::Full;
-        let fast_read_snap = {
-            let mut state = self.state.lock();
-            if let ActiveTx::ReadOnlySnap {
-                slot,
-                ssi_seq_before,
-                ..
-            } = state.tx
-            {
-                if with.is_none()
-                    && state.made.is_empty()
-                    && state.dropped.is_empty()
-                    && state.undone.is_empty()
-                    && state.statements.is_empty()
-                    && state.named.is_empty()
-                {
-                    state.tx = ActiveTx::None;
-                    Some((slot, ssi_seq_before))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((slot, ssi_seq_before)) = fast_read_snap {
-            self.db.v.clock.close_snapshot_slot(slot);
-            if !rollback {
-                if let Some(seq_before) = ssi_seq_before {
-                    if self.db.v.clock.out_first_seq() != seq_before {
-                        return Err(LimboError::SerializationFailure);
-                    }
-                }
-                if durable && self.owes.load(Ordering::Acquire) != 0 {
-                    self.clear_owed_through(self.db.durable());
-                }
-            }
-            return Ok(None);
-        }
+        let mut pending_durable_ts: Option<Ts> = None;
+        let mut in_place_done: Option<Result<()>> = None;
         let (made, dropped, mut gone, active_tx) = {
             let mut state = self.state.lock();
-            state.statements.clear();
-            state.named.clear();
-            let made = std::mem::take(&mut state.made);
-            let dropped = std::mem::take(&mut state.dropped);
-            let gone = std::mem::take(&mut state.undone);
-            let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-            (made, dropped, gone, active_tx)
+            let clean_meta = state.made.is_empty()
+                && state.dropped.is_empty()
+                && state.undone.is_empty()
+                && state.statements.is_empty()
+                && state.named.is_empty();
+            if clean_meta && with.is_none() {
+                if let ActiveTx::ReadOnlySnap {
+                    slot,
+                    ssi_seq_before,
+                    ..
+                } = state.tx
+                {
+                    state.tx = ActiveTx::None;
+                    drop(state);
+                    self.db.v.clock.close_snapshot_slot(slot);
+                    if !rollback {
+                        if let Some(seq_before) = ssi_seq_before {
+                            if self.db.v.clock.out_first_seq() != seq_before {
+                                return Err(LimboError::SerializationFailure);
+                            }
+                        }
+                        if durable && self.owes.load(Ordering::Acquire) != 0 {
+                            self.clear_owed_through(self.db.durable());
+                        }
+                    }
+                    return Ok(None);
+                }
+                if !rollback && matches!(state.tx, ActiveTx::Txn(_)) {
+                    let prev_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
+                    if let ActiveTx::Txn(mut s) = prev_tx {
+                        let ran_in_place =
+                            if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut) {
+                                if let Some(txn) = slot_opt.as_mut() {
+                                    if txn.wrote() && txn.can_recycle_in_place() {
+                                        let durability = match mode {
+                                            SyncMode::Full => {
+                                                super::durable::CommitDurability::GroupFlusher
+                                            }
+                                            SyncMode::Deferred => {
+                                                super::durable::CommitDurability::Deferred
+                                            }
+                                            SyncMode::Off => {
+                                                super::durable::CommitDurability::Unflushed
+                                            }
+                                        };
+                                        let res = {
+                                            let mut d = self.d.lock();
+                                            self.db.commit_opt_with_routed_in_place(
+                                                txn,
+                                                &mut d,
+                                                durability,
+                                                None::<fn() -> Result<()>>,
+                                            )
+                                        };
+                                        match res {
+                                            Ok((ts, _)) => {
+                                                self.last_commit_ts.store(ts, Ordering::Release);
+                                                match durability {
+                                                super::durable::CommitDurability::GroupFlusher => {
+                                                    self.owes.fetch_max(ts, Ordering::Release);
+                                                    pending_durable_ts = Some(ts);
+                                                }
+                                                super::durable::CommitDurability::SyncInline => {
+                                                    self.clear_owed_through(ts);
+                                                }
+                                                super::durable::CommitDurability::Unflushed
+                                                | super::durable::CommitDurability::Deferred => {
+                                                    self.owes.fetch_max(ts, Ordering::Release);
+                                                }
+                                            }
+                                                in_place_done = Some(Ok(()));
+                                                true
+                                            }
+                                            Err(e) => {
+                                                *slot_opt = None;
+                                                in_place_done = Some(Err(e));
+                                                true
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                        if ran_in_place {
+                            if state.spare_txn.is_none() {
+                                state.spare_txn =
+                                    Some(if in_place_done.as_ref().is_some_and(Result::is_ok) {
+                                        SpareTxn::Warm(s)
+                                    } else {
+                                        SpareTxn::Empty(s)
+                                    });
+                            }
+                            (Vec::new(), Vec::new(), Vec::new(), ActiveTx::None)
+                        } else {
+                            (Vec::new(), Vec::new(), Vec::new(), ActiveTx::Txn(s))
+                        }
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), prev_tx)
+                    }
+                } else {
+                    let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
+                    (Vec::new(), Vec::new(), Vec::new(), active_tx)
+                }
+            } else {
+                state.statements.clear();
+                state.named.clear();
+                let made = std::mem::take(&mut state.made);
+                let dropped = std::mem::take(&mut state.dropped);
+                let gone = std::mem::take(&mut state.undone);
+                let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
+                (made, dropped, gone, active_tx)
+            }
         };
         let (shared, read_snap_ended) = match active_tx {
             ActiveTx::None => (None, None),
@@ -2041,10 +2115,8 @@ impl Switch {
             ActiveTx::Txn(s) => (Some(s), None),
         };
         let mut returned_scratch: Option<TxnScratch> = None;
-        let mut pending_durable_ts: Option<Ts> = None;
-        let mut in_place_done: Option<Result<()>> = None;
         let mut shared = shared;
-        if !rollback && with.is_none() {
+        if in_place_done.is_none() && !rollback && with.is_none() {
             if let Some(mut s) = shared.take() {
                 let ran_in_place = if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut)
                 {

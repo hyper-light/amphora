@@ -21,13 +21,13 @@
 //! turn that one switched from ([`Redo::switch`]).
 //!
 //! A record (`MAGIC_V2`, `HEAD_V2 = 41` bytes LE, `docs/design/engine.md §16.1`):
-//! `magic` (`u32` = `0x3244_5241` `b"ARD2"`), `flags` (`u8`: `0` raw, `1` LZ4; bits `1..=7`
-//! reserved `0`), `op_count` (`u32`), `raw_len` (`u32`), `body_len` (`u32`), `ts` (`u64`),
-//! `body_hash` (`u64` XXH3 over `payload`), `header_hash` (`u64` XXH3 over bytes `0..33`), then
-//! `payload` (`body_len` bytes). Uncompressed `ops_stream` (`raw_len` bytes) starts at byte `0`
-//! with `op_count` concatenated operations: `tree` (`u64`), `kind` (`u8`: `1` put, `2` remove,
-//! `3` made, `4` dropped, `5` ordered, `6` header), `key_len` (`u32`) + `key`, and for `kind == 1`
-//! only `val_len` (`u32`) + `value`.
+//! `magic` (`u32` = `0x3244_5241` `b"ARD2"`), `flags` (`u8`: bit `0` = `FLAG_LZ4`, bit `1` =
+//! `FLAG_EPOCH_MEMBER`; bits `2..=7` reserved `0`), `op_count` (`u32`), `raw_len` (`u32`),
+//! `body_len` (`u32`), `ts` (`u64`), `body_hash` (`u64` XXH3 over `payload`), `header_hash`
+//! (`u64` XXH3 over bytes `0..33`), then `payload` (`body_len` bytes). Uncompressed `ops_stream`
+//! (`raw_len` bytes) starts at byte `0` with `op_count` concatenated operations: `tree` (`u64`),
+//! `kind` (`u8`: `1` put, `2` remove, `3` made, `4` dropped, `5` ordered, `6` header, `7`
+//! epoch_seal), `key_len` (`u32`) + `key`, and for `kind == 1` only `val_len` (`u32`) + `value`.
 
 use super::disk::{Disk, File};
 use super::page::PAGE_SIZE;
@@ -37,6 +37,7 @@ use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, Weak};
 use crate::Result;
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -54,6 +55,12 @@ const HEADER_HASHED_LEN: usize = 33;
 pub const FLAG_RAW: u8 = 0x00;
 /// `lz4_flex::block`-compressed `ops_stream` payload flag (uncompressed length in `raw_len`).
 pub const FLAG_LZ4: u8 = 0x01;
+/// Parallel epoch-member commit flag (`T-T1.3.1`): written unsorted across thread-local stripes
+/// via zero-copy `pwritev` and committed atomically on recovery iff covered by a valid durable
+/// [`Op::EpochSeal`] fence.
+pub const FLAG_EPOCH_MEMBER: u8 = 0x02;
+/// Bitmask of all defined `MAGIC_V2` header flag bits.
+const VALID_FLAGS_MASK: u8 = FLAG_LZ4 | FLAG_EPOCH_MEMBER;
 /// Minimum encoded `Op` width (`tree: u64` + `kind: u8` + `key_len: u32` = 13 bytes).
 const MIN_OP_BYTES: usize = 13;
 
@@ -343,6 +350,15 @@ pub fn build_header(
 
 /// Encodes one `MAGIC_V2` record with `FLAG_RAW` (`0x00`) payload.
 pub fn encode(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
+    encode_with_flags(ts, ops, FLAG_RAW)
+}
+
+/// Encodes one `MAGIC_V2` parallel epoch-member record (`FLAG_EPOCH_MEMBER`, `T-T1.3.1`).
+pub fn encode_epoch_member(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
+    encode_with_flags(ts, ops, FLAG_EPOCH_MEMBER)
+}
+
+fn encode_with_flags(ts: u64, ops: &[Op], flags: u8) -> Result<Vec<u8>> {
     let op_count = u32::try_from(ops.len()).map_err(|_| LimboError::TooBig)?;
     let mut raw_len = 0usize;
     for op in ops {
@@ -362,7 +378,7 @@ pub fn encode(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
         .get(HEAD_V2..)
         .ok_or_else(|| corrupt("encoded redo payload slice out of range"))?;
     let body_hash = twox_hash::XxHash3_64::oneshot(payload);
-    let header = build_header(FLAG_RAW, op_count, raw_len_u32, raw_len_u32, ts, body_hash);
+    let header = build_header(flags, op_count, raw_len_u32, raw_len_u32, ts, body_hash);
     if let Some(slot) = out.get_mut(..HEAD_V2) {
         slot.copy_from_slice(&header);
     }
@@ -489,9 +505,10 @@ fn parse_authenticated_header(hashed: &[u8]) -> Result<HeaderV2> {
         .u64()
         .ok_or_else(|| corrupt("truncated redo header body_hash"))?;
 
-    if flags & !FLAG_LZ4 != 0 {
+    if flags & !VALID_FLAGS_MASK != 0 {
         return Err(corrupt("redo header has nonzero reserved flags"));
     }
+    let is_lz4 = (flags & FLAG_LZ4) != 0;
     let max_ops = raw_len.checked_div(MIN_OP_BYTES).unwrap_or(0);
     if op_count > max_ops {
         return Err(corrupt("redo header op_count exceeds payload capacity"));
@@ -499,10 +516,10 @@ fn parse_authenticated_header(hashed: &[u8]) -> Result<HeaderV2> {
     if op_count == 0 && (raw_len != 0 || body_len != 0 || flags != FLAG_RAW) {
         return Err(corrupt("empty redo record has nonzero payload or flags"));
     }
-    if flags == FLAG_RAW && raw_len != body_len {
+    if !is_lz4 && raw_len != body_len {
         return Err(corrupt("raw redo record raw_len does not match body_len"));
     }
-    if flags == FLAG_LZ4 && body_len >= raw_len {
+    if is_lz4 && body_len >= raw_len {
         return Err(corrupt(
             "compressed redo record body_len is not smaller than raw_len",
         ));
@@ -633,7 +650,10 @@ fn decode_verified_payload(
     payload: &[u8],
     scratch: &mut Vec<u8>,
 ) -> Result<Record> {
-    let ops = match hdr.flags {
+    if hdr.flags & !VALID_FLAGS_MASK != 0 {
+        return Err(corrupt("redo header has nonzero reserved flags"));
+    }
+    let ops = match hdr.flags & FLAG_LZ4 {
         FLAG_RAW => decode_ops_stream(payload, hdr.op_count)?,
         FLAG_LZ4 => {
             validate_lz4_block_len(payload, hdr.raw_len)?;
@@ -693,6 +713,11 @@ pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
         return Err(corrupt("sealed redo record header checksum mismatch"));
     }
     let hdr = parse_authenticated_header(hashed)?;
+    if (hdr.flags & FLAG_EPOCH_MEMBER) != 0 {
+        return Err(corrupt(
+            "sealed redo record must not carry FLAG_EPOCH_MEMBER",
+        ));
+    }
     let end = HEAD_V2
         .checked_add(hdr.body_len)
         .ok_or_else(|| corrupt("sealed redo record length overflow"))?;
@@ -718,6 +743,13 @@ pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
 /// unrecognized/non-prefix magic at offset `0`, authenticated header structural corruption, or
 /// payload decode errors after both checksums pass.
 pub fn decode_spans(bytes: &[u8]) -> Result<Vec<(Record, usize)>> {
+    Ok(decode_spans_flagged(bytes)?
+        .into_iter()
+        .map(|(record, end, _)| (record, end))
+        .collect())
+}
+
+fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, bool)>> {
     let mut out = Vec::new();
     let mut lz4_scratch = Vec::new();
     let mut offset = 0usize;
@@ -790,7 +822,7 @@ pub fn decode_spans(bytes: &[u8]) -> Result<Vec<(Record, usize)>> {
             break;
         }
         let record = decode_verified_payload(&hdr, payload, &mut lz4_scratch)?;
-        out.push((record, end));
+        out.push((record, end, (hdr.flags & FLAG_EPOCH_MEMBER) != 0));
         offset = end;
     }
 
@@ -894,6 +926,15 @@ impl PreparedFrame {
         })
     }
 
+    /// Marks this frame as a parallel epoch-member commit (`FLAG_EPOCH_MEMBER`, `T-T1.3.1`).
+    #[inline]
+    pub const fn with_epoch_member(mut self) -> Self {
+        if self.op_count > 0 {
+            self.flags |= FLAG_EPOCH_MEMBER;
+        }
+        self
+    }
+
     /// Stamps `ts` and computes the O(1) 33-byte `header_hash` under `Clock::publish`.
     pub fn stamp(&self, ts: u64) -> [u8; HEAD_V2] {
         build_header(
@@ -931,6 +972,9 @@ struct StripeTurn {
     first_ts: u64,
     last_ts: u64,
     sorted: bool,
+    /// True iff every record currently buffered in `bytes` carries `FLAG_EPOCH_MEMBER`, allowing
+    /// zero-sort, zero-copy vectored `pwritev` directly out of stripe buffers (`T-T1.3.1`).
+    all_epoch_member: bool,
 }
 
 impl StripeTurn {
@@ -941,6 +985,7 @@ impl StripeTurn {
             first_ts: 0,
             last_ts: 0,
             sorted: true,
+            all_epoch_member: true,
         }
     }
 
@@ -950,6 +995,7 @@ impl StripeTurn {
         self.first_ts = 0;
         self.last_ts = 0;
         self.sorted = true;
+        self.all_epoch_member = true;
     }
 
     fn clear_keep_cap(&mut self) {
@@ -958,6 +1004,7 @@ impl StripeTurn {
         self.first_ts = 0;
         self.last_ts = 0;
         self.sorted = true;
+        self.all_epoch_member = true;
     }
 
     /// Extracts all records with `ts <= ceiling` into `spare` (reusing its allocated buffers to
@@ -1018,6 +1065,7 @@ impl StripeTurn {
             };
             spare.last_ts = kept_last;
             spare.sorted = true;
+            spare.all_epoch_member = self.all_epoch_member;
             std::mem::swap(self, spare);
             return !spare.index.is_empty();
         }
@@ -1026,15 +1074,20 @@ impl StripeTurn {
         let mut kept_first = u64::MAX;
         let mut kept_last = 0u64;
         let mut kept_sorted = true;
+        let mut kept_all_epoch_member = true;
         for &(rec_ts, off, len) in &self.index {
             let start = usize::try_from(off).unwrap_or(usize::MAX);
             let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
             let Some(slice) = self.bytes.get(start..end) else {
                 continue;
             };
+            let rec_epoch_member = slice.get(4).is_some_and(|&f| (f & FLAG_EPOCH_MEMBER) != 0);
             if rec_ts <= ceiling {
                 let dst_off = u32::try_from(spare.bytes.len()).unwrap_or(u32::MAX);
                 spare.bytes.extend_from_slice(slice);
+                if !rec_epoch_member {
+                    spare.all_epoch_member = false;
+                }
                 if spare.index.is_empty() {
                     spare.first_ts = rec_ts;
                     spare.last_ts = rec_ts;
@@ -1050,6 +1103,9 @@ impl StripeTurn {
             } else {
                 let dst_off = u32::try_from(kept_bytes.len()).unwrap_or(u32::MAX);
                 kept_bytes.extend_from_slice(slice);
+                if !rec_epoch_member {
+                    kept_all_epoch_member = false;
+                }
                 if kept_index.is_empty() {
                     kept_first = rec_ts;
                     kept_last = rec_ts;
@@ -1071,6 +1127,7 @@ impl StripeTurn {
         self.first_ts = if self.index.is_empty() { 0 } else { kept_first };
         self.last_ts = kept_last;
         self.sorted = kept_sorted;
+        self.all_epoch_member = kept_all_epoch_member;
         !spare.index.is_empty()
     }
 
@@ -2215,6 +2272,7 @@ struct SyncTask {
     disk: Arc<dyn Disk>,
     lane: usize,
     ts: u64,
+    strict_cap: bool,
     batch: Arc<SyncBatch>,
 }
 
@@ -2279,9 +2337,13 @@ impl SyncPool {
                         };
                         let mut guard = TaskPanicGuard { task: Some(task) };
                         let res = match guard.task.as_ref().and_then(|t| {
-                            t.redo.upgrade().map(|r| (r, t.disk.clone(), t.lane, t.ts))
+                            t.redo
+                                .upgrade()
+                                .map(|r| (r, t.disk.clone(), t.lane, t.ts, t.strict_cap))
                         }) {
-                            Some((redo, disk, lane, ts)) => redo.flush_through(&*disk, lane, ts),
+                            Some((redo, disk, lane, ts, strict_cap)) => {
+                                redo.flush_through_with_seal(&*disk, lane, ts, None, strict_cap)
+                            }
                             None => Err(failed()),
                         };
                         if let Some(task) = guard.task.take() {
@@ -2845,11 +2907,16 @@ impl Redo {
             if !suffix.is_empty() {
                 turn_buf.bytes.extend_from_slice(suffix);
             }
+            let rec_epoch_member = header.get(4).is_some_and(|&f| (f & FLAG_EPOCH_MEMBER) != 0);
             if turn_buf.index.is_empty() {
                 turn_buf.first_ts = ts;
                 turn_buf.last_ts = ts;
                 turn_buf.sorted = true;
+                turn_buf.all_epoch_member = rec_epoch_member;
             } else {
+                if !rec_epoch_member {
+                    turn_buf.all_epoch_member = false;
+                }
                 if ts <= turn_buf.last_ts {
                     turn_buf.sorted = false;
                 }
@@ -2972,23 +3039,28 @@ impl Redo {
         seal: Option<(u64, u64)>,
     ) -> Result<()> {
         let Some((from_ts, seal_ts)) = seal else {
-            return self.sync_lanes_arc(disk, None, ts);
+            return self.sync_lanes_arc_inner(disk, None, ts, false);
         };
         self.usable()?;
-        self.note_published(ts);
-        self.wait_in_flight_through(ts)?;
+        self.note_published(ts.max(seal_ts));
+        self.wait_in_flight_through(seal_ts)?;
         let other_lane_dirty = self
             .lanes
             .iter()
             .enumerate()
             .skip(1)
-            .any(|(_, lane)| !self.is_clean_for(lane, ts));
-        if !other_lane_dirty {
-            return self.flush_through_with_seal(&**disk, 0, ts, Some((from_ts, seal_ts)));
+            .any(|(_, lane)| !self.is_clean_for(lane, seal_ts));
+        if other_lane_dirty {
+            // Strictly cap pre-seal multi-lane data flushes at `seal_ts - 1` so no commit with
+            // `ts >= seal_ts` is ever written on lane 0 ahead of `Op::EpochSeal` at `seal_ts`.
+            let data_ts = seal_ts.saturating_sub(1);
+            self.sync_lanes_arc_inner(disk, None, data_ts, true)?;
         }
-        let data_ts = seal_ts.saturating_sub(1);
-        self.sync_lanes_arc(disk, None, data_ts)?;
-        self.flush_through_with_seal(&**disk, 0, ts, Some((from_ts, seal_ts)))
+        self.flush_through_with_seal(&**disk, 0, seal_ts, Some((from_ts, seal_ts)), true)?;
+        if ts > seal_ts {
+            self.sync_lanes_arc_inner(disk, None, ts, false)?;
+        }
+        Ok(())
     }
 
     fn sync_lanes_arc(
@@ -2996,6 +3068,16 @@ impl Redo {
         disk: &Arc<dyn Disk>,
         own_lane: Option<usize>,
         ts: u64,
+    ) -> Result<()> {
+        self.sync_lanes_arc_inner(disk, own_lane, ts, false)
+    }
+
+    fn sync_lanes_arc_inner(
+        self: &Arc<Self>,
+        disk: &Arc<dyn Disk>,
+        own_lane: Option<usize>,
+        ts: u64,
+        strict_cap: bool,
     ) -> Result<()> {
         self.usable()?;
         if let Some(own) = own_lane {
@@ -3022,12 +3104,14 @@ impl Redo {
             (false, None, true) => Ok(()),
             (true, None, true) => {
                 if let Some(own) = own_lane {
-                    self.flush_through(&**disk, own, ts)
+                    self.flush_through_with_seal(&**disk, own, ts, None, strict_cap)
                 } else {
                     Ok(())
                 }
             }
-            (false, Some(only), true) => self.flush_through(&**disk, only, ts),
+            (false, Some(only), true) => {
+                self.flush_through_with_seal(&**disk, only, ts, None, strict_cap)
+            }
             _ => {
                 let (inline_lane, parallel_lanes): (usize, SmallVec<[usize; 16]>) = if own_is_dirty
                 {
@@ -3043,9 +3127,13 @@ impl Redo {
                 let max_workers = self.lanes.len().saturating_sub(1).max(1);
                 let pool = self.sync_pool.get_or_init(|| SyncPool::start(max_workers));
                 if pool.worker_count() == 0 {
-                    let mut first_err = self.flush_through(&**disk, inline_lane, ts).err();
+                    let mut first_err = self
+                        .flush_through_with_seal(&**disk, inline_lane, ts, None, strict_cap)
+                        .err();
                     for lane_idx in parallel_lanes {
-                        if let Err(e) = self.flush_through(&**disk, lane_idx, ts) {
+                        if let Err(e) =
+                            self.flush_through_with_seal(&**disk, lane_idx, ts, None, strict_cap)
+                        {
                             if first_err.is_none() {
                                 first_err = Some(e);
                             }
@@ -3063,9 +3151,12 @@ impl Redo {
                     disk: Arc::clone(disk),
                     lane: lane_idx,
                     ts,
+                    strict_cap,
                     batch: Arc::clone(&batch),
                 }));
-                let mut first_err = self.flush_through(&**disk, inline_lane, ts).err();
+                let mut first_err = self
+                    .flush_through_with_seal(&**disk, inline_lane, ts, None, strict_cap)
+                    .err();
                 if let Some(worker_err) = batch.wait_and_take_err() {
                     if first_err.is_none() {
                         first_err = Some(worker_err);
@@ -3171,7 +3262,7 @@ impl Redo {
     /// into strictly ascending `ts` order into the reusable scratch buffer, writes and syncs once,
     /// and updates `durable` and stripe `dirty_since_ts` (`docs/design/engine.md §16.2`, `T-T1.3.1`).
     fn flush_through(&self, disk: &dyn Disk, i: usize, ts: u64) -> Result<()> {
-        self.flush_through_with_seal(disk, i, ts, None)
+        self.flush_through_with_seal(disk, i, ts, None, false)
     }
 
     fn flush_through_with_seal(
@@ -3180,6 +3271,7 @@ impl Redo {
         i: usize,
         ts: u64,
         mut pending_seal: Option<(u64, u64)>,
+        strict_cap: bool,
     ) -> Result<()> {
         let lane = self.get(i)?;
         loop {
@@ -3257,6 +3349,9 @@ impl Redo {
             let batch_ceiling = if let Some((_, seal_ts)) = pending_seal {
                 self.appended.fetch_max(seal_ts, Ordering::AcqRel);
                 seal_ts
+            } else if strict_cap {
+                self.appended.fetch_max(ts, Ordering::AcqRel);
+                ts
             } else {
                 self.appended.fetch_max(ts, Ordering::AcqRel).max(ts)
             };
@@ -3353,121 +3448,190 @@ impl Redo {
                 }
             }
 
-            ends.scratch.clear();
-            if drained.len() == 1 && drained.first().is_some_and(|s| s.sorted) {
-                if let Some(mut single) = drained.pop() {
-                    std::mem::swap(&mut ends.scratch, &mut single.bytes);
-                    single.clear_keep_cap();
-                    ends.reusable_stripes.push(single);
-                }
-            } else if !drained.is_empty() {
-                ends.merge_entries.clear();
-                let rec_usize = usize::try_from(records).unwrap_or(usize::MAX);
-                if ends.merge_entries.capacity() < rec_usize
-                    && ends.merge_entries.try_reserve(rec_usize).is_err()
-                {
+            let wrote_seal = seal_to_append.is_some();
+            let vectored_epoch_fast =
+                !drained.is_empty() && drained.iter().all(|st| st.all_epoch_member);
+            if vectored_epoch_fast {
+                let seal_buf = seal_to_append
+                    .map(|(from_ts, seal_ts)| encode_epoch_seal_record(from_ts, seal_ts));
+                let seal_len = seal_buf.as_ref().map_or(0, |b| b.len());
+                let Some(write_len) = total_bytes.checked_add(seal_len) else {
                     self.poison();
                     drop(ends);
                     drop(ticket);
-                    return Err(LimboError::OutOfMemory);
-                }
-                for (s_idx, st) in drained.iter().enumerate() {
-                    let s_u16 = match u16::try_from(s_idx) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            self.poison();
-                            drop(ends);
-                            drop(ticket);
-                            return Err(LimboError::IntegerOverflow);
-                        }
+                    return Err(LimboError::IntegerOverflow);
+                };
+                if write_len > 0 {
+                    let end = ends.offsets.get(t).copied().unwrap_or(0);
+                    let Ok(n) = u64::try_from(write_len) else {
+                        self.poison();
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::IntegerOverflow);
                     };
-                    for &(rec_ts, off, len) in &st.index {
-                        ends.merge_entries.push((rec_ts, s_u16, off, len));
+                    let Some(next_end) = end.checked_add(n) else {
+                        self.poison();
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::IntegerOverflow);
+                    };
+                    let mut slices: SmallVec<[&[u8]; 64]> = SmallVec::new();
+                    for st in &drained {
+                        if !st.bytes.is_empty() {
+                            slices.push(st.bytes.as_slice());
+                        }
                     }
-                }
-                ends.merge_entries.sort_unstable_by_key(|e| e.0);
-                if ends.scratch.capacity() < total_bytes
-                    && ends.scratch.try_reserve(total_bytes).is_err()
-                {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(LimboError::OutOfMemory);
-                }
-                let LaneEnds {
-                    scratch,
-                    merge_entries,
-                    reusable_stripes,
-                    ..
-                } = &mut *ends;
-                for &(_, s_u16, off, len) in merge_entries.iter() {
-                    let s_idx = usize::from(s_u16);
-                    let start = usize::try_from(off).unwrap_or(usize::MAX);
-                    let end_off = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
-                    if let Some(slice) = drained
-                        .get(s_idx)
-                        .and_then(|st| st.bytes.get(start..end_off))
+                    if let Some(ref sb) = seal_buf {
+                        slices.push(sb.as_slice());
+                    }
+                    let file = File::Redo { lane: i, turn: t };
+                    if let Err(e) = disk
+                        .preallocate(file, next_end)
+                        .and_then(|()| disk.write_vectored_sync(file, end, &slices))
                     {
-                        scratch.extend_from_slice(slice);
+                        self.poison();
+                        drop(ends);
+                        drop(ticket);
+                        return Err(e);
+                    }
+                    if let Some(e) = ends.offsets.get_mut(t) {
+                        *e = next_end;
+                    }
+                    if seal_len > 0 {
+                        if let Some(logged) = self.logged.get(t) {
+                            logged
+                                .fetch_add(u64::try_from(seal_len).unwrap_or(0), Ordering::AcqRel);
+                        }
                     }
                 }
                 for mut st in drained {
-                    st.clear_keep_cap();
-                    reusable_stripes.push(st);
+                    let used = st.bytes.len();
+                    if st.bytes.capacity() > used.saturating_mul(4)
+                        && st.bytes.capacity() > PAGE_SIZE
+                    {
+                        st.clear_reset();
+                    } else {
+                        st.clear_keep_cap();
+                    }
+                    ends.reusable_stripes.push(st);
                 }
-            }
-
-            let wrote_seal = seal_to_append.is_some();
-            if let Some((from_ts, seal_ts)) = seal_to_append {
-                let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
-                if ends.scratch.try_reserve(seal_bytes.len()).is_err() {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(LimboError::OutOfMemory);
-                }
-                ends.scratch.extend_from_slice(&seal_bytes);
-                if let Some(logged) = self.logged.get(t) {
-                    logged.fetch_add(
-                        u64::try_from(seal_bytes.len()).unwrap_or(0),
-                        Ordering::AcqRel,
-                    );
-                }
-            }
-
-            let write_len = ends.scratch.len();
-            if write_len > 0 {
-                let end = ends.offsets.get(t).copied().unwrap_or(0);
-                let Ok(n) = u64::try_from(write_len) else {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(LimboError::IntegerOverflow);
-                };
-                let Some(next_end) = end.checked_add(n) else {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(LimboError::IntegerOverflow);
-                };
-                let file = File::Redo { lane: i, turn: t };
-                if let Err(e) = disk
-                    .preallocate(file, next_end)
-                    .and_then(|()| disk.write_sync(file, end, &ends.scratch))
-                {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(e);
-                }
-                if let Some(e) = ends.offsets.get_mut(t) {
-                    *e = next_end;
-                }
-            }
-            if ends.scratch.capacity() > write_len.saturating_mul(4) {
-                ends.scratch = Vec::new();
             } else {
                 ends.scratch.clear();
+                if drained.len() == 1 && drained.first().is_some_and(|s| s.sorted) {
+                    if let Some(mut single) = drained.pop() {
+                        std::mem::swap(&mut ends.scratch, &mut single.bytes);
+                        single.clear_keep_cap();
+                        ends.reusable_stripes.push(single);
+                    }
+                } else if !drained.is_empty() {
+                    ends.merge_entries.clear();
+                    let rec_usize = usize::try_from(records).unwrap_or(usize::MAX);
+                    if ends.merge_entries.capacity() < rec_usize
+                        && ends.merge_entries.try_reserve(rec_usize).is_err()
+                    {
+                        self.poison();
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::OutOfMemory);
+                    }
+                    for (s_idx, st) in drained.iter().enumerate() {
+                        let s_u16 = match u16::try_from(s_idx) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                self.poison();
+                                drop(ends);
+                                drop(ticket);
+                                return Err(LimboError::IntegerOverflow);
+                            }
+                        };
+                        for &(rec_ts, off, len) in &st.index {
+                            ends.merge_entries.push((rec_ts, s_u16, off, len));
+                        }
+                    }
+                    ends.merge_entries.sort_unstable_by_key(|e| e.0);
+                    if ends.scratch.capacity() < total_bytes
+                        && ends.scratch.try_reserve(total_bytes).is_err()
+                    {
+                        self.poison();
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::OutOfMemory);
+                    }
+                    let LaneEnds {
+                        scratch,
+                        merge_entries,
+                        reusable_stripes,
+                        ..
+                    } = &mut *ends;
+                    for &(_, s_u16, off, len) in merge_entries.iter() {
+                        let s_idx = usize::from(s_u16);
+                        let start = usize::try_from(off).unwrap_or(usize::MAX);
+                        let end_off =
+                            start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+                        if let Some(slice) = drained
+                            .get(s_idx)
+                            .and_then(|st| st.bytes.get(start..end_off))
+                        {
+                            scratch.extend_from_slice(slice);
+                        }
+                    }
+                    for mut st in drained {
+                        st.clear_keep_cap();
+                        reusable_stripes.push(st);
+                    }
+                }
+
+                if let Some((from_ts, seal_ts)) = seal_to_append {
+                    let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
+                    if ends.scratch.try_reserve(seal_bytes.len()).is_err() {
+                        self.poison();
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::OutOfMemory);
+                    }
+                    ends.scratch.extend_from_slice(&seal_bytes);
+                    if let Some(logged) = self.logged.get(t) {
+                        logged.fetch_add(
+                            u64::try_from(seal_bytes.len()).unwrap_or(0),
+                            Ordering::AcqRel,
+                        );
+                    }
+                }
+
+                let write_len = ends.scratch.len();
+                if write_len > 0 {
+                    let end = ends.offsets.get(t).copied().unwrap_or(0);
+                    let Ok(n) = u64::try_from(write_len) else {
+                        self.poison();
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::IntegerOverflow);
+                    };
+                    let Some(next_end) = end.checked_add(n) else {
+                        self.poison();
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::IntegerOverflow);
+                    };
+                    let file = File::Redo { lane: i, turn: t };
+                    if let Err(e) = disk
+                        .preallocate(file, next_end)
+                        .and_then(|()| disk.write_sync(file, end, &ends.scratch))
+                    {
+                        self.poison();
+                        drop(ends);
+                        drop(ticket);
+                        return Err(e);
+                    }
+                    if let Some(e) = ends.offsets.get_mut(t) {
+                        *e = next_end;
+                    }
+                }
+                if ends.scratch.capacity() > write_len.saturating_mul(4) {
+                    ends.scratch = Vec::new();
+                } else {
+                    ends.scratch.clear();
+                }
             }
             if records > 0 || wrote_seal {
                 self.flushes.fetch_add(1, Ordering::Relaxed);
@@ -3633,11 +3797,12 @@ impl Redo {
     }
 }
 
-/// A redo file's records as recovery read them, each with the offset its bytes end at.
+/// A redo file's records as recovery read them, each with the offset its bytes end at and whether
+/// the record carried [`FLAG_EPOCH_MEMBER`].
 pub struct Found {
     pub lane: usize,
     pub turn: usize,
-    records: Vec<(Record, u64)>,
+    records: Vec<(Record, u64, bool)>,
 }
 
 impl Found {
@@ -3660,10 +3825,11 @@ pub fn read(disk: &dyn Disk) -> Result<Vec<Found>> {
         let n = disk.read_at(file, 0, &mut bytes)?;
         bytes.truncate(n);
         let mut records = Vec::new();
-        for (record, end) in decode_spans(&bytes)? {
+        for (record, end, is_epoch_member) in decode_spans_flagged(&bytes)? {
             records.push((
                 record,
                 u64::try_from(end).map_err(|_| LimboError::IntegerOverflow)?,
+                is_epoch_member,
             ));
         }
         Ok(Found {
@@ -3725,45 +3891,145 @@ fn extract_epoch_seal(record: &Record) -> Result<Option<u64>> {
     Ok(found_seal)
 }
 
+/// Recovery classification of a decoded redo record in [`merge`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeRecordKind {
+    /// Legacy serial record (`!FLAG_EPOCH_MEMBER`): strict monotonic `ts > prev` per file and
+    /// eligible for gap-free `newest + 1` advancement.
+    Serial,
+    /// Unsorted stripe-level parallel epoch commit (`FLAG_EPOCH_MEMBER`): never bridges
+    /// `newest + 1`; committed atomically iff covered by a valid durable [`Op::EpochSeal`].
+    EpochMember,
+    /// Prefix-completeness [`Op::EpochSeal`] fence.
+    Seal,
+}
+
 /// The commit-order merge: the lanes' records after checkpoint `t`, by timestamp, advancing across
 /// both legacy gap-free commits (`ts == prev + 1`) and sealed parallel epochs (`Op::EpochSeal`),
-/// and stopping cleanly at the first unsealed gap or torn tail epoch (`T-T1.3.1`). A file whose
-/// records aren't in strictly increasing timestamp order, two records of one timestamp in the
-/// recovered prefix, or a malformed epoch seal are damage no append makes.
+/// and stopping cleanly at the first unsealed gap or torn tail epoch (`T-T1.3.1`).
+///
+/// Legacy `!FLAG_EPOCH_MEMBER` records must remain strictly ascending per file (`ts > floor`).
+/// `FLAG_EPOCH_MEMBER` records may drop `ts` across thread-local stripe boundaries inside an
+/// epoch as long as every member satisfies `ts > floor`, has no duplicate `ts`, and—when closed by
+/// an [`Op::EpochSeal`] in the same file—lies strictly inside `(from_ts, seal_ts)`. Unsealed
+/// `FLAG_EPOCH_MEMBER` tails are discarded atomically and truncated at `ends`.
 pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
-    let mut after: Vec<(u64, bool)> = Vec::new();
+    let mut after: Vec<(u64, MergeRecordKind)> = Vec::new();
     let mut seals: Vec<(u64, u64)> = Vec::new();
     for f in &found {
-        let mut last = 0u64;
-        for (record, _) in &f.records {
-            if record.ts <= last {
-                return Err(LimboError::Corrupt(format!(
-                    "versioned storage: redo lane {} turn {} holds commit {} after {last}",
-                    f.lane, f.turn, record.ts
-                )));
-            }
-            last = record.ts;
+        let mut floor = 0u64;
+        let mut pending_epoch: Vec<u64> = Vec::new();
+        let mut pending_epoch_max = 0u64;
+        let mut file_seen: FxHashSet<u64> = FxHashSet::default();
+        for (record, _, is_epoch_member) in &f.records {
             let seal_from = extract_epoch_seal(record)?;
-            if record.ts > t {
-                if let Some(from_ts) = seal_from {
-                    seals.push((from_ts, record.ts));
-                    after.push((record.ts, true));
-                } else {
-                    after.push((record.ts, false));
+            match (*is_epoch_member, seal_from) {
+                (true, Some(_)) => {
+                    return Err(corrupt("epoch seal must not carry FLAG_EPOCH_MEMBER"));
                 }
+                (true, None) => {
+                    if record.ts <= floor {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds epoch commit {} at or \
+                             before floor {floor}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if !file_seen.insert(record.ts) {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds duplicate commit {}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    pending_epoch_max = pending_epoch_max.max(record.ts);
+                    pending_epoch.push(record.ts);
+                }
+                (false, Some(from_ts)) => {
+                    if record.ts <= floor {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds epoch seal {} after \
+                             {floor}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if !file_seen.insert(record.ts) {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds duplicate commit {}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    for &member_ts in &pending_epoch {
+                        if member_ts <= from_ts || member_ts >= record.ts {
+                            return Err(LimboError::Corrupt(format!(
+                                "versioned storage: redo lane {} turn {} holds epoch commit \
+                                 {member_ts} outside EpochSeal({from_ts}, {})",
+                                f.lane, f.turn, record.ts
+                            )));
+                        }
+                    }
+                    for member_ts in pending_epoch.drain(..) {
+                        if member_ts > t {
+                            after.push((member_ts, MergeRecordKind::EpochMember));
+                        }
+                    }
+                    pending_epoch_max = 0;
+                    if record.ts > t {
+                        seals.push((from_ts, record.ts));
+                        after.push((record.ts, MergeRecordKind::Seal));
+                    }
+                    floor = record.ts;
+                }
+                (false, None) => {
+                    if record.ts <= floor {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds commit {} after {floor}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if record.ts <= pending_epoch_max {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds serial commit {} out \
+                             of order with preceding epoch commits",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if !file_seen.insert(record.ts) {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds duplicate commit {}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if record.ts > t {
+                        after.push((record.ts, MergeRecordKind::Serial));
+                    }
+                    floor = record.ts;
+                }
+            }
+        }
+        // Any remaining `FLAG_EPOCH_MEMBER` records in `pending_epoch` have no in-file seal: they
+        // are recovered iff covered by an `Op::EpochSeal` on another lane/turn, and otherwise
+        // discarded atomically (never eligible for legacy `newest + 1` bridging).
+        for member_ts in pending_epoch.drain(..) {
+            if member_ts > t {
+                after.push((member_ts, MergeRecordKind::EpochMember));
             }
         }
     }
     after.sort_unstable_by_key(|&(ts, _)| ts);
-    seals.sort_unstable_by_key(|&(from_ts, seal_ts)| (seal_ts, from_ts));
+    seals.sort_unstable_by_key(|&(from_ts, seal_ts)| (from_ts, seal_ts));
 
     let mut newest = t;
     let mut idx = 0usize;
+    let mut seal_idx = 0usize;
     loop {
         let mut progressed = false;
-        // 1. Advance across any complete EpochSeal bridging `newest`.
-        for &(from_ts, seal_ts) in &seals {
-            if from_ts <= newest && seal_ts > newest {
+        // 1. Advance across all complete EpochSeals bridging `newest` in one O(n) monotonic pass.
+        while let Some(&(from_ts, seal_ts)) = seals.get(seal_idx) {
+            if from_ts > newest {
+                break;
+            }
+            seal_idx = seal_idx.saturating_add(1);
+            if seal_ts > newest {
                 newest = seal_ts;
                 progressed = true;
             }
@@ -3780,14 +4046,14 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
             }
             idx = idx.saturating_add(1);
         }
-        // 2. Legacy gap-free contiguous step (`ts == newest + 1`).
-        if let Some(&(ts, is_seal)) = after.get(idx) {
+        // 2. Legacy gap-free contiguous step (`ts == newest + 1`): strictly Serial only.
+        if let Some(&(ts, kind)) = after.get(idx) {
             if ts == newest {
                 return Err(LimboError::Corrupt(format!(
                     "versioned storage: two redo records of commit {ts}"
                 )));
             }
-            if !is_seal && Some(ts) == newest.checked_add(1) {
+            if kind == MergeRecordKind::Serial && Some(ts) == newest.checked_add(1) {
                 newest = ts;
                 idx = idx.saturating_add(1);
                 progressed = true;
@@ -3802,9 +4068,17 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
     let mut records = Vec::new();
     for f in found {
         let mut keep = 0u64;
-        for (record, end) in f.records {
+        let mut saw_unsealed_tail = false;
+        for (record, end, _) in f.records {
             if record.ts > newest {
-                break;
+                saw_unsealed_tail = true;
+                continue;
+            }
+            if saw_unsealed_tail {
+                return Err(LimboError::Corrupt(format!(
+                    "versioned storage: redo lane {} turn {} holds commit {} after unsealed tail",
+                    f.lane, f.turn, record.ts
+                )));
             }
             keep = end;
             if record.ts > t && extract_epoch_seal(&record)?.is_none() {
@@ -3936,7 +4210,7 @@ mod tests {
             .unwrap()
             .into_iter()
             .find(|f| f.lane == lane && f.turn == turn)
-            .map(|f| f.records.iter().map(|(r, _)| r.ts).collect())
+            .map(|f| f.records.iter().map(|(r, _, _)| r.ts).collect())
             .unwrap_or_default()
     }
 
@@ -4230,5 +4504,43 @@ mod tests {
         let replay = merge(read(&disk).unwrap(), 1, 0).unwrap();
         let got_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
         assert_eq!(got_ts, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn multilane_sync_with_seal_strictly_caps_pre_seal_flush_below_seal_ts() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(19, 2).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0], [0, 0]], 0, 0, 0).unwrap());
+        let encode_epoch = |ts: u64| {
+            let mut raw = Vec::new();
+            let o = ops(u8::try_from(ts).unwrap());
+            for op in &o {
+                encode_op_into(&mut raw, op).unwrap();
+            }
+            let frame = PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap())
+                .unwrap()
+                .with_epoch_member();
+            (raw, frame)
+        };
+        let (r2, f2) = encode_epoch(2);
+        let (r3, f3) = encode_epoch(3);
+        let (r5, f5) = encode_epoch(5);
+        redo.push_framed_parallel(redo.ready_framed(LaneId(0), 2, &f2, &r2).unwrap(), 0)
+            .unwrap();
+        redo.push_framed_parallel(redo.ready_framed(LaneId(1), 3, &f3, &r3).unwrap(), 0)
+            .unwrap();
+        // Commit 5 is already buffered on lane 0 past `seal_ts = 4` (and advertised in `appended`).
+        redo.push_framed_parallel(redo.ready_framed(LaneId(0), 5, &f5, &r5).unwrap(), 0)
+            .unwrap();
+        redo.note_published(5);
+
+        // Pre-seal multi-lane flush MUST NOT flush commit 5 onto lane 0 before `EpochSeal(0, 4)`.
+        redo.sync_all_arc_with_seal(&disk, 4, Some((0, 4))).unwrap();
+        assert_eq!(held(&*disk, 0, 0), vec![2, 4]);
+        assert_eq!(held(&*disk, 1, 0), vec![3]);
+
+        let replay = merge(read(&*disk).unwrap(), 2, 0).unwrap();
+        assert_eq!(replay.newest, 4);
+        let got_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
+        assert_eq!(got_ts, vec![2, 3]);
     }
 }

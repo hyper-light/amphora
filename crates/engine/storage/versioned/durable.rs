@@ -992,13 +992,19 @@ impl DurableFlusher {
         });
         let worker_flusher = Arc::clone(&flusher);
         let weak_db = Arc::downgrade(db);
-        if let Ok(handle) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("amphora-vflush".into())
             .spawn(move || {
                 worker_flusher.run_loop(&weak_db);
-            })
-        {
-            *flusher.handle.lock() = Some(handle);
+            }) {
+            Ok(handle) => {
+                *flusher.handle.lock() = Some(handle);
+            }
+            Err(e) => {
+                flusher.record_error(&LimboError::InternalError(format!(
+                    "versioned storage: failed to spawn amphora-vflush: {e}"
+                )));
+            }
         }
         flusher
     }
@@ -2751,7 +2757,7 @@ impl Database {
                     CommitDurability::GroupFlusher | CommitDurability::Deferred
                 );
                 let mut lz4_buf: Option<[u8; 300]> = None;
-                let (ts, lane, scratch) = self.v.commit_logged_fast_in_place(
+                let (ts, lane) = self.v.commit_logged_fast_in_place(
                     txn,
                     d,
                     FastCommitOpts {
@@ -2759,6 +2765,7 @@ impl Database {
                         defer_visible,
                         fixed_lane: opts.fixed_lane,
                     },
+                    scratch_out,
                     &self.redo,
                     |redo| {
                         changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
@@ -2769,9 +2776,6 @@ impl Database {
                         )
                     },
                 )?;
-                if let Some(out) = scratch_out {
-                    *out = scratch;
-                }
                 chosen_lane = lane;
                 ts
             } else {
@@ -2900,13 +2904,8 @@ impl Database {
                     }
                     Ok(())
                 };
-                let (ts, scratch) =
-                    self.v
-                        .commit_logged_in_place(txn, d, opts.recycle, prepare, log)?;
-                if let Some(out) = scratch_out {
-                    *out = scratch;
-                }
-                ts
+                self.v
+                    .commit_logged_in_place(txn, d, opts.recycle, scratch_out, prepare, log)?
             }
         };
         match opts.durability {
@@ -2923,7 +2922,7 @@ impl Database {
                 self.record_owed_only(changes);
             }
             CommitDurability::Unflushed => {
-                if self.redo.durable() >= ts {
+                if !self.v.clock.has_pending_seal() && self.redo.durable() >= ts {
                     self.v.clock.advance_durable(ts);
                 } else {
                     self.v.clock.record_unflushed_external(ts);

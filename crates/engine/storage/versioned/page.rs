@@ -739,18 +739,57 @@ fn split_from_image(
         .checked_sub(1)
         .filter(|&l| l >= 1)
         .ok_or(PageErr::Corrupt("a split of fewer than two cells"))?;
-    let half = total.checked_div(2).unwrap_or(0);
-    let mut mid = 0usize;
-    let mut before = 0usize;
-    for c in &cells {
-        let next = before.checked_add(c.size).ok_or(PageErr::Overflow)?;
-        if next > half {
-            break;
+    let mut mid_opt: Option<usize> = None;
+    if kind == Kind::Leaf && at == last {
+        // Right-edge sequential leaf split: keep existing cells packed on the left page and place
+        // the newly appended rightmost cell on `right`, backing off only when `left + separator`
+        // or `right + old_high` exceeds `PAGE_SIZE` (`AC-NS.2.4`).
+        let usable = PAGE_SIZE.saturating_sub(HEADER);
+        let old_high_bytes = match high_raw(image)? {
+            Some(h) => cell_len(h, Tail::Bound)?,
+            None => 0,
+        };
+        let last_sz = cells.get(last).map_or(0, |c| c.size);
+        let mut left_bytes = total.saturating_sub(last_sz);
+        let mut right_bytes = last_sz;
+        let mut cand = last;
+        while cand >= 1 {
+            let sep_bytes = match cells.get(cand) {
+                Some(c) => cell_len(c.key, Tail::Bound)?,
+                None => break,
+            };
+            let left_need = left_bytes.checked_add(sep_bytes).ok_or(PageErr::Overflow)?;
+            let right_need = right_bytes
+                .checked_add(old_high_bytes)
+                .ok_or(PageErr::Overflow)?;
+            if left_need <= usable && right_need <= usable {
+                mid_opt = Some(cand);
+                break;
+            }
+            cand = cand.saturating_sub(1);
+            if let Some(moved) = cells.get(cand) {
+                left_bytes = left_bytes.saturating_sub(moved.size);
+                right_bytes = right_bytes.saturating_add(moved.size);
+            }
         }
-        before = next;
-        mid = mid.checked_add(1).ok_or(PageErr::Overflow)?;
     }
-    let mid = mid.clamp(1, last);
+    let mid = match mid_opt {
+        Some(m) => m,
+        None => {
+            let half = total.checked_div(2).unwrap_or(0);
+            let mut m = 0usize;
+            let mut before = 0usize;
+            for c in &cells {
+                let next = before.checked_add(c.size).ok_or(PageErr::Overflow)?;
+                if next > half {
+                    break;
+                }
+                before = next;
+                m = m.checked_add(1).ok_or(PageErr::Overflow)?;
+            }
+            m.clamp(1, last)
+        }
+    };
     let sep = cells
         .get(mid)
         .ok_or(PageErr::Corrupt("a split point past the cells"))?;
@@ -864,13 +903,14 @@ mod tests {
             i += 1;
         }
         let mut all = cells(&p);
-        all.push((b"k9999".to_vec(), vec![1; 30]));
+        all.push((b"k0050z".to_vec(), vec![1; 30]));
+        all.sort();
         let mut r = vec![0u8; PAGE_SIZE];
         let sep = split(
             &mut p,
             &mut r,
             5,
-            (b"k9999", Tail::Value(&[1; 30]), Flags::default()),
+            (b"k0050z", Tail::Value(&[1; 30]), Flags::default()),
             cmp,
         )
         .unwrap();
@@ -1025,5 +1065,102 @@ mod tests {
         set_u16(&mut p, HEADER, 4095).unwrap();
         assert!(matches!(key(&p, 0), Err(LimboError::Corrupt(_))));
         assert!(matches!(key(&p, 5), Err(LimboError::Corrupt(_))));
+    }
+
+    /// Do: fill both a rightmost leaf (`right == None`) and an interior leaf (`right == Some(99)`)
+    /// sequentially, then split on a key strictly past the highest cell (`at == last`), including
+    /// a tightly packed leaf whose new separator `high_key` forces backing off by one cell.
+    /// Expect: the left leaf stays packed near full, the new key lands on the right leaf, all
+    /// cells stay ordered, and tight high-key back-off satisfies `AC-NS.2.4` with zero overflow.
+    #[test]
+    fn right_edge_sequential_leaf_split_packs_left_full_and_backs_off_for_high_key() {
+        let cmp: Compare = &bytes;
+        for (bounded, old_high, old_right) in
+            [(false, None, None), (true, Some(&b"zz"[..]), Some(99u64))]
+        {
+            let mut p = leaf();
+            if let Some(h) = old_high {
+                set_high(&mut p, Some(h)).unwrap();
+            }
+            if let Some(rn) = old_right {
+                set_right(&mut p, Some(rn)).unwrap();
+            }
+            let mut i = 0usize;
+            while insert(
+                &mut p,
+                i,
+                format!("k{i:04}").as_bytes(),
+                Tail::Value(&[1; 30]),
+            )
+            .unwrap()
+            {
+                i += 1;
+            }
+            let existing = count(&p).unwrap();
+            let mut all = cells(&p);
+            all.push((b"k9999".to_vec(), vec![1; 30]));
+            let mut r = vec![0u8; PAGE_SIZE];
+            let sep = split(
+                &mut p,
+                &mut r,
+                7,
+                (b"k9999", Tail::Value(&[1; 30]), Flags::default()),
+                cmp,
+            )
+            .unwrap();
+            let (left, right_cells) = (cells(&p), cells(&r));
+            assert_eq!([left.clone(), right_cells.clone()].concat(), all);
+            assert!(
+                left.len() >= existing - 1,
+                "bounded={bounded}: expected left packed (>= {}), got {} vs right {}",
+                existing - 1,
+                left.len(),
+                right_cells.len()
+            );
+            assert!(
+                right_cells.len() <= 2,
+                "bounded={bounded}: expected right <= 2 cells, got {}",
+                right_cells.len()
+            );
+            assert_eq!(sep, right_cells[0].0);
+            assert_eq!(high(&p).unwrap(), Some(sep.as_slice()));
+            assert_eq!(right(&p).unwrap(), Some(7));
+            assert_eq!(high(&r).unwrap(), old_high);
+            assert_eq!(right(&r).unwrap(), old_right);
+        }
+
+        // Tightly packed rightmost leaf (`old_high == None`) with a large new separator key:
+        // left page must back off by one cell so `left + separator` still fits in `PAGE_SIZE`.
+        let mut p = leaf();
+        let mut i = 0usize;
+        while insert(
+            &mut p,
+            i,
+            format!("a{i:04}").as_bytes(),
+            Tail::Value(&[3; 10]),
+        )
+        .unwrap()
+        {
+            i += 1;
+        }
+        let existing = count(&p).unwrap();
+        let big_sep_key = vec![b'z'; 512];
+        let mut all = cells(&p);
+        all.push((big_sep_key.clone(), vec![4; 10]));
+        let mut r = vec![0u8; PAGE_SIZE];
+        let sep = split(
+            &mut p,
+            &mut r,
+            11,
+            (&big_sep_key, Tail::Value(&[4; 10]), Flags::default()),
+            cmp,
+        )
+        .unwrap();
+        let (left, right_cells) = (cells(&p), cells(&r));
+        assert_eq!([left.clone(), right_cells.clone()].concat(), all);
+        assert!(left.len() < existing, "must back off to fit 512B separator");
+        assert!(left.len() > existing / 2, "must still pack far past half");
+        assert_eq!(sep, right_cells[0].0);
+        assert_eq!(high(&p).unwrap(), Some(sep.as_slice()));
     }
 }

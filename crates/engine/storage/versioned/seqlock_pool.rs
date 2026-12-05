@@ -274,6 +274,26 @@ impl OptimisticFrame {
         Some(WriteLatch {
             frame: self,
             unlock_seq: begun.wrapping_add(1),
+            dirty: std::cell::Cell::new(false),
+        })
+    }
+
+    /// Acquires [`WriteLatch`] when the caller already holds exclusive external mutual exclusion
+    /// over this frame (e.g. `Pool::Frame::page` write guard), avoiding an unnecessary CAS while
+    /// preserving Boehm MSPC 2012 odd-sequence ordering before any word store.
+    #[inline]
+    pub(crate) fn write_lock_exclusive(&self) -> Option<WriteLatch<'_>> {
+        let even = self.seq.load(Ordering::Relaxed);
+        if (even & 1) == 1 {
+            return None;
+        }
+        let begun = even.wrapping_add(1);
+        self.seq.store(begun, Ordering::Relaxed);
+        fence(Ordering::Release);
+        Some(WriteLatch {
+            frame: self,
+            unlock_seq: begun.wrapping_add(1),
+            dirty: std::cell::Cell::new(false),
         })
     }
 
@@ -570,6 +590,7 @@ fn read_atomic_byte_range(
 pub struct WriteLatch<'f> {
     frame: &'f OptimisticFrame,
     unlock_seq: u64,
+    dirty: std::cell::Cell<bool>,
 }
 
 impl WriteLatch<'_> {
@@ -617,7 +638,7 @@ impl WriteLatch<'_> {
         let end = at.checked_add(words.len()).ok_or(refused)?;
         let dest = self.frame.words.get(at..end).ok_or(refused)?;
         if !words.is_empty() {
-            self.frame.bump_mutation_epoch();
+            self.dirty.set(true);
         }
         for (slot, word) in dest.iter().zip(words) {
             slot.store(*word, Ordering::Relaxed);
@@ -641,7 +662,7 @@ impl WriteLatch<'_> {
         if len == 0 {
             return Ok(0);
         }
-        self.frame.bump_mutation_epoch();
+        self.dirty.set(true);
         let mut pos = byte_offset;
         let mut read = 0usize;
         let mut words_written = 0usize;
@@ -692,7 +713,7 @@ impl WriteLatch<'_> {
 
     /// Stores all `PAGE_SIZE` bytes of `bytes` as little-endian words.
     pub(crate) fn write_bytes(&self, bytes: &[u8; PAGE_SIZE]) {
-        self.frame.bump_mutation_epoch();
+        self.dirty.set(true);
         for (slot, chunk) in self.frame.words.iter().zip(bytes.as_chunks::<8>().0) {
             slot.store(u64::from_le_bytes(*chunk), Ordering::Relaxed);
         }
@@ -700,7 +721,7 @@ impl WriteLatch<'_> {
 
     /// Zeroes every word of the page.
     pub(crate) fn fill_zero(&self) {
-        self.frame.bump_mutation_epoch();
+        self.dirty.set(true);
         for slot in &self.frame.words {
             slot.store(0, Ordering::Relaxed);
         }
@@ -727,7 +748,7 @@ impl WriteLatch<'_> {
     }
 
     pub(crate) fn retag_page(&self, page: Option<PageId>) {
-        self.frame.bump_mutation_epoch();
+        self.dirty.set(true);
         self.frame
             .tag
             .store(page.map_or(EMPTY_TAG, PageId::get), Ordering::Relaxed);
@@ -736,6 +757,9 @@ impl WriteLatch<'_> {
 
 impl Drop for WriteLatch<'_> {
     fn drop(&mut self) {
+        if self.dirty.get() {
+            self.frame.mutation_epoch.fetch_add(1, Ordering::Release);
+        }
         self.frame.seq.store(self.unlock_seq, Ordering::Release);
     }
 }
