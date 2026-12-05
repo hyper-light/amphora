@@ -8288,7 +8288,9 @@ impl VTree {
                                 out.extend_from_slice(c.value);
                                 return Ok(Some((GetIntoState::Found, false)));
                             }
-                            if check_unsealed && clock.has_unsealed_epoch() {
+                            // Committed past the snapshot, sealed or not by now: another thread
+                            // may have sealed its epoch since the snapshot was taken.
+                            if check_unsealed {
                                 return Ok(Some((GetIntoState::NewerCommitted, false)));
                             }
                         } else {
@@ -8307,9 +8309,7 @@ impl VTree {
                                     out.extend_from_slice(c.value);
                                     return Ok(Some((GetIntoState::Found, false)));
                                 }
-                                Writer::Committed(_)
-                                    if check_unsealed && clock.has_unsealed_epoch() =>
-                                {
+                                Writer::Committed(_) if check_unsealed => {
                                     return Ok(Some((GetIntoState::NewerCommitted, false)));
                                 }
                                 Writer::Open(_) | Writer::Committed(_) | Writer::Aborted => {}
