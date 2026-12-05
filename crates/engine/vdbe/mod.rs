@@ -1651,31 +1651,37 @@ impl ProgramState {
         true
     }
 
-    /// Detaches and returns active main-database [`VersionedCursor`]s back to the connection's
-    /// [`Switch`] spare-cursor pool right before commit so `SharedTxn` refcount drops to `1`
-    /// (`spare_txn` reuse) and pipelined statements share one warm `Descender` inner-page cache.
+    /// Detaches active main-database [`VersionedCursor`]s right before commit and retains them in
+    /// `self.versioned_kept` (dropping `SharedTxn` refcount to `1` for `spare_txn` reuse while
+    /// avoiding `SwitchState` mutex/HashMap round-trips on hot prepared statements).
     pub(crate) fn recycle_versioned_cursors_to_switch(&mut self, conn: &Connection) {
         let Some(switch) = conn.main_versioned() else {
             return;
         };
         let db = switch.db();
-        for slot in &mut self.cursors {
-            let take_tree = match slot {
+        for (cursor_id, slot) in self.cursors.iter_mut().enumerate() {
+            let matches_main = match slot {
                 Some(Cursor::Dyn(cursor, ..)) => (cursor.as_mut() as &mut dyn std::any::Any)
                     .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>()
-                    .and_then(|vc| {
+                    .is_some_and(|vc| {
                         if vc.belongs_to(db) {
                             vc.rebind_idle();
-                            Some(vc.tree_id())
+                            true
                         } else {
-                            None
+                            false
                         }
                     }),
-                _ => None,
+                _ => false,
             };
-            if let Some(tree_id) = take_tree {
-                if let Some(Cursor::Dyn(cursor, ..)) = slot.take() {
-                    switch.return_spare_cursor(tree_id, cursor);
+            if matches_main {
+                if let Some(taken) = slot.take() {
+                    if self.versioned_kept.len() <= cursor_id {
+                        self.versioned_kept
+                            .resize_with(cursor_id.saturating_add(1), || None);
+                    }
+                    if let Some(kept_slot) = self.versioned_kept.get_mut(cursor_id) {
+                        *kept_slot = Some(taken);
+                    }
                 }
             }
         }

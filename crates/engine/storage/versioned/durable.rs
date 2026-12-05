@@ -1136,6 +1136,9 @@ impl DurableFlusher {
                 // Database is tearing down: finish synchronously so no committed write returns
                 // un-durable on shutdown.
                 drop(work);
+                if ts > db.v.clock.published() || db.v.clock.has_unsealed_epoch() {
+                    let _ = db.v.clock.seal_if_dirty();
+                }
                 db.redo.sync_all_arc(&db.disk, ts)?;
                 db.v.clock.advance_durable(ts);
                 return Ok(());
@@ -1153,6 +1156,9 @@ impl DurableFlusher {
                 break;
             };
             let errored = self.has_error.load(Ordering::Acquire);
+            if !errored && db.v.clock.has_unsealed_epoch() {
+                let _ = db.v.clock.seal_if_dirty();
+            }
             let target = db.v.clock.published();
             let durable = db.v.clock.durable_published();
             if !errored && target > durable {
@@ -1191,7 +1197,8 @@ impl DurableFlusher {
                     self.sleeping.store(true, Ordering::SeqCst);
                     atomic::fence(Ordering::SeqCst);
                     let more_work = !self.has_error.load(Ordering::Acquire)
-                        && (db.v.clock.published() > db.v.clock.durable_published()
+                        && (db.v.clock.has_unsealed_epoch()
+                            || db.v.clock.published() > db.v.clock.durable_published()
                             || self.any_wakers_pending()
                             || self.sync_waiters.load(Ordering::SeqCst) > 0);
                     if more_work {
@@ -1926,6 +1933,13 @@ impl Database {
         self.v.clock.begin_with_scratch(scratch)
     }
 
+    /// Begins an autocommit write transaction reusing `scratch` without sealing the active
+    /// parallel commit epoch (read-your-writes seals lazily if the statement scans or hits an
+    /// unsealed key).
+    pub(crate) fn begin_with_scratch_unsealed(&self, scratch: TxnScratch) -> Result<Txn> {
+        self.v.clock.begin_with_scratch_unsealed(scratch)
+    }
+
     /// Begins a transaction anchored at durable published commits (`durable_visible`), reusing
     /// a connection's warmed [`TxnScratch`] bundle (`AC-NS.2.1`, `T-T1.3.1`).
     pub fn begin_durable_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
@@ -2262,8 +2276,37 @@ impl Database {
         let before = self.v.with_tree(tree, |t| {
             t.put(&self.v.pool, d, &self.v.clock, txn, key, head)
         })?;
+        self.put_overflow_tail(d, txn, tree, key, before, chunks)
+    }
+
+    /// Like [`Database::put`] using a caller-cached `&VTree` (validated against `catalog_epoch`),
+    /// avoiding redundant `TreeTable` lookup and `ArcSwap::load` on hot cursor inserts.
+    pub(super) fn put_on_vtree(
+        &self,
+        vt: &super::version::VTree,
+        d: &mut Descender,
+        txn: &mut Txn,
+        tree: u64,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let tree = self.user_tree(tree)?;
+        let (head, chunks) = overflow::split(key, value)?;
+        let _changing = self.gate.read();
+        let before = vt.put(&self.v.pool, d, &self.v.clock, txn, key, head)?;
+        self.put_overflow_tail(d, txn, tree, key, before, chunks)
+    }
+
+    fn put_overflow_tail(
+        &self,
+        d: &mut Descender,
+        txn: &mut Txn,
+        tree: u64,
+        key: &[u8],
+        mut before: Option<Vec<u8>>,
+        chunks: Vec<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
         let had = before.as_ref().is_some_and(|b| overflow::continues(key, b));
-        let mut before = before;
         let mut i = 0u32;
         if !chunks.is_empty() {
             self.v.with_tree(self.overflow, |store| {
@@ -2614,10 +2657,15 @@ impl Database {
                 && !txn.has_buffered_writes()
                 && txn.redo_len() <= 256;
             if fast_eligible {
+                let defer_visible = matches!(
+                    opts.durability,
+                    CommitDurability::GroupFlusher | CommitDurability::Deferred
+                );
                 let (ts, lane, scratch) = self.v.commit_logged_fast_returning_scratch(
                     txn,
                     d,
                     opts.keep_scratch,
+                    defer_visible,
                     &self.redo,
                     opts.fixed_lane,
                     |redo| {
@@ -3374,13 +3422,19 @@ impl Database {
             return;
         }
         match self.collect(d) {
-            Ok(_) => {
-                let kept = self
-                    .v
-                    .versioned_rows()
-                    .saturating_add(contention_shard_count());
-                c.kept
-                    .store(u64::try_from(kept).unwrap_or(u64::MAX), Ordering::Release);
+            Ok(collected) => {
+                if collected == 0 && self.v.clock.durable_published() < self.v.clock.published() {
+                    // All remaining heads sit above `durable_visible`; keep `owed` and avoid
+                    // inflating `kept` so GC sweeps them once durability catches up.
+                    c.owed.fetch_add(owed, Ordering::AcqRel);
+                } else {
+                    let kept = self
+                        .v
+                        .versioned_rows()
+                        .saturating_add(contention_shard_count());
+                    c.kept
+                        .store(u64::try_from(kept).unwrap_or(u64::MAX), Ordering::Release);
+                }
                 c.runs.fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
@@ -3400,9 +3454,21 @@ impl Database {
     /// Makes every commit through `ts` durable across all dirty lanes and advances the durable
     /// published snapshot watermark.
     pub fn sync_through(&self, ts: Ts) -> Result<()> {
+        if ts > self.v.clock.published() || self.v.clock.has_unsealed_epoch() {
+            let _ = self.v.clock.seal_if_dirty();
+        }
         self.redo.sync_all_arc(&self.disk, ts)?;
         self.v.clock.advance_durable(ts);
-        self.wake_background_collect_if_due();
+        if self.v.versioned_rows() > 0
+            && self.v.clock.durable_published() >= self.v.clock.published()
+        {
+            self.collection.kept.store(0, Ordering::Release);
+            self.collection.owed.fetch_add(1, Ordering::AcqRel);
+            let mut d = Descender::new();
+            self.collect_if_idle(&mut d);
+        } else {
+            self.wake_background_collect_if_due();
+        }
         Ok(())
     }
 
@@ -4262,15 +4328,13 @@ mod tests {
             Some(b"kept".to_vec())
         );
         reopened.close_snapshot(snap);
-        // `db.v.commit` bypassed `Database::collect`, so reopen's `clear_versions` dirtied the
-        // leaf clearing the `versioned` flag; one checkpoint settles it, and the next is a no-op.
-        assert!(reopened.v.pool.has_unsettled());
+        // Reopen leaves live-only pages clean (no tombstones to drop), so an immediate idle
+        // checkpoint writes zero disk ops.
+        assert!(!reopened.v.pool.has_unsettled());
         let final_seq = *reopened.last.lock();
-        reopened.checkpoint().unwrap();
-        assert_eq!(*reopened.last.lock(), final_seq + 1);
         let settled_counts = final_disk.counted();
         reopened.checkpoint().unwrap();
-        assert_eq!(*reopened.last.lock(), final_seq + 1);
+        assert_eq!(*reopened.last.lock(), final_seq);
         assert_eq!(final_disk.counted(), settled_counts);
     }
 

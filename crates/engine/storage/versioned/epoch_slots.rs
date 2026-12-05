@@ -315,12 +315,21 @@ impl Drop for SteamEpochGuard<'_> {
     }
 }
 
+const OPEN_TXN_CLEAN: u64 = 0;
+const OPEN_TXN_SWEEPING: u64 = 1;
+const OPEN_TXN_DIRTY: u64 = 2;
+const OPEN_TXN_STATE_MASK: u64 = 3;
+const OPEN_TXN_GEN_STEP: u64 = 4;
+
 pub struct WorkerTable {
     global_epoch: PaddedAtomicU64,
     acquire_hint: PaddedAtomicUsize,
+    /// ABA-free 3-state summary (`(gen << 2) | state`) of `open_txn_shards` (`no-implicit-states`,
+    /// `no-shared-writes`): steady-state writers read `OPEN_TXN_DIRTY` with zero shared writes,
+    /// while idle read-only SSI `oldest_txn_ts` exits in 1 `SeqCst` load on `OPEN_TXN_CLEAN`.
+    open_txn_state: PaddedAtomicU64,
     /// Cache-line-sharded count of currently pinned transaction slots (`is_txn == true`), indexed
-    /// by `slot_index & open_txn_mask` so concurrent `begin`/`forget` never bounce one shared line
-    /// while read-only SSI `oldest_txn_ts` checks exit in O(shards) when zero transactions are open.
+    /// by `slot_index & open_txn_mask` so concurrent `begin`/`forget` never bounce one shared line.
     open_txn_shards: Box<[PaddedAtomicUsize]>,
     open_txn_mask: usize,
     /// Monotonic odd/even Steam compaction epoch (odd while a Steam compaction is active).
@@ -382,6 +391,7 @@ impl WorkerTable {
         Ok(Self {
             global_epoch: PaddedAtomicU64(AtomicU64::new(1)),
             acquire_hint: PaddedAtomicUsize(AtomicUsize::new(0)),
+            open_txn_state: PaddedAtomicU64(AtomicU64::new(OPEN_TXN_CLEAN)),
             open_txn_shards: open_txn_shards.into_boxed_slice(),
             open_txn_mask: shards.saturating_sub(1),
             steam_epoch: PaddedAtomicU64(AtomicU64::new(0)),
@@ -421,6 +431,7 @@ impl WorkerTable {
         Self {
             global_epoch: PaddedAtomicU64(AtomicU64::new(1)),
             acquire_hint: PaddedAtomicUsize(AtomicUsize::new(0)),
+            open_txn_state: PaddedAtomicU64(AtomicU64::new(OPEN_TXN_CLEAN)),
             open_txn_shards,
             open_txn_mask: shards.saturating_sub(1),
             steam_epoch: PaddedAtomicU64(AtomicU64::new(0)),
@@ -758,6 +769,18 @@ impl WorkerTable {
         if let Some(shard) = self.open_txn_shard(slot_index) {
             shard.0.fetch_add(1, Ordering::SeqCst);
         }
+        if (self.open_txn_state.0.load(Ordering::SeqCst) & OPEN_TXN_STATE_MASK) != OPEN_TXN_DIRTY {
+            let _ = self
+                .open_txn_state
+                .0
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    if (v & OPEN_TXN_STATE_MASK) != OPEN_TXN_DIRTY {
+                        Some((v & !OPEN_TXN_STATE_MASK) | OPEN_TXN_DIRTY)
+                    } else {
+                        None
+                    }
+                });
+        }
         let v0 = visible.load(Ordering::Acquire);
         if v0 == TS_UNPINNED {
             if slot.is_txn.swap(false, Ordering::AcqRel) {
@@ -924,12 +947,43 @@ impl WorkerTable {
     #[must_use]
     pub fn oldest_txn_ts(&self, visible: &AtomicU64) -> u64 {
         let vis = visible.load(Ordering::Acquire);
-        if self
-            .open_txn_shards
-            .iter()
-            .all(|s| s.0.load(Ordering::SeqCst) == 0)
-        {
+        let state = self.open_txn_state.0.load(Ordering::SeqCst);
+        if (state & OPEN_TXN_STATE_MASK) == OPEN_TXN_CLEAN {
             return vis;
+        }
+        if (state & OPEN_TXN_STATE_MASK) == OPEN_TXN_DIRTY {
+            let sweep =
+                (state & !OPEN_TXN_STATE_MASK).wrapping_add(OPEN_TXN_GEN_STEP) | OPEN_TXN_SWEEPING;
+            if self
+                .open_txn_state
+                .0
+                .compare_exchange(state, sweep, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let all_zero = self
+                    .open_txn_shards
+                    .iter()
+                    .all(|s| s.0.load(Ordering::SeqCst) == 0);
+                if all_zero {
+                    let clean = (sweep & !OPEN_TXN_STATE_MASK) | OPEN_TXN_CLEAN;
+                    if self
+                        .open_txn_state
+                        .0
+                        .compare_exchange(sweep, clean, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        return vis;
+                    }
+                } else {
+                    let dirty = (sweep & !OPEN_TXN_STATE_MASK) | OPEN_TXN_DIRTY;
+                    let _ = self.open_txn_state.0.compare_exchange(
+                        sweep,
+                        dirty,
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
         }
         asymmetric_gc_barrier();
 

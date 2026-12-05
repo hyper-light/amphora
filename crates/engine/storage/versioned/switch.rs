@@ -653,11 +653,6 @@ struct SwitchState {
     /// (`CLAUDE.md §2`).
     local_orders: FxHashMap<u64, KeyOrder>,
     local_orders_epoch: u64,
-    /// Connection-local pool of detached idle [`VersionedCursor`]s keyed by `tree_id`, allowing
-    /// pipelined `Statement`s on the same connection to share ONE hot `Descender` inner-page
-    /// cache and release `SharedTxn` before `Switch::end` (`spare_txn` 100% reuse, bounded RSS).
-    spare_cursors: FxHashMap<u64, Vec<Box<dyn crate::storage::btree::CursorTrait>>>,
-    spare_cursors_epoch: u64,
 }
 
 impl SwitchState {
@@ -1334,7 +1329,12 @@ impl Switch {
     /// when available to avoid per-statement `Arc<Mutex<_>>` heap allocations). Write statements
     /// (`for_write == true`) always begin at `visible`; clean read-only `FULL` statements begin at
     /// `durable_visible` whenever no external undurable state or schema change exists.
-    fn txn_locked(&self, state: &mut SwitchState, for_write: bool) -> Result<SharedTxn> {
+    fn txn_locked(
+        &self,
+        state: &mut SwitchState,
+        for_write: bool,
+        autocommit: bool,
+    ) -> Result<SharedTxn> {
         match &state.tx {
             ActiveTx::Txn(txn) => return Ok(txn.clone()),
             ActiveTx::ReadOnlySnap { slot, .. } => {
@@ -1356,7 +1356,11 @@ impl Switch {
         let durable_ts = self.db.durable_published();
         let needs_latest = self.needs_latest_snapshot(durable_ts, for_write);
         let mut began = if needs_latest {
-            self.db.begin_with_scratch(scratch)?
+            if for_write && autocommit {
+                self.db.begin_with_scratch_unsealed(scratch)?
+            } else {
+                self.db.begin_with_scratch(scratch)?
+            }
         } else {
             self.db.begin_durable_with_scratch(scratch)?
         };
@@ -1442,12 +1446,13 @@ impl Switch {
                 self.db.v.clock.close_snapshot_slot(slot);
             }
         }
-        self.txn_locked(state, for_write).map(Access::Write)
+        self.txn_locked(state, for_write, autocommit)
+            .map(Access::Write)
     }
 
     fn txn(&self) -> Result<SharedTxn> {
         let mut state = self.state.lock();
-        self.txn_locked(&mut state, true)
+        self.txn_locked(&mut state, true, false)
     }
 
     /// Rebinds a recycled [`VersionedCursor`] in place when it matches `(self.db, root_page)` at
@@ -1472,68 +1477,6 @@ impl Switch {
         };
         cursor.rebind(access)?;
         Ok(true)
-    }
-
-    /// Parks a detached idle [`VersionedCursor`] into this connection's per-tree spare pool so
-    /// pipelined statements share one warm `Descender` and release `SharedTxn` before commit.
-    pub(crate) fn return_spare_cursor(
-        &self,
-        tree: u64,
-        cursor: Box<dyn crate::storage::btree::CursorTrait>,
-    ) {
-        const MAX_SPARE_CURSORS_PER_TREE: usize = 4;
-        let cur_epoch = self.db.v.catalog_epoch();
-        let mut state = self.state.lock();
-        if state.spare_cursors_epoch != cur_epoch {
-            state.spare_cursors.clear();
-            state.spare_cursors_epoch = cur_epoch;
-        }
-        let bucket = state.spare_cursors.entry(tree).or_default();
-        if bucket.len() < MAX_SPARE_CURSORS_PER_TREE {
-            bucket.push(cursor);
-        }
-    }
-
-    /// Pops and rebinds a warm [`VersionedCursor`] from this connection's per-tree spare pool
-    /// under one uncontended `SwitchState` lock.
-    pub(crate) fn take_spare_cursor(
-        &self,
-        root_page: i64,
-        for_write: bool,
-        autocommit: bool,
-    ) -> Result<Option<Box<dyn crate::storage::btree::CursorTrait>>> {
-        let tree = tree_of(root_page)?;
-        let cur_epoch = self.db.v.catalog_epoch();
-        let (mut boxed, access) = {
-            let mut state = self.state.lock();
-            if state.spare_cursors_epoch != cur_epoch {
-                state.spare_cursors.clear();
-                state.spare_cursors_epoch = cur_epoch;
-                return Ok(None);
-            }
-            let Some(boxed) = state.spare_cursors.get_mut(&tree).and_then(Vec::pop) else {
-                return Ok(None);
-            };
-            let access = self.access_for_open(&mut state, for_write, autocommit)?;
-            (boxed, access)
-        };
-        let rebound = if let Some(vc) =
-            (boxed.as_mut() as &mut dyn std::any::Any).downcast_mut::<VersionedCursor>()
-        {
-            if vc.can_reuse_for(&self.db, tree, cur_epoch) {
-                vc.rebind(access)?;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if rebound {
-            Ok(Some(boxed))
-        } else {
-            Ok(None)
-        }
     }
 
     /// Executes a single-table autocommit `FULL`-durability `SeekRowid` point lookup directly on
@@ -1834,7 +1777,7 @@ impl Switch {
     /// journal), so the statement can be undone alone (`AC-NS.2.3`'s savepoints).
     pub fn begin_statement(&self) -> Result<()> {
         let mut state = self.state.lock();
-        let shared = self.txn_locked(&mut state, true)?;
+        let shared = self.txn_locked(&mut state, true, false)?;
         let sp = shared
             .lock()
             .as_ref()
@@ -1848,7 +1791,7 @@ impl Switch {
     /// Opens SQL's savepoint `name` (`SAVEPOINT name`) in the connection's transaction.
     pub fn push_named(&self, name: &str) -> Result<()> {
         let mut state = self.state.lock();
-        let shared = self.txn_locked(&mut state, true)?;
+        let shared = self.txn_locked(&mut state, true, false)?;
         let sp = shared
             .lock()
             .as_ref()

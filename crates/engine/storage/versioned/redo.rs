@@ -924,6 +924,54 @@ impl StripeTurn {
             std::mem::swap(self, spare);
             return true;
         }
+        if self.sorted {
+            // Fast O(log N + suffix_len) split under the stripe lock: move the large `<= ceiling`
+            // prefix into `spare` by O(1) buffer swap and copy only the tiny `> ceiling` tail.
+            let split = self.index.partition_point(|&(ts, _, _)| ts <= ceiling);
+            if split == 0 {
+                return false;
+            }
+            if split >= self.index.len() {
+                std::mem::swap(self, spare);
+                return true;
+            }
+            let Some(&(_, cut_off_u32, _)) = self.index.get(split) else {
+                return false;
+            };
+            let cut_off = usize::try_from(cut_off_u32).unwrap_or(self.bytes.len());
+            let mut kept_first = u64::MAX;
+            let mut kept_last = 0u64;
+            if let Some(tail_index) = self.index.get(split..) {
+                if let Some(tail_bytes) = self.bytes.get(cut_off..) {
+                    spare.bytes.extend_from_slice(tail_bytes);
+                }
+                spare.index.reserve(tail_index.len());
+                for &(rec_ts, off, len) in tail_index {
+                    let rel_off = off.saturating_sub(cut_off_u32);
+                    if kept_first == u64::MAX {
+                        kept_first = rec_ts;
+                    }
+                    kept_last = rec_ts;
+                    spare.index.push((rec_ts, rel_off, len));
+                }
+            }
+            let prefix_last = self
+                .index
+                .get(split.saturating_sub(1))
+                .map_or(self.first_ts, |&(ts, _, _)| ts);
+            self.bytes.truncate(cut_off);
+            self.index.truncate(split);
+            self.last_ts = prefix_last;
+            spare.first_ts = if spare.index.is_empty() {
+                0
+            } else {
+                kept_first
+            };
+            spare.last_ts = kept_last;
+            spare.sorted = true;
+            std::mem::swap(self, spare);
+            return !spare.index.is_empty();
+        }
         let mut kept_bytes = Vec::new();
         let mut kept_index = Vec::new();
         let mut kept_first = u64::MAX;
@@ -2715,7 +2763,12 @@ impl Redo {
                     id
                 }
             });
-            dense.checked_rem(target.stripes.len()).unwrap_or(0)
+            let stripe_len = target.stripes.len();
+            if stripe_len.is_power_of_two() {
+                dense & stripe_len.saturating_sub(1)
+            } else {
+                dense.checked_rem(stripe_len).unwrap_or(0)
+            }
         };
         let stripe = target.stripes.get(stripe_idx).ok_or_else(missing)?;
         let fold_delta = {

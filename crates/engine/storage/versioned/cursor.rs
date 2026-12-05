@@ -34,7 +34,7 @@ use super::blink::{Comparator, Descender, Leaf};
 use super::durable::Database;
 use super::durable::RowLock;
 use super::overflow;
-use super::version::{LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree};
+use super::version::{GetIntoState, LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree};
 use crate::error::LimboError;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::cursor::CursorYieldPoint;
@@ -539,6 +539,9 @@ fn numeric_encoding_bounds(v: ValueRef<'_>) -> Option<(ValueRef<'_>, ValueRef<'_
 pub struct VersionedCursor {
     db: Arc<Database>,
     tree: u64,
+    /// Long-lived handle to this tree's [`VTree`], validated against `catalog_epoch` to avoid
+    /// repeated `enter_reclaim_epoch` + `ArcSwap::load` per seek/insert.
+    vtree: Arc<VTree>,
     root_page: i64,
     /// `Versioned::catalog_epoch` captured at open so recycled cursors never cross DDL.
     catalog_epoch: u64,
@@ -635,9 +638,9 @@ impl VersionedCursor {
         access: Access,
         pager: Arc<Pager>,
     ) -> Result<Self> {
-        db.v.with_tree(tree, |_| Ok(()))?;
-        let root_page = i64::try_from(tree).map_err(|_| LimboError::IntegerOverflow)?;
         let catalog_epoch = db.v.catalog_epoch();
+        let vtree = db.v.tree_arc(tree)?;
+        let root_page = i64::try_from(tree).map_err(|_| LimboError::IntegerOverflow)?;
         let (snap, txn) = match access {
             Access::Read(snap) => (snap, None),
             Access::Write(txn) => {
@@ -648,6 +651,7 @@ impl VersionedCursor {
         Ok(Self {
             db,
             tree,
+            vtree,
             root_page,
             catalog_epoch,
             order,
@@ -674,11 +678,6 @@ impl VersionedCursor {
     #[inline]
     pub(crate) fn can_reuse_for(&self, db: &Arc<Database>, tree: u64, catalog_epoch: u64) -> bool {
         Arc::ptr_eq(&self.db, db) && self.tree == tree && self.catalog_epoch == catalog_epoch
-    }
-
-    #[inline]
-    pub(crate) fn tree_id(&self) -> u64 {
-        self.tree
     }
 
     #[inline]
@@ -807,6 +806,28 @@ impl VersionedCursor {
         Ok(self.db.v.pool.version(self.rows.leaf)? == self.rows.version)
     }
 
+    /// Seals any active unsealed parallel epoch and renews a fresh autocommit write transaction's
+    /// snapshot (zero writes and zero reads so far) so read-your-writes on scans or duplicate keys
+    /// sees immediately prior unsealed commits (`AC-NS.2.1`).
+    fn ensure_unsealed_visible_if_fresh(&mut self) -> Result<bool> {
+        let Some(ref shared) = self.txn else {
+            return Ok(false);
+        };
+        if !self.db.v.clock.has_unsealed_epoch() {
+            return Ok(false);
+        }
+        let mut guard = shared.lock();
+        let Some(txn) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if txn.wrote() || !txn.reads_empty() {
+            return Ok(false);
+        }
+        self.db.v.clock.renew(txn)?;
+        self.snap = txn.snapshot();
+        Ok(true)
+    }
+
     /// Places the cursor on the first row after `point`, reading from leaf `from` (with its lower
     /// bound) if given, else from the root; on no row if there is none. Whether it found one.
     fn first_after(
@@ -814,6 +835,7 @@ impl VersionedCursor {
         point: &Point<'_>,
         from: Option<(u64, Option<Vec<u8>>)>,
     ) -> Result<bool> {
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
         let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
         let Self {
             db,
@@ -876,6 +898,7 @@ impl VersionedCursor {
     /// Places the cursor on the last row before `point`; on no row if there is none. Whether it
     /// found one.
     fn last_before(&mut self, point: &Point<'_>) -> Result<bool> {
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
         let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
         let Self {
             db,
@@ -1190,20 +1213,48 @@ impl VersionedCursor {
         self.null_flag = false;
         self.leave();
         let used_last_copy = self.rows.joined.row.take().is_some();
-        self.rows.bytes.clear();
-        self.rows.at.clear();
-        self.rows.exact = false;
-        self.rows.bytes.extend_from_slice(&key);
-        let found = self.db.v.with_tree(self.tree, |vt| {
-            vt.get_into(
-                &self.db.v.pool,
-                &mut self.d,
-                &self.db.v.clock,
-                &self.snap,
-                &key,
-                &mut self.rows.bytes,
-            )
-        })?;
+        let mut check_unsealed = self.txn.is_some();
+        let found = loop {
+            self.rows.bytes.clear();
+            self.rows.at.clear();
+            self.rows.exact = false;
+            self.rows.bytes.extend_from_slice(&key);
+            let outcome = if self.db.v.catalog_epoch() == self.catalog_epoch {
+                self.vtree.get_into_checked(
+                    &self.db.v.pool,
+                    &mut self.d,
+                    &self.db.v.clock,
+                    &self.snap,
+                    &key,
+                    &mut self.rows.bytes,
+                    check_unsealed,
+                )?
+            } else {
+                self.db.v.with_tree(self.tree, |vt| {
+                    vt.get_into_checked(
+                        &self.db.v.pool,
+                        &mut self.d,
+                        &self.db.v.clock,
+                        &self.snap,
+                        &key,
+                        &mut self.rows.bytes,
+                        check_unsealed,
+                    )
+                })?
+            };
+            match outcome {
+                GetIntoState::Found => break true,
+                GetIntoState::Absent => break false,
+                GetIntoState::NewerCommitted => {
+                    check_unsealed = false;
+                    if !self.ensure_unsealed_visible_if_fresh()? {
+                        // Transaction already read/wrote or has no fresh autocommit state:
+                        // re-evaluate visibility at its fixed snapshot without sealing/renewing.
+                        continue;
+                    }
+                }
+            }
+        };
         let mutation_seq = match &self.txn {
             None => 0,
             Some(shared) => {
@@ -1275,6 +1326,7 @@ impl VersionedCursor {
         info: &IndexInfo,
         compare: RecordCompare,
     ) -> Result<SeekResult> {
+        let _ = self.ensure_unsealed_visible_if_fresh()?;
         self.null_flag = false;
         self.leave();
         let used_last_copy = self.rows.joined.row.take().is_some();
@@ -1844,10 +1896,18 @@ impl VersionedCursor {
         let txn = self.txn()?;
         let mut txn = txn.lock();
         let txn = txn.as_mut().ok_or_else(ended)?;
-        if let Some(rowid) = table_rowid {
-            self.db.v.observe_rowid_for_txn(txn, self.tree, rowid)?;
+        if self.db.v.catalog_epoch() == self.catalog_epoch {
+            if let Some(rowid) = table_rowid {
+                self.db.v.observe_rowid_on_vtree(txn, &self.vtree, rowid)?;
+            }
+            self.db
+                .put_on_vtree(&self.vtree, &mut self.d, txn, self.tree, key, value)?;
+        } else {
+            if let Some(rowid) = table_rowid {
+                self.db.v.observe_rowid_for_txn(txn, self.tree, rowid)?;
+            }
+            self.db.put(&mut self.d, txn, self.tree, key, value)?;
         }
-        self.db.put(&mut self.d, txn, self.tree, key, value)?;
         self.order.check()
     }
 

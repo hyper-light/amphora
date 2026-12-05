@@ -16369,10 +16369,6 @@ fn try_reuse_versioned_cursor(
             return Ok(true);
         }
     }
-    if let Some(spare) = switch.take_spare_cursor(root_page, for_write, autocommit)? {
-        replace_cursor(&mut state.cursors, cursor_id, Cursor::new_btree_dyn(spare))?;
-        return Ok(true);
-    }
     Ok(false)
 }
 

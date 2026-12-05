@@ -137,36 +137,15 @@ const TX: u64 = 1 << 63;
 /// (`no-shared-writes`, `no-picked-constants`).
 const SHARDS: usize = 64;
 
-/// Power-of-two head-shard count derived from host L1D cache size and core count: fits the entire
-/// cache-line-padded [`HeadShard`] directory inside a quarter of L1D cache (`l1d / (4 * 128B)` =
-/// 128 shards = 16 KiB on 64 KiB L1D) so 75% of L1D remains hot for B-link leaves on point reads.
+/// Power-of-two head-shard count derived from host core count (`16× cores`, minimum [`SHARDS`]) so
+/// concurrent writers stay collision-free across head shards while zero-head reads bypass the
+/// directory completely (`HEAD_ANY_BIT == 0`).
 #[inline]
 fn head_shard_count() -> usize {
-    let profile = crate::storage::MachineProfile::current().ok();
-    let cores = profile
-        .as_ref()
+    let cores = crate::storage::MachineProfile::current()
+        .ok()
         .map_or_else(budget_shard_count, |p| p.cores);
-    let l1d = profile
-        .and_then(|p| p.l1d_bytes)
-        .map_or(page::PAGE_SIZE.saturating_mul(16), NonZeroUsize::get);
-    let shard_bytes = size_of::<HeadShard>().max(1);
-    let max_in_quarter_l1d = l1d
-        .checked_div(4)
-        .and_then(|q| q.checked_div(shard_bytes))
-        .unwrap_or(SHARDS)
-        .max(SHARDS);
-    // Largest power of two `<= max_in_quarter_l1d`.
-    let l1d_pow2 = if max_in_quarter_l1d.is_power_of_two() {
-        max_in_quarter_l1d
-    } else {
-        max_in_quarter_l1d
-            .next_power_of_two()
-            .checked_div(2)
-            .unwrap_or(SHARDS)
-            .max(SHARDS)
-    };
-    let by_cores = cores.saturating_mul(8).next_power_of_two().max(SHARDS);
-    by_cores.min(l1d_pow2)
+    cores.saturating_mul(16).next_power_of_two().max(SHARDS)
 }
 
 /// Power-of-two transaction status ring slab count derived from host concurrency (`8× cores`,
@@ -205,6 +184,15 @@ fn shard_of_len(bytes: &[u8], shard_count: usize) -> usize {
     h ^= h >> 27;
     let mask = shard_count.saturating_sub(1);
     usize::try_from(h & u64::try_from(mask).unwrap_or(0)).unwrap_or(0)
+}
+
+/// Result of [`VTree::get_into_checked`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GetIntoState {
+    Found,
+    Absent,
+    /// Key carries a committed head newer than `snap.start` while an unsealed parallel epoch is active.
+    NewerCommitted,
 }
 
 /// What a version's writer is, resolved.
@@ -274,9 +262,17 @@ pub struct Clock {
     /// read-validating, catalog/DDL, custom-log, checkpoint (`at_publish`), `follow`, and
     /// `recovered` paths hold all shards exclusive.
     publish_gate: ShardedGate,
-    /// Canonical monotonic commit timestamp allocator (shared by parallel `fetch_add` publishers
-    /// under `publish_gate.read()` and serialized batch publishers under `publish_gate.write()`).
+    /// Canonical gap-free monotonic commit timestamp allocator (`1, 2, 3, ...`, preserving
+    /// `redo::merge`'s exact gap-free recovery prefix `T-T1.3.1`). Parallel commits increment it
+    /// under `publish_gate.read()` and defer `visible` folding to `seal_locked()` under
+    /// `publish_gate.write()`, eliminating per-commit `visible` CAS and cross-slot `SeqCst` scans.
     next_commit_ts: CachePadded<AtomicU64>,
+    /// True once at least one parallel commit has advanced `next_commit_ts` past `visible` and has
+    /// not yet been sealed into `visible`.
+    epoch_dirty: CachePadded<AtomicBool>,
+    /// Highest commit timestamp ever assigned on the parallel path (updated under
+    /// `publish_gate.write()` on seal for O(1) `validate_reads_against_tree` checks).
+    parallel_max_ts: CachePadded<AtomicU64>,
     /// True once at least one commit published via the parallel lock-free path without pushing a
     /// `Committed` record into `recent`, instructing subsequent read-bearing SSI/Precision commits
     /// to check tree versions past their snapshot; reset under `publish_gate.write()` once
@@ -2954,12 +2950,6 @@ struct CommitSlot {
     busy: AtomicBool,
     state: AtomicU8,
     is_inline: AtomicBool,
-    /// Non-zero lower bound of the commit timestamp currently being published in parallel on this
-    /// slot (`AC-NS.2.1` prefix fence for `Clock::visible`).
-    publishing_ts: AtomicU64,
-    /// Highest commit timestamp published through the parallel lock-free path on this slot
-    /// (read only under `Clock::publish_gate.write()` by read-bearing SSI/Precision validators).
-    last_parallel_ts: AtomicU64,
     result_ts: AtomicU64,
     lane_turn: AtomicU64,
     inline_txn_id: AtomicU64,
@@ -2981,8 +2971,6 @@ impl CommitSlot {
             busy: AtomicBool::new(false),
             state: AtomicU8::new(SLOT_IDLE),
             is_inline: AtomicBool::new(false),
-            publishing_ts: AtomicU64::new(0),
-            last_parallel_ts: AtomicU64::new(0),
             result_ts: AtomicU64::new(0),
             lane_turn: AtomicU64::new(0),
             inline_txn_id: AtomicU64::new(0),
@@ -3028,9 +3016,6 @@ impl CommitSlot {
 /// write lock, while each thread executes redo framing + stripe append in parallel off-lock.
 struct CommitCombiner {
     slots: Box<[CachePadded<CommitSlot>]>,
-    /// Upper bound (`1..=COMBINER_SLOTS`) on claimed slot indices so `advance_visible_through`
-    /// scans only active worker slots instead of all 64 cache lines.
-    max_claimed_slot: CachePadded<AtomicUsize>,
     pending_mask: CachePadded<AtomicU64>,
     combiner_active: CachePadded<AtomicBool>,
     parked_count: CachePadded<AtomicUsize>,
@@ -3049,7 +3034,6 @@ impl Default for CommitCombiner {
         }
         Self {
             slots: slots.into_boxed_slice(),
-            max_claimed_slot: CachePadded(AtomicUsize::new(0)),
             pending_mask: CachePadded(AtomicU64::new(0)),
             combiner_active: CachePadded(AtomicBool::new(false)),
             parked_count: CachePadded(AtomicUsize::new(0)),
@@ -3085,10 +3069,6 @@ impl CommitCombiner {
                     .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
-                    let need = idx.saturating_add(1);
-                    if self.max_claimed_slot.load(Ordering::Relaxed) < need {
-                        self.max_claimed_slot.fetch_max(need, Ordering::Release);
-                    }
                     return Some(idx);
                 }
             }
@@ -3097,30 +3077,9 @@ impl CommitCombiner {
     }
 
     #[inline]
-    fn active_slots(&self) -> usize {
-        self.max_claimed_slot
-            .load(Ordering::Acquire)
-            .clamp(1, self.slots.len())
-    }
-
-    #[inline]
     fn has_pending_work(&self) -> bool {
         self.pending_mask.load(Ordering::SeqCst) != 0
             || self.overflow_nonempty.load(Ordering::SeqCst)
-    }
-
-    /// Highest commit timestamp published via the parallel lock-free path across all slots
-    /// (called strictly under `Clock::publish_gate.write()`).
-    #[inline]
-    fn parallel_max_ts(&self) -> Ts {
-        let mut max_ts = 0u64;
-        for slot in &self.slots {
-            let ts = slot.last_parallel_ts.load(Ordering::Acquire);
-            if ts > max_ts {
-                max_ts = ts;
-            }
-        }
-        max_ts
     }
 }
 
@@ -3152,6 +3111,16 @@ impl Drop for CombinerActiveGuard<'_> {
 struct WriteSetView<'a> {
     writes: &'a [(u64, ReadKey)],
     tree_mask: u64,
+}
+
+struct ValidateIncrementalCtx<'a> {
+    vmeta: ValidateMeta,
+    reads: &'a Reads,
+    txn_writes: WriteSetView<'a>,
+    recent: &'a RecentLog,
+    occ_txn: Option<&'a Txn>,
+    parallel_max_ts: Ts,
+    pre: PreValidate,
 }
 
 #[derive(Clone, Copy)]
@@ -3200,6 +3169,12 @@ impl Txn {
         !self.changed.is_empty()
             || !self.redo.is_empty()
             || self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
+    }
+
+    /// Whether no reads have been recorded on this transaction yet.
+    #[inline]
+    pub(crate) fn reads_empty(&self) -> bool {
+        self.reads.is_empty() && !self.reads.lost
     }
 
     /// Whether it has changed a row of tree `tree`, in place or buffered in its arena (G7 step 2,
@@ -4161,6 +4136,8 @@ impl Clock {
             max_out_first_commit_ts: CachePadded(AtomicU64::new(0)),
             publish_gate: ShardedGate::new(),
             next_commit_ts: CachePadded(AtomicU64::new(0)),
+            epoch_dirty: CachePadded(AtomicBool::new(false)),
+            parallel_max_ts: CachePadded(AtomicU64::new(0)),
             any_parallel: CachePadded(AtomicBool::new(false)),
             next_tx: CachePadded(AtomicU64::new(0)),
             statuses: Arc::new(TxnStatusTable::new_ring_infallible(
@@ -4205,7 +4182,7 @@ impl Clock {
     /// before its timestamp is published, so whatever begins after this read sees the work of
     /// every commit up to it.
     pub fn published(&self) -> Ts {
-        self.visible.load(Ordering::Acquire)
+        self.next_commit_ts.load(Ordering::Acquire)
     }
 
     /// Enables durable-snapshot reads anchored at `durable_visible` (`<= visible`).
@@ -4320,6 +4297,7 @@ impl Clock {
     fn gc_clock_source(&self) -> &AtomicU64 {
         if self.durable_bounded.load(Ordering::Acquire)
             && (self.deferred_writers.load(Ordering::Acquire) > 0
+                || self.epoch_dirty.load(Ordering::Acquire)
                 || self.durable_visible.load(Ordering::Acquire)
                     < self.visible.load(Ordering::Acquire))
             && self.unflushed_external_ts.load(Ordering::Acquire)
@@ -4354,6 +4332,7 @@ impl Clock {
 
     /// A read-only snapshot of every commit published now; [`Clock::close`] it.
     pub fn snapshot(&self) -> Result<Snapshot> {
+        let _ = self.seal_if_dirty();
         let start = self.snap_workers.pin_read_snapshot(&self.visible)?;
         Ok(Snapshot { start, own: None })
     }
@@ -4379,12 +4358,21 @@ impl Clock {
 
     /// A transaction on a snapshot of every commit published now.
     pub fn begin(&self) -> Result<Txn> {
+        let _ = self.seal_if_dirty();
         self.begin_inner(None, &self.visible)
     }
 
     /// A transaction on a snapshot of every commit published now, reusing a connection's warmed
     /// [`TxnScratch`] (`TxnArena` + `CreditLease`) with zero upfront heap allocations.
     pub fn begin_with_scratch(&self, scratch: TxnScratch) -> Result<Txn> {
+        let _ = self.seal_if_dirty();
+        self.begin_with_scratch_unsealed(scratch)
+    }
+
+    /// Like [`Clock::begin_with_scratch`], without sealing the active parallel write epoch first:
+    /// used strictly for autocommit write statements (`Switch::txn_locked`), which seal and renew
+    /// lazily if they scan or encounter a key committed in the active unsealed epoch.
+    pub(crate) fn begin_with_scratch_unsealed(&self, scratch: TxnScratch) -> Result<Txn> {
         if !scratch
             .budget
             .as_ref()
@@ -4678,6 +4666,7 @@ impl Clock {
     /// start of each statement (docs/design/postgres.md section 8). Lock-free Dekker fence on the
     /// transaction's worker slot ensures collection sees the old one or the new, never neither.
     pub fn renew(&self, txn: &mut Txn) -> Result<()> {
+        let _ = self.seal_if_dirty();
         let start = self
             .snap_workers
             .renew_txn_snapshot(txn.snap_slot, &self.visible)?;
@@ -4694,6 +4683,7 @@ impl Clock {
     pub fn renew_durable(&self, txn: &mut Txn) -> Result<()> {
         let floor = self.snapshot_floor();
         let source = if floor.load(Ordering::Acquire) < txn.max_seen {
+            let _ = self.seal_if_dirty();
             &self.visible
         } else {
             floor
@@ -4702,6 +4692,7 @@ impl Clock {
             .snap_workers
             .renew_txn_snapshot(txn.snap_slot, source)?;
         if start < self.gc_floor.load(Ordering::SeqCst) {
+            let _ = self.seal_if_dirty();
             start = self
                 .snap_workers
                 .renew_txn_snapshot(txn.snap_slot, &self.visible)?;
@@ -4713,61 +4704,56 @@ impl Clock {
         Ok(())
     }
 
-    /// Acquires exclusive ownership over commit publication (draining all active parallel
-    /// lock-free publishers) and returns the current prefix-complete commit timestamp.
+    /// Whether any parallel epoch-packed commits have been stamped in `current_epoch` and not yet
+    /// folded into `visible`.
+    #[inline]
+    pub(crate) fn has_unsealed_epoch(&self) -> bool {
+        self.epoch_dirty.load(Ordering::Acquire)
+    }
+
+    /// Highest commit timestamp published on the parallel path (valid under
+    /// `publish_gate.write()` after sealing).
+    #[inline]
+    fn parallel_max_ts(&self) -> Ts {
+        self.parallel_max_ts.load(Ordering::Acquire)
+    }
+
+    /// Folds all unsealed parallel commits (`next_commit_ts > visible`) into `visible` and
+    /// `parallel_max_ts` in O(1) while holding `publish_gate.write()` (guaranteeing every
+    /// parallel writer has exited `publish_gate.read()` and registered in `TxnStatusTable` +
+    /// `Redo::in_flight`).
+    #[inline]
+    fn seal_locked(&self, _guard: &ShardedGateWriteGuard<'_>) -> Ts {
+        let last = self.next_commit_ts.load(Ordering::Acquire);
+        if self.epoch_dirty.load(Ordering::Acquire) {
+            if last > self.visible.load(Ordering::Relaxed) {
+                self.visible.store(last, Ordering::Release);
+            }
+            if last > self.parallel_max_ts.load(Ordering::Relaxed) {
+                self.parallel_max_ts.store(last, Ordering::Release);
+            }
+            self.epoch_dirty.store(false, Ordering::Release);
+        }
+        last
+    }
+
+    /// Seals any active parallel commit epoch into `visible` (1 `Acquire` load when clean).
+    #[inline]
+    pub(crate) fn seal_if_dirty(&self) -> Ts {
+        if !self.epoch_dirty.load(Ordering::Acquire) {
+            return self.visible.load(Ordering::Acquire);
+        }
+        let guard = self.publish_gate.write();
+        self.seal_locked(&guard)
+    }
+
+    /// Acquires exclusive ownership over commit publication (draining and sealing all active
+    /// parallel epoch publishers) and returns the current prefix-complete commit timestamp.
     #[inline]
     fn lock_publish_exclusive(&self) -> (ShardedGateWriteGuard<'_>, Ts) {
         let guard = self.publish_gate.write();
-        let last = self.next_commit_ts.load(Ordering::Acquire);
+        let last = self.seal_locked(&guard);
         (guard, last)
-    }
-
-    /// Advances `visible` monotonically up to at least `target` without jumping past any
-    /// concurrently publishing parallel slot (`AC-NS.2.1`).
-    fn advance_visible_through(
-        &self,
-        target: Ts,
-        slots: &[CachePadded<CommitSlot>],
-        active_slots: usize,
-    ) {
-        let scan = slots.get(..active_slots).unwrap_or(slots);
-        let mut spins = 0usize;
-        loop {
-            let cur = self.visible.load(Ordering::Acquire);
-            if cur >= target {
-                return;
-            }
-            let head = self.next_commit_ts.load(Ordering::SeqCst);
-            let mut min_pub = u64::MAX;
-            for slot in scan {
-                let p = slot.publishing_ts.load(Ordering::SeqCst);
-                if p != 0 && p < min_pub {
-                    min_pub = p;
-                }
-            }
-            let safe = if min_pub == u64::MAX {
-                head
-            } else {
-                head.min(min_pub.saturating_sub(1))
-            };
-            if safe > cur {
-                self.visible.fetch_max(safe, Ordering::AcqRel);
-            }
-            if safe >= target {
-                return;
-            }
-            #[cfg(shuttle)]
-            shuttle::thread::yield_now();
-            #[cfg(not(shuttle))]
-            {
-                if spins < COMBINER_SPIN_LIMIT {
-                    std::hint::spin_loop();
-                    spins = spins.saturating_add(1);
-                } else {
-                    std::thread::yield_now();
-                }
-            }
-        }
     }
 
     /// `txn`'s changes made against every commit published now, its running statement still reading
@@ -4775,9 +4761,11 @@ impl Clock {
     /// the statement's snapshot (docs/design/postgres.md section 8). The snapshot stays open, so no
     /// version it sees is collected, until the next statement's ([`Clock::renew`]) or the end.
     fn follow(&self, txn: &mut Txn) -> Result<()> {
-        // Drains any in-flight commit whose status was finalized before its timestamp became
-        // visible so what `take` found is guaranteed published in `self.visible`.
-        drop(self.publish_gate.write());
+        // Drains and seals any in-flight parallel commit whose status was finalized before its
+        // timestamp became visible so what `take` found is guaranteed published in `self.visible`.
+        let guard = self.publish_gate.write();
+        let _ = self.seal_locked(&guard);
+        drop(guard);
         let has_epq = txn.reading.is_some();
         let cur_snap = txn.start;
         let new_start =
@@ -6727,6 +6715,26 @@ impl VTree {
         key: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<bool> {
+        Ok(matches!(
+            self.get_into_checked(pool, d, clock, snap, key, out, false)?,
+            GetIntoState::Found
+        ))
+    }
+
+    /// Like [`VTree::get_into`], optionally reporting [`GetIntoState::NewerCommitted`] when
+    /// `check_unsealed` is true, an unsealed parallel commit epoch is active, and the probed key
+    /// carries a committed head newer than `snap.start` so autocommit writes can seal & renew
+    /// lazily for exact read-your-writes semantics without penalizing disjoint inserts.
+    pub(crate) fn get_into_checked(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        snap: &Snapshot,
+        key: &[u8],
+        out: &mut Vec<u8>,
+        check_unsealed: bool,
+    ) -> Result<GetIntoState> {
         let out_start = out.len();
         let h0 = self.head_state.load(Ordering::Acquire);
         let clean_before = (h0 & HEAD_ANY_BIT) == 0;
@@ -6735,10 +6743,10 @@ impl VTree {
             match cell {
                 Some(c) if !c.flags.versioned => {
                     if c.flags.removed {
-                        Ok(Some((false, false)))
+                        Ok(Some((GetIntoState::Absent, false)))
                     } else {
                         out.extend_from_slice(c.value);
-                        Ok(Some((true, false)))
+                        Ok(Some((GetIntoState::Found, false)))
                     }
                 }
                 Some(c)
@@ -6747,23 +6755,23 @@ impl VTree {
                         && self.head_state.load(Ordering::Acquire) == h0 =>
                 {
                     out.extend_from_slice(c.value);
-                    Ok(Some((true, false)))
+                    Ok(Some((GetIntoState::Found, false)))
                 }
                 Some(c) if !c.flags.removed && !self.has_any_heads() => {
                     out.extend_from_slice(c.value);
-                    Ok(Some((true, true)))
+                    Ok(Some((GetIntoState::Found, true)))
                 }
                 Some(c) => {
                     let shard = self.heads(key)?;
                     if !c.flags.removed && shard.len.load(Ordering::Acquire) == 0 {
                         out.extend_from_slice(c.value);
-                        return Ok(Some((true, true)));
+                        return Ok(Some((GetIntoState::Found, true)));
                     }
                     let heads = shard.read();
                     let Some(head) = heads.get(key) else {
                         if !c.flags.removed {
                             out.extend_from_slice(c.value);
-                            return Ok(Some((true, true)));
+                            return Ok(Some((GetIntoState::Found, true)));
                         }
                         if optimistic {
                             return Ok(None);
@@ -6772,12 +6780,37 @@ impl VTree {
                             "versioned storage: a versioned cell with no versions beside it".into(),
                         ));
                     };
+                    if check_unsealed
+                        && clock.has_unsealed_epoch()
+                        && matches!(
+                            clock.resolve(head.writer_id())?,
+                            Writer::Committed(ts) if ts > snap.start
+                        )
+                    {
+                        return Ok(Some((GetIntoState::NewerCommitted, true)));
+                    }
                     self.visible_into(clock, snap, key, Some(c), Some(head), out)
-                        .map(|r| Some((r, true)))
+                        .map(|r| {
+                            Some((
+                                if r {
+                                    GetIntoState::Found
+                                } else {
+                                    GetIntoState::Absent
+                                },
+                                true,
+                            ))
+                        })
                 }
-                None => self
-                    .lookup_graveyard_into(key, snap.start, out)
-                    .map(|r| Some((r, true))),
+                None => self.lookup_graveyard_into(key, snap.start, out).map(|r| {
+                    Some((
+                        if r {
+                            GetIntoState::Found
+                        } else {
+                            GetIntoState::Absent
+                        },
+                        true,
+                    ))
+                }),
             }
         })
     }
@@ -7064,11 +7097,15 @@ impl VTree {
                 } else {
                     let need = head_bytes.saturating_sub(pruned_bytes);
                     let cb = clock.budget.credit_budget();
-                    let mut payer = CreditPayer {
-                        lease: &mut txn.credit_lease,
-                        budget: cb,
-                    };
-                    payer.reserve_u64("a row's version", need)?;
+                    if let Some(lease) = txn.credit_lease.as_mut() {
+                        if lease.available() >= need {
+                            lease.reserve("a row's version", need)?;
+                        } else {
+                            cb.take("a row's version", need)?;
+                        }
+                    } else {
+                        cb.take("a row's version", need)?;
+                    }
                 }
                 let noted_key = match txn.prepare_changed_push(key) {
                     Ok(k) => k,
@@ -8664,12 +8701,33 @@ impl Versioned {
         tree_id: u64,
         rowid: i64,
     ) -> Result<()> {
-        self.with_tree(tree_id, |vt| {
-            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
-            let bumped = vt.rowid_observe_registered(rowid);
-            track.record(rowid, bumped);
-            Ok(())
-        })
+        self.with_tree(tree_id, |vt| self.observe_rowid_on_vtree(txn, vt, rowid))
+    }
+
+    /// Like [`Versioned::observe_rowid_for_txn`] using a caller-cached `&VTree` (validated against
+    /// `catalog_epoch`), avoiding a redundant `TreeTable` lookup and `ArcSwap::load`.
+    #[inline]
+    pub(crate) fn observe_rowid_on_vtree(
+        &self,
+        txn: &mut Txn,
+        vt: &VTree,
+        rowid: i64,
+    ) -> Result<()> {
+        let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
+        let bumped = vt.rowid_observe_registered(rowid);
+        track.record(rowid, bumped);
+        Ok(())
+    }
+
+    /// Clones a long-lived `Arc<VTree>` handle once at cursor creation so hot operations skip
+    /// repeated `enter_reclaim_epoch` + `ArcSwap::load` per row while `catalog_epoch` is unchanged.
+    pub(crate) fn tree_arc(&self, id: u64) -> Result<Arc<VTree>> {
+        let guard = self.clock.op_workers.enter_reclaim_epoch()?;
+        let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        self.trees
+            .get(slot_id, &guard)
+            .and_then(TreeSlotEntry::clone_arc)
+            .ok_or_else(|| no_tree(id))
     }
 
     /// Makes an empty tree ordered by `cmp` under the next id, which it returns (`AC-NS.2.5`).
@@ -8864,9 +8922,8 @@ impl Versioned {
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
         log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
     ) -> Result<Ts> {
-        self.commit_logged_inner(txn, d, false, prepare, |prepared| CommitLogTarget::Custom {
-            prepared,
-            log,
+        self.commit_logged_inner(txn, d, false, false, prepare, |prepared| {
+            CommitLogTarget::Custom { prepared, log }
         })
         .map(|(ts, _, _)| ts)
     }
@@ -8880,34 +8937,41 @@ impl Versioned {
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
         log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
     ) -> Result<(Ts, Option<TxnScratch>)> {
-        self.commit_logged_inner(txn, d, true, prepare, |prepared| CommitLogTarget::Custom {
-            prepared,
-            log,
+        self.commit_logged_inner(txn, d, true, false, prepare, |prepared| {
+            CommitLogTarget::Custom { prepared, log }
         })
         .map(|(ts, _, scratch)| (ts, scratch))
     }
 
     /// Unified redo-only commit entry into [`Versioned::commit_logged_inner`]: executes the exact
     /// same validation, catalog check, `kept`, status publish, redo append, stamping, and `forget`
-    /// pipeline, coalescing concurrent commits through the built-in flat combiner (`AC-NS.2.1`).
+    /// pipeline, sequencing non-conflicting commits via the epoch-packed parallel path and
+    /// read-validating commits via the built-in flat combiner (`AC-NS.2.1`).
     pub(crate) fn commit_logged_fast_returning_scratch(
         &self,
         txn: Txn,
         d: &mut Descender,
         keep_scratch: bool,
+        defer_visible: bool,
         redo: &Arc<Redo>,
         fixed_lane: Option<LaneId>,
         prepare: impl FnOnce(&RedoBuf) -> Result<(PreparedFrame, FastRedoPayload)>,
     ) -> Result<(Ts, LaneId, Option<TxnScratch>)> {
-        let (ts, lane, scratch) =
-            self.commit_logged_inner(txn, d, keep_scratch, prepare, move |(frame, payload)| {
+        let (ts, lane, scratch) = self.commit_logged_inner(
+            txn,
+            d,
+            keep_scratch,
+            defer_visible,
+            prepare,
+            move |(frame, payload)| {
                 CommitLogTarget::<(), fn(Ts, &RedoBuf, ()) -> Result<()>>::RedoFast {
                     redo,
                     fixed_lane,
                     frame,
                     payload,
                 }
-            })?;
+            },
+        )?;
         let lane = lane.unwrap_or_else(|| fixed_lane.unwrap_or_else(|| redo.route_lane(ts)));
         Ok((ts, lane, scratch))
     }
@@ -8964,17 +9028,19 @@ impl Versioned {
             in_last: None,
         };
         let out_first = match self.validate_incremental_meta(
-            vmeta,
-            reads,
-            WriteSetView {
-                writes: prepared_writes.as_slice(),
-                tree_mask: txn_write_mask,
+            ValidateIncrementalCtx {
+                vmeta,
+                reads,
+                txn_writes: WriteSetView {
+                    writes: prepared_writes.as_slice(),
+                    tree_mask: txn_write_mask,
+                },
+                recent: ctx.recent,
+                occ_txn,
+                parallel_max_ts: ctx.parallel_max_ts,
+                pre,
             },
-            ctx.recent,
-            occ_txn,
             ctx.descender,
-            ctx.parallel_max_ts,
-            pre,
         ) {
             Ok(out_first) => out_first,
             Err(e) => {
@@ -9237,7 +9303,7 @@ impl Versioned {
                 let (_pub_guard, last) = self.clock.lock_publish_exclusive();
                 let mut recent = self.recent.write();
                 let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
-                    self.combiner.parallel_max_ts()
+                    self.clock.parallel_max_ts()
                 } else {
                     0
                 };
@@ -9473,6 +9539,7 @@ impl Versioned {
         mut txn: Txn,
         d: &mut Descender,
         keep_scratch: bool,
+        defer_visible: bool,
         prepare: impl FnOnce(&RedoBuf) -> Result<P>,
         make_target: impl FnOnce(P) -> CommitLogTarget<'a, M, F>,
     ) -> Result<(Ts, Option<LaneId>, Option<TxnScratch>)>
@@ -9585,10 +9652,7 @@ impl Versioned {
                 );
                 if let Some(slot_idx) = self.combiner.try_claim_slot() {
                     let pub_shared = self.clock.publish_gate.read();
-                    let can_run_parallel = self.clock.next_commit_ts.load(Ordering::Acquire)
-                        < safe_ts_limit
-                        && self.combiner.slots.get(slot_idx).is_some();
-                    if !can_run_parallel {
+                    if self.clock.next_commit_ts.load(Ordering::Acquire) >= safe_ts_limit {
                         drop(pub_shared);
                         if let Some(slot) = self.combiner.slots.get(slot_idx) {
                             slot.busy.store(false, Ordering::Release);
@@ -9619,53 +9683,30 @@ impl Versioned {
                                 parallel_done = Some((Err(e), None));
                             }
                             Ok(()) => {
-                                let Some(slot) = self.combiner.slots.get(slot_idx) else {
-                                    drop(pub_shared);
-                                    self.abort(txn, d)?;
-                                    return Err(LimboError::InternalError(
-                                        "versioned storage: missing parallel publish slot".into(),
-                                    ));
-                                };
-                                let lb = self.clock.next_commit_ts.load(Ordering::Acquire);
-                                slot.publishing_ts
-                                    .store(lb.saturating_add(1), Ordering::SeqCst);
-                                let prev = self.clock.next_commit_ts.fetch_add(1, Ordering::SeqCst);
-                                let ts = prev.saturating_add(1);
+                                let ts = self
+                                    .clock
+                                    .next_commit_ts
+                                    .fetch_add(1, Ordering::AcqRel)
+                                    .saturating_add(1);
                                 match self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
                                     Err(e) => {
-                                        slot.publishing_ts.store(0, Ordering::SeqCst);
                                         drop(pub_shared);
-                                        slot.busy.store(false, Ordering::Release);
+                                        if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                                            slot.busy.store(false, Ordering::Release);
+                                        }
                                         parallel_done = Some((Err(e), None));
                                     }
                                     Ok(()) => {
                                         let _ = redo.begin_in_flight(Some(slot_idx), ts);
                                         let turn = redo.current_turn();
-                                        slot.last_parallel_ts.store(ts, Ordering::Relaxed);
+                                        if !self.clock.epoch_dirty.load(Ordering::Relaxed) {
+                                            self.clock.epoch_dirty.store(true, Ordering::Release);
+                                        }
                                         if !self.clock.any_parallel.load(Ordering::Relaxed) {
                                             self.clock.any_parallel.store(true, Ordering::Release);
                                         }
-                                        slot.publishing_ts.store(0, Ordering::SeqCst);
                                         let lane =
                                             fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                                        if self
-                                            .clock
-                                            .visible
-                                            .compare_exchange(
-                                                prev,
-                                                ts,
-                                                Ordering::AcqRel,
-                                                Ordering::Acquire,
-                                            )
-                                            .is_err()
-                                        {
-                                            let active_slots = self.combiner.active_slots();
-                                            self.clock.advance_visible_through(
-                                                ts,
-                                                &self.combiner.slots,
-                                                active_slots,
-                                            );
-                                        }
                                         for tr in &txn.rowid_trees {
                                             if let Some(max_touched) = tr.max_touched {
                                                 let _ = self.with_tree_or_dropped_unpinned(
@@ -9701,9 +9742,17 @@ impl Versioned {
                                                 |ready| redo.push_framed_parallel(ready, turn),
                                             )
                                         };
-                                        slot.busy.store(false, Ordering::Release);
+                                        if let Some(slot) = self.combiner.slots.get(slot_idx) {
+                                            slot.busy.store(false, Ordering::Release);
+                                        }
                                         match append_res {
                                             Ok(()) => {
+                                                if !defer_visible
+                                                    && self.clock.visible.load(Ordering::Acquire)
+                                                        < ts
+                                                {
+                                                    let _ = self.clock.seal_if_dirty();
+                                                }
                                                 parallel_done = Some((Ok(ts), Some(lane)));
                                             }
                                             Err(e) => {
@@ -10001,7 +10050,7 @@ impl Versioned {
                         let (_pub_guard, last) = self.clock.lock_publish_exclusive();
                         let mut recent = self.recent.write();
                         let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
-                            self.combiner.parallel_max_ts()
+                            self.clock.parallel_max_ts()
                         } else {
                             0
                         };
@@ -10082,7 +10131,7 @@ impl Versioned {
                         let (_pub_guard, last) = self.clock.lock_publish_exclusive();
                         let mut recent = self.recent.write();
                         let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
-                            self.combiner.parallel_max_ts()
+                            self.clock.parallel_max_ts()
                         } else {
                             0
                         };
@@ -10701,18 +10750,20 @@ impl Versioned {
 
     /// Whether the commit may go ahead (decision 5) under the exclusive publish gate with `recent`
     /// write-locked.
-    #[allow(clippy::too_many_arguments)]
     fn validate_incremental_meta(
         &self,
-        vmeta: ValidateMeta,
-        reads: &Reads,
-        txn_writes: WriteSetView<'_>,
-        recent: &RecentLog,
-        occ_txn: Option<&Txn>,
+        ctx: ValidateIncrementalCtx<'_>,
         descender: &mut Descender,
-        parallel_max_ts: Ts,
-        pre: PreValidate,
     ) -> Result<Option<Ts>> {
+        let ValidateIncrementalCtx {
+            vmeta,
+            reads,
+            txn_writes,
+            recent,
+            occ_txn,
+            parallel_max_ts,
+            pre,
+        } = ctx;
         match vmeta.eff_validation {
             Validation::Snapshot => Ok(None),
             Validation::Precision | Validation::Occ if !vmeta.has_changes => Ok(None),
@@ -10789,22 +10840,24 @@ impl Versioned {
             let refused = self.with_tree_pinned(s.tree, guard, |t| {
                 let cmp = t.tree.compare();
                 let mut hit = false;
-                t.tree
-                    .scan_with(&self.pool, d, s.from.as_deref(), |key, cell| {
-                        if s.to
-                            .as_deref()
-                            .is_some_and(|to| cmp(key, to) == Order::Greater)
-                        {
-                            return Ok(false);
-                        }
-                        if cell.flags.versioned {
-                            let heads = t.heads(key)?.read();
-                            if let Some(head) = heads.get(key) {
-                                hit = moved(t, head)?;
+                if t.has_any_heads() {
+                    t.tree
+                        .scan_with(&self.pool, d, s.from.as_deref(), |key, cell| {
+                            if s.to
+                                .as_deref()
+                                .is_some_and(|to| cmp(key, to) == Order::Greater)
+                            {
+                                return Ok(false);
                             }
-                        }
-                        Ok(!hit)
-                    })?;
+                            if cell.flags.versioned {
+                                let heads = t.heads(key)?.read();
+                                if let Some(head) = heads.get(key) {
+                                    hit = moved(t, head)?;
+                                }
+                            }
+                            Ok(!hit)
+                        })?;
+                }
                 if !hit && t.needs_graveyard(txn.start) {
                     if let Some(gy) = t.graveyard.get() {
                         gy.visit_as_of(.., txn.start, |key, _| {
@@ -10836,7 +10889,21 @@ impl Versioned {
     /// state commits. Also clears `Clock::any_parallel` once every open transaction began at or
     /// after `parallel_max_ts`.
     fn let_go_accum(&self, recent: &mut RecentLog, parallel_max_ts: Ts) -> u64 {
-        let oldest = self.clock.oldest_txn();
+        let mut oldest = self.clock.oldest_txn();
+        let durable_bounded = self.clock.durable_bounded.load(Ordering::Acquire);
+        let dur_vis = self.clock.durable_visible.load(Ordering::Acquire);
+        if durable_bounded
+            && dur_vis < oldest
+            && recent
+                .front()
+                .is_some_and(|c| c.ts <= oldest && c.ts > dur_vis)
+        {
+            // Dekker handshake with `begin_durable_with_scratch`: publish `gc_floor` before
+            // re-sampling `oldest_txn` so no concurrent durable-snapshot transaction pinning
+            // `start <= oldest` can miss entries pruned past `durable_visible` (`AC-NS.2.1`).
+            self.clock.advance_gc_floor(oldest);
+            oldest = self.clock.oldest_txn().min(oldest);
+        }
         let mut dropped_ts = 0u64;
         let mut freed_bytes = 0u64;
         while recent.front().is_some_and(|c| c.ts <= oldest) {
@@ -10849,7 +10916,12 @@ impl Versioned {
         if dropped_ts > 0 {
             self.clock.advance_gc_floor(dropped_ts);
         }
-        if parallel_max_ts > 0 && oldest >= parallel_max_ts {
+        let parallel_clear_bound = if durable_bounded {
+            oldest.min(dur_vis)
+        } else {
+            oldest
+        };
+        if parallel_max_ts > 0 && parallel_clear_bound >= parallel_max_ts {
             self.clock.any_parallel.store(false, Ordering::Release);
         }
         freed_bytes
@@ -12157,9 +12229,10 @@ mod tests {
         assert_eq!(v.clock.statuses.retired_slabs(), 0);
         assert_eq!(v.clock.statuses.active_slabs(), 0);
 
-        // Pin one open txn in each of the STATUS_MAX_SLABS slabs to force an overflow txn.
-        let mut pins = Vec::with_capacity(STATUS_MAX_SLABS);
-        for _ in 0..STATUS_MAX_SLABS {
+        // Pin one open txn in each of the ring's slabs to force an overflow txn.
+        let max_slabs = status_max_slabs();
+        let mut pins = Vec::with_capacity(max_slabs);
+        for _ in 0..max_slabs {
             let pin = v.clock.begin().unwrap();
             pins.push(pin);
             for _ in 1..STATUS_SLAB_LEN {

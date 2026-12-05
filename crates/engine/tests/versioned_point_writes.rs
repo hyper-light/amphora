@@ -1035,3 +1035,118 @@ fn ac_ns_2_1_inline_head_pruning_bounds_heads_and_preserves_pinned_snapshots() {
 
     verify_reopen_count_and_checksum(&io, &name, 20_010, expected_checksum);
 }
+
+/// AC-NS.2.1: Deferred-visible parallel writes preserve exact read-your-writes across duplicate
+/// primary-key inserts, point updates, range updates, and immediate reads without sealing on
+/// disjoint inserts, and survive close + reopen.
+#[test]
+fn ac_ns_2_1_deferred_unsealed_ryow_duplicate_pk_update_and_select() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    conn.set_versioned_deferred_sync(true);
+    let storage = conn.versioned_storage().unwrap();
+
+    let mut ins = conn
+        .prepare("INSERT INTO kv(id, val) VALUES (?, ?)")
+        .unwrap();
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+
+    // Insert id=1 (stays unsealed in deferred mode), then immediately re-insert id=1.
+    ins.reset().unwrap();
+    ins.bind_at(p1, Value::from_i64(1)).unwrap();
+    ins.bind_at(p2, Value::from_text("v1")).unwrap();
+    ins.run_ignore_rows().unwrap();
+
+    ins.reset().unwrap();
+    ins.bind_at(p1, Value::from_i64(1)).unwrap();
+    ins.bind_at(p2, Value::from_text("dup")).unwrap();
+    let dup = ins.run_ignore_rows();
+    assert!(
+        matches!(dup, Err(LimboError::Constraint(_))),
+        "same-connection duplicate PK after unsealed write must raise Constraint, got {dup:?}"
+    );
+
+    // Point UPDATE on unsealed row must see and mutate it.
+    conn.execute("UPDATE kv SET val = 'v2' WHERE id = 1")
+        .unwrap();
+    let mut sel = conn.prepare("SELECT val FROM kv WHERE id = 1").unwrap();
+    let rows = sel.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].to_text(), Some("v2"));
+
+    // Insert id=2 (unsealed) then range UPDATE `WHERE id > 1` (scans via first_after).
+    ins.reset().unwrap();
+    ins.bind_at(p1, Value::from_i64(2)).unwrap();
+    ins.bind_at(p2, Value::from_text("a")).unwrap();
+    ins.run_ignore_rows().unwrap();
+    conn.execute("UPDATE kv SET val = 'b' WHERE id > 1")
+        .unwrap();
+
+    let mut sel2 = conn.prepare("SELECT val FROM kv WHERE id = 2").unwrap();
+    let rows2 = sel2.run_collect_rows().unwrap();
+    assert_eq!(rows2.len(), 1);
+    assert_eq!(rows2[0][0].to_text(), Some("b"));
+
+    storage.sync_through(storage.newest()).unwrap();
+    drop(sel2);
+    drop(sel);
+    drop(ins);
+    drop(conn);
+    drop(storage);
+    drop(db);
+
+    let expected_checksum = fold_row(1, "v2").wrapping_add(fold_row(2, "b"));
+    verify_reopen_count_and_checksum(&io, &name, 2, expected_checksum);
+}
+
+/// CLAUDE.md §2: Explicit `sync_through(newest())` sweeps ripe live heads down to zero so
+/// subsequent point reads hit the lock-free zero-head fast path (`HEAD_ANY_BIT == 0`) even when
+/// background collection ran earlier while `durable_visible` lagged.
+#[test]
+fn sync_through_clears_versioned_heads_for_zero_head_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    conn.set_versioned_deferred_sync(true);
+    let storage = conn.versioned_storage().unwrap();
+
+    let mut ins = conn
+        .prepare("INSERT INTO kv(id, val) VALUES (?, ?)")
+        .unwrap();
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+    let mut expected_checksum = 0u64;
+    for batch in 0..10i64 {
+        conn.execute("BEGIN").unwrap();
+        for j in 1..=1_000i64 {
+            let id = batch * 1_000 + j;
+            let val = format!("row-{id:08}");
+            ins.reset().unwrap();
+            ins.bind_at(p1, Value::from_i64(id)).unwrap();
+            ins.bind_at(p2, Value::from_text(val.clone())).unwrap();
+            ins.run_ignore_rows().unwrap();
+            expected_checksum = expected_checksum.wrapping_add(fold_row(id, &val));
+        }
+        conn.execute("COMMIT").unwrap();
+    }
+
+    storage.sync_through(storage.newest()).unwrap();
+    assert_eq!(
+        storage.meter().versioned_rows,
+        0,
+        "sync_through(newest()) must reclaim all ripe live heads so point reads bypass HeadShard"
+    );
+
+    drop(ins);
+    drop(conn);
+    drop(storage);
+    drop(db);
+
+    verify_reopen_count_and_checksum(&io, &name, 10_000, expected_checksum);
+}

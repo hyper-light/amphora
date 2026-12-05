@@ -200,15 +200,12 @@ struct CachedLeaf {
     high_be: Option<u64>,
     path_pages: [u64; MAX_LEVELS],
     path_len: usize,
-    epoch: u64,
 }
 
 impl CachedLeaf {
     #[inline]
-    fn contains(&self, target_be: u64, epoch: u64) -> bool {
-        self.epoch == epoch
-            && self.low_be.is_none_or(|lo| target_be >= lo)
-            && self.high_be.is_none_or(|hi| target_be < hi)
+    fn contains_bounds(&self, target_be: u64) -> bool {
+        self.low_be.is_none_or(|lo| target_be >= lo) && self.high_be.is_none_or(|hi| target_be < hi)
     }
 
     #[inline]
@@ -257,14 +254,17 @@ impl FastInnerCache {
             self.last_leaf = None;
             return;
         }
-        if self.epoch != epoch || self.root_page != root_page {
-            if self.root_page != root_page {
-                self.root_entry = None;
-            }
-            self.epoch = epoch;
-            self.root_page = root_page;
-            self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
+        if self.root_page != root_page {
+            self.root_entry = None;
             self.last_leaf = None;
+            self.root_page = root_page;
+            self.epoch = epoch;
+            self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
+            return;
+        }
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
         }
     }
 }
@@ -302,6 +302,39 @@ impl Descender {
     #[inline]
     fn scratch_mut(&mut self) -> (&mut [u8; page::MAX_CELL], &mut [u8; page::MAX_CELL]) {
         (&mut self.scratch.key, &mut self.scratch.val)
+    }
+
+    #[inline]
+    fn clear_last_leaf(&mut self) {
+        if let Some(cache) = self.fast_inner.as_mut() {
+            cache.last_leaf = None;
+        }
+    }
+
+    #[inline]
+    fn update_last_leaf_after_split(
+        &mut self,
+        tree_uid: u64,
+        root_page: u64,
+        left_page: u64,
+        right_page: u64,
+        sep_be: u64,
+        target_be: u64,
+    ) {
+        if let Some(cache) = self.fast_inner.as_mut() {
+            if cache.tree_uid == tree_uid && cache.root_page == root_page {
+                if let Some(ref mut cached) = cache.last_leaf {
+                    if cached.leaf_page == left_page {
+                        if target_be >= sep_be {
+                            cached.leaf_page = right_page;
+                            cached.low_be = Some(sep_be);
+                        } else {
+                            cached.high_be = Some(sep_be);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Cached image of `page` if its frame's current version matches, without reading the pool.
@@ -1164,6 +1197,18 @@ fn direct_search_leaf(
     } else {
         None
     };
+    if let (Some(target_be), Some(last_idx)) = (target_u64, hdr.count.checked_sub(1)) {
+        let last_off = direct_slot_offset(w, last_idx)?;
+        let last_hdr = direct_u16(w, last_off)?;
+        let last_klen = usize::from(last_hdr & KEY_LEN_MASK);
+        if last_klen == 8 {
+            let start = last_off.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+            let end = start.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
+            if end <= page::PAGE_SIZE && w.read_u64_be(start)? < target_be {
+                return Ok(Err(hdr.count));
+            }
+        }
+    }
     let (mut lo, mut hi) = (0usize, hdr.count);
     while lo < hi {
         let mid = lo
@@ -1512,17 +1557,25 @@ impl Tree {
         d: &mut Descender,
         target_be: u64,
     ) -> Result<Option<(u64, Path)>> {
-        let epoch = self.inner_epoch.load(Ordering::Acquire);
         let root = self.root();
+        // Fast leaf-bounds check BEFORE touching `self.inner_epoch`: under B-link monotonicity
+        // (no leaf merges, keys only split right), a cached leaf covering `[low_be, high_be)`
+        // remains valid across other threads' splits without bouncing `inner_epoch` across cores;
+        // if this leaf itself split, `read_cell`/`modify` follows `right` and refreshes the cache.
+        if let Some(cache) = d.fast_inner.as_ref() {
+            if cache.tree_uid == self.uid && cache.root_page == root {
+                if let Some(cached) = cache.last_leaf {
+                    if cached.contains_bounds(target_be) {
+                        return Ok(Some((cached.leaf_page, cached.path())));
+                    }
+                }
+            }
+        }
+        let epoch = self.inner_epoch.load(Ordering::Acquire);
         let cache = d
             .fast_inner
             .get_or_insert_with(|| Box::new(FastInnerCache::new(self.uid, epoch, root)));
         cache.sync_epoch(self.uid, epoch, root);
-        if let Some(cached) = cache.last_leaf {
-            if cached.contains(target_be, epoch) {
-                return Ok(Some((cached.leaf_page, cached.path())));
-            }
-        }
         let vgen = cache.validation_gen;
         let mut page = root;
         let mut path = Path::new();
@@ -1570,7 +1623,6 @@ impl Tree {
                     high_be: next_high,
                     path_pages: path.pages,
                     path_len: path.len,
-                    epoch,
                 });
                 return Ok(Some((child, path)));
             }
@@ -1738,63 +1790,75 @@ impl Tree {
         };
         let cmp = self.compare();
         let mut moves = 0u64;
-        let (key_buf, val_buf) = d.scratch_mut();
-        loop {
-            let probed = match target_u64 {
-                Some(be) => pool.try_read_optimistic(leaf, |snap| {
-                    optimistic_leaf_lookup_bytes_u64(snap, be, key_buf, val_buf)
-                })?,
-                None if byte_order => pool.try_read_optimistic(leaf, |snap| {
-                    optimistic_leaf_lookup_bytes(snap, key, key_buf, val_buf)
-                })?,
-                None => pool.try_read_optimistic(leaf, |snap| {
-                    optimistic_leaf_lookup(snap, key, cmp, key_buf, val_buf)
-                })?,
-            };
-            if let Some((probe, ver)) = probed {
-                match probe {
-                    LeafProbe::MoveRight(next) => {
-                        leaf = step_right(pool, &mut moves, leaf, next)?;
-                        continue;
-                    }
-                    LeafProbe::Absent => {
-                        if let Some((res, needs_revalidate)) = f(None, true)? {
-                            if !needs_revalidate || pool.version(leaf)? == ver {
-                                return Ok(res);
+        let out = {
+            let (key_buf, val_buf) = d.scratch_mut();
+            loop {
+                let probed = match target_u64 {
+                    Some(be) => pool.try_read_optimistic(leaf, |snap| {
+                        optimistic_leaf_lookup_bytes_u64(snap, be, key_buf, val_buf)
+                    })?,
+                    None if byte_order => pool.try_read_optimistic(leaf, |snap| {
+                        optimistic_leaf_lookup_bytes(snap, key, key_buf, val_buf)
+                    })?,
+                    None => pool.try_read_optimistic(leaf, |snap| {
+                        optimistic_leaf_lookup(snap, key, cmp, key_buf, val_buf)
+                    })?,
+                };
+                if let Some((probe, ver)) = probed {
+                    match probe {
+                        LeafProbe::MoveRight(next) => {
+                            leaf = step_right(pool, &mut moves, leaf, next)?;
+                            continue;
+                        }
+                        LeafProbe::Absent => {
+                            if let Some((res, needs_revalidate)) = f(None, true)? {
+                                if !needs_revalidate || pool.version(leaf)? == ver {
+                                    break res;
+                                }
                             }
                         }
-                    }
-                    LeafProbe::Cell { flags, val_len } => {
-                        let value = val_buf.get(..val_len).ok_or_else(|| {
-                            LimboError::Corrupt("versioned page: cell value past scratch".into())
-                        })?;
-                        if let Some((res, needs_revalidate)) = f(Some(Cell { flags, value }), true)?
-                        {
-                            if !flags.versioned || !needs_revalidate || pool.version(leaf)? == ver {
-                                return Ok(res);
+                        LeafProbe::Cell { flags, val_len } => {
+                            let value = val_buf.get(..val_len).ok_or_else(|| {
+                                LimboError::Corrupt(
+                                    "versioned page: cell value past scratch".into(),
+                                )
+                            })?;
+                            if let Some((res, needs_revalidate)) =
+                                f(Some(Cell { flags, value }), true)?
+                            {
+                                if !flags.versioned
+                                    || !needs_revalidate
+                                    || pool.version(leaf)? == ver
+                                {
+                                    break res;
+                                }
                             }
                         }
                     }
                 }
+                let r = pool.read(leaf)?;
+                if page::beyond(&r, key, cmp)? {
+                    leaf = step_right(pool, &mut moves, leaf, page::right(&r)?)?;
+                    continue;
+                }
+                let cell = match page::search(&r, key, cmp)? {
+                    Ok(i) => Some(Cell {
+                        flags: page::flags(&r, i)?,
+                        value: page::value(&r, i)?,
+                    }),
+                    Err(_) => None,
+                };
+                break f(cell, false)?.map(|(res, _)| res).ok_or_else(|| {
+                    LimboError::InternalError(
+                        "versioned storage: latched cell callback requested retry".into(),
+                    )
+                })?;
             }
-            let r = pool.read(leaf)?;
-            if page::beyond(&r, key, cmp)? {
-                leaf = step_right(pool, &mut moves, leaf, page::right(&r)?)?;
-                continue;
-            }
-            let cell = match page::search(&r, key, cmp)? {
-                Ok(i) => Some(Cell {
-                    flags: page::flags(&r, i)?,
-                    value: page::value(&r, i)?,
-                }),
-                Err(_) => None,
-            };
-            return f(cell, false)?.map(|(res, _)| res).ok_or_else(|| {
-                LimboError::InternalError(
-                    "versioned storage: latched cell callback requested retry".into(),
-                )
-            });
+        };
+        if moves > 0 {
+            d.clear_last_leaf();
         }
+        Ok(out)
     }
 
     /// Inserts the longest prefix of strictly ascending byte-order `(key, value)` pairs in `rows`
@@ -2245,8 +2309,38 @@ impl Tree {
         if grew {
             self.pause_after_root_split();
         }
-        if let (Some(split), false) = (split, grew) {
-            self.post(pool, d, split, path.as_slice())?;
+        if moves > 0 {
+            d.clear_last_leaf();
+        }
+        if let Some(split) = split {
+            let split_hint = if !grew && byte_order {
+                <[u8; 8]>::try_from(key)
+                    .ok()
+                    .zip(<[u8; 8]>::try_from(split.separator.as_slice()).ok())
+                    .map(|(k, sep)| {
+                        (
+                            split.left,
+                            split.right,
+                            u64::from_be_bytes(sep),
+                            u64::from_be_bytes(k),
+                        )
+                    })
+            } else {
+                None
+            };
+            if !grew {
+                self.post(pool, d, split, path.as_slice())?;
+            }
+            if let Some((left_p, right_p, sep_be, target_be)) = split_hint {
+                d.update_last_leaf_after_split(
+                    self.uid,
+                    self.root(),
+                    left_p,
+                    right_p,
+                    sep_be,
+                    target_be,
+                );
+            }
         }
         Ok(out)
     }
@@ -2578,23 +2672,27 @@ impl Tree {
         Ok(out)
     }
 
-    /// Clears every cell's versions and drops removed rows' cells (recovery: no snapshot outlives
-    /// the process, decision 8). A leaf is written only if a cell of it needs this, so leaves
-    /// without one stay clean; recovery runs alone, so none changes between the read and the write.
+    /// Drops removed rows' tombstone cells on recovery (no snapshot outlives the process, decision
+    /// 8). Live cells whose `versioned` bit is set remain universally visible when `t.heads` is
+    /// empty (`head_state == 0`), so leaves without tombstones stay clean and avoid dirtying
+    /// multi-GB databases on reopen; leaves that do hold tombstones clear both tombstones and
+    /// `versioned` flags under one write latch.
     pub fn clear_versions(&self, pool: &Pool, d: &mut Descender) -> Result<()> {
         let mut leaf = self.leftmost(pool, d)?;
         let mut moves = 0u64;
         loop {
-            let (flagged, right) = {
+            let (has_removed, right) = {
                 let r = pool.read(leaf)?;
-                let mut flagged = false;
+                let mut has_removed = false;
                 for i in 0..page::count(&r)? {
-                    let f = page::flags(&r, i)?;
-                    flagged |= f.versioned || f.removed;
+                    if page::flags(&r, i)?.removed {
+                        has_removed = true;
+                        break;
+                    }
                 }
-                (flagged, page::right(&r)?)
+                (has_removed, page::right(&r)?)
             };
-            if flagged {
+            if has_removed {
                 let mut w = pool.write(leaf)?;
                 // Each turn removes a cell or moves past one.
                 let mut i = 0usize;
