@@ -2681,6 +2681,7 @@ mod tests {
     /// is left waiting on it, and `t` still empty to the connection.
     #[test]
     fn a_switch_dropped_with_its_transaction_open_rolls_it_back() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         let (conn, tree) = conn_with_t();
         let main = conn.versioned.as_ref().unwrap().clone();
         let beside = super::Switch::new(main.storage.clone());
@@ -2702,6 +2703,7 @@ mod tests {
     /// after.
     #[test]
     fn a_connection_dropped_with_its_switchs_transaction_open_rolls_it_back() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         let (conn, tree) = conn_with_t();
         let main = conn.versioned.as_ref().unwrap().clone();
         hold_a_write(&main, tree);
@@ -2717,6 +2719,7 @@ mod tests {
     /// none after, though the closed connection's drop rolls back nothing.
     #[test]
     fn a_connection_closed_with_its_switchs_transaction_open_rolls_it_back() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         let (conn, tree) = conn_with_t();
         let main = conn.versioned.as_ref().unwrap().clone();
         hold_a_write(&main, tree);

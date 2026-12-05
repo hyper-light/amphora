@@ -2202,7 +2202,7 @@ pub struct TxnScratch {
     key_pool_cap_charged: u64,
     key_pool_keys_charged: u64,
     trees: Vec<u64>,
-    locked: Vec<(u64, Vec<u8>)>,
+    locked: Vec<LockedRow>,
     reads: Reads,
     /// The charge for the capacity `trees`, `locked` and `reads` keep: the next transaction's
     /// `read_bytes` starts at it.
@@ -2237,7 +2237,7 @@ struct TxnScratchParts {
     key_pool_cap_charged: u64,
     key_pool_keys_charged: u64,
     trees: Vec<u64>,
-    locked: Vec<(u64, Vec<u8>)>,
+    locked: Vec<LockedRow>,
     reads: Reads,
     retained_charged: u64,
     ewma_redo_bytes: u64,
@@ -2485,8 +2485,8 @@ pub struct Txn {
     /// Head-entry bytes charged through this transaction's [`CreditLease`] during `VTree::take`,
     /// folded into `lease.record_txn_footprint` so adaptive refill quanta cover version-head churn.
     head_bytes_charged: u64,
-    /// The charge for its reads, plus, when it began from a [`TxnScratch`], the capacity that
-    /// scratch's `reads`, `trees` and `locked` kept.
+    /// The charge for its reads and for the capacity `locked` grew to, plus, when it began from a
+    /// [`TxnScratch`], the capacity that scratch's `reads`, `trees` and `locked` kept.
     read_bytes: u64,
     rules: Rules,
     /// Whether its reads stand as PostgreSQL's SIREAD locks: kept past its commit for the SSI
@@ -2496,9 +2496,11 @@ pub struct Txn {
     /// Where its running statement reads, kept open while the statement's changes are made against
     /// later commits ([`Clock::follow`]): `start` is then the newest it follows.
     reading: Option<Ts>,
-    /// The rows it locked at a version its statement's snapshot doesn't see ([`VTree::lock`]): one
-    /// that its statement then left as it was is put back as it was, unchanged, at its commit.
-    locked: Vec<(u64, Vec<u8>)>,
+    /// The rows [`VTree::lock`] took for it, in lock order, each by its entry in `changed` (so a
+    /// rollback to a [`Savepoint`] drops the ones taken after it with them): one its statement
+    /// then left as it was is put back as it was, unchanged, at its commit. Its capacity is
+    /// charged in `read_bytes`.
+    locked: Vec<LockedRow>,
     /// Upper bound inside `changed` (`..fww_subsumed_end`) of keys inserted by
     /// `put_sorted_fresh_batch` / `put_sorted_fresh_rowid_batch` without recording a separate
     /// point read; `rollback_to` restores point reads for `sp.changed..fww_subsumed_end` before
@@ -3918,6 +3920,7 @@ impl Txn {
             ops_bytes: self.redo.len(),
             ops_count: self.redo.op_count(),
             changed: self.changed.len(),
+            locked: self.locked.len(),
             arena_mark: self.arena.as_ref().map(TxnArena::mark),
             rowid_trees_len: self.rowid_trees.len(),
             rowid_marks,
@@ -4083,6 +4086,67 @@ impl Txn {
             .and_then(|pos| self.inline_writes.get_mut(pos))
         {
             loc.hint = hint;
+        }
+    }
+
+    /// Room for one more row in `locked`, its capacity charged in `read_bytes`, made before
+    /// [`VTree::lock`] takes the row so that recording the lock is never refused after the take.
+    fn reserve_lock(&mut self, budget: &Arc<HierarchicalBudget>) -> Result<()> {
+        let needed = self
+            .locked
+            .len()
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let mut cap_charged = capacity_bytes(&self.locked);
+        let mut payer = CreditPayer {
+            lease: &mut self.credit_lease,
+            budget,
+        };
+        grow_vec_budgeted(
+            &mut self.locked,
+            needed,
+            &mut cap_charged,
+            &mut self.read_bytes,
+            &mut payer,
+            "a transaction's locked rows",
+        )?;
+        Ok(())
+    }
+
+    /// Records the row [`VTree::lock`] just took, `changed`'s last entry, in the room
+    /// [`Txn::reserve_lock`] made.
+    fn push_lock(&mut self, tree: u64, key: &[u8]) -> Result<()> {
+        let changed = self.changed.len().checked_sub(1);
+        let taken_last = changed
+            .and_then(|i| self.changed.get(i))
+            .is_some_and(|(t, k)| *t == tree && k.as_slice() == key);
+        let (Some(changed), true, true) = (
+            changed,
+            taken_last,
+            self.locked.len() < self.locked.capacity(),
+        ) else {
+            return Err(LimboError::InternalError(
+                "versioned storage: a lock recorded without its take or its reserved room".into(),
+            ));
+        };
+        self.locked.push(LockedRow {
+            changed,
+            written: false,
+        });
+        Ok(())
+    }
+
+    /// Its put or remove of `(tree, key)` was just recorded: when that row is its newest lock,
+    /// its commit knows without a look at the redo that the lock is no row to put back.
+    fn note_written(&mut self, tree: u64, key: &[u8]) {
+        if let Some(last) = self.locked.last_mut() {
+            if self
+                .changed
+                .get(last.changed)
+                .is_some_and(|(t, k)| *t == tree && k.as_slice() == key)
+            {
+                last.written = true;
+            }
         }
     }
 
@@ -4851,15 +4915,26 @@ impl Drop for Txn {
     }
 }
 
+/// A row [`VTree::lock`] took for a transaction ([`Txn::locked`]): `changed` indexes its entry in
+/// the transaction's `changed`. `written` is set once a put or remove of the row follows while it
+/// is the newest lock ([`Txn::note_written`]), and cleared by a rollback to a [`Savepoint`];
+/// clear, the commit looks the row up in the redo to know whether it was written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct LockedRow {
+    changed: usize,
+    written: bool,
+}
+
 /// A place in a transaction to roll back to: byte offset and op count in [`RedoBuf`], changed
-/// row count, and [`TxnArena`] savepoint mark when it was taken. Good until the transaction rolls
-/// back to one taken before it.
+/// and locked row counts, and [`TxnArena`] savepoint mark when it was taken. Good until the
+/// transaction rolls back to one taken before it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Savepoint {
     txn: u64,
     ops_bytes: usize,
     ops_count: u32,
     changed: usize,
+    locked: usize,
     arena_mark: Option<SavepointMark>,
     rowid_trees_len: usize,
     rowid_marks: [RowidTreeMark; ROWID_INLINE_TREES],
@@ -9118,6 +9193,7 @@ impl VTree {
     ) -> Result<Locked> {
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
+        txn.reserve_lock(clock.budget.credit_budget())?;
         let mut take = |txn: &mut Txn| {
             self.tree.modify(pool, d, key, |cell| {
                 let shard = self.heads(key)?;
@@ -9199,7 +9275,7 @@ impl VTree {
         // Held or moved, the row taken is no change of the transaction's until it writes it:
         // its commit puts the row back unwritten, and a rollback to a later savepoint resets it.
         if took {
-            txn.locked.push((self.id, key.to_vec()));
+            txn.push_lock(self.id, key)?;
         }
         if newest <= seen {
             return Ok(Locked::Held);
@@ -9416,6 +9492,7 @@ impl VTree {
                 );
                 drop(heads);
                 txn.redo.push_put_unchecked_cap(self.id, key, value)?;
+                txn.note_written(self.id, key);
                 txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
                 let flags = Flags {
                     versioned: true,
@@ -9773,7 +9850,7 @@ impl VTree {
                             clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                             return Err(txn.taken(None));
                         }
-                        _ => {}
+                        Writer::Open(_) | Writer::Committed(_) | Writer::Aborted => {}
                     }
                 }
                 if self.graveyard_has_newer_delete(key, txn.start) {
@@ -9814,6 +9891,7 @@ impl VTree {
                 }
             };
             txn.redo.push_remove_unchecked_cap(self.id, key)?;
+            txn.note_written(self.id, key);
             txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
             let flags = Flags {
                 versioned: true,
@@ -13010,10 +13088,10 @@ impl Versioned {
     /// The rows `txn` locked and left as they were ([`VTree::lock`]) are no change of its: put back,
     /// so that no snapshot older than its commit takes one for changed (19's row locks are none).
     fn put_back_unwritten(&self, txn: &mut Txn, d: &mut Descender) -> Result<()> {
-        if txn.locked.is_empty() {
+        if txn.locked.iter().all(|l| l.written) {
+            txn.locked.clear();
             return Ok(());
         }
-        let locked = std::mem::take(&mut txn.locked);
         let back: FxHashSet<(u64, Vec<u8>)> = {
             let mut written: FxHashSet<Row<'_>> = FxHashSet::default();
             for op in OpIter::new(txn.redo.as_bytes()) {
@@ -13029,13 +13107,20 @@ impl Versioned {
                 }
             }
             let mut back = FxHashSet::default();
-            for (tree, key) in locked {
-                if !written.contains(&(tree, key.as_slice())) {
-                    back.insert((tree, key));
+            for lock in txn.locked.iter().filter(|l| !l.written) {
+                let (tree, key) = txn.changed.get(lock.changed).ok_or_else(|| {
+                    LimboError::InternalError(
+                        "versioned storage: a lock past its transaction's changes".into(),
+                    )
+                })?;
+                if !written.contains(&(*tree, key.as_slice())) {
+                    back.insert((*tree, key.clone()));
                 }
             }
             back
         };
+        // `changed` is compacted below: its indexes in `locked` end here.
+        txn.locked.clear();
         if back.is_empty() {
             return Ok(());
         }
@@ -14061,6 +14146,7 @@ impl Versioned {
             || sp.ops_bytes > txn.redo.len()
             || sp.ops_count > txn.redo.op_count()
             || sp.changed > txn.changed.len()
+            || sp.locked > txn.locked.len()
             || sp.rowid_trees_len > txn.rowid_trees.len()
             || rowid_mark_invalid
         {
@@ -14173,7 +14259,13 @@ impl Versioned {
                     continue;
                 }
                 let value = then.get(&row).copied();
-                let locked = || txn.locked.iter().any(|(t, k)| (*t, k.as_slice()) == row);
+                let locked = || {
+                    txn.locked.iter().any(|l| {
+                        txn.changed
+                            .get(l.changed)
+                            .is_some_and(|(t, k)| (*t, k.as_slice()) == row)
+                    })
+                };
                 if value.is_none() && !locked() {
                     return Err(LimboError::InternalError(
                         "versioned storage: a row changed before a savepoint with no change of it"
@@ -14252,6 +14344,12 @@ impl Versioned {
         txn.redo.bytes.truncate(sp.ops_bytes);
         txn.redo.op_count = sp.ops_count;
         txn.changed.truncate(sp.changed);
+        // The locks taken after `sp` index the changes just dropped; a write of a lock kept that
+        // came after `sp` is undone, so the commit looks each kept one up in the redo again.
+        txn.locked.truncate(sp.locked);
+        for lock in &mut txn.locked {
+            lock.written = false;
+        }
         txn.fww_subsumed_end = txn.fww_subsumed_end.min(sp.changed);
         self.rollback_rowid_trees_to(&mut txn.rowid_trees, sp.rowid_trees_len, &sp.rowid_marks)?;
 
@@ -15007,6 +15105,7 @@ mod tests {
     /// start (no credit kept for the head never made).
     #[test]
     fn a_refused_put_after_an_inline_prune_keeps_no_credit() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         let v = Versioned::new(64, 2, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
             .unwrap()
             .with_validation(Validation::Snapshot)
@@ -15858,6 +15957,51 @@ mod tests {
         assert_eq!(v.versioned_rows(), 0);
     }
 
+    /// Do: under a 16 KiB budget, one transaction takes a savepoint, then 10,000 times locks a
+    /// committed row at the version its snapshot sees and rolls back to the savepoint; then it
+    /// commits. Expect: each lock `Held`, each rollback leaving the transaction no change and no
+    /// lock, the budget holding the same after every round as after the first, and the row
+    /// unchanged by the commit: another transaction begun before it changes it (T-PG.15.1).
+    #[test]
+    fn locks_rolled_back_to_a_savepoint_leave_no_lock_and_no_charge() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
+        let v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Snapshot)
+            .with_budget(16 * 1024);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut first = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut first, b"k", b"0")
+            .unwrap();
+        v.commit(first, &mut d).unwrap();
+        let mut b = v.clock.begin().unwrap();
+        b.isolate(Rules {
+            validation: Some(Validation::Snapshot),
+            waits: true,
+            follows: true,
+        });
+        let mut other = v.clock.begin().unwrap();
+        let seen = b.snapshot().start;
+        let sp = b.savepoint();
+        let mut held_after_first = None;
+        for round in 0..10_000u32 {
+            assert_eq!(
+                t.lock(&v.pool, &mut d, &v.clock, &mut b, b"k", seen)
+                    .unwrap(),
+                Locked::Held
+            );
+            v.rollback_to(&mut b, sp, &mut d).unwrap();
+            assert_eq!((b.changed.len(), b.locked.len()), (0, 0), "round {round}");
+            let held = v.budget_held();
+            assert_eq!(*held_after_first.get_or_insert(held), held, "round {round}");
+        }
+        v.commit(b, &mut d).unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut other, b"k", b"1")
+            .unwrap();
+        v.commit(other, &mut d).unwrap();
+    }
+
     /// Do: two open transactions change the same row; then one commits and a transaction begun
     /// before that commit changes the row. Expect: the second writer refused each time
     /// (`WriteWriteConflict`); a transaction begun after the commit may change it.
@@ -16585,6 +16729,7 @@ mod tests {
     /// its reads were lost, so it can't be validated (before, it committed unvalidated).
     #[test]
     fn g8_4_3_reads_lost_to_a_refused_escalation_refuse_the_commit() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         let v = db().with_budget(64 * 1024);
         let t = v.tree(0).unwrap();
         let mut d = Descender::new();
@@ -16651,6 +16796,7 @@ mod tests {
     /// unset, each writer runs 200 transactions.
     #[test]
     fn g8_2_a_long_reader_under_32_writers_keeps_memory_within_budget() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use std::sync::atomic::AtomicBool;
         let rows: u16 = 512;
         let width = 64usize;
@@ -17660,11 +17806,34 @@ mod tests {
         }
         assert!(filled > 0);
 
+        struct SendOnWake(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
+        impl std::task::Wake for SendOnWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                let _ = self.0.lock().unwrap().send(());
+            }
+        }
+        let holder = t1.id;
+        assert_eq!(v.clock.writers_of(0), 1);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let waker = Waker::from(std::sync::Arc::new(SendOnWake(std::sync::Mutex::new(
+            wake_tx,
+        ))));
+        assert!(v.clock.wait_for(None, holder, &waker).unwrap());
+        // Bounds a missed wake to a failure instead of a hang; asserts nothing about speed.
+        let blocked =
+            std::thread::spawn(move || wake_rx.recv_timeout(std::time::Duration::from_secs(60)));
         let abort_res = v.abort(t1, &mut d);
         assert!(
             matches!(abort_res, Err(LimboError::DatabaseFull)),
             "expected DatabaseFull on refused restore split, got {abort_res:?}"
         );
+        assert_eq!(
+            blocked.join().unwrap(),
+            Ok(()),
+            "the holder's waiter is woken"
+        );
+        assert_eq!(v.clock.writers_of(0), 0);
+        assert!(!v.clock.wait_for(None, holder, &waker).unwrap());
 
         // Drop `t` and `v` while keeping `budget_inner` alive so any leaked charge would remain
         // visible in `held()`, `taken()`, and `source.held()`.

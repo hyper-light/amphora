@@ -6785,6 +6785,7 @@ mod tests {
     /// `SerializationFailure`.
     #[test]
     fn leaf_batched_rowid_insert_savepoint_rollback_refuses_g2_write_skew_precision_occ_and_ssi() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use super::super::version::{Rules, Validation};
 
         // Part 1: Two-connection SQL G2 write-skew check on default SQLite (`Validation::Precision`)

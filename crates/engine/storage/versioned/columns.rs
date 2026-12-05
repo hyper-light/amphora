@@ -9543,6 +9543,7 @@ mod tests {
 
     #[test]
     fn cb1_blocks_are_granted_before_they_are_built() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         let rows: Rowset = (0u32..600)
             .map(|i| {
                 (
@@ -10081,6 +10082,7 @@ mod tests {
     /// fresh snapshot as the rows do.
     #[test]
     fn w3c2a_a_rebuild_refused_carrying_a_change_over_leaves_the_copy_as_it_was() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         let db = Database::open(Arc::new(Simulated::new(41, 1).unwrap()), 2_000, 1, cmp).unwrap();
         let feed = Arc::new(Feed::new(
             0,
@@ -10188,6 +10190,7 @@ mod tests {
     /// leaks 0 bytes on mid-build `MemoryBudget` refusal.
     #[test]
     fn w3c2d_wide_rows_compress_columnar_and_return_exact_grant() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use crate::storage::versioned::memory::Capped;
         use crate::types::{ImmutableRecord, Value};
 
@@ -13750,6 +13753,7 @@ mod tests {
     /// tracking pressure-compacted builds on wide uniform and heterogeneous tables.
     #[test]
     fn w3c2d_r11_sized_for_retry_bounded_heap_stack_and_heterogeneous_compaction() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use crate::storage::versioned::memory::Capped;
         use crate::types::{ImmutableRecord, Value};
 
