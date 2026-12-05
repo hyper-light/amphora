@@ -30,6 +30,16 @@ const SYNTAX_ERROR: &str = "42601";
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
 const INVALID_PARAMETER_VALUE: &str = "22023";
 
+/// gram.y's CAS_* bits: ConstraintAttributeElem's values, which processCASbits reads.
+const CAS_NOT_DEFERRABLE: i32 = 0x01;
+const CAS_DEFERRABLE: i32 = 0x02;
+const CAS_INITIALLY_IMMEDIATE: i32 = 0x04;
+const CAS_INITIALLY_DEFERRED: i32 = 0x08;
+const CAS_NOT_VALID: i32 = 0x10;
+const CAS_NO_INHERIT: i32 = 0x20;
+const CAS_NOT_ENFORCED: i32 = 0x40;
+const CAS_ENFORCED: i32 = 0x80;
+
 /// 19's refusal: its SQLSTATE, the ErrorResponse cursor (1-based characters, 0 for none) and message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -140,8 +150,38 @@ pub enum Value {
         distinct: bool,
         list: Vec<NodeId>,
     },
+    /// opt_column_and_period_list's `list_make2(columnList, optionalPeriodName)`.
+    ColumnsAndPeriod {
+        columns: Vec<NodeId>,
+        period: Option<NodeId>,
+    },
+    /// key_action's KeyAction.
+    KeyAction(KeyAction),
+    /// key_actions' KeyActions.
+    KeyActions {
+        update: KeyAction,
+        delete: KeyAction,
+    },
     /// A value an unported action would have made: the statement is answered 0A000.
     Unported,
+}
+
+/// parsenodes.h's KeyAction: a foreign key's FKCONSTR_ACTION_* and ON DELETE SET NULL / SET
+/// DEFAULT's columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyAction {
+    pub action: char,
+    pub cols: Vec<NodeId>,
+}
+
+impl KeyAction {
+    /// FKCONSTR_ACTION_NOACTION with no columns, key_actions' default for an action not given.
+    fn no_action() -> Self {
+        Self {
+            action: 'a',
+            cols: Vec::new(),
+        }
+    }
 }
 
 /// One reduce: the rule's right-hand side values ($1 at index 0) and locations (@1), the arena, and
@@ -193,6 +233,13 @@ impl Reduce<'_> {
         }
     }
 
+    fn key_action(&mut self, n: usize) -> Result<KeyAction, Refusal> {
+        match self.take(n) {
+            Value::KeyAction(action) => Ok(action),
+            _ => Err(fault()),
+        }
+    }
+
     fn group(&mut self, n: usize) -> Result<(bool, Vec<NodeId>), Refusal> {
         match self.take(n) {
             Value::Group { distinct, list } => Ok((distinct, list)),
@@ -232,7 +279,12 @@ impl Reduce<'_> {
 
     /// An `ereport(ERROR, ..., parser_errposition(@n))` in an action: the cursor at `@n`, none
     /// for an empty rule's -1.
-    fn refuse(&self, sqlstate: &'static str, n: usize, message: &'static str) -> Refusal {
+    fn refuse(
+        &self,
+        sqlstate: &'static str,
+        n: usize,
+        message: impl Into<Cow<'static, str>>,
+    ) -> Refusal {
         let cursor = self
             .at(n)
             .ok()
@@ -384,6 +436,8 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         291 => (0xdc8a_b7d1_3e26_151c, alter_table),
         // alter_table_cmds: alter_table_cmd
         312 => (0x0fda_94aa_d7e7_3ffc, list1),
+        // alter_table_cmds: alter_table_cmds ',' alter_table_cmd
+        313 => (0x70d9_d994_219c_97c1, append),
         // alter_table_cmd: ADD_P TableConstraint
         342 => (0x0079_2405_28f5_b05a, add_constraint),
         // reloptions: '(' reloption_list ')'
@@ -459,10 +513,15 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         514 => (0x9113_5026_c13a_e4a7, top),
         // ColConstraintElem: NOT NULL_P opt_no_inherit
         517 => (0x580c_856a_167c_3fc2, not_null),
+        // TableConstraint: CONSTRAINT name ConstraintElem
+        554 => (0xba38_2256_3a8c_9924, named_constraint),
         // TableConstraint: ConstraintElem
         555 => (0x9113_5026_c13a_e4a7, top),
         // ConstraintElem: PRIMARY KEY '(' columnList opt_without_overlaps ')' opt_c_include opt_definition OptConsTableSpace
         560 => (0x5cb7_b4ab_11fe_3203, primary_key),
+        // ConstraintElem: FOREIGN KEY '(' columnList optionalPeriodName ')' REFERENCES qualified_name
+        //     opt_column_and_period_list key_match key_actions ConstraintAttributeSpec
+        563 => (0x9e6e_5bdb_b13d_7bfa, foreign_key),
         // opt_no_inherit: /* EMPTY */
         569 => (0x0669_4456_7c57_3476, |_| Ok(Value::Bool(false))),
         // opt_without_overlaps: /* EMPTY */
@@ -475,10 +534,90 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         574 => (0x41fd_9d1b_bdab_ed5c, list1),
         // columnList: columnList ',' columnElem
         575 => (0x6976_767c_5e07_8201, append),
+        // optionalPeriodName: ',' PERIOD columnElem
+        576 => (0x6822_2462_70b2_809f, |r| Ok(Value::Node(r.node(3)?))),
+        // optionalPeriodName: /*EMPTY*/
+        577 => (0xed9d_934b_8c0d_7674, null),
+        // opt_column_and_period_list: '(' columnList optionalPeriodName ')'
+        578 => (0x5e59_ec9e_e55e_b01c, |r| {
+            let columns = r.list(2)?;
+            let period = r.node(3)?;
+            Ok(Value::ColumnsAndPeriod { columns, period })
+        }),
+        // opt_column_and_period_list: /*EMPTY*/
+        579 => (0xad69_e4ab_fa89_5c11, |_| {
+            Ok(Value::ColumnsAndPeriod {
+                columns: Vec::new(),
+                period: None,
+            })
+        }),
         // columnElem: ColId
         580 => (0x7baf_b980_ab5f_c89c, make_string),
         // opt_c_include: /* EMPTY */
         582 => (0x1e2a_fd0a_a524_9ce8, nil),
+        // key_match: MATCH FULL
+        583 => (0x79ea_af98_91aa_2dfa, |_| Ok(Value::Char('f'))),
+        // key_match: MATCH PARTIAL
+        584 => (0x4ac9_8f1f_e8e1_ba90, |r| {
+            Err(r.refuse(
+                FEATURE_NOT_SUPPORTED,
+                1,
+                "MATCH PARTIAL not yet implemented",
+            ))
+        }),
+        // key_match: MATCH SIMPLE
+        585 => (0x1149_cfc5_3997_ea8d, |_| Ok(Value::Char('s'))),
+        // key_match: /*EMPTY*/
+        586 => (0x1149_cfc5_3997_ea8d, |_| Ok(Value::Char('s'))),
+        // key_actions: key_update
+        593 => (0x5d29_ed9a_1bbb_3170, |r| {
+            let update = r.key_action(1)?;
+            Ok(Value::KeyActions {
+                update,
+                delete: KeyAction::no_action(),
+            })
+        }),
+        // key_actions: key_delete
+        594 => (0x5171_3092_9574_eba6, |r| {
+            let delete = r.key_action(1)?;
+            Ok(Value::KeyActions {
+                update: KeyAction::no_action(),
+                delete,
+            })
+        }),
+        // key_actions: key_update key_delete
+        595 => (0x49be_65a8_98f3_183b, |r| {
+            let update = r.key_action(1)?;
+            let delete = r.key_action(2)?;
+            Ok(Value::KeyActions { update, delete })
+        }),
+        // key_actions: key_delete key_update
+        596 => (0xbfb4_7ad3_7320_5d1f, |r| {
+            let delete = r.key_action(1)?;
+            let update = r.key_action(2)?;
+            Ok(Value::KeyActions { update, delete })
+        }),
+        // key_actions: /*EMPTY*/
+        597 => (0x4718_69ef_2835_dcaf, |_| {
+            Ok(Value::KeyActions {
+                update: KeyAction::no_action(),
+                delete: KeyAction::no_action(),
+            })
+        }),
+        // key_update: ON UPDATE key_action
+        598 => (0x25ac_96fe_605d_867d, key_update),
+        // key_delete: ON DELETE_P key_action
+        599 => (0x053d_8c8c_d10d_d0b6, |r| Ok(r.take(3))),
+        // key_action: NO ACTION
+        600 => (0x071f_ef7c_70a1_1de7, |_| Ok(key_action('a', Vec::new()))),
+        // key_action: RESTRICT
+        601 => (0xe69d_2057_2539_d118, |_| Ok(key_action('r', Vec::new()))),
+        // key_action: CASCADE
+        602 => (0x6177_f32f_1e5b_61c2, |_| Ok(key_action('c', Vec::new()))),
+        // key_action: SET NULL_P opt_column_list
+        603 => (0x8abb_0d34_d746_c24c, |r| Ok(key_action('n', r.list(3)?))),
+        // key_action: SET DEFAULT opt_column_list
+        604 => (0xfd4f_6207_8d3a_1740, |r| Ok(key_action('d', r.list(3)?))),
         // OptInherit: /* EMPTY */
         606 => (0x1e2a_fd0a_a524_9ce8, nil),
         // OptPartitionSpec: PartitionSpec
@@ -515,6 +654,30 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         742 => (0xa50c_a63f_49f4_3a48, nil),
         // ConstraintAttributeSpec: /* EMPTY */
         845 => (0xcc31_e8d4_7f4c_796f, |_| Ok(Value::Int(0))),
+        // ConstraintAttributeSpec: ConstraintAttributeSpec ConstraintAttributeElem
+        846 => (0xc49d_908b_ac46_c9ab, constraint_attributes),
+        // ConstraintAttributeElem: NOT DEFERRABLE
+        847 => (0x3e1d_f0af_0cc4_d2e3, |_| {
+            Ok(Value::Int(CAS_NOT_DEFERRABLE))
+        }),
+        // ConstraintAttributeElem: DEFERRABLE
+        848 => (0xe1e4_46b2_dd2b_958d, |_| Ok(Value::Int(CAS_DEFERRABLE))),
+        // ConstraintAttributeElem: INITIALLY IMMEDIATE
+        849 => (0xaab0_a48d_0d88_cbb6, |_| {
+            Ok(Value::Int(CAS_INITIALLY_IMMEDIATE))
+        }),
+        // ConstraintAttributeElem: INITIALLY DEFERRED
+        850 => (0x9ce0_c553_f1b0_d44e, |_| {
+            Ok(Value::Int(CAS_INITIALLY_DEFERRED))
+        }),
+        // ConstraintAttributeElem: NOT VALID
+        851 => (0x4617_eec1_f822_6845, |_| Ok(Value::Int(CAS_NOT_VALID))),
+        // ConstraintAttributeElem: NO INHERIT
+        852 => (0x3325_3e86_34cb_ddde, |_| Ok(Value::Int(CAS_NO_INHERIT))),
+        // ConstraintAttributeElem: NOT ENFORCED
+        853 => (0xff21_1e6e_942d_b0ab, |_| Ok(Value::Int(CAS_NOT_ENFORCED))),
+        // ConstraintAttributeElem: ENFORCED
+        854 => (0xd6aa_7cef_5c43_87c1, |_| Ok(Value::Int(CAS_ENFORCED))),
         // def_arg: NumericOnly
         892 => (0x9396_22ca_37a3_3dd2, top),
         // DropStmt: DROP object_type_any_name IF_P EXISTS any_name_list opt_drop_behavior
@@ -1958,9 +2121,7 @@ fn not_null(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })))
 }
 
-/// `ConstraintElem: PRIMARY KEY '(' columnList ...`; CONSTR_PRIMARY is 6. processCASbits with no
-/// bits only clears deferrable and initdeferred; any bits come from ConstraintAttributeSpec's
-/// unported rules, so a statement with them declines as unported.
+/// `ConstraintElem: PRIMARY KEY '(' columnList ...`; CONSTR_PRIMARY is 6.
 fn primary_key(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     let location = r.at(1)?;
     let keys = r.list(4)?;
@@ -1968,11 +2129,12 @@ fn primary_key(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     let including = r.list(7)?;
     let options = r.list(8)?;
     let indexspace = r.opt_string(9)?;
-    if r.int(10)? != 0 {
-        return Ok(Value::Unported);
-    }
+    let bits = r.int(10)?;
+    let cas = cas_bits(r, bits, 10, "PRIMARY KEY", false)?;
     r.make(Node::Constraint(Box::new(Constraint {
         contype: 6,
+        deferrable: cas.deferrable,
+        initdeferred: cas.initdeferred,
         keys,
         without_overlaps,
         including,
@@ -1981,6 +2143,165 @@ fn primary_key(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
         location,
         ..Constraint::default()
     })))
+}
+
+/// `ConstraintElem: FOREIGN KEY '(' columnList optionalPeriodName ')' REFERENCES qualified_name
+/// opt_column_and_period_list key_match key_actions ConstraintAttributeSpec`; CONSTR_FOREIGN is 9.
+fn foreign_key(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let location = r.at(1)?;
+    let mut fk_attrs = r.list(4)?;
+    let fk_period = r.node(5)?;
+    let pktable = r.node(8)?;
+    let Value::ColumnsAndPeriod {
+        columns: mut pk_attrs,
+        period: pk_period,
+    } = r.take(9)
+    else {
+        return Err(fault());
+    };
+    let fk_matchtype = r.char(10)?;
+    let Value::KeyActions { update, delete } = r.take(11) else {
+        return Err(fault());
+    };
+    let bits = r.int(12)?;
+    let cas = cas_bits(r, bits, 12, "FOREIGN KEY", true)?;
+    let fk_with_period = fk_period.is_some();
+    fk_attrs.extend(fk_period);
+    let pk_with_period = pk_period.is_some();
+    pk_attrs.extend(pk_period);
+    r.make(Node::Constraint(Box::new(Constraint {
+        contype: 9,
+        deferrable: cas.deferrable,
+        initdeferred: cas.initdeferred,
+        is_enforced: cas.is_enforced,
+        skip_validation: cas.not_valid,
+        initially_valid: !cas.not_valid,
+        pktable,
+        fk_attrs,
+        pk_attrs,
+        fk_with_period,
+        pk_with_period,
+        fk_matchtype,
+        fk_upd_action: update.action,
+        fk_del_action: delete.action,
+        fk_del_set_cols: delete.cols,
+        location,
+        ..Constraint::default()
+    })))
+}
+
+/// `TableConstraint: CONSTRAINT name ConstraintElem`: the element's constraint, named, at CONSTRAINT.
+fn named_constraint(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let conname = r.string(2)?;
+    let location = r.at(1)?;
+    let def = r.node(3)?.ok_or_else(fault)?;
+    let Node::Constraint(constraint) = r.tree.get_mut(def)? else {
+        return Err(fault());
+    };
+    constraint.conname = Some(conname);
+    constraint.location = location;
+    Ok(Value::Node(Some(def)))
+}
+
+/// A key_action's KeyAction.
+fn key_action(action: char, cols: Vec<NodeId>) -> Value {
+    Value::KeyAction(KeyAction { action, cols })
+}
+
+/// `key_update: ON UPDATE key_action`: a column list is ON DELETE's alone.
+fn key_update(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let action = r.key_action(3)?;
+    if action.cols.is_empty() {
+        return Ok(Value::KeyAction(action));
+    }
+    let message = if action.action == 'n' {
+        "a column list with SET NULL is only supported for ON DELETE actions"
+    } else {
+        "a column list with SET DEFAULT is only supported for ON DELETE actions"
+    };
+    Err(r.refuse(FEATURE_NOT_SUPPORTED, 1, message))
+}
+
+/// `ConstraintAttributeSpec: ConstraintAttributeSpec ConstraintAttributeElem`: the bits together,
+/// refused 42601 at the element where they conflict.
+fn constraint_attributes(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let spec = r.int(1)? | r.int(2)?;
+    let both = |a: i32, b: i32| (spec & (a | b)) == (a | b);
+    if both(CAS_NOT_DEFERRABLE, CAS_INITIALLY_DEFERRED) {
+        return Err(r.refuse(
+            SYNTAX_ERROR,
+            2,
+            "constraint declared INITIALLY DEFERRED must be DEFERRABLE",
+        ));
+    }
+    if both(CAS_NOT_DEFERRABLE, CAS_DEFERRABLE)
+        || both(CAS_INITIALLY_IMMEDIATE, CAS_INITIALLY_DEFERRED)
+        || both(CAS_NOT_ENFORCED, CAS_ENFORCED)
+    {
+        return Err(r.refuse(SYNTAX_ERROR, 2, "conflicting constraint properties"));
+    }
+    Ok(Value::Int(spec))
+}
+
+/// The flags processCASbits sets on a constraint.
+#[derive(Default)]
+struct Cas {
+    deferrable: bool,
+    initdeferred: bool,
+    is_enforced: bool,
+    not_valid: bool,
+}
+
+/// processCASbits for PRIMARY KEY's and FOREIGN KEY's calls: both pass DEFERRABLE and INITIALLY
+/// DEFERRED's flags, FOREIGN KEY's (`validates`) also NOT VALID's and ENFORCED's, neither NO
+/// INHERIT's; a bit whose flag the call doesn't pass is refused 0A000 at `@n`.
+fn cas_bits(
+    r: &Reduce<'_>,
+    bits: i32,
+    n: usize,
+    kind: &str,
+    validates: bool,
+) -> Result<Cas, Refusal> {
+    let refuse = |what: &str| {
+        r.refuse(
+            FEATURE_NOT_SUPPORTED,
+            n,
+            format!("{kind} constraints cannot be marked {what}"),
+        )
+    };
+    let mut cas = Cas {
+        is_enforced: validates,
+        ..Cas::default()
+    };
+    if (bits & (CAS_DEFERRABLE | CAS_INITIALLY_DEFERRED)) != 0 {
+        cas.deferrable = true;
+    }
+    if (bits & CAS_INITIALLY_DEFERRED) != 0 {
+        cas.initdeferred = true;
+    }
+    if (bits & CAS_NOT_VALID) != 0 {
+        if !validates {
+            return Err(refuse("NOT VALID"));
+        }
+        cas.not_valid = true;
+    }
+    if (bits & CAS_NO_INHERIT) != 0 {
+        return Err(refuse("NO INHERIT"));
+    }
+    if (bits & CAS_NOT_ENFORCED) != 0 {
+        if !validates {
+            return Err(refuse("NOT ENFORCED"));
+        }
+        cas.is_enforced = false;
+        cas.not_valid = true;
+    }
+    if (bits & CAS_ENFORCED) != 0 {
+        if !validates {
+            return Err(refuse("ENFORCED"));
+        }
+        cas.is_enforced = true;
+    }
+    Ok(cas)
 }
 
 /// `CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')' ...`.
@@ -2579,7 +2900,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 323);
+        assert_eq!(n, 355);
     }
 
     /// T-PG.5.1: a syntax error is 42601 at the token 19 names (1-based characters), the end of
