@@ -3,14 +3,17 @@ use std::sync::Arc;
 
 use amphora_api::Refusal;
 use amphora_engine::storage::versioned::memory::Source;
-use amphora_engine::{ConnectOpts, Connection, Database, LimboError, PlatformIO, SqliteDialect};
+use amphora_engine::{
+    ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenOptions, PlatformIO,
+    SqliteDialect,
+};
 
 use crate::memory::{Budget, StorageMemory};
 
 /// A SQLite-dialect database whose B-trees are on the versioned storage (`<path>` and
-/// `<path>-versioned/`). Every connection of it shares one storage and its group-commit flusher;
-/// statements run at `PRAGMA synchronous = FULL`, the engine's default, so a commit stepped to its
-/// end is durable.
+/// `<path>-versioned/`), opened with the store's options (`WITHOUT ROWID` tables on, as SQLite's).
+/// Every connection of it shares one storage and its group-commit flusher; statements run at
+/// `PRAGMA synchronous = FULL`, the engine's default, so a commit stepped to its end is durable.
 pub struct SqliteVersionedDb {
     engine: Arc<Database>,
     memory: Arc<dyn Source>,
@@ -25,8 +28,13 @@ impl SqliteVersionedDb {
             .to_str()
             .ok_or_else(|| amphora_api::invalid("database path", "is not UTF-8"))?;
         let io = PlatformIO::new().map_err(|e| unavailable(&e))?;
-        let engine = Database::open_file(Arc::new(io), name, Arc::new(SqliteDialect))
-            .map_err(|e| unavailable(&e))?;
+        let engine = Database::open(
+            Arc::new(io),
+            name,
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+        )
+        .map_err(|e| unavailable(&e))?;
         let db = Self {
             engine,
             memory: Arc::new(StorageMemory(budget)),

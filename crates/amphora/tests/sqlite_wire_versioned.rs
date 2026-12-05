@@ -374,3 +374,29 @@ fn sqlite_engine_versioned_serves_a_new_folder_and_refuses_a_store_folder() {
         assert!(!store.join("state.db-versioned").exists(), "{engine}");
     }
 }
+
+/// SQLite's `WITHOUT ROWID` tables, as speedtest1 makes them, over the versioned engine's wire: do
+/// create one, write two rows and read them back by key; expect the rows in key order, as on the
+/// store's engine.
+#[test]
+fn without_rowid_tables_work_over_the_versioned_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut c = tcp(&daemon);
+    c.write(vec![
+        st(
+            "CREATE TABLE w (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID",
+            vec![],
+        ),
+        st("INSERT INTO w VALUES ('b', 2), ('a', 1)", vec![]),
+    ])
+    .unwrap();
+    let rows = c.read(st("SELECT k, v FROM w ORDER BY k", vec![])).unwrap();
+    assert_eq!(
+        rows.rows,
+        vec![
+            vec![Value::Text("a".into()), Value::Integer(1)],
+            vec![Value::Text("b".into()), Value::Integer(2)],
+        ]
+    );
+}
