@@ -2487,9 +2487,9 @@ impl TxnStatusTable {
     }
 
     /// [`TxnStatusTable::abort`] that keeps `txn_id`'s slab from ever retiring, as
-    /// [`TxnStatusTable::commit_pending`] does for a commit left unstamped: leaf cells still name
-    /// `txn_id` and nothing at hand can remove them, so a reader resolving one must go on finding
-    /// it aborted until reopen's recovery drops the cells.
+    /// [`TxnStatusTable::commit_pending`] does for a commit left unstamped: leaf cells and version
+    /// heads still name `txn_id` and nothing at hand can remove them all, so a reader resolving
+    /// one must go on finding it aborted until reopen's recovery drops them.
     pub fn abort_holding(&self, txn_id: u64) -> Result<()> {
         self.finalize_as(txn_id, STATUS_ABORTED, Release::Later)
     }

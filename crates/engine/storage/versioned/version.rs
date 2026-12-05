@@ -4789,9 +4789,9 @@ impl Drop for Txn {
                     let _ = overflow.set_status(raw, STATUS_ABORTED);
                 }
             } else if let Some(ref statuses) = self.statuses {
-                // Dropped with no pool to take its inline cells out of their leaves, those cells
-                // keep naming `raw`, so its slab must outlive them.
-                let _ = if self.inline_writes.is_empty() {
+                // Dropped with no pool to take its versions out, the heads and inline cells it
+                // wrote keep naming `raw`, so its slab must outlive them.
+                let _ = if self.changed.is_empty() {
                     statuses.abort(raw)
                 } else {
                     statuses.abort_holding(raw)
@@ -5033,9 +5033,14 @@ impl Clock {
     /// only once the `Op::EpochSeal` sealing them is (`T-T1.3.1`).
     #[must_use]
     pub fn seal_fence(&self) -> Ts {
+        // Loaded in the reverse of the order `seal_locked` and `seal_for_flush` store them, so a
+        // load that sees one step of a seal also sees every step stored before it: a sealed epoch
+        // is never missed between its `epoch_dirty` clearing and its `pending_seal_from` setting.
+        let base = self.epoch_base.load(Ordering::Acquire);
+        let dirty = self.epoch_dirty.load(Ordering::Acquire);
         let mut fence = self.pending_seal_from.load(Ordering::Acquire);
-        if self.epoch_dirty.load(Ordering::Acquire) {
-            fence = fence.min(self.epoch_base.load(Ordering::Acquire));
+        if dirty {
+            fence = fence.min(base);
         }
         if self.seal_in_flight.load(Ordering::Acquire) != 0 {
             fence = fence.min(self.seal_in_flight_from.load(Ordering::Acquire));
@@ -7361,6 +7366,16 @@ impl VTree {
         }
     }
 
+    /// Drops `txn_id`'s open-inline entry for `key` from whichever shard holds it: for a writer
+    /// whose cell another writer took over, whose shard is not known here.
+    fn forget_open_inline(&self, txn_id: u64, key: &[u8]) {
+        for (idx, shard) in self.open_inline.iter().enumerate() {
+            if shard.count.load(Ordering::Acquire) > 0 {
+                self.remove_open_inline(idx, txn_id, key);
+            }
+        }
+    }
+
     #[inline]
     fn remove_all_open_inline_for_txn(&self, shard_idx: usize, txn_id: u64) {
         if let Some(shard) = self.open_inline.get(shard_idx) {
@@ -8432,6 +8447,9 @@ impl VTree {
                             }
                         }
                     }
+                    if check_unsealed && self.graveyard_has_newer_delete(key, snap.start) {
+                        return Ok(Some((GetIntoState::NewerCommitted, true)));
+                    }
                     self.lookup_graveyard_into(key, snap.start, out).map(|r| {
                         Some((
                             if r {
@@ -8494,16 +8512,21 @@ impl VTree {
                             ))
                         })
                 }
-                None => self.lookup_graveyard_into(key, snap.start, out).map(|r| {
-                    Some((
-                        if r {
-                            GetIntoState::Found
-                        } else {
-                            GetIntoState::Absent
-                        },
-                        true,
-                    ))
-                }),
+                None => {
+                    if check_unsealed && self.graveyard_has_newer_delete(key, snap.start) {
+                        return Ok(Some((GetIntoState::NewerCommitted, true)));
+                    }
+                    self.lookup_graveyard_into(key, snap.start, out).map(|r| {
+                        Some((
+                            if r {
+                                GetIntoState::Found
+                            } else {
+                                GetIntoState::Absent
+                            },
+                            true,
+                        ))
+                    })
+                }
             }
         })
     }
@@ -8877,6 +8900,22 @@ impl VTree {
                     shard.open_writers.fetch_add(1, Ordering::Release);
                     txn.changed.push((self.id, noted_key));
                 }
+                // A transaction dropped without a pool left its version of a row that had none
+                // before (`TxnStatusTable::abort_holding`): no snapshot ever saw it, so the row
+                // is absent and the head is this transaction's.
+                Writer::Aborted if head.undo_head.is_none() => {
+                    if self.graveyard_has_newer_delete(key, txn.start) {
+                        clock.observe_hot_key_conflict(self.id, key, txn.started_at);
+                        return Err(txn.taken(None));
+                    }
+                    let noted_key = txn.prepare_changed_push(key)?;
+                    before = None;
+                    head.set_writer(txn.id);
+                    head.removed = next_removed.unwrap_or(true);
+                    // The dropped writer's count in `open_writers` was never taken back: it is
+                    // this transaction's now, taken back at its commit or abort.
+                    txn.changed.push((self.id, noted_key));
+                }
                 Writer::Aborted => {
                     return Err(LimboError::InternalError(
                         "versioned storage: an aborted transaction's version still in place".into(),
@@ -8891,6 +8930,9 @@ impl VTree {
                 let mut promoting_own_inline = false;
                 let mut aborted_inline = false;
                 let mut inline_prior_ts: Ts = 0;
+                // Another writer's still-unstamped inline cell this head takes over: its
+                // open-inline entry no longer names the row.
+                let mut superseded_inline: Option<u64> = None;
                 if let Some(w) = cell.and_then(|c| c.inline_writer) {
                     match clock.resolve(w)? {
                         Writer::Open(id) if id == txn.id => {
@@ -8908,6 +8950,7 @@ impl VTree {
                             let lwm = clock.low_watermark();
                             clock.advance_gc_floor(lwm);
                             inline_prior_ts = if ts <= lwm { 0 } else { ts };
+                            superseded_inline = page::unstamped(w).then_some(w);
                         }
                         // An insert a transaction dropped without a pool left in place
                         // (`TxnStatusTable::abort_holding`): no snapshot ever saw it, so the row
@@ -8915,6 +8958,7 @@ impl VTree {
                         Writer::Aborted => {
                             aborted_inline = true;
                             before = None;
+                            superseded_inline = Some(w);
                         }
                     }
                 }
@@ -9000,6 +9044,9 @@ impl VTree {
                         );
                     }
                 }
+                if let Some(w) = superseded_inline {
+                    self.forget_open_inline(w, key);
+                }
                 let removed = next_removed
                     .unwrap_or_else(|| aborted_inline || cell.is_some_and(|c| c.flags.removed));
                 heads.insert(
@@ -9044,17 +9091,24 @@ impl VTree {
             self.tree.modify(pool, d, key, |cell| {
                 let shard = self.heads(key)?;
                 let mut heads = shard.write();
-                let newest = match heads.get(key) {
+                let (newest, cell) = match heads.get(key) {
                     Some(head) => match clock.resolve_head(head)? {
-                        Writer::Committed(ts) => ts,
-                        Writer::Open(_) | Writer::Aborted => 0,
+                        Writer::Committed(ts) => (ts, cell),
+                        // A dropped transaction's version of a row that had none before: the
+                        // row is as absent as if its cell were not there.
+                        Writer::Aborted if head.undo_head.is_none() => (0, None),
+                        Writer::Open(_) | Writer::Aborted => (0, cell),
                     },
                     None => match cell.and_then(|c| c.inline_writer) {
                         Some(w) => match clock.resolve(w)? {
-                            Writer::Committed(ts) => ts,
-                            Writer::Open(_) | Writer::Aborted => 0,
+                            Writer::Committed(ts) => (ts, cell),
+                            Writer::Open(_) => (0, cell),
+                            // An insert a transaction dropped without a pool left in place
+                            // (`TxnStatusTable::abort_holding`): no snapshot ever saw it, so the
+                            // row is as absent as if its cell were not there.
+                            Writer::Aborted => (0, None),
                         },
-                        None => 0,
+                        None => (0, cell),
                     },
                 };
                 let Some(c) = cell else {
@@ -9066,7 +9120,7 @@ impl VTree {
                         .and_then(|gy| gy.lookup_as_of(key, txn.start))
                     {
                         if txn.rules.follows {
-                            return Ok((Change::Keep, (entry.delete_ts, true)));
+                            return Ok((Change::Keep, (entry.delete_ts, true, false)));
                         }
                         clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                         return Err(txn.taken(None));
@@ -9092,7 +9146,7 @@ impl VTree {
                     Some(val) => Change::Put(Cow::Owned(val), flags),
                     None => Change::Mark(flags),
                 };
-                Ok((change, (newest, removed)))
+                Ok((change, (newest, removed, true)))
             })
         };
         let taken = match take(txn) {
@@ -9102,15 +9156,11 @@ impl VTree {
             }
             taken => taken,
         };
-        let (newest, removed) = taken?;
+        let (newest, removed, took) = taken?;
         if newest <= seen {
             return Ok(Locked::Held);
         }
-        if !removed
-            || self
-                .tree
-                .read_with(pool, d, key, |cell| Ok(cell.is_some()))?
-        {
+        if took {
             txn.locked.push((self.id, key.to_vec()));
         }
         Ok(Locked::Moved { removed })
@@ -9677,7 +9727,8 @@ impl VTree {
                         }
                         _ => {}
                     }
-                } else if self.graveyard_has_newer_delete(key, txn.start) {
+                }
+                if self.graveyard_has_newer_delete(key, txn.start) {
                     clock.observe_hot_key_conflict(self.id, key, txn.started_at);
                     return Err(txn.taken(None));
                 }
@@ -9837,6 +9888,21 @@ impl VTree {
             }
             let entries = shard.entries.lock();
             for entry in entries.iter() {
+                // A cell no longer naming this entry's writer (stamped, promoted to a version head,
+                // or taken over by a later writer once this one aborted or committed) is not this
+                // entry's row: the heads above or the scan below correct it.
+                let d = unstamped_d.get_or_insert_with(Descender::new);
+                let owned = self
+                    .tree
+                    .read_cell(pool, d, entry.key.as_slice(), |cell, _| {
+                        let owned = cell.and_then(|c| {
+                            (c.inline_writer == Some(entry.txn_id)).then(|| c.value.to_vec())
+                        });
+                        Ok(Some((owned, false)))
+                    })?;
+                let Some(value) = owned else {
+                    continue;
+                };
                 if track_covered {
                     covered.insert(entry.key.to_vec());
                 }
@@ -9844,24 +9910,11 @@ impl VTree {
                     // Committed by `ts` but not yet stamped (a stamp cut short): the page goes to
                     // disk naming the writer, which recovery cannot resolve, so the list carries
                     // the row as committed.
-                    let d = unstamped_d.get_or_insert_with(Descender::new);
-                    let value = self
-                        .tree
-                        .read_cell(pool, d, entry.key.as_slice(), |cell, _| {
-                            let unstamped = cell.and_then(|c| {
-                                c.inline_writer
-                                    .filter(|&w| page::unstamped(w))
-                                    .map(|_| c.value.to_vec())
-                            });
-                            Ok(Some((unstamped, false)))
-                        })?;
-                    if let Some(value) = value {
-                        out.push(Op::Put {
-                            tree: self.id,
-                            key: entry.key.to_vec(),
-                            value,
-                        });
-                    }
+                    out.push(Op::Put {
+                        tree: self.id,
+                        key: entry.key.to_vec(),
+                        value,
+                    });
                     continue;
                 }
                 let then = self.lookup_graveyard_as_of(entry.key.as_slice(), ts)?;
@@ -14173,16 +14226,24 @@ impl Versioned {
                     let mut heads = shard.write();
                     let mut ripe_live_keys: SmallVec<[ReadKey; 32]> = SmallVec::new();
                     for (key, head) in heads.iter() {
-                        if let Writer::Committed(ts) = self.clock.resolve_head(head)? {
-                            if ts <= lwm {
-                                if head.removed {
-                                    ripe_tombstones.push(key.clone());
-                                } else {
-                                    ripe_live_keys.push(key.clone());
+                        match self.clock.resolve_head(head)? {
+                            Writer::Committed(ts) => {
+                                if ts <= lwm {
+                                    if head.removed {
+                                        ripe_tombstones.push(key.clone());
+                                    } else {
+                                        ripe_live_keys.push(key.clone());
+                                    }
+                                } else if head.removed {
+                                    gy_candidates.push(key.clone());
                                 }
-                            } else if head.removed {
-                                gy_candidates.push(key.clone());
                             }
+                            // A dropped transaction's version of a row that had none before:
+                            // its head and cell go as a ripe tombstone's do.
+                            Writer::Aborted if head.undo_head.is_none() => {
+                                ripe_tombstones.push(key.clone());
+                            }
+                            Writer::Open(_) | Writer::Aborted => {}
                         }
                     }
                     for key in ripe_live_keys {
@@ -14220,15 +14281,16 @@ impl Versioned {
                     let res = t.tree.modify(&self.pool, d, key_bytes, |cell| {
                         let shard = t.heads(key_bytes)?;
                         let mut heads = shard.write();
-                        let ripe = match heads.get(key_bytes) {
-                            Some(head) => {
-                                matches!(self.clock.resolve_head(head)?, Writer::Committed(ts) if ts <= lwm)
-                            }
-                            None => false,
+                        let never_was = match heads.get(key_bytes) {
+                            Some(head) => match self.clock.resolve_head(head)? {
+                                Writer::Committed(ts) if ts <= lwm => false,
+                                Writer::Aborted if head.undo_head.is_none() => true,
+                                Writer::Committed(_) | Writer::Open(_) | Writer::Aborted => {
+                                    return Ok((Change::Keep, false));
+                                }
+                            },
+                            None => return Ok((Change::Keep, false)),
                         };
-                        if !ripe {
-                            return Ok((Change::Keep, false));
-                        }
                         if let Some((removed_key, removed_head)) = heads.remove_entry(key_bytes) {
                             shard.len.store(heads.len(), Ordering::Release);
                             detached.bytes = detached.bytes.saturating_add(
@@ -14237,7 +14299,16 @@ impl Versioned {
                             );
                             detached.detached = Some((removed_key, removed_head));
                         }
+                        if never_was {
+                            // The dropped writer's count was never taken back by a commit.
+                            let _ = shard.open_writers.try_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |n| n.checked_sub(1),
+                            );
+                        }
                         let change = match cell {
+                            Some(_) if never_was => Change::Remove,
                             Some(c) if c.flags.removed => Change::Remove,
                             Some(_) => Change::Mark(Flags::default()),
                             None => Change::Keep,
@@ -15416,6 +15487,183 @@ mod tests {
             v.abort(txn, &mut descender).unwrap();
         }
         assert_eq!(v.clock.waiting.load(Ordering::SeqCst), 0);
+    }
+
+    /// Commits `k = v0`, deletes it in a later commit, and collects while `holder` (begun before
+    /// the delete) holds the delete's tombstone in the graveyard; then a transaction inserts `k`
+    /// inline and is dropped without commit or abort, leaving its cell in the leaf.
+    fn a_graveyard_delete_under_a_dropped_inline_insert(
+        v: &Versioned,
+        t: &VTree,
+        d: &mut Descender,
+        holder: impl FnOnce(&Versioned) -> Txn,
+    ) -> Txn {
+        let mut first = v.clock.begin().unwrap();
+        t.put(&v.pool, d, &v.clock, &mut first, b"k", b"v0")
+            .unwrap();
+        v.commit(first, d).unwrap();
+        let held = holder(v);
+        let mut del = v.clock.begin().unwrap();
+        assert_eq!(
+            t.remove(&v.pool, d, &v.clock, &mut del, b"k").unwrap(),
+            Some(b"v0".to_vec())
+        );
+        v.commit(del, d).unwrap();
+        v.collect(d).unwrap();
+        let mut dropped = v.clock.begin().unwrap();
+        assert!(t
+            .put_if_absent(&v.pool, d, &v.clock, &mut dropped, b"k", b"ABORTED")
+            .unwrap());
+        drop(dropped);
+        held
+    }
+
+    /// Do: a READ COMMITTED transaction (`Rules::follows`) that saw `k`'s first version locks it
+    /// after a later commit deleted it, that delete was moved to the graveyard, and a dropped
+    /// transaction left an inline insert of `k` in the leaf. Expect: the row reported gone
+    /// (`Locked::Moved { removed: true }`, EPQ's `RowLock::Gone`), and after the locker commits,
+    /// `k` still absent: the dropped insert's value is never made a committed row (AC-NS.2.1,
+    /// T-PG.15.1).
+    #[test]
+    fn a_lock_past_a_graveyard_delete_under_a_dropped_inline_insert_reports_it_gone() {
+        let v = db();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut epq = a_graveyard_delete_under_a_dropped_inline_insert(&v, &t, &mut d, |v| {
+            let mut epq = v.clock.begin().unwrap();
+            epq.isolate(Rules {
+                validation: Some(Validation::Snapshot),
+                waits: true,
+                follows: true,
+            });
+            epq
+        });
+        let seen = epq.snapshot().start;
+        assert_eq!(
+            t.lock(&v.pool, &mut d, &v.clock, &mut epq, b"k", seen)
+                .unwrap(),
+            Locked::Moved { removed: true }
+        );
+        v.commit(epq, &mut d).unwrap();
+        let reader = v.clock.begin().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &reader.snapshot(), b"k")
+                .unwrap(),
+            None
+        );
+    }
+
+    /// Do: a transaction begun before `k` was ever inserted removes `k` after a later commit
+    /// inserted it, another deleted it (moved since to the graveyard), and a dropped
+    /// transaction's inline insert of `k` was left in the leaf. Expect: the first-writer-wins
+    /// refusal (`RowTaken(None)` for a waiting transaction), never a quiet no-op (AC-NS.2.1).
+    #[test]
+    fn a_remove_past_a_graveyard_delete_under_a_dropped_inline_insert_is_refused() {
+        let v = db();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut reader = v.clock.begin().unwrap();
+        reader.isolate(Rules {
+            validation: Some(Validation::Snapshot),
+            waits: true,
+            follows: false,
+        });
+        let mut put = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut put, b"k", b"v1")
+            .unwrap();
+        v.commit(put, &mut d).unwrap();
+        let mut del = v.clock.begin().unwrap();
+        t.remove(&v.pool, &mut d, &v.clock, &mut del, b"k").unwrap();
+        v.commit(del, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        let mut dropped = v.clock.begin().unwrap();
+        assert!(t
+            .put_if_absent(&v.pool, &mut d, &v.clock, &mut dropped, b"k", b"ABORTED")
+            .unwrap());
+        drop(dropped);
+        let res = t.remove(&v.pool, &mut d, &v.clock, &mut reader, b"k");
+        assert!(
+            matches!(res, Err(LimboError::RowTaken(None))),
+            "a delete committed since the snapshot was not refused: {res:?}"
+        );
+    }
+
+    /// Do: a reader whose snapshot predates a committed delete of `k` that collection moved to the
+    /// graveyard asks for `k` checking for unsealed commits (`seek_rowid_exact`'s probe), first
+    /// with no cell for `k`, then with a dropped transaction's inline insert of `k` in the leaf.
+    /// Expect: both times told a newer commit exists (`NewerCommitted`), never the deleted row
+    /// as found, which an INSERT's key check would take for a conflict (AC-NS.2.1).
+    #[test]
+    fn a_checked_read_past_a_graveyard_delete_reports_the_newer_commit() {
+        let v = db();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut first = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut first, b"k", b"v0")
+            .unwrap();
+        v.commit(first, &mut d).unwrap();
+        let reader = v.clock.begin().unwrap();
+        let mut del = v.clock.begin().unwrap();
+        t.remove(&v.pool, &mut d, &v.clock, &mut del, b"k").unwrap();
+        v.commit(del, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        let snap = reader.snapshot();
+        let checked = |d: &mut Descender| {
+            let ctx = GetIntoCtx {
+                pool: &v.pool,
+                clock: &v.clock,
+                snap: &snap,
+                check_unsealed: true,
+            };
+            t.get_into_checked(ctx, d, b"k", &mut Vec::new()).unwrap()
+        };
+        assert_eq!(checked(&mut d), GetIntoState::NewerCommitted, "no cell");
+        let mut dropped = v.clock.begin().unwrap();
+        assert!(t
+            .put_if_absent(&v.pool, &mut d, &v.clock, &mut dropped, b"k", b"ABORTED")
+            .unwrap());
+        drop(dropped);
+        assert_eq!(
+            checked(&mut d),
+            GetIntoState::NewerCommitted,
+            "a dropped inline insert's cell"
+        );
+    }
+
+    /// Do: a transaction inserts `k` inline and is dropped without commit or abort, then another
+    /// puts `k` and commits; a checkpoint asks for its corrections. Expect: none removes `k` (the
+    /// dropped writer's leftover entry names a cell that is no longer its own), so the checkpoint
+    /// keeps the committed row (AC-NS.2.1, decision 7).
+    #[test]
+    fn a_dropped_inline_writers_entry_never_corrects_a_later_committed_row() {
+        let v = db();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut dropped = v.clock.begin().unwrap();
+        assert!(t
+            .put_if_absent(&v.pool, &mut d, &v.clock, &mut dropped, b"k", b"ABORTED")
+            .unwrap());
+        drop(dropped);
+        let mut good = v.clock.begin().unwrap();
+        assert_eq!(
+            t.put(&v.pool, &mut d, &v.clock, &mut good, b"k", b"good")
+                .unwrap(),
+            None
+        );
+        v.commit(good, &mut d).unwrap();
+        let fixes = v.corrections(v.clock.published()).unwrap();
+        assert!(
+            !fixes
+                .iter()
+                .any(|op| matches!(op, Op::Remove { key, .. } if key.as_slice() == b"k")),
+            "the checkpoint removes the committed row: {fixes:?}"
+        );
+        let reader = v.clock.begin().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &reader.snapshot(), b"k")
+                .unwrap(),
+            Some(b"good".to_vec())
+        );
     }
 
     /// Do: `b` locks a row (`Rules::follows`) that a commit since its snapshot changed, and leaves it as it

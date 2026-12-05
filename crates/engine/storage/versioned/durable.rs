@@ -1084,10 +1084,10 @@ impl DurableFlusher {
     }
 
     fn current_error(&self, redo: &Redo) -> Result<()> {
+        redo.usable()?;
         if !self.has_error.load(Ordering::Acquire) {
             return Ok(());
         }
-        redo.usable()?;
         Err(self.error.lock().clone().unwrap_or_else(|| {
             LimboError::InternalError("versioned storage: durable flush failed".to_owned())
         }))
@@ -7559,6 +7559,7 @@ mod tests {
 #[cfg(test)]
 mod seal_settlement_tests {
     use super::*;
+    use crate::error::CompletionError;
     use crate::storage::versioned::disk::Simulated;
     use std::collections::BTreeMap;
 
@@ -7807,6 +7808,78 @@ mod seal_settlement_tests {
         assert_eq!(
             got.get(b"K".as_slice()).map(Vec::as_slice),
             Some(b"kept".as_slice())
+        );
+    }
+
+    /// AC-NS.2.1: a transaction dropped without commit or abort after a put that gave a fresh key
+    /// a version head (not an inline cell), then 5,000 commits that recycle status slabs, then
+    /// collection. Expect: the key reads absent before and after collection, and a later put of
+    /// it commits and reads back.
+    #[test]
+    fn a_dropped_writers_head_reads_absent_and_is_taken_after_its_slab_recycles() {
+        let disk = Arc::new(Simulated::new(7, 1).unwrap());
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut dropped = db.begin().unwrap();
+        assert_eq!(
+            db.put(&mut d, &mut dropped, 0, b"ghost", b"aborted")
+                .unwrap(),
+            None
+        );
+        drop(dropped);
+        for i in 0..5_000u32 {
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, &i.to_be_bytes(), b"v").unwrap();
+            db.commit(t, &mut d, db.lane(), false).unwrap();
+        }
+        let reader = db.begin().unwrap();
+        assert_eq!(
+            db.get(&mut d, &reader.snapshot(), 0, b"ghost").unwrap(),
+            None
+        );
+        drop(reader);
+        db.collect(&mut d).unwrap();
+        let reader = db.begin().unwrap();
+        assert_eq!(
+            db.get(&mut d, &reader.snapshot(), 0, b"ghost").unwrap(),
+            None
+        );
+        drop(reader);
+        let mut live = db.begin().unwrap();
+        assert_eq!(
+            db.put(&mut d, &mut live, 0, b"ghost", b"live").unwrap(),
+            None
+        );
+        db.commit(live, &mut d, db.lane(), false).unwrap();
+        let reader = db.begin().unwrap();
+        assert_eq!(
+            db.get(&mut d, &reader.snapshot(), 0, b"ghost").unwrap(),
+            Some(b"live".to_vec())
+        );
+    }
+
+    /// AC-NS.2.1: a transaction dropped without commit or abort after a put that gave a fresh key
+    /// a version head; with no collection in between, another transaction puts the key. Expect:
+    /// the put finds the row absent and commits, and the key reads back its value.
+    #[test]
+    fn a_dropped_writers_head_on_a_fresh_key_is_taken_by_the_next_put() {
+        let disk = Arc::new(Simulated::new(7, 1).unwrap());
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut dropped = db.begin().unwrap();
+        db.put(&mut d, &mut dropped, 0, b"ghost", b"aborted")
+            .unwrap();
+        drop(dropped);
+        let mut live = db.begin().unwrap();
+        assert_eq!(
+            db.put(&mut d, &mut live, 0, b"ghost", b"live").unwrap(),
+            None
+        );
+        db.commit(live, &mut d, db.lane(), false).unwrap();
+        let reader = db.begin().unwrap();
+        assert_eq!(
+            db.get(&mut d, &reader.snapshot(), 0, b"ghost").unwrap(),
+            Some(b"live".to_vec())
         );
     }
 
@@ -8213,6 +8286,87 @@ mod seal_settlement_tests {
         assert_eq!(
             got.get(b"later".as_slice()).map(Vec::as_slice),
             Some(b"2".as_slice())
+        );
+    }
+
+    /// T-T1.3.1: over 2,000 parallel epochs, a reader spins on `seal_fence` while the writer seals
+    /// the epoch (`seal_if_dirty`: the epoch's commits move from `epoch_dirty` to a pending seal).
+    /// Expect: no fence read reaches the epoch's commit, so `durable()` never reports it durable
+    /// before its seal is.
+    #[test]
+    fn the_seal_fence_never_uncovers_an_epoch_being_sealed() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        for cycle in 0..2_000u32 {
+            let disk = Arc::new(Simulated::new(5, 2).unwrap());
+            let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            let pts = parallel_commit(&db, &mut d, b"par");
+            let clock = &db.v.clock;
+            let reading = AtomicBool::new(false);
+            let sealed = AtomicBool::new(false);
+            let worst = std::thread::scope(|s| {
+                let reader = s.spawn(|| {
+                    let mut worst = 0;
+                    loop {
+                        let fence = clock.seal_fence();
+                        reading.store(true, AtomicOrdering::Release);
+                        // Read after the fence: a fence read once the seal is settled below is
+                        // never counted.
+                        if sealed.load(AtomicOrdering::Acquire) {
+                            return worst;
+                        }
+                        worst = worst.max(fence);
+                    }
+                });
+                while !reading.load(AtomicOrdering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                clock.seal_if_dirty();
+                sealed.store(true, AtomicOrdering::Release);
+                reader.join().unwrap()
+            });
+            assert!(
+                worst < pts,
+                "cycle {cycle}: seal_fence {worst} uncovered parallel commit {pts}"
+            );
+        }
+    }
+
+    /// T-T1.3.1: the group flusher has flushed without error, then a flush outside it (a
+    /// checkpoint's cut, a `SyncInline` commit) fails and poisons the redo log. Expect:
+    /// `durable_wait_error` refuses with that failure, never `Ok(())`.
+    #[test]
+    fn durable_wait_error_reports_a_redo_poisoned_outside_the_flusher() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        db.put(&mut d, &mut t, 0, b"k", b"v").unwrap();
+        let (ts, _, _) = db
+            .commit_opt_with_routed_returning_scratch(
+                t,
+                &mut d,
+                CommitDurability::GroupFlusher,
+                None::<fn() -> Result<()>>,
+            )
+            .unwrap();
+        db.wait_durable(ts).unwrap();
+        db.durable_wait_error().unwrap();
+        db.redo
+            .poison(&LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "a checkpoint's cut",
+            )));
+        let got = db.durable_wait_error();
+        assert!(
+            matches!(
+                got,
+                Err(LimboError::CompletionError(CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "a checkpoint's cut"
+                )))
+            ),
+            "the poisoned redo log was reported usable: {got:?}"
         );
     }
 }

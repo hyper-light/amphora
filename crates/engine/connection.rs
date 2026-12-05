@@ -5551,14 +5551,16 @@ impl Connection {
             // versioned or attached databases' transactions. A closed connection leaves `Drop`
             // nothing to roll back, so they end here, before it is marked closed.
             let _mutation_guard = self.begin_schema_mutation();
-            self.each_versioned(|switch| switch.finish(true))?;
+            let finished = self.each_versioned(|switch| switch.finish(true));
             self.rollback_attached_mvcc_txs(false);
             self.rollback_attached_wal_txns();
             self.auto_commit.store(true, Ordering::SeqCst);
+            finished?;
         }
         self.closed.store(true, Ordering::SeqCst);
         let pager = self.pager.load();
 
+        let mut versioned_finished = Ok(());
         match self.get_tx_state() {
             TransactionState::None => {
                 // No active transaction
@@ -5566,6 +5568,8 @@ impl Connection {
             _ => {
                 {
                     let _mutation_guard = self.begin_schema_mutation();
+                    // AC-NS.2.1: rolled back here with their pools, not left for `Drop` to drop.
+                    versioned_finished = self.each_versioned(|switch| switch.finish(true));
                     if self.mvcc_enabled() {
                         if let Some(mv_store) = self.mv_store().as_ref() {
                             if let Some(tx_id) = self.get_mv_tx_id() {
@@ -5603,7 +5607,7 @@ impl Connection {
                 .load()
                 .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
         };
-        Ok(())
+        versioned_finished
     }
 
     /// Disable every automatic WAL maintenance action for this connection
@@ -8810,6 +8814,9 @@ impl Connection {
         if main_has_implicit_state {
             self.rollback_current_txn_state(pager, clear_attached_schemas);
         } else {
+            if let Err(e) = self.each_versioned(|switch| switch.finish(true)) {
+                tracing::error!("versioned storage: rolling back the transaction: {e}");
+            }
             if self.next_attached_mv_tx().is_some() {
                 self.rollback_attached_mvcc_txs(clear_attached_schemas);
             }
