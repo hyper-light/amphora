@@ -41,9 +41,9 @@ const DOMAIN: &str = "amphora.test";
 const CELL: u32 = 7;
 /// Room for every stripe a scenario writes on one node.
 const NODE_CAPACITY: u64 = 1 << 24;
-/// Keys this test process holds at once: each of its five tests, run in parallel, holds its cell
+/// Keys this test process holds at once: each of its six tests, run in parallel, holds its cell
 /// key and one segment key.
-const KEYS_HELD: usize = 5 * 2;
+const KEYS_HELD: usize = 6 * 2;
 
 fn until() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -775,4 +775,61 @@ fn manifest_parser_refuses_hostile_bytes() {
     assert!(malformed(SegmentManifest::decode(
         &clipped.encode().unwrap()
     )));
+}
+
+/// The archival tier (item 14.4: Clay(14,10) when 14 domains and the archival tier are asked for):
+/// stripe a segment with Clay over 14 hosts, lose two data shards and a parity and flip a bit in a
+/// third data shard, four in all, Clay's whole tolerance; expect the segment read back
+/// bit-identical with no client error and the stripe repaired to its original shards.
+#[test]
+fn archival_clay_14_10_reads_through_four_losses_and_repairs_clean() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(14);
+    let codec = CodecKind::for_domains(cell.nodes.len(), Tier::Archival).unwrap();
+    assert_eq!(codec, CodecKind::Clay14_10);
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let bytes = payload(14, 5_000);
+    let id = segment(14);
+    let published = write(
+        &mut cell,
+        &writer,
+        SegmentWrite {
+            segment: id,
+            generation: 0,
+            payload: &bytes,
+            codec,
+            placement,
+        },
+        None,
+    )
+    .unwrap();
+    let manifest = published.manifest;
+    let original = shards_of(&mut cell.mesh.session(writer.clone()), &manifest);
+
+    for shard in [0, 9, 13] {
+        let (node, key) = key(&manifest, shard);
+        cell.mesh.inject(Fault::Lose { node, key }).unwrap();
+    }
+    let (node, chunk) = key(&manifest, 4);
+    cell.mesh
+        .inject(Fault::FlipBit {
+            node,
+            key: chunk,
+            bit: 77,
+        })
+        .unwrap();
+
+    let meta = ManifestStore::new(&cell.records);
+    let mut transport = cell.mesh.session(writer.clone());
+    let read = client::read(&mut transport, &meta, &cell.cell_key, id, until()).unwrap();
+    assert_eq!(read.payload, bytes);
+    assert!(read.unhealed.is_empty(), "{:?}", read.unhealed);
+    let repaired = client::repair(&mut transport, &meta, id, until()).unwrap();
+    assert!(repaired.unhealed.is_empty(), "{:?}", repaired.unhealed);
+    assert_eq!(
+        read.rebuilt.union(repaired.rebuilt),
+        ShardMask::from_indices([0, 4, 9, 13]).unwrap()
+    );
+    assert_eq!(shards_of(&mut transport, &manifest), original);
 }
