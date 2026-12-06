@@ -729,6 +729,7 @@ impl ReadBurstGuard<'_> {
     pub fn finish(self) -> Result<()> {
         match self.ssi_seq_before {
             Some(before) if self.switch.db.v.clock.out_first_seq() != before => {
+                self.switch.refused();
                 Err(LimboError::SerializationFailure)
             }
             Some(_) | None => Ok(()),
@@ -1020,6 +1021,11 @@ pub struct Switch {
     header_at: AtomicU64,
     /// Commit timestamp of this connection's most recent committed versioned transaction (`0` if none).
     last_commit_ts: AtomicU64,
+    /// Snapshot of this connection's most recent read (`0` if none): [`Switch::last_read_snapshot_ts`].
+    last_read_snapshot_ts: AtomicU64,
+    /// Newest commit a reply or error frame from this connection depends on, monotonic (`0` if
+    /// none): [`Switch::last_dependency_ts`].
+    last_dependency_ts: AtomicU64,
 }
 
 impl Drop for Switch {
@@ -1076,6 +1082,8 @@ impl Switch {
             last_pager_cookie_gen: AtomicU64::new(u64::MAX),
             header_at: AtomicU64::new(u64::MAX),
             last_commit_ts: AtomicU64::new(0),
+            last_read_snapshot_ts: AtomicU64::new(0),
+            last_dependency_ts: AtomicU64::new(0),
         }
     }
 
@@ -1083,6 +1091,58 @@ impl Switch {
     #[inline]
     pub fn last_commit_ts(&self) -> Ts {
         self.last_commit_ts.load(Ordering::Acquire)
+    }
+
+    /// The snapshot this connection's most recent read read at: a statement's or transaction's,
+    /// a column copy's, a fast point read's or a read burst's (`0` if none).
+    #[inline]
+    pub fn last_read_snapshot_ts(&self) -> Ts {
+        self.last_read_snapshot_ts.load(Ordering::Acquire)
+    }
+
+    /// The newest commit any reply or error frame this connection has produced depends on
+    /// (T-T1.3.1): a wire layer sends nothing read, acknowledged or refused here until
+    /// `durable_published` reaches it, so no answer or refusal ever names a commit a crash could
+    /// undo. Monotonic, so a caller compares it against `durable_published` in O(1) with no lock;
+    /// `0` when nothing has depended on a commit.
+    #[inline]
+    pub fn last_dependency_ts(&self) -> Ts {
+        self.last_dependency_ts.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn depend_on(&self, ts: Ts) {
+        self.last_dependency_ts.fetch_max(ts, Ordering::AcqRel);
+    }
+
+    /// A commit at `ts` made here: its acknowledgement depends on it.
+    #[inline]
+    fn committed(&self, ts: Ts) {
+        self.last_commit_ts.store(ts, Ordering::Release);
+        self.depend_on(ts);
+    }
+
+    /// A read at snapshot `start`: what it answers may show any commit up to `start`, so it
+    /// depends on `start` while that is past `durable_published`.
+    #[inline]
+    fn read_at(&self, start: Ts) {
+        self.last_read_snapshot_ts.store(start, Ordering::Release);
+        if start > self.db.durable_published() {
+            self.depend_on(start);
+        }
+    }
+
+    /// A refusal returned here (a serialization failure, a failed commit, a statement or
+    /// transaction rolled back after a write conflict or a constraint's refusal) may name a commit
+    /// newer than the transaction's snapshot, which the switch is not told: it depends on the
+    /// newest commit made ([`super::version::Clock::newest_committed`]), which bounds it, while
+    /// that is past `durable_published`.
+    #[inline]
+    fn refused(&self) {
+        let newest = self.db.v.clock.newest_committed();
+        if newest > self.db.durable_published() {
+            self.depend_on(newest);
+        }
     }
 
     /// Underlying versioned durable database shared by this connection.
@@ -1311,7 +1371,9 @@ impl Switch {
             }
             txn.start
         };
-        self.settle_read_ts(start)
+        self.settle_read_ts(start)?;
+        self.read_at(start);
+        Ok(())
     }
 
     /// The connection's open transaction is validated by the database's validation from here on
@@ -1489,6 +1551,7 @@ impl Switch {
                 let start = txn.lock().as_ref().map(|txn| txn.start);
                 if let Some(start) = start {
                     self.settle_read_ts(start)?;
+                    self.read_at(start);
                 }
                 Ok(Reading::Txn(txn))
             }
@@ -1509,6 +1572,7 @@ impl Switch {
         let mode = self.sync_mode();
         if mode == SyncMode::Full {
             if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable(is_ssi)? {
+                self.read_at(snap.start);
                 return Ok(OwnSnapshot {
                     snap,
                     pin: OwnPin::Slot {
@@ -1526,6 +1590,7 @@ impl Switch {
             self.db.close_snapshot(snap);
             return Err(e);
         }
+        self.read_at(snap.start);
         Ok(OwnSnapshot {
             snap,
             pin: OwnPin::Visible,
@@ -1544,6 +1609,7 @@ impl Switch {
                 self.db.v.clock.close_snapshot_slot(slot);
                 match ssi_seq_before {
                     Some(seq) if self.db.v.clock.out_first_seq() != seq => {
+                        self.refused();
                         Err(LimboError::SerializationFailure)
                     }
                     _ => Ok(()),
@@ -1874,6 +1940,7 @@ impl Switch {
             self.settle_read_unlocked(state, start)?;
         }
         if matches!(state.tx, ActiveTx::None) {
+            self.read_at(start);
             Ok(())
         } else {
             Err(LimboError::TxError(
@@ -2014,6 +2081,7 @@ impl Switch {
                     snap,
                     ssi_seq_before,
                 };
+                self.read_at(snap.start);
                 return Ok(Access::Read(snap));
             }
         }
@@ -2152,12 +2220,14 @@ impl Switch {
         }
         if let Some(before) = seq_before {
             if self.db.v.clock.out_first_seq() != before {
+                self.refused();
                 return Err(LimboError::SerializationFailure);
             }
         }
         if mode == SyncMode::Off {
             self.db.record_unflushed_external(snap.start);
         }
+        self.read_at(snap.start);
         Ok(outcome)
     }
 
@@ -2275,6 +2345,9 @@ impl Switch {
             && (!is_ssi
                 || (clock.max_out_first_commit_ts() <= snap.start
                     && clock.has_no_older_open_txn(snap.start)));
+        if safe {
+            self.read_at(snap.start);
+        }
         Ok(safe.then_some(burst))
     }
 
@@ -2566,6 +2639,9 @@ impl Switch {
     /// Ends the newest statement's savepoint: kept, or rolled back to (its changes undone, the
     /// transaction's earlier ones kept).
     pub fn end_statement(&self, rollback: bool) -> Result<()> {
+        if rollback {
+            self.refused();
+        }
         let (sp, shared) = {
             let mut state = self.state.lock();
             let Some((sp, mark)) = state.statements.pop() else {
@@ -2664,6 +2740,7 @@ impl Switch {
                     if !rollback {
                         if let Some(seq_before) = ssi_seq_before {
                             if self.db.v.clock.out_first_seq() != seq_before {
+                                self.refused();
                                 return Err(LimboError::SerializationFailure);
                             }
                         }
@@ -2702,7 +2779,7 @@ impl Switch {
                                         };
                                         match res {
                                             Ok((ts, _)) => {
-                                                self.last_commit_ts.store(ts, Ordering::Release);
+                                                self.committed(ts);
                                                 match durability {
                                                 super::durable::CommitDurability::GroupFlusher => {
                                                     self.owes.fetch_max(ts, Ordering::Release);
@@ -2800,7 +2877,7 @@ impl Switch {
                             };
                             match res {
                                 Ok((ts, _)) => {
-                                    self.last_commit_ts.store(ts, Ordering::Release);
+                                    self.committed(ts);
                                     match durability {
                                         super::durable::CommitDurability::GroupFlusher => {
                                             self.owes.fetch_max(ts, Ordering::Release);
@@ -2896,7 +2973,7 @@ impl Switch {
                                     )
                                     .map(|(ts, _, scratch)| {
                                         returned_scratch = scratch;
-                                        self.last_commit_ts.store(ts, Ordering::Release);
+                                        self.committed(ts);
                                         match durability {
                                             super::durable::CommitDurability::GroupFlusher => {
                                                 self.owes.fetch_max(ts, Ordering::Release);
@@ -2946,6 +3023,7 @@ impl Switch {
         // are dropped, a failed commit's too. A commit whose flush failed may be durable, but its
         // log is then refused (the redo log is poisoned), so its trees stay for recovery to judge.
         if rollback || ended.is_err() {
+            self.refused();
             gone.extend(made);
         } else {
             gone.extend(dropped);
@@ -4979,5 +5057,118 @@ mod tests {
         let waker = std::task::Waker::noop();
         assert!(st.register_durable_waker(durable, waker).unwrap());
         assert!(st.register_durable_waker(0, waker).unwrap());
+    }
+
+    /// Two versioned connections on one fresh database holding `t (id, v)` with row `(1, 'a')`,
+    /// everything durable, and its storage.
+    fn two_on_one_durable_row() -> (
+        Arc<crate::Connection>,
+        Arc<crate::Connection>,
+        Arc<super::Storage>,
+    ) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let open = || {
+            db.connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap()
+        };
+        let (w, r) = (open(), open());
+        w.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        w.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+        let storage = w.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        (w, r, storage)
+    }
+
+    /// T-T1.3.1 (W2-0): commit at `OFF`, expect the connection's dependency to be exactly that
+    /// commit, so a wire layer holds its acknowledgement until the commit is durable.
+    #[test]
+    fn w2_0_an_undurable_commit_is_what_its_acknowledgement_depends_on() {
+        let (w, _, storage) = two_on_one_durable_row();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
+        let commit = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < commit,
+            "non-vacuity: the OFF commit is still unflushed"
+        );
+        assert_eq!(w.last_dependency_ts(), commit);
+    }
+
+    /// T-T1.3.1 (W2-0): read, at `DEFERRED` and at `OFF`, a row another connection changed at
+    /// `OFF`, expect the read's snapshot to hold that undurable commit and to be both the
+    /// reader's last read snapshot and its dependency.
+    #[test]
+    fn w2_0_a_non_full_read_of_an_undurable_commit_depends_on_its_snapshot() {
+        for deferred in [true, false] {
+            let (w, r, storage) = two_on_one_durable_row();
+            w.execute("PRAGMA synchronous = OFF").unwrap();
+            w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+            let undurable = w.last_versioned_commit_ts();
+            if deferred {
+                r.set_versioned_deferred_sync(true);
+            } else {
+                r.execute("PRAGMA synchronous = OFF").unwrap();
+            }
+            let rows = r
+                .prepare("SELECT v FROM t WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![vec![crate::Value::build_text("w".to_string())]],
+                "deferred={deferred}: the read shows the OFF commit"
+            );
+            assert!(
+                storage.durable_published() < undurable,
+                "deferred={deferred}: non-vacuity: the OFF commit is still unflushed"
+            );
+            let snap = r.last_read_snapshot_ts();
+            assert!(snap >= undurable, "deferred={deferred}: snapshot {snap}");
+            assert_eq!(r.last_dependency_ts(), snap, "deferred={deferred}");
+        }
+    }
+
+    /// T-T1.3.1 (W2-0): update, in a transaction begun before it, a row another connection then
+    /// changed at `OFF`, expect the refusal (a write conflict or a serialization failure) to depend
+    /// on that undurable commit though the transaction's own snapshot is older.
+    #[test]
+    fn w2_0_a_refusal_by_an_undurable_commit_depends_on_it() {
+        let (w, x, storage) = two_on_one_durable_row();
+        x.execute("BEGIN").unwrap();
+        x.prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+        let undurable = w.last_versioned_commit_ts();
+        assert!(
+            x.last_dependency_ts() < undurable,
+            "non-vacuity: the transaction's snapshot is older than the commit it conflicts with"
+        );
+        let refused = match x.execute("UPDATE t SET v = 'x' WHERE id = 1") {
+            Ok(()) => x.execute("COMMIT"),
+            Err(e) => Err(e),
+        };
+        assert!(
+            matches!(
+                refused,
+                Err(LimboError::SerializationFailure | LimboError::WriteWriteConflict)
+            ),
+            "got {refused:?}"
+        );
+        assert!(
+            storage.durable_published() < undurable,
+            "non-vacuity: the commit conflicted with is still unflushed"
+        );
+        assert!(
+            x.last_dependency_ts() >= undurable,
+            "dependency {} below the conflicting commit {undurable}",
+            x.last_dependency_ts()
+        );
+        let _ = x.execute("ROLLBACK");
     }
 }

@@ -2878,6 +2878,26 @@ impl Connection {
             .map_or(0, |switch| switch.last_commit_ts())
     }
 
+    /// The snapshot this connection's most recent versioned read read at (`0` if none or
+    /// versioned storage is disabled).
+    #[inline]
+    pub fn last_read_snapshot_ts(&self) -> u64 {
+        self.versioned
+            .as_ref()
+            .map_or(0, |switch| switch.last_read_snapshot_ts())
+    }
+
+    /// The newest commit this connection's replies and error frames depend on: nothing read,
+    /// acknowledged or refused here may leave a socket before `durable_published` reaches it
+    /// ([`Switch::last_dependency_ts`](crate::storage::versioned::switch::Switch::last_dependency_ts));
+    /// monotonic, `0` if none or versioned storage is disabled.
+    #[inline]
+    pub fn last_dependency_ts(&self) -> u64 {
+        self.versioned
+            .as_ref()
+            .map_or(0, |switch| switch.last_dependency_ts())
+    }
+
     pub(crate) fn sorted_fetches(&self) -> bool {
         self.sorted_fetches.load(Ordering::Acquire)
     }
