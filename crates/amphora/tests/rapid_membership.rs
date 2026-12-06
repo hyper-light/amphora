@@ -92,10 +92,13 @@ fn make_members(count: usize, start_id: u64, incarnation: u64) -> Vec<Member> {
         .collect()
 }
 
-/// Deterministic in-memory multi-node cell simulator with explicit message queue, virtual clock,
-/// crashes, and partition matrices.
+/// Deterministic in-memory multi-node cell simulator with explicit message queue, virtual clock
+/// (with optional per-node monotonic offsets), crashes, and partition matrices.
 struct CellSim {
     nodes: BTreeMap<NodeId, RapidNode>,
+    clock_offsets_ns: BTreeMap<NodeId, u64>,
+    wake_deadlines: BTreeMap<NodeId, u64>,
+    nacks: Vec<(NodeId, ViewId, Ballot)>,
     crashed: BTreeSet<NodeId>,
     partitioned: BTreeSet<NodeId>,
     queue: VecDeque<(NodeId, NodeId, RapidMessage)>,
@@ -127,6 +130,9 @@ impl CellSim {
         }
         Self {
             nodes,
+            clock_offsets_ns: BTreeMap::new(),
+            wake_deadlines: BTreeMap::new(),
+            nacks: Vec::new(),
             crashed: BTreeSet::new(),
             partitioned: BTreeSet::new(),
             queue: VecDeque::new(),
@@ -134,6 +140,15 @@ impl CellSim {
             delivered_messages: 0,
             stale_rejections: 0,
         }
+    }
+
+    fn set_clock_offset(&mut self, node: NodeId, offset_ns: u64) {
+        self.clock_offsets_ns.insert(node, offset_ns);
+    }
+
+    fn node_now_ns(&self, node: NodeId) -> u64 {
+        self.now_ns
+            .saturating_add(self.clock_offsets_ns.get(&node).copied().unwrap_or(0))
     }
 
     fn can_communicate(&self, a: NodeId, b: NodeId) -> bool {
@@ -184,9 +199,19 @@ impl CellSim {
                 RapidAction::Send { to, message } => {
                     self.queue.push_back((from, to, message));
                 }
-                RapidAction::ViewInstalled { .. }
-                | RapidAction::SelfEvicted { .. }
-                | RapidAction::AlertSuppressedByOwnProof { .. } => {}
+                RapidAction::WakeAt { at_ns } => {
+                    self.wake_deadlines.insert(from, at_ns);
+                }
+                RapidAction::ConsensusNacked {
+                    view_id,
+                    promised_ballot,
+                } => {
+                    self.nacks.push((from, view_id, promised_ballot));
+                }
+                RapidAction::ViewInstalled { .. } | RapidAction::SelfEvicted { .. } => {
+                    self.wake_deadlines.remove(&from);
+                }
+                RapidAction::AlertSuppressedByOwnProof { .. } => {}
             }
         }
     }
@@ -205,7 +230,7 @@ impl CellSim {
                 continue;
             }
             self.delivered_messages += 1;
-            let now_ns = self.now_ns;
+            let now_ns = self.node_now_ns(to);
             let is_view_sync = matches!(msg, RapidMessage::ViewSync(_));
             let outcome = {
                 let Some(target) = self.nodes.get_mut(&to) else {
@@ -265,8 +290,8 @@ impl CellSim {
                 }
             }
         }
-        let now_ns = self.now_ns;
         for (observer, subject) in alerts {
+            let now_ns = self.node_now_ns(observer);
             let actions = self
                 .nodes
                 .get_mut(&observer)
@@ -1562,6 +1587,7 @@ fn late_homework_enforces_hard_round_budget_ceiling_on_infinite_trickle() {
                 observed_at_ns: now_ns,
             },
             &graph,
+            now_ns,
         )
         .unwrap();
         if matches!(cut.evaluate(now_ns), CutDecision::Ready(_)) {
@@ -1691,13 +1717,23 @@ fn boundary_validation_and_typed_refusals_reject_every_illegal_input() {
         seed.on_message(NodeId(2), RapidMessage::ViewSync(good_snap.clone()), 0),
         Ok(Vec::new())
     );
-    let mut bad_snap = good_snap;
+    let mut bad_snap = good_snap.clone();
     bad_snap.members = vec![m1];
     assert_eq!(
         seed.on_message(NodeId(2), RapidMessage::ViewSync(bad_snap), 0),
         Err(MembershipRefusal::Equivocation {
-            voter: NodeId(1),
+            voter: NodeId(2),
             view_id: ViewId(2),
+        })
+    );
+    let mut mismatch_snap = good_snap;
+    let alt_params = RapidParams::derive(2, 2, 10).unwrap();
+    mismatch_snap.params = alt_params;
+    assert_eq!(
+        seed.on_message(NodeId(2), RapidMessage::ViewSync(mismatch_snap), 0),
+        Err(MembershipRefusal::ParamsMismatch {
+            expected: RapidParams::paper_default(),
+            received: alt_params,
         })
     );
 
@@ -1804,4 +1840,502 @@ fn boundary_validation_and_typed_refusals_reject_every_illegal_input() {
             subject: non_subject,
         })
     );
+
+    // Conflicting Decided message names the sender (`from`), not the local node.
+    let mut vc_dec = amphora::membership::ViewConsensus::new(ViewId(1), NodeId(1), 4);
+    let p_first = Proposal::new(vec![MembershipChange::Remove {
+        node_id: NodeId(3),
+        incarnation: Incarnation(1),
+    }])
+    .unwrap();
+    let p_conflict = Proposal::new(vec![MembershipChange::Remove {
+        node_id: NodeId(4),
+        incarnation: Incarnation(1),
+    }])
+    .unwrap();
+    vc_dec
+        .on_message(
+            NodeId(2),
+            ConsensusMessage::Decided {
+                view_id: ViewId(1),
+                next_view_id: ViewId(2),
+                proposal: p_first,
+            },
+            is_mem,
+        )
+        .unwrap();
+    assert_eq!(
+        vc_dec.on_message(
+            NodeId(3),
+            ConsensusMessage::Decided {
+                view_id: ViewId(1),
+                next_view_id: ViewId(2),
+                proposal: p_conflict,
+            },
+            is_mem,
+        ),
+        Err(MembershipRefusal::Equivocation {
+            voter: NodeId(3),
+            view_id: ViewId(1),
+        })
+    );
+}
+
+#[test]
+fn late_homework_per_node_30_day_clock_offsets_evict_dead_and_protect_progressing() {
+    // S15.3.3 cross-host monotonic clock-domain safety:
+    // Each node has an independent monotonic clock (boot-time gaps up to +/-30 days).
+    // Part A: Sender clock is +30 days ahead of receivers; sender publishes once then dies ->
+    //         evicted promptly within 1 RoundBudget driven purely by emitted WakeAt deadlines.
+    // Part B: Sender clock is -30 days behind receivers; sender streams monotonic progress ->
+    //         stays ProtectedByProgress (0 false evictions), then evicted promptly once stalled.
+    const SEC: u64 = 1_000 * MS;
+    const DAY: u64 = 86_400 * SEC;
+
+    let params = RapidParams::paper_default();
+    let (lh_budget, def_budget) = derived_budgets();
+    let members = make_members(30, 1, 1);
+
+    // Part A: dead subject's monotonic clock is +30 days ahead of every peer.
+    {
+        let mut sim = CellSim::new(&members, params, 64, lh_budget, def_budget);
+        let dead_node = NodeId(7);
+        for &m in &members {
+            if m.node_id == dead_node {
+                sim.set_clock_offset(m.node_id, 30 * DAY);
+            } else {
+                // Distinct per-host boot offsets in [1s, 30s], all ~30 days behind dead_node.
+                sim.set_clock_offset(m.node_id, m.node_id.0 * SEC);
+            }
+        }
+
+        sim.now_ns = 0;
+        let dead_local_now = sim.node_now_ns(dead_node);
+        let p0 = sim
+            .nodes
+            .get_mut(&dead_node)
+            .unwrap()
+            .publish_progress(1, dead_local_now)
+            .unwrap();
+        sim.enqueue_actions(dead_node, p0);
+        sim.drain(false);
+
+        // dead_node crashes immediately after publishing one progress report.
+        sim.crashed.insert(dead_node);
+        sim.run_probe_round();
+        sim.drain(false);
+
+        // Every survivor must have an emitted WakeAt deadline on its OWN local clock (near its
+        // own boot offset, NEVER shifted +30 days by dead_node's clock).
+        let survivors = sim.living_ids();
+        for &id in &survivors {
+            let wake = sim
+                .wake_deadlines
+                .get(&id)
+                .copied()
+                .expect("protected subject must emit WakeAt deadline");
+            let local_now = sim.node_now_ns(id);
+            assert!(
+                wake <= local_now + lh_budget.max_deadline_ns(),
+                "survivor {id:?} wake {wake} exceeded local_now {local_now} + ceiling {}",
+                lh_budget.max_deadline_ns()
+            );
+        }
+
+        // Advance simulation time strictly to the earliest pending emitted WakeAt (zero polling!)
+        // and verify dead_node is evicted within 1 RoundBudget.
+        let mut wake_steps = 0usize;
+        while sim.nodes[&survivors[0]].view_id() == ViewId(1) {
+            wake_steps += 1;
+            assert!(wake_steps <= 64, "wake loop did not converge within bound");
+            let next_global_ns = survivors
+                .iter()
+                .filter_map(|&id| {
+                    let wake_local = sim.wake_deadlines.get(&id).copied()?;
+                    let offset = sim.clock_offsets_ns.get(&id).copied().unwrap_or(0);
+                    Some(wake_local.saturating_sub(offset))
+                })
+                .min()
+                .expect("pending WakeAt must remain until eviction commits");
+            assert!(
+                next_global_ns <= lh_budget.max_deadline_ns(),
+                "dead node stayed protected past 1 RoundBudget: {next_global_ns}ns > {}ns",
+                lh_budget.max_deadline_ns()
+            );
+            sim.now_ns = sim.now_ns.max(next_global_ns);
+            for &id in &survivors {
+                let local_now = sim.node_now_ns(id);
+                if sim.wake_deadlines.get(&id).is_some_and(|&w| local_now >= w) {
+                    sim.wake_deadlines.remove(&id);
+                    let actions = sim.nodes.get_mut(&id).unwrap().tick(local_now).unwrap();
+                    sim.enqueue_actions(id, actions);
+                }
+            }
+            sim.drain(false);
+        }
+
+        assert!(
+            sim.now_ns <= lh_budget.max_deadline_ns(),
+            "dead node eviction elapsed {}ns exceeded 1 RoundBudget ({}ns)",
+            sim.now_ns,
+            lh_budget.max_deadline_ns()
+        );
+        for &id in &survivors {
+            let node = &sim.nodes[&id];
+            assert_eq!(node.view_id(), ViewId(2));
+            assert!(!node.graph().contains(dead_node));
+            assert_eq!(node.graph().len(), 29);
+        }
+    }
+
+    // Part B: slow progressing subject's monotonic clock is -30 days behind receivers.
+    {
+        let mut sim = CellSim::new(&members, params, 64, lh_budget, def_budget);
+        let slow_node = NodeId(15);
+        for &m in &members {
+            if m.node_id == slow_node {
+                sim.set_clock_offset(m.node_id, SEC);
+            } else {
+                // Every peer is 30+ days ahead of slow_node.
+                sim.set_clock_offset(m.node_id, 30 * DAY + m.node_id.0 * SEC);
+            }
+        }
+
+        sim.now_ns = 0;
+        let slow_now = sim.node_now_ns(slow_node);
+        let p0 = sim
+            .nodes
+            .get_mut(&slow_node)
+            .unwrap()
+            .publish_progress(1, slow_now)
+            .unwrap();
+        sim.enqueue_actions(slow_node, p0);
+        sim.drain(false);
+
+        // All K observers report failure on slow_node.
+        let observers = sim.nodes[&slow_node].my_observers();
+        for &obs in &observers {
+            let obs_now = sim.node_now_ns(obs);
+            let actions = sim
+                .nodes
+                .get_mut(&obs)
+                .unwrap()
+                .report_subject_failure(slow_node, obs_now)
+                .unwrap();
+            sim.enqueue_actions(obs, actions);
+        }
+        sim.drain(false);
+
+        // While slow_node keeps streaming strictly monotonic progress every 80ms, every peer
+        // (+30 days ahead on its own clock) MUST keep slow_node ProtectedByProgress at ViewId(1).
+        for step in 1..=5u64 {
+            sim.now_ns = step * 80 * MS;
+            let slow_t = sim.node_now_ns(slow_node);
+            let actions = sim
+                .nodes
+                .get_mut(&slow_node)
+                .unwrap()
+                .publish_progress(1 + step, slow_t)
+                .unwrap();
+            sim.enqueue_actions(slow_node, actions);
+            sim.drain(false);
+
+            for id in sim.living_ids() {
+                let local_now = sim.node_now_ns(id);
+                let tick_actions = sim.nodes.get_mut(&id).unwrap().tick(local_now).unwrap();
+                sim.enqueue_actions(id, tick_actions);
+            }
+            sim.drain(false);
+
+            let check_now = sim.node_now_ns(NodeId(1));
+            let state = sim
+                .nodes
+                .get_mut(&NodeId(1))
+                .unwrap()
+                .subject_cut_state(slow_node, check_now)
+                .unwrap();
+            assert!(
+                matches!(state, SubjectCutState::ProtectedByProgress { .. }),
+                "step {step}: progressing node (-30d clock offset) must stay ProtectedByProgress, got {state:?}"
+            );
+            assert_eq!(sim.nodes[&NodeId(1)].view_id(), ViewId(1));
+        }
+
+        // Now slow_node stalls completely; wake peers strictly on emitted WakeAt deadlines and
+        // assert prompt eviction within 1 RoundBudget from stall start.
+        let stall_start_global = sim.now_ns;
+        let living = sim.living_ids();
+        let mut wake_steps = 0usize;
+        while sim.nodes[&NodeId(1)].view_id() == ViewId(1) {
+            wake_steps += 1;
+            assert!(wake_steps <= 64, "stalled node wake loop did not converge");
+            let next_global_ns = living
+                .iter()
+                .filter_map(|&id| {
+                    let wake_local = sim.wake_deadlines.get(&id).copied()?;
+                    let offset = sim.clock_offsets_ns.get(&id).copied().unwrap_or(0);
+                    Some(wake_local.saturating_sub(offset))
+                })
+                .min()
+                .expect("pending WakeAt must remain until stalled node evicts");
+            sim.now_ns = sim.now_ns.max(next_global_ns);
+            for &id in &living {
+                let local_now = sim.node_now_ns(id);
+                if sim.wake_deadlines.get(&id).is_some_and(|&w| local_now >= w) {
+                    sim.wake_deadlines.remove(&id);
+                    let actions = sim.nodes.get_mut(&id).unwrap().tick(local_now).unwrap();
+                    sim.enqueue_actions(id, actions);
+                }
+            }
+            sim.drain(false);
+        }
+
+        assert!(
+            sim.now_ns.saturating_sub(stall_start_global) <= lh_budget.max_deadline_ns(),
+            "stalled node eviction took {}ns (> {}ns ceiling)",
+            sim.now_ns.saturating_sub(stall_start_global),
+            lh_budget.max_deadline_ns()
+        );
+        for (&id, node) in &sim.nodes {
+            assert_eq!(
+                node.view_id(),
+                ViewId(2),
+                "node {id:?} must evict stalled node"
+            );
+            assert!(!node.graph().contains(slow_node));
+        }
+    }
+}
+
+#[test]
+fn event_driven_wake_deadlines_and_nack_signals_advance_without_polling() {
+    let params = RapidParams::paper_default();
+    let (lh_budget, def_budget) = derived_budgets();
+    let members = make_members(30, 1, 1);
+
+    // Part A: Deferred cut emits WakeAt, trigger_consensus_fallback returns typed CutDeferred
+    // (never EmptyProposal), and stepping directly to WakeAt commits without polling.
+    {
+        let cfg = RapidNodeConfig {
+            local_node: NodeId(1),
+            initial_view_id: ViewId(1),
+            params,
+            max_members: 64,
+            late_homework_budget: lh_budget,
+            deferral_budget: def_budget,
+        };
+        let mut node = RapidNode::new(cfg, &members).unwrap();
+        let node_a = NodeId(10);
+        let node_b = NodeId(20);
+        let obs_a = node.graph().observers_of(node_a);
+        let obs_b = node.graph().observers_of(node_b);
+
+        // Push node_b to Unstable (L=3) first, then push node_a to Stable (>= H).
+        for &o in obs_b.iter().take(usize::from(params.low_watermark())) {
+            let _ = node
+                .on_message(
+                    o,
+                    RapidMessage::Alert(EdgeAlert {
+                        view_id: ViewId(1),
+                        observer: o,
+                        subject: node_b,
+                        kind: AlertKind::Remove {
+                            incarnation: Incarnation(1),
+                        },
+                    }),
+                    1_000 * MS,
+                )
+                .unwrap();
+        }
+        let mut emitted_wake = None;
+        for &o in &obs_a {
+            let actions = node
+                .on_message(
+                    o,
+                    RapidMessage::Alert(EdgeAlert {
+                        view_id: ViewId(1),
+                        observer: o,
+                        subject: node_a,
+                        kind: AlertKind::Remove {
+                            incarnation: Incarnation(1),
+                        },
+                    }),
+                    1_000 * MS,
+                )
+                .unwrap();
+            for action in actions {
+                if let RapidAction::WakeAt { at_ns } = action {
+                    emitted_wake = Some(at_ns);
+                }
+            }
+        }
+        let wake_ns = emitted_wake.expect("deferred cut must emit RapidAction::WakeAt");
+        assert_eq!(node.next_wake_ns(), Some(wake_ns));
+        assert!(wake_ns > 1_000 * MS);
+
+        // trigger_consensus_fallback MUST return typed CutDeferred carrying next_judgement_ns!
+        assert_eq!(
+            node.trigger_consensus_fallback(1_000 * MS),
+            Err(MembershipRefusal::CutDeferred {
+                stable_count: 1,
+                unstable_count: 1,
+                next_judgement_ns: wake_ns,
+            })
+        );
+
+        // Follow emitted WakeAt timestamps directly (zero picked polling interval) until FastVote.
+        let mut cur_wake = Some(wake_ns);
+        let mut proposed = false;
+        for _ in 0..16 {
+            let Some(at_ns) = cur_wake else {
+                break;
+            };
+            let actions = node.tick(at_ns).unwrap();
+            cur_wake = None;
+            for action in actions {
+                match action {
+                    RapidAction::WakeAt { at_ns: next_ns } => {
+                        assert!(next_ns > at_ns, "wake deadline must strictly advance");
+                        cur_wake = Some(next_ns);
+                    }
+                    RapidAction::Broadcast(RapidMessage::Consensus(
+                        ConsensusMessage::FastVote { proposal, .. },
+                    )) => {
+                        assert_eq!(
+                            proposal.changes(),
+                            &[MembershipChange::Remove {
+                                node_id: node_a,
+                                incarnation: Incarnation(1),
+                            }]
+                        );
+                        proposed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if proposed {
+                break;
+            }
+        }
+        assert!(
+            proposed,
+            "stepping solely on emitted WakeAt deadlines must expire deferral and propose"
+        );
+        assert_eq!(node.next_wake_ns(), None);
+    }
+
+    // Part B: Classic Paxos Nack surfaces RapidAction::ConsensusNacked, and retrying via
+    // trigger_consensus_fallback advances past the higher promised ballot and converges.
+    {
+        let mut sim = CellSim::new(&members, params, 64, lh_budget, def_budget);
+        let dead_node = NodeId(29);
+        // Crash 10 nodes (including dead_node) so 20 survivors < Q_f(30)=23 but >= Q_c(30)=16.
+        for id in 21..=30u64 {
+            sim.crashed.insert(NodeId(id));
+        }
+        sim.now_ns = 100 * MS;
+        sim.run_probe_round();
+        sim.drain(false);
+
+        // Node 1 starts fallback at Ballot(round=1, proposer=NodeId(1)), then Node 2 starts
+        // fallback at Ballot(round=1, proposer=NodeId(2)) which outranks Node 1's ballot!
+        let fb2 = sim
+            .nodes
+            .get_mut(&NodeId(2))
+            .unwrap()
+            .trigger_consensus_fallback(sim.now_ns)
+            .unwrap();
+        // Deliver Node 2's Prepare(1, NodeId(2)) to Node 3 so Node 3 promises (1, NodeId(2)).
+        let prep2 = fb2
+            .into_iter()
+            .find_map(|a| match a {
+                RapidAction::Broadcast(msg) => Some(msg),
+                _ => None,
+            })
+            .expect("fallback broadcasts Prepare");
+        let _ = sim
+            .nodes
+            .get_mut(&NodeId(3))
+            .unwrap()
+            .on_message(NodeId(2), prep2, sim.now_ns)
+            .unwrap();
+
+        // Now Node 1 starts fallback at Ballot(1, NodeId(1)) and sends Prepare to Node 3 ->
+        // Node 3 replies Nack(promised_ballot: Ballot(1, NodeId(2)))!
+        let fb1 = sim
+            .nodes
+            .get_mut(&NodeId(1))
+            .unwrap()
+            .trigger_consensus_fallback(sim.now_ns)
+            .unwrap();
+        let prep1 = fb1
+            .into_iter()
+            .find_map(|a| match a {
+                RapidAction::Broadcast(msg) => Some(msg),
+                _ => None,
+            })
+            .expect("Node 1 fallback broadcasts Prepare");
+        let nack_actions = sim
+            .nodes
+            .get_mut(&NodeId(3))
+            .unwrap()
+            .on_message(NodeId(1), prep1, sim.now_ns)
+            .unwrap();
+        let nack_msg = nack_actions
+            .into_iter()
+            .find_map(|a| match a {
+                RapidAction::Send {
+                    to: NodeId(1),
+                    message,
+                } => Some(message),
+                _ => None,
+            })
+            .expect("Node 3 must reply Nack to lower ballot");
+
+        // Delivering Nack to Node 1 MUST emit RapidAction::ConsensusNacked (not drop it!).
+        let surfaced = sim
+            .nodes
+            .get_mut(&NodeId(1))
+            .unwrap()
+            .on_message(NodeId(3), nack_msg, sim.now_ns)
+            .unwrap();
+        assert_eq!(
+            surfaced,
+            vec![RapidAction::ConsensusNacked {
+                view_id: ViewId(1),
+                promised_ballot: Ballot {
+                    round: 1,
+                    proposer: NodeId(2),
+                },
+            }]
+        );
+
+        // Shell reacts directly to ConsensusNacked by invoking trigger_consensus_fallback ->
+        // Node 1 picks round 2 (> promised round 1) and converges all 20 survivors to ViewId(2)!
+        let retry_actions = sim
+            .nodes
+            .get_mut(&NodeId(1))
+            .unwrap()
+            .trigger_consensus_fallback(sim.now_ns)
+            .unwrap();
+        assert!(retry_actions.iter().any(|a| matches!(
+            a,
+            RapidAction::Broadcast(RapidMessage::Consensus(ConsensusMessage::Prepare {
+                ballot: Ballot {
+                    round: 2,
+                    proposer: NodeId(1),
+                },
+                ..
+            }))
+        )));
+        sim.enqueue_actions(NodeId(1), retry_actions);
+        sim.drain(false);
+
+        for id in sim.living_ids() {
+            let node = &sim.nodes[&id];
+            assert_eq!(node.view_id(), ViewId(2));
+            assert!(!node.graph().contains(dead_node));
+            assert_eq!(node.graph().len(), 20);
+        }
+    }
 }

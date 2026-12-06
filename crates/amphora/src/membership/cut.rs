@@ -70,7 +70,8 @@ pub struct ProgressReport {
     pub incarnation: Incarnation,
     /// Strictly increasing unit of verifiable work completed (chunks streamed, bytes compacted).
     pub measure: u64,
-    /// Caller's monotonic timestamp in nanoseconds when this progress was observed.
+    /// Sender's monotonic timestamp in nanoseconds (retained append-only on the wire;
+    /// receivers judge Late Homework gates strictly on their own local monotonic clock).
     pub observed_at_ns: u64,
 }
 
@@ -181,6 +182,18 @@ impl ProgressGate {
                     return None;
                 }
             }
+        }
+    }
+    fn next_judgement_ns(&self) -> Option<u64> {
+        match self {
+            Self::Active {
+                extender,
+                witness,
+                started_ns,
+            } if witness.has_advanced() => {
+                Some(started_ns.saturating_add(extender.judgement_ns(witness)))
+            }
+            Self::Active { .. } | Self::Expired => None,
         }
     }
 }
@@ -427,7 +440,9 @@ impl CutDetector {
         Ok(removed)
     }
 
-    /// Records a Late Homework `ProgressReport` for a slow-but-working member in the current view.
+    /// Records a Late Homework `ProgressReport` for a slow-but-working member in the current view,
+    /// stamping the local gate with the receiver's monotonic `now_ns` rather than the sender's
+    /// `report.observed_at_ns`.
     ///
     /// # Errors
     /// Refuses stale/future view IDs, non-members, or mismatched incarnations.
@@ -435,6 +450,7 @@ impl CutDetector {
         &mut self,
         report: ProgressReport,
         graph: &ExpanderGraph,
+        now_ns: u64,
     ) -> Result<(), MembershipRefusal> {
         self.check_view_id(report.view_id)?;
         let Some(current_inc) = graph.incarnation_of(report.subject) else {
@@ -450,17 +466,42 @@ impl CutDetector {
             });
         }
         match self.progress_gates.get_mut(&report.subject) {
-            Some(gate) => gate.observe(report.measure, report.observed_at_ns),
+            Some(gate) => gate.observe(report.measure, now_ns),
             None => {
-                let gate = ProgressGate::begin(
-                    &self.late_homework_budget,
-                    report.measure,
-                    report.observed_at_ns,
-                );
+                let gate = ProgressGate::begin(&self.late_homework_budget, report.measure, now_ns);
                 self.progress_gates.insert(report.subject, gate);
             }
         }
         Ok(())
+    }
+
+    /// Earliest receiver-clock timestamp (`now_ns`) at which an active unstable-cut deferral or
+    /// Late Homework progress gate blocking an alerted (`>= L_eff`) subject can change the cut
+    /// outcome. Returns `None` when no time-bounded judgement is pending.
+    #[must_use]
+    pub fn next_judgement_ns(&self) -> Option<u64> {
+        let mut earliest = match self.deferral {
+            DeferralState::Deferring(wait) => Some(wait.next_judgement_ns()),
+            DeferralState::Idle | DeferralState::Expired => None,
+        };
+        for (&subject, gate) in &self.progress_gates {
+            let Some(gate_ns) = gate.next_judgement_ns() else {
+                continue;
+            };
+            let Some(entry) = self.remove_alerts.get(&subject) else {
+                continue;
+            };
+            let Some((l_eff, _)) = self
+                .params
+                .effective_watermarks(entry.expected_observers.len())
+            else {
+                continue;
+            };
+            if entry.observers.len() >= l_eff {
+                earliest = Some(earliest.map_or(gate_ns, |cur| cur.min(gate_ns)));
+            }
+        }
+        earliest
     }
 
     /// Current cut classification for a single existing member at `now_ns`.

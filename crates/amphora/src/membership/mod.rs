@@ -66,8 +66,11 @@ impl ViewId {
     }
 }
 
-/// Strictly monotonic per-node incarnation (mirrors `hyper_liveness::Settings::run`) preventing
-/// delayed alerts or stale partitioned instances from resurrecting across rejoins.
+/// Strictly monotonic per-node membership incarnation, incremented whenever an evicted node
+/// rejoins the cell so delayed alerts or stale partitioned instances cannot resurrect across
+/// rejoins. Unlike `hyper_liveness::Settings::run` (which advances on every process restart even
+/// without eviction), a peer that restarts before eviction keeps its current view incarnation
+/// while observers retract suspicion alerts via [`liveness::translate_liveness_change`].
 #[derive(
     Debug,
     Clone,
@@ -84,7 +87,7 @@ impl ViewId {
 pub struct Incarnation(pub u64);
 
 impl Incarnation {
-    /// Next monotonic incarnation for a node rejoining after eviction or restart.
+    /// Next monotonic incarnation for an evicted node rejoining the cell.
     #[must_use]
     pub fn next(self) -> Option<Self> {
         self.0.checked_add(1).map(Self)
@@ -274,6 +277,21 @@ pub enum MembershipRefusal {
     InvalidBallot { ballot: Ballot },
     #[error("membership proposal must contain at least one change")]
     EmptyProposal,
+    #[error(
+        "cut proposal is deferred until {next_judgement_ns}ns ({stable_count} stable, {unstable_count} unstable)"
+    )]
+    CutDeferred {
+        stable_count: usize,
+        unstable_count: usize,
+        next_judgement_ns: u64,
+    },
+    #[error(
+        "view snapshot parameters {received:?} do not match local cell parameters {expected:?}"
+    )]
+    ParamsMismatch {
+        expected: RapidParams,
+        received: RapidParams,
+    },
     #[error("view identifier exhausted at {current:?}")]
     ViewIdExhausted { current: ViewId },
     #[error("classic Paxos ballot round counter exhausted")]
@@ -400,6 +418,15 @@ pub enum RapidAction {
     },
     /// Local `hyper_liveness::OwnProof` suppressed an outbound suspicion alert.
     AlertSuppressedByOwnProof { subject: NodeId, at_ns: u64 },
+    /// Earliest local monotonic timestamp (`now_ns`) at which the shell should invoke
+    /// [`RapidNode::tick`] to judge a pending unstable-cut deferral or Late Homework gate.
+    WakeAt { at_ns: u64 },
+    /// A classic Paxos fallback ballot was nacked by an acceptor that promised `promised_ballot`;
+    /// the shell may invoke [`RapidNode::trigger_consensus_fallback`] to retry above it.
+    ConsensusNacked {
+        view_id: ViewId,
+        promised_ballot: Ballot,
+    },
 }
 
 /// Configuration for bootstrapping one [`RapidNode`].
@@ -561,6 +588,20 @@ impl RapidNode {
                 .iter()
                 .map(|(&node_id, &(inc, view))| (node_id, inc, view))
                 .collect(),
+        }
+    }
+
+    /// Earliest local monotonic timestamp (`now_ns`) at which the shell should invoke
+    /// [`RapidNode::tick`] to judge a pending deferral or Late Homework progress gate.
+    #[must_use]
+    pub fn next_wake_ns(&self) -> Option<u64> {
+        match &self.lifecycle {
+            Lifecycle::Active(epoch)
+                if !epoch.consensus.has_fast_voted() && !epoch.consensus.is_decided() =>
+            {
+                epoch.cut.next_judgement_ns()
+            }
+            Lifecycle::Active(_) | Lifecycle::Evicted => None,
         }
     }
 
@@ -727,8 +768,10 @@ impl RapidNode {
             measure,
             observed_at_ns: now_ns,
         };
-        self.ingest_progress(report)?;
-        Ok(vec![RapidAction::Broadcast(RapidMessage::Progress(report))])
+        let mut actions = vec![RapidAction::Broadcast(RapidMessage::Progress(report))];
+        let follow = self.ingest_progress(report, now_ns)?;
+        actions.extend(follow);
+        Ok(actions)
     }
 
     /// Evaluates pending Late Homework progress gates and bounded unstable-cut deferral timers
@@ -777,17 +820,27 @@ impl RapidNode {
     /// a `RoundBudget` fast-path consensus wait expires or after a split fast vote).
     ///
     /// # Errors
-    /// Returns [`MembershipRefusal`] if evicted, no cut is ready, or ballot space is exhausted.
+    /// Returns [`MembershipRefusal`] if evicted, no cut is ready, the cut is currently deferred
+    /// ([`MembershipRefusal::CutDeferred`]), or ballot space is exhausted.
     pub fn trigger_consensus_fallback(
         &mut self,
         now_ns: u64,
     ) -> Result<Vec<RapidAction>, MembershipRefusal> {
-        let proposal = match &mut self.lifecycle {
+        let step = match &mut self.lifecycle {
             Lifecycle::Active(epoch) => match epoch.cut.evaluate(now_ns) {
-                CutDecision::Ready(proposal) => proposal,
-                CutDecision::None | CutDecision::Deferred { .. } => {
-                    return Err(MembershipRefusal::EmptyProposal);
+                CutDecision::Ready(proposal) => epoch.consensus.start_fallback(proposal)?,
+                CutDecision::Deferred {
+                    stable_count,
+                    unstable_count,
+                    next_judgement_ns,
+                } => {
+                    return Err(MembershipRefusal::CutDeferred {
+                        stable_count,
+                        unstable_count,
+                        next_judgement_ns,
+                    });
                 }
+                CutDecision::None => return Err(MembershipRefusal::EmptyProposal),
             },
             Lifecycle::Evicted => {
                 return Err(MembershipRefusal::LocalNodeEvicted {
@@ -796,7 +849,9 @@ impl RapidNode {
                 });
             }
         };
-        self.run_consensus_fallback(proposal)
+        let mut actions = Vec::with_capacity(step.outbound.len().saturating_add(1));
+        let _ = self.apply_single_consensus_step(step, &mut actions)?;
+        Ok(actions)
     }
 
     /// Handles one inbound [`RapidMessage`] from `from` at `now_ns`.
@@ -811,16 +866,16 @@ impl RapidNode {
         now_ns: u64,
     ) -> Result<Vec<RapidAction>, MembershipRefusal> {
         match message {
-            RapidMessage::ViewSync(snapshot) => self.apply_view_sync(snapshot),
+            RapidMessage::ViewSync(snapshot) => self.apply_view_sync(from, snapshot),
             RapidMessage::Alert(alert) => self.ingest_alert(alert, now_ns),
             RapidMessage::Retract(retraction) => {
-                let _ = self.ingest_retraction(retraction)?;
-                Ok(Vec::new())
+                if self.ingest_retraction(retraction)? {
+                    self.evaluate_cut_and_propose(now_ns)
+                } else {
+                    Ok(Vec::new())
+                }
             }
-            RapidMessage::Progress(report) => {
-                self.ingest_progress(report)?;
-                Ok(Vec::new())
-            }
+            RapidMessage::Progress(report) => self.ingest_progress(report, now_ns),
             RapidMessage::JoinRequest {
                 target_view_id,
                 node_id,
@@ -868,15 +923,22 @@ impl RapidNode {
         }
     }
 
-    fn ingest_progress(&mut self, report: ProgressReport) -> Result<(), MembershipRefusal> {
+    fn ingest_progress(
+        &mut self,
+        report: ProgressReport,
+        now_ns: u64,
+    ) -> Result<Vec<RapidAction>, MembershipRefusal> {
         let graph = &self.graph;
         match &mut self.lifecycle {
-            Lifecycle::Active(epoch) => epoch.cut.record_progress(report, graph),
-            Lifecycle::Evicted => Err(MembershipRefusal::LocalNodeEvicted {
-                node_id: self.local_node,
-                view_id: self.view_id,
-            }),
+            Lifecycle::Active(epoch) => epoch.cut.record_progress(report, graph, now_ns)?,
+            Lifecycle::Evicted => {
+                return Err(MembershipRefusal::LocalNodeEvicted {
+                    node_id: self.local_node,
+                    view_id: self.view_id,
+                });
+            }
         }
+        self.evaluate_cut_and_propose(now_ns)
     }
 
     fn on_join_request(
@@ -963,7 +1025,13 @@ impl RapidNode {
                 }
                 match epoch.cut.evaluate(now_ns) {
                     CutDecision::Ready(proposal) => epoch.consensus.propose_fast(proposal)?,
-                    CutDecision::None | CutDecision::Deferred { .. } => return Ok(Vec::new()),
+                    CutDecision::Deferred { .. } | CutDecision::None => {
+                        return Ok(epoch
+                            .cut
+                            .next_judgement_ns()
+                            .map(|at_ns| vec![RapidAction::WakeAt { at_ns }])
+                            .unwrap_or_default());
+                    }
                 }
             }
             Lifecycle::Evicted => return Ok(Vec::new()),
@@ -999,28 +1067,43 @@ impl RapidNode {
         self.apply_consensus_step(step, now_ns)
     }
 
-    fn run_consensus_fallback(
-        &mut self,
-        preferred: Proposal,
-    ) -> Result<Vec<RapidAction>, MembershipRefusal> {
-        let step = match &mut self.lifecycle {
-            Lifecycle::Active(epoch) => epoch.consensus.start_fallback(preferred)?,
-            Lifecycle::Evicted => {
-                return Err(MembershipRefusal::LocalNodeEvicted {
-                    node_id: self.local_node,
-                    view_id: self.view_id,
-                });
-            }
-        };
-        self.apply_consensus_step(step, 0)
-    }
-
     fn apply_consensus_step(
         &mut self,
         step: ConsensusStep,
         now_ns: u64,
     ) -> Result<Vec<RapidAction>, MembershipRefusal> {
         let mut actions = Vec::with_capacity(step.outbound.len().saturating_add(1));
+        let fast_conflict = step.fast_conflict;
+        if self.apply_single_consensus_step(step, &mut actions)? {
+            return Ok(actions);
+        }
+        if fast_conflict {
+            let mut fallback_step = None;
+            let mut wake_at = None;
+            if let Lifecycle::Active(epoch) = &mut self.lifecycle {
+                match epoch.cut.evaluate(now_ns) {
+                    CutDecision::Ready(preferred) => {
+                        fallback_step = Some(epoch.consensus.start_fallback(preferred)?);
+                    }
+                    CutDecision::Deferred { .. } | CutDecision::None => {
+                        wake_at = epoch.cut.next_judgement_ns();
+                    }
+                }
+            }
+            if let Some(step) = fallback_step {
+                let _ = self.apply_single_consensus_step(step, &mut actions)?;
+            } else if let Some(at_ns) = wake_at {
+                actions.push(RapidAction::WakeAt { at_ns });
+            }
+        }
+        Ok(actions)
+    }
+
+    fn apply_single_consensus_step(
+        &mut self,
+        step: ConsensusStep,
+        actions: &mut Vec<RapidAction>,
+    ) -> Result<bool, MembershipRefusal> {
         for out in step.outbound {
             match out {
                 ConsensusOutbound::Broadcast(msg) => {
@@ -1034,25 +1117,18 @@ impl RapidNode {
                 }
             }
         }
+        if let Some(promised_ballot) = step.nacked_by {
+            actions.push(RapidAction::ConsensusNacked {
+                view_id: self.view_id,
+                promised_ballot,
+            });
+        }
         if let Some(decided) = step.decided {
             let install_actions = self.install_decided_proposal(decided)?;
             actions.extend(install_actions);
-            return Ok(actions);
+            return Ok(true);
         }
-        if step.fast_conflict {
-            let fallback_preferred = match &mut self.lifecycle {
-                Lifecycle::Active(epoch) => match epoch.cut.evaluate(now_ns) {
-                    CutDecision::Ready(proposal) => Some(proposal),
-                    CutDecision::None | CutDecision::Deferred { .. } => None,
-                },
-                Lifecycle::Evicted => None,
-            };
-            if let Some(preferred) = fallback_preferred {
-                let fallback_actions = self.run_consensus_fallback(preferred)?;
-                actions.extend(fallback_actions);
-            }
-        }
-        Ok(actions)
+        Ok(false)
     }
 
     fn install_decided_proposal(
@@ -1178,6 +1254,7 @@ impl RapidNode {
 
     fn apply_view_sync(
         &mut self,
+        from: NodeId,
         snapshot: ViewSnapshot,
     ) -> Result<Vec<RapidAction>, MembershipRefusal> {
         if snapshot.view_id < self.view_id {
@@ -1187,10 +1264,9 @@ impl RapidNode {
             });
         }
         if snapshot.params != self.params {
-            return Err(MembershipRefusal::InvalidWatermarks {
-                k: snapshot.params.monitors_per_subject(),
-                h: snapshot.params.high_watermark(),
-                l: snapshot.params.low_watermark(),
+            return Err(MembershipRefusal::ParamsMismatch {
+                expected: self.params,
+                received: snapshot.params,
             });
         }
         let next_graph = ExpanderGraph::new(
@@ -1203,7 +1279,7 @@ impl RapidNode {
                 return Ok(Vec::new());
             }
             return Err(MembershipRefusal::Equivocation {
-                voter: self.local_node,
+                voter: from,
                 view_id: self.view_id,
             });
         }

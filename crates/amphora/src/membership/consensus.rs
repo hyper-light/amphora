@@ -398,6 +398,9 @@ impl ViewConsensus {
                 promised_ballot, ..
             } => {
                 self.highest_seen_round = self.highest_seen_round.max(promised_ballot.round);
+                if self.is_decided() {
+                    return Ok(ConsensusStep::idle());
+                }
                 let mut step = ConsensusStep::idle();
                 step.nacked_by = Some(promised_ballot);
                 Ok(step)
@@ -415,7 +418,7 @@ impl ViewConsensus {
                 next_view_id,
                 proposal,
                 ..
-            } => self.on_decided(next_view_id, proposal),
+            } => self.on_decided(from, next_view_id, proposal),
         }
     }
 
@@ -723,6 +726,7 @@ impl ViewConsensus {
 
     fn on_decided(
         &mut self,
+        from: NodeId,
         next_view_id: ViewId,
         proposal: Proposal,
     ) -> Result<ConsensusStep, MembershipRefusal> {
@@ -738,7 +742,7 @@ impl ViewConsensus {
                 return Ok(ConsensusStep::idle());
             }
             return Err(MembershipRefusal::Equivocation {
-                voter: self.local_node,
+                voter: from,
                 view_id: self.view_id,
             });
         }
