@@ -1168,7 +1168,7 @@ fn tcp_message(
             let mut peer = dialer.connect(at_dialer, socket, peer, until)?;
             assert!(!peer.stream().config().unwrap().enable_early_data);
             let handshake = peer.stream().conn().unwrap().handshake_kind();
-            let stream = peer.send(kind, request, until)?;
+            let mut stream = peer.send(kind, request, until)?;
             let mut reply = vec![0u8; request.len()];
             stream.read_exact(&mut reply).map_err(io_refused)?;
             Ok((reply, handshake))
@@ -1306,10 +1306,11 @@ fn overlapping(
             .map(|at| {
                 let socket = std::net::TcpStream::connect(address).unwrap();
                 let mut peer = dialer.connect(members, socket, 2, until).unwrap();
-                let stream = peer.send(Kind::Query, &[at], until).unwrap();
+                let mut stream = peer.send(Kind::Query, &[at], until).unwrap();
                 let mut byte = [0u8; 1];
                 stream.read_exact(&mut byte).unwrap();
                 assert_eq!(byte, [at]);
+                drop(stream);
                 peer
             })
             .collect();
@@ -1639,12 +1640,13 @@ fn s14_5_4_a_tcp_fallback_message_past_its_frame_bound_is_refused_before_its_bod
             (first, rest)
         },
         |peer, until| {
-            let stream = peer.send(Kind::Query, b"", until).unwrap();
+            let mut stream = peer.send(Kind::Query, b"", until).unwrap();
             stream
                 .write_all(&Amphora::kind_code(Kind::Query).to_be_bytes())
                 .unwrap();
             stream.write_all(&(bound + 1).to_be_bytes()).unwrap();
             stream.flush().unwrap();
+            drop(stream);
             peer.send(Kind::Query, b"q", until).unwrap();
         },
     );
@@ -1694,6 +1696,140 @@ fn s14_5_4_a_tcp_fallback_message_let_go_unread_closes_its_connection() {
             assert_eq!(served, Err(TcpRefusal::Closed));
         }
     }
+}
+
+/// S14.5.4 over the TCP fallback (REV-P14-5-R4 P2), do: node 1 sends a query of `ab`; node 2
+/// reads it, answers one byte of a two-byte answer and ends its connection; node 1 reads the
+/// answer, then sends and receives on the same connection. Expect: the answer's read fails
+/// `ErrorKind::UnexpectedEof`, and the send and the receive after it are refused
+/// `TcpRefusal::Closed`. Before it, a failed answer left the connection open to the next send.
+#[test]
+fn s14_5_4_a_tcp_fallback_answer_cut_short_closes_its_connection() {
+    let mut after = None;
+    tcp_connection(
+        Role::Member,
+        |peer, until| {
+            let mut received = peer.receive(until).unwrap();
+            let mut body = Vec::new();
+            received.read_to_end(&mut body).unwrap();
+            received.write_all(b"a").unwrap();
+            received.flush().unwrap();
+        },
+        |peer, until| {
+            let mut sent = peer.send(Kind::Query, b"ab", until).unwrap();
+            let mut answer = [0u8; 2];
+            let read = sent.read_exact(&mut answer).map_err(|e| e.kind());
+            drop(sent);
+            after = Some((
+                read,
+                peer.send(Kind::Query, b"q", until).map(|_| ()),
+                peer.receive(until).map(|received| received.kind),
+            ));
+        },
+    );
+    assert_eq!(
+        after,
+        Some((
+            Err(std::io::ErrorKind::UnexpectedEof),
+            Err(TcpRefusal::Closed),
+            Err(TcpRefusal::Closed),
+        ))
+    );
+}
+
+/// Parks this thread until `until` has passed (a park ends early for no reason sometimes: the
+/// rest is parked again).
+fn parked_until(until: Instant) {
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::park_timeout(left);
+    }
+}
+
+/// S14.5.4 over the TCP fallback (REV-P14-5-R4 P2), do: node 1 sends a query of `q` by a
+/// deadline, node 2 answers it at once, and node 1 reads the answer only once the deadline has
+/// passed, then sends again. Expect: the read is refused `ErrorKind::TimedOut` though the answer
+/// is there, and the send after it `TcpRefusal::Closed`. Before it, the answer was read past the
+/// deadline and the connection stayed open.
+#[test]
+fn s14_5_4_a_tcp_fallback_answer_read_past_its_deadline_closes_its_connection() {
+    let mut after = None;
+    tcp_connection(
+        Role::Member,
+        |peer, until| {
+            let mut received = peer.receive(until).unwrap();
+            let mut body = Vec::new();
+            received.read_to_end(&mut body).unwrap();
+            received.write_all(&body).unwrap();
+            received.flush().unwrap();
+        },
+        |peer, later| {
+            let until = Instant::now() + Duration::from_secs(1);
+            let mut sent = peer.send(Kind::Query, b"q", until).unwrap();
+            parked_until(until);
+            let mut answer = [0u8; 1];
+            let read = sent.read(&mut answer).map_err(|e| e.kind());
+            drop(sent);
+            after = Some((read, peer.send(Kind::Query, b"q", later).map(|_| ())));
+        },
+    );
+    assert_eq!(
+        after,
+        Some((Err(std::io::ErrorKind::TimedOut), Err(TcpRefusal::Closed)))
+    );
+}
+
+/// S14.5.4 over the TCP fallback (REV-P14-5-R4 P3), do: node 1 sends an empty query, then the
+/// next message's head a byte at a time, a quarter of node 2's deadline apart, its last byte only
+/// once that deadline has passed; node 2 receives the first, then the second by its deadline.
+/// Expect: the first served; the second refused a timeout. Before it, each read of the head
+/// waited the whole deadline afresh, so the trickle was received past it.
+#[test]
+fn s14_5_4_a_tcp_fallback_head_trickled_past_its_deadline_is_refused() {
+    let wait = Duration::from_secs(1);
+    let (told, deadline) = std::sync::mpsc::channel();
+    let served = tcp_connection(
+        Role::Member,
+        |peer, until| {
+            let first = peer.receive(until).map(|mut received| {
+                let mut body = Vec::new();
+                received.read_to_end(&mut body).unwrap();
+                (received.kind, body)
+            });
+            let until = Instant::now() + wait;
+            told.send(until).unwrap();
+            (first, peer.receive(until).map(|received| received.kind))
+        },
+        |peer, until| {
+            let mut sent = peer.send(Kind::Query, b"", until).unwrap();
+            let by: Instant = deadline.recv().unwrap();
+            let mut head = Amphora::kind_code(Kind::Query).to_be_bytes().to_vec();
+            head.extend_from_slice(&1u64.to_be_bytes());
+            let (last, rest) = head.split_last().unwrap();
+            for byte in rest {
+                if sent
+                    .write_all(&[*byte])
+                    .and_then(|()| sent.flush())
+                    .is_err()
+                {
+                    return;
+                }
+                parked_until(Instant::now() + wait / 4);
+            }
+            parked_until(by);
+            let _ = sent.write_all(&[*last]).and_then(|()| sent.flush());
+        },
+    );
+    assert_eq!(
+        served,
+        (
+            Ok((Kind::Query, Vec::new())),
+            Err(TcpRefusal::Connection(amphora_api::Refusal::Timeout)),
+        )
+    );
 }
 
 /// S14.5.4, do: a node the authority certified but node 2's directory does not name connects to
