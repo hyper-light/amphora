@@ -1447,3 +1447,96 @@ leaves. If the column copy becomes the scan's source, its summaries replace thes
 **Falsified by.** A row a plain scan finds that the candidates miss, or a value outside its zone's
 bounds after any write; zone maps skipping nothing on time-ordered columns at the suite's size;
 cracking's write cost per row above the scan cost it saves at the suite's mix of reads and writes.
+
+## 12. Copy-and-patch 4-wide SIMD stencils and fused leaf-batch execution (`vdbe/copy_patch.rs`, `vdbe/leaf_batch/fused.rs`)
+
+**Decision.** Vectorized numeric scan filters and aggregates execute over decoded B-tree leaf
+batches (`leaf_batch/fused.rs`) using two complementary zero-`unsafe` SIMD tiers in
+`vdbe/copy_patch.rs`, sized strictly from hardware and memory budgets:
+
+1. **4-wide NEON (`aarch64`) stencils + portable 4-wide SIMD Tier 0 (`vdbe/copy_patch.rs`).**
+   - `aarch64` Tier-1 stencils (`A64_IMM`, `A64_IADD`, `A64_ISUB`, `A64_FADD`, `A64_FSUB`,
+     `A64_FMUL`, `A64_FDIV`, `A64_ICMP_{EQ,NE,LT,LE,GT,GE}`, `A64_FCMP_{EQ,NE,LT,LE,GT,GE}`,
+     `A64_INEG`, `A64_AND`, `A64_AGG`) process 4 `i64`/`f64` lanes per iteration using 128-bit
+     AdvSIMD/NEON pairs (`ldp q0, q1` / `stp q4, q5`, `cmeq`/`cmgt`/`cmge`, `fcmeq`/`fcmgt`/
+     `fcmge`, `uqadd`/`abs` overflow guard) with a 0..3-row scalar tail and exact `fault_row`
+     deoptimization to Tier 0 on any NULL/overflow/NaN/division-by-zero/underflow boundary.
+     `A64_IMUL` and `A64_IDIV` remain checked 64-bit scalar stencils (ARMv8 NEON lacks 64-bit
+     integer multiply-high and divide). All stencils have zero relocations and stitch via
+     `vdbe/jit_mem.rs`'s W^X `CodeArena` with zero `unsafe` in `copy_patch.rs`.
+   - `try_run_tier0_simd` provides a safe, zero-`unsafe`, 4-wide auto-vectorizable (`as_chunks::<4>()`
+     / `as_chunks_mut::<4>()` over `split_at_mut_checked` disjoint slot slices) portable SIMD Tier 0
+     across all five targets. `ScanSession::step_batch_in_place` and `PinnedKernel::run_in_place`
+     write directly into reusable `Batch` slots without allocating output `Vec<Cell>` buffers.
+   - `x86_64` native JIT remains guarded (`Isa::native() == None` on `x86_64`, zero UB) and
+     automatically executes on portable 4-wide SIMD Tier 0 (the `X64_*` stencil tables remain intact
+     for cross-ISA stitching/relocation tests).
+
+2. **5-target SIMD and leaf-batch fallback matrix.**
+
+| Target | `leaf_batch` leaf decode | Tier-1 native JIT | Tier-0 fallback |
+| --- | --- | --- | --- |
+| `aarch64-apple-darwin` | Active (`sysctl` L2) | 4-wide NEON stencils (W^X `MAP_JIT`) | Portable 4-wide SIMD Tier 0 |
+| `aarch64-unknown-linux-gnu` | Active (`sysfs` L2) | 4-wide NEON stencils (W^X `mprotect`) | Portable 4-wide SIMD Tier 0 |
+| `x86_64-unknown-linux-gnu` | Active (`sysfs` L2) | Guarded (`Isa::native() == None`) | Portable 4-wide SIMD Tier 0 |
+| `aarch64-pc-windows-msvc` | Row-at-a-time (`CacheSizeUnknown`); `vdbe_loop` runs | 4-wide NEON stencils (when OS allows) | Portable 4-wide SIMD Tier 0 |
+| `x86_64-pc-windows-msvc` | Row-at-a-time (`CacheSizeUnknown`); `vdbe_loop` runs | Guarded (`Isa::native() == None`) | Portable 4-wide SIMD Tier 0 |
+
+   When executable memory is denied (`ExecPolicy::NoExecSandbox`) or `TierPolicy::ForceTier0` is
+   set on any target, execution falls back seamlessly to portable 4-wide SIMD Tier 0.
+
+3. **Zero-allocation fused leaf-batch wiring (`vdbe/leaf_batch/fused.rs`).**
+   - On Linux and macOS with `set_vectorized_scans(true)`, `try_enter_rewind_jit` defers eligible
+     `FusedLoop` scans on `Cursor::BTree` to `leaf_batch::fused::run`. `loop_at` recognizes both
+     classic selection-vector loops and expression-aggregate loops (arithmetic, multi-predicate
+     `AND`/`OR`/`NOT`, parameters, and PostgreSQL `pg_proc_*` `int8` ops).
+   - Per-loop scratch and batches (`FusedLeafCache`: `slots`, `reach`, `selected`, `regs`,
+     `filter_batch`, `eval_batch`, `passed_rows`, and ski-rental `interp_ns`/`CompiledKernel`) are
+     cached on `ProgramState::jit_loops` keyed by `fused.next_pc` (disjoint from `rewind_pc`) and
+     reused across leaf pages and `Statement::reset()` with zero steady-state heap allocations per
+     batch (`TierStats::fused_leaf_batch_reallocs == 0`).
+   - Chunk size is derived from `Executor::l2_batch_rows(slots, pager.statement_memory_budget())`
+     using `MachineProfile::l2_bytes` (falling back to `l1d_bytes` / OS page size), bounded by the
+     statement memory budget and B-tree leaf cell capacity (`page_size / size_of::<u16>()`), with
+     zero picked constants.
+   - Multi-column and `f64` aggregates (`COUNT(*)`, `COUNT(col)`, `SUM(i64)`, `SUM(f64)`, `MIN`,
+     `MAX`) fold directly over `Batch` slices via 4-wide SIMD batch aggregators (`fold_expr_agg_simd`)
+     into VDBE's `Register::Aggregate` payloads in place; single-integer `FusedAgg` loops fold via
+     `AggWhere` (`A64_AGG` / `simd_agg_where_i64`).
+
+4. **Exact SQLite and PostgreSQL semantic parity.**
+   - **Integer `SUM` overflow:** Both `A64_AGG` and portable SIMD `SUM(i64)` accumulate a saturating
+     unsigned magnitude sum starting from `|carried_sum|`. Only if `|S_0| + sum(|m_i|) < 2^63` is
+     the SIMD sum committed; by the triangle inequality, no intermediate prefix sum can overflow
+     `i64` in any row order. Otherwise execution falls back to exact sequential `eval_tier0_ops_row`
+     + `agg_step_fast`/`op_agg_step_slow`, preserving SQLite's deferred `IntegerOverflow` on
+     `[i64::MAX, 1, -10]` and float promotion on `[i64::MAX, 1, 0.5]`, as well as PostgreSQL's
+     `22003` (`numeric_value_out_of_range`) and `22012` (`division_by_zero`) with split-stage
+     `filter_stage` short-circuiting.
+   - **Float `NULL`, `NaN`, `±Inf`, `-0.0`:** SQLite treats `NaN` as `NULL`; PostgreSQL preserves
+     `NaN` ordering via scalar fallback. `SUM(f64)` folds passing finite values in ascending row
+     order using SQLite's Kahan-Babuska-Neumaier step (bailing to VDBE on non-finite values or
+     `RealSums::Exact`). `MIN`/`MAX` over `f64` runs 4-wide SIMD and, whenever the reduced extremum
+     equals `0.0`, scans passing rows for the first zero to preserve exact first-seen `-0.0` vs
+     `+0.0` bits.
+   - **Interrupts, deadlines, and budgets:** `run_batch` checks `state.is_interrupted()`,
+     `connection.is_interrupted()`, and `query_deadline` before and between L2 chunks, caps batch
+     runs to `progress_ops / loop_insns`, charges `charge_batched_vm_steps`, and bails cleanly to
+     row-at-a-time when `l2_batch_rows == 0` or a column has mixed dynamic types.
+
+**Instruments.** `TierStatsSnapshot` (via `Database::jit_stats()`): `tier0_simd_execs`,
+`fused_leaf_batches`, `fused_leaf_rows`, `fused_leaf_copy_patch_execs`,
+`fused_leaf_simd_agg_execs`, and `fused_leaf_batch_reallocs` alongside `tier0_execs`, `tier1_execs`,
+`tier1_compiled`, and `deopts`.
+
+**Evidence.** `crates/engine/tests/simd_leaf_batch.rs` (differential parity against a plain-VDBE
+oracle for both SQLite and PostgreSQL dialects under `ForceTier1`, `ForceTier0`, and
+`NoExecSandbox`; direct NEON/SIMD edge parity; mid-scan `Interrupt` and tight-budget tests; and
+100,000-row release micro-verification), alongside `crates/engine/tests/vdbe_copy_patch.rs`,
+`crates/engine/tests/vdbe_copy_patch_e2e.rs`, and `vdbe::{copy_patch,leaf_batch}` unit tests.
+
+**Falsified by.** Any SQLite or PostgreSQL query result, bit pattern (`-0.0`, `NaN`, `±Inf`), or
+error/SQLSTATE diverging from the plain-VDBE oracle; any steady-state batch reallocation
+(`fused_leaf_batch_reallocs > 0`) on a warm prepared scan; any `unsafe` block outside
+`vdbe/jit_mem.rs`; or a 100k-row filtered vectorized scan running slower than scalar row-at-a-time
+fallback in release builds.
