@@ -28,7 +28,7 @@ use crate::{
         ProgramStep,
     },
     Connection, EqpFormat, LimboError, MvStore, Pager, QueryMode, Result, TransactionState, Value,
-    EXPLAIN_COLUMNS, EXPLAIN_QUERY_PLAN_COLUMNS, EXPLAIN_QUERY_PLAN_JSON_COLUMNS,
+    ValueRef, EXPLAIN_COLUMNS, EXPLAIN_QUERY_PLAN_COLUMNS, EXPLAIN_QUERY_PLAN_JSON_COLUMNS,
 };
 
 type ProgramExecutionState = vdbe::ProgramExecutionState;
@@ -408,6 +408,9 @@ pub struct Statement {
     fast_rowid_registers_dirty: bool,
     /// Cached `(catalog_epoch, VTree, Descender, scratch)` for the direct `SeekRowid` fast path.
     fast_rowid_cache: Option<Box<crate::storage::versioned::switch::FastRowidCache>>,
+    /// The record [`Statement::try_stream_point_fast`] last read, kept for the next read's bytes:
+    /// at most one leaf cell's value (a row spilling past its leaf is the VDBE's).
+    fast_point_row: Vec<u8>,
     /// Explicit post-commit group-commit `F_FULLFSYNC` wait state for `step_with_waker`
     /// (`no-implicit-states`): `Statement` returns `StepResult::IO` while waiting and only
     /// acknowledges `StepResult::Done` once `durable_published >= commit_ts`.
@@ -433,6 +436,7 @@ enum FastRowidState {
     Inactive,
     YieldedRow,
     Done,
+    Interrupted,
 }
 
 /// Amphora (PL.7): a run timed for the fitted cost model (`optimizer::cost_fit`): its counters
@@ -551,6 +555,7 @@ impl Statement {
             fast_rowid_state: FastRowidState::Inactive,
             fast_rowid_registers_dirty: false,
             fast_rowid_cache: None,
+            fast_point_row: Vec::new(),
             durable_wait: DurableWaitState::None,
         }
     }
@@ -760,20 +765,24 @@ impl Statement {
         self.state.io_completions.take()
     }
 
+    /// How long a run may take: the statement's override, else the connection's (`0`: no limit).
+    fn query_timeout(&self) -> Option<Duration> {
+        match self.query_timeout_override {
+            Some(timeout_override) => timeout_override,
+            None => match self.program.connection.get_query_timeout_ms() {
+                0 => None,
+                millis => Some(Duration::from_millis(millis)),
+            },
+        }
+    }
+
     fn arm_query_timeout_if_needed(&mut self) {
         if !matches!(self.state.execution_state, ProgramExecutionState::Init)
             || self.state.query_deadline.is_some()
         {
             return;
         }
-        let timeout = match self.query_timeout_override {
-            Some(timeout_override) => timeout_override,
-            None => match self.program.connection.get_query_timeout_ms() {
-                0 => None,
-                millis => Some(Duration::from_millis(millis)),
-            },
-        };
-        let Some(timeout) = timeout else {
+        let Some(timeout) = self.query_timeout() else {
             return;
         };
         self.state.query_deadline = Some(self.pager.io.current_time_monotonic() + timeout);
@@ -948,14 +957,15 @@ impl Statement {
         }
     }
 
+    /// The rowid this statement's run looks up without the VDBE ([`crate::vdbe::rowid_point_lookup`]),
+    /// or `None` when any condition under which the fast path answers exactly as the VDBE does
+    /// fails: an explicit transaction, a connection or statement state the VDBE alone handles, a
+    /// reached deadline, or a key that is not an integer.
     #[inline]
-    fn try_step_rowid_point_fast(&mut self) -> Result<Option<StepResult>> {
-        use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
+    fn fast_point_rowid(&mut self) -> Option<i64> {
         use crate::vdbe::rowid_point_lookup::RowidKeySource;
 
-        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
-            return Ok(None);
-        };
+        let plan = self.program.rowid_point_lookup.as_ref()?;
         if !matches!(self.query_mode, QueryMode::Normal)
             || self.origin != StatementOrigin::Root
             || self.is_blob_handle
@@ -965,34 +975,161 @@ impl Statement {
             || self.generic.is_some()
             || self.custom_run.is_some()
             || self.cost_sample.is_some()
-            || self.query_timeout_override.is_some()
             || self.program.reads_parameter_values
         {
-            return Ok(None);
+            return None;
         }
         let conn = &self.program.connection;
-        let Some(switch) = conn.main_versioned() else {
-            return Ok(None);
-        };
+        conn.main_versioned()?;
         if !conn.get_auto_commit()
             || !matches!(conn.get_tx_state(), TransactionState::None)
             || conn.is_closed()
             || conn.is_interrupted()
             || conn.has_progress_handler()
             || self.pager.read_ended()
-            || conn.get_query_timeout_ms() != 0
             || !self.program.prepare_context.matches_connection(conn)
             || self.statistics_moved()
             || self.state.db_mv_store(conn).is_some()
         {
+            return None;
+        }
+        // The VDBE checks its deadline at its run's first instruction, right as it arms it, then
+        // once per `MAX_CHECK_INTERVAL` instructions (no progress handler here); a lookup runs
+        // each of its instructions at most once, so one no longer than that is checked only as
+        // it starts. Here a positive timeout is taken as not yet reached at that start, without
+        // the clock reads the VDBE makes to arm and check it; a zero timeout, already reached,
+        // leaves the run to the VDBE to interrupt.
+        if let Some(timeout) = self.query_timeout() {
+            let checked_only_at_start = u64::try_from(self.program.insns.len())
+                .is_ok_and(|insns| insns <= crate::vdbe::MAX_CHECK_INTERVAL);
+            if timeout.is_zero() || !checked_only_at_start {
+                return None;
+            }
+        }
+        match plan.key {
+            RowidKeySource::Const(v) => Some(v),
+            RowidKeySource::Param(index) => match self.state.get_parameter_ref(index) {
+                Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => Some(*v),
+                _ => None,
+            },
+        }
+    }
+
+    /// Counts a fast point lookup's run as the VDBE's run of the plan counts it: one table seek,
+    /// and one row read when it found one.
+    #[inline]
+    fn count_fast_point(&mut self, found: bool) {
+        self.runs_since_planned = self.runs_since_planned.saturating_add(1);
+        if found {
+            self.state.metrics.rows_read = self.state.metrics.rows_read.wrapping_add(1);
+        }
+        self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
+        self.state.metrics.btree_table_seeks = self.state.metrics.btree_table_seeks.wrapping_add(1);
+    }
+
+    /// Runs this statement's point lookup without the VDBE when the fast path serves it (a
+    /// single-table rowid lookup on versioned storage, under the conditions [`Statement::step`]'s
+    /// fast path keeps), handing `visit` each column of the row it finds, in result order,
+    /// borrowed from the row: once warm, nothing is allocated.
+    ///
+    /// - `Ok(None)`: not served here; the statement is untouched, so run it with
+    ///   [`Statement::step`].
+    /// - `Ok(Some(found))`: the run is complete (`visit` saw the row when `found`), and the
+    ///   statement is ready for its next run, its bindings kept.
+    /// - `Err`: the read failed (a serialization failure under SERIALIZABLE, for one), the
+    ///   connection was interrupted while the read ran ([`LimboError::Interrupt`], whether the
+    ///   read found its row or left it to the VDBE), or `visit` refused; the statement is reset
+    ///   before its next run, as after a failed step.
+    ///
+    /// A run the stream serves ends its timeout override ([`Statement::set_query_timeout_override`])
+    /// with it, as a reset ends a stepped run's; one it declines keeps it for the step.
+    pub fn try_stream_point_fast(
+        &mut self,
+        mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
+    ) -> Result<Option<bool>> {
+        use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
+
+        if !matches!(self.state.execution_state, ProgramExecutionState::Init)
+            || self.fast_rowid_state != FastRowidState::Inactive
+            || !matches!(self.durable_wait, DurableWaitState::None)
+            || self.analyze_refresh.is_some()
+            || self.counted_as_active_root
+        {
             return Ok(None);
         }
-        let rowid = match plan.key {
-            RowidKeySource::Const(v) => v,
-            RowidKeySource::Param(index) => match self.state.get_parameter_ref(index) {
-                Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => *v,
-                _ => return Ok(None),
+        let Some(rowid) = self.fast_point_rowid() else {
+            return Ok(None);
+        };
+        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
+            return Ok(None);
+        };
+        let conn = &self.program.connection;
+        let Some(switch) = conn.main_versioned() else {
+            return Ok(None);
+        };
+        conn.start_root_statement()?;
+        self.counted_as_active_root = true;
+        let cache = self
+            .fast_rowid_cache
+            .get_or_insert_with(|| Box::new(FastRowidCache::default()));
+        // A read retried over a concurrent change hands its bytes again: `visit` sees only the
+        // last, once the read is done.
+        let row = &mut self.fast_point_row;
+        let read = switch.read_rowid_point_fast(
+            plan.root_page,
+            plan.schema_cookie,
+            rowid,
+            cache,
+            |record_bytes| {
+                row.clear();
+                row.extend_from_slice(record_bytes);
+                Ok(())
             },
+        );
+        // An interrupt taken while this statement was the connection's running root ends the
+        // run: going idle below would clear it, and a fallback's step would never see it.
+        if self.program.connection.is_interrupted() {
+            self.state.execution_state = ProgramExecutionState::Failed;
+            self.release_active_root_if_counted();
+            return Err(LimboError::Interrupt);
+        }
+        let visited = match read {
+            Ok(FastRowidOutcome::Found) => plan
+                .visit_row(rowid, &self.fast_point_row, &mut visit)
+                .map(|()| Some(true)),
+            Ok(FastRowidOutcome::NotFound) => Ok(Some(false)),
+            Ok(FastRowidOutcome::Fallback) => Ok(None),
+            Err(err) => Err(err),
+        };
+        match visited {
+            Ok(Some(found)) => {
+                self.count_fast_point(found);
+                self.query_timeout_override = None;
+                self.program
+                    .connection
+                    .metrics
+                    .record_fast_rowid_point(found);
+            }
+            Ok(None) => {}
+            Err(_) => self.state.execution_state = ProgramExecutionState::Failed,
+        }
+        self.release_active_root_if_counted();
+        visited
+    }
+
+    #[inline]
+    fn try_step_rowid_point_fast(&mut self) -> Result<Option<StepResult>> {
+        use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
+
+        let Some(rowid) = self.fast_point_rowid() else {
+            return Ok(None);
+        };
+        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
+            return Ok(None);
+        };
+        let conn = &self.program.connection;
+        let Some(switch) = conn.main_versioned() else {
+            return Ok(None);
         };
         if !self.counted_as_active_root {
             conn.start_root_statement()?;
@@ -1005,14 +1142,22 @@ impl Statement {
         let cache = self
             .fast_rowid_cache
             .get_or_insert_with(|| Box::new(FastRowidCache::default()));
+        // A read retried over a concurrent change, or decoded before it fails, may leave a row
+        // partly written in the result registers: marked here, a failed or fallen-back read
+        // clears them before the VDBE runs. A miss keeps them, never shown (every result
+        // register is written before a row is), so a hit after it reuses their buffers.
+        self.fast_rowid_registers_dirty = true;
         let registers = self.state.registers_mut();
-        let outcome = match switch.read_rowid_point_fast(
-            root_page,
-            schema_cookie,
-            rowid,
-            cache,
-            |record_bytes| plan.decode_row(rowid, record_bytes, registers),
-        ) {
+        let read =
+            switch.read_rowid_point_fast(root_page, schema_cookie, rowid, cache, |record_bytes| {
+                plan.decode_row(rowid, record_bytes, registers)
+            });
+        // An interrupt taken during the read ends the run, as it ends the VDBE's: answering the
+        // row, or going idle on a miss (which clears it), would drop it.
+        if self.program.connection.is_interrupted() {
+            return Ok(Some(self.interrupt_fast_rowid_run()));
+        }
+        let outcome = match read {
             Ok(outcome) => outcome,
             Err(err) => {
                 self.fast_rowid_state = FastRowidState::Inactive;
@@ -1030,26 +1175,18 @@ impl Statement {
                     self.clear_fast_rowid_registers();
                     return Ok(None);
                 }
-                self.runs_since_planned = self.runs_since_planned.saturating_add(1);
-                self.fast_rowid_registers_dirty = true;
+                self.count_fast_point(true);
                 self.fast_rowid_state = FastRowidState::YieldedRow;
                 self.busy = true;
                 self.has_returned_row = true;
                 self.state.execution_state = ProgramExecutionState::Running;
-                self.state.metrics.rows_read = self.state.metrics.rows_read.wrapping_add(1);
-                self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
-                self.state.metrics.btree_table_seeks =
-                    self.state.metrics.btree_table_seeks.wrapping_add(1);
                 Ok(Some(StepResult::Row))
             }
             FastRowidOutcome::NotFound => {
-                self.runs_since_planned = self.runs_since_planned.saturating_add(1);
+                self.count_fast_point(false);
                 self.fast_rowid_state = FastRowidState::Done;
                 self.busy = false;
                 self.state.execution_state = ProgramExecutionState::Done;
-                self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
-                self.state.metrics.btree_table_seeks =
-                    self.state.metrics.btree_table_seeks.wrapping_add(1);
                 let conn = &self.program.connection;
                 conn.metrics.record_fast_rowid_point(false);
                 self.release_active_root_if_counted();
@@ -1063,12 +1200,30 @@ impl Statement {
         }
     }
 
+    /// Ends a fast point lookup's run on an interrupt as the VDBE ends its run on one: no row
+    /// shown, the statement interrupted until its reset, and the interrupt ended with the run.
+    #[cold]
+    fn interrupt_fast_rowid_run(&mut self) -> StepResult {
+        self.fast_rowid_state = FastRowidState::Interrupted;
+        self.state.result_row = None;
+        self.clear_fast_rowid_registers();
+        self.state.execution_state = ProgramExecutionState::Interrupted;
+        self.busy = false;
+        self.release_active_root_if_counted();
+        StepResult::Interrupt
+    }
+
     fn step_inner(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         self.release_wait = None;
         if !matches!(self.durable_wait, DurableWaitState::None) {
             return self.poll_durable_wait(waker);
         }
         match self.fast_rowid_state {
+            FastRowidState::YieldedRow
+                if self.state.is_interrupted() || self.program.connection.is_interrupted() =>
+            {
+                return Ok(self.interrupt_fast_rowid_run());
+            }
             FastRowidState::YieldedRow => {
                 self.fast_rowid_state = FastRowidState::Done;
                 self.state.result_row = None;
@@ -1081,6 +1236,9 @@ impl Statement {
             }
             FastRowidState::Done => {
                 return Ok(StepResult::Done);
+            }
+            FastRowidState::Interrupted => {
+                return Ok(StepResult::Interrupt);
             }
             FastRowidState::Inactive => {}
         }
@@ -3507,6 +3665,314 @@ mod tests {
             stmt.metrics().rows_written,
             6,
             "cumulative metrics should include root and trigger writes"
+        );
+    }
+
+    /// A versioned database holding `t` with row 1 (`'seven'`, `x'0102'`) and row 4 (a text
+    /// longer than a page, so its record overflows), and `sql` prepared and run once on it so the
+    /// fast path's schema check is warm.
+    fn fast_point_fixture(
+        dir: &tempfile::TempDir,
+        sql: &str,
+    ) -> (Arc<Database>, Arc<crate::Connection>, Statement) {
+        let io = Arc::new(crate::PlatformIO::new().unwrap());
+        let db = Database::open(
+            io,
+            dir.path().join("point.db").to_str().unwrap(),
+            crate::OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, r REAL, s TEXT, b BLOB)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 7, 2.5, 'seven', x'0102')")
+            .unwrap();
+        conn.execute(format!(
+            "INSERT INTO t VALUES (4, 4, 4.5, '{}', x'04')",
+            "x".repeat(6000)
+        ))
+        .unwrap();
+        let mut stmt = conn.prepare(sql).unwrap();
+        bind_point(&mut stmt, 1);
+        stmt.run_collect_rows().unwrap();
+        stmt.reset().unwrap();
+        (db, conn, stmt)
+    }
+
+    fn bind_point(stmt: &mut Statement, id: i64) {
+        stmt.bind_at(std::num::NonZeroUsize::new(1).unwrap(), Value::from_i64(id))
+            .unwrap();
+    }
+
+    /// `stmt`'s rows, stepped to the end, each value as its `Debug` text.
+    fn stepped_rows(stmt: &mut Statement) -> Vec<Vec<String>> {
+        stmt.run_collect_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.iter().map(|v| format!("{v:?}")).collect())
+            .collect()
+    }
+
+    /// Streams `stmt`'s bound lookup while its read is paused before it pins its snapshot, running
+    /// `meanwhile` there; the stream's outcome and the values it handed, as `Debug` text.
+    fn stream_paused(
+        conn: &Arc<crate::Connection>,
+        stmt: &mut Statement,
+        meanwhile: impl FnOnce() + Send,
+    ) -> (Result<Option<bool>>, Vec<String>) {
+        let (entered, release) = conn.main_versioned().unwrap().pause_next_fast_read();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                entered.recv().unwrap();
+                meanwhile();
+                release.send(()).unwrap();
+            });
+            let mut handed = Vec::new();
+            let streamed = stmt.try_stream_point_fast(|_, value| {
+                handed.push(format!("{:?}", value.to_owned()?));
+                Ok(())
+            });
+            (streamed, handed)
+        })
+    }
+
+    /// Do: interrupt the connection while a streamed lookup's read is under way (the statement is
+    /// its running root, so the interrupt is taken), for a row the read finds and for one it
+    /// leaves to the VDBE (an overflowing record). Expect: the run ends `Err(Interrupt)`, no
+    /// value handed, rather than the interrupt being dropped as the statement goes idle (an
+    /// `Ok(None)` the caller would step to a row); after a reset the lookup answers its row
+    /// (`AC-NS.2.1`).
+    #[test]
+    fn rowid_point_lookup_stream_ends_its_run_on_an_interrupt_taken_during_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn, mut stmt) = fast_point_fixture(&dir, "SELECT id, s FROM t WHERE id = ?");
+        for id in [1i64, 4] {
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, id);
+            let interrupter = Arc::clone(&conn);
+            let (streamed, handed) = stream_paused(&conn, &mut stmt, move || {
+                interrupter.interrupt();
+                assert!(
+                    interrupter.is_interrupted(),
+                    "the running lookup takes the interrupt"
+                );
+            });
+            assert!(
+                matches!(streamed, Err(LimboError::Interrupt)),
+                "id {id}: the interrupt ends the run: {streamed:?}"
+            );
+            assert!(
+                handed.is_empty(),
+                "id {id}: an interrupted run hands nothing"
+            );
+            assert!(
+                !conn.is_interrupted(),
+                "id {id}: the interrupt ended with the run"
+            );
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, id);
+            let rows = stepped_rows(&mut stmt);
+            assert_eq!(rows.len(), 1, "id {id}: after a reset the row is read");
+            assert_eq!(rows[0][0], format!("{:?}", Value::from_i64(id)));
+        }
+    }
+
+    /// Steps `stmt`'s bound lookup once while its fast read is paused before it pins its
+    /// snapshot, running `meanwhile` there.
+    fn step_paused(
+        conn: &Arc<crate::Connection>,
+        stmt: &mut Statement,
+        meanwhile: impl FnOnce() + Send,
+    ) -> Result<StepResult> {
+        let (entered, release) = conn.main_versioned().unwrap().pause_next_fast_read();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                entered.recv().unwrap();
+                meanwhile();
+                release.send(()).unwrap();
+            });
+            stmt.step()
+        })
+    }
+
+    /// Do: interrupt the connection while a stepped lookup's fast read is under way (the
+    /// statement is its running root, so the interrupt is taken), for a row the read finds, a
+    /// rowid it does not hold, and a row it leaves to the VDBE (an overflowing record), then
+    /// step again without a reset. Expect: both steps answer `Interrupt`, never the row or
+    /// `Done`, with no row shown, and the interrupt ends with the run; after a reset the
+    /// lookup answers as before (`AC-NS.2.1`).
+    #[test]
+    fn rowid_point_lookup_step_ends_its_run_on_an_interrupt_taken_during_its_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn, mut stmt) = fast_point_fixture(&dir, "SELECT id, s FROM t WHERE id = ?");
+        for (id, rows_after_reset) in [(1i64, 1usize), (2, 0), (4, 1)] {
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, id);
+            let interrupter = Arc::clone(&conn);
+            let stepped = step_paused(&conn, &mut stmt, move || {
+                interrupter.interrupt();
+                assert!(
+                    interrupter.is_interrupted(),
+                    "the running lookup takes the interrupt"
+                );
+            });
+            assert!(
+                matches!(stepped, Ok(StepResult::Interrupt)),
+                "id {id}: the interrupt ends the run: {stepped:?}"
+            );
+            assert!(
+                !conn.is_interrupted(),
+                "id {id}: the interrupt ended with the run"
+            );
+            assert!(stmt.row().is_none(), "id {id}: no row is shown");
+            assert_eq!(
+                stmt.execution_state(),
+                ProgramExecutionState::Interrupted,
+                "id {id}"
+            );
+            let again = stmt.step();
+            assert!(
+                matches!(again, Ok(StepResult::Interrupt)),
+                "id {id}: the run stays interrupted until its reset: {again:?}"
+            );
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, id);
+            let rows = stepped_rows(&mut stmt);
+            assert_eq!(rows.len(), rows_after_reset, "id {id}: after a reset");
+            if let Some(row) = rows.first() {
+                assert_eq!(row[0], format!("{:?}", Value::from_i64(id)));
+            }
+        }
+    }
+
+    /// Do: step a lookup to the row the fast path found, then interrupt the statement, or the
+    /// connection it is the running root of, before stepping again, twice without a reset.
+    /// Expect: both steps answer `Interrupt`, never `Done` or the row again, with no row shown,
+    /// and the interrupt ends with the run; after a reset the lookup answers its row
+    /// (`AC-NS.2.1`).
+    #[test]
+    fn rowid_point_lookup_step_ends_its_run_on_an_interrupt_after_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn, mut stmt) = fast_point_fixture(&dir, "SELECT id, s FROM t WHERE id = ?");
+        for interrupt_connection in [false, true] {
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, 1);
+            assert!(matches!(stmt.step(), Ok(StepResult::Row)));
+            assert_eq!(
+                stmt.fast_rowid_state,
+                FastRowidState::YieldedRow,
+                "the row came from the fast path"
+            );
+            if interrupt_connection {
+                conn.interrupt();
+                assert!(
+                    conn.is_interrupted(),
+                    "the running lookup takes the interrupt"
+                );
+            } else {
+                stmt.interrupt();
+            }
+            let stepped = stmt.step();
+            assert!(
+                matches!(stepped, Ok(StepResult::Interrupt)),
+                "connection {interrupt_connection}: the interrupt ends the run: {stepped:?}"
+            );
+            assert!(
+                !conn.is_interrupted(),
+                "connection {interrupt_connection}: the interrupt ended with the run"
+            );
+            assert!(
+                stmt.row().is_none(),
+                "connection {interrupt_connection}: no row is shown"
+            );
+            assert_eq!(
+                stmt.execution_state(),
+                ProgramExecutionState::Interrupted,
+                "connection {interrupt_connection}"
+            );
+            let again = stmt.step();
+            assert!(
+                matches!(again, Ok(StepResult::Interrupt)),
+                "connection {interrupt_connection}: the run stays interrupted until its reset, \
+                 never showing its row twice: {again:?}"
+            );
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, 1);
+            let rows = stepped_rows(&mut stmt);
+            assert_eq!(rows.len(), 1, "after a reset the row is read");
+            assert_eq!(rows[0][0], format!("{:?}", Value::from_i64(1)));
+        }
+    }
+
+    /// Do: drop a column the lookup does not name, on another connection, while a streamed
+    /// lookup's read is paused past its first schema cookie check. Expect: the read sees the new
+    /// schema's cookie and leaves the run to the VDBE (`Ok(None)`, nothing handed), which
+    /// prepares it again and answers the row's own values, never the old plan's decoding of the
+    /// rewritten record (`AC-NS.2.1`).
+    #[test]
+    fn rowid_point_lookup_stream_leaves_the_run_to_the_vdbe_when_a_column_drops_as_it_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn, mut stmt) = fast_point_fixture(&dir, "SELECT id, s, b FROM t WHERE id = ?");
+        bind_point(&mut stmt, 1);
+        let (streamed, handed) = stream_paused(&conn, &mut stmt, move || {
+            let other = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            other.execute("ALTER TABLE t DROP COLUMN i").unwrap();
+        });
+        assert!(
+            matches!(streamed, Ok(None)),
+            "the read under the new schema is the VDBE's: {streamed:?} handed {handed:?}"
+        );
+        assert!(handed.is_empty(), "nothing handed: {handed:?}");
+        assert_eq!(
+            stepped_rows(&mut stmt),
+            vec![vec![
+                format!("{:?}", Value::from_i64(1)),
+                format!("{:?}", Value::from_text("seven")),
+                format!("{:?}", Value::Blob(vec![1, 2])),
+            ]],
+            "the VDBE answers the row's own values"
+        );
+    }
+
+    /// Do: give a streamed lookup's run a timeout override (no limit, then an hour) on a
+    /// connection with a query timeout, let the stream serve the run, then look at the next run's
+    /// timeout; then give a run an override under which the stream declines. Expect: a served
+    /// run's override ends with it, as a reset ends a stepped run's, so the next run takes the
+    /// connection's timeout; a declined run keeps its override for the step that runs it
+    /// (`AC-NS.2.1`).
+    #[test]
+    fn rowid_point_lookup_stream_ends_a_runs_timeout_override_with_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn, mut stmt) = fast_point_fixture(&dir, "SELECT id, s FROM t WHERE id = ?");
+        let connection_timeout = std::time::Duration::from_secs(60);
+        conn.set_query_timeout(connection_timeout);
+        for one_shot in [None, Some(std::time::Duration::from_secs(3600))] {
+            stmt.set_query_timeout_override(Some(one_shot));
+            assert_eq!(stmt.query_timeout(), one_shot, "the run takes its override");
+            bind_point(&mut stmt, 1);
+            assert_eq!(
+                stmt.try_stream_point_fast(|_, _| Ok(())).unwrap(),
+                Some(true),
+                "{one_shot:?}: the stream serves the run"
+            );
+            assert_eq!(
+                stmt.query_timeout(),
+                Some(connection_timeout),
+                "{one_shot:?}: the next run takes the connection's timeout"
+            );
+        }
+        stmt.set_query_timeout_override(Some(Some(std::time::Duration::ZERO)));
+        bind_point(&mut stmt, 1);
+        assert_eq!(stmt.try_stream_point_fast(|_, _| Ok(())).unwrap(), None);
+        assert_eq!(
+            stmt.query_timeout(),
+            Some(std::time::Duration::ZERO),
+            "a declined run keeps its override"
         );
     }
 }

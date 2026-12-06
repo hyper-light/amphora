@@ -10,13 +10,14 @@
 use std::num::NonZero;
 
 use crate::error::LimboError;
+use crate::numeric::{nonnan::NonNan, Numeric};
 use crate::translate::emitter::TransactionMode;
 use crate::types::ValueIterator;
 use crate::vdbe::builder::{CursorKey, CursorType};
-use crate::vdbe::execute::apply_column_default;
+use crate::vdbe::execute::{apply_column_default, apply_real_affinity};
 use crate::vdbe::insn::Insn;
 use crate::vdbe::{BranchOffset, Register, ValueIteratorExt};
-use crate::{Result, Value, MAIN_DB_ID};
+use crate::{Result, Value, ValueRef, MAIN_DB_ID};
 
 /// Source of the integer rowid probed by [`RowidPointLookupPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,28 @@ pub(crate) enum RowidOutputOp {
         dest: usize,
         default: Option<Value>,
     },
+    /// Applies a REAL column's affinity (`Insn::RealAffinity`) to `dest`, which the `Column`
+    /// before it wrote.
+    RealAffinity { dest: usize },
+}
+
+/// Where a result column's value comes from: the last `RowId` or `Column` op writing its
+/// register.
+#[derive(Debug, Clone)]
+pub(crate) enum RowidOutputSource {
+    RowId,
+    Column {
+        column: usize,
+        default: Option<Value>,
+    },
+}
+
+/// A result column as its register ends: its source, and whether a REAL affinity follows the op
+/// that wrote it.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedOutput {
+    source: RowidOutputSource,
+    real_affinity: bool,
 }
 
 /// Verified bytecode plan for a single-table read-only `SeekRowid` point lookup.
@@ -50,6 +73,8 @@ pub(crate) struct RowidPointLookupPlan {
     pub(crate) start_reg: usize,
     pub(crate) count: usize,
     pub(crate) outputs: Box<[RowidOutputOp]>,
+    /// Each result column resolved from `outputs` once, in result order (`count` of them).
+    results: Box<[ResolvedOutput]>,
 }
 
 fn branch_pc(offset: BranchOffset, len: usize) -> Option<usize> {
@@ -308,6 +333,13 @@ impl RowidPointLookupPlan {
                         });
                     }
                 }
+                Insn::RealAffinity { register }
+                    if outputs.iter().any(
+                        |op| matches!(op, RowidOutputOp::Column { dest, .. } if dest == register),
+                    ) =>
+                {
+                    outputs.push(RowidOutputOp::RealAffinity { dest: *register });
+                }
                 Insn::ResultRow { start_reg, count } => {
                     pc = pc.checked_add(1)?;
                     break (*start_reg, *count);
@@ -325,19 +357,38 @@ impl RowidPointLookupPlan {
             return None;
         }
         // Step 7: Every output op must target `[start_reg .. start_reg + count)` and every slot in
-        // `[start_reg .. start_reg + count)` must be written so stale registers are never exposed.
-        let mut written = vec![false; count];
+        // `[start_reg .. start_reg + count)` must be written by a `RowId` or `Column` so stale
+        // registers are never exposed; each slot ends as the last such op leaves it, converted
+        // by a REAL affinity that follows that op.
+        let mut results: Vec<Option<ResolvedOutput>> = vec![None; count];
         for op in &outputs {
-            let dest = match op {
-                RowidOutputOp::RowId { dest } | RowidOutputOp::Column { dest, .. } => *dest,
+            let (dest, source) = match op {
+                RowidOutputOp::RowId { dest } => (*dest, Some(RowidOutputSource::RowId)),
+                RowidOutputOp::Column {
+                    column,
+                    dest,
+                    default,
+                } => (
+                    *dest,
+                    Some(RowidOutputSource::Column {
+                        column: *column,
+                        default: default.clone(),
+                    }),
+                ),
+                RowidOutputOp::RealAffinity { dest } => (*dest, None),
             };
-            let rel = dest.checked_sub(start_reg)?;
-            let slot = written.get_mut(rel)?;
-            *slot = true;
+            let slot = results.get_mut(dest.checked_sub(start_reg)?)?;
+            match source {
+                Some(source) => {
+                    *slot = Some(ResolvedOutput {
+                        source,
+                        real_affinity: false,
+                    })
+                }
+                None => slot.as_mut()?.real_affinity = true,
+            }
         }
-        if written.iter().any(|&w| !w) {
-            return None;
-        }
+        let results = results.into_iter().collect::<Option<Box<[_]>>>()?;
 
         Some(Self {
             root_page,
@@ -346,6 +397,7 @@ impl RowidPointLookupPlan {
             start_reg,
             count,
             outputs: outputs.into_boxed_slice(),
+            results,
         })
     }
 
@@ -437,7 +489,69 @@ impl RowidPointLookupPlan {
                         }
                     }
                 }
+                RowidOutputOp::RealAffinity { dest } => {
+                    let reg = registers.get_mut(*dest).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "rowid point lookup: affinity register out of range".into(),
+                        )
+                    })?;
+                    apply_real_affinity(reg);
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Hands `visit` each result column of the row `rowid` whose record is `record_bytes`, in
+    /// result order, borrowed from the record (or from the plan, for a column's default): the
+    /// values [`RowidPointLookupPlan::decode_row`] leaves in the result registers, with nothing
+    /// allocated.
+    pub(crate) fn visit_row(
+        &self,
+        rowid: i64,
+        record_bytes: &[u8],
+        mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let mut iter: Option<(ValueIterator<'_>, usize)> = None;
+        for (index, result) in self.results.iter().enumerate() {
+            let value = match &result.source {
+                RowidOutputSource::RowId => ValueRef::Numeric(Numeric::Integer(rowid)),
+                RowidOutputSource::Column { column, default } => {
+                    let needs_fresh = match &iter {
+                        Some((_, next_col)) => *column < *next_col,
+                        None => true,
+                    };
+                    if needs_fresh {
+                        iter = Some((ValueIterator::new(record_bytes)?, 0));
+                    }
+                    let Some((it, next_col)) = iter.as_mut() else {
+                        return Err(LimboError::InternalError(
+                            "rowid point lookup: missing record iterator".into(),
+                        ));
+                    };
+                    match it.nth(column.saturating_sub(*next_col)) {
+                        Some(value) => {
+                            *next_col = column.saturating_add(1);
+                            value?
+                        }
+                        None => {
+                            *next_col = usize::MAX;
+                            default.as_ref().map_or(ValueRef::Null, Value::as_ref)
+                        }
+                    }
+                }
+            };
+            let value = match value {
+                ValueRef::Numeric(Numeric::Integer(i)) if result.real_affinity => {
+                    ValueRef::Numeric(Numeric::Float(NonNan::new(i as f64).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "rowid point lookup: an integer's REAL affinity is not a number".into(),
+                        )
+                    })?))
+                }
+                other => other,
+            };
+            visit(index, value)?;
         }
         Ok(())
     }
@@ -596,16 +710,32 @@ mod tests {
             "expected fast path after ROLLBACK"
         );
 
-        // PRAGMA synchronous = OFF must fall back cleanly and observe latest writes.
+        // Under PRAGMA synchronous = OFF the lookup sees the latest write: the run right after
+        // the pragma prepares again in the VDBE, and the next skips it.
         conn.execute("PRAGMA synchronous = OFF").unwrap();
         conn.execute("UPDATE kv SET val = 'off-sync' WHERE id = 1")
             .unwrap();
-        stmt.reset().unwrap();
-        stmt.bind_at(p1, Value::from_i64(1)).unwrap();
-        assert_eq!(
-            stmt.run_collect_rows().unwrap(),
-            vec![vec![Value::from_i64(1), Value::from_text("off-sync")]]
-        );
+        for expect_fast in [false, true] {
+            stmt.reset().unwrap();
+            stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+            let before = stmt.metrics().insn_executed;
+            assert_eq!(
+                stmt.run_collect_rows().unwrap(),
+                vec![vec![Value::from_i64(1), Value::from_text("off-sync")]]
+            );
+            let delta = stmt.metrics().insn_executed - before;
+            if expect_fast {
+                assert_eq!(
+                    delta, 0,
+                    "expected fast path under synchronous = OFF, got {delta}"
+                );
+            } else {
+                assert!(
+                    delta > 0,
+                    "expected the VDBE right after the pragma, got {delta}"
+                );
+            }
+        }
         conn.execute("PRAGMA synchronous = FULL").unwrap();
 
         // Constant key plan (warm on run 0, then prove fast path on run 1 via insn delta == 0).

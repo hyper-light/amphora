@@ -5126,10 +5126,14 @@ impl Clock {
         }
     }
 
-    /// The newest commit published now (lane g7s2-19, `AC-NS.2.1`). A commit's work under the
-    /// publish lock (the pager's header among it, `durable::Database::commit_with`) happens
-    /// before its timestamp is published, so whatever begins after this read sees the work of
-    /// every commit up to it.
+    /// The newest commit published now (lane g7s2-19, `AC-NS.2.1`), read without the publish
+    /// gate: `visible`, which a commit passes only once its rows are readable and a seal only once
+    /// it has folded its epoch in. A commit's work under the publish lock (the pager's header
+    /// among it, `durable::Database::commit_with`) happens before its timestamp is published, so
+    /// whatever begins after this read sees the work of every commit up to it. It never goes
+    /// back, and is behind [`Clock::at_publish`] only by parallel-epoch commits no seal has
+    /// folded in yet.
+    #[inline]
     pub fn published(&self) -> Ts {
         self.visible.load(Ordering::Acquire)
     }
@@ -5320,9 +5324,24 @@ impl Clock {
     /// pinned durable watermark (caller falls back to a standard `visible` transaction).
     #[inline]
     pub(crate) fn pin_leased_durable_read_snapshot(&self, slot: usize) -> Result<Option<Snapshot>> {
-        let start = self
-            .snap_workers
-            .pin_leased_read_snapshot(slot, self.snapshot_floor())?;
+        self.pin_leased_read_snapshot_on(slot, self.snapshot_floor())
+    }
+
+    /// [`Clock::pin_leased_durable_read_snapshot`] at every commit published now, any parallel
+    /// epoch sealed in first: the snapshot a transaction begun now reads ([`Clock::begin`]).
+    #[inline]
+    pub(crate) fn pin_leased_latest_read_snapshot(&self, slot: usize) -> Result<Option<Snapshot>> {
+        let _ = self.seal_if_dirty();
+        self.pin_leased_read_snapshot_on(slot, &self.visible)
+    }
+
+    #[inline]
+    fn pin_leased_read_snapshot_on(
+        &self,
+        slot: usize,
+        floor: &AtomicU64,
+    ) -> Result<Option<Snapshot>> {
+        let start = self.snap_workers.pin_leased_read_snapshot(slot, floor)?;
         // `publish_snapshot` already executed `fence(SeqCst)` after publishing `slot.snap_ts`, so
         // `Acquire` orders this load strictly after the Dekker fence.
         if start < self.gc_floor.load(Ordering::Acquire) {
@@ -19382,6 +19401,37 @@ mod tests {
             101,
             "sole-user abort after dropped Txn must rewind back to pre-txn baseline"
         );
+    }
+
+    /// AC-NS.2.1: the newest published commit reads without the publish gate. Do: hold the gate
+    /// shared, as a parallel publisher does, with its commit allocated and not yet sealed in, and
+    /// read from another thread. Expect: the read returns what was published before; once a seal
+    /// folds the epoch in, it meets `at_publish`.
+    #[test]
+    fn published_reads_beside_a_publisher_holding_the_gate() {
+        let clock = Clock::new(1 << 20);
+        let before = clock.at_publish(|ts| ts);
+        assert_eq!(clock.published(), before);
+        let publishing = clock.publish_gate.read();
+        let ts = clock.allocate_parallel_ts().unwrap();
+        clock.epoch_dirty.store(true, Ordering::Release);
+        let reader = &clock;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let seen = std::thread::scope(|s| {
+            s.spawn(move || tx.send(reader.published()));
+            // A hang guard, not a timing assertion: a read that took the gate would wait on
+            // `publishing` until it is dropped below.
+            let seen = rx.recv_timeout(std::time::Duration::from_secs(60));
+            drop(publishing);
+            seen
+        });
+        assert_eq!(
+            seen,
+            Ok(before),
+            "a commit still publishing is not published"
+        );
+        assert_eq!(clock.at_publish(|last| last), ts, "the seal folds it in");
+        assert_eq!(clock.published(), ts);
     }
 
     /// T-T1.3.1: a reserved `Op::EpochSeal` stays unsettled, holding `durable_visible` below its

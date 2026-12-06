@@ -122,7 +122,7 @@ use std::{
 };
 use tracing::{instrument, Level};
 
-const MAX_CHECK_INTERVAL: u64 = 256;
+pub(crate) const MAX_CHECK_INTERVAL: u64 = 256;
 
 pub(crate) type MvccCommitStateMachine = CommitStateMachine<MvccClock, DynAllocator>;
 
