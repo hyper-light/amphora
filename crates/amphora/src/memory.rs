@@ -656,11 +656,10 @@ impl Lease {
 
     /// [`Lease::release`], answering the bytes given back. They leave the lease and its use's count
     /// together under the budget's leases' lock ([`Budget::reclaim`]); the waiters are woken past
-    /// it. Only the owner adds to the spare, so a spare read empty has nothing to give back.
+    /// it. The spare is read only under that lock, even where it looks empty: a reclaim empties it
+    /// before it takes its bytes from the use's count, so a spare read empty past the lock may
+    /// still be counted, and a release or a charge that went on would see room it hasn't got.
     fn give_spare(&self) -> u64 {
-        if self.spare.load(Ordering::SeqCst) == 0 {
-            return 0;
-        }
         let leases = self
             .budget
             .leases
@@ -834,13 +833,11 @@ impl Budget {
         let leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
         for (used, spare) in leases.iter() {
             let bytes = spare.swap(0, Ordering::SeqCst);
-            if let Some((total, _)) = spares
-                .iter_mut()
-                .zip(Use::ALL)
-                .find(|(_, each)| each == used)
-            {
-                *total = total.saturating_add(bytes);
+            if bytes == 0 {
+                continue;
             }
+            let total = Self::total_of(&mut spares, *used);
+            *total = total.saturating_add(bytes);
         }
         let mut gave = false;
         for (used, bytes) in Use::ALL.into_iter().zip(spares) {
@@ -948,6 +945,18 @@ impl Budget {
 
     fn of(counters: &[AtomicU64; 5], used: Use) -> &AtomicU64 {
         let [queues, images, caches, chunks, sessions] = counters;
+        match used {
+            Use::Queues => queues,
+            Use::Images => images,
+            Use::Caches => caches,
+            Use::Chunks => chunks,
+            Use::Sessions => sessions,
+        }
+    }
+
+    /// `used`'s entry of `totals`, kept in the order of [`Use::ALL`].
+    fn total_of(totals: &mut [u64; 5], used: Use) -> &mut u64 {
+        let [queues, images, caches, chunks, sessions] = totals;
         match used {
             Use::Queues => queues,
             Use::Images => images,
@@ -2195,6 +2204,91 @@ pub(crate) mod tests {
         assert_eq!(refused.load(Ordering::SeqCst), 0);
     }
 
+    /// Leases of queues opened after the lease a test races, keeping no spare: a reclaim sweeps
+    /// them between taking that lease's spare and taking its bytes from its use's count.
+    const SWEPT: usize = 2_048;
+
+    /// `then` run by `lease`'s owner, raced at one barrier against a holder short of room taking
+    /// `ask` B of images, which reclaims every lease's spare; the owner starts after a spin of
+    /// `round`'s length, so the rounds meet the reclaim at different points.
+    fn race<T>(
+        budget: &Arc<Budget>,
+        lease: &Lease,
+        ask: u64,
+        round: usize,
+        then: impl FnOnce(&Lease) -> T,
+    ) -> T {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                drop(budget.take(Use::Images, ask));
+            });
+            barrier.wait();
+            for _ in 0..round % 64 {
+                std::hint::spin_loop();
+            }
+            then(lease)
+        })
+    }
+
+    /// MB.1, AC-MB.1.2: a spare given back by `Lease::release` is gone from its use's count when
+    /// the release returns, even where a reclaim has taken it from the lease and not yet from the
+    /// count. Do: 200 rounds of a 100,000 B limit and a lease of sessions keeping 80,000 B spare
+    /// ahead of 2,048 leases keeping none; race its release against a take of 30,000 B of images
+    /// that reclaims every spare, and at the release's return read what sessions hold and try
+    /// 50,000 B of chunks. Expect: sessions holding 0 B and the 50,000 B granted (beside at most
+    /// the 30,000 B of images) in every round; nothing held after.
+    #[test]
+    fn mb1_a_released_spare_is_gone_from_its_uses_count_when_the_release_returns() {
+        let budget = Budget::new(Box::new(Fed::new(Some(100_000), Some(0))));
+        let lease = budget.lease(Use::Sessions);
+        let swept: Vec<Lease> = (0..SWEPT).map(|_| budget.lease(Use::Queues)).collect();
+        let mut broke = 0usize;
+        for round in 0..200 {
+            lease.hold(80_000).unwrap();
+            lease.give(80_000);
+            let (sessions, chunks) = race(&budget, &lease, 30_000, round, |lease| {
+                lease.release();
+                let sessions = budget.held(Use::Sessions);
+                (sessions, budget.try_take(Use::Chunks, 50_000).is_ok())
+            });
+            if sessions != 0 || !chunks {
+                broke += 1;
+            }
+        }
+        drop((lease, swept));
+        assert_eq!(broke, 0);
+        assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
+    }
+
+    /// MB.1, AC-MB.1.2: a lease's charge past the whole limit is refused naming its own bytes,
+    /// even where a reclaim has taken the lease's spare and not yet its use's count. Do: 200
+    /// rounds of a 100,000 B limit and a lease of sessions keeping 80,000 B spare ahead of 2,048
+    /// leases keeping none; race a charge of 150,000 B under the lease against a take of
+    /// 30,000 B of images that reclaims every spare. Expect: `TooLarge` naming 150,000 B in every
+    /// round; nothing held after.
+    #[test]
+    fn mb1_a_lease_charge_past_the_limit_is_refused_by_its_own_bytes_beside_a_reclaim() {
+        let budget = Budget::new(Box::new(Fed::new(Some(100_000), Some(0))));
+        let lease = budget.lease(Use::Sessions);
+        let swept: Vec<Lease> = (0..SWEPT).map(|_| budget.lease(Use::Queues)).collect();
+        let mut sizes = Vec::new();
+        for round in 0..200 {
+            lease.hold(80_000).unwrap();
+            lease.give(80_000);
+            match race(&budget, &lease, 30_000, round, |lease| lease.hold(150_000)) {
+                Err(Refusal::TooLarge { size: 150_000, .. }) => {}
+                other => sizes.push(format!("{other:?}")),
+            }
+            lease.release();
+        }
+        drop((lease, swept));
+        assert_eq!(sizes, Vec::<String>::new());
+        assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
+    }
+
     /// Readings whose limit rises once: `low` at the first `rises_after` readings, `high` after.
     struct Rising {
         reads: Arc<AtomicU64>,
@@ -2222,9 +2316,11 @@ pub(crate) mod tests {
     /// again takes back a lease's spare rather than starve on it. Do: a lease of sessions keeps
     /// 1,000 B spare under a 1,000 B limit; take 2,000 B of images by a deadline already passed,
     /// the limit 1,000 B at that one reading and 2,000 B at every reading after; then take the
-    /// 2,000 B again, the same way. Expect: the first refused `TooLarge` naming 2,000 B and the
-    /// 1,000 B limit after one reading, no wait told; the second granted, the lease's spare taken
-    /// back for it; nothing held once both drop.
+    /// 2,000 B again, the same way; then take 2,000 B of images the same way from a budget whose
+    /// limit can't be read. Expect: the first refused `TooLarge` naming 2,000 B and the 1,000 B
+    /// limit after one reading, no wait told; the second granted, the lease's spare taken back for
+    /// it; nothing held once both drop; the third refused `Unavailable` after one reading, no wait
+    /// told.
     #[test]
     fn mb1_a_wait_past_the_limit_is_refused_from_one_reading_and_the_ask_again_takes_back_spare() {
         let reads = Arc::new(AtomicU64::new(0));
@@ -2259,5 +2355,16 @@ pub(crate) mod tests {
         drop(taken);
         drop(lease);
         assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
+        let (unread_limit, unread_reads) = counted(&Fed::new(None, Some(0)));
+        let refused =
+            unread_limit.take_until(Use::Images, 2_000, Instant::now(), &Ending::new(), || {
+                waits += 1
+            });
+        assert!(
+            matches!(&refused, Err(Refusal::Unavailable(_))),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!((unread_reads.load(Ordering::SeqCst), waits), (1, 0));
     }
 }

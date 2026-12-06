@@ -58,6 +58,9 @@ holds (`Budget::leases`, one entry per live lease, removed when it drops).
   charge past its spare or its drop, leaves the lease and its use's count together under the
   budget's lock on its leases, and the waiters are woken past the lock: a holder whose reclaim
   finds a spare gone finds its bytes gone from the count too, so its next look sees their room.
+  A lease reads its own spare to give it back only under that lock, even where it looks empty: a
+  reclaim empties the spare before it takes the bytes from the count, so a release that returned
+  on a spare read empty past the lock could leave them counted.
   `Budget::hold` and `Budget::try_take` never reclaim, since the sweep takes that lock: an async
   task's thread may call them, and past the room they are refused with leases' spares not taken
   back.
@@ -92,7 +95,12 @@ holds (`Budget::leases`, one entry per live lease, removed when it drops).
   `mb1_leases_and_takes_on_many_threads_never_pass_the_limit_and_give_all_back` and
   `mb1_a_spare_taken_back_leaves_its_uses_count_before_another_holder_looks` (256 rounds of 64
   leases' idle spares reclaimed, released and dropped at one barrier with 60,000 B asked of a
-  100,000 B limit: none refused).
+  100,000 B limit: none refused),
+  `mb1_a_released_spare_is_gone_from_its_uses_count_when_the_release_returns` and
+  `mb1_a_lease_charge_past_the_limit_is_refused_by_its_own_bytes_beside_a_reclaim` (200 rounds
+  each of a lease's release, or its charge past the whole limit, raced against a reclaim: the use
+  holds none of the spare when the release returns, and the refusal names the charge's own
+  bytes; with the spare read empty past the lock, each broke in 17 of 200 rounds).
 - **What would falsify it.** Charges under a lease that read the system more than
   `1 + ceil(log2 n)` times while the room covers them; a lease refused where a straight take of the
   same bytes, its spare given back, succeeds; a holder refused or left waiting while a lease holds
