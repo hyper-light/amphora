@@ -337,10 +337,14 @@ impl AsyncTlsStream {
     }
 
     /// Sends an RFC 8446 §6.1 TLS `close_notify` alert and flushes the encrypted record so peer
-    /// TLS clients observe a clean shutdown instead of `UnexpectedEof`.
-    pub(crate) async fn shutdown(&mut self) -> Result<(), TlsIoError> {
+    /// TLS clients observe a clean shutdown instead of `UnexpectedEof`, then takes what the client
+    /// sent unread ([`take_unread`]) and shuts the write side, as a plain socket's close does.
+    pub(crate) async fn shutdown(&mut self, unread: usize) -> Result<(), TlsIoError> {
         self.conn.send_close_notify();
-        self.flush_tls().await
+        self.flush_tls().await?;
+        take_unread(&self.stream, unread).map_err(TlsIoError::Socket)?;
+        let _ = self.stream.shutdown(hyper_rt::tcp::Shutdown::Write);
+        Ok(())
     }
 
     pub(crate) async fn read(&mut self, dst: &mut [u8]) -> Result<usize, TlsIoError> {
@@ -390,8 +394,8 @@ impl PgTransport {
         Ok(())
     }
 
-    /// Ends the session's side: TLS's close_notify, or, on a plain socket, up to `unread` bytes the
-    /// client sent that were never read taken first ([`take_unread`]) and the write side shut, so
+    /// Ends the session's side: TLS's close_notify first on a TLS socket, then up to `unread` bytes
+    /// the client sent that were never read taken ([`take_unread`]) and the write side shut, so
     /// what was answered last is not lost to a reset.
     pub(crate) async fn shutdown(&mut self, unread: usize) -> Result<(), TlsIoError> {
         match self {
@@ -400,7 +404,7 @@ impl PgTransport {
                 let _ = stream.shutdown(hyper_rt::tcp::Shutdown::Write);
                 Ok(())
             }
-            Self::Tls(tls) => tls.shutdown().await,
+            Self::Tls(tls) => tls.shutdown(unread).await,
         }
     }
 
@@ -910,6 +914,12 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                     match budget.take(Use::Sessions, charge) {
                         Ok(charge) => held = Some(charge),
                         Err(refusal) => {
+                            // What the client sent of the refused frame is taken before the
+                            // close ([`take_unread`], bounded there), so the refusal is read
+                            // rather than lost to a reset; the input it was read into is given
+                            // back before the session waits on its socket.
+                            let unread = total.saturating_sub(input.len());
+                            drop(std::mem::take(&mut input));
                             let error = PgError::fatal(SqlState::OUT_OF_MEMORY, "out of memory")
                                 .with_detail(format!("Failed on request of size {charge}."));
                             if let Err(error) = wire::error_response(&mut out, &error) {
@@ -918,9 +928,6 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                             if let Err(error) = conn.flush(&mut out).await {
                                 return map_tls_err(error);
                             }
-                            // What the client sent of the refused frame is taken before the
-                            // close, so the refusal is read rather than lost to a reset.
-                            let unread = total.saturating_sub(input.len());
                             let _ = conn.shutdown(unread.max(PQ_RECV_BUFFER_SIZE)).await;
                             return Ended::Refused(refusal);
                         }
@@ -1059,10 +1066,17 @@ fn sent_with_ssl_request(plain: &TcpStream, input: &[u8]) -> Result<bool, hyper_
     Ok(!input.is_empty() || taken > 0)
 }
 
-/// Takes up to `limit` bytes waiting in `plain`'s socket without waiting for more: a socket closed
-/// with bytes unread sends a reset, not a close (RFC 1122 4.2.2.13), and a client may drop the
-/// answer before it reads it. How many it took.
+/// The most a session takes of what a client sent unread before it closes: the largest window a
+/// TCP peer may have in flight without window scaling (RFC 9293 §3.1, the 16-bit Window field).
+/// Taken on the shard's reactor without yielding, so a length the client declared (up to a frame's
+/// 1 GiB) never sets it (REV-PG-W1B-R3 P2).
+const UNREAD_TAKEN_AT_CLOSE: usize = 65_535;
+
+/// Takes up to `limit` bytes (never past [`UNREAD_TAKEN_AT_CLOSE`]) waiting in `plain`'s socket
+/// without waiting for more: a socket closed with bytes unread sends a reset, not a close (RFC 1122
+/// 4.2.2.13), and a client may drop the answer before it reads it. How many it took.
 fn take_unread(plain: &TcpStream, limit: usize) -> Result<usize, hyper_rt::RtError> {
+    let limit = limit.min(UNREAD_TAKEN_AT_CLOSE);
     let mut sent = [0u8; PQ_RECV_BUFFER_SIZE];
     let mut taken = 0usize;
     while taken < limit {
