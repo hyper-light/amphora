@@ -15,7 +15,8 @@
 //!
 //! Every connection takes a slot of the process-wide [`ConnectionBudget`] and is counted on its shard;
 //! both are given back when the stream drops, wherever it went. The shard counts are process-wide cells
-//! (`crate::sync::cell`), read by the Windows acceptor to choose a shard and by [`Serving::open`].
+//! (`crate::sync::cell`), read by the hand-off acceptor (macOS, Windows, local sockets) to choose a shard
+//! and by [`Serving::open`].
 //!
 //! **Descriptors run out** (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`; Winsock's `WSAEMFILE`,
 //! `WSAENOBUFS`): an accept loop with connections of its own open waits until one of them closes and frees
@@ -140,7 +141,13 @@ impl Serving<PathBuf> {
 
 impl<A> Serving<A> {
     /// Claims a count and an end cell for each of `rt`'s shards, with the holders their loops are sent to.
+    /// Refused for a runtime of no shards, before any listener binds or socket file appears.
     pub(crate) fn claimed(rt: &Runtime, addr: A) -> Result<(Self, Vec<SlotHolder>), RtError> {
+        if rt.shard_ids().is_empty() {
+            return Err(RtError::BadConfig {
+                what: "serving on a runtime with no shards",
+            });
+        }
         let mut shards = Vec::new();
         shards
             .try_reserve_exact(rt.shard_ids().len())

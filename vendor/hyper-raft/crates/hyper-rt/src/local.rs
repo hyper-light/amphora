@@ -157,8 +157,8 @@ impl LocalStream {
         self.inner.write(buf).await
     }
 
-    /// Writes from `bufs` in order, in one call, without waiting: the bytes the kernel took, or `None` when
-    /// the send buffer is full.
+    /// Writes from `bufs` in order, in one call of at most the slices one call takes, without waiting: the
+    /// bytes the kernel took, `Some(0)` for no slices, or `None` when the send buffer is full.
     pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
         self.inner.try_write_vectored(bufs)
     }

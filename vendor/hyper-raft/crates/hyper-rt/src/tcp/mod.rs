@@ -480,8 +480,9 @@ impl TcpStream {
         }
     }
 
-    /// Writes from `bufs` in order, in one call (`writev`, `WSASend`), without waiting: the bytes the kernel
-    /// took, or `None` when the send buffer is full.
+    /// Writes from `bufs` in order, in one call (`sendmsg`, `writev`, `WSASend`) of at most the slices one
+    /// call takes (`UIO_MAXIOV` on Linux, `IOV_MAX` on macOS), without waiting: the bytes the kernel took,
+    /// `Some(0)` for no slices, or `None` when the send buffer is full.
     pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::write_vectored(&self.stream, bufs)? {
             Io::Ready(n) => Some(n),

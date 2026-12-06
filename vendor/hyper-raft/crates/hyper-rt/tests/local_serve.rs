@@ -18,12 +18,15 @@
 
 use std::collections::BTreeMap;
 use std::io::IoSlice;
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use hyper_rt::error::RtError;
 use hyper_rt::futures::within;
-use hyper_rt::local::{LocalStream, serve};
+use hyper_rt::local::{LocalListener, LocalStream, serve};
 use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
 use hyper_rt::tcp::{ConnectionBudget, Shutdown};
 
@@ -46,11 +49,30 @@ fn config(shards: u16) -> RuntimeConfig {
     }
 }
 
-/// A socket path of this test's own, short enough for `sun_path` (104 bytes on macOS).
-fn path(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("hrt-{}-{name}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    path
+/// A socket path of this test's own, short enough for `sun_path` (104 bytes on macOS), removed when it
+/// drops, so a failing test leaves no socket file behind.
+struct SocketPath(PathBuf);
+
+impl SocketPath {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("hrt-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+}
+
+impl Deref for SocketPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Shape: the shards serving.
@@ -87,7 +109,7 @@ async fn read_exact(stream: &LocalStream, buf: &mut [u8]) {
 /// connection, its accept loop and listener gone.
 #[test]
 fn local_serve_spreads_echoes_refuses_past_its_budget_and_ends_with_the_runtime() {
-    let path = path("serve");
+    let path = SocketPath::new("serve");
     let rt = Runtime::start(&config(SHARDS)).unwrap();
     let budget = ConnectionBudget::new(u64::try_from(CONNECTIONS).unwrap()).unwrap();
     let (closed_tx, closed_rx) = mpsc::channel::<u16>();
@@ -114,10 +136,10 @@ fn local_serve_spreads_echoes_refuses_past_its_budget_and_ends_with_the_runtime(
         },
     )
     .unwrap();
-    assert_eq!(serving.path(), path.as_path());
+    assert_eq!(serving.path(), &*path);
 
     let mut clients = LocalRuntime::new(&config(1)).unwrap();
-    let client_path = path.clone();
+    let client_path = path.to_path_buf();
     let (streams, by_shard, past_budget) = clients
         .block_on(async move {
             let mut streams = Vec::new();
@@ -191,10 +213,10 @@ fn local_serve_spreads_echoes_refuses_past_its_budget_and_ends_with_the_runtime(
     assert!(serving.ended().is_empty(), "no accept loop stopped");
 
     rt.shutdown().unwrap();
-    let socket = path.clone();
+    let after_shutdown = path.to_path_buf();
     let refused = clients
         .block_on(async move {
-            within(HANG_NS, LocalStream::connect(&path))
+            within(HANG_NS, LocalStream::connect(&after_shutdown))
                 .await
                 .unwrap()
                 .expect("answered within the hang guard")
@@ -205,5 +227,79 @@ fn local_serve_spreads_echoes_refuses_past_its_budget_and_ends_with_the_runtime(
         "after the shutdown nothing listens at the path"
     );
     drop(serving);
-    std::fs::remove_file(&socket).unwrap();
+}
+
+/// Do (T-T1-RT-LOCAL-SERVE-2): serve a local socket on a runtime of no shards. Expect: refused as a bad
+/// configuration before anything binds, so no socket file appears at the path.
+#[test]
+fn local_serve_on_a_runtime_of_no_shards_is_refused_before_it_binds() {
+    let path = SocketPath::new("noshards");
+    let rt = Runtime::start(&config(0)).unwrap();
+    let served = serve(
+        &rt,
+        &path,
+        BACKLOG,
+        ConnectionBudget::new(1).unwrap(),
+        |_stream: LocalStream| async {},
+    );
+    assert!(
+        matches!(served, Err(RtError::BadConfig { .. })),
+        "refused as a bad configuration: {served:?}"
+    );
+    assert!(!path.exists(), "nothing was bound at the path");
+    rt.shutdown().unwrap();
+}
+
+/// Do (T-T1-RT-LOCAL-BUDGET-1): bind a local listener with a budget of one; a first client connects and is
+/// accepted and held; a second connects while a task accepts. Expect: the second is closed at once (end
+/// of stream or reset), the listener counts one refusal, and the budget holds only the first until it
+/// drops.
+#[test]
+fn a_local_listener_closes_and_counts_a_connection_past_its_budget() {
+    let path = SocketPath::new("budget");
+    let at = path.to_path_buf();
+    let mut rt = LocalRuntime::new(&config(1)).unwrap();
+    rt.block_on(async move {
+        let budget = ConnectionBudget::new(1).unwrap();
+        let listener = Rc::new(
+            LocalListener::bind(&at, BACKLOG)
+                .unwrap()
+                .with_budget(budget.clone()),
+        );
+        let _first_client = within(HANG_NS, LocalStream::connect(&at))
+            .await
+            .unwrap()
+            .expect("connected within the hang guard")
+            .unwrap();
+        let first = within(HANG_NS, listener.accept())
+            .await
+            .unwrap()
+            .expect("accepted within the hang guard")
+            .unwrap();
+        assert_eq!(budget.open(), 1, "the first holds the budget's slot");
+        let second = within(HANG_NS, LocalStream::connect(&at))
+            .await
+            .unwrap()
+            .expect("connected within the hang guard")
+            .unwrap();
+        let acceptor = Rc::clone(&listener);
+        hyper_rt::futures::spawn(async move {
+            let _ = acceptor.accept().await;
+        })
+        .unwrap();
+        let mut byte = [0u8; 1];
+        let ended = within(HANG_NS, second.read(&mut byte))
+            .await
+            .unwrap()
+            .expect("closed within the hang guard");
+        assert!(
+            matches!(ended, Ok(0) | Err(_)),
+            "the connection past the budget is closed, never served: {ended:?}"
+        );
+        assert_eq!(listener.refused(), 1, "the refusal is counted once");
+        assert_eq!(budget.open(), 1, "the budget still holds only the first");
+        drop(first);
+        assert_eq!(budget.open(), 0, "the slot came back as the first dropped");
+    })
+    .unwrap();
 }

@@ -152,6 +152,89 @@ fn try_write_vectored_takes_every_slice_at_once_and_returns_none_when_the_buffer
     .unwrap();
 }
 
+/// Do (T-T1-RT-WRITEV-2): over IPv4 loopback, write no slices with `try_write_vectored`, then with
+/// `write_vectored`, then one byte with `write_all`. Expect: both empty writes succeed taking nothing
+/// (`Some(0)`, `0`), where macOS's `writev` refuses a call with no buffers (`EINVAL`, writev(2)), and the
+/// server reads the byte that follows.
+#[test]
+fn a_vectored_write_of_no_slices_takes_nothing_and_succeeds() {
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async {
+        let listener =
+            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), BACKLOG).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let server = listener.accept().await.unwrap();
+        assert_eq!(
+            client.try_write_vectored(&[]).unwrap(),
+            Some(0),
+            "no slices: nothing taken, no refusal"
+        );
+        assert_eq!(
+            client.write_vectored(&[]).await.unwrap(),
+            0,
+            "the awaiting write of no slices returns at once"
+        );
+        client.write_all(b"x").await.unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(server.read(&mut byte).await.unwrap(), 1);
+        assert_eq!(&byte, b"x", "the stream carries what follows");
+    })
+    .unwrap();
+}
+
+/// Shape: one slice more than one `sendmsg` or `writev` takes on Linux and macOS (`UIO_MAXIOV` in Linux's
+/// uio.h, `IOV_MAX` in macOS's limits.h: 1024).
+const PAST_SLICE_LIMIT: usize = 1025;
+
+/// Do (T-T1-RT-WRITEV-3): over IPv4 loopback, a client writes 1025 two-byte slices, each holding its own
+/// index, with `try_write_vectored`, then advances past what each call took and writes the rest with
+/// `write_vectored`; the server reads every byte. Expect: the first call takes bytes (`Some(n)`, `n > 0`)
+/// where the OS refuses that many slices in one call (Linux `EMSGSIZE`, macOS `EINVAL`), and the server
+/// reads every slice's bytes once, in order.
+#[test]
+fn a_vectored_write_past_the_slice_limit_takes_a_prefix_and_the_rest_follows_in_order() {
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async {
+        let listener =
+            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), BACKLOG).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let server = listener.accept().await.unwrap();
+        let chunks: Vec<[u8; 2]> = (0..PAST_SLICE_LIMIT)
+            .map(|i| u16::try_from(i).unwrap().to_le_bytes())
+            .collect();
+        let expected = chunks.concat();
+        let mut slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
+        let mut rest = &mut slices[..];
+        let taken = client
+            .try_write_vectored(rest)
+            .unwrap()
+            .expect("a fresh connection's buffer takes bytes");
+        assert!(taken > 0, "the first call took bytes");
+        IoSlice::advance_slices(&mut rest, taken);
+        let mut written = taken;
+        while !rest.is_empty() {
+            let n = client.write_vectored(rest).await.unwrap();
+            assert_ne!(n, 0, "a write of the rest took nothing");
+            IoSlice::advance_slices(&mut rest, n);
+            written += n;
+        }
+        assert_eq!(written, expected.len(), "every byte was taken once");
+        let mut got = vec![0u8; expected.len()];
+        let mut read = 0;
+        while read < got.len() {
+            let n = server.read(&mut got[read..]).await.unwrap();
+            assert_ne!(n, 0, "the stream ended early");
+            read += n;
+        }
+        assert_eq!(got, expected, "every slice's bytes once, in order");
+    })
+    .unwrap();
+}
+
 /// Do: set the options on a connected stream and read them back from the OS. Expect: `TCP_NODELAY`
 /// always; `TCP_NOTSENT_LOWAT` on Linux and macOS (macOS's value is declared in the crate, so a wrong one
 /// fails here); the retransmission deadline on all three (macOS keeps whole seconds).

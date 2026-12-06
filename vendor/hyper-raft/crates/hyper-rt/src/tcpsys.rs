@@ -197,18 +197,27 @@ mod imp {
         }
     }
 
-    /// Writes from `bufs` in one call. On Linux through `sendmsg` with `MSG_NOSIGNAL` (as [`write`]).
+    /// Writes from `bufs` in one call, from at most the slices one call takes; no slices write nothing, with
+    /// no call (macOS's `writev` refuses none, `EINVAL`, writev(2)). On Linux through `sendmsg` with
+    /// `MSG_NOSIGNAL` (as [`write`]), given at most `UIO_MAXIOV` slices (more are `EMSGSIZE`, net/socket.c);
+    /// elsewhere rustix's `writev` takes at most `IOV_MAX`.
     pub(crate) fn write_vectored(
         stream: &Stream,
         bufs: &[IoSlice<'_>],
     ) -> Result<Io<usize>, RtError> {
+        if bufs.is_empty() {
+            return Ok(Io::Ready(0));
+        }
         #[cfg(target_os = "linux")]
-        let written = rustix::net::sendmsg(
-            &stream.fd,
-            bufs,
-            &mut rustix::net::SendAncillaryBuffer::default(),
-            rustix::net::SendFlags::NOSIGNAL,
-        );
+        let written = {
+            let most = usize::try_from(libc::UIO_MAXIOV).unwrap_or(1);
+            rustix::net::sendmsg(
+                &stream.fd,
+                bufs.get(..most).unwrap_or(bufs),
+                &mut rustix::net::SendAncillaryBuffer::default(),
+                rustix::net::SendFlags::NOSIGNAL,
+            )
+        };
         #[cfg(not(target_os = "linux"))]
         let written = rustix::io::writev(&stream.fd, bufs);
         match written {
@@ -693,10 +702,15 @@ mod imp {
         Ok(Io::Ready(usize::try_from(rc).unwrap_or(0)))
     }
 
+    /// Writes from `bufs` in one call; no slices write nothing, with no call, so `WSASend` is never handed
+    /// an empty slice's dangling pointer.
     pub(crate) fn write_vectored(
         stream: &Stream,
         bufs: &[IoSlice<'_>],
     ) -> Result<Io<usize>, RtError> {
+        if bufs.is_empty() {
+            return Ok(Io::Ready(0));
+        }
         let mut sent: u32 = 0;
         // SAFETY: `IoSlice` is guaranteed ABI-compatible with `WSABUF` on Windows (std::io::IoSlice); WSASend
         // only reads the buffers, live for the call; no overlapped structure, so it completes now or fails.

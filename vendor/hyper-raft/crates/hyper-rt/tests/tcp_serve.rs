@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use hyper_rt::error::RtError;
 use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
 use hyper_rt::tcp::{ConnectionBudget, Ipv4Addr, Shutdown, SocketAddr, TcpStream, serve};
 
@@ -132,5 +133,25 @@ fn every_shard_serves_and_counts_its_connections() {
     assert!(settled, "every slot came back as its connection closed");
     assert!(serving.open().iter().all(|(_, open)| *open == 0));
     assert!(serving.ended().is_empty(), "no accept loop stopped");
+    rt.shutdown().unwrap();
+}
+
+/// Do (T-T1-RT-SERVE-2): serve a loopback address on a runtime of no shards. Expect: refused as a bad
+/// configuration on every OS (Linux binds a listener per shard, so with none it would otherwise bind
+/// nothing and report serving).
+#[test]
+fn serving_on_a_runtime_of_no_shards_is_refused() {
+    let rt = Runtime::start(&config(0)).unwrap();
+    let served = serve(
+        &rt,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        BACKLOG,
+        ConnectionBudget::new(1).unwrap(),
+        |_stream: TcpStream| async {},
+    );
+    assert!(
+        matches!(served, Err(RtError::BadConfig { .. })),
+        "refused as a bad configuration: {served:?}"
+    );
     rt.shutdown().unwrap();
 }
