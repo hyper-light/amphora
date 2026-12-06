@@ -2321,3 +2321,51 @@ fn w2_3a_r2_barrier_counts_record_executed_barriers_not_planned() {
         "multi-chunk promotion must increment explicit fallback counter"
     );
 }
+
+/// T-T1.3.1, AC-NS.2.1 (REV-W2-3A-R2 P4): a `write_at` past NTFS Valid Data Length that has not
+/// finished (in flight or failed part-way, so `pending_len` never rose) still forces Windows'
+/// standalone sync to `FullMetadata`; `FILE_FLUSH_MIN_METADATA` would leave those bytes past VDL.
+/// Do: materialize 4096 bytes, make 16384 bytes durable by an explicit metadata barrier, begin an
+/// unflushed write over `[8192, 12288)` that never finishes. Expect: `FullMetadata` under the VDL
+/// guard, `WholeFileData` without it, and the guard released only by a barrier covering the write.
+#[test]
+fn vdl_guard_counts_unfinished_writes_past_materialized_len() {
+    let state = FileSyncState::new_opened(0);
+    state.record_materialized_range(4096);
+    let token = state.plan_full_metadata_barrier(16384);
+    state.on_barrier_succeeded(BarrierKind::FullMetadata, token);
+    let snap = state.snapshot();
+    assert!(!snap.metadata_dirty);
+    assert_eq!(snap.durable_len, 16384);
+    assert_eq!(snap.materialized_len, 4096);
+
+    assert_eq!(state.begin_unflushed_write(8192, 4096), Ok(12288));
+    assert!(
+        !state.is_metadata_dirty(),
+        "a write inside durable_len leaves metadata clean"
+    );
+    let (windows, token) = state.plan_sync_for_platform(true);
+    assert_eq!(windows, BarrierKind::FullMetadata);
+    let (posix, _) = state.plan_sync_for_platform(false);
+    assert_eq!(posix, BarrierKind::WholeFileData);
+
+    state.on_barrier_succeeded(windows, token);
+    assert!(!state.has_prior_unflushed_writes());
+    let (after, _) = state.plan_sync_for_platform(true);
+    assert_eq!(
+        after,
+        BarrierKind::WholeFileData,
+        "once a barrier covered the write, nothing unflushed lies past VDL"
+    );
+
+    assert_eq!(state.begin_unflushed_write(8192, 4096), Ok(12288));
+    state.record_truncate(4096);
+    let token = state.plan_full_metadata_barrier(4096);
+    state.on_barrier_succeeded(BarrierKind::FullMetadata, token);
+    let (truncated, _) = state.plan_sync_for_platform(true);
+    assert_eq!(
+        truncated,
+        BarrierKind::WholeFileData,
+        "a truncate below the write drops its bytes, and with them the guard"
+    );
+}

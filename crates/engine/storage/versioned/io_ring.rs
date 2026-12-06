@@ -185,6 +185,7 @@ pub struct BarrierToken {
     write_epoch: u64,
     target_len: u64,
     target_materialized_len: u64,
+    unflushed_end: u64,
 }
 
 /// Lock-free per-file durability state tracking metadata dirtiness, prior unflushed `write_at`
@@ -204,6 +205,10 @@ pub struct FileSyncState {
     pending_len: AtomicU64,
     pending_materialized_len: AtomicU64,
     high_water_data_len: AtomicU64,
+    /// The furthest end of any `write_at` begun since the last barrier that covered every write:
+    /// raised before the I/O is issued, so a write still in flight or one that failed part-way
+    /// (neither raises `pending_len`) still holds Windows' VDL guard.
+    max_unflushed_write_end: AtomicU64,
     meta_epoch: AtomicU64,
     write_epoch: AtomicU64,
 }
@@ -224,6 +229,7 @@ impl FileSyncState {
             pending_len: AtomicU64::new(initial_len),
             pending_materialized_len: AtomicU64::new(0),
             high_water_data_len: AtomicU64::new(initial_len),
+            max_unflushed_write_end: AtomicU64::new(0),
             meta_epoch: AtomicU64::new(1),
             write_epoch: AtomicU64::new(0),
         }
@@ -304,6 +310,8 @@ impl FileSyncState {
             .fetch_min(new_len, Ordering::AcqRel);
         self.high_water_data_len
             .fetch_min(new_len, Ordering::AcqRel);
+        self.max_unflushed_write_end
+            .fetch_min(new_len, Ordering::AcqRel);
     }
 
     /// Marks a non-sync write (`write_at`) before issuing I/O. Returns checked `offset + len`.
@@ -317,6 +325,8 @@ impl FileSyncState {
             .checked_add(len_u64)
             .ok_or(IoRingError::OffsetOverflow)?;
         if len > 0 {
+            self.max_unflushed_write_end
+                .fetch_max(end, Ordering::AcqRel);
             self.write_epoch.fetch_add(1, Ordering::AcqRel);
             self.has_prior_unflushed_writes
                 .store(true, Ordering::Release);
@@ -363,8 +373,10 @@ impl FileSyncState {
             .load(Ordering::Acquire)
             .min(target_len);
         let materialized = self.materialized_len.load(Ordering::Acquire);
+        let unflushed_end = self.max_unflushed_write_end.load(Ordering::Acquire);
         let kind = if self.metadata_dirty.load(Ordering::Acquire)
-            || (enforce_vdl_materialization && target_len > materialized)
+            || (enforce_vdl_materialization
+                && (target_len > materialized || unflushed_end > materialized))
         {
             BarrierKind::FullMetadata
         } else {
@@ -377,6 +389,7 @@ impl FileSyncState {
                 write_epoch,
                 target_len,
                 target_materialized_len,
+                unflushed_end,
             },
         )
     }
@@ -396,6 +409,7 @@ impl FileSyncState {
             write_epoch,
             target_len: len,
             target_materialized_len,
+            unflushed_end: self.max_unflushed_write_end.load(Ordering::Acquire),
         }
     }
 
@@ -453,8 +467,11 @@ impl FileSyncState {
             .min(target_len);
         let meta_dirty = self.metadata_dirty.load(Ordering::Acquire);
         let prior_unflushed = self.has_prior_unflushed_writes.load(Ordering::Acquire);
+        let unflushed_end = self.max_unflushed_write_end.load(Ordering::Acquire);
         let vdl_needs_full = enforce_vdl_materialization
-            && (end > materialized || (len == 0 && target_len > materialized));
+            && (end > materialized
+                || unflushed_end > materialized
+                || (len == 0 && target_len > materialized));
         let kind = if meta_dirty || end > durable || vdl_needs_full {
             BarrierKind::FullMetadata
         } else if !allow_in_place || prior_unflushed || len == 0 || end > materialized {
@@ -469,6 +486,7 @@ impl FileSyncState {
                 write_epoch,
                 target_len,
                 target_materialized_len,
+                unflushed_end,
             },
             end,
         ))
@@ -487,16 +505,29 @@ impl FileSyncState {
                 if self.write_epoch.load(Ordering::Acquire) == token.write_epoch {
                     self.has_prior_unflushed_writes
                         .store(false, Ordering::Release);
+                    self.release_unflushed_end(token);
                 }
             }
             BarrierKind::WholeFileData => {
                 if self.write_epoch.load(Ordering::Acquire) == token.write_epoch {
                     self.has_prior_unflushed_writes
                         .store(false, Ordering::Release);
+                    self.release_unflushed_end(token);
                 }
             }
             BarrierKind::InPlaceDataSync => {}
         }
+    }
+
+    /// Clears the unflushed write end the barrier covered: a compare-and-swap, so a write begun
+    /// after the barrier was planned and reaching further keeps its end.
+    fn release_unflushed_end(&self, token: BarrierToken) {
+        let _ = self.max_unflushed_write_end.compare_exchange(
+            token.unflushed_end,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 

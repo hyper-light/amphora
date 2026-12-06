@@ -210,7 +210,7 @@ pub trait Disk: Send + Sync {
 }
 
 /// Host OS virtual-memory page alignment (at least [`PAGE_SIZE`]), zero picked constants.
-fn os_page_align() -> usize {
+pub(crate) fn os_page_align() -> usize {
     memory::os_page_size().unwrap_or(PAGE_SIZE).max(PAGE_SIZE)
 }
 
