@@ -20,7 +20,9 @@
 //!   connection carried; its entry in the peer table is held until the owner polls it;
 //! - so does the path of a peer's newest connection, degrading or progressing again
 //!   ([`Event::Degrading`], [`Event::Progressing`]): a change while it waits replaces it, one back
-//!   to what the owner was told takes it away, and the connection's close takes it away.
+//!   to what the owner was told takes it away, and so do the connection's close by either side and
+//!   a newer connection to the peer; a connection that lost its path, timed out (RFC 9000 §10.1)
+//!   or reset statelessly (§10.3), leaves its owner told its path degrading.
 //!
 //! A table at its bound refuses, typed, the stream, the connection or the dial that would need one
 //! more seat ([`Refusal::Exchanges`], [`Refusal::Events`]); no event is ever dropped, and nothing
@@ -2932,7 +2934,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
             return;
         };
         let state = entry.degrading;
-        if entry.path_waiting == Some(state) {
+        if entry.path_waiting == Some(state) && state != entry.path_reported {
             return;
         }
         if entry.path_waiting.take().is_some()
@@ -3164,6 +3166,9 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         });
         conn.epoch = epoch;
         self.generation = self.generation.wrapping_add(1);
+        // A path event of the connection this one follows, still waiting, goes with it: polled
+        // later, it would stand for what the owner was told of this connection's path.
+        self.report_path(peer);
         self.report_lifecycle(peer);
         self.accept_streams(now, key, conn, Dir::Bi);
         self.accept_streams(now, key, conn, Dir::Uni);
@@ -3237,9 +3242,11 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         match (conn.peer, conn.dialed) {
             (Some((peer, _)), _) => {
                 self.admission.release(peer, key);
+                let mut newest = false;
                 if let Some(entry) = self.peer_entry_mut(peer) {
                     entry.held = entry.held.saturating_sub(1);
-                    if entry.connection == Some(key) {
+                    newest = entry.connection == Some(key);
+                    if newest {
                         entry.connection = None;
                         entry.closed = refusal;
                         if path_lost {
@@ -3254,7 +3261,10 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
                         }
                     }
                 }
-                self.report_path(peer);
+                // A replaced connection's loss says nothing of the newest one's path.
+                if newest {
+                    self.report_path(peer);
+                }
                 self.report_lifecycle(peer);
             }
             (None, Some(peer)) => {

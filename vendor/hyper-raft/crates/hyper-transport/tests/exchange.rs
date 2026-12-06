@@ -3476,6 +3476,98 @@ fn a_restarted_endpoint_resets_what_its_last_run_held() {
     }
 }
 
+/// A connection reset with its owner polling nothing, its path lost told and unread, leaves nothing
+/// of that path to its peer's next connection: the owner, polling once it is up, is told it
+/// connected, and is told the new connection's path degrading when it goes unacknowledged (Amphora
+/// lane P14-5-fix-r6, REV-P14-5-R3 #1). Before it, the first connection's `Degrading` waited
+/// through the second's handshake, and polled, stood for what the owner was told of the second's
+/// path: its degrading was never told, and the owner heard nothing until the idle timeout.
+#[test]
+fn a_reconnected_peers_path_is_told_afresh_though_its_last_one_waited_unpolled() {
+    let pair = Pair::new();
+    let kept = RestartKey::from_secret(&[1; 32]).unwrap();
+    let limits = limits();
+    let now = hyper_sim::Anchor::new().instant(0).unwrap();
+    let node_2 = |now| {
+        pair.restartable::<Mantle>(
+            2,
+            Role::Node,
+            pair.book(Role::Node, Role::Node),
+            limits,
+            256 << 20,
+            now,
+            &kept,
+        )
+    };
+    let node_1 = pair.node::<Mantle>(
+        1,
+        Role::Node,
+        pair.book(Role::Node, Role::Node),
+        limits,
+        256 << 20,
+        now,
+    );
+    let mut net = Net::new(now, node_1, node_2(now));
+    let address = net.b_address;
+    net.a.connect(now, 2, address).unwrap();
+    net.until(TURNS, |net| {
+        events(&mut net.b);
+        events(&mut net.a).iter().any(|event| {
+            matches!(
+                event,
+                Event::Connected {
+                    peer: 2,
+                    epoch: 1,
+                    ..
+                }
+            )
+        })
+    });
+    // Node 2 restarts with the key it keeps: node 1's connection is reset, its path told lost,
+    // and node 1 polls nothing.
+    net.b = node_2(net.now);
+    net.until(TURNS, |net| net.a.stats().connections == 0);
+    // Node 1 dials again, still polling nothing, until node 2 holds the new connection.
+    net.a.connect(net.now, 2, address).unwrap();
+    net.until(TURNS, |net| {
+        events(&mut net.b)
+            .iter()
+            .any(|event| matches!(event, Event::Connected { peer: 1, .. }))
+    });
+    let told = events(&mut net.a);
+    assert!(
+        matches!(
+            told[..],
+            [Event::Connected {
+                peer: 2,
+                epoch: 2,
+                ..
+            }]
+        ),
+        "{told:?}"
+    );
+    // Node 2 goes, saying nothing; node 1 sends it a frame and is told the path degrading, with
+    // the connection still open.
+    net.b_dead = true;
+    let gone = net.now;
+    net.a.send_frame(2, 0, Kind::Append, b"one").unwrap();
+    let mut told = Vec::new();
+    net.until(TURNS, |net| {
+        told.extend(events(&mut net.a));
+        !told.is_empty()
+    });
+    assert!(
+        matches!(told[..], [Event::Degrading { peer: 2, epoch: 2 }]),
+        "{told:?}"
+    );
+    let took = net.now - gone;
+    assert!(
+        took < limits.keep_alive.unwrap(),
+        "told {took:?} after the peer went"
+    );
+    assert_eq!(net.a.stats().connections, 1, "the connection stays open");
+}
+
 /// A dial that ends after its peer connected in, and went, while the owner polled nothing is told:
 /// the peer's state that came and went is not, and the dial's end is, though it is the state the
 /// owner was told last.
