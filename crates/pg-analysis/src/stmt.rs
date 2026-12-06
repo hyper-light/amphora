@@ -1,7 +1,7 @@
 //! Statements: `analyze.c`, `parse_clause.c`, `parse_agg.c`, `parse_target.c` and `parse_relation.c` (REL_19_0
 //! src/backend/parser) for SELECT over a FROM item (a table, a generate_series, a LATERAL SELECT of expressions, and
-//! inner and left joins of these) with WHERE, GROUP BY, ORDER BY and LIMIT, UPDATE of a column, INSERT of a VALUES row,
-//! and INSERT of a SELECT from one generate_series. Every other clause refuses `0A000`.
+//! inner and left joins of these) with WHERE, GROUP BY, ORDER BY and LIMIT, UPDATE of a column, DELETE with a WHERE,
+//! INSERT of a VALUES row, and INSERT of a SELECT from one generate_series. Every other clause refuses `0A000`.
 
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::tree::{LockStrength, LockWait, Node, NodeId, SelectStmt, Tree, Val};
@@ -15,6 +15,7 @@ pub enum Command {
     Select,
     Insert,
     Update,
+    Delete,
 }
 
 /// A target list entry (TargetEntry): a SELECT's column, or an INSERT's or UPDATE's column and the
@@ -128,6 +129,13 @@ pub fn analyze(
             returning_clause: None,
             with_clause: None,
         } if from_clause.is_empty() => a.update(*relation, target_list, *where_clause)?,
+        Node::DeleteStmt {
+            relation,
+            using_clause,
+            where_clause,
+            returning_clause: None,
+            with_clause: None,
+        } if using_clause.is_empty() => a.delete(*relation, *where_clause)?,
         _ => return Err(Error::unsupported("this statement")),
     };
     a.check_params()?;
@@ -949,11 +957,37 @@ impl Analysis<'_> {
         })
     }
 
-    /// The table an INSERT or UPDATE assigns to, the range table's first.
+    /// The table an INSERT, UPDATE or DELETE changes, the range table's first. A catalog is no such
+    /// table: Amphora's catalogs are views of its schema that no row change writes, refused as 19
+    /// refuses a catalog's TRUNCATE (`truncate_check_rel`, tablecmds.c; [`crate::utility`]'s
+    /// `user_table`).
     fn assigned_table(&mut self, relation: Option<NodeId>, what: &str) -> Result<Table, Error> {
         let table = self.table(relation.ok_or_else(|| Error::unsupported(what))?)?;
+        let relations = self.session.relations;
+        if let Some((namespace, name)) = relations.name(table.oid)
+            && relations.namespace("public") != Some(namespace)
+        {
+            return Err(Error::new(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied: \"{name}\" is a system catalog"),
+            ));
+        }
         self.tables.push(table.clone());
         Ok(table)
+    }
+
+    /// `transformDeleteStmt` (analyze.c): the table, then the WHERE clause over it.
+    fn delete(
+        &mut self,
+        relation: Option<NodeId>,
+        where_clause: Option<NodeId>,
+    ) -> Result<Analyzed, Error> {
+        self.assigned_table(relation, "this DELETE")?;
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.visible.extend(visible(&[0]));
+        }
+        let filter = self.filter(where_clause)?;
+        Ok(Analyzed::of(Command::Delete, None, Vec::new(), filter))
     }
 
     /// `transformUpdateStmt` (analyze.c): the WHERE clause first, then the assignment.

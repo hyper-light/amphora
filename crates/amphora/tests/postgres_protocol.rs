@@ -1451,3 +1451,209 @@ fn t_pg_10_4_hostile_extended_messages_are_answered_to_sync() {
     let answer = send(&query(b"SELECT 1"));
     assert_eq!(answer[2], (b'C', b"SELECT 1\0".to_vec()));
 }
+
+/// `sent`'s answer on `session`: the tags and SQLSTATEs of its CommandCompletes and
+/// ErrorResponses, in order, and its last ReadyForQuery's status.
+fn told_tags(session: &mut Session, sent: &[u8], pace: Pace) -> (Vec<String>, Option<u8>) {
+    let (out, next) = drive(session, roles(), sent, pace);
+    assert_eq!(next, None);
+    let mut told = Vec::new();
+    let mut status = None;
+    for (tag, body) in messages(&out) {
+        match tag {
+            b'C' => told.push(String::from_utf8(body[..body.len() - 1].to_vec()).unwrap()),
+            b'E' => told.push(format!("E {}", sqlstate(&body))),
+            b'Z' => status = body.first().copied(),
+            _ => {}
+        }
+    }
+    (told, status)
+}
+
+/// T-PG.9.2, AC-T1.1.1: a DELETE through the wire core deletes what its WHERE keeps and is
+/// completed `DELETE <n>` as 19 completes it (`CreateCommandTag`), with no WHERE, through a
+/// qualified name, and through Parse, Bind and Execute with its `$1` typed int4 by analysis; in a
+/// READ ONLY transaction it is refused 25006 (`ExecCheckXactReadOnly`) and deletes nothing.
+#[test]
+fn t_pg_9_2_delete_answers_delete_n_binds_its_parameter_and_is_refused_read_only() {
+    for pace in [Pace::Frames, Pace::Bytes] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delete.db");
+        let database = execute::Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = execute::SessionRole {
+            name: "ada",
+            superuser: true,
+        };
+        let mut session = log_in(Box::new(database.session(role, "UTC", 1001).unwrap()));
+        let ready = |tags: &[&str]| -> (Vec<String>, Option<u8>) {
+            (tags.iter().map(|t| (*t).to_owned()).collect(), Some(b'I'))
+        };
+        assert_eq!(
+            told_tags(
+                &mut session,
+                &query(b"CREATE TABLE d (k int NOT NULL, v text)"),
+                pace
+            ),
+            ready(&["CREATE TABLE"])
+        );
+        assert_eq!(
+            told_tags(
+                &mut session,
+                &query(b"ALTER TABLE d ADD PRIMARY KEY (k)"),
+                pace
+            ),
+            ready(&["ALTER TABLE"])
+        );
+        for k in 1..=6 {
+            assert_eq!(
+                told_tags(
+                    &mut session,
+                    &query(format!("INSERT INTO d (k, v) VALUES ({k}, 'v{k}')").as_bytes()),
+                    pace
+                ),
+                ready(&["INSERT 0 1"])
+            );
+        }
+        assert_eq!(
+            told_tags(&mut session, &query(b"DELETE FROM d WHERE k = 2"), pace),
+            ready(&["DELETE 1"])
+        );
+        assert_eq!(
+            told_tags(&mut session, &query(b"DELETE FROM d WHERE k > 100"), pace),
+            ready(&["DELETE 0"])
+        );
+        assert_eq!(
+            told_tags(
+                &mut session,
+                &query(b"DELETE FROM public.d WHERE k = 6"),
+                pace
+            ),
+            ready(&["DELETE 1"])
+        );
+
+        // Parse, Describe, Bind and Execute of a keyed DELETE whose `$1` analysis types int4.
+        let mut parse = b"del\0DELETE FROM d WHERE k = $1\0".to_vec();
+        parse.extend_from_slice(&0i16.to_be_bytes());
+        let mut bind = b"\0del\0".to_vec();
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&1i32.to_be_bytes());
+        bind.extend_from_slice(b"3");
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        let mut execute_msg = b"\0".to_vec();
+        execute_msg.extend_from_slice(&0i32.to_be_bytes());
+        let mut extended = frontend(b'P', &parse);
+        extended.extend(frontend(b'D', b"Sdel\0"));
+        extended.extend(frontend(b'B', &bind));
+        extended.extend(frontend(b'E', &execute_msg));
+        extended.extend(frontend(b'S', b""));
+        let (out, next) = drive(&mut session, roles(), &extended, pace);
+        assert_eq!(next, None);
+        let answered = messages(&out);
+        assert_eq!(
+            answered.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            b"1tn2CZ".to_vec()
+        );
+        assert_eq!(answered[1].1, [0, 1, 0, 0, 0, 23]);
+        assert_eq!(answered[4].1, b"DELETE 1\0");
+
+        // READ ONLY refuses the DELETE and keeps every row.
+        assert_eq!(
+            told_tags(&mut session, &query(b"BEGIN READ ONLY"), pace),
+            (vec!["BEGIN".to_owned()], Some(b'T'))
+        );
+        assert_eq!(
+            told_tags(&mut session, &query(b"DELETE FROM d"), pace),
+            (vec!["E 25006".to_owned()], Some(b'E'))
+        );
+        assert_eq!(
+            told_tags(&mut session, &query(b"ROLLBACK"), pace),
+            ready(&["ROLLBACK"])
+        );
+
+        // With no WHERE every row left goes: 1, 4 and 5.
+        assert_eq!(
+            told_tags(&mut session, &query(b"DELETE FROM d"), pace),
+            ready(&["DELETE 3"])
+        );
+        let (out, _) = drive(
+            &mut session,
+            roles(),
+            &query(b"SELECT count(*) FROM d"),
+            pace,
+        );
+        let rows: Vec<_> = messages(&out)
+            .into_iter()
+            .filter(|(tag, _)| *tag == b'D')
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(rows, [[0, 1, 0, 0, 0, 1, b'0']]);
+    }
+}
+
+/// T-PG.9.2, AC-T1.1.1 (REV-W3-COPY-L2-GEMINI P3 #1): a DELETE, UPDATE or INSERT of a system
+/// catalog, qualified or not, simple or through Parse, is refused 42501 as 19 refuses a catalog's
+/// TRUNCATE (`truncate_check_rel`), changes nothing, and the session goes on.
+#[test]
+fn t_pg_9_2_row_changes_to_a_system_catalog_are_refused_42501() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog_dml.db");
+    let database = execute::Database::open(
+        path.to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let role = execute::SessionRole {
+        name: "ada",
+        superuser: true,
+    };
+    let mut session = log_in(Box::new(database.session(role, "UTC", 1002).unwrap()));
+    let refused = (vec!["E 42501".to_owned()], Some(b'I'));
+    let classes = |session: &mut Session| {
+        told_tags(
+            session,
+            &query(b"SELECT count(*) FROM pg_catalog.pg_class"),
+            Pace::Frames,
+        )
+    };
+    let before = classes(&mut session);
+    for sql in [
+        "DELETE FROM pg_catalog.pg_class",
+        "DELETE FROM pg_catalog.pg_class WHERE oid = 9999999",
+        "DELETE FROM pg_class",
+        "DELETE FROM pg_catalog.pg_type WHERE oid = 23",
+        "DELETE FROM pg_catalog.pg_inherits",
+        "UPDATE pg_catalog.pg_class SET relname = 'x'",
+        "UPDATE pg_class SET relname = 'x' WHERE oid = 9999999",
+        "INSERT INTO pg_catalog.pg_class (relname) VALUES ('x')",
+    ] {
+        for pace in [Pace::Frames, Pace::Bytes] {
+            assert_eq!(
+                told_tags(&mut session, &query(sql.as_bytes()), pace),
+                refused,
+                "{sql}"
+            );
+        }
+    }
+    let mut parse = b"del\0DELETE FROM pg_catalog.pg_class\0".to_vec();
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    let mut extended = frontend(b'P', &parse);
+    extended.extend(frontend(b'S', b""));
+    let (out, next) = drive(&mut session, roles(), &extended, Pace::Frames);
+    assert_eq!(next, None);
+    let answered = messages(&out);
+    assert_eq!(
+        answered.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"EZ".to_vec()
+    );
+    assert_eq!(sqlstate(&answered[0].1), "42501");
+    assert_eq!(classes(&mut session), before);
+    assert_eq!(
+        told_tags(&mut session, &query(b"SELECT 1"), Pace::Frames),
+        (vec!["SELECT 1".to_owned()], Some(b'I'))
+    );
+}

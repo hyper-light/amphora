@@ -33,7 +33,7 @@ pub mod utility;
 pub use array::Array;
 pub use expr::{Expr, ExprId, ExprKind, Exprs, Form};
 pub use func::{Value, call, eval, input, output};
-pub use lower::{Field, Lowered, fields, lower};
+pub use lower::{Field, Lowered, fields, lower, lower_without_fields};
 pub use stmt::{Query, Target, analyze};
 pub use utility::{Utility, utility};
 
@@ -348,7 +348,7 @@ mod tests {
     /// CLAUDE.md section 3, T-PG.8.2: a store that fails to read the schema is refused with its
     /// own SQLSTATE (58030), never as a missing relation (42P01), qualified or found on the
     /// search path, by every statement that looks a relation up: SELECT (its FROM, a qualified
-    /// column, a `regclass` constant), INSERT, UPDATE, COPY FROM STDIN, CREATE TABLE's existence
+    /// column, a `regclass` constant), INSERT, UPDATE, DELETE, COPY FROM STDIN, CREATE TABLE's existence
     /// check, ALTER TABLE ADD PRIMARY KEY and ADD FOREIGN KEY, DROP TABLE IF EXISTS, TRUNCATE and
     /// VACUUM.
     #[test]
@@ -362,6 +362,8 @@ mod tests {
             "SELECT 'accounts'::regclass",
             "INSERT INTO accounts (aid, abalance) VALUES (1, 0)",
             "UPDATE accounts SET abalance = 1 WHERE aid = 1",
+            "DELETE FROM accounts WHERE aid = 1",
+            "DELETE FROM public.accounts",
             "COPY accounts FROM STDIN",
             "CREATE TABLE accounts2 (aid int4)",
             "ALTER TABLE accounts ADD PRIMARY KEY (aid)",
@@ -431,14 +433,28 @@ mod tests {
         );
     }
 
-    /// The grammar's DeleteStmt reaches analysis, which has no DELETE yet: each form is refused
-    /// 0A000, never run as another statement.
+    /// T-PG.9.2: the grammar's DeleteStmt is analyzed as a DELETE of one table with or without a
+    /// WHERE; a missing relation is 42P01 and a missing column 42703, and the forms analysis has
+    /// no DELETE of (USING, RETURNING) are refused 0A000, never run as another statement.
     #[test]
-    fn delete_is_refused_0a000_until_analysis_has_it() {
+    fn a_delete_is_analyzed_and_its_unsupported_forms_refused_0a000() {
         let store = Store { failing: false };
         for sql in [
             "DELETE FROM accounts",
             "DELETE FROM accounts WHERE aid = 1",
+            "DELETE FROM public.accounts WHERE aid = 1",
+        ] {
+            assert_eq!(answer(&store, sql), Ok(()), "{sql}");
+        }
+        assert_eq!(
+            answer(&store, "DELETE FROM missing"),
+            Err(sqlstate::UNDEFINED_TABLE)
+        );
+        assert_eq!(
+            answer(&store, "DELETE FROM accounts WHERE nope = 1"),
+            Err(sqlstate::UNDEFINED_COLUMN)
+        );
+        for sql in [
             "DELETE FROM accounts a USING accounts AS b WHERE a.aid = b.aid",
             "DELETE FROM accounts RETURNING aid",
         ] {

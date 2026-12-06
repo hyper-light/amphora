@@ -43,7 +43,7 @@ pub struct Lowered {
     pub sql: String,
     /// `?1`'s type and value, `?2`'s, and so on.
     pub binds: Vec<(u32, Option<Value>)>,
-    /// A SELECT's columns.
+    /// A SELECT's columns, as [`lower`] gives them; [`lower_without_fields`] leaves them empty.
     pub fields: Vec<Field>,
     /// How a SELECT that locks its rows takes each: its statement's rows are the rows it would lock,
     /// in order and without its LIMIT, each with the table's rowid after its columns.
@@ -68,8 +68,22 @@ pub struct RowLock {
     pub relation: String,
 }
 
-/// The engine's statement of a typed one, its parameters' values `params`.
+/// The engine's statement of a typed one, its parameters' values `params`, with a SELECT's columns.
 pub fn lower(
+    query: &Query,
+    session: &Session<'_>,
+    params: &[Option<Value>],
+) -> Result<Lowered, Error> {
+    let fields = fields(query)?;
+    Ok(Lowered {
+        fields,
+        ..lower_without_fields(query, session, params)?
+    })
+}
+
+/// [`lower`] with `fields` left empty, for a caller that has the statement's columns already: a
+/// Bind's portal takes those its statement's analysis gives, so a Bind allocates no others.
+pub fn lower_without_fields(
     query: &Query,
     session: &Session<'_>,
     params: &[Option<Value>],
@@ -95,7 +109,6 @@ pub fn lower(
         bound: vec![0; query.exprs.iter().count()],
     };
     let mut lock = None;
-    let fields = fields(query)?;
     writer.with_series()?;
     match query.command {
         Command::Select => {
@@ -129,6 +142,12 @@ pub fn lower(
             })?;
             writer.filter()?;
         }
+        Command::Delete => {
+            let table = writer.assigned()?;
+            writer.sql.push_str("DELETE FROM ");
+            writer.sql.push_str(&table);
+            writer.filter()?;
+        }
         Command::Insert => {
             let table = writer.assigned()?;
             writer.sql.push_str("INSERT INTO ");
@@ -149,7 +168,7 @@ pub fn lower(
     Ok(Lowered {
         sql: writer.sql,
         binds: writer.binds,
-        fields,
+        fields: Vec::new(),
         lock,
     })
 }
@@ -306,7 +325,7 @@ impl Writer<'_> {
         Ok(quoted(&name))
     }
 
-    /// The quoted name of the table an INSERT or UPDATE assigns to.
+    /// The quoted name of the table an INSERT, UPDATE or DELETE changes.
     fn assigned(&self) -> Result<String, Error> {
         match self.query.tables.first() {
             Some(table) => self.name(table),
@@ -926,5 +945,56 @@ mod tests {
             lowered("UPDATE pgbench_accounts a SET abalance = 0 WHERE pgbench_accounts.aid = 3")
                 .unwrap_err();
         assert_eq!(hidden.sqlstate, crate::sqlstate::UNDEFINED_TABLE);
+    }
+
+    /// T-PG.9.2: DELETE lowers to the engine's DELETE of the same table: every row with no WHERE;
+    /// ONLY, an alias and a qualified name name the same table; a `$1` compares as the type
+    /// analysis gave it; once aliased the table's own name no longer reaches it (42P01); and
+    /// a column that isn't there is 42703.
+    #[test]
+    fn t_pg_9_2_a_delete_lowers_with_or_without_where_alias_qualified_name_and_parameter() {
+        let every = lowered("DELETE FROM pgbench_accounts").unwrap();
+        assert_eq!(every.sql, "DELETE FROM \"pgbench_accounts\"");
+        assert!(every.binds.is_empty());
+        assert!(every.fields.is_empty());
+        for sql in [
+            "DELETE FROM ONLY pgbench_accounts AS a WHERE a.aid = 3",
+            "DELETE FROM public.pgbench_accounts WHERE aid = 3",
+        ] {
+            let one = lowered(sql).unwrap();
+            assert_eq!(
+                one.sql, "DELETE FROM \"pgbench_accounts\" WHERE (\"aid\" = ?1)",
+                "{sql}"
+            );
+            assert_eq!(one.binds, [(type_oid::INT4, Some(Value::Int4(3)))], "{sql}");
+        }
+
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |name| {
+            Accounts.namespace(name)
+        });
+        let session = Session {
+            path: &path,
+            relations: &Accounts,
+            time_zone: &zone,
+            now: Some(7),
+        };
+        let (tree, statements) =
+            gram::parse(b"DELETE FROM pgbench_accounts WHERE aid = $1").unwrap();
+        let query = analyze(&tree, statements[0], &session, &[]).unwrap();
+        assert_eq!(query.command, Command::Delete);
+        assert_eq!(query.params, [type_oid::INT4]);
+        let bound = lower(&query, &session, &[Some(Value::Int4(5))]).unwrap();
+        assert_eq!(
+            bound.sql,
+            "DELETE FROM \"pgbench_accounts\" WHERE (\"aid\" = ?1)"
+        );
+        assert_eq!(bound.binds, [(type_oid::INT4, Some(Value::Int4(5)))]);
+
+        let hidden =
+            lowered("DELETE FROM pgbench_accounts a WHERE pgbench_accounts.aid = 3").unwrap_err();
+        assert_eq!(hidden.sqlstate, crate::sqlstate::UNDEFINED_TABLE);
+        let missing = lowered("DELETE FROM pgbench_accounts WHERE nope = 3").unwrap_err();
+        assert_eq!(missing.sqlstate, crate::sqlstate::UNDEFINED_COLUMN);
     }
 }

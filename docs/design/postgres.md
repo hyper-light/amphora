@@ -374,7 +374,8 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   pieces of any size; each row is converted as it comes, held once while it is (a line that ends what the reader holds
   is moved out of its buffer, each field is reserved at its raw length, and a text field becomes its value without a
   copy), and held in a wave charged to the session's memory budget before it is held, each wave one bulk insert, so the first of several refusals is 19's, with its CONTEXT; a row the budget has no
-  room to add to a wave goes in on its own (`crates/amphora/src/postgres/copy.rs`). WHERE, files, programs and COPY TO
+  room to add to a wave goes in on its own (`crates/amphora/src/postgres/copy.rs`). A wave spans CopyData messages (see
+  "COPY waves span CopyData messages" below). WHERE, files, programs and COPY TO
   refuse `0A000`. While it goes on, Flush and Sync are ignored and any other
   message ends the connection as 19 does; a COPY of a Query, the statements after it, and one of the extended protocol, work.
   FREEZE is refused where 19 refuses it (`55000`, `25000`) and changes nothing else: Amphora's rows are visible to no one
@@ -399,6 +400,34 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   `pgbench -i -s 1` of the postgres:19 image leaves the same rows on both, its keys refuse the same rows, and TPC-B at `-c 8`
   on its tables does the same transactions. `pg_index` and `pg_constraint` aren't served (the keys are checked by what they
   refuse). Unit 12 has the built-in scripts' start-up queries.
+
+**COPY waves span CopyData messages** (RES-SCALE10-AND-PG19-GAPS §1.5 L2). pgbench's `PQputline` sends one row per
+CopyData message (REL_19_0 `src/bin/pgbench/pgbench.c:5068-5075`, `src/interfaces/libpq/fe-exec.c:2750`), so a wave
+flushed at the end of each message made one bulk-insert program per row; a profile of `pgbench -i -s 10`
+(`scale_10_init`) against the release build put that flush, each row's program built, run and dropped, at f = 0.469 of
+COPY's wall time. 19 buffers rows across messages too and flushes them as one multi-insert (`copyfrom.c:65`, `:71`,
+`:448`). A wave now lives across messages and is flushed only when:
+
+- its staging would pass `wave_cap` (`copy.rs`): one core's L2 cache as the machine reports it (`MachineProfile`,
+  `crates/engine/storage/machine_profile.rs`), else its L1d, else the engine's page. Rows are decoded into the wave and
+  read back by the sorted insert, so a wave within L2 is read back from it. No count of rows or bytes is picked: 19's
+  1000 tuples and 64 KiB are its own picks;
+- the session's budget refuses the wave room to grow (AC-MB.1.2), or the input room to be held;
+- a row is refused as it is read or converted: the wave before it is flushed first, so an earlier row's `CHECK`,
+  `NOT NULL` or unique refusal, with its CONTEXT line, comes before the later row's;
+- CopyDone or the stream's end. A CopyFail drops the wave unflushed, and the COPY's statement is undone.
+
+A wave's charge doubles as its rows grow, so its charges stay O(log) of its bytes, and stops doubling at `wave_cap`: a
+COPY holds at most its wave's per-table and largest-row scratch charge plus the cap. A row streamed alone (a table off
+the bulk path, or a row whose wave the budget refused) is inserted at once, and its charge goes back at the end of its
+message: only a wave of buffered rows holds budget between messages.
+
+Evidence: `copy_one_row_per_copydata_message_runs_waves_spanning_messages` (`crates/amphora/tests/postgres_copy_bulk.rs`)
+sends 2,000 one-row messages and holds that they run no more bulk waves than the same rows in one message, where each
+message ran its own before; `copy_bulk_wave_charge_never_grows_past_the_wave_cap` and
+`copy_streaming_row_by_row_holds_no_budget_between_copydata_messages` hold the charges above, each with a second
+session's COPY fitting beside the first in the budget they share. What would falsify the cap: a paired `scale_10_init` run where waves bounded by the budget
+alone, or by a larger cache level, load faster with no worse tail or peak memory than waves bounded by L2.
 
 **What the start-up queries have so far** (unit 12, lane PG25): pgbench's built-in scripts (`-b tpcb-like`,
 `simple-update`, `select-only`) start and run as on a 19.0 server. They ask `GetTableInfo`'s queries first
@@ -426,8 +455,10 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
 - `ALTER TABLE ... ADD [CONSTRAINT ...] FOREIGN KEY`, step `f` of `pgbench -i` among them, lowers to the engine's key
   (PG-W3A), and a session's keys are enforced from its start: an orphan row and a change of a referenced key are refused
   `23503`, and `ON UPDATE CASCADE` carries a parent's new key (T-PG.9.3, over a socket). DELETE parses to 19's
-  DeleteStmt (T-PG.6.3), but analysis has no DELETE yet: it refuses `0A000`, at Parse under the extended protocol, and
-  `ON DELETE` actions are reached only through the engine. TRUNCATE of a table referenced from outside its list is
+  DeleteStmt (T-PG.6.3), and a DELETE of one table, with or without a WHERE and its parameters, ONLY, an alias or a
+  qualified name, is analyzed (`transformDeleteStmt`) and lowered to the engine's DELETE: completed `DELETE <n>`, its
+  `$n` typed at Parse, refused `25006` in a READ ONLY transaction (T-PG.9.2). USING, RETURNING and WITH refuse `0A000`.
+  A DELETE's `ON DELETE` actions are the engine's. TRUNCATE of a table referenced from outside its list is
   refused `0A000` (`heap_truncate_check_FKs`), and DROP TABLE of one `2BP01`.
 
 **Against the 10x bar.** Arithmetic and comparison on the hot path lower to the engine's own
@@ -749,7 +780,7 @@ of the row after the locker's commit is not refused. REPEATABLE READ is refused 
 What differs from 19: a unique key another open transaction inserted (an INSERT's, or an UPDATE's index entry) still
 undoes the statement and runs it again; sessions that wait for one row go on in the order they come back to it, where
 19 queues them by the tuple's lock; a refusal has no CONTEXT, since 19's names a ctid; and DELETE, which takes rows the
-same way, isn't ported.
+same way, runs the engine's DELETE (T-PG.9.2) with its wait on a row another open transaction holds not yet held to 19's.
 
 **Transaction modes** (CC-2.INT-PG, CC-2.INT-PARSER). `default_transaction_isolation` is the level a transaction that
 names none begins at: SET, SET LOCAL and RESET of it follow the transaction that set them, SHOW names it, and a value 19
@@ -1050,7 +1081,7 @@ correctly. A unit that outgrows its hour splits at its check.
 | 3 | The oracle: 19's own `raw_parser` taken out of `REL_19_0` by libpg_query's extraction, without its patches, with tree output, in a test-only crate | It refuses `SELECT $1abc` and `NOTIFY ch, $1` as 19 does, and gives a verdict for every statement of 19's regression SQL |
 | 4 | The scanner: flex tables from 19's `scan.l` (11 exclusive start conditions, `yyless`), the Rust scan loop, its actions, `parser.c`'s filter | Every statement of 19's regression SQL scans to the oracle's tokens; fuzzed input never panics |
 | 5 | The grammar tables from 19's `gram.y`, the Rust LR loop, every rule refusing `0A000` | Every statement of 19's regression SQL accepted or rejected as the oracle does, at the same position |
-| 6 | Actions for the statements pgbench and psql send (SELECT, INSERT, UPDATE, DELETE, BEGIN, END, COPY, CREATE and DROP TABLE, TRUNCATE, VACUUM, ALTER TABLE ADD PRIMARY KEY, SET, SHOW) | Their parse trees equal the oracle's; DELETE's does (T-PG.6.3), and analysis refuses it `0A000` until it has a DELETE |
+| 6 | Actions for the statements pgbench and psql send (SELECT, INSERT, UPDATE, DELETE, BEGIN, END, COPY, CREATE and DROP TABLE, TRUNCATE, VACUUM, ALTER TABLE ADD PRIMARY KEY, SET, SHOW) | Their parse trees equal the oracle's; DELETE's does (T-PG.6.3), and analysis takes a DELETE of one table with or without a WHERE (T-PG.9.2), refusing USING, RETURNING and WITH `0A000` |
 | 7 | The catalog core: the vendored `.dat` tables, `pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`, OIDs, `search_path` | Built-in `pg_type` rows equal 19's; name resolution tests |
 | 8 | Analysis for int4, int8, text, char(n), `"char"`, timestamp, timestamptz (and the assignment cast between them under the session's `TimeZone`), `regclass`, and their operators and casts, with SQLSTATEs | `SELECT 1` is int4; `2147483647 + 1` is `22003`; `$1::pg_catalog.regclass` resolves a table; results typed as 19 types them |
 | 9 | Lowering into the planner and the keys of section 5 for those types; RowDescription and DataRow in text | TPC-B's statements on a small table give 19's rows |
