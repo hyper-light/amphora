@@ -24,13 +24,15 @@
 //! client sees as a reset). The budget is process-wide: every shard's listener may share one, and a slot
 //! returns when its stream drops, wherever that is.
 //!
-//! **Accepting on every shard** is [`serve`]: a listener per shard with `SO_REUSEPORT` on Linux and macOS,
-//! and on Windows, which has no equivalent, one acceptor handing each connection to the least-loaded shard.
+//! **Accepting on every shard** is [`serve`]: a listener per shard with `SO_REUSEPORT` on Linux, and on
+//! macOS and Windows, where it does not balance or does not exist, one acceptor handing each connection to
+//! the least-loaded shard; [`crate::local::serve`] hands off a local socket's connections the same way.
 //!
 //! TCP is host-local here: it has no simulated fabric and runs on a real runtime.
 
 mod serve;
 
+pub(crate) use serve::{Acceptor, Handed};
 pub use serve::{Serving, serve};
 
 use std::io::{IoSlice, IoSliceMut};
@@ -122,6 +124,51 @@ impl Drop for ConnectionBudget {
     }
 }
 
+/// How a listener admits what it accepts: under its budget, if it has one, counting the connections it
+/// closed for want of a slot.
+#[derive(Debug, Default)]
+pub(crate) struct Intake {
+    budget: Option<ConnectionBudget>,
+    refused: AtomicU64,
+}
+
+/// An accepted connection's admission.
+pub(crate) enum Admit {
+    /// Admitted, with its budget slot when the listener has a budget.
+    Slot(Option<ConnectionSlot>),
+    /// The budget is full: the caller closes the connection, already counted refused.
+    Refused,
+}
+
+impl Intake {
+    /// Admits under `budget`.
+    pub(crate) fn budgeted(budget: ConnectionBudget) -> Self {
+        Self {
+            budget: Some(budget),
+            refused: AtomicU64::new(0),
+        }
+    }
+
+    /// Takes an accepted connection's slot, or counts it refused.
+    pub(crate) fn admit(&self) -> Admit {
+        let Some(budget) = &self.budget else {
+            return Admit::Slot(None);
+        };
+        match budget.try_take() {
+            Some(slot) => Admit::Slot(Some(slot)),
+            None => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                Admit::Refused
+            }
+        }
+    }
+
+    /// Connections closed at once because the budget was full.
+    pub(crate) fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+}
+
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         if let Some(global) = self.global {
@@ -144,9 +191,7 @@ pub struct TcpListener {
     stream: Stream,
     /// The kernel's accept queue, as asked: an accept takes at most this many connections before it yields.
     backlog: u32,
-    budget: Option<ConnectionBudget>,
-    /// Connections closed at once because the budget was full.
-    refused: AtomicU64,
+    intake: Intake,
 }
 
 impl TcpListener {
@@ -169,8 +214,7 @@ impl TcpListener {
         Ok(TcpListener {
             stream,
             backlog: backlog.max(1),
-            budget: None,
-            refused: AtomicU64::new(0),
+            intake: Intake::default(),
         })
     }
 
@@ -178,7 +222,7 @@ impl TcpListener {
     /// ([`TcpListener::refused`]).
     #[must_use]
     pub fn with_budget(mut self, budget: ConnectionBudget) -> Self {
-        self.budget = Some(budget);
+        self.intake = Intake::budgeted(budget);
         self
     }
 
@@ -188,8 +232,7 @@ impl TcpListener {
         Ok(TcpListener {
             stream: tcpsys::adopt(owned)?,
             backlog: backlog.max(1),
-            budget: None,
-            refused: AtomicU64::new(0),
+            intake: Intake::default(),
         })
     }
 
@@ -205,7 +248,7 @@ impl TcpListener {
 
     /// Connections closed at once because the budget was full.
     pub fn refused(&self) -> u64 {
-        self.refused.load(Ordering::Relaxed)
+        self.intake.refused()
     }
 
     /// Accepts the next connection, awaiting readability through the driver when none is pending. The
@@ -220,17 +263,9 @@ impl TcpListener {
                     Io::WouldBlock => break,
                     Io::Interrupted | Io::Astray => continue,
                 };
-                let slot = match &self.budget {
-                    None => None,
-                    Some(budget) => match budget.try_take() {
-                        Some(slot) => Some(slot),
-                        None => {
-                            // Closed by the drop: the refusal a client sees as a reset.
-                            drop(accepted);
-                            self.refused.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                    },
+                // Refused: closed by the drop, the refusal a client sees as a reset.
+                let Admit::Slot(slot) = self.intake.admit() else {
+                    continue;
                 };
                 // A peer that reset the connection already can refuse its options (macOS, BSD): that
                 // connection is dropped, and the listener goes on (mantle's review, finding 5).
@@ -294,11 +329,20 @@ impl TcpStream {
         Self::from_parts(owned, None)
     }
 
-    /// A connected local (`AF_UNIX`) stream: [`crate::local`] reads and writes through this type, with no
-    /// `TCP_NODELAY` (a local socket has no Nagle) and no `SIGPIPE`.
-    pub(crate) fn local(stream: Stream) -> Result<TcpStream, RtError> {
+    /// A connected local (`AF_UNIX`) stream and its budget slot: [`crate::local`] reads and writes through
+    /// this type, with no `TCP_NODELAY` (a local socket has no Nagle, and refuses the option) and no
+    /// `SIGPIPE`.
+    pub(crate) fn local(stream: Stream, slot: Option<ConnectionSlot>) -> Result<TcpStream, RtError> {
         tcpsys::set_no_sigpipe(&stream)?;
-        Ok(TcpStream { stream, slot: None })
+        Ok(TcpStream { stream, slot })
+    }
+
+    /// Adopts a local stream's socket and the budget slot it moved with on the current shard.
+    pub(crate) fn local_from_parts(
+        owned: OwnedStream,
+        slot: Option<ConnectionSlot>,
+    ) -> Result<TcpStream, RtError> {
+        Self::local(tcpsys::adopt(owned)?, slot)
     }
 
     /// The handle [`crate::readiness::readable`] and [`crate::readiness::writable`] wait on (an fd on Unix,
@@ -436,15 +480,23 @@ impl TcpStream {
         }
     }
 
+    /// Writes from `bufs` in order, in one call (`sendmsg`, `writev`, `WSASend`) of at most the slices one
+    /// call takes (`UIO_MAXIOV` on Linux, `IOV_MAX` on macOS), without waiting: the bytes the kernel took,
+    /// `Some(0)` for no slices, or `None` when the send buffer is full.
+    pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
+        Ok(match tcpsys::write_vectored(&self.stream, bufs)? {
+            Io::Ready(n) => Some(n),
+            Io::WouldBlock | Io::Interrupted | Io::Astray => None,
+        })
+    }
+
     /// Writes from `bufs` in order, in one call, awaiting writability while the send buffer is full.
     pub async fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize, RtError> {
         loop {
-            match tcpsys::write_vectored(&self.stream, bufs)? {
-                Io::Ready(n) => return Ok(n),
-                Io::WouldBlock | Io::Interrupted | Io::Astray => {
-                    writable(self.stream.raw_id()).await?;
-                }
+            if let Some(n) = self.try_write_vectored(bufs)? {
+                return Ok(n);
             }
+            writable(self.stream.raw_id()).await?;
         }
     }
 

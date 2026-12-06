@@ -3509,6 +3509,22 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `ALTER TABLE ... ADD [CONSTRAINT name] FOREIGN KEY ...`: the one table constraint ALTER
+    /// TABLE adds, as CREATE TABLE writes it.
+    fn parse_added_table_constraint(&mut self) -> Result<NamedTableConstraint> {
+        let name = if self.peek_no_eof()?.token_type == TK_CONSTRAINT {
+            self.eat_no_eof()?;
+            Some(self.parse_nm()?)
+        } else {
+            None
+        };
+        peek_expect!(self, TK_FOREIGN);
+        Ok(NamedTableConstraint {
+            name,
+            constraint: self.parse_foreign_key_table_constraint()?,
+        })
+    }
+
     fn parse_named_table_constraints(&mut self) -> Result<Vec<NamedTableConstraint>> {
         let mut result = vec![];
 
@@ -4363,13 +4379,21 @@ impl<'a> Parser<'a> {
 
         match tok.token_type {
             TK_ADD => {
-                if self.peek_no_eof()?.token_type == TK_COLUMNKW {
-                    eat_assert!(self, TK_COLUMNKW);
-                }
-
+                // CONSTRAINT and FOREIGN are not fallback identifiers, so neither can begin a
+                // column definition: after ADD they begin a table constraint.
+                let body = match self.peek_no_eof()?.token_type {
+                    TK_CONSTRAINT | TK_FOREIGN => {
+                        AlterTableBody::AddConstraint(self.parse_added_table_constraint()?)
+                    }
+                    TK_COLUMNKW => {
+                        eat_assert!(self, TK_COLUMNKW);
+                        AlterTableBody::AddColumn(self.parse_column_definition(true)?)
+                    }
+                    _ => AlterTableBody::AddColumn(self.parse_column_definition(true)?),
+                };
                 Ok(Stmt::AlterTable(AlterTable {
                     name: tbl_name,
-                    body: AlterTableBody::AddColumn(self.parse_column_definition(true)?),
+                    body,
                 }))
             }
             TK_DROP => {
@@ -13569,5 +13593,92 @@ mod tests {
 
     fn boxed_over(over: Over) -> Option<Box<Over>> {
         Some(Box::new(over))
+    }
+
+    fn only_stmt(sql: &str) -> Stmt {
+        let mut parser = Parser::new(sql.as_bytes());
+        let Some(Cmd::Stmt(stmt)) = parser.next_cmd().unwrap() else {
+            panic!("expected one statement: {sql}");
+        };
+        assert!(parser.next_cmd().unwrap().is_none(), "{sql}");
+        stmt
+    }
+
+    /// T-PG.9.3 (pgbench -i's step `f`): ALTER TABLE ADD [CONSTRAINT name] FOREIGN KEY parses to the
+    /// table constraint CREATE TABLE builds, and prints as SQL that parses back to the same tree.
+    #[test]
+    fn alter_table_add_foreign_key_parses_and_round_trips() {
+        let pgbench =
+            only_stmt("alter table pgbench_tellers add constraint pgbench_tellers_bid_fkey foreign key (bid) references pgbench_branches");
+        let Stmt::CreateTable { body, .. } = only_stmt(
+            "CREATE TABLE pgbench_tellers (bid, CONSTRAINT pgbench_tellers_bid_fkey FOREIGN KEY (bid) REFERENCES pgbench_branches)",
+        ) else {
+            panic!("expected CREATE TABLE");
+        };
+        let CreateTableBody::ColumnsAndConstraints { constraints, .. } = body else {
+            panic!("expected columns and constraints");
+        };
+        assert_eq!(
+            pgbench,
+            Stmt::AlterTable(AlterTable {
+                name: QualifiedName {
+                    db_name: None,
+                    name: Name::exact("pgbench_tellers".to_owned()),
+                    alias: None,
+                },
+                body: AlterTableBody::AddConstraint(constraints[0].clone()),
+            })
+        );
+        for sql in [
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p",
+            "ALTER TABLE t ADD CONSTRAINT k FOREIGN KEY (a, b) REFERENCES p (x, y)",
+            "ALTER TABLE main.t ADD CONSTRAINT \"k k\" FOREIGN KEY (a) REFERENCES p (x) ON DELETE CASCADE ON UPDATE SET NULL",
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p (x) ON DELETE SET DEFAULT ON UPDATE RESTRICT MATCH SIMPLE",
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED",
+        ] {
+            let stmt = only_stmt(sql);
+            assert!(
+                matches!(
+                    &stmt,
+                    Stmt::AlterTable(AlterTable {
+                        body: AlterTableBody::AddConstraint(NamedTableConstraint {
+                            constraint: TableConstraint::ForeignKey { .. },
+                            ..
+                        }),
+                        ..
+                    })
+                ),
+                "{sql}"
+            );
+            assert_eq!(only_stmt(&stmt.to_string()), stmt, "{sql} printed as {stmt}");
+        }
+    }
+
+    /// T-PG.9.3: ADD still adds a column, with or without COLUMN, and ADD CONSTRAINT takes only a
+    /// FOREIGN KEY.
+    #[test]
+    fn alter_table_add_keeps_columns_and_refuses_other_constraints() {
+        for sql in ["ALTER TABLE t ADD c INT", "ALTER TABLE t ADD COLUMN c INT"] {
+            assert!(
+                matches!(
+                    only_stmt(sql),
+                    Stmt::AlterTable(AlterTable {
+                        body: AlterTableBody::AddColumn(_),
+                        ..
+                    })
+                ),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "ALTER TABLE t ADD CONSTRAINT k UNIQUE (a)",
+            "ALTER TABLE t ADD CONSTRAINT k CHECK (a > 0)",
+            "ALTER TABLE t ADD CONSTRAINT k PRIMARY KEY (a)",
+            "ALTER TABLE t ADD CONSTRAINT FOREIGN KEY (a) REFERENCES p",
+            "ALTER TABLE t ADD FOREIGN KEY REFERENCES p",
+            "ALTER TABLE t ADD FOREIGN KEY (a)",
+        ] {
+            assert!(Parser::new(sql.as_bytes()).next_cmd().is_err(), "{sql}");
+        }
     }
 }

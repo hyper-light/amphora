@@ -21,6 +21,7 @@ use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
 use windows_sys::Win32::Networking::WinSock::{SIO_BASE_HANDLE, SOCKET, WSAIoctl};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
+use crate::driver::Spares;
 use crate::error::RtError;
 
 /// Format: `IOCTL_AFD_POLL` — the device control code that arms an AFD readiness poll (wepoll/mio;
@@ -156,9 +157,10 @@ pub(crate) struct Reclaimed {
 }
 
 impl Block {
-    /// Boxes a poll block for `base` socket watching `events`, on behalf of `user_data`, and leaks it to
-    /// a raw pointer the kernel holds until the poll completes. `overlapped` starts zeroed.
-    fn leak(base: SOCKET, events: u32, user_data: u64) -> *mut Block {
+    /// A poll block for `base` socket watching `events`, on behalf of `user_data`, in `spare`'s allocation
+    /// when given (a block reclaimed before) or a new one, leaked to a raw pointer the kernel holds until
+    /// the poll completes. `overlapped` starts zeroed.
+    fn leak(spare: Option<Box<Block>>, base: SOCKET, events: u32, user_data: u64) -> *mut Block {
         let block = Block {
             // SAFETY: an all-zero OVERLAPPED is a valid, un-started overlapped record.
             overlapped: unsafe { std::mem::zeroed() },
@@ -175,15 +177,23 @@ impl Block {
             user_data,
             requested: events,
         };
-        Box::into_raw(Box::new(block))
+        let boxed = match spare {
+            Some(mut spare) => {
+                *spare = block;
+                spare
+            }
+            None => Box::new(block),
+        };
+        Box::into_raw(boxed)
     }
 
     /// Reclaims a leaked block once its completion has been delivered, returning the waker word it
-    /// carried. The caller must pass a pointer the driver got back from the port exactly once.
+    /// carried and keeping the block in `spares` to lend again. The caller must pass a pointer the driver
+    /// got back from the port exactly once.
     ///
     /// # Safety
     /// `ptr` must be a live `Block` leaked by [`Block::leak`] and delivered by the port, taken once.
-    pub(crate) unsafe fn reclaim(ptr: *mut Block) -> Reclaimed {
+    pub(crate) unsafe fn reclaim(ptr: *mut Block, spares: &mut Spares<Block>) -> Reclaimed {
         // SAFETY: the contract above — a leaked block delivered once; `from_raw` takes ownership back.
         let block = unsafe { Box::from_raw(ptr) };
         // The status the IOCTL left in the overlapped's head (`Internal`, the IO_STATUS_BLOCK's status), as
@@ -200,10 +210,9 @@ impl Block {
             STATUS_CANCELLED => Outcome::Cancelled,
             _ => Outcome::Failed,
         };
-        Reclaimed {
-            user_data: block.user_data,
-            outcome,
-        }
+        let user_data = block.user_data;
+        spares.keep(block);
+        Reclaimed { user_data, outcome }
     }
 
     /// The events a poll still in flight asked for.
@@ -325,7 +334,8 @@ impl Afd {
     }
 
     /// Arms a one-shot poll for `events` on `base` (a *base* socket handle, see [`base_socket`]) on
-    /// behalf of `user_data`, leaking a [`Block`] the port delivers back on completion. Returns the raw
+    /// behalf of `user_data`, leaking a [`Block`] (in `spare`'s allocation when given) the port delivers
+    /// back on completion. Returns the raw
     /// block pointer so the driver can track and reclaim it. A poll that fails to arm reclaims its block
     /// and returns the error; one that completes synchronously (the socket is already ready) still posts
     /// to the port, so the driver's wait handles both the pending and immediate cases uniformly.
@@ -336,11 +346,12 @@ impl Afd {
     /// once, when the port delivers it.
     pub(crate) unsafe fn poll(
         &self,
+        spare: Option<Box<Block>>,
         base: SOCKET,
         events: u32,
         user_data: u64,
     ) -> Result<*mut Block, RtError> {
-        let block = Block::leak(base, events, user_data);
+        let block = Block::leak(spare, base, events, user_data);
         let info_len = u32::try_from(size_of::<AfdPollInfo>()).unwrap_or(0);
         // SAFETY: `block` is a fresh leaked `Block`; its `overlapped` head aliases the IO_STATUS_BLOCK the
         // IOCTL fills, and its `poll_info` is the in/out buffer. The AFD handle is associated with the

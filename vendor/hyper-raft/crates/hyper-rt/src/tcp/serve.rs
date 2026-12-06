@@ -1,5 +1,6 @@
-//! Accepting on every shard (docs/runtime.md §5.2). [`serve`] binds an address for a runtime and serves
-//! each connection on a shard with the caller's handler:
+//! Accepting on every shard (docs/runtime.md §5.2). [`serve`] binds an address for a runtime, and
+//! [`crate::local::serve`] a local socket's path, and serves each connection on a shard with the caller's
+//! handler:
 //!
 //! - **Linux**: every shard binds its own listener with `SO_REUSEPORT`, and the kernel spreads connections
 //!   among them by a hash of their addresses (socket(7)); each shard accepts and serves its own.
@@ -9,10 +10,13 @@
 //!   be `Send`. Windows has no `SO_REUSEPORT`; macOS has it with BSD's meaning, which does not balance: every
 //!   connection went to the last listener bound (`tests/tcp_serve.rs` measured 32 of 32 on one of four
 //!   shards), and XNU has no `SO_REUSEPORT_LB`.
+//! - **Local sockets, every OS**: one acceptor hands off as on macOS and Windows; no OS spreads an
+//!   `AF_UNIX` listener's connections over several listeners of one path.
 //!
 //! Every connection takes a slot of the process-wide [`ConnectionBudget`] and is counted on its shard;
 //! both are given back when the stream drops, wherever it went. The shard counts are process-wide cells
-//! (`crate::sync::cell`), read by the Windows acceptor to choose a shard and by [`Serving::open`].
+//! (`crate::sync::cell`), read by the hand-off acceptor (macOS, Windows, local sockets) to choose a shard
+//! and by [`Serving::open`].
 //!
 //! **Descriptors run out** (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`; Winsock's `WSAEMFILE`,
 //! `WSAENOBUFS`): an accept loop with connections of its own open waits until one of them closes and frees
@@ -20,11 +24,12 @@
 //! cannot be the cause, so the shard stops serving and records the error ([`Serving::ended`]): the
 //! descriptor limit is below what the process needs, a configuration to fix, not a condition to wait out.
 
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
-use super::{ConnectionBudget, SocketAddr, TcpListener, TcpStream};
+use super::{ConnectionBudget, ConnectionSlot, OwnedStream, SocketAddr, TcpListener, TcpStream};
 use crate::control::Control;
 use crate::error::RtError;
 use crate::registry::{self, SlotHolder};
@@ -69,11 +74,54 @@ impl Drop for HeldCell {
     }
 }
 
-/// An address served on a runtime's shards. Dropping it gives the counts back; the accept loops end with
-/// the runtime.
+/// A listener an acceptor takes connections from, to hand each to the shard that serves it.
+pub(crate) trait Acceptor {
+    /// What an accept yields.
+    type Stream: Handed;
+
+    /// The next connection.
+    fn accept(&self) -> impl Future<Output = Result<Self::Stream, RtError>> + Send;
+}
+
+/// A stream counted on the shard that serves it and moved there as its owned socket and budget slot.
+pub(crate) trait Handed: Sized + Send {
+    /// Counts the stream in its shard's `local` cell, given back with its slot.
+    fn count_in(&mut self, local: CellRef);
+
+    /// The stream's socket and its budget slot, to move both to another shard.
+    fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>);
+
+    /// Adopts a moved socket and its slot on the current shard.
+    fn from_parts(owned: OwnedStream, slot: Option<ConnectionSlot>) -> Result<Self, RtError>;
+}
+
+impl Acceptor for TcpListener {
+    type Stream = TcpStream;
+
+    fn accept(&self) -> impl Future<Output = Result<TcpStream, RtError>> + Send {
+        TcpListener::accept(self)
+    }
+}
+
+impl Handed for TcpStream {
+    fn count_in(&mut self, local: CellRef) {
+        TcpStream::count_in(self, local);
+    }
+
+    fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>) {
+        TcpStream::into_parts(self)
+    }
+
+    fn from_parts(owned: OwnedStream, slot: Option<ConnectionSlot>) -> Result<Self, RtError> {
+        TcpStream::from_parts(owned, slot)
+    }
+}
+
+/// An address (a [`SocketAddr`], or a local socket's [`PathBuf`]) served on a runtime's shards. Dropping it
+/// gives the counts back; the accept loops end with the runtime.
 #[derive(Debug)]
-pub struct Serving {
-    addr: SocketAddr,
+pub struct Serving<A = SocketAddr> {
+    addr: A,
     shards: Vec<ShardCells>,
 }
 
@@ -81,6 +129,89 @@ impl Serving {
     /// The address served (the OS-assigned port, when bound to port 0).
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+}
+
+impl Serving<PathBuf> {
+    /// The local socket's path served.
+    pub fn path(&self) -> &Path {
+        &self.addr
+    }
+}
+
+impl<A> Serving<A> {
+    /// Claims a count and an end cell for each of `rt`'s shards, with the holders their loops are sent to.
+    /// Refused for a runtime of no shards, before any listener binds or socket file appears.
+    pub(crate) fn claimed(rt: &Runtime, addr: A) -> Result<(Self, Vec<SlotHolder>), RtError> {
+        if rt.shard_ids().is_empty() {
+            return Err(RtError::BadConfig {
+                what: "serving on a runtime with no shards",
+            });
+        }
+        let mut shards = Vec::new();
+        shards
+            .try_reserve_exact(rt.shard_ids().len())
+            .map_err(|_| RtError::Capacity {
+                what: "served shards",
+                bound: rt.shard_ids().len(),
+            })?;
+        let mut serving = Serving { addr, shards };
+        for shard in rt.shard_ids() {
+            let count = claim(1)?;
+            let ended = claim(1).inspect_err(|_| count.release())?;
+            serving.shards.push(ShardCells {
+                shard: *shard,
+                count,
+                ended,
+            });
+        }
+        let holders = serving
+            .shards
+            .iter()
+            .map(|cells| {
+                rt.holder_of(cells.shard).ok_or(RtError::ShardGone {
+                    shard: cells.shard.0,
+                })
+            })
+            .collect::<Result<Vec<SlotHolder>, RtError>>()?;
+        Ok((serving, holders))
+    }
+
+    /// Starts one acceptor on the first shard, taking `listener`'s connections and handing each to the shard
+    /// with the fewest open (the acceptor's own included).
+    pub(crate) fn hand_off<L, H, F>(
+        &self,
+        holders: &[SlotHolder],
+        listener: L,
+        handler: &H,
+    ) -> Result<(), RtError>
+    where
+        L: Acceptor + Send + Sync + 'static,
+        H: Fn(L::Stream) -> F + Clone + Send + 'static,
+        F: Future<Output = ()> + 'static,
+    {
+        let (Some(acceptor), Some(first)) = (holders.first(), self.shards.first()) else {
+            return Err(RtError::BadConfig {
+                what: "serving on a runtime with no shards",
+            });
+        };
+        let mut targets = Vec::new();
+        targets
+            .try_reserve_exact(self.shards.len())
+            .map_err(|_| RtError::Capacity {
+                what: "served shards",
+                bound: self.shards.len(),
+            })?;
+        for (cells, holder) in self.shards.iter().zip(holders) {
+            targets.push((*holder, HeldCell::retained(cells.count)));
+        }
+        let ended = HeldCell::retained(first.ended);
+        let handler = handler.clone();
+        let accept = async move {
+            accept_and_hand_off(&listener, &targets, ended.get(), handler).await;
+        };
+        let request = Box::new(SpawnRequest::new(Box::pin(accept), None));
+        registry::send_control_to_holder(*acceptor, Control::Spawn(request))
     }
 
     /// The connections open on each shard now.
@@ -110,7 +241,7 @@ impl Serving {
     }
 }
 
-impl Drop for Serving {
+impl<A> Drop for Serving<A> {
     fn drop(&mut self) {
         for cells in &self.shards {
             cells.count.release();
@@ -227,35 +358,7 @@ where
     H: Fn(TcpStream) -> F + Clone + Send + 'static,
     F: Future<Output = ()> + 'static,
 {
-    let mut shards = Vec::new();
-    shards
-        .try_reserve_exact(rt.shard_ids().len())
-        .map_err(|_| RtError::Capacity {
-            what: "served shards",
-            bound: rt.shard_ids().len(),
-        })?;
-    let mut serving = Serving {
-        addr: addr.into(),
-        shards,
-    };
-    for shard in rt.shard_ids() {
-        let count = claim(1)?;
-        let ended = claim(1).inspect_err(|_| count.release())?;
-        serving.shards.push(ShardCells {
-            shard: *shard,
-            count,
-            ended,
-        });
-    }
-    let holders = serving
-        .shards
-        .iter()
-        .map(|cells| {
-            rt.holder_of(cells.shard).ok_or(RtError::ShardGone {
-                shard: cells.shard.0,
-            })
-        })
-        .collect::<Result<Vec<SlotHolder>, RtError>>()?;
+    let (mut serving, holders) = Serving::claimed(rt, addr.into())?;
     serving.addr = start(&serving, &holders, backlog, &budget, &handler)?;
     Ok(serving)
 }
@@ -343,40 +446,19 @@ where
 {
     let listener = TcpListener::bind(serving.addr, backlog)?.with_budget(budget.clone());
     let bound = listener.local_addr()?;
-    let (Some(acceptor), Some(first)) = (holders.first(), serving.shards.first()) else {
-        return Err(RtError::BadConfig {
-            what: "serving on a runtime with no shards",
-        });
-    };
-    let mut targets = Vec::new();
-    targets
-        .try_reserve_exact(serving.shards.len())
-        .map_err(|_| RtError::Capacity {
-            what: "served shards",
-            bound: serving.shards.len(),
-        })?;
-    for (cells, holder) in serving.shards.iter().zip(holders) {
-        targets.push((*holder, HeldCell::retained(cells.count)));
-    }
-    let ended = HeldCell::retained(first.ended);
-    let handler = handler.clone();
-    let accept = async move {
-        accept_and_hand_off(&listener, &targets, ended.get(), handler).await;
-    };
-    let request = Box::new(SpawnRequest::new(Box::pin(accept), None));
-    registry::send_control_to_holder(*acceptor, Control::Spawn(request))?;
+    serving.hand_off(holders, listener, handler)?;
     Ok(bound)
 }
 
-/// The acceptor's loop (macOS and Windows).
-#[cfg(not(target_os = "linux"))]
-async fn accept_and_hand_off<H, F>(
-    listener: &TcpListener,
+/// The acceptor's loop ([`Serving::hand_off`]).
+async fn accept_and_hand_off<L, H, F>(
+    listener: &L,
     targets: &[(SlotHolder, HeldCell)],
     ended: CellRef,
     handler: H,
 ) where
-    H: Fn(TcpStream) -> F + Clone + Send + 'static,
+    L: Acceptor,
+    H: Fn(L::Stream) -> F + Clone + Send + 'static,
     F: Future<Output = ()> + 'static,
 {
     let counts: Vec<CellRef> = targets.iter().map(|(_, count)| count.get()).collect();
@@ -399,7 +481,7 @@ async fn accept_and_hand_off<H, F>(
                 let handler = handler.clone();
                 // Made on the target shard: the handler's future never crosses a thread.
                 let launch = async move {
-                    if let Ok(stream) = TcpStream::from_parts(owned, slot) {
+                    if let Ok(stream) = L::Stream::from_parts(owned, slot) {
                         let _ = crate::futures::spawn_detached(handler(stream));
                     }
                 };

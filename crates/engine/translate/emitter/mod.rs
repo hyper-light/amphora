@@ -22,7 +22,7 @@ use super::{
     trigger_exec::{get_triggers_including_temp, has_triggers_including_temp},
     window::WindowMetadata,
 };
-use crate::alloc::{TryClone, TursoIteratorExt};
+use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::instrument;
 use crate::schema::{
     BTreeTable, CheckConstraint, Column, ColumnLayout, GeneratedType, Index, IndexColumn, Schema,
@@ -2493,13 +2493,15 @@ pub(crate) fn init_limit(
     Ok(())
 }
 
-/// Emits `target_columns`, plus the stored columns needed by `target_columns`, into a
-/// DML row context. This takes into account stored columns, and any stored columns
-/// required by virtual columns in `target_columns`.
+/// Emits `target_columns` into a DML row context, with every column they are computed from:
+/// each target and each column the targets transitively read, stored or VIRTUAL, gets a register
+/// of its own, stored ones are read from `cursor_id` and only those VIRTUAL ones are computed.
+/// Columns outside that closure map to no register the context reads or writes.
 ///
-/// Non-rowid target columns are allocated in target order. Rowid-alias columns resolve
-/// to `rowid_reg`, so callers that need an unpacked contiguous key or record must
-/// materialize one from `DmlColumnContext::to_column_reg`.
+/// Targets are taken once each, in column order, so a key naming a column twice reads it twice
+/// from one register; the non-rowid targets get consecutive registers. Rowid-alias columns resolve
+/// to `rowid_reg`, so callers that need an unpacked contiguous key or record must materialize one
+/// from `DmlColumnContext::to_column_reg`.
 pub(crate) fn emit_columns_and_dependencies(
     program: &mut ProgramBuilder,
     table: &BTreeTable,
@@ -2508,79 +2510,62 @@ pub(crate) fn emit_columns_and_dependencies(
     target_columns: impl IntoIterator<Item = usize>,
     resolver: &Resolver,
 ) -> Result<DmlColumnContext> {
-    let targets: Vec<usize> = target_columns.into_iter().collect();
-    let target_mask: ColumnMask = targets.iter().copied().try_collect()?;
-    let non_rowid_targets: Vec<usize> = targets
-        .iter()
-        .copied()
-        .filter(|&idx| !table.columns()[idx].is_rowid_alias())
-        .collect();
-    let mut non_rowid_target_positions = vec![None; table.columns().len()];
-    for (pos, idx) in non_rowid_targets.iter().copied().enumerate() {
-        non_rowid_target_positions[idx] = Some(pos);
-    }
-    let dependencies = table.dependencies_of_columns(targets.iter().copied())?;
-
-    let target_base = if non_rowid_targets.is_empty() {
-        0
-    } else {
-        program.alloc_registers(non_rowid_targets.len())
-    };
-    let extra_base = {
-        let mut dependencies_not_in_targets: ColumnMask = dependencies.try_clone()?;
-        dependencies_not_in_targets -= &target_mask;
-
-        let extra_count = table
-            .columns()
+    let targets: ColumnMask = target_columns.into_iter().try_collect()?;
+    let needed = table.columns_needed_for(targets.iter())?;
+    let columns = table.columns();
+    let held = |in_mask: &ColumnMask, beside: Option<&ColumnMask>| {
+        columns
             .iter()
             .enumerate()
-            .filter(|(idx, col)| dependencies_not_in_targets.get(*idx) && !col.is_rowid_alias())
-            .count();
-
-        if extra_count > 0 {
-            program.alloc_registers(extra_count)
-        } else {
-            0
-        }
+            .filter(|(idx, col)| {
+                in_mask.get(*idx)
+                    && beside.is_none_or(|other| !other.get(*idx))
+                    && !col.is_rowid_alias()
+            })
+            .count()
+    };
+    let alloc = |program: &mut ProgramBuilder, count: usize| match count {
+        0 => 0,
+        count => program.alloc_registers(count),
+    };
+    let target_count = held(&targets, None);
+    let extra_count = held(&needed, Some(&targets));
+    let mut next_target = alloc(program, target_count);
+    let mut next_extra = alloc(program, extra_count);
+    let take = |next: &mut usize| -> Result<usize> {
+        let reg = *next;
+        *next = reg.checked_add(1).ok_or_else(|| {
+            LimboError::InternalError("row context register overflow".to_string())
+        })?;
+        Ok(reg)
     };
 
-    let mut extra_idx = 0;
-    let pairs = table.columns().iter().enumerate().map(|(idx, col)| {
-        let reg = if let Some(pos) = non_rowid_target_positions[idx] {
-            let reg = target_base + pos;
-            if !col.is_virtual_generated() {
-                program.emit_column_or_rowid(cursor_id, idx, reg);
-            }
-            reg
-        } else if col.is_rowid_alias() {
+    let mut pairs = Vec::new();
+    for (idx, col) in columns.iter().enumerate() {
+        let reg = if col.is_rowid_alias() {
             rowid_reg
-        } else if dependencies.get(idx) {
-            let reg = extra_base + extra_idx;
-            program.emit_column_or_rowid(cursor_id, idx, reg);
-            extra_idx += 1;
-            reg
+        } else if targets.get(idx) {
+            take(&mut next_target)?
+        } else if needed.get(idx) {
+            take(&mut next_extra)?
         } else {
             0
         };
-        (col, reg)
-    });
-    let dml_ctx = DmlColumnContext::from_column_reg_mapping(pairs);
-    if targets
-        .iter()
-        .all(|&idx| !table.columns()[idx].is_rowid_alias())
-    {
-        debug_assert!(targets
-            .windows(2)
-            .all(|w| { dml_ctx.to_column_reg(w[1]) == dml_ctx.to_column_reg(w[0]) + 1 }));
+        if needed.get(idx) && !col.is_rowid_alias() && !col.is_virtual_generated() {
+            program.emit_column_or_rowid(cursor_id, idx, reg);
+        }
+        pairs.try_push((col, reg))?;
     }
+    let dml_ctx = DmlColumnContext::from_column_reg_mapping(pairs.into_iter());
 
-    let table_arc = Arc::new(table.clone());
+    let mut order = table.columns_topo_sort()?;
+    order.retain(&needed);
     gencol::compute_virtual_columns(
         program,
-        &table.columns_topo_sort()?,
+        &order,
         &dml_ctx,
         resolver,
-        &table_arc,
+        &Arc::new(table.clone()),
     )?;
 
     Ok(dml_ctx)

@@ -103,6 +103,138 @@ fn an_ipv6_stream_reads_and_writes_vectored_into_the_callers_buffers() {
     .unwrap();
 }
 
+/// Hang guard: the most bytes the full-buffer half of the next test writes before it fails rather than
+/// writes on; loopback's send and receive buffers hold a few MiB.
+const FILL_GUARD_BYTES: usize = 1 << 30;
+
+/// Do (T-T1-RT-WRITEV-1): over IPv4 loopback, a client writes two slices with `try_write_vectored` on a
+/// fresh connection, then writes one 64 KiB slice after another, never awaiting, while the server reads
+/// only the first eight bytes. Expect: the first call took both slices whole (`Some(8)`) and the server
+/// read them in order; the later calls take bytes until the kernel's buffers are full, and then the call
+/// returns `None` at once instead of waiting.
+#[test]
+fn try_write_vectored_takes_every_slice_at_once_and_returns_none_when_the_buffer_is_full() {
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async {
+        let listener =
+            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), BACKLOG).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let server = listener.accept().await.unwrap();
+        let sent = client
+            .try_write_vectored(&[IoSlice::new(b"abc"), IoSlice::new(b"defgh")])
+            .unwrap();
+        assert_eq!(sent, Some(8), "one call took both slices, without waiting");
+        let mut request = [0u8; 8];
+        let mut got = 0;
+        while got < request.len() {
+            let n = server.read(&mut request[got..]).await.unwrap();
+            assert_ne!(n, 0, "the request ended early");
+            got += n;
+        }
+        assert_eq!(&request, b"abcdefgh", "the server read them in order");
+        let chunk = vec![7u8; 64 * 1024];
+        let mut written = 0;
+        loop {
+            assert!(written < FILL_GUARD_BYTES, "the buffers never filled");
+            match client.try_write_vectored(&[IoSlice::new(&chunk)]).unwrap() {
+                Some(n) => {
+                    assert_ne!(n, 0, "a call that takes nothing reports None");
+                    written += n;
+                }
+                None => break,
+            }
+        }
+        assert!(written > 0, "bytes were taken before the buffers filled");
+        drop(server);
+    })
+    .unwrap();
+}
+
+/// Do (T-T1-RT-WRITEV-2): over IPv4 loopback, write no slices with `try_write_vectored`, then with
+/// `write_vectored`, then one byte with `write_all`. Expect: both empty writes succeed taking nothing
+/// (`Some(0)`, `0`), where macOS's `writev` refuses a call with no buffers (`EINVAL`, writev(2)), and the
+/// server reads the byte that follows.
+#[test]
+fn a_vectored_write_of_no_slices_takes_nothing_and_succeeds() {
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async {
+        let listener =
+            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), BACKLOG).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let server = listener.accept().await.unwrap();
+        assert_eq!(
+            client.try_write_vectored(&[]).unwrap(),
+            Some(0),
+            "no slices: nothing taken, no refusal"
+        );
+        assert_eq!(
+            client.write_vectored(&[]).await.unwrap(),
+            0,
+            "the awaiting write of no slices returns at once"
+        );
+        client.write_all(b"x").await.unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(server.read(&mut byte).await.unwrap(), 1);
+        assert_eq!(&byte, b"x", "the stream carries what follows");
+    })
+    .unwrap();
+}
+
+/// Shape: one slice more than one `sendmsg` or `writev` takes on Linux and macOS (`UIO_MAXIOV` in Linux's
+/// uio.h, `IOV_MAX` in macOS's limits.h: 1024).
+const PAST_SLICE_LIMIT: usize = 1025;
+
+/// Do (T-T1-RT-WRITEV-3): over IPv4 loopback, a client writes 1025 two-byte slices, each holding its own
+/// index, with `try_write_vectored`, then advances past what each call took and writes the rest with
+/// `write_vectored`; the server reads every byte. Expect: the first call takes bytes (`Some(n)`, `n > 0`)
+/// where the OS refuses that many slices in one call (Linux `EMSGSIZE`, macOS `EINVAL`), and the server
+/// reads every slice's bytes once, in order.
+#[test]
+fn a_vectored_write_past_the_slice_limit_takes_a_prefix_and_the_rest_follows_in_order() {
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async {
+        let listener =
+            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), BACKLOG).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let server = listener.accept().await.unwrap();
+        let chunks: Vec<[u8; 2]> = (0..PAST_SLICE_LIMIT)
+            .map(|i| u16::try_from(i).unwrap().to_le_bytes())
+            .collect();
+        let expected = chunks.concat();
+        let mut slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
+        let mut rest = &mut slices[..];
+        let taken = client
+            .try_write_vectored(rest)
+            .unwrap()
+            .expect("a fresh connection's buffer takes bytes");
+        assert!(taken > 0, "the first call took bytes");
+        IoSlice::advance_slices(&mut rest, taken);
+        let mut written = taken;
+        while !rest.is_empty() {
+            let n = client.write_vectored(rest).await.unwrap();
+            assert_ne!(n, 0, "a write of the rest took nothing");
+            IoSlice::advance_slices(&mut rest, n);
+            written += n;
+        }
+        assert_eq!(written, expected.len(), "every byte was taken once");
+        let mut got = vec![0u8; expected.len()];
+        let mut read = 0;
+        while read < got.len() {
+            let n = server.read(&mut got[read..]).await.unwrap();
+            assert_ne!(n, 0, "the stream ended early");
+            read += n;
+        }
+        assert_eq!(got, expected, "every slice's bytes once, in order");
+    })
+    .unwrap();
+}
+
 /// Do: set the options on a connected stream and read them back from the OS. Expect: `TCP_NODELAY`
 /// always; `TCP_NOTSENT_LOWAT` on Linux and macOS (macOS's value is declared in the crate, so a wrong one
 /// fails here); the retransmission deadline on all three (macOS keeps whole seconds).

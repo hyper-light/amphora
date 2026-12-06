@@ -7,9 +7,13 @@
 //! and that process's token's user SID), and [`current_user`] names this process's user to compare it with.
 //! Access is first kept by the directory the socket lives in, one only its owner may enter, so a peer of
 //! another user cannot connect at all; the identity is the second wall.
+//!
+//! **Serving on every shard** is [`serve`]: one acceptor, on the first shard, hands each connection to the
+//! shard with the fewest open, every connection under a process-wide [`ConnectionBudget`] (as
+//! [`crate::tcp::serve`] does on macOS and Windows).
 
 use std::io::{IoSlice, IoSliceMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use crate::localsys::{PeerIdentity, UserId};
 
@@ -17,12 +21,38 @@ use crate::error::RtError;
 use crate::localsys;
 use crate::netsys::Io;
 use crate::readiness::{socket_readable as readable, socket_writable as writable};
-use crate::tcp::{Shutdown, TcpStream};
+use crate::runtime::Runtime;
+use crate::sync::cell::CellRef;
+use crate::tcp::{
+    Acceptor, Admit, ConnectionBudget, ConnectionSlot, Handed, Intake, OwnedStream, Serving, Shutdown,
+    TcpStream,
+};
 use crate::tcpsys::{self, Stream};
 
 /// The user this process runs as, to compare a peer's with.
 pub fn current_user() -> Result<UserId, RtError> {
     localsys::current_user()
+}
+
+/// Serves `path` on every shard of `rt` (module doc): each connection takes a slot of `budget`, past which
+/// it is closed at once, and is handed to `handler` on the shard that serves it; `backlog` is the
+/// listener's accept queue. Refused when the path exists. Returns once the listener is bound; the accept
+/// loop runs until the runtime shuts down.
+pub fn serve<H, F>(
+    rt: &Runtime,
+    path: &Path,
+    backlog: u32,
+    budget: ConnectionBudget,
+    handler: H,
+) -> Result<Serving<PathBuf>, RtError>
+where
+    H: Fn(LocalStream) -> F + Clone + Send + 'static,
+    F: Future<Output = ()> + 'static,
+{
+    let (serving, holders) = Serving::claimed(rt, path.to_path_buf())?;
+    let listener = LocalListener::bind(path, backlog)?.with_budget(budget);
+    serving.hand_off(&holders, listener, &handler)?;
+    Ok(serving)
 }
 
 /// A listening local socket.
@@ -31,6 +61,7 @@ pub struct LocalListener {
     stream: Stream,
     /// An accept takes at most this many connections before it yields.
     backlog: u32,
+    intake: Intake,
 }
 
 impl LocalListener {
@@ -40,7 +71,21 @@ impl LocalListener {
         Ok(LocalListener {
             stream: tcpsys::adopt(owned)?,
             backlog: backlog.max(1),
+            intake: Intake::default(),
         })
+    }
+
+    /// Accepts within `budget`: a connection past it is closed at once and counted
+    /// ([`LocalListener::refused`]).
+    #[must_use]
+    pub fn with_budget(mut self, budget: ConnectionBudget) -> Self {
+        self.intake = Intake::budgeted(budget);
+        self
+    }
+
+    /// Connections closed at once because the budget was full.
+    pub fn refused(&self) -> u64 {
+        self.intake.refused()
     }
 
     /// Accepts the next connection, awaiting readability when none is pending; at most the backlog's worth
@@ -48,15 +93,18 @@ impl LocalListener {
     pub async fn accept(&self) -> Result<LocalStream, RtError> {
         loop {
             for _ in 0..self.backlog {
-                match tcpsys::accept(&self.stream)? {
-                    Io::Ready(accepted) => {
-                        // A peer gone already is dropped; the listener goes on (finding 5).
-                        if let Ok(inner) = TcpStream::local(accepted) {
-                            return Ok(LocalStream { inner });
-                        }
-                    }
+                let accepted = match tcpsys::accept(&self.stream)? {
+                    Io::Ready(accepted) => accepted,
                     Io::WouldBlock => break,
-                    Io::Interrupted | Io::Astray => {}
+                    Io::Interrupted | Io::Astray => continue,
+                };
+                // Refused: closed by the drop, the refusal a client sees as an end of stream.
+                let Admit::Slot(slot) = self.intake.admit() else {
+                    continue;
+                };
+                // A peer gone already is dropped; the listener goes on (finding 5).
+                if let Ok(inner) = TcpStream::local(accepted, slot) {
+                    return Ok(LocalStream { inner });
                 }
             }
             readable(self.stream.raw_id()).await?;
@@ -85,7 +133,7 @@ impl LocalStream {
             }
         }
         Ok(LocalStream {
-            inner: TcpStream::local(stream)?,
+            inner: TcpStream::local(stream, None)?,
         })
     }
 
@@ -109,6 +157,12 @@ impl LocalStream {
         self.inner.write(buf).await
     }
 
+    /// Writes from `bufs` in order, in one call of at most the slices one call takes, without waiting: the
+    /// bytes the kernel took, `Some(0)` for no slices, or `None` when the send buffer is full.
+    pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
+        self.inner.try_write_vectored(bufs)
+    }
+
     /// Writes from `bufs` in order, in one call.
     pub async fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize, RtError> {
         self.inner.write_vectored(bufs).await
@@ -122,5 +176,29 @@ impl LocalStream {
     /// Shuts one half, or both.
     pub fn shutdown(&self, how: Shutdown) -> Result<(), RtError> {
         self.inner.shutdown(how)
+    }
+}
+
+impl Acceptor for LocalListener {
+    type Stream = LocalStream;
+
+    fn accept(&self) -> impl Future<Output = Result<LocalStream, RtError>> + Send {
+        LocalListener::accept(self)
+    }
+}
+
+impl Handed for LocalStream {
+    fn count_in(&mut self, local: CellRef) {
+        self.inner.count_in(local);
+    }
+
+    fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>) {
+        self.inner.into_parts()
+    }
+
+    fn from_parts(owned: OwnedStream, slot: Option<ConnectionSlot>) -> Result<Self, RtError> {
+        Ok(LocalStream {
+            inner: TcpStream::local_from_parts(owned, slot)?,
+        })
     }
 }
