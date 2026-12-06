@@ -62,6 +62,8 @@ pub mod search;
 #[cfg(feature = "server")]
 pub mod serve;
 pub mod sql;
+#[cfg(feature = "server")]
+pub mod sqlite_wire;
 pub mod store;
 pub mod transport;
 pub mod xgroup;

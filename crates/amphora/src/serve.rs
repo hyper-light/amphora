@@ -96,13 +96,17 @@ pub(crate) const CONTROL: u8 = b'H';
 /// The newest version of a `Q` connection's frames this side speaks. A variant appended to
 /// [`SqlRequest`] or [`SqlAnswer`] raises it and is sent only at a version agreed that takes it
 /// (docs/design/client-protocol.md, decision 2). A format value. 3: Refusal gained
-/// Serialization ([`SQL_VERSION_SERIALIZATION`]).
-pub const SQL_VERSION: u32 = 3;
+/// Serialization ([`SQL_VERSION_SERIALIZATION`]). 4: prepared statements run by id
+/// ([`SQL_VERSION_PREPARED`]).
+pub const SQL_VERSION: u32 = 4;
 /// The oldest version of a `Q` connection's frames this side speaks. A format value.
 pub(crate) const SQL_VERSION_MIN: u32 = 1;
 /// The first `Q` version whose clients take [`Refusal::Serialization`]; an older one is sent the
 /// `Invalid` it was (local-owner-transport.md, "Version 10").
 pub(crate) const SQL_VERSION_SERIALIZATION: u32 = 3;
+/// The first `Q` version whose clients prepare a statement once and run it by its id
+/// ([`SqlRequest::Prepare`] through [`SqlRequest::ClosePrepared`]); an older one is refused them.
+pub(crate) const SQL_VERSION_PREPARED: u32 = 4;
 /// The challenge's length: SHA-256's output length (FIPS 180-4), HMAC-SHA256's block of proof.
 pub(crate) const NONCE: usize = 32;
 /// HMAC-SHA256's tag length (RFC 2104 with SHA-256: 32 bytes).
@@ -820,6 +824,7 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
                 timed: AtomicBool::new(false),
             });
             let mut agreed = None;
+            let mut prepared = PreparedSql::default();
             let replica = shared.db.replica().ok_or_else(|| anyhow!("no replica"))?;
             loop {
                 let frame = read_frame(
@@ -835,9 +840,13 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
                         match postcard::from_bytes::<SqlRequest>(&bytes) {
                             Ok(request) => {
                                 match request_charge(&request, until, replica.ending()) {
-                                    Ok(_decoded) => {
-                                        shared.sql(request, until, &mut agreed, &answering)?
-                                    }
+                                    Ok(_decoded) => shared.sql(
+                                        request,
+                                        until,
+                                        &mut agreed,
+                                        &mut prepared,
+                                        &answering,
+                                    )?,
                                     Err(refusal) => Frames::one(refused_frame(refusal)?),
                                 }
                             }
@@ -865,8 +874,10 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
 
 /// What a `Q` connection asks (docs/design/client-protocol.md, decision 2). Postcard encodes a
 /// variant by its index: variants are only appended, each with the version that brought it.
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum SqlRequest {
+/// A connection may send requests before their answers come (pipelining): each is answered in
+/// the order asked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SqlRequest {
     /// The versions the client speaks, oldest and newest: answered [`SqlAnswer::Agreed`], the
     /// newest both speak, before any other request.
     Hello { oldest: u32, newest: u32 },
@@ -874,6 +885,80 @@ pub(crate) enum SqlRequest {
     Write(#[serde(deserialize_with = "crate::transport::bounded::statements")] Vec<Statement>),
     /// One statement run on this member's own state, asking no leader, as `count` reads.
     Read(#[serde(deserialize_with = "crate::transport::bounded::statement")] Statement),
+    /// Version 4: `sql` validated and compiled once for this connection, answered
+    /// [`SqlAnswer::Prepared`] with the id later requests run it by, until it is closed or the
+    /// connection ends. Its memory is charged to the connection's sessions while it is held.
+    Prepare {
+        #[serde(deserialize_with = "crate::transport::bounded::sql")]
+        sql: String,
+    },
+    /// Version 4: prepared statement `id` run with `params` as [`SqlRequest::Read`] runs one.
+    ExecRead {
+        id: u32,
+        #[serde(deserialize_with = "bounded_params")]
+        params: Vec<Value>,
+    },
+    /// Version 4: prepared statement `id` run with `params` as a one-statement
+    /// [`SqlRequest::Write`].
+    ExecWrite {
+        id: u32,
+        #[serde(deserialize_with = "bounded_params")]
+        params: Vec<Value>,
+    },
+    /// Version 4: prepared statements run in order with their parameters as one transaction, as
+    /// [`SqlRequest::Write`] runs its statements: all of them, or none.
+    ExecWriteTx {
+        #[serde(deserialize_with = "bounded_ops")]
+        ops: Vec<(u32, Vec<Value>)>,
+    },
+    /// Version 4: prepared statement `id` dropped, its memory given back: answered
+    /// [`SqlAnswer::Closed`].
+    ClosePrepared { id: u32 },
+}
+
+impl SqlRequest {
+    /// The tables its answer holds when it is not refused.
+    pub fn tables(&self) -> usize {
+        match self {
+            Self::Hello { .. } | Self::Prepare { .. } | Self::ClosePrepared { .. } => 0,
+            Self::Write(statements) => statements.len(),
+            Self::Read(_) | Self::ExecRead { .. } | Self::ExecWrite { .. } => 1,
+            Self::ExecWriteTx { ops } => ops.len(),
+        }
+    }
+
+    /// The oldest version that has it.
+    pub(crate) fn version(&self) -> u32 {
+        match self {
+            Self::Hello { .. } | Self::Write(_) | Self::Read(_) => SQL_VERSION_MIN,
+            Self::Prepare { .. }
+            | Self::ExecRead { .. }
+            | Self::ExecWrite { .. }
+            | Self::ExecWriteTx { .. }
+            | Self::ClosePrepared { .. } => SQL_VERSION_PREPARED,
+        }
+    }
+}
+
+/// A prepared statement's parameters: a statement's, as `transport::bounded` counts them.
+fn bounded_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
+    crate::transport::bounded::vector::<D, Value, { amphora_api::TX_MAX }>(d)
+}
+
+/// A prepared transaction's statements, `TX_MAX` at most, each one's parameters bounded as
+/// [`bounded_params`] bounds them.
+fn bounded_ops<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(u32, Vec<Value>)>, D::Error> {
+    #[derive(Deserialize)]
+    struct Op(
+        u32,
+        #[serde(deserialize_with = "bounded_params")] Vec<Value>,
+    );
+    Ok(
+        crate::transport::bounded::vector::<D, Op, { amphora_api::TX_MAX }>(d)?
+            .into_iter()
+            .map(|Op(id, params)| (id, params))
+            .collect(),
+    )
 }
 
 /// The tables of one answer at most: a request's statements, `TX_MAX` at most.
@@ -888,13 +973,14 @@ fn bounded_columns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>
 
 /// A `Q` connection's answer to one request ([`SqlRequest`]); variants only appended.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum SqlAnswer {
+pub enum SqlAnswer {
     Agreed(u32),
     /// Each statement's table, in the order asked: the answer's last frame.
     Tables(#[serde(deserialize_with = "bounded_tables")] Vec<Table>),
     /// The request refused, and why: a write's statements all rolled back, unless the refusal is
     /// `Timeout` or `UnknownOutcome`, whose write may have committed. The answer's last frame, its
-    /// rows sent before it dropped. The connection goes on.
+    /// rows sent before it dropped. A request's own refusal leaves the connection open; a frame,
+    /// admission or commit durability refused ends it once the refusal is sent.
     Refused(Refusal),
     /// Version 2: rows of the request's statement `statement` (counted from 0), ahead of those its
     /// table holds in the last frame. An answer past one frame comes in frames of at most the
@@ -904,6 +990,137 @@ pub(crate) enum SqlAnswer {
         #[serde(deserialize_with = "crate::transport::bounded::rows")]
         rows: Vec<Vec<Value>>,
     },
+    /// Version 4: [`SqlRequest::Prepare`]'s statement, its id and its columns' names as prepared
+    /// (each run's table names them as they are then). The store's engine names a `SELECT`'s
+    /// here; a write's (`RETURNING`'s) come with each run's table.
+    Prepared {
+        id: u32,
+        #[serde(deserialize_with = "bounded_columns")]
+        columns: Vec<String>,
+    },
+    /// Version 4: [`SqlRequest::ClosePrepared`]'s statement dropped.
+    Closed,
+}
+
+/// A `Q` connection's prepared statements (version 4) where each request compiles its SQL (the
+/// store's engine): each id's SQL, validated once, its bytes charged to `Use::Sessions` until it
+/// is closed or the connection ends. Ids are slots, reused once closed.
+#[derive(Default)]
+pub(crate) struct PreparedSql {
+    slots: Vec<Option<(String, memory::Charge)>>,
+}
+
+impl PreparedSql {
+    /// Holds `sql` (validated by the caller) and answers its id; past the budget's room, its
+    /// refusal.
+    pub(crate) fn hold(
+        &mut self,
+        budget: &Arc<memory::Budget>,
+        sql: String,
+    ) -> Result<u32, Refusal> {
+        let bytes = sql
+            .len()
+            .saturating_add(std::mem::size_of::<Option<(String, memory::Charge)>>());
+        let charge = budget.try_take(
+            Use::Sessions,
+            u64::try_from(bytes).map_err(|_| amphora_api::invalid("SQL", "size past u64"))?,
+        )?;
+        let free = self.slots.iter().position(Option::is_none);
+        let at = match free {
+            Some(at) => at,
+            None => {
+                self.slots.push(None);
+                self.slots.len().saturating_sub(1)
+            }
+        };
+        let id = u32::try_from(at)
+            .map_err(|_| amphora_api::invalid("prepared statements", "more than u32 ids"))?;
+        if let Some(slot) = self.slots.get_mut(at) {
+            *slot = Some((sql, charge));
+        }
+        Ok(id)
+    }
+
+    /// The SQL prepared as `id`.
+    pub(crate) fn sql(&self, id: u32) -> Result<&str, Refusal> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|at| self.slots.get(at))
+            .and_then(Option::as_ref)
+            .map(|(sql, _)| sql.as_str())
+            .ok_or_else(|| unprepared(id))
+    }
+
+    /// Drops `id`, its memory given back.
+    pub(crate) fn close(&mut self, id: u32) -> Result<(), Refusal> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|at| self.slots.get_mut(at))
+            .and_then(Option::take)
+            .map(drop)
+            .ok_or_else(|| unprepared(id))
+    }
+
+    /// `request` with its prepared ids replaced by their SQL: the request the store's engine runs.
+    /// Its SQL is bounded as a request sent whole is (`REQUEST_MAX`), counted before any is
+    /// copied: ids are a few bytes each, so a request of them must not copy more SQL than the
+    /// client could have sent.
+    pub(crate) fn resolve(&self, request: SqlRequest) -> Result<SqlRequest, Refusal> {
+        let statement = |id: u32, params: Vec<Value>| -> Result<Statement, Refusal> {
+            Ok(Statement {
+                sql: self.sql(id)?.to_owned(),
+                params,
+            })
+        };
+        Ok(match request {
+            SqlRequest::ExecRead { id, params } => SqlRequest::Read(statement(id, params)?),
+            SqlRequest::ExecWrite { id, params } => SqlRequest::Write(vec![statement(id, params)?]),
+            SqlRequest::ExecWriteTx { ops } => {
+                let mut bytes = 0usize;
+                for (id, _) in &ops {
+                    bytes = bytes.saturating_add(self.sql(*id)?.len());
+                    amphora_api::bound(
+                        "a SQL request's prepared statements",
+                        bytes,
+                        amphora_api::REQUEST_MAX,
+                    )?;
+                }
+                SqlRequest::Write(
+                    ops.into_iter()
+                        .map(|(id, params)| statement(id, params))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            other => other,
+        })
+    }
+}
+
+/// A request of a version newer than its connection agreed.
+pub(crate) fn unagreed(request: &SqlRequest) -> Refusal {
+    amphora_api::invalid(
+        "SQL request",
+        &format!(
+            "asked of version {}, newer than the connection agreed",
+            request.version()
+        ),
+    )
+}
+
+/// The refusal the wire sends for a SQL layer error.
+pub(crate) fn sql_refusal(error: crate::sql::Error) -> Refusal {
+    match error {
+        crate::sql::Error::Refusal(refusal) => refusal,
+        other => amphora_api::invalid("SQL", &other.to_string()),
+    }
+}
+
+/// A request named an id no statement of its connection is prepared as.
+pub(crate) fn unprepared(id: u32) -> Refusal {
+    amphora_api::invalid(
+        "prepared statement",
+        &format!("no statement is prepared as {id}"),
+    )
 }
 
 /// One statement's answer: its columns' names, its rows of SQLite's typed values, and what SQLite
@@ -1010,30 +1227,63 @@ fn read_frame(
 }
 
 /// A decoded request's memory, charged while it runs, waiting for room until its deadline `until`
-/// or its `owner`'s end as its frame did: its frame was charged by its length, but a value decodes to
-/// [`Value`]'s size from as little as one byte (bounded in count by `transport::bounded`'s decoders,
-/// as `C` connections' requests are).
+/// or its `owner`'s end as its frame did ([`request_bytes`]).
 fn request_charge(
     request: &SqlRequest,
     until: Instant,
     owner: &memory::Ending,
 ) -> Result<memory::Charge, Refusal> {
+    memory::process().take_until(Use::Queues, request_bytes(request)?, until, owner, || {})
+}
+
+/// The memory `request` holds once decoded: its frame was charged by its length, but a value
+/// decodes to [`Value`]'s size from as little as one byte (bounded in count by
+/// `transport::bounded`'s decoders, as `C` connections' requests are).
+pub(crate) fn request_bytes(request: &SqlRequest) -> Result<u64, Refusal> {
     let statement = |s: &Statement| {
         s.params.iter().map(value_bytes).fold(
             std::mem::size_of::<Statement>().saturating_add(s.sql.len()),
             usize::saturating_add,
         )
     };
+    let params = |params: &[Value]| {
+        params
+            .iter()
+            .map(value_bytes)
+            .fold(std::mem::size_of::<Vec<Value>>(), usize::saturating_add)
+    };
     let bytes = match request {
-        SqlRequest::Hello { .. } => 0,
+        SqlRequest::Hello { .. } | SqlRequest::ClosePrepared { .. } => 0,
         SqlRequest::Write(statements) => statements
             .iter()
             .map(statement)
             .fold(0, usize::saturating_add),
         SqlRequest::Read(s) => statement(s),
+        SqlRequest::Prepare { sql } => sql.len(),
+        SqlRequest::ExecRead { params: p, .. } | SqlRequest::ExecWrite { params: p, .. } => {
+            params(p)
+        }
+        SqlRequest::ExecWriteTx { ops } => ops
+            .iter()
+            .map(|(_, p)| params(p))
+            .fold(0, usize::saturating_add),
     };
-    let bytes = u64::try_from(bytes).map_err(|_| amphora_api::invalid("SQL bytes", "past u64"))?;
-    memory::process().take_until(Use::Queues, bytes, until, owner, || {})
+    u64::try_from(bytes).map_err(|_| amphora_api::invalid("SQL bytes", "past u64"))
+}
+
+/// `columns`, a prepared statement's names, within what a client decodes of one answer: refused
+/// [`Refusal::TooLarge`] past [`amphora_api::RESULT_MAX`] bytes, each name's `String` and its
+/// bytes, as `transport::bounded::rows` counts a row's values.
+pub(crate) fn columns_fit(columns: &[String]) -> Result<(), Refusal> {
+    let bytes = columns
+        .iter()
+        .map(|name| name.len().saturating_add(std::mem::size_of::<String>()))
+        .fold(0, usize::saturating_add);
+    amphora_api::bound(
+        "a prepared statement's column names",
+        bytes,
+        amphora_api::RESULT_MAX,
+    )
 }
 
 fn write_frame(w: &mut impl Write, bytes: &[u8]) -> anyhow::Result<()> {
@@ -1414,9 +1664,47 @@ impl Shared {
         request: SqlRequest,
         until: Instant,
         agreed: &mut Option<u32>,
+        prepared: &mut PreparedSql,
         answering: &Arc<Answering>,
     ) -> anyhow::Result<Frames> {
         let streams = agreed.is_some_and(|version| version >= 2);
+        let request = match request {
+            SqlRequest::Hello { .. } if agreed.is_some() => {
+                return Ok(Frames::one(refused_frame(amphora_api::invalid(
+                    "SQL request",
+                    "Hello asked twice: versions agreed",
+                ))?));
+            }
+            SqlRequest::Hello { .. } => request,
+            _ if agreed.is_none() => request,
+            request if agreed.is_some_and(|v| v < request.version()) => {
+                return Ok(Frames::one(refused_frame(unagreed(&request))?));
+            }
+            SqlRequest::Prepare { sql } => {
+                let answer = match self.prepare(sql, until, prepared) {
+                    Ok(answer) => answer,
+                    Err(refusal) => SqlAnswer::Refused(refusal),
+                };
+                return Ok(Frames::one(Encoded {
+                    bytes: postcard::to_allocvec(&answer)?,
+                    _held: None,
+                }));
+            }
+            SqlRequest::ClosePrepared { id } => {
+                let answer = match prepared.close(id) {
+                    Ok(()) => SqlAnswer::Closed,
+                    Err(refusal) => SqlAnswer::Refused(refusal),
+                };
+                return Ok(Frames::one(Encoded {
+                    bytes: postcard::to_allocvec(&answer)?,
+                    _held: None,
+                }));
+            }
+            request => match prepared.resolve(request) {
+                Ok(resolved) => resolved,
+                Err(refusal) => return Ok(Frames::one(refused_frame(refusal)?)),
+            },
+        };
         let result = match request {
             SqlRequest::Hello { oldest, newest } => {
                 let both = newest.min(SQL_VERSION);
@@ -1461,6 +1749,14 @@ impl Shared {
                 self.db
                     .query_local(until, move |c| answered(c, vec![statement], spill))
             }
+            SqlRequest::Prepare { .. }
+            | SqlRequest::ExecRead { .. }
+            | SqlRequest::ExecWrite { .. }
+            | SqlRequest::ExecWriteTx { .. }
+            | SqlRequest::ClosePrepared { .. } => Err(amphora_api::invalid(
+                "SQL request",
+                "a prepared request reached the store unresolved",
+            )),
         };
         match result {
             Ok(frames) => Ok(frames),
@@ -1469,6 +1765,29 @@ impl Shared {
             }
             Err(refusal) => Ok(Frames::one(refused_frame(refusal.without_serialization())?)),
         }
+    }
+
+    /// `sql` validated and its columns read on this member's own state, then held as the
+    /// connection's next prepared id.
+    fn prepare(
+        &self,
+        sql: String,
+        until: Instant,
+        prepared: &mut PreparedSql,
+    ) -> Result<SqlAnswer, Refusal> {
+        crate::sql::validate(&sql, false).map_err(sql_refusal)?;
+        let columns = if crate::sql::selects(&sql).map_err(sql_refusal)? {
+            let probe = sql.clone();
+            self.db.query_local(until, move |c| {
+                c.column_names(&probe)
+                    .map_err(|e| anyhow::Error::from(sql_refusal(e)))
+            })?
+        } else {
+            Vec::new()
+        };
+        columns_fit(&columns)?;
+        let id = prepared.hold(&memory::process(), sql)?;
+        Ok(SqlAnswer::Prepared { id, columns })
     }
 
     fn answer(&self, line: &str) -> String {
@@ -1907,6 +2226,9 @@ impl Client {
 /// over one connection kept for every request.
 pub struct SqlClient {
     r: BufReader<Link>,
+    /// The socket under the link: what a pipeline's first write leaves goes out on it from a
+    /// second thread while this one reads the answers.
+    socket: TcpStream,
     /// An exchange failed partway (a timeout, a cut link, an answer this process couldn't hold):
     /// its answer may still come, so no later request may read it as its own.
     broken: bool,
@@ -1917,64 +2239,279 @@ pub struct SqlClient {
 impl SqlClient {
     /// A SQL client of the member at `addr`, its link proving `keys`, the versions agreed.
     pub fn connect(addr: &str, keys: &Keys, deadline: Duration) -> anyhow::Result<Self> {
-        let (r, _socket) = open(addr, keys, deadline, SQL)?;
+        let (r, socket) = open(addr, keys, deadline, SQL)?;
         let mut client = Self {
             r,
+            socket,
             broken: false,
             deadline,
         };
-        match client.ask(&SqlRequest::Hello {
-            oldest: SQL_VERSION_MIN,
-            newest: SQL_VERSION,
-        })? {
-            SqlAnswer::Agreed(_) => Ok(client),
-            SqlAnswer::Refused(refusal) => Err(refusal.into()),
-            SqlAnswer::Tables(_) | SqlAnswer::Rows { .. } => {
-                bail!("the member answered its greeting with tables")
-            }
-        }
+        client.ask(&hello())?.into_agreed()?;
+        Ok(client)
     }
 
     /// `statements` run in order as one transaction on the member's group's writer: each one's
     /// table; or the member's refusal (a [`Refusal`] inside the error), every statement rolled back.
     pub fn write(&mut self, statements: Vec<Statement>) -> anyhow::Result<Vec<Table>> {
-        self.tables(&SqlRequest::Write(statements))
+        self.ask(&SqlRequest::Write(statements))?.into_tables()
     }
 
     /// `statement` run on the member's own state, asking no leader: its table.
     pub fn read(&mut self, statement: Statement) -> anyhow::Result<Table> {
-        self.tables(&SqlRequest::Read(statement))?
-            .pop()
-            .ok_or_else(|| anyhow!("a read answered with no table"))
+        self.ask(&SqlRequest::Read(statement))?.into_table()
     }
+}
 
-    fn tables(&mut self, request: &SqlRequest) -> anyhow::Result<Vec<Table>> {
-        match self.ask(request)? {
-            SqlAnswer::Tables(tables) => Ok(tables),
-            SqlAnswer::Refused(refusal) => Err(refusal.into()),
-            SqlAnswer::Agreed(_) | SqlAnswer::Rows { .. } => {
-                bail!("the member answered a request with a greeting")
-            }
-        }
-    }
-
-    fn ask(&mut self, request: &SqlRequest) -> anyhow::Result<SqlAnswer> {
+impl SqlPipe for SqlClient {
+    /// The member answers while requests still come, and may answer one before reading it whole
+    /// (a frame it refuses from its length alone), then end the connection. Over a plain link,
+    /// what the socket's send buffer takes at once goes from this thread and the rest from a
+    /// second while this one reads the answers, so neither side waits on the other and answers
+    /// sent before the member ended the connection are read, not lost with the failed write. A
+    /// TLS link's session reads and writes through one state, so its pipeline goes out whole first.
+    fn pipeline(&mut self, requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
         ensure!(
             !self.broken,
             "an earlier request on this connection failed partway: open another"
         );
-        let bytes = postcard::to_allocvec(request)?;
-        amphora_api::bound("a SQL request", bytes.len(), amphora_api::REQUEST_MAX)?;
-        let statements = match request {
-            SqlRequest::Hello { .. } => 0,
-            SqlRequest::Write(statements) => statements.len(),
-            SqlRequest::Read(_) => 1,
-        };
+        let bytes = pipelined(requests)?;
         self.broken = true;
-        write_frame(self.r.get_mut(), &bytes)?;
-        let answer = answer(&mut self.r, statements, self.deadline)?;
-        self.broken = false;
-        Ok(answer)
+        let (answers, whole) = match self.r.get_ref() {
+            Link::Plain(_) => self.duplex(&bytes, requests)?,
+            Link::Accepted(_) | Link::Dialed(_) => {
+                let link = self.r.get_mut();
+                link.write_all(&bytes)?;
+                link.flush()?;
+                (answers(&mut self.r, requests, self.deadline)?, true)
+            }
+        };
+        // Answered before its requests all went (the member refused one early and ended the
+        // connection), the connection is left part written: no later request goes on it.
+        self.broken = !whole;
+        Ok(answers)
+    }
+}
+
+impl SqlClient {
+    /// `bytes` sent while `requests`' answers are read: what the socket takes now, from this
+    /// thread; the rest, once its send buffer is full, from a second thread on the socket. The
+    /// answers, and whether every byte was sent. A write that fails (the member refused a request
+    /// early and ended the connection) shuts only the socket's sending side, so the answers the
+    /// member sent before it ended are still read; a write's failure is the error only when they
+    /// don't come and it failed before reading them did. Reading them failing shuts the socket
+    /// whole, so the second thread's write ends too, its failure then the reader's doing.
+    fn duplex(
+        &mut self,
+        bytes: &[u8],
+        requests: &[SqlRequest],
+    ) -> anyhow::Result<(Vec<SqlAnswer>, bool)> {
+        let (sent, failed) = send_now(&self.socket, bytes)?;
+        if let Some(write) = failed {
+            return match answers(&mut self.r, requests, self.deadline) {
+                Ok(answers) => Ok((answers, false)),
+                Err(_) => Err(write.into()),
+            };
+        }
+        let rest = bytes.get(sent..).unwrap_or_default();
+        if rest.is_empty() {
+            return Ok((answers(&mut self.r, requests, self.deadline)?, true));
+        }
+        let socket = &self.socket;
+        let (r, deadline) = (&mut self.r, self.deadline);
+        let write_failed = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writer = std::thread::Builder::new()
+                .name("amphora-sql-pipeline".to_owned())
+                .spawn_scoped(scope, || {
+                    let mut w = socket;
+                    let wrote = w.write_all(rest);
+                    if wrote.is_err() {
+                        write_failed.store(true, Ordering::SeqCst);
+                        let _ = socket.shutdown(std::net::Shutdown::Write);
+                    }
+                    wrote
+                })?;
+            let answered = answers(r, requests, deadline);
+            let failed_first = answered.is_err() && write_failed.load(Ordering::SeqCst);
+            if answered.is_err() {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+            let wrote = writer
+                .join()
+                .map_err(|_| anyhow!("a pipeline's writer ended without finishing"))?;
+            match (answered, wrote) {
+                (Ok(answers), wrote) => Ok((answers, wrote.is_ok())),
+                (Err(_), Err(write)) if failed_first => Err(write.into()),
+                (Err(error), _) => Err(error),
+            }
+        })
+    }
+}
+
+/// As much of `bytes` as `socket`'s send buffer takes without waiting: the bytes sent, and the
+/// write's failure if one ended it (the member refused a request early and ended the connection),
+/// left for the caller to report once it has read the answers sent before it.
+fn send_now(socket: &TcpStream, bytes: &[u8]) -> anyhow::Result<(usize, Option<std::io::Error>)> {
+    if bytes.is_empty() {
+        return Ok((0, None));
+    }
+    socket.set_nonblocking(true)?;
+    let mut w = socket;
+    let mut sent = 0;
+    let failed = loop {
+        let Some(rest) = bytes.get(sent..).filter(|rest| !rest.is_empty()) else {
+            break None;
+        };
+        match w.write(rest) {
+            Ok(0) => break Some(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            Ok(n) => sent = sent.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break None,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Some(e),
+        }
+    };
+    socket.set_nonblocking(false)?;
+    Ok((sent, failed))
+}
+
+/// Each of `requests`' answers read from `r`, in order.
+fn answers(
+    r: &mut BufReader<Link>,
+    requests: &[SqlRequest],
+    deadline: Duration,
+) -> anyhow::Result<Vec<SqlAnswer>> {
+    requests
+        .iter()
+        .map(|request| answer(r, request.tables(), deadline))
+        .collect()
+}
+
+/// The greeting a client opens a `Q` connection with: every version this side speaks.
+pub(crate) fn hello() -> SqlRequest {
+    SqlRequest::Hello {
+        oldest: SQL_VERSION_MIN,
+        newest: SQL_VERSION,
+    }
+}
+
+/// `requests` as frames, in order, in one buffer that leaves in one write.
+pub(crate) fn pipelined(requests: &[SqlRequest]) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for request in requests {
+        let at = bytes.len();
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes = postcard::to_extend(request, bytes)?;
+        let size = bytes.len().saturating_sub(at).saturating_sub(4);
+        amphora_api::bound("a SQL request", size, amphora_api::REQUEST_MAX)?;
+        if let Some(head) = bytes.get_mut(at..at.saturating_add(4)) {
+            head.copy_from_slice(&u32::try_from(size)?.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+/// A `Q` connection's client ([`SqlClient`] over TCP, `daemon::LocalOwnerClient` over the local
+/// socket): requests sent together and answered in the order asked, and the version 4 requests
+/// built on that.
+pub trait SqlPipe {
+    /// `requests` sent in one write before any answer is read, then their answers in order.
+    fn pipeline(&mut self, requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>>;
+
+    /// One request's answer.
+    fn ask(&mut self, request: &SqlRequest) -> anyhow::Result<SqlAnswer> {
+        self.pipeline(std::slice::from_ref(request))?
+            .pop()
+            .ok_or_else(|| anyhow!("a request answered nothing"))
+    }
+
+    /// `sql` validated and compiled once for this connection: its id and its columns' names.
+    fn prepare(&mut self, sql: &str) -> anyhow::Result<(u32, Vec<String>)> {
+        self.ask(&SqlRequest::Prepare {
+            sql: sql.to_owned(),
+        })?
+        .into_prepared()
+    }
+
+    /// Prepared statement `id` run with `params` as a read: its table.
+    fn exec_read(&mut self, id: u32, params: Vec<Value>) -> anyhow::Result<Table> {
+        self.ask(&SqlRequest::ExecRead { id, params })?.into_table()
+    }
+
+    /// Prepared statement `id` run with `params` as a one-statement write: its table.
+    fn exec_write(&mut self, id: u32, params: Vec<Value>) -> anyhow::Result<Table> {
+        self.ask(&SqlRequest::ExecWrite { id, params })?
+            .into_table()
+    }
+
+    /// Prepared statements run in order as one transaction: each one's table.
+    fn exec_write_tx(&mut self, ops: Vec<(u32, Vec<Value>)>) -> anyhow::Result<Vec<Table>> {
+        self.ask(&SqlRequest::ExecWriteTx { ops })?.into_tables()
+    }
+
+    /// Prepared statement `id` dropped.
+    fn close_prepared(&mut self, id: u32) -> anyhow::Result<()> {
+        self.ask(&SqlRequest::ClosePrepared { id })?.into_closed()
+    }
+}
+
+impl SqlAnswer {
+    /// The answer's tables; its refusal (a [`Refusal`] inside the error); or an error naming the
+    /// answer that came instead.
+    pub fn into_tables(self) -> anyhow::Result<Vec<Table>> {
+        match self {
+            Self::Tables(tables) => Ok(tables),
+            Self::Refused(refusal) => Err(refusal.into()),
+            other => bail!("a request for tables answered {}", other.kind()),
+        }
+    }
+
+    /// The answer's one table, as [`Self::into_tables`].
+    pub fn into_table(self) -> anyhow::Result<Table> {
+        let mut tables = self.into_tables()?;
+        ensure!(
+            tables.len() == 1,
+            "{} tables answered one statement",
+            tables.len()
+        );
+        tables.pop().ok_or_else(|| anyhow!("no table answered"))
+    }
+
+    /// A prepared statement's id and columns, as [`Self::into_tables`].
+    pub fn into_prepared(self) -> anyhow::Result<(u32, Vec<String>)> {
+        match self {
+            Self::Prepared { id, columns } => Ok((id, columns)),
+            Self::Refused(refusal) => Err(refusal.into()),
+            other => bail!("a Prepare answered {}", other.kind()),
+        }
+    }
+
+    /// A closed prepared statement, as [`Self::into_tables`].
+    pub fn into_closed(self) -> anyhow::Result<()> {
+        match self {
+            Self::Closed => Ok(()),
+            Self::Refused(refusal) => Err(refusal.into()),
+            other => bail!("a ClosePrepared answered {}", other.kind()),
+        }
+    }
+
+    /// The version agreed, as [`Self::into_tables`].
+    pub(crate) fn into_agreed(self) -> anyhow::Result<u32> {
+        match self {
+            Self::Agreed(version) => Ok(version),
+            Self::Refused(refusal) => Err(refusal.into()),
+            other => bail!("a greeting answered {}", other.kind()),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Agreed(_) => "Agreed",
+            Self::Tables(_) => "Tables",
+            Self::Refused(_) => "Refused",
+            Self::Rows { .. } => "Rows",
+            Self::Prepared { .. } => "Prepared",
+            Self::Closed => "Closed",
+        }
     }
 }
 
@@ -2606,6 +3143,32 @@ pub fn command(args: &[String], ready: impl FnOnce(&str)) -> Option<crate::Reply
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V2 P1 #5 (CLAUDE.md §2): an `ExecWriteTx` of a few bytes an op naming one prepared
+    /// statement of 600 KiB 100 times would copy 60 MB of SQL. Expect it refused `TooLarge` by
+    /// the bound a request sent whole meets (`REQUEST_MAX`), and 10 such ops (6 MB) resolved to
+    /// 10 statements of that SQL.
+    #[test]
+    fn resolving_prepared_ids_copies_no_more_sql_than_a_request_holds() {
+        // A test input: a machine whose limit reads 4 GiB, nothing resident yet.
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let mut prepared = PreparedSql::default();
+        let sql = format!("SELECT '{}'", "x".repeat(600 << 10));
+        let id = prepared.hold(&budget, sql.clone()).unwrap();
+        let ops = |n: usize| SqlRequest::ExecWriteTx {
+            ops: (0..n).map(|_| (id, Vec::new())).collect(),
+        };
+        assert!(matches!(
+            prepared.resolve(ops(100)),
+            Err(Refusal::TooLarge { .. })
+        ));
+        let Ok(SqlRequest::Write(statements)) = prepared.resolve(ops(10)) else {
+            panic!("10 ops resolved to no write");
+        };
+        assert_eq!(statements.len(), 10);
+        assert!(statements.iter().all(|statement| statement.sql == sql));
+    }
 
     const GOOD: &str = "node = 2\nmembers = 1@a:7401, 2@b:7401,3@c:7401 # three machines\ndata = /d\nclass = persisted\nsecret_file = /s\ndeadline_ms = 5000\n";
 
@@ -3803,5 +4366,40 @@ mod tests {
         };
         assert_eq!(built(&accepting), (1, 1));
         assert_eq!(built(&dialing), (1, 1));
+    }
+
+    /// CLAUDE.md §2 (AC-MB.1.1): a `Prepare`'s SQL is bounded as it decodes. Do: decode a
+    /// `Prepare` whose SQL is `SQL_MAX` bytes, then one a byte past it. Expect the first with
+    /// exactly its SQL, the second refused by the decoder rather than allocated.
+    #[test]
+    fn a_prepare_past_the_sql_bound_is_refused_as_it_decodes() {
+        let at_bound = "x".repeat(amphora_api::SQL_MAX);
+        let bytes = postcard::to_allocvec(&SqlRequest::Prepare {
+            sql: at_bound.clone(),
+        })
+        .unwrap();
+        match postcard::from_bytes::<SqlRequest>(&bytes).unwrap() {
+            SqlRequest::Prepare { sql } => assert_eq!(sql, at_bound),
+            other => panic!("{other:?}"),
+        }
+        let past = postcard::to_allocvec(&SqlRequest::Prepare {
+            sql: "x".repeat(amphora_api::SQL_MAX + 1),
+        })
+        .unwrap();
+        assert!(postcard::from_bytes::<SqlRequest>(&past).is_err());
+    }
+
+    /// CLAUDE.md §2/§3 (AC-MB.1.1): a `Prepared` answer's column names are bounded as a client
+    /// decodes one answer. Do: bound names whose `String`s and bytes come to exactly
+    /// `RESULT_MAX`, then a byte past it. Expect the first to fit and the second refused
+    /// `TooLarge`.
+    #[test]
+    fn prepared_column_names_past_the_result_bound_are_refused() {
+        let name = amphora_api::RESULT_MAX - std::mem::size_of::<String>();
+        assert!(columns_fit(&["x".repeat(name)]).is_ok());
+        assert!(matches!(
+            columns_fit(&["x".repeat(name + 1)]),
+            Err(Refusal::TooLarge { .. })
+        ));
     }
 }

@@ -1076,6 +1076,20 @@ fn file_pread_chunk(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::
     Ok(done)
 }
 
+#[cfg(all(test, any(unix, windows)))]
+thread_local! {
+    /// Positional write calls this thread made through [`file_pwrite_chunk`] that the kernel
+    /// did not interrupt.
+    static PWRITE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, any(unix, windows)))]
+fn count_pwrite(outcome: &std::io::Result<usize>) {
+    if !matches!(outcome, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+        PWRITE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+}
+
 #[cfg(unix)]
 fn file_pwrite_chunk(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
@@ -1090,7 +1104,10 @@ fn file_pwrite_chunk(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Re
         let Some(rest) = data.get(done..) else {
             break;
         };
-        match f.write_at(rest, at) {
+        let outcome = f.write_at(rest, at);
+        #[cfg(test)]
+        count_pwrite(&outcome);
+        match outcome {
             Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
             Ok(n) => done = done.saturating_add(n),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1136,7 +1153,10 @@ fn file_pwrite_chunk(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Re
         let Some(rest) = data.get(done..) else {
             break;
         };
-        match f.seek_write(rest, at)? {
+        let outcome = f.seek_write(rest, at);
+        #[cfg(test)]
+        count_pwrite(&outcome);
+        match outcome? {
             0 => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
             n => done = done.saturating_add(n),
         }
@@ -1176,9 +1196,19 @@ fn sync_file_portable(
     }
 }
 
+/// What the portable backend's bounce buffer is charged as.
+const SCRATCH_CHARGE: &str = "io_ring portable bounce buffer";
+
 /// 100% safe portable synchronous fallback [`IoRingBackend`] executing positional I/O and
 /// full platform durability barriers (`F_FULLFSYNC` on macOS, `fdatasync` on Linux,
-/// `FlushFileBuffers` on Windows) with zero hot-path allocations.
+/// `FlushFileBuffers` on Windows) with zero steady-state hot-path allocations once scratch
+/// reaches the high-water slice length.
+///
+/// Slab banks are `AtomicU8` cells, which safe code cannot lend to the OS as `&[u8]`, so each
+/// operation moves its slice through `scratch`: in one positional call once `scratch` holds the
+/// slice, else in `scratch`-sized chunks. `scratch` opens page-sized and grows to the largest
+/// slice submitted (a registered bank bounds it), every byte of it charged to the banks' budget;
+/// a budget refusing the growth leaves it as it is.
 pub struct PosixRingBackend {
     files: Vec<std::fs::File>,
     slabs: SlabBankRegistry,
@@ -1187,11 +1217,12 @@ pub struct PosixRingBackend {
     queued: VecDeque<QueuedOp>,
     ready: VecDeque<IoCompletion>,
     scratch: Box<[u8]>,
+    scratch_charged: u64,
 }
 
 impl PosixRingBackend {
-    /// Opens a portable fallback backend over `files` with pre-allocated queues and page-sized
-    /// scratch buffer (zero steady-state heap allocations).
+    /// Opens a portable fallback backend over `files` with pre-allocated queues and a page-sized
+    /// scratch buffer charged to `budget`.
     pub fn open(
         files: Vec<std::fs::File>,
         config: IoRingConfig,
@@ -1216,10 +1247,20 @@ impl PosixRingBackend {
         ready
             .try_reserve_exact(qcap)
             .map_err(|_| LimboError::OutOfMemory)?;
+        let mut scratch_charged = 0u64;
+        if let Some(source) = &slabs.budget {
+            let charge =
+                u64::try_from(config.alignment_bytes).map_err(|_| LimboError::IntegerOverflow)?;
+            source.take(SCRATCH_CHARGE, charge)?;
+            scratch_charged = charge;
+        }
         let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(config.alignment_bytes)
-            .map_err(|_| LimboError::OutOfMemory)?;
+        if scratch.try_reserve_exact(config.alignment_bytes).is_err() {
+            if let Some(source) = &slabs.budget {
+                source.give(scratch_charged);
+            }
+            return Err(LimboError::OutOfMemory);
+        }
         scratch.resize(config.alignment_bytes, 0u8);
 
         Ok(Self {
@@ -1235,7 +1276,42 @@ impl PosixRingBackend {
             queued,
             ready,
             scratch: scratch.into_boxed_slice(),
+            scratch_charged,
         })
+    }
+
+    /// Replaces `scratch` with one of `len` bytes when it is shorter. The new buffer is charged
+    /// in full to the slab banks' budget before it is allocated, since both are held until the
+    /// old one is freed, and the old one's charge is given back once it is: a refusal is the
+    /// budget's typed error, or [`LimboError::OutOfMemory`], with `scratch` unchanged.
+    fn fit_scratch(&mut self, len: u32) -> Result<()> {
+        let need = usize::try_from(len).map_err(|_| LimboError::IntegerOverflow)?;
+        if need <= self.scratch.len() {
+            return Ok(());
+        }
+        let charge = u64::try_from(need).map_err(|_| LimboError::IntegerOverflow)?;
+        if let Some(source) = &self.slabs.budget {
+            if let Err(refused) = source.take(SCRATCH_CHARGE, charge) {
+                if source.reclaims_on_refusal() {
+                    return Err(refused);
+                }
+                memory::reclaim_idle_credits();
+                source.take(SCRATCH_CHARGE, charge)?;
+            }
+        }
+        let mut bigger = Vec::new();
+        if bigger.try_reserve_exact(need).is_err() {
+            if let Some(source) = &self.slabs.budget {
+                source.give(charge);
+            }
+            return Err(LimboError::OutOfMemory);
+        }
+        bigger.resize(need, 0u8);
+        self.scratch = bigger.into_boxed_slice();
+        if let Some(source) = &self.slabs.budget {
+            source.give(std::mem::replace(&mut self.scratch_charged, charge));
+        }
+        Ok(())
     }
 
     fn execute_one(&mut self, op: QueuedOp) -> IoCompletion {
@@ -1247,7 +1323,9 @@ impl PosixRingBackend {
                 },
             );
         };
-        let total = usize::try_from(op.slice.len).unwrap_or(0);
+        let Ok(total) = usize::try_from(op.slice.len) else {
+            return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
+        };
         let chunk_cap = self.scratch.len().max(1);
         match op.kind {
             QueuedOpKind::Read => {
@@ -1278,13 +1356,10 @@ impl PosixRingBackend {
                     else {
                         return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
                     };
-                    let Some(slice_bytes) = self.scratch.get(..got) else {
+                    let Some(read) = self.scratch.get(..got) else {
                         return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
                     };
-                    if let Err(err) = self
-                        .slabs
-                        .write_bytes(op.slice.buf_idx, buf_off, slice_bytes)
-                    {
+                    if let Err(err) = self.slabs.write_bytes(op.slice.buf_idx, buf_off, read) {
                         return IoCompletion::failed(op.token, err);
                     }
                     done = done.saturating_add(got);
@@ -1330,6 +1405,28 @@ impl PosixRingBackend {
             }
         }
     }
+
+    /// [`Self::fit_scratch`] where a refusal for memory leaves `scratch` as it is: the operation
+    /// then moves its slice through it in chunks, so a tight budget never refuses I/O the
+    /// page-sized buffer it opened with can carry.
+    fn fit_scratch_or_chunk(&mut self, len: u32) -> Result<()> {
+        match self.fit_scratch(len) {
+            Err(LimboError::MemoryBudget(_) | LimboError::OutOfMemory) => Ok(()),
+            other => other,
+        }
+    }
+}
+
+impl Drop for PosixRingBackend {
+    fn drop(&mut self) {
+        self.scratch = Box::default();
+        let held = std::mem::take(&mut self.scratch_charged);
+        if let Some(source) = &self.slabs.budget {
+            if held > 0 {
+                source.give(held);
+            }
+        }
+    }
 }
 
 impl IoRingBackend for PosixRingBackend {
@@ -1342,6 +1439,7 @@ impl IoRingBackend for PosixRingBackend {
             }
             .into());
         }
+        self.fit_scratch_or_chunk(dst.len)?;
         let _ = self.slabs.begin_in_flight(dst.buf_idx)?;
         self.queued.push_back(QueuedOp {
             token,
@@ -1368,6 +1466,7 @@ impl IoRingBackend for PosixRingBackend {
             }
             .into());
         }
+        self.fit_scratch_or_chunk(src.len)?;
         let _ = self.slabs.begin_in_flight(src.buf_idx)?;
         self.queued.push_back(QueuedOp {
             token,
@@ -5526,5 +5625,149 @@ mod tests {
         assert_eq!(out[0], IoCompletion::ok(3, 2048));
         assert!(ready.is_empty());
         assert_eq!(drain_ready_queue(&mut ready, &mut out), 0);
+    }
+
+    /// Do: open the portable backend on a budget of exactly what a four-page bank (its bytes and
+    /// its alignment) and the page-sized scratch take, register the bank, write a four-page slice
+    /// with its barrier and read it back, then
+    /// drop the backend. Expect: the page-sized scratch is charged at open (opening on a budget
+    /// one byte short of bank plus scratch is refused once the bank is registered), the write and
+    /// read succeed in four page-sized chunks with no `MemoryBudget` refusal, every byte comes back,
+    /// and the budget holds nothing after the drop (`T-T1.3.1`).
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn p1_posix_backend_on_a_tight_budget_chunks_instead_of_refusing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = IoRingConfig::for_host(8, 2, 1).unwrap();
+        let align = u64::try_from(cfg.alignment_bytes).unwrap();
+        let len = cfg.alignment_bytes * 4;
+        let len_u32 = u32::try_from(len).unwrap();
+
+        let short = Arc::new(memory::Capped::new(u64::from(len_u32) + 2 * align - 1));
+        let file = open_ring_file(&dir.path().join("short.dat"), true).unwrap();
+        let mut posix = PosixRingBackend::open(vec![file], cfg, Some(short.clone()), None).unwrap();
+        assert_eq!(short.held(), align);
+        assert!(matches!(
+            posix.register_slab_bank(len),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        drop(posix);
+        assert_eq!(short.held(), 0);
+
+        let exact = Arc::new(memory::Capped::new(u64::from(len_u32) + 2 * align));
+        let file = open_ring_file(&dir.path().join("exact.dat"), true).unwrap();
+        let mut posix = PosixRingBackend::open(vec![file], cfg, Some(exact.clone()), None).unwrap();
+        let bank = posix.register_slab_bank(len).unwrap();
+        assert_eq!(exact.held(), u64::from(len_u32) + 2 * align);
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 13 + i / 509) as u8).collect();
+        posix.slab_registry().write_bytes(bank, 0, &bytes).unwrap();
+        let whole = RegisteredSlice {
+            file_idx: 0,
+            buf_idx: bank,
+            buf_offset: 0,
+            len: len_u32,
+        };
+        let mut cq = [IoCompletion::ok(0, 0); 2];
+        let before = PWRITE_CALLS.with(std::cell::Cell::get);
+        posix
+            .submit_write_and_sync(1, 0, whole, WriteStreamHint::VirtualLogAppend, true)
+            .unwrap();
+        assert_eq!(posix.flush_and_wait(1, &mut cq).unwrap(), 1);
+        assert_eq!(cq[0], IoCompletion::ok(1, len_u32));
+        assert_eq!(PWRITE_CALLS.with(std::cell::Cell::get) - before, 4);
+        posix
+            .slab_registry()
+            .write_bytes(bank, 0, &vec![0u8; len])
+            .unwrap();
+        posix.submit_read(2, 0, whole).unwrap();
+        assert_eq!(posix.flush_and_wait(1, &mut cq).unwrap(), 1);
+        assert_eq!(cq[0], IoCompletion::ok(2, len_u32));
+        let mut got = vec![0u8; len];
+        posix.slab_registry().read_bytes(bank, 0, &mut got).unwrap();
+        assert!(got == bytes, "read back differs from what was written");
+        assert_eq!(exact.held(), u64::from(len_u32) + 2 * align);
+        drop(posix);
+        assert_eq!(exact.held(), 0);
+    }
+
+    /// Do: open the portable backend on a budget with room, register a four-page bank, write a
+    /// four-page slice, then drop the backend. Expect: after the write the budget holds the bank (its
+    /// bytes and its alignment) plus a four-page scratch exactly (the page-sized one it
+    /// replaced given back), one positional write call, and nothing after the drop (`T-T1.3.1`).
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn p1_posix_backend_charges_its_whole_scratch_and_gives_it_all_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = IoRingConfig::for_host(8, 2, 1).unwrap();
+        let align = u64::try_from(cfg.alignment_bytes).unwrap();
+        let len = cfg.alignment_bytes * 4;
+        let len_u32 = u32::try_from(len).unwrap();
+        let roomy = Arc::new(memory::Capped::new(4 * u64::from(len_u32)));
+        let file = open_ring_file(&dir.path().join("roomy.dat"), true).unwrap();
+        let mut posix = PosixRingBackend::open(vec![file], cfg, Some(roomy.clone()), None).unwrap();
+        let bank = posix.register_slab_bank(len).unwrap();
+        let whole = RegisteredSlice {
+            file_idx: 0,
+            buf_idx: bank,
+            buf_offset: 0,
+            len: len_u32,
+        };
+        let mut cq = [IoCompletion::ok(0, 0); 2];
+        let before = PWRITE_CALLS.with(std::cell::Cell::get);
+        posix
+            .submit_write_and_sync(1, 0, whole, WriteStreamHint::VirtualLogAppend, true)
+            .unwrap();
+        assert_eq!(posix.flush_and_wait(1, &mut cq).unwrap(), 1);
+        assert_eq!(cq[0], IoCompletion::ok(1, len_u32));
+        assert_eq!(PWRITE_CALLS.with(std::cell::Cell::get) - before, 1);
+        assert_eq!(roomy.held(), 2 * u64::from(len_u32) + align);
+        drop(posix);
+        assert_eq!(roomy.held(), 0);
+    }
+
+    /// Do: through the portable backend, write a four-page slice of distinct bytes with its barrier,
+    /// then read it back into another slice. Expect: one positional write call for the whole
+    /// slice (not one per OS page), and the read returns every byte written.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn t4_posix_backend_writes_a_multi_page_slice_in_one_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = open_ring_file(&dir.path().join("posix.dat"), true).unwrap();
+        let cfg = IoRingConfig::for_host(8, 2, 1).unwrap();
+        let mut posix = PosixRingBackend::open(vec![file], cfg, None, None).unwrap();
+        let len = cfg.alignment_bytes * 4;
+        let len_u32 = u32::try_from(len).unwrap();
+        let bank = posix.register_slab_bank(len * 2).unwrap();
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + i / 251) as u8).collect();
+        posix.slab_registry().write_bytes(bank, 0, &bytes).unwrap();
+        let mut cq = [IoCompletion::ok(0, 0); 2];
+
+        let before = PWRITE_CALLS.with(std::cell::Cell::get);
+        let whole = RegisteredSlice {
+            file_idx: 0,
+            buf_idx: bank,
+            buf_offset: 0,
+            len: len_u32,
+        };
+        posix
+            .submit_write_and_sync(1, 0, whole, WriteStreamHint::VirtualLogAppend, true)
+            .unwrap();
+        assert_eq!(posix.flush_and_wait(1, &mut cq).unwrap(), 1);
+        assert_eq!(cq[0], IoCompletion::ok(1, len_u32));
+        assert_eq!(PWRITE_CALLS.with(std::cell::Cell::get) - before, 1);
+
+        let back = RegisteredSlice {
+            buf_offset: len_u32,
+            ..whole
+        };
+        posix.submit_read(2, 0, back).unwrap();
+        assert_eq!(posix.flush_and_wait(1, &mut cq).unwrap(), 1);
+        assert_eq!(cq[0], IoCompletion::ok(2, len_u32));
+        let mut got = vec![0u8; len];
+        posix
+            .slab_registry()
+            .read_bytes(bank, len_u32, &mut got)
+            .unwrap();
+        assert!(got == bytes, "read back differs from what was written");
     }
 }

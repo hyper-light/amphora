@@ -112,11 +112,21 @@ fn oracle_encode_op(out: &mut Vec<u8>, op: &Op) {
             out.extend_from_slice(&u32::try_from(encoded.len()).unwrap().to_le_bytes());
             out.extend_from_slice(&encoded);
         }
-        Op::EpochSeal { from_ts } => {
+        Op::EpochSeal { from_ts, members } => {
             out.extend_from_slice(&redo::EPOCH_SEAL_TREE.to_le_bytes());
             out.push(7);
-            out.extend_from_slice(&8u32.to_le_bytes());
-            out.extend_from_slice(&from_ts.to_le_bytes());
+            out.extend_from_slice(&56u32.to_le_bytes());
+            for field in [
+                *from_ts,
+                members.floor,
+                members.split_ts,
+                members.below.count,
+                members.below.digest,
+                members.above.count,
+                members.above.digest,
+            ] {
+                out.extend_from_slice(&field.to_le_bytes());
+            }
         }
     }
 }
@@ -2351,25 +2361,35 @@ fn t1_3_1_epoch_seal_merge_replays_sealed_and_discards_unsealed_tail() {
         )
         .unwrap()
     };
-    let seal_bytes =
-        |from_ts: u64, seal_ts: u64| redo::encode(seal_ts, &[Op::EpochSeal { from_ts }]).unwrap();
+    // A seal vouches for every record in `(from_ts, seal_ts)` (`EpochMembers`).
+    let seal_bytes = |from_ts: u64, seal_ts: u64, vouched: &[&Vec<u8>]| {
+        let members = redo::EpochMembers {
+            floor: from_ts,
+            split_ts: from_ts,
+            above: redo::tally(vouched.iter().map(|r| r.as_slice())).unwrap(),
+            ..redo::EpochMembers::default()
+        };
+        redo::encode(seal_ts, &[Op::EpochSeal { from_ts, members }]).unwrap()
+    };
+    let (r3, r35) = (put_bytes(3, b"k3", b"v3"), put_bytes(35, b"k35", b"v35"));
+    let (r4, r20) = (put_bytes(4, b"k4", b"v4"), put_bytes(20, b"k20", b"v20"));
 
     // Lane 0: legacy ts=1, epoch 1 (ts=3, 35) + EpochSeal(1->36), legacy ts=37,
     //         torn epoch 2 (ts=39, 71) with NO EpochSeal.
     // Lane 1: epoch 1 (ts=4, 20), torn epoch 2 (ts=40).
     let mut l0 = Vec::new();
     l0.extend_from_slice(&put_bytes(1, b"k1", b"v1"));
-    l0.extend_from_slice(&put_bytes(3, b"k3", b"v3"));
-    l0.extend_from_slice(&put_bytes(35, b"k35", b"v35"));
-    l0.extend_from_slice(&seal_bytes(1, 36));
+    l0.extend_from_slice(&r3);
+    l0.extend_from_slice(&r35);
+    l0.extend_from_slice(&seal_bytes(1, 36, &[&r3, &r35, &r4, &r20]));
     l0.extend_from_slice(&put_bytes(37, b"k37", b"v37"));
     let expected_l0_end = u64::try_from(l0.len()).unwrap();
     l0.extend_from_slice(&put_bytes(39, b"torn39", b"bad"));
     l0.extend_from_slice(&put_bytes(71, b"torn71", b"bad"));
 
     let mut l1 = Vec::new();
-    l1.extend_from_slice(&put_bytes(4, b"k4", b"v4"));
-    l1.extend_from_slice(&put_bytes(20, b"k20", b"v20"));
+    l1.extend_from_slice(&r4);
+    l1.extend_from_slice(&r20);
     let expected_l1_end = u64::try_from(l1.len()).unwrap();
     l1.extend_from_slice(&put_bytes(40, b"torn40", b"bad"));
 
@@ -2409,21 +2429,29 @@ fn t1_3_1_epoch_seal_merge_replays_sealed_and_discards_unsealed_tail() {
     );
 
     // Wire round-trip of Op::EpochSeal through encode/decode_all.
-    let encoded = seal_bytes(1, 36);
+    let encoded = seal_bytes(1, 36, &[&r3, &r35, &r4, &r20]);
     let (decoded, valid) = redo::decode_all(&encoded).unwrap();
     assert_eq!(valid, encoded.len());
     assert_eq!(
         decoded,
         vec![Record {
             ts: 36,
-            ops: vec![Op::EpochSeal { from_ts: 1 }],
+            ops: vec![Op::EpochSeal {
+                from_ts: 1,
+                members: redo::EpochMembers {
+                    floor: 1,
+                    split_ts: 1,
+                    above: redo::tally([&r3, &r35, &r4, &r20].map(Vec::as_slice)).unwrap(),
+                    ..redo::EpochMembers::default()
+                },
+            }],
         }]
     );
 
     // Malformed EpochSeal (from_ts >= seal_ts) must fail closed Corrupt.
     let bad_disk = Arc::new(Simulated::new(43, 1).unwrap());
     bad_disk
-        .write_sync(File::Redo { lane: 0, turn: 0 }, 0, &seal_bytes(10, 10))
+        .write_sync(File::Redo { lane: 0, turn: 0 }, 0, &seal_bytes(10, 10, &[]))
         .unwrap();
     let bad_found = redo::read(&*bad_disk).unwrap();
     assert!(matches!(
@@ -2477,8 +2505,17 @@ fn t_t1_3_1_epoch_member_six_cut_points_and_multilane_recovery() {
     };
     let serial = |ts: u64| redo::encode(ts, &put(ts)).unwrap();
     let member = |ts: u64| redo::encode_epoch_member(ts, &put(ts)).unwrap();
-    let seal =
-        |from_ts: u64, seal_ts: u64| redo::encode(seal_ts, &[Op::EpochSeal { from_ts }]).unwrap();
+    // Every timestamp between a seal's `from_ts` and its own is one of its members here.
+    let seal = |from_ts: u64, seal_ts: u64| {
+        let in_range: Vec<Vec<u8>> = (from_ts + 1..seal_ts).map(member).collect();
+        let members = redo::EpochMembers {
+            floor: from_ts,
+            split_ts: from_ts,
+            above: redo::tally(in_range.iter().map(Vec::as_slice)).unwrap(),
+            ..redo::EpochMembers::default()
+        };
+        redo::encode(seal_ts, &[Op::EpochSeal { from_ts, members }]).unwrap()
+    };
 
     // Sealed journal records must reject FLAG_EPOCH_MEMBER fail-closed.
     let sample_member = member(1);
@@ -2845,8 +2882,18 @@ fn a_redo_write_still_under_way_is_not_reported_durable() {
     );
 }
 
-fn seal_record(from_ts: u64, seal_ts: u64) -> Vec<u8> {
-    redo::encode(seal_ts, &[Op::EpochSeal { from_ts }]).unwrap()
+/// A seal over serial commits alone: it vouches for no epoch member.
+/// `EpochSeal(from_ts, seal_ts)` vouching for the [`put_record`]s at `vouched`, every record in
+/// `(from_ts, seal_ts)`.
+fn seal_record(from_ts: u64, seal_ts: u64, vouched: &[u64]) -> Vec<u8> {
+    let records: Vec<Vec<u8>> = vouched.iter().map(|&ts| put_record(ts)).collect();
+    let members = redo::EpochMembers {
+        floor: from_ts,
+        split_ts: from_ts,
+        above: redo::tally(records.iter().map(Vec::as_slice)).unwrap(),
+        ..redo::EpochMembers::default()
+    };
+    redo::encode(seal_ts, &[Op::EpochSeal { from_ts, members }]).unwrap()
 }
 
 fn put_record(ts: u64) -> Vec<u8> {
@@ -2872,7 +2919,7 @@ fn merge_replays_a_hundred_thousand_alternating_sealed_epochs() {
     for _ in 0..GROUPS {
         lane.extend_from_slice(&put_record(b));
         lane.extend_from_slice(&put_record(b + 2));
-        lane.extend_from_slice(&seal_record(b, b + 3));
+        lane.extend_from_slice(&seal_record(b, b + 3, &[b + 2]));
         b += 4;
     }
     disk.write_sync(File::Redo { lane: 0, turn: 0 }, 0, &lane)
@@ -2894,9 +2941,9 @@ fn merge_bridges_through_a_seal_reached_only_after_another() {
     }
     lane.extend_from_slice(&put_record(7));
     lane.extend_from_slice(&put_record(12));
-    lane.extend_from_slice(&seal_record(10, 20));
+    lane.extend_from_slice(&seal_record(10, 20, &[12]));
     lane.extend_from_slice(&put_record(25));
-    lane.extend_from_slice(&seal_record(5, 30));
+    lane.extend_from_slice(&seal_record(5, 30, &[7, 12, 25]));
     lane.extend_from_slice(&put_record(31));
     lane.extend_from_slice(&put_record(33));
     disk.write_sync(File::Redo { lane: 0, turn: 0 }, 0, &lane)
