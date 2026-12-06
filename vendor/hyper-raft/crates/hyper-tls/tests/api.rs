@@ -1050,6 +1050,97 @@ fn a_session_without_a_client_certificate_is_not_resumed_where_one_is_required()
     );
 }
 
+/// RFC 8446 §4.6.1 and Amphora's lane P14-5-fix-r6 (REV-P14-5-R3 #2), do: a client connects to a
+/// server whose certificate lapses at `start + 1500`, both clocks at `start + 1000`, and reconnects
+/// a second later with the ticket it was given; then, the server's clock past the certificate's
+/// `not_after`, the client's clock steps back to `start`, before the session it holds was issued,
+/// and it reconnects. Expect: full, then resumed, then full: the session's age unknown, the client
+/// does not offer it. Before it, the client's clock behind the session's issue read as a session
+/// that never expires, and it resumed against the server's lapsed certificate.
+#[test]
+fn a_client_whose_clock_stepped_back_past_a_sessions_issue_does_not_offer_it() {
+    let start = 1_800_000_000;
+    let (server_clock, client_clock) = (SetClock::default(), SetClock::default());
+    let set = |secs: u64| {
+        server_clock.set(secs);
+        client_clock.set(secs);
+    };
+    set(start + 1000);
+    let year = start + 365 * 86_400;
+    let pair = lapsing_pair(start, (start + 1500, year), (&server_clock, &client_clock));
+    let handshake = || {
+        let (mut client, mut server) = make_pair_for_configs(pair.1.clone(), pair.0.clone());
+        let result = do_handshake_until_error(&mut client, &mut server);
+        (result, server.handshake_kind())
+    };
+    assert!(matches!(handshake(), (Ok(()), Some(HandshakeKind::Full))));
+    set(start + 1001);
+    assert!(matches!(
+        handshake(),
+        (Ok(()), Some(HandshakeKind::Resumed))
+    ));
+    server_clock.set(start + 2000);
+    client_clock.set(start);
+    let (result, kind) = handshake();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(kind, Some(HandshakeKind::Full));
+}
+
+/// A ticketer that seals and opens as the one it wraps, and states a lifetime of zero.
+#[derive(Debug)]
+struct ZeroLifetime(Box<dyn hyper_tls::server::ProducesTickets>);
+
+impl hyper_tls::server::ProducesTickets for ZeroLifetime {
+    fn enabled(&self) -> bool {
+        self.0.enabled()
+    }
+
+    fn lifetime(&self) -> u32 {
+        0
+    }
+
+    fn encrypt(&mut self, plain: &[u8]) -> Option<Vec<u8>> {
+        self.0.encrypt(plain)
+    }
+
+    fn decrypt(&mut self, cipher: &[u8]) -> Option<Vec<u8>> {
+        self.0.decrypt(cipher)
+    }
+}
+
+/// RFC 8446 §4.6.1 ("A value of zero indicates that the ticket should be discarded immediately")
+/// and Amphora's lane P14-5-fix-r6 (REV-P14-5-R3 #2), do: a client connects twice, at one second,
+/// to a server whose tickets state their provider's lifetime, then, with a client of its own,
+/// twice to a server whose tickets state a lifetime of zero. Expect: full then resumed, and full
+/// then full: the client discards a ticket of lifetime zero as it comes. Before it, the client
+/// kept it as one that never expires and offered it, and the server, at age zero, resumed it.
+#[test]
+fn a_ticket_stating_a_lifetime_of_zero_is_discarded_as_it_comes() {
+    let start = 1_800_000_000;
+    let year = start + 365 * 86_400;
+    for (ticketer, expected) in [
+        (
+            provider::Ticketer::new().unwrap(),
+            [HandshakeKind::Full, HandshakeKind::Resumed],
+        ),
+        (
+            Box::new(ZeroLifetime(provider::Ticketer::new().unwrap())) as Box<_>,
+            [HandshakeKind::Full, HandshakeKind::Full],
+        ),
+    ] {
+        let (server_clock, client_clock) = (SetClock::default(), SetClock::default());
+        server_clock.set(start);
+        client_clock.set(start);
+        let pair = lapsing_pair(start, (year, year), (&server_clock, &client_clock));
+        pair.0.borrow_mut().ticketer = ticketer;
+        for expected in expected {
+            let (mut client, mut server) = make_pair_for_configs(pair.1.clone(), pair.0.clone());
+            do_handshake(&mut client, &mut server);
+            assert_eq!(server.handshake_kind(), Some(expected));
+        }
+    }
+}
+
 #[test]
 fn resumption_combinations() {
     let provider = provider::default_provider();

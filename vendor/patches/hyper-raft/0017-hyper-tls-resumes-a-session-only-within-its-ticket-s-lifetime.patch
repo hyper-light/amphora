@@ -1,5 +1,5 @@
 Subject: hyper-tls resumes a session only within its ticket's lifetime and its certificates'
-Why: A stateful ticket's lifetime was stated and never held to, and each resumption minted a ticket carrying the first handshake's client certificate, so a session chained past its client certificate's not_after (lane P14-5-fix-r2, REV-P14-5-QUIC P2 #7); a client offered a session past its server certificate's not_after, a server resumed a session without a client certificate where it requires one, and a ticket issued after the server's clock stepped back was taken as new (lane P14-5-fix-r4, REV-P14-5-R2 P2 #7). RFC 8446 section 4.6.1: a server MAY treat a ticket as valid for a shorter period than its ticket_lifetime
+Why: A stateful ticket's lifetime was stated and never held to, and each resumption minted a ticket carrying the first handshake's client certificate, so a session chained past its client certificate's not_after (lane P14-5-fix-r2, REV-P14-5-QUIC P2 #7); a client offered a session past its server certificate's not_after, a server resumed a session without a client certificate where it requires one, and a ticket issued after the server's clock stepped back was taken as new (lane P14-5-fix-r4, REV-P14-5-R2 P2 #7). RFC 8446 section 4.6.1: a server MAY treat a ticket as valid for a shorter period than its ticket_lifetime A client whose clock stepped back past a session's issue read it as a session that never expires, and kept a TLS 1.3 ticket of lifetime zero as one that never expires (lane P14-5-fix-r6, REV-P14-5-R3 P2 #2); RFC 8446 section 4.6.1: a ticket_lifetime of zero means the ticket should be discarded immediately
 
 diff --git a/crates/hyper-tls/src/client/hs.rs b/crates/hyper-tls/src/client/hs.rs
 index 7842f60c63ee7c66d46cfd423ad9d46ef40293a8..e749c0537cf47bed4ce178d9196c615ea32ac504 100644
@@ -26,6 +26,44 @@ index 7842f60c63ee7c66d46cfd423ad9d46ef40293a8..e749c0537cf47bed4ce178d9196c615e
          };
          let store = &mut cx.stores.resumption.store;
  
+diff --git a/crates/hyper-tls/src/client/tls13.rs b/crates/hyper-tls/src/client/tls13.rs
+index 51ff41d478a8446951a3c573fbf87661ec971895..98c32824f58f92168791c5d0cf852e01934913b2 100644
+--- a/crates/hyper-tls/src/client/tls13.rs
++++ b/crates/hyper-tls/src/client/tls13.rs
+@@ -1437,6 +1437,11 @@ impl ExpectTraffic {
+             }
+         }
+ 
++        // RFC 8446 §4.6.1: "A value of zero indicates that the ticket should be discarded
++        // immediately."
++        if nst.lifetime == 0 {
++            return Ok(());
++        }
+         cx.resumption
+             .store
+             .insert_tls13_ticket(self.server_name.clone(), value);
+diff --git a/crates/hyper-tls/src/msgs/persist.rs b/crates/hyper-tls/src/msgs/persist.rs
+index 14427df8af9cc51ad09fd6fde33864819834cf3a..8e052a112005b6501cf01ebf9b2d5538e74b5ecb 100644
+--- a/crates/hyper-tls/src/msgs/persist.rs
++++ b/crates/hyper-tls/src/msgs/persist.rs
+@@ -274,10 +274,14 @@ impl ClientSessionCommon {
+         }
+     }
+ 
+-    /// Whether the session's lifetime has run out at `now`; a lifetime of zero never does.
++    /// Whether the session's lifetime has run out at `now`, or `now` is before it was issued (a
++    /// clock stepped back past its issue leaves its age unknown); a lifetime of zero, a TLS 1.2
++    /// ticket's unspecified one (RFC 5077 §3.3), never runs out.
+     pub(crate) fn has_expired(&self, now: UnixTime) -> bool {
+-        self.lifetime_secs != 0
+-            && self.epoch.saturating_add(u64::from(self.lifetime_secs)) < now.as_secs()
++        let Some(age) = now.as_secs().checked_sub(self.epoch) else {
++            return true;
++        };
++        self.lifetime_secs != 0 && age > u64::from(self.lifetime_secs)
+     }
+ 
+     pub(crate) fn compatible_config(
 diff --git a/crates/hyper-tls/src/server/tls13.rs b/crates/hyper-tls/src/server/tls13.rs
 index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a4b7369d235d34d5d43da55df61102350e433af4 100644
 --- a/crates/hyper-tls/src/server/tls13.rs
@@ -101,10 +139,10 @@ index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a4b7369d235d34d5d43da55df6110235
  
          let mut payload = NewSessionTicketPayloadTls13::new(lifetime, age_add, nonce, ticket);
 diff --git a/crates/hyper-tls/tests/api.rs b/crates/hyper-tls/tests/api.rs
-index e2c1b0f36256ac6b344656e5e68728160bb5bc7f..17f8516a31ecb65fc6884dec82ed3456386fb716 100644
+index e2c1b0f36256ac6b344656e5e68728160bb5bc7f..12f5c710229d410daeb7062ae13017dc22867b87 100644
 --- a/crates/hyper-tls/tests/api.rs
 +++ b/crates/hyper-tls/tests/api.rs
-@@ -803,6 +803,253 @@ fn server_can_get_client_cert_after_resumption() {
+@@ -803,6 +803,344 @@ fn server_can_get_client_cert_after_resumption() {
      }
  }
  
@@ -353,6 +391,97 @@ index e2c1b0f36256ac6b344656e5e68728160bb5bc7f..17f8516a31ecb65fc6884dec82ed3456
 +        ),
 +        "{result:?}"
 +    );
++}
++
++/// RFC 8446 §4.6.1 and Amphora's lane P14-5-fix-r6 (REV-P14-5-R3 #2), do: a client connects to a
++/// server whose certificate lapses at `start + 1500`, both clocks at `start + 1000`, and reconnects
++/// a second later with the ticket it was given; then, the server's clock past the certificate's
++/// `not_after`, the client's clock steps back to `start`, before the session it holds was issued,
++/// and it reconnects. Expect: full, then resumed, then full: the session's age unknown, the client
++/// does not offer it. Before it, the client's clock behind the session's issue read as a session
++/// that never expires, and it resumed against the server's lapsed certificate.
++#[test]
++fn a_client_whose_clock_stepped_back_past_a_sessions_issue_does_not_offer_it() {
++    let start = 1_800_000_000;
++    let (server_clock, client_clock) = (SetClock::default(), SetClock::default());
++    let set = |secs: u64| {
++        server_clock.set(secs);
++        client_clock.set(secs);
++    };
++    set(start + 1000);
++    let year = start + 365 * 86_400;
++    let pair = lapsing_pair(start, (start + 1500, year), (&server_clock, &client_clock));
++    let handshake = || {
++        let (mut client, mut server) = make_pair_for_configs(pair.1.clone(), pair.0.clone());
++        let result = do_handshake_until_error(&mut client, &mut server);
++        (result, server.handshake_kind())
++    };
++    assert!(matches!(handshake(), (Ok(()), Some(HandshakeKind::Full))));
++    set(start + 1001);
++    assert!(matches!(
++        handshake(),
++        (Ok(()), Some(HandshakeKind::Resumed))
++    ));
++    server_clock.set(start + 2000);
++    client_clock.set(start);
++    let (result, kind) = handshake();
++    assert!(result.is_ok(), "{result:?}");
++    assert_eq!(kind, Some(HandshakeKind::Full));
++}
++
++/// A ticketer that seals and opens as the one it wraps, and states a lifetime of zero.
++#[derive(Debug)]
++struct ZeroLifetime(Box<dyn hyper_tls::server::ProducesTickets>);
++
++impl hyper_tls::server::ProducesTickets for ZeroLifetime {
++    fn enabled(&self) -> bool {
++        self.0.enabled()
++    }
++
++    fn lifetime(&self) -> u32 {
++        0
++    }
++
++    fn encrypt(&mut self, plain: &[u8]) -> Option<Vec<u8>> {
++        self.0.encrypt(plain)
++    }
++
++    fn decrypt(&mut self, cipher: &[u8]) -> Option<Vec<u8>> {
++        self.0.decrypt(cipher)
++    }
++}
++
++/// RFC 8446 §4.6.1 ("A value of zero indicates that the ticket should be discarded immediately")
++/// and Amphora's lane P14-5-fix-r6 (REV-P14-5-R3 #2), do: a client connects twice, at one second,
++/// to a server whose tickets state their provider's lifetime, then, with a client of its own,
++/// twice to a server whose tickets state a lifetime of zero. Expect: full then resumed, and full
++/// then full: the client discards a ticket of lifetime zero as it comes. Before it, the client
++/// kept it as one that never expires and offered it, and the server, at age zero, resumed it.
++#[test]
++fn a_ticket_stating_a_lifetime_of_zero_is_discarded_as_it_comes() {
++    let start = 1_800_000_000;
++    let year = start + 365 * 86_400;
++    for (ticketer, expected) in [
++        (
++            provider::Ticketer::new().unwrap(),
++            [HandshakeKind::Full, HandshakeKind::Resumed],
++        ),
++        (
++            Box::new(ZeroLifetime(provider::Ticketer::new().unwrap())) as Box<_>,
++            [HandshakeKind::Full, HandshakeKind::Full],
++        ),
++    ] {
++        let (server_clock, client_clock) = (SetClock::default(), SetClock::default());
++        server_clock.set(start);
++        client_clock.set(start);
++        let pair = lapsing_pair(start, (year, year), (&server_clock, &client_clock));
++        pair.0.borrow_mut().ticketer = ticketer;
++        for expected in expected {
++            let (mut client, mut server) = make_pair_for_configs(pair.1.clone(), pair.0.clone());
++            do_handshake(&mut client, &mut server);
++            assert_eq!(server.handshake_kind(), Some(expected));
++        }
++    }
 +}
 +
  #[test]

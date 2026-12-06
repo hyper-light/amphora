@@ -1437,6 +1437,11 @@ impl ExpectTraffic {
             }
         }
 
+        // RFC 8446 §4.6.1: "A value of zero indicates that the ticket should be discarded
+        // immediately."
+        if nst.lifetime == 0 {
+            return Ok(());
+        }
         cx.resumption
             .store
             .insert_tls13_ticket(self.server_name.clone(), value);
