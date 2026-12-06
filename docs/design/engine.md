@@ -242,7 +242,12 @@ re-checks the durable watermark and the redo log's health. Only `Ok(false)` leav
 registered, to be woken by the flush that covers the commit or by a failed flush. `Ok(true)` (the
 commit became durable meanwhile) and `Err` (a flush failed) take back what the call added, so a
 caller that does not wait never pins a waker (`T-T1.3.1`,
-`a_registration_whose_recheck_finds_its_commit_durable_leaves_no_waker`).
+`a_registration_whose_recheck_finds_its_commit_durable_leaves_no_waker`). The registration's
+publish and the wake's scan each follow a `SeqCst` fence (Dekker), and every advance of the
+durable watermark wakes the waiters it satisfies: one on a committing or syncing thread wakes them
+itself (`Database::advance_durable_and_wake`), and the flusher re-checks the watermark and the
+error flag after it marks itself asleep, so a flush that lands between its last wake and its sleep
+leaves no waiter parked (`a_flush_while_the_flusher_is_between_wake_and_sleep_wakes_a_blocking_waiter`).
 
 **Why.** Logging rows instead of pages cuts the log by what a page is to a row (4 KiB against the
 ~600 bytes of an `items` row, and far more for index entries), and logging at commit means aborted
@@ -417,8 +422,9 @@ most trees out, and a set of the trees read whole decides the rest, so trees 1 a
 for each other). The set's room is taken before a read that makes a tree whole changes anything,
 so a refused allocation leaves the reads as they were; its capacity is charged as the points' and
 spans' backing capacity is, with the pooled read buffers' slack when the transaction ends. A
-commit kept for validation keeps the points and spans alone: the set goes back to the pooled
-buffers, emptied. An index build's walk of its source table beside its
+commit kept for validation keeps the points and spans alone: before the commit publishes, the
+set goes back to the transaction's pooled buffers, emptied, with its capacity's charge, and the
+kept commit is charged for the rest. An index build's walk of its source table beside its
 index probes keeps a million spans in linear time and still validates every one
 (`Txn::validate_fully`, `AC-NS.2.1`). The budget is the shell's
 (`Versioned::with_budget`, the process's memory as `crates/amphora/src/memory.rs` learns it where

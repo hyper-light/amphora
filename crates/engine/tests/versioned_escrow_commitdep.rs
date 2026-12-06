@@ -64,7 +64,9 @@ fn the_tpcb_branch_update_is_an_escrow_delta() {
         Some(EscrowDelta {
             delta: -4321,
             min_bound: None,
-            max_bound: None
+            max_bound: None,
+            where_min: None,
+            where_max: None,
         })
     );
 }
@@ -166,7 +168,9 @@ fn only_the_primary_keys_equality_is_a_key() {
             Some(EscrowDelta {
                 delta: 1,
                 min_bound: None,
-                max_bound: None
+                max_bound: None,
+                where_min: None,
+                where_max: None,
             }),
             "{sql}"
         );
@@ -187,7 +191,7 @@ fn only_the_primary_keys_equality_is_a_key() {
     );
 }
 
-/// `AC-NS.2.1`: bounds no value meets (`WHERE b >= 10 AND b <= 5`, or a `CHECK` against a
+/// `AC-NS.2.1`: bounds no value meets (`CHECK (b >= 10 AND b <= 5)`, or a `CHECK` against a
 /// `WHERE`) match no row, so the update runs as a read-modify-write that updates none. Expect no
 /// escrow delta; bounds that meet in one value still classify.
 #[test]
@@ -204,27 +208,29 @@ fn bounds_no_value_meets_are_not_an_escrow_delta() {
     };
     assert_eq!(
         classify(
-            "UPDATE t SET b = b + 0 WHERE id = 1 AND b >= 10 AND b <= 5",
-            None
+            "UPDATE t SET b = b - 1 WHERE id = 1",
+            Some("UPDATE t SET b = 0 WHERE b >= 10 AND b <= 5")
         ),
         None
     );
     assert_eq!(
         classify(
-            "UPDATE t SET b = b + 0 WHERE id = 1 AND b >= 10",
+            "UPDATE t SET b = b - 1 WHERE id = 1 AND b >= 10",
             Some("UPDATE t SET b = 0 WHERE b <= 5")
         ),
         None
     );
     assert_eq!(
         classify(
-            "UPDATE t SET b = b + 0 WHERE id = 1 AND b >= 5 AND b <= 5",
-            None
+            "UPDATE t SET b = b - 5 WHERE id = 1 AND b >= 10",
+            Some("UPDATE t SET b = 0 WHERE b <= 5")
         ),
         Some(EscrowDelta {
-            delta: 0,
-            min_bound: Some(5),
-            max_bound: Some(5)
+            delta: -5,
+            min_bound: None,
+            max_bound: Some(5),
+            where_min: Some(5),
+            where_max: None,
         })
     );
 }
@@ -265,17 +271,123 @@ fn a_guard_sum_that_can_overflow_is_not_an_escrow_delta() {
         Some(EscrowDelta {
             delta: 5,
             min_bound: Some(0),
-            max_bound: Some(100)
+            max_bound: Some(100),
+            where_min: None,
+            where_max: None,
         })
     );
     assert_eq!(
         classify("UPDATE t SET b = b - 5 WHERE id = 1 AND b >= 5", None),
         Some(EscrowDelta {
             delta: -5,
-            min_bound: Some(0),
-            max_bound: None
+            min_bound: None,
+            max_bound: None,
+            where_min: Some(0),
+            where_max: None,
         })
     );
+}
+
+fn classify_b(sql: &str, check: Option<&str>) -> Option<EscrowDelta> {
+    let (value, where_clause) = parse_update(sql);
+    let where_clause = where_clause.unwrap();
+    let check = check.map(parse_predicate);
+    let mut guards = vec![Guard::Where(&where_clause)];
+    if let Some(check) = &check {
+        guards.push(Guard::Check(check));
+    }
+    classify_escrow_update("b", "id", &value, &guards, &params(&[]))
+}
+
+/// `AC-NS.2.1`: a reservation moves only the edge its delta moves and reads the other as it
+/// stands, sound for a bound every reservation shares (a `CHECK`) but not for two statements'
+/// opposite `WHERE` predicates: `b + 10 WHERE b >= 50` beside `b - 10 WHERE b <= 50` would both
+/// pass on `b = 50` and leave `b` matching neither (G2 write skew). Expect a `WHERE` bound
+/// against the delta's direction, or on a zero delta, not classified; a `CHECK` bound either way
+/// still classified.
+#[test]
+fn a_where_bound_against_the_deltas_direction_is_not_an_escrow_delta() {
+    for sql in [
+        "UPDATE t SET b = b + 10 WHERE id = 1 AND b >= 50",
+        "UPDATE t SET b = b - 10 WHERE id = 1 AND b <= 50",
+        "UPDATE t SET b = b + 10 WHERE id = 1 AND b + 10 > 60",
+        "UPDATE t SET b = b + 0 WHERE id = 1 AND b >= 5",
+        "UPDATE t SET b = b + 0 WHERE id = 1 AND b <= 5",
+    ] {
+        assert_eq!(classify_b(sql, None), None, "{sql}");
+    }
+    assert_eq!(
+        classify_b(
+            "UPDATE t SET b = b + 10 WHERE id = 1",
+            Some("UPDATE t SET b = 0 WHERE b >= 0 AND b <= 100")
+        ),
+        Some(EscrowDelta {
+            delta: 10,
+            min_bound: Some(0),
+            max_bound: Some(100),
+            where_min: None,
+            where_max: None,
+        })
+    );
+}
+
+/// `qualified.b` may name another table's `b`. Expect a guard naming the column qualified not
+/// read as a bound on it, so the update is not classified.
+#[test]
+fn a_qualified_column_in_a_guard_is_not_a_bound() {
+    assert_eq!(
+        classify_b(
+            "UPDATE t SET b = b - 10 WHERE id = 1 AND other.b >= 50",
+            None
+        ),
+        None
+    );
+}
+
+/// `AC-NS.2.1`, SQLSTATE `22003`: `UPDATE t SET b = b - 5 WHERE id = 1 AND b >= 5` on an `int4`
+/// `b = i32::MIN + 2` tests `b >= 5` before it computes `b - 5`: the row is unmatched and nothing
+/// overflows. Expect `Constraint` (no row), and likewise `b + 5 WHERE b <= 0` at
+/// `i32::MAX - 2`; `CHECK (b >= 0)` and `WHERE b - 5 >= 0` compute `b - 5` first: expect
+/// `IntegerOverflow`.
+#[test]
+fn a_bare_where_bound_that_fails_refuses_as_unmatched_before_the_domain() {
+    let int4 = |value: i64| {
+        EscrowSlot::seeded(Some(value), IntDomain::Int4)
+            .unwrap()
+            .unwrap()
+    };
+    let low = i64::from(i32::MIN) + 2;
+    let high = i64::from(i32::MAX) - 2;
+
+    let unmatched = classify_b("UPDATE t SET b = b - 5 WHERE id = 1 AND b >= 5", None).unwrap();
+    assert!(matches!(
+        int4(low).reserve(unmatched),
+        Err(LimboError::Constraint(_))
+    ));
+    let unmatched = classify_b("UPDATE t SET b = b + 5 WHERE id = 1 AND b <= 0", None).unwrap();
+    assert!(matches!(
+        int4(high).reserve(unmatched),
+        Err(LimboError::Constraint(_))
+    ));
+
+    let checked = classify_b(
+        "UPDATE t SET b = b - 5 WHERE id = 1",
+        Some("UPDATE t SET b = 0 WHERE b >= 0"),
+    )
+    .unwrap();
+    assert!(matches!(
+        int4(low).reserve(checked),
+        Err(LimboError::IntegerOverflow)
+    ));
+    let computed = classify_b("UPDATE t SET b = b - 5 WHERE id = 1 AND b - 5 >= 0", None).unwrap();
+    assert!(matches!(
+        int4(low).reserve(computed),
+        Err(LimboError::IntegerOverflow)
+    ));
+
+    let matched = classify_b("UPDATE t SET b = b - 5 WHERE id = 1 AND b >= 5", None).unwrap();
+    let slot = int4(12);
+    assert_eq!(slot.reserve(matched).unwrap().commit().unwrap(), 7);
 }
 
 /// An `int4` column's escrow: reservations that could carry it past `i32::MAX` or below

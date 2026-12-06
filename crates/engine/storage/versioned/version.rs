@@ -2869,22 +2869,14 @@ struct Span {
     to: Option<ReadKey>,
 }
 
-/// Bytes a `FxHashSet<u64>` of `capacity` holds: hashbrown keeps `capacity` at all but one of
-/// its buckets below 8 and 7/8 of them above, each bucket a `u64` and one control byte, plus one
-/// SIMD group of trailing control bytes, 16 on SSE2, the widest (hashbrown `raw/mod.rs`,
-/// `bucket_mask_to_capacity` and `Group::WIDTH`).
+/// Bytes a `FxHashSet<u64>` of `capacity` holds: the buckets hashbrown gives that capacity
+/// ([`swiss_buckets`]), each a `u64` and one control byte, plus one SIMD group of trailing control
+/// bytes, 16 on SSE2, the widest (hashbrown `raw/mod.rs`, `Group::WIDTH`).
 fn whole_set_bytes(capacity: usize) -> u64 {
     if capacity == 0 {
         return 0;
     }
-    let buckets = if capacity < 8 {
-        capacity.saturating_add(1)
-    } else {
-        capacity
-            .checked_div(7)
-            .unwrap_or(capacity)
-            .saturating_mul(8)
-    };
+    let buckets = swiss_buckets(capacity).unwrap_or(usize::MAX);
     let bytes = buckets
         .saturating_mul(size_of::<u64>().saturating_add(1))
         .saturating_add(size_of::<u128>());
@@ -4871,6 +4863,7 @@ impl Txn {
                 > self
                     .ewma_reads_len
                     .saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER)
+                || memory::has_waiters()
             {
                 self.reads.whole_trees = FxHashSet::default();
             }
@@ -6142,7 +6135,8 @@ impl Clock {
     /// (`committed_floor`, raised before its status reads committed). Reads the lanes before
     /// `visible`, and a seal ([`Clock::seal_locked`]) publishes `visible` before it zeroes the
     /// lanes, so a lane read as zeroed by a seal is followed by a `visible` that holds what the
-    /// seal folded in: no commit is missed.
+    /// seal folded in: no commit is missed. An upper bound, not an exact watermark: it may pass
+    /// `visible` by one where a commit's status write failed after `committed_floor` was raised.
     pub(crate) fn newest_committed(&self) -> Ts {
         let unsealed = self
             .par_lanes
@@ -12752,7 +12746,19 @@ impl Versioned {
                 txn.read_bytes = read_bytes;
                 (Reads::default(), 0)
             } else {
-                (reads, read_bytes)
+                // Validation reads the points and spans alone: the whole-tree set goes back to
+                // `txn`'s pooled reads, emptied, with its capacity's charge and this
+                // transaction's read count for the scratch's sizing, before the commit
+                // publishes; the kept commit is charged for the rest.
+                txn.reads.whole_trees = std::mem::take(&mut reads.whole_trees);
+                txn.reads.whole_trees.clear();
+                txn.reads.used = reads
+                    .used
+                    .max(reads.points.len().saturating_add(reads.spans.len()));
+                reads.whole_mask = 0;
+                let whole_bytes = whole_set_bytes(txn.reads.whole_trees.capacity()).min(read_bytes);
+                txn.read_bytes = whole_bytes;
+                (reads, read_bytes.saturating_sub(whole_bytes))
             }
         } else {
             (Reads::default(), 0)
@@ -14408,13 +14414,7 @@ impl Versioned {
             *batch_freed = 0;
         }
         let kept_reads = if keep_reads {
-            // Validation reads the spans and points alone: the whole-tree set goes back to the
-            // pooled reads, emptied, its capacity charged with theirs when the transaction ends.
-            let mut kept = std::mem::take(reads);
-            reads.whole_trees = std::mem::take(&mut kept.whole_trees);
-            reads.whole_trees.clear();
-            kept.whole_mask = 0;
-            kept
+            std::mem::take(reads)
         } else {
             Reads::default()
         };
@@ -20604,6 +20604,63 @@ mod whole_tree_reads {
             held,
             "the reads' charge given back"
         );
+    }
+
+    /// `AC-NS.2.1`: under SSI with a reader open, a transaction reads tree 3 whole, writes a row
+    /// and commits keeping its scratch, three rounds over one scratch. Expect the kept commit to
+    /// hold the whole-tree span but no whole-tree set (capacity 0), the scratch to keep the set
+    /// emptied with its room, and the budget's holding the same after each round once the reader
+    /// is gone and a later commit prunes what was kept for it.
+    #[test]
+    fn an_ssi_commit_pools_its_whole_tree_set_in_the_scratch_not_the_kept_commit() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
+        let v = Versioned::new(4096, 4, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Ssi);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut scratch = Some(TxnScratch::new(v.clock.budget()));
+        let mut held_after = Vec::new();
+        for _ in 0..3 {
+            let reader = v.clock.begin().unwrap();
+            let mut w = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            v.keep_read(&mut w, 3, None, None).unwrap();
+            assert!(w.reads.whole(3));
+            t.put(&v.pool, &mut d, &v.clock, &mut w, b"k", b"v")
+                .unwrap();
+            let (_, kept_scratch) = v
+                .commit_logged_returning_scratch(w, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap();
+            let kept_scratch = kept_scratch.unwrap();
+            assert!(
+                kept_scratch.reads.whole_trees.capacity() > 0,
+                "the whole-tree set's room went back to the scratch"
+            );
+            assert!(kept_scratch.reads.whole_trees.is_empty());
+            {
+                let recent = v.recent.read();
+                assert!(
+                    recent.iter().any(|c| !c.reads.spans.is_empty()),
+                    "the whole-tree span kept for the reader"
+                );
+                assert!(recent.iter().all(|c| c.reads.whole_trees.capacity() == 0));
+            }
+            v.abort(reader, &mut d).unwrap();
+            let mut later = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut later, b"j", b"v")
+                .unwrap();
+            v.commit(later, &mut d).unwrap();
+            v.collect(&mut d).unwrap();
+            held_after.push(v.clock.budget().held());
+            scratch = Some(kept_scratch);
+        }
+        assert!(
+            held_after.windows(2).all(|w| w[0] == w[1]),
+            "the budget's holding drifted: {held_after:?}"
+        );
+        let with_scratch = v.clock.budget().held();
+        drop(scratch);
+        assert!(v.clock.budget().held() <= with_scratch);
     }
 
     /// `AC-NS.2.1`: a walk kept as a span from the least key to `m`, then one from `m` to the

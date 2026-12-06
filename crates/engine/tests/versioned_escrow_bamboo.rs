@@ -675,7 +675,9 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         Some(EscrowDelta {
             delta: -10,
             min_bound: Some(0),
-            max_bound: None
+            max_bound: None,
+            where_min: None,
+            where_max: None,
         })
     );
     assert_eq!(
@@ -687,7 +689,9 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         Some(EscrowDelta {
             delta: 5,
             min_bound: None,
-            max_bound: Some(100)
+            max_bound: Some(100),
+            where_min: None,
+            where_max: None,
         })
     );
     assert_eq!(
@@ -695,7 +699,9 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         Some(EscrowDelta {
             delta: 1,
             min_bound: None,
-            max_bound: None
+            max_bound: None,
+            where_min: None,
+            where_max: None,
         })
     );
     assert_eq!(
@@ -707,7 +713,9 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         Some(EscrowDelta {
             delta: -3,
             min_bound: Some(11),
-            max_bound: None
+            max_bound: None,
+            where_min: None,
+            where_max: None,
         })
     );
 
@@ -719,15 +727,19 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         Some(EscrowDelta {
             delta: -10,
             min_bound: Some(0),
-            max_bound: None
+            max_bound: None,
+            where_min: None,
+            where_max: None,
         })
     );
     assert_eq!(
         classify_escrow_update("bal", "id", &value, &[Guard::Where(&predicate)], &no_params),
         Some(EscrowDelta {
             delta: -10,
-            min_bound: Some(-10),
-            max_bound: None
+            min_bound: None,
+            max_bound: None,
+            where_min: Some(-10),
+            where_max: None,
         })
     );
 
@@ -741,8 +753,10 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
             key: vec![0x2a],
             col_idx: 1,
             delta: -10,
-            min_bound: Some(0),
-            max_bound: None
+            min_bound: None,
+            max_bound: None,
+            where_min: Some(0),
+            where_max: None,
         }
     );
 }
