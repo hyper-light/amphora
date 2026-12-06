@@ -93,6 +93,11 @@ beside it, or a typed refusal naming the platform. `unsafe` is denied; where an 
 its file is named here with the reason, and every block carries a `// SAFETY:` comment stating its
 invariant. Named: `crates/engine/storage/versioned/uring.rs` (io_uring's push of a write
 whose bytes the kernel reads later; the engine's `io_uring` feature, Linux only);
+`crates/engine/storage/versioned/io_ring.rs` (platform async I/O ring FFI behind `#[cfg]`
+submodules: macOS `kqueue`/`kevent`/`fcntl`/`pread`/`pwrite`, Linux `io_uring` SQE/fixed-buffer
+submission over pinned slab banks, and Windows dynamically loaded `CreateIoRing`/`BuildIoRing*`
+including `FILE_FLUSH_MIN_METADATA` with `FILE_FLUSH_DEFAULT` fallback and IOCP
+`ReadFile`/`WriteFile`/`FlushFileBuffers` fallback);
 `crates/engine/storage/versioned/memory.rs` (the machine's memory and virtual-memory page size,
 for default budgets and VM alignment: `sysconf` on Unix, `GlobalMemoryStatusEx`/`GetSystemInfo`
 on Windows); `crates/engine/storage/buffer_pool.rs` (`mod arena`: page-aligned virtual-memory

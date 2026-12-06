@@ -415,8 +415,9 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   pgbench runs each built-in script at `-M simple`, `extended` and `prepared`, `-c 1` and `-c 8`, its start-up vacuum and truncate with it, on both servers.
 - `ALTER TABLE ... ADD [CONSTRAINT ...] FOREIGN KEY`, step `f` of `pgbench -i` among them, lowers to the engine's key
   (PG-W3A), and a session's keys are enforced from its start: an orphan row and a change of a referenced key are refused
-  `23503`, and `ON UPDATE CASCADE` carries a parent's new key (T-PG.9.3, over a socket). DELETE has no ported grammar
-  action yet, so it refuses `0A000` and `ON DELETE` actions are reached only through the engine. TRUNCATE of a
+  `23503`, and `ON UPDATE CASCADE` carries a parent's new key (T-PG.9.3, over a socket). DELETE parses to 19's
+  DeleteStmt (T-PG.6.3), but analysis has no DELETE yet: it refuses `0A000`, at Parse under the extended protocol, and
+  `ON DELETE` actions are reached only through the engine. TRUNCATE of a
   referenced table is refused `23503` by the engine's key check, where 19 refuses `0A000` (`heap_truncate_check_FKs`).
 
 **Against the 10x bar.** Arithmetic and comparison on the hot path lower to the engine's own
@@ -1039,7 +1040,7 @@ correctly. A unit that outgrows its hour splits at its check.
 | 3 | The oracle: 19's own `raw_parser` taken out of `REL_19_0` by libpg_query's extraction, without its patches, with tree output, in a test-only crate | It refuses `SELECT $1abc` and `NOTIFY ch, $1` as 19 does, and gives a verdict for every statement of 19's regression SQL |
 | 4 | The scanner: flex tables from 19's `scan.l` (11 exclusive start conditions, `yyless`), the Rust scan loop, its actions, `parser.c`'s filter | Every statement of 19's regression SQL scans to the oracle's tokens; fuzzed input never panics |
 | 5 | The grammar tables from 19's `gram.y`, the Rust LR loop, every rule refusing `0A000` | Every statement of 19's regression SQL accepted or rejected as the oracle does, at the same position |
-| 6 | Actions for the statements pgbench and psql send (SELECT, INSERT, UPDATE, DELETE, BEGIN, END, COPY, CREATE and DROP TABLE, TRUNCATE, VACUUM, ALTER TABLE ADD PRIMARY KEY, SET, SHOW) | Their parse trees equal the oracle's |
+| 6 | Actions for the statements pgbench and psql send (SELECT, INSERT, UPDATE, DELETE, BEGIN, END, COPY, CREATE and DROP TABLE, TRUNCATE, VACUUM, ALTER TABLE ADD PRIMARY KEY, SET, SHOW) | Their parse trees equal the oracle's; DELETE's does (T-PG.6.3), and analysis refuses it `0A000` until it has a DELETE |
 | 7 | The catalog core: the vendored `.dat` tables, `pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`, OIDs, `search_path` | Built-in `pg_type` rows equal 19's; name resolution tests |
 | 8 | Analysis for int4, int8, text, char(n), `"char"`, timestamp, timestamptz (and the assignment cast between them under the session's `TimeZone`), `regclass`, and their operators and casts, with SQLSTATEs | `SELECT 1` is int4; `2147483647 + 1` is `22003`; `$1::pg_catalog.regclass` resolves a table; results typed as 19 types them |
 | 9 | Lowering into the planner and the keys of section 5 for those types; RowDescription and DataRow in text | TPC-B's statements on a small table give 19's rows |
