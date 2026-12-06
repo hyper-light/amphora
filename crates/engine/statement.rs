@@ -436,6 +436,7 @@ enum FastRowidState {
     Inactive,
     YieldedRow,
     Done,
+    Interrupted,
 }
 
 /// Amphora (PL.7): a run timed for the fitted cost model (`optimizer::cost_fit`): its counters
@@ -1203,7 +1204,7 @@ impl Statement {
     /// shown, the statement interrupted until its reset, and the interrupt ended with the run.
     #[cold]
     fn interrupt_fast_rowid_run(&mut self) -> StepResult {
-        self.fast_rowid_state = FastRowidState::Inactive;
+        self.fast_rowid_state = FastRowidState::Interrupted;
         self.state.result_row = None;
         self.clear_fast_rowid_registers();
         self.state.execution_state = ProgramExecutionState::Interrupted;
@@ -1235,6 +1236,9 @@ impl Statement {
             }
             FastRowidState::Done => {
                 return Ok(StepResult::Done);
+            }
+            FastRowidState::Interrupted => {
+                return Ok(StepResult::Interrupt);
             }
             FastRowidState::Inactive => {}
         }
@@ -3796,9 +3800,10 @@ mod tests {
 
     /// Do: interrupt the connection while a stepped lookup's fast read is under way (the
     /// statement is its running root, so the interrupt is taken), for a row the read finds, a
-    /// rowid it does not hold, and a row it leaves to the VDBE (an overflowing record). Expect:
-    /// the step answers `Interrupt`, never the row or `Done`, and the interrupt ends with the
-    /// run; after a reset the lookup answers as before (`AC-NS.2.1`).
+    /// rowid it does not hold, and a row it leaves to the VDBE (an overflowing record), then
+    /// step again without a reset. Expect: both steps answer `Interrupt`, never the row or
+    /// `Done`, with no row shown, and the interrupt ends with the run; after a reset the
+    /// lookup answers as before (`AC-NS.2.1`).
     #[test]
     fn rowid_point_lookup_step_ends_its_run_on_an_interrupt_taken_during_its_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -3822,6 +3827,17 @@ mod tests {
                 !conn.is_interrupted(),
                 "id {id}: the interrupt ended with the run"
             );
+            assert!(stmt.row().is_none(), "id {id}: no row is shown");
+            assert_eq!(
+                stmt.execution_state(),
+                ProgramExecutionState::Interrupted,
+                "id {id}"
+            );
+            let again = stmt.step();
+            assert!(
+                matches!(again, Ok(StepResult::Interrupt)),
+                "id {id}: the run stays interrupted until its reset: {again:?}"
+            );
             stmt.reset().unwrap();
             bind_point(&mut stmt, id);
             let rows = stepped_rows(&mut stmt);
@@ -3833,9 +3849,10 @@ mod tests {
     }
 
     /// Do: step a lookup to the row the fast path found, then interrupt the statement, or the
-    /// connection it is the running root of, before stepping again. Expect: that step answers
-    /// `Interrupt`, never `Done`, and the interrupt ends with the run; after a reset the lookup
-    /// answers its row (`AC-NS.2.1`).
+    /// connection it is the running root of, before stepping again, twice without a reset.
+    /// Expect: both steps answer `Interrupt`, never `Done` or the row again, with no row shown,
+    /// and the interrupt ends with the run; after a reset the lookup answers its row
+    /// (`AC-NS.2.1`).
     #[test]
     fn rowid_point_lookup_step_ends_its_run_on_an_interrupt_after_its_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -3866,6 +3883,21 @@ mod tests {
             assert!(
                 !conn.is_interrupted(),
                 "connection {interrupt_connection}: the interrupt ended with the run"
+            );
+            assert!(
+                stmt.row().is_none(),
+                "connection {interrupt_connection}: no row is shown"
+            );
+            assert_eq!(
+                stmt.execution_state(),
+                ProgramExecutionState::Interrupted,
+                "connection {interrupt_connection}"
+            );
+            let again = stmt.step();
+            assert!(
+                matches!(again, Ok(StepResult::Interrupt)),
+                "connection {interrupt_connection}: the run stays interrupted until its reset, \
+                 never showing its row twice: {again:?}"
             );
             stmt.reset().unwrap();
             bind_point(&mut stmt, 1);

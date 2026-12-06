@@ -724,10 +724,17 @@ mod tests {
                 vec![vec![Value::from_i64(1), Value::from_text("off-sync")]]
             );
             let delta = stmt.metrics().insn_executed - before;
-            assert!(
-                !expect_fast || delta == 0,
-                "expected fast path under synchronous = OFF, got {delta}"
-            );
+            if expect_fast {
+                assert_eq!(
+                    delta, 0,
+                    "expected fast path under synchronous = OFF, got {delta}"
+                );
+            } else {
+                assert!(
+                    delta > 0,
+                    "expected the VDBE right after the pragma, got {delta}"
+                );
+            }
         }
         conn.execute("PRAGMA synchronous = FULL").unwrap();
 
