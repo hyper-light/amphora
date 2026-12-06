@@ -608,7 +608,740 @@ mod cache {
     }
 }
 
+/// Maximum byte length of a single SQLite varint (SQLite file format §2.1).
+pub(super) const SQLITE_MAX_VARINT_BYTES: usize = 9;
+
+/// Pre-resolved numeric storage decoding action for one referenced column in a SQLite record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectColKind {
+    Null,
+    I8,
+    I16,
+    I24,
+    I32,
+    I48,
+    I64,
+    I8AsReal,
+    I16AsReal,
+    I24AsReal,
+    I32AsReal,
+    I48AsReal,
+    I64AsReal,
+    F64,
+    /// Constant `(bits, is_null)` requiring zero payload byte loads (`ConstZero`, `ConstOne`, or
+    /// `PastEnd` schema default).
+    Const {
+        bits: u64,
+        is_null: u8,
+    },
+}
+
+/// Byte offset within a SQLite record payload and pre-resolved decoding kind for one referenced
+/// column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirectColLoc {
+    pub(super) payload_offset: usize,
+    pub(super) kind: DirectColKind,
+}
+
+/// Static decode specification for one referenced column written directly into a
+/// `copy_patch::Batch` input slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirectColSpec {
+    pub(super) column: usize,
+    pub(super) batch_slot: usize,
+    pub(super) want: crate::vdbe::copy_patch::ColumnType,
+    pub(super) real_affinity: bool,
+    pub(super) default_encoded: Option<(u64, u8)>,
+}
+
+#[inline(always)]
+fn read_varint_direct(slice: &[u8], pos: &mut usize) -> Option<u64> {
+    let b0 = *slice.get(*pos)?;
+    if b0 < 0x80 {
+        *pos = pos.checked_add(1)?;
+        return Some(u64::from(b0));
+    }
+    let (val, len) = crate::storage::sqlite3_ondisk::read_varint(slice.get(*pos..)?).ok()?;
+    *pos = pos.checked_add(len)?;
+    Some(val)
+}
+
+#[inline(always)]
+fn serial_type_size_direct(serial_type: u64) -> Option<usize> {
+    match serial_type {
+        0 | 8 | 9 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        4 => Some(4),
+        5 => Some(6),
+        6 | 7 => Some(8),
+        10 | 11 => None,
+        n => {
+            let delta = if (n & 1) == 0 {
+                n.checked_sub(12)?
+            } else {
+                n.checked_sub(13)?
+            };
+            usize::try_from(delta.wrapping_shr(1)).ok()
+        }
+    }
+}
+
+#[inline(always)]
+fn classify_direct_kind(serial_type: u64, spec: &DirectColSpec) -> Option<DirectColKind> {
+    use crate::vdbe::copy_patch::ColumnType;
+    match (serial_type, spec.want, spec.real_affinity) {
+        (0, _, _) => Some(DirectColKind::Null),
+        (1, ColumnType::Int, _) => Some(DirectColKind::I8),
+        (2, ColumnType::Int, _) => Some(DirectColKind::I16),
+        (3, ColumnType::Int, _) => Some(DirectColKind::I24),
+        (4, ColumnType::Int, _) => Some(DirectColKind::I32),
+        (5, ColumnType::Int, _) => Some(DirectColKind::I48),
+        (6, ColumnType::Int, _) => Some(DirectColKind::I64),
+        (8, ColumnType::Int, _) => Some(DirectColKind::Const {
+            bits: 0,
+            is_null: 0,
+        }),
+        (9, ColumnType::Int, _) => Some(DirectColKind::Const {
+            bits: 1,
+            is_null: 0,
+        }),
+        (1, ColumnType::Real, true) => Some(DirectColKind::I8AsReal),
+        (2, ColumnType::Real, true) => Some(DirectColKind::I16AsReal),
+        (3, ColumnType::Real, true) => Some(DirectColKind::I24AsReal),
+        (4, ColumnType::Real, true) => Some(DirectColKind::I32AsReal),
+        (5, ColumnType::Real, true) => Some(DirectColKind::I48AsReal),
+        (6, ColumnType::Real, true) => Some(DirectColKind::I64AsReal),
+        (7, ColumnType::Real, _) => Some(DirectColKind::F64),
+        (8, ColumnType::Real, true) => Some(DirectColKind::Const {
+            bits: 0.0f64.to_bits(),
+            is_null: 0,
+        }),
+        (9, ColumnType::Real, true) => Some(DirectColKind::Const {
+            bits: 1.0f64.to_bits(),
+            is_null: 0,
+        }),
+        _ => None,
+    }
+}
+
+/// Fast prefix equality check specialized for short record header prefixes (`1..=8` bytes) to
+/// avoid libc `memcmp` call overhead on the per-row fast path.
+#[inline(always)]
+pub(super) fn prefix_matches(payload: &[u8], prefix: &[u8]) -> bool {
+    let Some(head) = payload.get(..prefix.len()) else {
+        return false;
+    };
+    match (head, prefix) {
+        ([a0], [b0]) => a0 == b0,
+        ([a0, a1], [b0, b1]) => u16::from_ne_bytes([*a0, *a1]) == u16::from_ne_bytes([*b0, *b1]),
+        ([a0, a1, a2], [b0, b1, b2]) => {
+            u16::from_ne_bytes([*a0, *a1]) == u16::from_ne_bytes([*b0, *b1]) && a2 == b2
+        }
+        ([a0, a1, a2, a3], [b0, b1, b2, b3]) => {
+            u32::from_ne_bytes([*a0, *a1, *a2, *a3]) == u32::from_ne_bytes([*b0, *b1, *b2, *b3])
+        }
+        ([a0, a1, a2, a3, a4], [b0, b1, b2, b3, b4]) => {
+            u32::from_ne_bytes([*a0, *a1, *a2, *a3]) == u32::from_ne_bytes([*b0, *b1, *b2, *b3])
+                && a4 == b4
+        }
+        ([a0, a1, a2, a3, a4, a5], [b0, b1, b2, b3, b4, b5]) => {
+            u32::from_ne_bytes([*a0, *a1, *a2, *a3]) == u32::from_ne_bytes([*b0, *b1, *b2, *b3])
+                && u16::from_ne_bytes([*a4, *a5]) == u16::from_ne_bytes([*b4, *b5])
+        }
+        ([a0, a1, a2, a3, a4, a5, a6], [b0, b1, b2, b3, b4, b5, b6]) => {
+            u32::from_ne_bytes([*a0, *a1, *a2, *a3]) == u32::from_ne_bytes([*b0, *b1, *b2, *b3])
+                && u32::from_ne_bytes([*a3, *a4, *a5, *a6])
+                    == u32::from_ne_bytes([*b3, *b4, *b5, *b6])
+        }
+        ([a0, a1, a2, a3, a4, a5, a6, a7], [b0, b1, b2, b3, b4, b5, b6, b7]) => {
+            u64::from_ne_bytes([*a0, *a1, *a2, *a3, *a4, *a5, *a6, *a7])
+                == u64::from_ne_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7])
+        }
+        _ => head == prefix,
+    }
+}
+
+/// Parses a SQLite record header prefix up to the highest column in `specs` (sorted ascending by
+/// `DirectColSpec::column`, non-empty), populating `out_locs` 1:1 with `specs`. Returns
+/// `Some((prefix_len, min_payload_len))` or `None` on corrupt/truncated records, reserved serial
+/// types, or incompatible dynamic types.
+pub(super) fn parse_layout_into(
+    payload: &[u8],
+    specs: &[DirectColSpec],
+    out_locs: &mut Vec<DirectColLoc>,
+) -> Option<(usize, usize)> {
+    let max_col = specs.last()?.column;
+    out_locs.clear();
+
+    let mut hdr_pos = 0usize;
+    let header_size = usize::try_from(read_varint_direct(payload, &mut hdr_pos)?).ok()?;
+    if header_size < hdr_pos || header_size > payload.len() {
+        return None;
+    }
+    let header = payload.get(..header_size)?;
+
+    let mut data_offset = 0usize;
+    let mut col_idx = 0usize;
+    let mut next_spec = 0usize;
+
+    while next_spec < specs.len() && hdr_pos < header_size {
+        let serial_type = read_varint_direct(header, &mut hdr_pos)?;
+        let width = serial_type_size_direct(serial_type)?;
+        let payload_offset = header_size.checked_add(data_offset)?;
+        while let Some(spec) = specs.get(next_spec) {
+            if spec.column != col_idx {
+                break;
+            }
+            let kind = classify_direct_kind(serial_type, spec)?;
+            out_locs.push(DirectColLoc {
+                payload_offset,
+                kind,
+            });
+            next_spec = next_spec.checked_add(1)?;
+        }
+        data_offset = data_offset.checked_add(width)?;
+        if col_idx == max_col {
+            break;
+        }
+        col_idx = col_idx.checked_add(1)?;
+    }
+
+    while let Some(spec) = specs.get(next_spec) {
+        let (bits, is_null) = spec.default_encoded?;
+        out_locs.push(DirectColLoc {
+            payload_offset: header_size,
+            kind: DirectColKind::Const { bits, is_null },
+        });
+        next_spec = next_spec.checked_add(1)?;
+    }
+
+    let min_payload_len = header_size.checked_add(data_offset)?;
+    if payload.len() < min_payload_len {
+        return None;
+    }
+    Some((hdr_pos, min_payload_len))
+}
+
+/// Decodes one numeric or NULL value directly from `payload` at `loc` into `copy_patch::Batch`
+/// `(bits, is_null)` encoding, converting stored IEEE-754 `NaN` to SQL `NULL` to match
+/// `decode_serial_type_into_register`.
+#[inline(always)]
+pub(super) fn decode_direct_value(payload: &[u8], loc: DirectColLoc) -> Option<(u64, u8)> {
+    match loc.kind {
+        DirectColKind::Null => Some((0, 1)),
+        DirectColKind::Const { bits, is_null } => Some((bits, is_null)),
+        DirectColKind::I8 => {
+            let b0 = *payload.get(loc.payload_offset)?;
+            Some((i64::from(i8::from_be_bytes([b0])).cast_unsigned(), 0))
+        }
+        DirectColKind::I16 => {
+            let end = loc.payload_offset.checked_add(2)?;
+            let bytes = <[u8; 2]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            Some((i64::from(i16::from_be_bytes(bytes)).cast_unsigned(), 0))
+        }
+        DirectColKind::I24 => {
+            let end = loc.payload_offset.checked_add(3)?;
+            let [b0, b1, b2] = <[u8; 3]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            let sign = if b0 <= 0x7F { 0u8 } else { 0xFFu8 };
+            let v = i64::from_be_bytes([sign, sign, sign, sign, sign, b0, b1, b2]);
+            Some((v.cast_unsigned(), 0))
+        }
+        DirectColKind::I32 => {
+            let end = loc.payload_offset.checked_add(4)?;
+            let bytes = <[u8; 4]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            Some((i64::from(i32::from_be_bytes(bytes)).cast_unsigned(), 0))
+        }
+        DirectColKind::I48 => {
+            let end = loc.payload_offset.checked_add(6)?;
+            let [b0, b1, b2, b3, b4, b5] =
+                <[u8; 6]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            let sign = if b0 <= 0x7F { 0u8 } else { 0xFFu8 };
+            let v = i64::from_be_bytes([sign, sign, b0, b1, b2, b3, b4, b5]);
+            Some((v.cast_unsigned(), 0))
+        }
+        DirectColKind::I64 => {
+            let end = loc.payload_offset.checked_add(8)?;
+            let bytes = <[u8; 8]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            Some((i64::from_be_bytes(bytes).cast_unsigned(), 0))
+        }
+        DirectColKind::I8AsReal => {
+            let b0 = *payload.get(loc.payload_offset)?;
+            let v = i64::from(i8::from_be_bytes([b0]));
+            Some(((v as f64).to_bits(), 0))
+        }
+        DirectColKind::I16AsReal => {
+            let end = loc.payload_offset.checked_add(2)?;
+            let bytes = <[u8; 2]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            let v = i64::from(i16::from_be_bytes(bytes));
+            Some(((v as f64).to_bits(), 0))
+        }
+        DirectColKind::I24AsReal => {
+            let end = loc.payload_offset.checked_add(3)?;
+            let [b0, b1, b2] = <[u8; 3]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            let sign = if b0 <= 0x7F { 0u8 } else { 0xFFu8 };
+            let v = i64::from_be_bytes([sign, sign, sign, sign, sign, b0, b1, b2]);
+            Some(((v as f64).to_bits(), 0))
+        }
+        DirectColKind::I32AsReal => {
+            let end = loc.payload_offset.checked_add(4)?;
+            let bytes = <[u8; 4]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            let v = i64::from(i32::from_be_bytes(bytes));
+            Some(((v as f64).to_bits(), 0))
+        }
+        DirectColKind::I48AsReal => {
+            let end = loc.payload_offset.checked_add(6)?;
+            let [b0, b1, b2, b3, b4, b5] =
+                <[u8; 6]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            let sign = if b0 <= 0x7F { 0u8 } else { 0xFFu8 };
+            let v = i64::from_be_bytes([sign, sign, b0, b1, b2, b3, b4, b5]);
+            Some(((v as f64).to_bits(), 0))
+        }
+        DirectColKind::I64AsReal => {
+            let end = loc.payload_offset.checked_add(8)?;
+            let bytes = <[u8; 8]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            let v = i64::from_be_bytes(bytes);
+            Some(((v as f64).to_bits(), 0))
+        }
+        DirectColKind::F64 => {
+            let end = loc.payload_offset.checked_add(8)?;
+            let bytes = <[u8; 8]>::try_from(payload.get(loc.payload_offset..end)?).ok()?;
+            let val = f64::from_be_bytes(bytes);
+            if val.is_nan() {
+                Some((0, 1))
+            } else {
+                Some((val.to_bits(), 0))
+            }
+        }
+    }
+}
+
+/// Single-slot uniform-header prefix cache with 1-bit replacement hysteresis.
+///
+/// Caches the raw record header prefix `[0..prefix_len]` up to the highest referenced column and
+/// precomputed `(payload_offset, DirectColKind)` entries. An isolated outlier row (e.g., a NULL
+/// or narrower integer) parses into `miss_locs` without evicting the dominant layout; two
+/// consecutive misses promote the new layout. All buffers are pre-reserved once from the SQLite
+/// max varint bound (`9` bytes) and page size for zero steady-state allocations.
+#[derive(Debug)]
+pub(super) struct HeaderLayoutCache {
+    prefix: Vec<u8>,
+    min_payload_len: usize,
+    locs: Vec<DirectColLoc>,
+    miss_locs: Vec<DirectColLoc>,
+    last_was_miss: bool,
+}
+
+impl HeaderLayoutCache {
+    pub(super) fn new(specs: &[DirectColSpec], page_bytes: usize) -> Result<Self> {
+        let prefix_cap = specs.last().map_or(0, |s| {
+            s.column
+                .saturating_add(2)
+                .saturating_mul(SQLITE_MAX_VARINT_BYTES)
+                .min(page_bytes)
+        });
+        let mut prefix = Vec::new();
+        prefix.try_reserve_exact(prefix_cap).map_err(alloc_error)?;
+        let mut locs = Vec::new();
+        locs.try_reserve_exact(specs.len()).map_err(alloc_error)?;
+        let mut miss_locs = Vec::new();
+        miss_locs
+            .try_reserve_exact(specs.len())
+            .map_err(alloc_error)?;
+        Ok(Self {
+            prefix,
+            min_payload_len: 0,
+            locs,
+            miss_locs,
+            last_was_miss: false,
+        })
+    }
+
+    /// Resolves `payload`'s column offsets for `specs`, returning `(locs, fast_hit)` or `None` if
+    /// the cell must bail to row-at-a-time VDBE execution.
+    #[inline(always)]
+    pub(super) fn resolve_row(
+        &mut self,
+        payload: &[u8],
+        specs: &[DirectColSpec],
+    ) -> Option<(&[DirectColLoc], bool)> {
+        if !self.prefix.is_empty()
+            && payload.len() >= self.min_payload_len
+            && prefix_matches(payload, &self.prefix)
+        {
+            self.last_was_miss = false;
+            return Some((&self.locs, true));
+        }
+        self.resolve_row_slow(payload, specs)
+    }
+
+    #[inline(never)]
+    fn resolve_row_slow(
+        &mut self,
+        payload: &[u8],
+        specs: &[DirectColSpec],
+    ) -> Option<(&[DirectColLoc], bool)> {
+        if self.prefix.is_empty() {
+            let (prefix_len, min_payload_len) = parse_layout_into(payload, specs, &mut self.locs)?;
+            let prefix_slice = payload.get(..prefix_len)?;
+            if prefix_slice.len() > self.prefix.capacity() {
+                self.prefix
+                    .try_reserve(prefix_slice.len().saturating_sub(self.prefix.len()))
+                    .ok()?;
+            }
+            self.prefix.clear();
+            self.prefix.extend_from_slice(prefix_slice);
+            self.min_payload_len = min_payload_len;
+            self.last_was_miss = false;
+            return Some((&self.locs, false));
+        }
+
+        let (prefix_len, min_payload_len) = parse_layout_into(payload, specs, &mut self.miss_locs)?;
+        if self.last_was_miss {
+            let prefix_slice = payload.get(..prefix_len)?;
+            if prefix_slice.len() > self.prefix.capacity() {
+                self.prefix
+                    .try_reserve(prefix_slice.len().saturating_sub(self.prefix.len()))
+                    .ok()?;
+            }
+            self.prefix.clear();
+            self.prefix.extend_from_slice(prefix_slice);
+            self.min_payload_len = min_payload_len;
+            std::mem::swap(&mut self.locs, &mut self.miss_locs);
+            self.last_was_miss = false;
+            Some((&self.locs, false))
+        } else {
+            self.last_was_miss = true;
+            Some((&self.miss_locs, false))
+        }
+    }
+}
+
 pub(crate) mod fused;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod direct_tests {
+    use super::{decode_direct_value, prefix_matches, DirectColSpec, HeaderLayoutCache};
+    use crate::vdbe::copy_patch::ColumnType;
+
+    fn write_varint(out: &mut Vec<u8>, val: u64) {
+        let mut buf = [0u8; 9];
+        let n = crate::storage::sqlite3_ondisk::write_varint(&mut buf, val);
+        out.extend_from_slice(&buf[..n]);
+    }
+
+    fn build_record(cols: &[(u64, &[u8])]) -> Vec<u8> {
+        let mut hdr_body = Vec::new();
+        for &(st, _) in cols {
+            write_varint(&mut hdr_body, st);
+        }
+        // Account for the header_size varint length itself.
+        let mut hdr_len_bytes = 1usize;
+        loop {
+            let total = (hdr_body.len() + hdr_len_bytes) as u64;
+            let mut tmp = [0u8; 9];
+            let needed = crate::storage::sqlite3_ondisk::write_varint(&mut tmp, total);
+            if needed == hdr_len_bytes {
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&tmp[..needed]);
+                payload.extend_from_slice(&hdr_body);
+                for &(_, data) in cols {
+                    payload.extend_from_slice(data);
+                }
+                return payload;
+            }
+            hdr_len_bytes = needed;
+        }
+    }
+
+    #[test]
+    fn direct_decode_covers_all_serial_types_boundary_values_and_nan() {
+        let i24_neg = [0x80u8, 0x00, 0x00]; // -8_388_608
+        let i24_pos = [0x7Fu8, 0xFF, 0xFF]; // +8_388_607
+        let i48_neg = [0x80u8, 0x00, 0x00, 0x00, 0x00, 0x00]; // -140_737_488_355_328
+        let i48_pos = [0x7Fu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]; // +140_737_488_355_327
+        let neg_zero = (-0.0f64).to_be_bytes();
+        let nan_bytes = f64::NAN.to_be_bytes();
+        let i64_min = i64::MIN.to_be_bytes();
+        let i64_max = i64::MAX.to_be_bytes();
+        let i32_min = i32::MIN.to_be_bytes();
+        let i16_min = i16::MIN.to_be_bytes();
+        let i8_min = i8::MIN.to_be_bytes();
+
+        let rec = build_record(&[
+            (0, &[]),               // col 0: NULL
+            (1, &i8_min),           // col 1: i8::MIN
+            (2, &i16_min),          // col 2: i16::MIN
+            (3, &i24_neg),          // col 3: i24 min
+            (3, &i24_pos),          // col 4: i24 max
+            (4, &i32_min),          // col 5: i32::MIN
+            (5, &i48_neg),          // col 6: i48 min
+            (5, &i48_pos),          // col 7: i48 max
+            (6, &i64_min),          // col 8: i64::MIN
+            (6, &i64_max),          // col 9: i64::MAX
+            (7, &neg_zero),         // col 10: -0.0
+            (7, &nan_bytes),        // col 11: NaN -> NULL
+            (8, &[]),               // col 12: const 0
+            (9, &[]),               // col 13: const 1
+            (13 + 2 * 5, b"hello"), // col 14: unreferenced trailing TEXT
+        ]);
+
+        let specs: Vec<DirectColSpec> = vec![
+            DirectColSpec {
+                column: 0,
+                batch_slot: 0,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 1,
+                batch_slot: 1,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 2,
+                batch_slot: 2,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 3,
+                batch_slot: 3,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 4,
+                batch_slot: 4,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 5,
+                batch_slot: 5,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 6,
+                batch_slot: 6,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 7,
+                batch_slot: 7,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 8,
+                batch_slot: 8,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 9,
+                batch_slot: 9,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 10,
+                batch_slot: 10,
+                want: ColumnType::Real,
+                real_affinity: true,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 11,
+                batch_slot: 11,
+                want: ColumnType::Real,
+                real_affinity: true,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 12,
+                batch_slot: 12,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 13,
+                batch_slot: 13,
+                want: ColumnType::Real,
+                real_affinity: true,
+                default_encoded: Some((0, 1)),
+            },
+            // PastEnd column 20 with numeric default 77
+            DirectColSpec {
+                column: 20,
+                batch_slot: 14,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((77, 0)),
+            },
+        ];
+
+        let mut cache = HeaderLayoutCache::new(&specs, 4096).unwrap();
+        let (locs, hit) = cache.resolve_row(&rec, &specs).unwrap();
+        assert!(!hit);
+        let decoded: Vec<(u64, u8)> = locs
+            .iter()
+            .map(|&loc| decode_direct_value(&rec, loc).unwrap())
+            .collect();
+        assert_eq!(decoded[0], (0, 1));
+        assert_eq!(decoded[1], (i64::from(i8::MIN).cast_unsigned(), 0));
+        assert_eq!(decoded[2], (i64::from(i16::MIN).cast_unsigned(), 0));
+        assert_eq!(decoded[3], ((-8_388_608i64).cast_unsigned(), 0));
+        assert_eq!(decoded[4], (8_388_607u64, 0));
+        assert_eq!(decoded[5], (i64::from(i32::MIN).cast_unsigned(), 0));
+        assert_eq!(decoded[6], ((-140_737_488_355_328i64).cast_unsigned(), 0));
+        assert_eq!(decoded[7], (140_737_488_355_327u64, 0));
+        assert_eq!(decoded[8], (i64::MIN.cast_unsigned(), 0));
+        assert_eq!(decoded[9], (i64::MAX.cast_unsigned(), 0));
+        assert_eq!(decoded[10], ((-0.0f64).to_bits(), 0));
+        assert_eq!(decoded[11], (0, 1)); // NaN -> NULL
+        assert_eq!(decoded[12], (0, 0));
+        assert_eq!(decoded[13], (1.0f64.to_bits(), 0)); // ConstOne with RealAffinity
+        assert_eq!(decoded[14], (77, 0)); // PastEnd default
+    }
+
+    #[test]
+    fn header_cache_prefix_matches_ignores_trailing_text_and_keeps_dominant_on_isolated_outlier() {
+        let specs = [
+            DirectColSpec {
+                column: 0,
+                batch_slot: 0,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+            DirectColSpec {
+                column: 1,
+                batch_slot: 1,
+                want: ColumnType::Int,
+                real_affinity: false,
+                default_encoded: Some((0, 1)),
+            },
+        ];
+        let mut cache = HeaderLayoutCache::new(&specs, 4096).unwrap();
+
+        let rec_a = build_record(&[
+            (2, &1000i16.to_be_bytes()),
+            (2, &2000i16.to_be_bytes()),
+            (13 + 2 * 3, b"abc"),
+        ]);
+        // Same header_size (4 bytes) and same prefix cols (i16, i16), different trailing TEXT len
+        let rec_b = build_record(&[
+            (2, &3000i16.to_be_bytes()),
+            (2, &4000i16.to_be_bytes()),
+            (13 + 2 * 10, b"0123456789"),
+        ]);
+        // Isolated outlier: NULL in col 0
+        let rec_outlier = build_record(&[(0, &[]), (2, &500i16.to_be_bytes()), (13, b"")]);
+
+        let (_, hit0) = cache.resolve_row(&rec_a, &specs).unwrap();
+        assert!(!hit0);
+        let (locs_b, hit1) = cache.resolve_row(&rec_b, &specs).unwrap();
+        assert!(
+            hit1,
+            "trailing TEXT change with same header_size must fast-hit"
+        );
+        assert_eq!(decode_direct_value(&rec_b, locs_b[0]), Some((3000, 0)));
+        assert_eq!(decode_direct_value(&rec_b, locs_b[1]), Some((4000, 0)));
+
+        // One outlier misses without evicting dominant layout
+        let (locs_out, hit2) = cache.resolve_row(&rec_outlier, &specs).unwrap();
+        assert!(!hit2);
+        assert_eq!(decode_direct_value(&rec_outlier, locs_out[0]), Some((0, 1)));
+        assert_eq!(
+            decode_direct_value(&rec_outlier, locs_out[1]),
+            Some((500, 0))
+        );
+
+        // Dominant layout STILL hits immediately after one isolated outlier!
+        let (_, hit3) = cache.resolve_row(&rec_a, &specs).unwrap();
+        assert!(
+            hit3,
+            "1-bit hysteresis must retain dominant layout after single outlier"
+        );
+
+        // Two consecutive misses promote the new layout
+        let (_, hit4) = cache.resolve_row(&rec_outlier, &specs).unwrap();
+        assert!(!hit4);
+        let (_, hit5) = cache.resolve_row(&rec_outlier, &specs).unwrap();
+        assert!(!hit5);
+        let (_, hit6) = cache.resolve_row(&rec_outlier, &specs).unwrap();
+        assert!(
+            hit6,
+            "new layout must fast-hit after two consecutive misses"
+        );
+
+        // Verify short-prefix comparator across lengths 1..=10
+        for len in 1..=10usize {
+            let p: Vec<u8> = (0..len).map(|i| u8::try_from(i + 1).unwrap()).collect();
+            let mut matching = p.clone();
+            matching.extend_from_slice(&[0xAA, 0xBB]);
+            assert!(prefix_matches(&matching, &p));
+            let mut mismatch = matching.clone();
+            mismatch[len - 1] ^= 1;
+            assert!(!prefix_matches(&mismatch, &p));
+            assert!(!prefix_matches(&p[..len - 1], &p));
+        }
+    }
+
+    #[test]
+    fn direct_decode_bails_cleanly_on_corrupt_reserved_truncated_and_type_mismatch() {
+        let int_spec = [DirectColSpec {
+            column: 1,
+            batch_slot: 0,
+            want: ColumnType::Int,
+            real_affinity: false,
+            default_encoded: Some((0, 1)),
+        }];
+        let mut cache = HeaderLayoutCache::new(&int_spec, 4096).unwrap();
+
+        // Reserved serial type 10 in unreferenced prefix col 0 -> must bail
+        let rec_reserved_prefix = build_record(&[(10, &[]), (1, &[7])]);
+        assert!(cache.resolve_row(&rec_reserved_prefix, &int_spec).is_none());
+
+        // Reserved serial type 11 in referenced col 1 -> must bail
+        let rec_reserved_ref = build_record(&[(1, &[1]), (11, &[])]);
+        assert!(cache.resolve_row(&rec_reserved_ref, &int_spec).is_none());
+
+        // TEXT in referenced numeric col 1 -> must bail
+        let rec_text = build_record(&[(1, &[1]), (13 + 2 * 2, b"hi")]);
+        assert!(cache.resolve_row(&rec_text, &int_spec).is_none());
+
+        // F64 in Int-typed col 1 -> must bail
+        let rec_f64 = build_record(&[(1, &[1]), (7, &1.5f64.to_be_bytes())]);
+        assert!(cache.resolve_row(&rec_f64, &int_spec).is_none());
+
+        // Truncated payload -> must bail
+        let rec_ok = build_record(&[(13 + 2 * 3, b"abc"), (2, &42i16.to_be_bytes())]);
+        assert!(cache
+            .resolve_row(&rec_ok[..rec_ok.len() - 1], &int_spec)
+            .is_none());
+        // Full payload with unreferenced prefix TEXT -> must succeed
+        let (locs, _) = cache.resolve_row(&rec_ok, &int_spec).unwrap();
+        assert_eq!(decode_direct_value(&rec_ok, locs[0]), Some((42, 0)));
+    }
+}

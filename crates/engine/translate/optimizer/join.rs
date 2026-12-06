@@ -269,6 +269,7 @@ fn keep_carried(
     BestJoinOrderResult {
         best_plan: carried,
         best_ordered_plan,
+        filtered_table_rows: result.filtered_table_rows,
     }
 }
 
@@ -1679,6 +1680,22 @@ pub struct BestJoinOrderResult {
     pub best_plan: JoinN,
     /// The best plan for the given order target, if it isn't the overall best.
     pub best_ordered_plan: Option<JoinN>,
+    /// Single-table locally filtered row estimates from `JoinedSetRows`, indexed by table position
+    /// in `joined_tables` (for RPT+ predicate transfer selectivity without picked constants).
+    pub filtered_table_rows: Vec<f64>,
+}
+
+fn singleton_filtered_rows(
+    num_tables: usize,
+    set_rows: &mut JoinedSetRows<'_>,
+) -> Result<Vec<f64>> {
+    let mut rows = Vec::with_capacity(num_tables);
+    for idx in 0..num_tables {
+        let mut mask = TableMask::default();
+        mask.set(idx)?;
+        rows.push(set_rows.rows(&mask));
+    }
+    Ok(rows)
 }
 
 /// Compute the best way to join a given set of tables.
@@ -1925,19 +1942,23 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     #[cfg(test)]
     if super::bushy_test_hook::PIN.with(std::cell::Cell::get) {
         if let Some(plan) = naive_plan {
+            let filtered_table_rows = singleton_filtered_rows(num_tables, set_rows)?;
             return Ok(Some(BestJoinOrderResult {
                 best_plan: plan,
                 best_ordered_plan: None,
+                filtered_table_rows,
             }));
         }
     }
 
     // If we have one table, then the "naive left-to-right plan" is always the best.
     if joined_tables.len() == 1 {
+        let filtered_table_rows = singleton_filtered_rows(num_tables, set_rows)?;
         return match naive_plan {
             Some(plan) => Ok(Some(BestJoinOrderResult {
                 best_plan: plan,
                 best_ordered_plan: None,
+                filtered_table_rows,
             })),
             None => Err(LimboError::PlanningError("no query solution".to_string())),
         };
@@ -2617,6 +2638,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         subsets_built.saturating_add(pairs_tried),
         search_started.elapsed(),
     );
+    let filtered_table_rows = singleton_filtered_rows(num_tables, set_rows)?;
     let result = match best_plan {
         Some(best_plan) => Ok(Some(BestJoinOrderResult {
             best_plan,
@@ -2625,6 +2647,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
             } else {
                 best_ordered_plan
             },
+            filtered_table_rows,
         })),
         None => Err(LimboError::PlanningError("no query solution".to_string())),
     };
@@ -3068,9 +3091,11 @@ fn compute_greedy_join_order<'a>(
         current_plan = next_plan;
     }
 
+    let filtered_table_rows = singleton_filtered_rows(joined_tables.len(), set_rows)?;
     Ok(Some(BestJoinOrderResult {
         best_plan: current_plan,
         best_ordered_plan: None, // Greedy doesn't track ordered variants
+        filtered_table_rows,
     }))
 }
 

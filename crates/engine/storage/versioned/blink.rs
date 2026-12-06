@@ -18,9 +18,12 @@ use super::coro_sched::{
 };
 use super::page::{self, Compare, Kind, SplitOpts, Tail};
 use super::pool::{DirectErr, DirectPageWrite, Pool, PoolFrameHint};
+use super::prefetch::prefetch_read;
 use super::seqlock_pool::{FrameId, ReadRefused, ReadSnapshot};
 use crate::error::LimboError;
+use crate::storage::machine_profile::MachineProfile;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::OnceLock;
 use crate::Result;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
@@ -52,6 +55,87 @@ const COPIES: usize = 1024;
 
 /// Most slots a [`CoreCoroScheduler`] holds: one bit each in its `u64` masks.
 const MAX_SCHED_SLOTS: usize = u64::BITS as usize;
+
+/// Stack-array capacity for one staged B-link wave ([`Tree::route_batch_u64`]): the number of
+/// [`WaveRoute`] descriptors fitting in one [`page::PAGE_SIZE`]
+/// (`page::PAGE_SIZE / size_of::<WaveRoute>()`), bounding each route array to one database page on
+/// the stack with zero heap allocations.
+pub(crate) const MAX_BATCH_WAVE: usize =
+    match page::PAGE_SIZE.checked_div(std::mem::size_of::<WaveRoute>()) {
+        Some(n) if n > 0 => n,
+        _ => 1,
+    };
+
+/// Derives the staged B-link wave width from the core's L1D cache size (when reported) or OS
+/// virtual-memory page size, bounded to `1..=MAX_BATCH_WAVE` (`CLAUDE.md §5`,
+/// `no-picked-constants`):
+/// - With `l1d_bytes`: `l1d_bytes / (2 * page::PAGE_SIZE)` keeps one prefetched leaf page plus one
+///   inner routing page per active key inside L1D (e.g., 16 on 128 KiB Apple Silicon L1D, 8 on
+///   64 KiB ARM Neoverse L1D, 4–6 on 32–48 KiB x86_64 L1D).
+/// - Without `l1d_bytes`: falls back to `os_page_bytes / page::PAGE_SIZE` (from `sysconf` /
+///   `GetSystemInfo`), or `1` (minimum forward progress) if neither OS query is available.
+#[inline]
+fn derive_batch_wave_width(l1d_bytes: Option<usize>, os_page_bytes: Option<usize>) -> usize {
+    let divisor = page::PAGE_SIZE.saturating_mul(2).max(1);
+    let derived = match l1d_bytes {
+        Some(l1d) => l1d.checked_div(divisor).unwrap_or(1),
+        None => os_page_bytes
+            .and_then(|os_page| os_page.checked_div(page::PAGE_SIZE))
+            .unwrap_or(1),
+    };
+    derived.clamp(1, MAX_BATCH_WAVE)
+}
+
+/// Hardware-derived active wave width for staged B-link batch lookups, cached once per process.
+#[inline]
+pub(crate) fn batch_wave_width() -> usize {
+    static WIDTH: OnceLock<usize> = OnceLock::new();
+    *WIDTH.get_or_init(|| match MachineProfile::current() {
+        Ok(profile) => derive_batch_wave_width(
+            profile.l1d_bytes.map(std::num::NonZeroUsize::get),
+            Some(profile.os_page_bytes),
+        ),
+        Err(_) => derive_batch_wave_width(None, super::memory::os_page_size()),
+    })
+}
+
+/// Resolved leaf target and route metadata for one key in a staged batch wave
+/// ([`Tree::route_batch_u64`]).
+#[derive(Clone, Copy)]
+pub(crate) struct WaveRoute {
+    pub(crate) target_be: u64,
+    pub(crate) leaf_page: u64,
+    fences: Fences,
+    pub(crate) leaf_hint: Option<FrameId>,
+    hint_loc: LeafHintLoc,
+    slow_descent: bool,
+}
+
+impl Default for WaveRoute {
+    fn default() -> Self {
+        Self {
+            target_be: 0,
+            leaf_page: 0,
+            fences: Fences::default(),
+            leaf_hint: None,
+            hint_loc: LeafHintLoc::None,
+            slow_descent: false,
+        }
+    }
+}
+
+/// Classification of one routed leaf probe in [`Tree::probe_routed_u64_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoutedProbeOutcome {
+    /// No visible cell at this key in the leaf (absent or committed tombstone); caller still checks
+    /// `VTree::needs_graveyard(snap.start)` if any deleted history overlaps `snap.start`.
+    Absent,
+    /// Unversioned or committed inline-stamped (`!unstamped(w) && w <= snap_start`) live cell
+    /// already handed to the caller's callback with zero pool latch held.
+    FoundInline,
+    /// Cell carries an open/newer inline writer or MVCC `heads` chain requiring `VTree` resolution.
+    NeedsMvcc,
+}
 
 /// Orders keys: a tree's comparison.
 pub type Comparator = Box<dyn Fn(&[u8], &[u8]) -> Order + Send + Sync>;
@@ -596,6 +680,13 @@ impl Descender {
         if let Some(cache) = self.fast_inner.as_mut() {
             cache.update_leaf_hint(loc, leaf_page, fid);
         }
+    }
+
+    /// Updates the route-embedded [`FrameId`] hint for a wave entry whose leaf frame was
+    /// discovered during [`Tree::probe_routed_u64_with`].
+    #[inline]
+    pub(crate) fn apply_wave_hint(&mut self, route: &WaveRoute, fid: FrameId) {
+        self.update_leaf_hint(route.hint_loc, route.leaf_page, fid);
     }
 
     #[inline]
@@ -2829,6 +2920,514 @@ impl Tree {
             d.update_leaf_hint(hint_loc, leaf, fid);
         }
         Ok(out)
+    }
+
+    /// Stage 1 of AMAC-style batched 8-byte point lookup: routes up to [`MAX_BATCH_WAVE`] big-endian
+    /// keys through `d`'s [`FastInnerCache`] with ONE `root()` / `inner_epoch` check per wave and
+    /// level-by-level software prefetching (`prefetch_read`) over cached inner `sep_keys` arrays.
+    /// Returns the number of populated entries (`keys_be.len().min(out.len()).min(MAX_BATCH_WAVE)`).
+    pub(crate) fn route_batch_u64(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        keys_be: &[u64],
+        out: &mut [WaveRoute],
+    ) -> Result<usize> {
+        let count = keys_be.len().min(out.len()).min(MAX_BATCH_WAVE);
+        if count == 0 {
+            return Ok(0);
+        }
+        if !self.is_byte_order() {
+            for idx in 0..count {
+                if let (Some(&target_be), Some(slot)) = (keys_be.get(idx), out.get_mut(idx)) {
+                    *slot = WaveRoute {
+                        target_be,
+                        leaf_page: 0,
+                        fences: Fences::default(),
+                        leaf_hint: None,
+                        hint_loc: LeafHintLoc::None,
+                        slow_descent: true,
+                    };
+                }
+            }
+            return Ok(count);
+        }
+        let root = self.root();
+        let epoch = self.inner_epoch.load(Ordering::Acquire);
+        let cache = d
+            .fast_inner
+            .get_or_insert_with(|| Box::new(FastInnerCache::new(self.uid, epoch, root)));
+        cache.sync_epoch(self.uid, epoch, root);
+        let vgen = cache.validation_gen;
+
+        let root_ok = {
+            let entry = cache.root_entry.get_or_insert_with(FastInnerPage::empty);
+            ensure_fast_inner_page(pool, root, vgen, entry)?
+        };
+        if !root_ok {
+            cache.root_entry = None;
+            // Level-0 single-leaf tree (or non-8-byte root): probe `root` directly (falls back to
+            // slow descent if `root` split concurrently into an inner page).
+            for idx in 0..count {
+                if let (Some(&target_be), Some(slot)) = (keys_be.get(idx), out.get_mut(idx)) {
+                    *slot = WaveRoute {
+                        target_be,
+                        leaf_page: root,
+                        fences: Fences::default(),
+                        leaf_hint: None,
+                        hint_loc: LeafHintLoc::None,
+                        slow_descent: false,
+                    };
+                }
+            }
+            return Ok(count);
+        }
+
+        #[derive(Clone, Copy)]
+        struct Pending {
+            target_be: u64,
+            page: u64,
+            cur_low: Option<u64>,
+            done: bool,
+        }
+        let mut pending = [Pending {
+            target_be: 0,
+            page: root,
+            cur_low: None,
+            done: false,
+        }; MAX_BATCH_WAVE];
+
+        // Level-0 sweep on the L1-resident root page.
+        let mut remaining = 0usize;
+        for idx in 0..count {
+            let Some(&target_be) = keys_be.get(idx) else {
+                break;
+            };
+            let Some(out_slot) = out.get_mut(idx) else {
+                break;
+            };
+            let mut page = root;
+            let mut cur_low: Option<u64> = None;
+            let mut moves = 0u64;
+            let mut fell_back = false;
+            let routed = loop {
+                let is_root = page == cache.root_page;
+                let step = if is_root {
+                    let Some(entry) = cache.root_entry.as_ref() else {
+                        fell_back = true;
+                        break None;
+                    };
+                    entry.route_with_bounds(target_be, cur_low)
+                } else {
+                    let entry = if let Some(existing) = cache.pages.get_mut(&page) {
+                        existing
+                    } else {
+                        if cache.pages.len() >= COPIES {
+                            cache.pages.clear();
+                        }
+                        cache.pages.entry(page).or_insert_with(FastInnerPage::empty)
+                    };
+                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                        cache.pages.remove(&page);
+                        fell_back = true;
+                        break None;
+                    }
+                    entry.route_with_bounds(target_be, cur_low)
+                }
+                .map_err(|_| corrupt_page("inner route past its separators"))?;
+                match step {
+                    BoundedStep::MoveRight { next, low_be } => {
+                        page = step_right(pool, &mut moves, page, next)?;
+                        cur_low = Some(low_be);
+                    }
+                    BoundedStep::Child {
+                        child,
+                        level,
+                        low_be,
+                        high_be,
+                        slot_idx,
+                        hint,
+                    } => {
+                        break Some((child, level, low_be, high_be, slot_idx, hint, is_root, page));
+                    }
+                }
+            };
+            if fell_back {
+                *out_slot = WaveRoute {
+                    target_be,
+                    leaf_page: 0,
+                    fences: Fences::default(),
+                    leaf_hint: None,
+                    hint_loc: LeafHintLoc::None,
+                    slow_descent: true,
+                };
+                if let Some(p) = pending.get_mut(idx) {
+                    p.done = true;
+                }
+                continue;
+            }
+            if let Some((child, level, low_be, high_be, slot_idx, hint, is_root, parent_page)) =
+                routed
+            {
+                if level == 1 {
+                    let hint_loc = match (is_root, slot_idx) {
+                        (true, None) => LeafHintLoc::RootFirst,
+                        (true, Some(s)) => LeafHintLoc::RootSep(s),
+                        (false, None) => LeafHintLoc::InnerFirst(parent_page),
+                        (false, Some(s)) => LeafHintLoc::InnerSep(parent_page, s),
+                    };
+                    *out_slot = WaveRoute {
+                        target_be,
+                        leaf_page: child,
+                        fences: Fences {
+                            low: low_be,
+                            high: high_be,
+                        },
+                        leaf_hint: hint,
+                        hint_loc,
+                        slow_descent: false,
+                    };
+                    if let Some(p) = pending.get_mut(idx) {
+                        p.done = true;
+                    }
+                } else {
+                    if let Some(p) = pending.get_mut(idx) {
+                        *p = Pending {
+                            target_be,
+                            page: child,
+                            cur_low: low_be,
+                            done: false,
+                        };
+                    }
+                    remaining = remaining.saturating_add(1);
+                }
+            }
+        }
+
+        // Subsequent levels (level >= 2): prefetch cached inner `sep_keys` across the wave before
+        // routing each level so inner-node cache misses overlap.
+        for _ in 1..MAX_LEVELS {
+            if remaining == 0 {
+                break;
+            }
+            for idx in 0..count {
+                if let Some(p) = pending.get(idx).filter(|p| !p.done) {
+                    if let Some(inner) = cache.pages.get(&p.page) {
+                        prefetch_read(inner.sep_keys.as_ptr().cast::<u8>());
+                        prefetch_read(inner.sep_children.as_ptr().cast::<u8>());
+                    }
+                }
+            }
+            let mut next_remaining = 0usize;
+            for idx in 0..count {
+                let Some(mut p) = pending.get(idx).copied().filter(|p| !p.done) else {
+                    continue;
+                };
+                let Some(out_slot) = out.get_mut(idx) else {
+                    break;
+                };
+                let mut moves = 0u64;
+                let mut fell_back = false;
+                let routed = loop {
+                    let entry = if let Some(existing) = cache.pages.get_mut(&p.page) {
+                        existing
+                    } else {
+                        if cache.pages.len() >= COPIES {
+                            cache.pages.clear();
+                        }
+                        cache
+                            .pages
+                            .entry(p.page)
+                            .or_insert_with(FastInnerPage::empty)
+                    };
+                    if !ensure_fast_inner_page(pool, p.page, vgen, entry)? {
+                        cache.pages.remove(&p.page);
+                        fell_back = true;
+                        break None;
+                    }
+                    let step = entry
+                        .route_with_bounds(p.target_be, p.cur_low)
+                        .map_err(|_| corrupt_page("inner route past its separators"))?;
+                    match step {
+                        BoundedStep::MoveRight { next, low_be } => {
+                            p.page = step_right(pool, &mut moves, p.page, next)?;
+                            p.cur_low = Some(low_be);
+                        }
+                        BoundedStep::Child {
+                            child,
+                            level,
+                            low_be,
+                            high_be,
+                            slot_idx,
+                            hint,
+                        } => break Some((child, level, low_be, high_be, slot_idx, hint, p.page)),
+                    }
+                };
+                if fell_back {
+                    *out_slot = WaveRoute {
+                        target_be: p.target_be,
+                        leaf_page: 0,
+                        fences: Fences::default(),
+                        leaf_hint: None,
+                        hint_loc: LeafHintLoc::None,
+                        slow_descent: true,
+                    };
+                    if let Some(slot) = pending.get_mut(idx) {
+                        slot.done = true;
+                    }
+                    continue;
+                }
+                if let Some((child, level, low_be, high_be, slot_idx, hint, parent_page)) = routed {
+                    if level == 1 {
+                        let hint_loc = match slot_idx {
+                            None => LeafHintLoc::InnerFirst(parent_page),
+                            Some(s) => LeafHintLoc::InnerSep(parent_page, s),
+                        };
+                        *out_slot = WaveRoute {
+                            target_be: p.target_be,
+                            leaf_page: child,
+                            fences: Fences {
+                                low: low_be,
+                                high: high_be,
+                            },
+                            leaf_hint: hint,
+                            hint_loc,
+                            slow_descent: false,
+                        };
+                        if let Some(slot) = pending.get_mut(idx) {
+                            slot.done = true;
+                        }
+                    } else {
+                        if let Some(slot) = pending.get_mut(idx) {
+                            *slot = Pending {
+                                target_be: p.target_be,
+                                page: child,
+                                cur_low: low_be,
+                                done: false,
+                            };
+                        }
+                        next_remaining = next_remaining.saturating_add(1);
+                    }
+                }
+            }
+            remaining = next_remaining;
+        }
+        if remaining > 0 {
+            return Err(too_tall());
+        }
+        Ok(count)
+    }
+
+    /// Stage 2 of AMAC-style batched 8-byte point lookup: probes one [`WaveRoute`] under a
+    /// lock-free hinted seqlock read (falling back to a shared leaf latch on miss/contention/split),
+    /// releasing any leaf latch BEFORE invoking `on_inline` on a validated plain or
+    /// committed-inline (`!page::unstamped(w) && w <= snap_start`) payload slice. Returns the
+    /// probe classification plus any newly discovered [`FrameId`] hint for the leaf.
+    #[inline]
+    pub(crate) fn probe_routed_u64_with(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        route: &WaveRoute,
+        snap_start: u64,
+        mut on_inline: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<(RoutedProbeOutcome, Option<FrameId>)> {
+        let key_bytes = route.target_be.to_be_bytes();
+        let (mut leaf, mut fences, mut leaf_hint) = if route.slow_descent {
+            (
+                self.descend(pool, d, &key_bytes)?.0,
+                Fences::default(),
+                None,
+            )
+        } else {
+            (route.leaf_page, route.fences, route.leaf_hint)
+        };
+        let cmp = self.compare();
+        let mut moves = 0u64;
+        let mut refreshed_hint: Option<FrameId> = None;
+        let mut needs_redescend = false;
+        let out = {
+            let (key_buf, val_buf) = d.scratch_mut();
+            loop {
+                let probed = pool.try_read_optimistic_hinted(leaf, leaf_hint, |snap| {
+                    optimistic_leaf_lookup_bytes_u64(
+                        snap,
+                        route.target_be,
+                        fences,
+                        key_buf,
+                        val_buf,
+                    )
+                })?;
+                if let Some((probe, _ver, actual_fid)) = probed {
+                    if moves == 0
+                        && actual_fid.index() != UNHINTED_FRAME
+                        && leaf_hint != Some(actual_fid)
+                    {
+                        refreshed_hint = Some(actual_fid);
+                    }
+                    match probe {
+                        LeafProbe::MoveRight(next) => {
+                            leaf = step_right(pool, &mut moves, leaf, next)?;
+                            fences = Fences::default();
+                            leaf_hint = None;
+                            continue;
+                        }
+                        LeafProbe::Absent => {
+                            break (RoutedProbeOutcome::Absent, refreshed_hint);
+                        }
+                        LeafProbe::Cell {
+                            flags,
+                            inline_writer,
+                            val_len,
+                        } => {
+                            let directly_visible = !flags.versioned
+                                || inline_writer
+                                    .is_some_and(|w| !page::unstamped(w) && w <= snap_start);
+                            if !directly_visible {
+                                break (RoutedProbeOutcome::NeedsMvcc, refreshed_hint);
+                            }
+                            if flags.removed {
+                                break (RoutedProbeOutcome::Absent, refreshed_hint);
+                            }
+                            let val_slice = val_buf.get(..val_len).ok_or_else(|| {
+                                LimboError::Corrupt(
+                                    "versioned page: cell value past scratch".into(),
+                                )
+                            })?;
+                            on_inline(val_slice)?;
+                            break (RoutedProbeOutcome::FoundInline, refreshed_hint);
+                        }
+                    }
+                }
+                // Fallback to shared leaf latch (also handles concurrent root split where `leaf`
+                // became an inner page).
+                let (outcome, next_right, copy_len, not_leaf) = {
+                    let r = pool.read(leaf)?;
+                    if page::kind(&r)? != Kind::Leaf || page::level(&r)? != 0 {
+                        (None, None, 0usize, true)
+                    } else if page::beyond(&r, &key_bytes, cmp)? {
+                        (None, Some(page::right(&r)?), 0usize, false)
+                    } else {
+                        match page::search(&r, &key_bytes, cmp)? {
+                            Ok(i) => {
+                                let (flags, inline_writer, value) = page::leaf_cell(&r, i)?;
+                                let directly_visible = !flags.versioned
+                                    || inline_writer
+                                        .is_some_and(|w| !page::unstamped(w) && w <= snap_start);
+                                if !directly_visible {
+                                    (Some(RoutedProbeOutcome::NeedsMvcc), None, 0usize, false)
+                                } else if flags.removed {
+                                    (Some(RoutedProbeOutcome::Absent), None, 0usize, false)
+                                } else {
+                                    let dst = val_buf.get_mut(..value.len()).ok_or_else(|| {
+                                        LimboError::Corrupt(
+                                            "versioned page: cell value past scratch".into(),
+                                        )
+                                    })?;
+                                    dst.copy_from_slice(value);
+                                    (
+                                        Some(RoutedProbeOutcome::FoundInline),
+                                        None,
+                                        value.len(),
+                                        false,
+                                    )
+                                }
+                            }
+                            Err(_) => (Some(RoutedProbeOutcome::Absent), None, 0usize, false),
+                        }
+                    }
+                };
+                if not_leaf {
+                    needs_redescend = true;
+                    break (RoutedProbeOutcome::Absent, None);
+                }
+                if let Some(right) = next_right {
+                    leaf = step_right(pool, &mut moves, leaf, right)?;
+                    fences = Fences::default();
+                    leaf_hint = None;
+                    continue;
+                }
+                let outcome = outcome.unwrap_or(RoutedProbeOutcome::Absent);
+                if outcome == RoutedProbeOutcome::FoundInline {
+                    let val_slice = val_buf.get(..copy_len).ok_or_else(|| {
+                        LimboError::Corrupt("versioned page: cell value past scratch".into())
+                    })?;
+                    on_inline(val_slice)?;
+                }
+                break (outcome, if moves == 0 { refreshed_hint } else { None });
+            }
+        };
+        if needs_redescend {
+            let fresh_leaf = self.descend(pool, d, &key_bytes)?.0;
+            return self.probe_routed_u64_after_descend(
+                pool,
+                d,
+                fresh_leaf,
+                route.target_be,
+                snap_start,
+                on_inline,
+            );
+        }
+        Ok(out)
+    }
+
+    #[cold]
+    fn probe_routed_u64_after_descend(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        mut leaf: u64,
+        target_be: u64,
+        snap_start: u64,
+        mut on_inline: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<(RoutedProbeOutcome, Option<FrameId>)> {
+        let key_bytes = target_be.to_be_bytes();
+        let cmp = self.compare();
+        let mut moves = 0u64;
+        let (_, val_buf) = d.scratch_mut();
+        loop {
+            let (outcome, next_right, copy_len) = {
+                let r = pool.read(leaf)?;
+                if page::beyond(&r, &key_bytes, cmp)? {
+                    (None, Some(page::right(&r)?), 0usize)
+                } else {
+                    match page::search(&r, &key_bytes, cmp)? {
+                        Ok(i) => {
+                            let (flags, inline_writer, value) = page::leaf_cell(&r, i)?;
+                            let directly_visible = !flags.versioned
+                                || inline_writer
+                                    .is_some_and(|w| !page::unstamped(w) && w <= snap_start);
+                            if !directly_visible {
+                                (Some(RoutedProbeOutcome::NeedsMvcc), None, 0usize)
+                            } else if flags.removed {
+                                (Some(RoutedProbeOutcome::Absent), None, 0usize)
+                            } else {
+                                let dst = val_buf.get_mut(..value.len()).ok_or_else(|| {
+                                    LimboError::Corrupt(
+                                        "versioned page: cell value past scratch".into(),
+                                    )
+                                })?;
+                                dst.copy_from_slice(value);
+                                (Some(RoutedProbeOutcome::FoundInline), None, value.len())
+                            }
+                        }
+                        Err(_) => (Some(RoutedProbeOutcome::Absent), None, 0usize),
+                    }
+                }
+            };
+            if let Some(right) = next_right {
+                leaf = step_right(pool, &mut moves, leaf, right)?;
+                continue;
+            }
+            let outcome = outcome.unwrap_or(RoutedProbeOutcome::Absent);
+            if outcome == RoutedProbeOutcome::FoundInline {
+                let val_slice = val_buf.get(..copy_len).ok_or_else(|| {
+                    LimboError::Corrupt("versioned page: cell value past scratch".into())
+                })?;
+                on_inline(val_slice)?;
+            }
+            return Ok((outcome, None));
+        }
     }
 
     /// Inserts the longest prefix of strictly ascending byte-order `(key, value)` pairs in `rows`
@@ -5397,5 +5996,33 @@ mod tests {
             fresh,
             "a reused descender lost an existing row"
         );
+    }
+
+    /// W3-1 (`CLAUDE.md §5`, `no-picked-constants`): `derive_batch_wave_width` derives wave width
+    /// strictly from `l1d_bytes / (2 * PAGE_SIZE)` when reported, or `os_page_bytes / PAGE_SIZE`
+    /// when L1D is unavailable, bounded to `1..=MAX_BATCH_WAVE`.
+    #[test]
+    fn batch_wave_width_derives_from_l1d_and_os_page_without_magic_constants() {
+        let page_bytes = page::PAGE_SIZE;
+        assert_eq!(
+            MAX_BATCH_WAVE,
+            page_bytes / std::mem::size_of::<WaveRoute>()
+        );
+        const { assert!(MAX_BATCH_WAVE >= 16) };
+        assert_eq!(derive_batch_wave_width(Some(32 * 1024), Some(4096)), 4);
+        assert_eq!(derive_batch_wave_width(Some(48 * 1024), Some(4096)), 6);
+        assert_eq!(derive_batch_wave_width(Some(64 * 1024), Some(4096)), 8);
+        assert_eq!(derive_batch_wave_width(Some(128 * 1024), Some(16384)), 16);
+        assert_eq!(
+            derive_batch_wave_width(Some(1024 * 1024), Some(4096)),
+            MAX_BATCH_WAVE
+        );
+        assert_eq!(derive_batch_wave_width(Some(page_bytes), Some(4096)), 1);
+        assert_eq!(derive_batch_wave_width(None, Some(4096)), 1);
+        assert_eq!(derive_batch_wave_width(None, Some(16384)), 4);
+        assert_eq!(derive_batch_wave_width(None, Some(65536)), 16);
+        assert_eq!(derive_batch_wave_width(None, None), 1);
+        let live = batch_wave_width();
+        assert!((1..=MAX_BATCH_WAVE).contains(&live));
     }
 }

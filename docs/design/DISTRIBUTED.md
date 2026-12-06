@@ -713,52 +713,58 @@ pub enum ResolverDecision {
 
 ---
 
-### Item 15.2 — Consistent-Hashed Shared Distributed NVMe Cache (`--role cache`, `SIEVE`/`S3-FIFO` + Bounded-Load Maglev)
-**Description:** Eliminate the classic disaggregated-storage cold-start cliff (where spinning up 500 fresh stateless gateways triggers a thundering-herd miss storm against bulk storage) with a dedicated **Shared Distributed NVMe Cache Tier (`--role cache`)** modeled on ClickHouse Cloud's Distributed Cache:
-- **Bounded-Load Maglev Consistent Hashing:** Gateways locate the owning `--role cache` host for any immutable `(segment_id, block_idx)` in **O(1) (`~15 ns`)** using a precomputed Maglev lookup table (Eisenbud et al., NSDI 2016) with Mirrokni et al. **Bounded Load (`1.25×` average load cap)** so hot analytical partitions spill cleanly to the deterministic secondary cache node without melting a single cache host!
-- **Zero-Lock `SIEVE` / `S3-FIFO` Over Registered NVMe Rings:** Each `--role cache` node treats its local RAM + NVMe pool as a single two-tier `SIEVE` (NSDI 2024) / `S3-FIFO` (SOSP 2023) cache backed by Phase 6's `IoRingBackend` (`io_uring`+FDP / Win `CreateIoRing` / APFS) with **zero write durability overhead** (because all cached blocks are immutable, BLAKE3-verified copies of `--role chunk` segments!).
-- **Request Coalescing (Single-Flight Miss Suppression):** When 500 gateways miss on the exact same cold `FastLanes` stripe simultaneously, the owning `--role cache` host coalesces all 500 callers onto **1 single chunk-mesh read** via an intrusive `EventBell` waiter list — slashing chunk-mesh read amplification by **`500×`**!
-- **Dual-Mode Warm-Up & Pushdown Ready:** `--role log` streams newly closed hot segments proactively into `--role cache` as it archives to `--role chunk` (write-through warming), and `--role cache` directly hosts Item 16.3's vectorized `FastLanes` pushdown filters!
+### Item 15.2 — Consistent-Hashed Shared Distributed NVMe Cache (`--role cache`, Sharded `SIEVE` + Bounded-Load Maglev)
+**Description:** Eliminate the classic disaggregated-storage cold-start cliff (where spinning up 500 fresh stateless gateways triggers a thundering-herd miss storm against bulk storage) with a dedicated **Shared Distributed NVMe Cache Tier (`--role cache`)** in [`crates/amphora/src/chunk_cache/`](../../crates/amphora/src/chunk_cache/mod.rs), modeled on ClickHouse Cloud's Distributed Cache:
+- **Bounded-Load Maglev Consistent Hashing (`maglev.rs`):** Gateways locate the owning `--role cache` host for any validated immutable `(segment_id, block_offset, block_len)` (`CacheBlockKey`) in **O(1)** using a precomputed prime Maglev lookup table (`MAGLEV_TABLE_SIZE = 655_373`, compact `MAGLEV_COMPACT_TABLE_SIZE = 65_537`; Eisenbud et al., NSDI 2016) with Mirrokni et al. exact rational **Bounded Load (`5/4 = 1.25×` average load cap)** so hot partitions spill deterministically to secondary/next healthy cache hosts without saturating one host. Membership updates rebuild the table off-lock and swap an `Arc<ClusterSnapshot>` under a `RwLock`, while per-gateway `ClusterHandle` / `MaglevHandle` handles serve steady-state reads with one `Acquire` epoch load and zero view-lock traffic.
+- **Portable Sharded `RwLock` RAM `SIEVE` & Circular `std::fs::File` Disk Tier (`sieve.rs`, `mod.rs`):** Each `--role cache` host (`CacheNode`) pairs 128-byte-aligned `RwLock`-sharded RAM `SIEVE` queues (Zhang et al., NSDI 2024; atomic `visited` bits updated under shared read locks, bounded `SIEVE` eviction under per-shard write locks, accounted against `crate::memory::Budget` `Use::Caches` per `AC-MB.1.2` with external-RSS pressure protection) with an optional local circular NVMe backing file (`DiskTierConfig`). The disk tier opens its file exclusively via `OpenOptions::create_new(true)` (never silently truncating an existing file) and serializes `std::fs::File` seek/read/write calls under a `Mutex` with **zero `fsync`/`sync_data` durability barriers** and zero `unsafe` or platform-specific `#[cfg]` code across Linux, macOS, and Windows. Every block admitted or read back is verified in constant time (`CtOutput<Sha256>`) against its committed **FIPS 180-4 SHA-256** `BlockDigest` from `SegmentManifest::shard_hashes`; corrupt or I/O-faulted local entries are evicted immediately and healed from upstream.
+- **Sharded Event-Driven Request Coalescing (`single_flight.rs`, `cluster.rs`):** When hundreds of gateways miss on the same cold block simultaneously, the owning `CacheNode` coalesces all concurrent callers onto **1 single upstream `ChunkFetcher` read** via sharded `Mutex<HashMap<..>>` + `Condvar` (`SingleFlight`, zero polling/sleeps) with event-driven `CancelToken` cancellation, waiter deadlines, leader-abandonment takeover, and explicit `max_in_flight` bulkheads. `CacheCluster` also maintains a bounded fallback `SingleFlight` for total cache-tier outages and normalizes upstream `ChunkFetcher` failures into `CacheError::Upstream` so upstream faults never amplify across cache hosts.
+- **Dual-Mode Warm-Up & Pushdown Ready:** `CacheNode::warm` supports proactive write-through warming of verified immutable blocks (`--role log` warming newly closed segments as they archive to `--role chunk`), and verified `CachedBlock` buffers directly prepare for Item 16.3's vectorized `FastLanes` pushdown filters.
 
-**Implementation Example:**
+**Implementation Reference (`crates/amphora/src/chunk_cache/maglev.rs`, `mod.rs`):**
 ```rust
-/// Deterministic O(1) Maglev consistent-hash lookup with bounded-load overflow (0 Mutex, 0 alloc).
-pub struct MaglevRing {
-    /// Prime table size (e.g., 65_537) mapping hash slot -> cache_node_idx.
-    /// Swapped atomically via epoch-pinned pointer only on cell membership view change.
-    table: Box<[u16]>,
-    nodes: Box<[CacheNodeEntry]>,
+/// Validated immutable block address (`block_len > 0`, `block_offset + block_len <= u32::MAX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CacheBlockKey {
+    segment_id: SegmentId,
+    block_offset: u32,
+    block_len: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct CacheBlockKey {
-    pub segment_id: u128,
-    pub block_offset: u32, // Aligned to 4 KiB LeanStore page or 64 KiB FastLanes stripe
-    pub block_len: u32,
+/// Deterministic O(1) Maglev consistent-hash ring with Mirrokni 5/4 bounded-load spill.
+/// `CacheCluster` swaps `Arc<ClusterSnapshot>` under `RwLock` only on membership changes;
+/// steady-state `ClusterHandle` reads check `epoch: AtomicU64` with `Acquire` and take no lock.
+pub struct MaglevRing {
+    table: Box<[u16]>,        // Default prime M = 655_373 (compact M = 65_537)
+    nodes: Box<[NodeSlot]>,   // Sorted by NodeId, carrying atomic liveness & active_load
+    healthy_count: AtomicUsize,
+    total_load: AtomicU64,
+    factor: BoundedLoadFactor,
 }
 
 impl MaglevRing {
-    /// Returns primary and secondary cache hosts for bounded-load failover & hedging.
+    /// Returns `(primary, secondary)` over all ring members in O(1) (short-circuits 1-node rings).
     #[inline]
-    pub fn route_pair(&self, key: CacheBlockKey) -> Option<(u64, u64)> {
+    pub fn route_pair(&self, key: CacheBlockKey) -> Option<(NodeId, NodeId)> {
         let len = self.table.len();
         if len == 0 || self.nodes.is_empty() {
             return None;
         }
-        let h1 = mix_block_key(key);
-        let idx1 = usize::try_from(h1 % (len as u64)).ok()?;
+        if self.nodes.len() == 1 {
+            let only = self.nodes.first()?.node_id;
+            return Some((only, only));
+        }
+        let idx1 = self.slot_index(key)?;
         let n1 = usize::from(*self.table.get(idx1)?);
         let p1 = self.nodes.get(n1)?.node_id;
-        // Walk forward deterministically for distinct secondary node
-        let mut step = 1usize;
+        let mut step: usize = 1;
         while step < len {
-            let idx2 = (idx1.saturating_add(step)) % len;
+            let idx2 = idx1.checked_add(step)?.checked_rem(len)?;
             let n2 = usize::from(*self.table.get(idx2)?);
             if n2 != n1 {
                 let p2 = self.nodes.get(n2)?.node_id;
                 return Some((p1, p2));
             }
-            step = step.saturating_add(1);
+            step = step.checked_add(1)?;
         }
         Some((p1, p1))
     }
@@ -769,7 +775,7 @@ impl MaglevRing {
 - Adding 200 brand-new cold `--role gateway` nodes hits **`≥ 95%` cache hit rate** on the shared `--role cache` pool on query #1 (`p99` page fetch `≤ 800 µs` on LAN NVMe vs. multi-ms erasure-decode misses).
 - 500 concurrent gateways requesting the exact same cold 64 KiB stripe trigger **exactly `1` chunk-mesh read** (single-flight coalescing verified via counter).
 - Adding or removing 1 `--role cache` host in a 100-node cache pool disrupts **`≤ 1.5%`** of cached key mappings (Maglev minimal disruption) and causes **`0` query errors**.
-- Every block read back from `--role cache` verifies its cryptographic digest against the `SegmentManifest` (`0` silent cache corruption possible).
+- Every block read back from `--role cache` verifies its constant-time FIPS 180-4 SHA-256 `BlockDigest` against `SegmentManifest::shard_hashes` (`0` silent cache corruption possible).
 
 **Exhaustive Behavioral Test Scenarios:**
 - **S15.2.1 (Thundering-herd cold stripe storm):** Launch 1,000 concurrent gateways querying the exact same uncached analytical table simultaneously; assert chunk-mesh read count equals `1 × stripe_count` (not `1,000×`) and `p99.9` stays bounded.

@@ -2827,6 +2827,33 @@ pub fn insn_to_row(
                 data.target_pc.as_debug_int()
             ),
         ),
+        Insn::FilterInit { data } => (
+            "FilterInit",
+            i64::try_from(data.outputs.len()).unwrap_or(i64::MAX),
+            data.pc_if_empty.as_debug_int() as i64,
+            i64::try_from(data.check_empty.len()).unwrap_or(i64::MAX),
+            Value::build_text(""),
+            0,
+            format!(
+                "init {} cascade filter(s); if any of {} upstream empty goto {}",
+                data.outputs.len(),
+                data.check_empty.len(),
+                data.pc_if_empty.as_debug_int()
+            ),
+        ),
+        Insn::FilterSeal { data } => (
+            "FilterSeal",
+            i64::try_from(data.seal_cursors.len()).unwrap_or(i64::MAX),
+            i64::try_from(data.tracked_cursors.len()).unwrap_or(i64::MAX),
+            0,
+            Value::build_text(""),
+            0,
+            format!(
+                "seal {} cascade filter(s) (tracking {} active)",
+                data.seal_cursors.len(),
+                data.tracked_cursors.len()
+            ),
+        ),
         Insn::SetSkipping {
             table,
             column,

@@ -31,6 +31,7 @@ use super::blink::{Comparator, Descender};
 use super::columns::Feed;
 use super::coro_sched::CoreCoroScheduler;
 use super::disk::{Disk, File};
+use super::escrow_bamboo::{self, EscrowSlotId, IntDomain, RecordIntColumn};
 use super::memory::{self, ReclaimGuard, Source};
 use super::overflow;
 use super::page::PAGE_SIZE;
@@ -38,9 +39,9 @@ use super::pool::{Pool, Room};
 use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{
-    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, FastCommitOpts,
-    FastRedoPayload, HeldTree, Locked, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot,
-    Ts, Txn, TxnScratch, VTree, Versioned,
+    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, ExistingEscrow,
+    FastCommitOpts, FastRedoPayload, HeldTree, Locked, RedoBuf, Savepoint, ScratchRecycle,
+    ShardedGate, Snapshot, Ts, Txn, TxnScratch, VTree, Versioned,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -173,13 +174,13 @@ fn journal_file(seq: u64) -> File {
     }
 }
 
-/// The bytes `pages` pages take in the data file.
 /// The redo bytes that make a checkpoint due after one left `checkpointed` data bytes: as many as
 /// the data file held, a page at least ([`Database::checkpoint_when_due`]).
 fn checkpoint_threshold(checkpointed: u64) -> u64 {
     checkpointed.max(u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX))
 }
 
+/// The bytes `pages` pages take in the data file.
 fn data_bytes(pages: u64) -> Result<u64> {
     to_u64(PAGE_SIZE)?
         .checked_mul(pages)
@@ -191,12 +192,20 @@ fn page_offset(page: u64) -> Result<u64> {
     page.checked_mul(size).ok_or(LimboError::IntegerOverflow)
 }
 
+/// The refusal of an escrow delta while column copies are kept: a copy is fed each commit's
+/// whole rows, and a delta's row is not whole until its commit settles.
+fn escrow_not_columnar() -> LimboError {
+    LimboError::InvalidArgument(
+        "versioned storage: escrow deltas do not reach column copies".into(),
+    )
+}
+
 /// The partition of the replay a row's changes go to: one per thread recovery runs.
 fn partition(op: &Op, parts: usize) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
     match op {
-        Op::Put { tree, key, .. } | Op::Remove { tree, key } => {
+        Op::Put { tree, key, .. } | Op::Remove { tree, key } | Op::EscrowAdd { tree, key, .. } => {
             tree.hash(&mut h);
             key.hash(&mut h);
         }
@@ -994,13 +1003,6 @@ enum Undo {
     Restore { at: usize, ts: Ts },
 }
 
-/// Built-in event-driven group-commit `F_FULLFSYNC` flusher shared by all synchronous
-/// (`Statement::step`) and async (`Statement::step_with_waker`) SQL callers on a [`Database`]
-/// (`T-T1.3.1`, `event-driven`, `no-shared-writes`).
-///
-/// Wakers are registered in cache-line-isolated shards deduplicated via [`Waker::will_wake`], so
-/// 25,000+ concurrent in-flight statements sharing worker-thread wakers incur zero per-tx
-/// allocations, zero `Waker::clone` refcount churn, and O(active threads) wakes per `F_FULLFSYNC`.
 /// The built-in group-commit flusher's counters ([`Database::durable_flusher_stats`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DurableFlusherStats {
@@ -1012,6 +1014,13 @@ pub struct DurableFlusherStats {
     pub commits_flushed: u64,
 }
 
+/// Built-in event-driven group-commit `F_FULLFSYNC` flusher shared by all synchronous
+/// (`Statement::step`) and async (`Statement::step_with_waker`) SQL callers on a [`Database`]
+/// (`T-T1.3.1`, `event-driven`, `no-shared-writes`).
+///
+/// Wakers are registered in cache-line-isolated shards deduplicated via [`Waker::will_wake`], so
+/// 25,000+ concurrent in-flight statements sharing worker-thread wakers incur zero per-tx
+/// allocations, zero `Waker::clone` refcount churn, and O(active threads) wakes per `F_FULLFSYNC`.
 struct DurableFlusher {
     waker_shards: Box<[WakerShard]>,
     flush_epoch: AtomicU64,
@@ -1705,7 +1714,11 @@ impl Database {
                         replayed_header_after_ckpt = true;
                     }
                 }
-                Op::Put { .. } | Op::Remove { .. } | Op::Made { .. } | Op::EpochSeal { .. } => {}
+                Op::Put { .. }
+                | Op::Remove { .. }
+                | Op::Made { .. }
+                | Op::EpochSeal { .. }
+                | Op::EscrowAdd { .. } => {}
             }
         }
         let header_epoch = u64::from(replayed_header_after_ckpt);
@@ -1792,7 +1805,7 @@ impl Database {
                     Self::apply_rows(v, std::mem::take(&mut rows))?;
                     v.drop_tree(*tree)?;
                 }
-                Op::Put { .. } | Op::Remove { .. } => rows.push(op),
+                Op::Put { .. } | Op::Remove { .. } | Op::EscrowAdd { .. } => rows.push(op),
                 Op::Ordered { .. } | Op::Header(_) | Op::EpochSeal { .. } => {}
             }
         }
@@ -1921,14 +1934,16 @@ impl Database {
     /// The tree of a row change (a checkpoint's correction or a replayed one).
     fn tree_of(op: &Op) -> Result<u64> {
         match op {
-            Op::Put { tree, .. } | Op::Remove { tree, .. } => Ok(*tree),
+            Op::Put { tree, .. } | Op::Remove { tree, .. } | Op::EscrowAdd { tree, .. } => {
+                Ok(*tree)
+            }
             Op::Made { .. }
             | Op::Dropped { .. }
             | Op::Ordered { .. }
             | Op::Header(_)
-            | Op::EpochSeal { .. } => Err(corrupt(
-                "a row change naming a tree DDL or header metadata record",
-            )),
+            | Op::EpochSeal { .. } => {
+                Err(corrupt("a row change naming a tree DDL or header metadata"))
+            }
         }
     }
 
@@ -1951,7 +1966,8 @@ impl Database {
     }
 
     /// Drops tree `tree` (`AC-NS.2.5`), logged as a record of its own, durable before it returns;
-    /// refused (`Busy`) while a transaction still open has changed one of its rows. The tree is
+    /// refused (`Busy`) while a transaction still open has changed one of its rows or holds an
+    /// escrow reservation on one; its escrow registrations are retired with it (§16.6). The tree is
     /// marked dropped as the record's timestamp publishes (`DropReady::mark`), so a snapshot
     /// started before it still reads the tree and none started at or past it does. Its pages
     /// stay in the file, unreferenced: the pool keeps no free list yet. Row changes and
@@ -2425,6 +2441,9 @@ impl Database {
             if end > pos {
                 let slice = rows.get(pos..end).unwrap_or(&[]);
                 let _changing = self.gate.read();
+                for &(key, _) in slice {
+                    self.v.refuse_escrowed_write(tree_id, key)?;
+                }
                 self.v.attach_trees(txn);
                 let outcome = self.v.with_tree(tree_id, |t| {
                     t.put_sorted_fresh_batch(&self.v.pool, d, &self.v.clock, txn, slice)
@@ -2492,7 +2511,10 @@ impl Database {
     ) -> Result<Option<Vec<u8>>> {
         let tree = self.user_tree(tree)?;
         let (head, chunks) = overflow::split(key, value)?;
+        // Checked under the gate, which `register_escrow_column` takes exclusive: a registration
+        // is wholly before the check or wholly after the install.
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(tree, key)?;
         let before = self.v.with_tree(tree, |t| {
             t.put(&self.v.pool, d, &self.v.clock, txn, key, head)
         })?;
@@ -2516,6 +2538,7 @@ impl Database {
         let tree = self.user_tree(held.id())?;
         let (head, chunks) = overflow::split(key, value)?;
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(tree, key)?;
         let mut put = |vt: &VTree| {
             if let Some(rowid) = table_rowid {
                 self.v.observe_rowid_on_vtree(txn, vt, rowid)?;
@@ -2547,6 +2570,7 @@ impl Database {
             return Ok(false);
         }
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(tree, key)?;
         self.v.attach_trees(txn);
         let mut put = |vt: &VTree| {
             let inserted = vt.put_if_absent(&self.v.pool, d, &self.v.clock, txn, key, head)?;
@@ -2632,7 +2656,10 @@ impl Database {
         seen: Ts,
     ) -> Result<RowLock> {
         let id = self.user_tree(tree)?;
+        // A row lock takes the row as a write would: refused on an escrowed row, checked under
+        // the gate `register_escrow_column` takes exclusive (§16.6).
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(id, key)?;
         let locked = self.v.with_tree(id, |t| {
             t.lock(&self.v.pool, d, &self.v.clock, txn, key, seen)
         })?;
@@ -2657,6 +2684,7 @@ impl Database {
     ) -> Result<Option<Vec<u8>>> {
         let tree = self.user_tree(tree)?;
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(tree, key)?;
         let mut before = self
             .v
             .with_tree(tree, |t| t.remove(&self.v.pool, d, &self.v.clock, txn, key))?;
@@ -2664,6 +2692,87 @@ impl Database {
             self.remove_chunks(d, txn, tree, key, 0, before.as_mut())?;
         }
         Ok(before)
+    }
+
+    /// Durably verifies and registers integer column `col_idx` of committed row `(tree, key)` for
+    /// commutative escrow deltas (`docs/design/engine.md §16.6`).
+    ///
+    /// Takes `self.gate.write()` exclusively over concurrent writers, commits, and checkpoints so
+    /// reading the row at `visible` and seeding the slot's registration floor are atomic:
+    /// - Already registered with the same `domain` -> returns `Ok(Some(existing_slot))` without
+    ///   clobbering its live committed value; a conflicting `domain` -> `Err(InvalidArgument)`.
+    /// - Absent (or deleted) row, or SQL `NULL` in `col_idx` -> returns `Ok(None)`.
+    /// - Chunked/overflow row, inline row without headroom for full-width integer growth,
+    ///   non-integer column (`REAL`/`TEXT`/`BLOB`), or out-of-range `col_idx` ->
+    ///   `Err(InvalidArgument)`.
+    /// - Stored integer outside `domain` -> `Err(IntegerOverflow)`.
+    /// - Open uncommitted writer on `(tree, key)` -> `Err(WriteWriteConflict)`.
+    /// - Malformed SQLite record bytes -> `Err(Corrupt)`.
+    pub fn register_escrow_column(
+        &self,
+        d: &mut Descender,
+        tree: u64,
+        key: &[u8],
+        col_idx: u16,
+        domain: IntDomain,
+    ) -> Result<Option<EscrowSlotId>> {
+        let tree = self.user_tree(tree)?;
+        let _alone = self.gate.write();
+        let others = match self.v.inspect_escrow_column(tree, key, col_idx, domain)? {
+            ExistingEscrow::Registered(existing) => return Ok(Some(existing)),
+            ExistingEscrow::Unregistered(others) => others,
+        };
+        // The gate held exclusive keeps every commit out, so `visible` stays at `snap.start`
+        // after the snapshot closes, and the slot is seeded at the commit its value was read at.
+        let snap = self.snapshot()?;
+        let snap_start = snap.start;
+        let read_res = self.v.with_tree_at(tree, &snap, |t| {
+            t.read_committed_for_escrow(&self.v.pool, d, &self.v.clock, &snap, key)
+        });
+        self.close_snapshot(snap);
+        let Some(row) = read_res? else {
+            return Ok(None);
+        };
+        let inline_limit = overflow::inline_len(key).ok_or_else(|| {
+            LimboError::InvalidArgument(format!(
+                "versioned storage: key in tree {tree} leaves no inline room for escrow"
+            ))
+        })?;
+        if overflow::continues(key, &row) || row.len() >= inline_limit {
+            return Err(LimboError::InvalidArgument(format!(
+                "versioned storage: chunked or overflow row of tree {tree} cannot be registered for escrow"
+            )));
+        }
+        let RecordIntColumn::Int { value, width } =
+            escrow_bamboo::decode_record_int_column(&row, col_idx)?
+        else {
+            return Ok(None);
+        };
+        let (least, greatest) = domain.range();
+        if value < least || value > greatest {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let mut max_row_len = row
+            .len()
+            .checked_add(domain.max_serial_width().saturating_sub(width))
+            .ok_or(LimboError::IntegerOverflow)?;
+        for (other_col, other_domain) in others {
+            if let RecordIntColumn::Int {
+                width: other_width, ..
+            } = escrow_bamboo::decode_record_int_column(&row, other_col)?
+            {
+                max_row_len = max_row_len
+                    .checked_add(other_domain.max_serial_width().saturating_sub(other_width))
+                    .ok_or(LimboError::IntegerOverflow)?;
+            }
+        }
+        if max_row_len >= inline_limit {
+            return Err(LimboError::InvalidArgument(format!(
+                "versioned storage: row of tree {tree} leaves insufficient inline room for escrow column {col_idx}"
+            )));
+        }
+        self.v
+            .register_escrow_column_at(tree, key, col_idx, domain, Some(value), snap_start)
     }
 
     /// A redo lane for a fixed-lane writer to commit on: its own while there are as many lanes as
@@ -2972,7 +3081,9 @@ impl Database {
 
         let ts = {
             let _changing = self.gate.read();
+            // Escrow deltas settle under the publish lock ([`Versioned::escrow_add`]).
             let fast_eligible = with.is_none()
+                && !txn.holds_escrow()
                 && !txn_has_header
                 && oid_floor <= self.committed_pg_next_oid.load(Ordering::Acquire)
                 && !self.has_columns.load(Ordering::Acquire)
@@ -3657,6 +3768,7 @@ impl Database {
                     tree,
                     order: order.to_vec(),
                 }),
+                OpRef::EscrowAdd { .. } => return Err(escrow_not_columnar()),
                 OpRef::Header(_) | OpRef::EpochSeal { .. } => {}
             }
         }
@@ -8308,6 +8420,7 @@ mod tests {
         db.enable_background_checkpoint();
         let bg = Arc::clone(&db.bg_checkpoint.get().unwrap().state);
         let mut d = Descender::new();
+        let flusher = held_flusher(&db);
         let mut t = db.begin().unwrap();
         db.put(&mut d, &mut t, 0, b"k", b"v").unwrap();
         let (ts, _, _) = db
@@ -8324,6 +8437,7 @@ mod tests {
         let waker = Waker::from(Arc::clone(&signal));
 
         assert!(!db.register_durable_waker(ts, &waker).unwrap());
+        release_flusher(&flusher);
         signal.wait_for(1);
         let mut inner = bg.inner.lock();
         // A bound on a hang only: a collector nothing woke never runs.
@@ -8650,6 +8764,46 @@ mod seal_settlement_tests {
         db.v.clock.settle_seal(sealed_ts);
         db.v.clock.advance_durable(sealed_ts);
         assert!(db.durable() >= pts);
+    }
+
+    /// §16.6, AC-NS.2.1: a cursor's put (`put_on_vtree`, SQL INSERT/UPDATE) and insert-if-absent
+    /// (`put_if_absent_on_vtree`) of a row whose column 1 is escrowed. Expect each refused
+    /// `InvalidArgument`, and the row to read back as committed.
+    #[test]
+    fn a_cursor_write_of_an_escrowed_row_is_refused() {
+        let disk = Arc::new(Simulated::new(11, 1).unwrap());
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let values = [
+            crate::types::Value::from_i64(1),
+            crate::types::Value::from_i64(100),
+        ];
+        let row = crate::types::ImmutableRecord::from_values(values.iter(), values.len())
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"K", &row).unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        db.v.enable_escrow(1).unwrap();
+        db.register_escrow_column(&mut d, 0, b"K", 1, IntDomain::Int8)
+            .unwrap()
+            .unwrap();
+        let tree = db.user_tree(0).unwrap();
+        let mut txn = db.begin().unwrap();
+        let held = db.v.tree_arc(tree, &txn.snapshot()).unwrap();
+        assert!(matches!(
+            db.put_on_vtree(&held, &mut d, &mut txn, b"K", b"other", None),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            db.put_if_absent_on_vtree(&held, &mut d, &mut txn, b"K", b"other", 0),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        db.abort(txn, &mut d).unwrap();
+        let snap = db.snapshot().unwrap();
+        assert_eq!(db.get(&mut d, &snap, 0, b"K").unwrap(), Some(row));
+        db.close_snapshot(snap);
     }
 
     /// AC-NS.2.1: a transaction dropped without commit or abort after an inline insert leaves no

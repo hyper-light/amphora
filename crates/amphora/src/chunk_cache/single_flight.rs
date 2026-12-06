@@ -15,7 +15,7 @@ use std::time::Instant;
 use super::{BlockDigest, CacheBlockKey, CacheError, CachedBlock};
 
 /// Configuration for [`SingleFlight`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SingleFlightConfig {
     /// Shard count; defaults to `std::thread::available_parallelism()` when `None`.
     pub shards: Option<NonZeroUsize>,
@@ -273,6 +273,11 @@ impl SingleFlight {
     #[must_use]
     pub fn active_flights(&self) -> usize {
         self.active_flights.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) const fn max_in_flight(&self) -> Option<usize> {
+        self.max_in_flight
     }
 
     #[must_use]

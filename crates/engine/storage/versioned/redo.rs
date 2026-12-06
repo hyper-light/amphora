@@ -27,7 +27,8 @@
 //! (`u64` XXH3 over bytes `0..33`), then `payload` (`body_len` bytes). Uncompressed `ops_stream`
 //! (`raw_len` bytes) starts at byte `0` with `op_count` concatenated operations: `tree` (`u64`),
 //! `kind` (`u8`: `1` put, `2` remove, `3` made, `4` dropped, `5` ordered, `6` header, `7`
-//! epoch_seal), `key_len` (`u32`) + `key`, and for `kind == 1` only `val_len` (`u32`) + `value`.
+//! epoch_seal, `8` escrow_add), `key_len` (`u32`) + `key`, then for `kind == 1` `val_len` (`u32`)
+//! + `value`, and for `kind == 8` `col_idx` (`u16`) + `delta` (`i64`).
 
 use super::disk::{Disk, File};
 use super::page::PAGE_SIZE;
@@ -71,6 +72,9 @@ const KIND_DROPPED: u8 = 4;
 const KIND_ORDERED: u8 = 5;
 const KIND_HEADER: u8 = 6;
 const KIND_EPOCH_SEAL: u8 = 7;
+const KIND_ESCROW_ADD: u8 = 8;
+/// Bytes an [`Op::EscrowAdd`] carries after its key: `col_idx` (`u16`) and `delta` (`i64`).
+const ESCROW_ADD_TAIL: usize = size_of::<u16>() + size_of::<i64>();
 
 /// System tree ID reserved exclusively for [`Op::EpochSeal`] prefix-fence records (`T-T1.3.1`).
 pub const EPOCH_SEAL_TREE: u64 = u64::MAX;
@@ -191,6 +195,14 @@ pub enum Op {
         from_ts: u64,
         members: EpochMembers,
     },
+    /// A commutative delta committed to column `col_idx` of row `key` (escrow,
+    /// [`super::escrow_bamboo::EscrowSlot`]): replayed as the row's integer column plus `delta`.
+    EscrowAdd {
+        tree: u64,
+        key: Vec<u8>,
+        col_idx: u16,
+        delta: i64,
+    },
 }
 
 /// Zero-allocation borrowed view of one encoded [`Op`] inside a pure `ops_stream`.
@@ -220,6 +232,12 @@ pub enum OpRef<'a> {
         from_ts: u64,
         members: EpochMembers,
     },
+    EscrowAdd {
+        tree: u64,
+        key: &'a [u8],
+        col_idx: u16,
+        delta: i64,
+    },
 }
 
 impl OpRef<'_> {
@@ -242,6 +260,17 @@ impl OpRef<'_> {
             },
             Self::Header(meta) => Op::Header(meta),
             Self::EpochSeal { from_ts, members } => Op::EpochSeal { from_ts, members },
+            Self::EscrowAdd {
+                tree,
+                key,
+                col_idx,
+                delta,
+            } => Op::EscrowAdd {
+                tree,
+                key: key.to_vec(),
+                col_idx,
+                delta,
+            },
         }
     }
 }
@@ -283,6 +312,13 @@ pub fn remove_encoded_len(key_len: usize) -> Result<usize> {
     MIN_OP_BYTES.checked_add(key_len).ok_or(LimboError::TooBig)
 }
 
+/// Exact encoded byte length of an `EscrowAdd` op inside `ops_stream`.
+pub fn escrow_add_encoded_len(key_len: usize) -> Result<usize> {
+    remove_encoded_len(key_len)?
+        .checked_add(ESCROW_ADD_TAIL)
+        .ok_or(LimboError::TooBig)
+}
+
 /// Exact encoded byte length of a `Header` op inside `ops_stream` (`13 + 28 = 41` bytes).
 #[inline]
 #[must_use]
@@ -299,6 +335,7 @@ pub fn op_encoded_len(op: &Op) -> Result<usize> {
         Op::Ordered { order, .. } => remove_encoded_len(order.len()),
         Op::Header(_) => Ok(header_encoded_len()),
         Op::EpochSeal { .. } => Ok(EPOCH_SEAL_OP_LEN),
+        Op::EscrowAdd { key, .. } => escrow_add_encoded_len(key.len()),
     }
 }
 
@@ -322,6 +359,24 @@ pub fn encode_remove_into(out: &mut Vec<u8>, tree: u64, key: &[u8]) -> Result<()
     out.push(KIND_REMOVE);
     out.extend_from_slice(&klen.to_le_bytes());
     out.extend_from_slice(key);
+    Ok(())
+}
+
+/// Appends one encoded `EscrowAdd` op directly to `out` (validates length before mutating `out`).
+pub fn encode_escrow_add_into(
+    out: &mut Vec<u8>,
+    tree: u64,
+    key: &[u8],
+    col_idx: u16,
+    delta: i64,
+) -> Result<()> {
+    let klen = u32::try_from(key.len()).map_err(|_| LimboError::TooBig)?;
+    out.extend_from_slice(&tree.to_le_bytes());
+    out.push(KIND_ESCROW_ADD);
+    out.extend_from_slice(&klen.to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(&col_idx.to_le_bytes());
+    out.extend_from_slice(&delta.to_le_bytes());
     Ok(())
 }
 
@@ -376,6 +431,12 @@ pub fn encode_op_into(out: &mut Vec<u8>, op: &Op) -> Result<()> {
             out.extend_from_slice(&epoch_seal_op(*from_ts, *members));
             Ok(())
         }
+        Op::EscrowAdd {
+            tree,
+            key,
+            col_idx,
+            delta,
+        } => encode_escrow_add_into(out, *tree, key, *col_idx, *delta),
     }
 }
 
@@ -512,6 +573,16 @@ impl<'a> Reader<'a> {
         let b: [u8; 8] = self.take(8)?.try_into().ok()?;
         Some(u64::from_le_bytes(b))
     }
+
+    fn u16(&mut self) -> Option<u16> {
+        let b: [u8; 2] = self.take(2)?.try_into().ok()?;
+        Some(u16::from_le_bytes(b))
+    }
+
+    fn i64(&mut self) -> Option<i64> {
+        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(i64::from_le_bytes(b))
+    }
 }
 
 fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
@@ -548,6 +619,16 @@ fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
                 },
             };
             Ok(OpRef::EpochSeal { from_ts, members })
+        }
+        KIND_ESCROW_ADD => {
+            let col_idx = r.u16().ok_or_else(bad)?;
+            let delta = r.i64().ok_or_else(bad)?;
+            Ok(OpRef::EscrowAdd {
+                tree,
+                key,
+                col_idx,
+                delta,
+            })
         }
         _ => Err(bad()),
     }
@@ -2417,6 +2498,13 @@ struct Lane {
     stripes: Box<[AppendStripe]>,
     ends: Mutex<LaneEnds>,
     durable: AtomicU64,
+    /// Held by [`Redo::cut`] across its truncation of the retired turn's file, taken after
+    /// `ends` (lock order `ends` -> `cutting`): the truncation runs with `ends` released, so the
+    /// lane's flushes to its active turn never wait on it.
+    cutting: Mutex<()>,
+    /// `owed_cut[turn]`: a cut has emptied `turn`'s offsets and is still truncating its file; a
+    /// flush writes nothing to that turn until `cutting` is free ([`Redo::await_cut`]).
+    owed_cut: [AtomicBool; 2],
 }
 
 /// Verified stack-framed `MAGIC_V2` append capability ([`Redo::ready_framed`],
@@ -2760,6 +2848,8 @@ impl Redo {
                             sealed_through: 0,
                         }),
                         durable: AtomicU64::new(redo_durable),
+                        cutting: Mutex::new(()),
+                        owed_cut: [AtomicBool::new(false), AtomicBool::new(false)],
                     }
                 })
                 .collect(),
@@ -3681,6 +3771,7 @@ impl Redo {
             };
             let Some(t) = turn_to_flush(lane, current_turn, batch_ceiling) else {
                 if let Some((from_ts, seal_ts)) = pending_seal.take() {
+                    self.await_cut(lane, current_turn)?;
                     let members = self.sealed_members().inspect_err(|e| self.poison(e))?;
                     let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts, members);
                     let end = ends.offsets.get(current_turn).copied().unwrap_or(0);
@@ -3727,6 +3818,7 @@ impl Redo {
                 }
                 return Ok(());
             };
+            self.await_cut(lane, t)?;
 
             let ticket = if let Some(adaptive) = self.adaptive.get() {
                 match adaptive.try_acquire_ticket(&self.routing_lanes) {
@@ -4183,10 +4275,29 @@ impl Redo {
         self.in_flight_cv.notify_all();
     }
 
+    /// Waits, holding `lane.ends`, until a cut still truncating `turn`'s file has emptied it:
+    /// nothing is written to a turn's file ahead of its cut ([`Redo::cut`]).
+    fn await_cut(&self, lane: &Lane, turn: usize) -> Result<()> {
+        if lane
+            .owed_cut
+            .get(turn)
+            .is_some_and(|owed| owed.load(Ordering::Acquire))
+        {
+            drop(lane.cutting.lock());
+            self.usable()?;
+        }
+        Ok(())
+    }
+
     /// Cuts every lane's file of turn `turn` to nothing, with its records not yet flushed: a
     /// checkpoint durable on the data file holds its commits, every one up to `covered`. The cut
     /// takes no barrier: a power cut may undo it, bringing back records the checkpoint holds,
     /// which recovery skips ([`merge`]); the turn's next flush makes it durable with its records.
+    ///
+    /// A lane's `ends` is held only for the bookkeeping. The file's truncation runs after it is
+    /// released, under `cutting`, on the retired turn's own channel ([`super::disk::Files`]):
+    /// the lane's flushes to its active turn neither wait for the truncation nor share its file
+    /// lock, and a flush to the retired turn waits for it ([`Redo::await_cut`]).
     pub fn cut(&self, disk: &dyn Disk, turn: usize, covered: u64) -> Result<()> {
         if turn >= 2 {
             return Err(LimboError::InvalidArgument(format!(
@@ -4225,12 +4336,6 @@ impl Redo {
                     }
                 }
             };
-            if had_bytes {
-                if let Err(e) = disk.truncate(file, 0) {
-                    self.poison(&e);
-                    return Err(e);
-                }
-            }
             if let Some(e) = ends.offsets.get_mut(turn) {
                 *e = 0;
             }
@@ -4250,6 +4355,25 @@ impl Redo {
                 }
             }
             lane.durable.fetch_max(d, Ordering::AcqRel);
+            if !had_bytes {
+                continue;
+            }
+            let owed = lane.owed_cut.get(turn).ok_or_else(|| {
+                LimboError::InternalError(format!("versioned storage: invalid redo turn {turn}"))
+            })?;
+            // `owed` is set only under `cutting`: a cut queued behind another's truncation of
+            // the same turn would otherwise have its flag cleared by that cut, letting a flush
+            // write ahead of its own truncation.
+            let cutting = lane.cutting.lock();
+            self.usable()?;
+            owed.store(true, Ordering::Release);
+            drop(ends);
+            if let Err(e) = disk.truncate(file, 0) {
+                self.poison(&e);
+                return Err(e);
+            }
+            owed.store(false, Ordering::Release);
+            drop(cutting);
         }
         if let Some(n) = self.logged.get(turn) {
             n.store(0, Ordering::Release);
