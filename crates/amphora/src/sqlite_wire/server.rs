@@ -1,34 +1,35 @@
-//! The SQLite wire's `Q` connections as the daemon serves them (SQLITE-W2, `T-T1.3.1`): one
-//! connection's pipelined request loop, from its `Hello` to its last answer, over TCP, TLS or the
-//! local socket, each answer held behind the commits it may show until they are durable.
+//! The SQLite wire's `Q` connections as the daemon serves them (SQLITE-W2 / W2-5, `T-T1.3.1`):
+//! one connection's pipelined request loop over TCP, TLS, or multi-shard local sockets
+//! (`hyper_rt::local::serve`), streaming adjacent buffered point lookups in engine-chosen read
+//! bursts, coalescing outgoing frames via `try_write_vectored`, and holding fenced answers behind
+//! exact commit durability (`Storage::register_durable_waker`).
 
+use std::io::IoSlice;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use amphora_api::Refusal;
+use amphora_api::{Refusal, Statement as WireStatement, Value};
+use amphora_engine::LimboError;
 use anyhow::{anyhow, bail, ensure};
-use hyper_rt::local::LocalListener;
+use hyper_rt::local::LocalStream;
 use hyper_rt::runtime::Runtime;
+use hyper_rt::tcp::{ConnectionBudget, TcpStream};
 
 use crate::daemon::{
-    AsyncStream, DaemonContext, SqlEngine, TARGET, answer_or_refuse, handle_local_connection,
-    with_deadline,
+    AsyncStream, DaemonContext, SqlEngine, answer_or_refuse, handle_local_connection, with_deadline,
 };
-use crate::lifecycle::{InFlightGuard, Refused, race_shutdown};
-use crate::memory::Use;
+use crate::lifecycle::{InFlightGuard, Refused};
+use crate::memory::{Charge, Use};
 use crate::metrics_http::Protocol;
 use crate::serve::{SQL_VERSION, SQL_VERSION_MIN, SqlAnswer, SqlRequest};
-use crate::sqlite_wire::{FrameReader, FrameWriter, Next};
+use crate::sqlite_wire::{BurstStep, FrameReader, FrameWriter, Next, Session};
 
 /// Serves one `Q` connection, its requests pipelined: every whole request buffered is run and
-/// answered into one buffer before the connection writes, and those answers leave in one write.
-/// A request runs behind a write whose commit is not yet durable, but its answer waits behind the
-/// write's ([`FrameWriter`]'s fences), so no answer is sent before a commit it may show is durable
-/// nor before an answer asked earlier. While answers wait and no request is buffered, the
-/// connection waits on the commit's durability, then sends what it made sendable in one write;
-/// past the request deadline, or once a flush fails, every held answer is refused (`Timeout`,
-/// `UnknownOutcome`: its write may have committed) and the connection ends.
+/// answered into one buffer before the connection writes, and those answers leave in one
+/// non-blocking vectored write when socket room permits. Adjacent buffered read-only lookups run
+/// inside a scoped engine-chosen read burst (`Connection::begin_read_burst`) that always ends
+/// before any write, control request, non-fast-path read, or socket read.
 pub(crate) async fn run_native_q_loop(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
@@ -43,20 +44,33 @@ pub(crate) async fn run_native_q_loop(
     let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
     let mut engine = SqlEngine::for_connection(ctx);
     let mut ended = false;
-    // Held from a batch's first request until its last answer has left, so a graceful shutdown
-    // waits for answers held on their commit's durability. Taken where it can be: once the
-    // daemon stops admitting work, each request's own guard refuses it.
+    // Held from a batch's first request until its last answer has left, so graceful shutdown
+    // waits for answers held on commit durability.
     let mut batch: Option<InFlightGuard> = None;
-    // When the frame being read must be whole: the request deadline from the read that left it
-    // part read, so a client can't hold a frame's buffer by sending it slowly.
     let mut frame_deadline: Option<Instant> = None;
+    let mut skip_burst_remaining: usize = 0;
     loop {
+        let batch_started = Instant::now();
+        let batch_until = batch_started
+            .checked_add(ctx.deadline)
+            .unwrap_or(batch_started);
+        let batch_ctx = BatchCtx {
+            ctx,
+            protocol,
+            version: agreed.unwrap_or(0),
+            started: batch_started,
+            until: batch_until,
+        };
+        if let SqlEngine::Sqlite(Ok(session)) = &mut engine {
+            session.set_burst_timeout(ctx.deadline);
+        }
         let mut drained = false;
         while !writer.full() {
             if ended {
                 drained = true;
                 break;
             }
+            let frame_start = reader.position();
             let range = match reader.next() {
                 Ok(Next::Frame(range)) => {
                     frame_deadline = None;
@@ -67,8 +81,6 @@ pub(crate) async fn run_native_q_loop(
                     break;
                 }
                 Err(refusal) => {
-                    // Nothing past a frame refused can be read: it is answered behind every
-                    // answer before it, and the connection ends once they have all left.
                     let at = writer.len();
                     writer.push_refusal(refusal)?;
                     writer.answered(at, None);
@@ -79,6 +91,111 @@ pub(crate) async fn run_native_q_loop(
             };
             if batch.is_none() {
                 batch = ctx.lifecycle.enter_in_flight().ok();
+            }
+            if let (SqlEngine::Sqlite(Ok(session)), Some(version)) = (&mut engine, agreed) {
+                let try_burst = skip_burst_remaining == 0;
+                if skip_burst_remaining > 0 {
+                    skip_burst_remaining = skip_burst_remaining.saturating_sub(1);
+                }
+                let decoded = match postcard::from_bytes::<SqlRequest>(reader.payload(range)) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        let at = writer.len();
+                        let refusal = amphora_api::invalid("SQL request", &err.to_string());
+                        writer.push_refusal(refusal)?;
+                        writer.answered(at, None);
+                        continue;
+                    }
+                };
+                if let SqlRequest::Hello { .. } = decoded {
+                    let at = writer.len();
+                    let refusal =
+                        amphora_api::invalid("SQL request", "Hello asked twice: versions agreed");
+                    writer.push_refusal(refusal)?;
+                    writer.answered(at, None);
+                    continue;
+                }
+                if version < decoded.version() {
+                    let at = writer.len();
+                    writer.push_refusal(crate::serve::unagreed(&decoded))?;
+                    writer.answered(at, None);
+                    continue;
+                }
+                let decoded_charge = match charge_request(ctx, &decoded) {
+                    Ok(charge) => charge,
+                    Err(refusal) => {
+                        let at = writer.len();
+                        answer_or_refuse(&mut writer, Err(refusal), version, false)?;
+                        writer.answered(at, None);
+                        continue;
+                    }
+                };
+                let admitted = if batch.is_some() {
+                    ctx.lifecycle.check_admission().map_err(Refusal::from)
+                } else {
+                    ctx.lifecycle
+                        .enter_in_flight()
+                        .map(|guard| {
+                            batch = Some(guard);
+                        })
+                        .map_err(Refusal::from)
+                };
+                if let Err(refusal) = admitted {
+                    let at = writer.len();
+                    answer_or_refuse(&mut writer, Err(refusal), version, false)?;
+                    writer.answered(at, None);
+                    continue;
+                }
+                let req_ctx = BatchCtx {
+                    version,
+                    ..batch_ctx
+                };
+                if try_burst {
+                    match decoded {
+                        SqlRequest::ExecRead { id, params } => {
+                            let replay = run_read_burst(
+                                session,
+                                req_ctx,
+                                &mut reader,
+                                &mut writer,
+                                frame_start,
+                                ReadReq::Prepared(id, params),
+                                decoded_charge,
+                            )
+                            .await?;
+                            skip_burst_remaining = skip_burst_remaining.saturating_add(replay);
+                            continue;
+                        }
+                        SqlRequest::Read(stmt) => {
+                            let replay = run_read_burst(
+                                session,
+                                req_ctx,
+                                &mut reader,
+                                &mut writer,
+                                frame_start,
+                                ReadReq::Sql(stmt),
+                                decoded_charge,
+                            )
+                            .await?;
+                            skip_burst_remaining = skip_burst_remaining.saturating_add(replay);
+                            continue;
+                        }
+                        other => {
+                            answer_sqlite_non_burst(
+                                session,
+                                req_ctx,
+                                &mut writer,
+                                other,
+                                decoded_charge,
+                            )
+                            .await?;
+                            continue;
+                        }
+                    }
+                }
+                answer_sqlite_non_burst(session, req_ctx, &mut writer, decoded, decoded_charge)
+                    .await?;
+                continue;
             }
             let at = writer.len();
             let mark = engine.mark();
@@ -92,7 +209,7 @@ pub(crate) async fn run_native_q_loop(
             )
             .await?;
             let fence = engine.fence(mark);
-            if fence.is_some() && writer.waiting_on().is_none() {
+            if fence.is_some_and(|ts| ts > engine.durable()) && writer.waiting_on().is_none() {
                 engine.first_held();
             }
             writer.answered(at, fence);
@@ -114,14 +231,12 @@ pub(crate) async fn run_native_q_loop(
             continue;
         }
         if !drained {
-            // The writer filled before every buffered request ran: run the rest before reading.
             continue;
         }
         batch = None;
         if ended {
             return Ok(());
         }
-        // Between frames a connection may idle.
         if reader.holds_partial() {
             frame_deadline.get_or_insert_with(|| {
                 Instant::now()
@@ -160,11 +275,450 @@ pub(crate) async fn run_native_q_loop(
     }
 }
 
+#[derive(Clone, Copy)]
+struct BatchCtx<'a> {
+    ctx: &'a Arc<DaemonContext>,
+    protocol: Protocol,
+    version: u32,
+    started: Instant,
+    until: Instant,
+}
+
+enum ReadReq {
+    Prepared(u32, Vec<Value>),
+    Sql(WireStatement),
+}
+
+enum PendingFallback {
+    BoundPrepared(u32),
+    BoundSql(String),
+    TooLargePrepared(u32),
+    TooLargeSql(String),
+    Refused(Refusal),
+}
+
+fn charge_request(ctx: &DaemonContext, request: &SqlRequest) -> Result<Option<Charge>, Refusal> {
+    match crate::serve::request_bytes(request)? {
+        0 => Ok(None),
+        bytes => ctx.budget.try_take(Use::Queues, bytes).map(Some),
+    }
+}
+
+fn record_burst_metrics(ctx: &DaemonContext, protocol: Protocol, count: usize, elapsed: Duration) {
+    if count == 0 {
+        return;
+    }
+    ctx.metrics.query_finished(protocol, true, elapsed);
+    for _ in 1..count {
+        ctx.metrics.query_finished(protocol, true, Duration::ZERO);
+    }
+}
+
+fn record_fence(session: &Session, writer: &mut FrameWriter, at: usize, mark: u64) {
+    let fence = session.fence(mark);
+    if fence.is_some_and(|ts| ts > session.durable()) && writer.waiting_on().is_none() {
+        session.kick_flusher();
+    }
+    writer.answered(at, fence);
+}
+
+/// Runs a scoped burst of adjacent buffered read-only lookups on one engine-chosen snapshot,
+/// returning the number of frames to replay individually on the VDBE if SSI invalidates the burst.
+async fn run_read_burst(
+    session: &mut Session,
+    batch: BatchCtx<'_>,
+    reader: &mut FrameReader,
+    writer: &mut FrameWriter,
+    burst_reader_pos: usize,
+    first_req: ReadReq,
+    first_charge: Option<Charge>,
+) -> anyhow::Result<usize> {
+    let BatchCtx {
+        ctx,
+        protocol,
+        version,
+        started: batch_started,
+        until: batch_until,
+    } = batch;
+    enum BurstPhase {
+        BeginErr(Refusal),
+        NoBurst(ReadReq, Option<Charge>),
+        Finished(Result<Option<u64>, LimboError>),
+    }
+    let burst_writer_pos = writer.len();
+    let mut burst_count = 0usize;
+    let mut pending: Option<PendingFallback> = None;
+    let burst_phase = match session.try_begin_read_burst(ctx.deadline) {
+        Err(refusal) => BurstPhase::BeginErr(refusal),
+        Ok(None) => BurstPhase::NoBurst(first_req, first_charge),
+        Ok(Some(mut burst)) => {
+            let mut current = first_req;
+            let mut current_charge = first_charge;
+            loop {
+                let step = match current {
+                    ReadReq::Prepared(id, params) => {
+                        match burst.try_stream_prepared(id, params, writer) {
+                            Ok(BurstStep::Encoded) => Ok(()),
+                            Ok(BurstStep::TooLargeFrame) => {
+                                pending = Some(PendingFallback::TooLargePrepared(id));
+                                Err(())
+                            }
+                            Ok(BurstStep::Fallback) => {
+                                pending = Some(PendingFallback::BoundPrepared(id));
+                                Err(())
+                            }
+                            Err(refusal) => {
+                                pending = Some(PendingFallback::Refused(refusal));
+                                Err(())
+                            }
+                        }
+                    }
+                    ReadReq::Sql(stmt) => {
+                        let WireStatement { sql, params } = stmt;
+                        match burst.try_stream_sql(&sql, params, writer) {
+                            Ok(BurstStep::Encoded) => Ok(()),
+                            Ok(BurstStep::TooLargeFrame) => {
+                                pending = Some(PendingFallback::TooLargeSql(sql));
+                                Err(())
+                            }
+                            Ok(BurstStep::Fallback) => {
+                                pending = Some(PendingFallback::BoundSql(sql));
+                                Err(())
+                            }
+                            Err(refusal) => {
+                                pending = Some(PendingFallback::Refused(refusal));
+                                Err(())
+                            }
+                        }
+                    }
+                };
+                drop(current_charge);
+                if step.is_err() {
+                    break;
+                }
+                burst_count = burst_count.saturating_add(1);
+                if writer.full() || ctx.lifecycle.check_admission().is_err() {
+                    break;
+                }
+                let next_pos = reader.position();
+                let next_range = match reader.next() {
+                    Ok(Next::Frame(range)) => range,
+                    Ok(Next::More) => break,
+                    Err(_) => {
+                        reader.rewind(next_pos);
+                        break;
+                    }
+                };
+                let Ok(next_req) = postcard::from_bytes::<SqlRequest>(reader.payload(next_range))
+                else {
+                    reader.rewind(next_pos);
+                    break;
+                };
+                if version < next_req.version() {
+                    reader.rewind(next_pos);
+                    break;
+                }
+                match next_req {
+                    SqlRequest::ExecRead { id, params } => {
+                        let req_for_charge = SqlRequest::ExecRead { id, params };
+                        let Ok(charge) = charge_request(ctx, &req_for_charge) else {
+                            reader.rewind(next_pos);
+                            break;
+                        };
+                        let SqlRequest::ExecRead { id, params } = req_for_charge else {
+                            reader.rewind(next_pos);
+                            break;
+                        };
+                        current = ReadReq::Prepared(id, params);
+                        current_charge = charge;
+                    }
+                    SqlRequest::Read(stmt) => {
+                        let req_for_charge = SqlRequest::Read(stmt);
+                        let Ok(charge) = charge_request(ctx, &req_for_charge) else {
+                            reader.rewind(next_pos);
+                            break;
+                        };
+                        let SqlRequest::Read(stmt) = req_for_charge else {
+                            reader.rewind(next_pos);
+                            break;
+                        };
+                        current = ReadReq::Sql(stmt);
+                        current_charge = charge;
+                    }
+                    _ => {
+                        reader.rewind(next_pos);
+                        break;
+                    }
+                }
+            }
+            BurstPhase::Finished(burst.finish())
+        }
+    };
+    let finished = match burst_phase {
+        BurstPhase::BeginErr(refusal) => {
+            let mark = session.mark();
+            ctx.metrics
+                .query_finished(protocol, false, batch_started.elapsed());
+            answer_or_refuse(writer, Err(refusal), version, false)?;
+            record_fence(session, writer, burst_writer_pos, mark);
+            return Ok(0);
+        }
+        BurstPhase::NoBurst(first_req, first_charge) => {
+            match first_req {
+                ReadReq::Prepared(id, params) => {
+                    answer_sqlite_non_burst(
+                        session,
+                        batch,
+                        writer,
+                        SqlRequest::ExecRead { id, params },
+                        first_charge,
+                    )
+                    .await?;
+                }
+                ReadReq::Sql(stmt) => {
+                    answer_sqlite_non_burst(
+                        session,
+                        batch,
+                        writer,
+                        SqlRequest::Read(stmt),
+                        first_charge,
+                    )
+                    .await?;
+                }
+            }
+            return Ok(0);
+        }
+        BurstPhase::Finished(finished) => finished,
+    };
+    match finished {
+        Ok(burst_fence) => {
+            if burst_count > 0 {
+                if burst_fence.is_some_and(|ts| ts > session.durable())
+                    && writer.waiting_on().is_none()
+                {
+                    session.kick_flusher();
+                }
+                writer.answered_batch(burst_writer_pos, burst_fence, burst_count);
+                record_burst_metrics(ctx, protocol, burst_count, batch_started.elapsed());
+            }
+            if let Some(fallback) = pending {
+                let at = writer.len();
+                let mark = session.mark();
+                let started = Instant::now();
+                match fallback {
+                    PendingFallback::BoundPrepared(id) => {
+                        match session
+                            .read_into_bound_prepared(id, writer, batch_until)
+                            .await
+                        {
+                            Ok(true) => {
+                                ctx.metrics
+                                    .query_finished(protocol, true, started.elapsed());
+                            }
+                            Ok(false) => {
+                                let res = session
+                                    .read_bound_table_prepared(id, batch_until)
+                                    .await
+                                    .map(|t| vec![t]);
+                                ctx.metrics.query_finished(
+                                    protocol,
+                                    res.is_ok(),
+                                    started.elapsed(),
+                                );
+                                answer_or_refuse(writer, res, version, false)?;
+                            }
+                            Err(refusal) => {
+                                ctx.metrics
+                                    .query_finished(protocol, false, started.elapsed());
+                                answer_or_refuse(writer, Err(refusal), version, false)?;
+                            }
+                        }
+                    }
+                    PendingFallback::BoundSql(sql) => {
+                        match session.read_into_bound_sql(&sql, writer, batch_until).await {
+                            Ok(true) => {
+                                ctx.metrics
+                                    .query_finished(protocol, true, started.elapsed());
+                            }
+                            Ok(false) => {
+                                let res = session
+                                    .read_bound_table_sql(&sql, batch_until)
+                                    .await
+                                    .map(|t| vec![t]);
+                                ctx.metrics.query_finished(
+                                    protocol,
+                                    res.is_ok(),
+                                    started.elapsed(),
+                                );
+                                answer_or_refuse(writer, res, version, false)?;
+                            }
+                            Err(refusal) => {
+                                ctx.metrics
+                                    .query_finished(protocol, false, started.elapsed());
+                                answer_or_refuse(writer, Err(refusal), version, false)?;
+                            }
+                        }
+                    }
+                    PendingFallback::TooLargePrepared(id) => {
+                        let res = session
+                            .read_bound_table_prepared(id, batch_until)
+                            .await
+                            .map(|t| vec![t]);
+                        ctx.metrics
+                            .query_finished(protocol, res.is_ok(), started.elapsed());
+                        answer_or_refuse(writer, res, version, false)?;
+                    }
+                    PendingFallback::TooLargeSql(sql) => {
+                        let res = session
+                            .read_bound_table_sql(&sql, batch_until)
+                            .await
+                            .map(|t| vec![t]);
+                        ctx.metrics
+                            .query_finished(protocol, res.is_ok(), started.elapsed());
+                        answer_or_refuse(writer, res, version, false)?;
+                    }
+                    PendingFallback::Refused(refusal) => {
+                        ctx.metrics
+                            .query_finished(protocol, false, started.elapsed());
+                        answer_or_refuse(writer, Err(refusal), version, false)?;
+                    }
+                }
+                record_fence(session, writer, at, mark);
+            }
+            Ok(0)
+        }
+        Err(_) => {
+            writer.truncate(burst_writer_pos);
+            reader.rewind(burst_reader_pos);
+            let total = burst_count
+                .saturating_add(usize::from(pending.is_some()))
+                .max(1);
+            Ok(total)
+        }
+    }
+}
+
+/// Runs one non-burst SQLite session request with owned parameter binding and exact per-statement
+/// engine durability fencing.
+async fn answer_sqlite_non_burst(
+    session: &mut Session,
+    batch: BatchCtx<'_>,
+    writer: &mut FrameWriter,
+    request: SqlRequest,
+    _decoded: Option<Charge>,
+) -> anyhow::Result<()> {
+    let BatchCtx {
+        ctx,
+        protocol,
+        version,
+        until: batch_until,
+        ..
+    } = batch;
+    let at = writer.len();
+    let mark = session.mark();
+    match request {
+        SqlRequest::Prepare { sql } => match session.prepare(&sql) {
+            Ok((id, columns)) => {
+                if let Err(refusal) = writer.push(&SqlAnswer::Prepared { id, columns }) {
+                    writer.push_refusal(session.close(id).err().unwrap_or(refusal))?;
+                }
+            }
+            Err(refusal) => writer.push_refusal(refusal)?,
+        },
+        SqlRequest::ClosePrepared { id } => match session.close(id) {
+            Ok(()) => {
+                if writer.push(&SqlAnswer::Closed).is_err() {
+                    writer.push_refusal(Refusal::UnknownOutcome)?;
+                }
+            }
+            Err(refusal) => writer.push_refusal(refusal)?,
+        },
+        SqlRequest::ExecRead { id, params } => {
+            let started = Instant::now();
+            match session
+                .read_into_owned(id, params, writer, batch_until)
+                .await
+            {
+                Ok(true) => ctx
+                    .metrics
+                    .query_finished(protocol, true, started.elapsed()),
+                Ok(false) => {
+                    let res = session
+                        .read_bound_table_prepared(id, batch_until)
+                        .await
+                        .map(|t| vec![t]);
+                    ctx.metrics
+                        .query_finished(protocol, res.is_ok(), started.elapsed());
+                    answer_or_refuse(writer, res, version, false)?;
+                }
+                Err(refusal) => {
+                    ctx.metrics
+                        .query_finished(protocol, false, started.elapsed());
+                    answer_or_refuse(writer, Err(refusal), version, false)?;
+                }
+            }
+        }
+        SqlRequest::Read(stmt) => {
+            let started = Instant::now();
+            let sql_fallback = stmt.sql.clone();
+            match session.read_sql_into_owned(stmt, writer, batch_until).await {
+                Ok(true) => ctx
+                    .metrics
+                    .query_finished(protocol, true, started.elapsed()),
+                Ok(false) => {
+                    let res = session
+                        .read_bound_table_sql(&sql_fallback, batch_until)
+                        .await
+                        .map(|t| vec![t]);
+                    ctx.metrics
+                        .query_finished(protocol, res.is_ok(), started.elapsed());
+                    answer_or_refuse(writer, res, version, false)?;
+                }
+                Err(refusal) => {
+                    ctx.metrics
+                        .query_finished(protocol, false, started.elapsed());
+                    answer_or_refuse(writer, Err(refusal), version, false)?;
+                }
+            }
+        }
+        SqlRequest::ExecWrite { id, params } => {
+            let started = Instant::now();
+            let res = session.write_exec_owned(id, params, batch_until).await;
+            ctx.metrics
+                .query_finished(protocol, res.is_ok(), started.elapsed());
+            let committed = session.mark() > mark;
+            answer_or_refuse(writer, res, version, committed)?;
+        }
+        SqlRequest::Write(statements) => {
+            let started = Instant::now();
+            let res = session.write_sql_owned(statements, batch_until).await;
+            ctx.metrics
+                .query_finished(protocol, res.is_ok(), started.elapsed());
+            let committed = session.mark() > mark;
+            answer_or_refuse(writer, res, version, committed)?;
+        }
+        SqlRequest::ExecWriteTx { ops } => {
+            let started = Instant::now();
+            let res = session.write_tx_owned(ops, batch_until).await;
+            ctx.metrics
+                .query_finished(protocol, res.is_ok(), started.elapsed());
+            let committed = session.mark() > mark;
+            answer_or_refuse(writer, res, version, committed)?;
+        }
+        SqlRequest::Hello { .. } => {
+            writer.push_refusal(amphora_api::invalid(
+                "SQL request",
+                "Hello asked twice: versions agreed",
+            ))?;
+        }
+    }
+    record_fence(session, writer, at, mark);
+    Ok(())
+}
+
 /// A connection refused admission: answered with its refusal once the client's `Hello` (no more
 /// than one takes) is read, or the request deadline passes, so the client reads the refusal rather
-/// than a reset (a TCP socket closed with bytes unread is reset, RFC 1122 §4.2.2.13); then ended.
-/// It opens no session, and reading the `Hello` takes nothing from the memory budget, whatever
-/// room it has left.
+/// than a reset (RFC 1122 §4.2.2.13); then ended.
 async fn refuse_admission(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
@@ -180,8 +734,6 @@ async fn refuse_admission(
     send(stream, ctx, writer.bytes()).await
 }
 
-/// Reads one frame no longer than a `Hello` and drops it, through a buffer on the stack: `false`
-/// if the client ended the connection first. Of a longer frame only its length is read.
 async fn drain_hello(stream: &mut AsyncStream) -> anyhow::Result<bool> {
     let mut chunk = [0u8; 4];
     if !stream.read_exact(&mut chunk).await? {
@@ -205,7 +757,6 @@ async fn drain_hello(stream: &mut AsyncStream) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// The most bytes a `Hello` takes as a frame's payload: postcard's varints at their widest.
 fn hello_bound() -> anyhow::Result<usize> {
     Ok(postcard::serialize_with_flavor::<
         _,
@@ -220,15 +771,144 @@ fn hello_bound() -> anyhow::Result<usize> {
     )?)
 }
 
-/// `bytes` written whole on `stream` within the request deadline: a client that stops reading its
-/// answers ends its connection then, rather than hold its shard's task.
+/// Writes `bytes` whole on `stream` within the request deadline, taking the non-blocking
+/// `try_write_vectored` fast path first on TCP and local sockets to avoid timer registration when
+/// kernel send buffers accept the coalesced batch immediately.
 async fn send(stream: &mut AsyncStream, ctx: &DaemonContext, bytes: &[u8]) -> anyhow::Result<()> {
-    with_deadline(ctx.deadline, stream.write_all(bytes))
-        .await
-        .unwrap_or_else(|| Err(anyhow!("writing answers: past the request deadline")))
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    send_vectored(stream, ctx, &[IoSlice::new(bytes)]).await
 }
 
-/// One request's answer, encoded into `writer`.
+async fn send_vectored(
+    stream: &mut AsyncStream,
+    ctx: &DaemonContext,
+    slices: &[IoSlice<'_>],
+) -> anyhow::Result<()> {
+    let total = slices
+        .iter()
+        .fold(0usize, |sum, slice| sum.saturating_add(slice.len()));
+    if total == 0 {
+        return Ok(());
+    }
+    match stream {
+        AsyncStream::Tcp(tcp) => {
+            let written = match tcp
+                .try_write_vectored(slices)
+                .map_err(|e| anyhow!("tcp write: {e}"))?
+            {
+                Some(n) if n == total => return Ok(()),
+                Some(0) => bail!("tcp write: socket took zero bytes"),
+                Some(n) => n,
+                None => 0,
+            };
+            with_deadline(
+                ctx.deadline,
+                write_vectored_tcp(tcp, slices, written, total),
+            )
+            .await
+            .unwrap_or_else(|| Err(anyhow!("writing answers: past the request deadline")))
+        }
+        AsyncStream::Local(local) => {
+            let written = match local
+                .try_write_vectored(slices)
+                .map_err(|e| anyhow!("local write: {e}"))?
+            {
+                Some(n) if n == total => return Ok(()),
+                Some(0) => bail!("local write: socket took zero bytes"),
+                Some(n) => n,
+                None => 0,
+            };
+            with_deadline(
+                ctx.deadline,
+                write_vectored_local(local, slices, written, total),
+            )
+            .await
+            .unwrap_or_else(|| Err(anyhow!("writing answers: past the request deadline")))
+        }
+        AsyncStream::Mtls(_) => {
+            let write_all = async {
+                for slice in slices {
+                    if !slice.is_empty() {
+                        stream.write_all(slice).await?;
+                    }
+                }
+                Ok(())
+            };
+            with_deadline(ctx.deadline, write_all)
+                .await
+                .unwrap_or_else(|| Err(anyhow!("writing answers: past the request deadline")))
+        }
+    }
+}
+
+fn remaining_slices<'a>(slices: &'a [IoSlice<'a>], mut skip: usize) -> Vec<IoSlice<'a>> {
+    let mut out = Vec::with_capacity(slices.len());
+    for slice in slices {
+        let len = slice.len();
+        if skip >= len {
+            skip = skip.saturating_sub(len);
+            continue;
+        }
+        if let Some(rest) = slice.get(skip..)
+            && !rest.is_empty()
+        {
+            out.push(IoSlice::new(rest));
+        }
+        skip = 0;
+    }
+    out
+}
+
+async fn write_vectored_tcp(
+    tcp: &TcpStream,
+    slices: &[IoSlice<'_>],
+    mut sent: usize,
+    total: usize,
+) -> anyhow::Result<()> {
+    while sent < total {
+        let rem = remaining_slices(slices, sent);
+        if rem.is_empty() {
+            break;
+        }
+        let n = tcp
+            .write_vectored(&rem)
+            .await
+            .map_err(|e| anyhow!("tcp write: {e}"))?;
+        if n == 0 {
+            bail!("tcp write: socket took zero bytes");
+        }
+        sent = sent.saturating_add(n);
+    }
+    Ok(())
+}
+
+async fn write_vectored_local(
+    local: &LocalStream,
+    slices: &[IoSlice<'_>],
+    mut sent: usize,
+    total: usize,
+) -> anyhow::Result<()> {
+    while sent < total {
+        let rem = remaining_slices(slices, sent);
+        if rem.is_empty() {
+            break;
+        }
+        let n = local
+            .write_vectored(&rem)
+            .await
+            .map_err(|e| anyhow!("local write: {e}"))?;
+        if n == 0 {
+            bail!("local write: socket took zero bytes");
+        }
+        sent = sent.saturating_add(n);
+    }
+    Ok(())
+}
+
+/// One request's answer, encoded into `writer` (used for pre-Hello negotiation, store engine, and
+/// failed-open SQLite sessions).
 async fn answer_frame(
     engine: &mut SqlEngine,
     ctx: &Arc<DaemonContext>,
@@ -280,14 +960,8 @@ async fn answer_frame(
         }
         (request, Some(version)) => (request, version),
     };
-    // The decoded request's memory, held until it is answered: taken without waiting, since a
-    // shard's thread must not block.
-    let _decoded = match crate::serve::request_bytes(&request) {
-        Ok(0) => None,
-        Ok(bytes) => match ctx.budget.try_take(Use::Queues, bytes) {
-            Ok(charge) => Some(charge),
-            Err(refusal) => return answer_or_refuse(writer, Err(refusal), version, false),
-        },
+    let _decoded = match charge_request(ctx, &request) {
+        Ok(charge) => charge,
         Err(refusal) => return answer_or_refuse(writer, Err(refusal), version, false),
     };
     match request {
@@ -298,7 +972,6 @@ async fn answer_frame(
             };
             match prepared {
                 Ok((id, columns)) => {
-                    // An id the client never learns of is closed, its memory given back.
                     if let Err(refusal) = writer.push(&SqlAnswer::Prepared { id, columns }) {
                         writer.push_refusal(engine.close(id).err().unwrap_or(refusal))?;
                     }
@@ -313,7 +986,6 @@ async fn answer_frame(
             };
             match closed {
                 Ok(()) => {
-                    // Closed, though the answer saying so can't be held.
                     if writer.push(&SqlAnswer::Closed).is_err() {
                         writer.push_refusal(Refusal::UnknownOutcome)?;
                     }
@@ -354,7 +1026,6 @@ async fn answer_frame(
             let res = engine.answer(ctx, request).await;
             ctx.metrics
                 .query_finished(protocol, res.is_ok(), started.elapsed());
-            // The store answers a write once it is durable, so a write it answered committed.
             let committed = match &*engine {
                 SqlEngine::Records(_) => is_write && res.is_ok(),
                 SqlEngine::Sqlite(_) => engine.mark() > mark,
@@ -365,8 +1036,28 @@ async fn answer_frame(
     Ok(())
 }
 
-/// Binds the local owner socket at `path` on `runtime`'s first shard and serves each connection
-/// it accepts there until shutdown; returns once the socket is bound, or with why it wasn't.
+/// Binds the local owner socket at `path` across every shard of `runtime` via
+/// [`hyper_rt::local::serve`] (least-loaded shard handoff, matching TCP), returning the live
+/// [`hyper_rt::tcp::Serving`] handle that must stay alive until shutdown.
+fn serve_local_with<H, F>(
+    runtime: &Runtime,
+    path: &Path,
+    backlog: u32,
+    handler: H,
+) -> anyhow::Result<hyper_rt::tcp::Serving<std::path::PathBuf>>
+where
+    H: Fn(LocalStream) -> F + Clone + Send + 'static,
+    F: std::future::Future<Output = ()> + 'static,
+{
+    let budget = ConnectionBudget::new(u64::from(backlog).max(1))
+        .map_err(|e| anyhow!("local connection budget: {e}"))?;
+    hyper_rt::local::serve(runtime, path, backlog, budget, handler)
+        .map_err(|e| anyhow!("binding local owner socket {}: {e}", path.display()))
+}
+
+/// Serves the local owner socket at `path` across every shard of `runtime` via
+/// [`hyper_rt::local::serve`] (least-loaded shard handoff, matching TCP), keeping the returned
+/// [`hyper_rt::tcp::Serving`] alive until daemon shutdown.
 pub(crate) fn spawn_local_listener(
     runtime: &Runtime,
     path: &Path,
@@ -377,41 +1068,111 @@ pub(crate) fn spawn_local_listener(
         .shard_ids()
         .first()
         .ok_or_else(|| anyhow!("runtime has no shards"))?;
-    let sock_path = path.to_path_buf();
-    let local_ctx = Arc::clone(ctx);
-    let (bound_tx, bound_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let handler_ctx = Arc::clone(ctx);
+    let serving = serve_local_with(runtime, path, backlog, move |stream| {
+        handle_local_connection(stream, Arc::clone(&handler_ctx))
+    })?;
+    // Keep `Serving<PathBuf>` alive until shutdown so shard connection-count cells stay valid for
+    // least-loaded handoff across all shards, then release them before runtime teardown completes.
+    let lifecycle = Arc::clone(&ctx.lifecycle);
     runtime
         .spawn_on(shard0, async move {
-            let listener = match LocalListener::bind(&sock_path, backlog) {
-                Ok(l) => {
-                    let _ = bound_tx.send(Ok(()));
-                    l
-                }
-                Err(err) => {
-                    let _ = bound_tx.send(Err(format!("{err}")));
-                    return;
-                }
-            };
-            while let Some(accepted) = race_shutdown(&local_ctx.lifecycle, listener.accept()).await
-            {
-                match accepted {
-                    Ok(stream) => {
-                        let conn_ctx = Arc::clone(&local_ctx);
-                        let _ = hyper_rt::futures::spawn_detached(async move {
-                            handle_local_connection(stream, conn_ctx).await;
-                        });
-                    }
-                    Err(err) => {
-                        tracing::warn!(target: TARGET, event = "local_accept_err", %err);
-                        break;
-                    }
-                }
+            let _serving = serving;
+            lifecycle.shutdown_notified().await;
+        })
+        .map_err(|e| anyhow!("holding local listener state: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use hyper_rt::local::LocalStream;
+    use hyper_rt::runtime::{Runtime, RuntimeConfig};
+
+    use super::serve_local_with;
+
+    #[test]
+    fn local_listener_distributes_connections_evenly_across_all_shards() {
+        const SHARDS: u16 = 4;
+        const CONNS: usize = 16;
+        let cfg = RuntimeConfig {
+            shards: SHARDS,
+            tasks_per_shard: 64,
+            timers_per_shard: 64,
+            interests_per_shard: 64,
+            ring_entries: 64,
+            step_budget_ns: 1_000_000_000,
+            timer_tick_ns: 100_000,
+            batch: 64,
+            pin: false,
+            cores: Vec::new(),
+            page_bytes: 4096,
+            spin_ns: 0,
+            wake_tracking: None,
+            latency_objective_ns: None,
+        };
+        let rt = Runtime::start(&cfg).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("u.sock");
+
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<u16>();
+        let serving = serve_local_with(&rt, &sock, 64, move |stream| {
+            let seen_tx = seen_tx.clone();
+            async move {
+                let shard = hyper_rt::registry::current_shard().unwrap();
+                let _ = seen_tx.send(shard);
+                let mut byte = [0u8; 1];
+                let _ = stream.read(&mut byte).await;
             }
         })
-        .map_err(|e| anyhow!("spawning local listener: {e}"))?;
-    match bound_rx.recv() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => bail!("binding local owner socket {}: {err}", path.display()),
-        Err(_) => bail!("local owner listener exited before binding"),
+        .unwrap();
+
+        let (hold_tx, hold_rx) = hyper_rt::sync::oneshot::<()>().unwrap();
+        let path = sock.clone();
+        let client_rt = Runtime::start(&RuntimeConfig { shards: 1, ..cfg }).unwrap();
+        let client_shard = client_rt.shard_ids()[0];
+        let (connected_tx, connected_rx) = std::sync::mpsc::channel::<()>();
+        client_rt
+            .spawn_on(client_shard, async move {
+                let mut streams = Vec::with_capacity(CONNS);
+                for _ in 0..CONNS {
+                    streams.push(LocalStream::connect(&path).await.unwrap());
+                }
+                let _ = connected_tx.send(());
+                let _ = hold_rx.await;
+                drop(streams);
+            })
+            .unwrap();
+        connected_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let mut by_shard: BTreeMap<u16, usize> = BTreeMap::new();
+        for _ in 0..CONNS {
+            let shard = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            *by_shard.entry(shard).or_default() += 1;
+        }
+
+        let open: Vec<u64> = serving.open().into_iter().map(|(_, n)| n).collect();
+        assert_eq!(
+            open,
+            vec![4, 4, 4, 4],
+            "hyper_rt::local::serve must balance 16 UDS connections evenly across all 4 shards"
+        );
+        assert_eq!(
+            by_shard.len(),
+            usize::from(SHARDS),
+            "every shard must run accepted UDS handlers: {by_shard:?}"
+        );
+        assert!(
+            by_shard.values().all(|&n| n == CONNS / usize::from(SHARDS)),
+            "expected 4 handlers per shard, got {by_shard:?}"
+        );
+
+        let _ = hold_tx.send(());
+        drop(serving);
+        let _ = client_rt.shutdown();
+        let _ = rt.shutdown();
     }
 }

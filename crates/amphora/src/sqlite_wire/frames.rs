@@ -106,6 +106,17 @@ impl FrameReader {
         self.buf.get(range).unwrap_or_default()
     }
 
+    /// Current read cursor within the buffered bytes, for rewinding a read burst on SSI retry.
+    pub(crate) fn position(&self) -> usize {
+        self.taken
+    }
+
+    /// Restores the read cursor to `pos` returned earlier by [`Self::position`] before any
+    /// [`Self::room`] call has drained the buffer.
+    pub(crate) fn rewind(&mut self, pos: usize) {
+        self.taken = pos.min(self.buf.len());
+    }
+
     /// Whether bytes of an unfinished frame are buffered.
     pub(crate) fn holds_partial(&self) -> bool {
         self.buf.len() > self.taken
@@ -186,6 +197,8 @@ impl FrameReader {
 /// answers needed ([`Peaks`]) and its budget still covers, and is not full.
 pub(crate) struct FrameWriter {
     buf: Vec<u8>,
+    /// Start of unsent bytes inside `buf`, avoiding `drain` memmoves on partial writes.
+    cursor: usize,
     /// The fenced answers in `buf`, in wire order. At most one a request held (each answer is at
     /// least a frame's length prefix), so bounded as `buf` is.
     fences: VecDeque<Fence>,
@@ -268,6 +281,45 @@ impl Drop for TableFrame<'_> {
     }
 }
 
+/// A single-row (or zero-row) point-lookup `Tables` answer streamed directly from borrowed
+/// `ValueRef`s behind pre-encoded column names (zero `Value` boxing, zero `rotate_right`). Drops
+/// every byte it wrote unless [`Self::finish`] ends it within `RESULT_MAX`.
+pub(crate) struct PointFrame<'w> {
+    writer: &'w mut FrameWriter,
+    at: usize,
+    row_count_at: usize,
+    col_count_wire: u64,
+    decoded: usize,
+    has_row: bool,
+    ended: bool,
+}
+
+impl Drop for PointFrame<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.writer.buf.truncate(self.at);
+        }
+    }
+}
+
+/// Pre-encodes `columns` in postcard's `Vec<String>` wire format once per schema cookie.
+pub(crate) fn encode_columns<S: AsRef<str>>(columns: &[S]) -> Vec<u8> {
+    let count = u64::try_from(columns.len()).unwrap_or(u64::MAX);
+    let size = columns.iter().fold(varint_len(count), |sum, name| {
+        let len = name.as_ref().len();
+        sum.saturating_add(varint_len(u64::try_from(len).unwrap_or(u64::MAX)))
+            .saturating_add(len)
+    });
+    let mut out = Vec::with_capacity(size);
+    varint(&mut out, count);
+    for name in columns {
+        let bytes = name.as_ref().as_bytes();
+        varint(&mut out, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
 /// Postcard's encoding appended to a buffer it borrows, room for it reserved first, so a failed
 /// encoding leaves what the buffer held.
 struct Append<'b>(&'b mut Vec<u8>);
@@ -310,6 +362,7 @@ impl FrameWriter {
     pub(crate) fn new(budget: Arc<Budget>) -> Self {
         Self {
             buf: Vec::new(),
+            cursor: 0,
             fences: VecDeque::new(),
             peaks: Peaks::default(),
             held: Held { budget, bytes: 0 },
@@ -317,17 +370,37 @@ impl FrameWriter {
         }
     }
 
+    fn compact(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let drop_len = self.cursor.min(self.buf.len());
+        self.buf.drain(..drop_len);
+        for fence in &mut self.fences {
+            fence.at = fence.at.saturating_sub(drop_len);
+        }
+        self.cursor = 0;
+    }
+
     /// Room for `more` bytes, charged before it is allocated: the buffer doubled, as `Vec` grows,
     /// while the budget covers that, else grown to exactly what is asked and the writer
     /// [`Self::full`]; past the budget's room for that, its refusal, nothing allocated.
     fn reserve(&mut self, more: usize) -> Result<(), Refusal> {
-        let len = self.buf.len();
-        let needed = len.checked_add(more).ok_or_else(overflow)?;
+        let mut len = self.buf.len();
+        let mut needed = len.checked_add(more).ok_or_else(overflow)?;
         let capacity = self.buf.capacity();
         if needed <= capacity {
             return Ok(());
         }
-        let doubled = needed.max(capacity.saturating_mul(2));
+        if self.cursor > 0 {
+            self.compact();
+            len = self.buf.len();
+            needed = len.checked_add(more).ok_or_else(overflow)?;
+            if needed <= self.buf.capacity() {
+                return Ok(());
+            }
+        }
+        let doubled = needed.max(self.buf.capacity().saturating_mul(2));
         let target = if self.held.cover(doubled).is_ok() {
             doubled
         } else {
@@ -400,15 +473,28 @@ impl FrameWriter {
         Ok(payload)
     }
 
-    /// Records the answer encoded from byte `at` on, fenced on commit `fence`'s durability if it
-    /// waits on one.
+    /// Records the answer encoded from relative byte `at` on, fenced on commit `fence`'s
+    /// durability if it waits on one.
     pub(crate) fn answered(&mut self, at: usize, fence: Option<u64>) {
+        self.answered_batch(at, fence, 1);
+    }
+
+    /// Records `count` answers encoded starting at relative byte `at`, all sharing `fence`.
+    pub(crate) fn answered_batch(&mut self, at: usize, fence: Option<u64>, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let abs = self.cursor.saturating_add(at);
         match (fence, self.fences.back_mut()) {
-            (Some(ts), _) => self.fences.push_back(Fence { at, ts, answers: 1 }),
-            (None, Some(last)) => last.answers = last.answers.saturating_add(1),
+            (Some(ts), _) => self.fences.push_back(Fence {
+                at: abs,
+                ts,
+                answers: count,
+            }),
+            (None, Some(last)) => last.answers = last.answers.saturating_add(count),
             (None, None) => {}
         }
-        self.peaks.saw(self.buf.len());
+        self.peaks.saw(self.len());
     }
 
     /// Whether the answers held leave the budget no room to double the buffer: the connection
@@ -423,7 +509,8 @@ impl FrameWriter {
         while self.fences.front().is_some_and(|fence| fence.ts <= durable) {
             let _ = self.fences.pop_front();
         }
-        self.fences.front().map_or(self.buf.len(), |fence| fence.at)
+        let end = self.fences.front().map_or(self.buf.len(), |fence| fence.at);
+        end.saturating_sub(self.cursor)
     }
 
     /// The commit the first answer held back waits on.
@@ -434,8 +521,10 @@ impl FrameWriter {
     /// The first `sent` bytes ([`Self::ready`]'s) left on the connection. With every answer gone
     /// the writer is not full, and keeps only the room its budget still covers.
     pub(crate) fn sent(&mut self, sent: usize) {
-        if sent >= self.buf.len() {
+        self.cursor = self.cursor.saturating_add(sent).min(self.buf.len());
+        if self.cursor >= self.buf.len() {
             self.buf.clear();
+            self.cursor = 0;
             self.fences.clear();
             let keep = self.peaks.settle();
             self.buf.shrink_to(keep);
@@ -443,11 +532,8 @@ impl FrameWriter {
                 self.buf = Vec::new();
             }
             self.full = false;
-        } else {
-            self.buf.drain(..sent);
-            for fence in &mut self.fences {
-                fence.at = fence.at.saturating_sub(sent);
-            }
+        } else if self.cursor.saturating_mul(2) >= self.buf.len() {
+            self.compact();
         }
         if self.held.cover(self.buf.capacity()).is_err() {
             self.full = true;
@@ -471,21 +557,22 @@ impl FrameWriter {
         for _ in 0..answers {
             self.push_refusal(refused.clone())?;
         }
-        self.peaks.saw(self.buf.len());
+        self.peaks.saw(self.len());
         Ok(())
     }
 
-    /// Drops every frame from byte `at` on (a frame [`Self::push`] made that must not be sent).
+    /// Drops every frame from relative byte `at` on (a frame [`Self::push`] made that must not be
+    /// sent).
     pub(crate) fn truncate(&mut self, at: usize) {
-        self.buf.truncate(at);
+        self.buf.truncate(self.cursor.saturating_add(at));
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.buf.len()
+        self.buf.len().saturating_sub(self.cursor)
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.buf
+        self.buf.get(self.cursor..).unwrap_or_default()
     }
 
     /// Begins a `Tables` answer of one table whose rows come straight from the engine.
@@ -502,6 +589,36 @@ impl FrameWriter {
             rows_at,
             rows: 0,
             decoded: 0,
+            ended: false,
+        })
+    }
+
+    /// Begins a single-row (or zero-row) `Tables` answer behind pre-encoded column bytes,
+    /// streaming borrowed `ValueRef`s straight into `self.buf` with zero `rotate_right`.
+    pub(crate) fn begin_point_table(
+        &mut self,
+        encoded_columns: &[u8],
+        col_count: usize,
+    ) -> Result<PointFrame<'_>, Refusal> {
+        let at = self.buf.len();
+        let prefix = LENGTH_BYTES
+            .saturating_add(2)
+            .saturating_add(encoded_columns.len())
+            .saturating_add(1);
+        self.reserve(prefix)?;
+        self.buf.extend_from_slice(&[0u8; LENGTH_BYTES]);
+        varint(&mut self.buf, TABLES);
+        varint(&mut self.buf, 1);
+        self.buf.extend_from_slice(encoded_columns);
+        let row_count_at = self.buf.len();
+        self.buf.push(0);
+        Ok(PointFrame {
+            writer: self,
+            at,
+            row_count_at,
+            col_count_wire: u64::try_from(col_count).unwrap_or(u64::MAX),
+            decoded: 0,
+            has_row: false,
             ended: false,
         })
     }
@@ -549,35 +666,23 @@ impl TableFrame<'_> {
         Ok(())
     }
 
-    /// Ends the table: its columns' names put before its rows, then what SQLite counts after it.
-    /// `false`, nothing kept, when its frame passes the API's result bound (its caller answers it
-    /// as a table, in frames of rows).
-    pub(crate) fn end<S: AsRef<str>>(
+    /// Ends the table using pre-encoded column bytes (`encode_columns`).
+    pub(crate) fn end_encoded(
         mut self,
-        columns: &[S],
+        encoded_columns: &[u8],
         affected: u64,
         last_insert_rowid: i64,
     ) -> Result<bool, Refusal> {
-        let count = u64::try_from(columns.len()).unwrap_or(u64::MAX);
         let rowid = zigzag(last_insert_rowid);
-        let names = columns.iter().fold(varint_len(count), |sum, name| {
-            let name = name.as_ref().len();
-            sum.saturating_add(varint_len(u64::try_from(name).unwrap_or(u64::MAX)))
-                .saturating_add(name)
-        });
-        let more = names
+        let more = encoded_columns
+            .len()
             .saturating_add(varint_len(self.rows))
             .saturating_add(varint_len(affected))
             .saturating_add(varint_len(rowid));
         self.writer.reserve(more)?;
         let buf = &mut self.writer.buf;
         let rows_end = buf.len();
-        varint(buf, count);
-        for name in columns {
-            let name = name.as_ref().as_bytes();
-            varint(buf, u64::try_from(name.len()).unwrap_or(u64::MAX));
-            buf.extend_from_slice(name);
-        }
+        buf.extend_from_slice(encoded_columns);
         varint(buf, self.rows);
         let prefix = buf.len().saturating_sub(rows_end);
         if let Some(moved) = buf.get_mut(self.rows_at..) {
@@ -585,6 +690,56 @@ impl TableFrame<'_> {
         }
         varint(buf, affected);
         varint(buf, rowid);
+        let size = self.writer.seal(self.at)?;
+        self.ended = size <= amphora_api::RESULT_MAX;
+        Ok(self.ended)
+    }
+}
+
+impl PointFrame<'_> {
+    /// Streams one borrowed column value of the single matched row directly into the frame buffer,
+    /// enforcing the exact `RESULT_MAX` decoded size and `Use::Sessions` budget bounds.
+    pub(crate) fn push_column(
+        &mut self,
+        index: usize,
+        value: amphora_engine::ValueRef<'_>,
+    ) -> Result<(), Refusal> {
+        if index == 0 {
+            amphora_api::bound("a SQL answer's rows", 1, ROWS_MAX)?;
+            let header_wire = varint_len(self.col_count_wire);
+            self.decoded = std::mem::size_of::<Vec<amphora_api::Value>>();
+            self.writer.reserve(header_wire)?;
+            varint(&mut self.writer.buf, self.col_count_wire);
+            self.has_row = true;
+        }
+        let wire = encoded_len_ref(value);
+        let decoded = self
+            .decoded
+            .saturating_add(std::mem::size_of::<amphora_api::Value>())
+            .saturating_add(payload_ref(value));
+        amphora_api::bound("a SQL answer", decoded, amphora_api::RESULT_MAX)?;
+        self.writer.reserve(wire)?;
+        encode_value_ref(&mut self.writer.buf, value);
+        self.decoded = decoded;
+        Ok(())
+    }
+
+    /// Seals the point-lookup table frame (`found = true` for 1 row, `false` for 0 rows).
+    pub(crate) fn finish(mut self, found: bool) -> Result<bool, Refusal> {
+        if found {
+            if !self.has_row {
+                amphora_api::bound("a SQL answer's rows", 1, ROWS_MAX)?;
+                self.writer.reserve(varint_len(self.col_count_wire))?;
+                varint(&mut self.writer.buf, self.col_count_wire);
+            }
+            if let Some(slot) = self.writer.buf.get_mut(self.row_count_at) {
+                *slot = 1;
+            }
+        }
+        // `affected = 0` and `last_insert_rowid = 0` are one zero byte each in postcard varint.
+        self.writer.reserve(2)?;
+        self.writer.buf.push(0);
+        self.writer.buf.push(0);
         let size = self.writer.seal(self.at)?;
         self.ended = size <= amphora_api::RESULT_MAX;
         Ok(self.ended)
@@ -655,6 +810,57 @@ fn encode_value(buf: &mut Vec<u8>, value: &amphora_engine::Value) {
     }
 }
 
+/// The bytes [`encode_value_ref`] writes for a borrowed engine `ValueRef`.
+fn encoded_len_ref(value: amphora_engine::ValueRef<'_>) -> usize {
+    use amphora_engine::{Numeric, ValueRef};
+    let tag = varint_len(NULL);
+    match value {
+        ValueRef::Null => tag,
+        ValueRef::Numeric(Numeric::Integer(n)) => tag.saturating_add(varint_len(zigzag(n))),
+        ValueRef::Numeric(Numeric::Float(_)) => tag.saturating_add(std::mem::size_of::<f64>()),
+        ValueRef::Text(_) | ValueRef::Blob(_) => {
+            let len = payload_ref(value);
+            tag.saturating_add(varint_len(u64::try_from(len).unwrap_or(u64::MAX)))
+                .saturating_add(len)
+        }
+    }
+}
+
+fn payload_ref(value: amphora_engine::ValueRef<'_>) -> usize {
+    use amphora_engine::ValueRef;
+    match value {
+        ValueRef::Text(text) => text.as_str().len(),
+        ValueRef::Blob(blob) => blob.len(),
+        ValueRef::Null | ValueRef::Numeric(_) => 0,
+    }
+}
+
+fn encode_value_ref(buf: &mut Vec<u8>, value: amphora_engine::ValueRef<'_>) {
+    use amphora_engine::{Numeric, ValueRef};
+    match value {
+        ValueRef::Null => varint(buf, NULL),
+        ValueRef::Numeric(Numeric::Integer(n)) => {
+            varint(buf, INTEGER);
+            varint(buf, zigzag(n));
+        }
+        ValueRef::Numeric(Numeric::Float(n)) => {
+            varint(buf, REAL);
+            buf.extend_from_slice(&f64::from(n).to_le_bytes());
+        }
+        ValueRef::Text(text) => {
+            let text = text.as_str().as_bytes();
+            varint(buf, TEXT);
+            varint(buf, u64::try_from(text.len()).unwrap_or(u64::MAX));
+            buf.extend_from_slice(text);
+        }
+        ValueRef::Blob(bytes) => {
+            varint(buf, BLOB);
+            varint(buf, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            buf.extend_from_slice(bytes);
+        }
+    }
+}
+
 /// `n` as postcard's unsigned LEB128 varint: seven bits a byte, low first, the high bit set on
 /// every byte but the last.
 fn varint(buf: &mut Vec<u8>, mut n: u64) {
@@ -711,7 +917,8 @@ mod tests {
         for row in &natives {
             table.encode_row(row.len(), || row.iter()).unwrap();
         }
-        assert!(table.end(&["a", "b", "c", "d", "e"], 3, -9).unwrap());
+        let encoded_cols = encode_columns(&["a", "b", "c", "d", "e"]);
+        assert!(table.end_encoded(&encoded_cols, 3, -9).unwrap());
 
         let expected = postcard::to_allocvec(&SqlAnswer::Tables(vec![Table {
             columns: ["a", "b", "c", "d", "e"].map(String::from).to_vec(),
@@ -1081,12 +1288,77 @@ mod tests {
         for _ in 0..taken {
             table.encode_row(1, || row.iter()).unwrap();
         }
-        assert!(table.end(&["v"], 0, 0).unwrap());
+        let encoded_v = encode_columns(&["v"]);
+        assert!(table.end_encoded(&encoded_v, 0, 0).unwrap());
         let SqlAnswer::Tables(tables) = postcard::from_bytes::<SqlAnswer>(&whole.bytes()[4..])
             .expect("a client decodes every row the writer took")
         else {
             panic!("not a table");
         };
         assert_eq!(tables[0].rows.len(), taken);
+    }
+
+    /// W2-5 (T-T1.3.1): a `PointFrame` streamed from borrowed `ValueRef`s behind pre-encoded
+    /// columns produces the exact bytes postcard encodes, for both a matched 5-type row and a
+    /// 0-row miss.
+    #[test]
+    fn a_point_frame_encoded_from_value_refs_matches_postcard_for_row_and_miss() {
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let cols = ["a", "b", "c", "d", "e"];
+        let encoded_cols = encode_columns(&cols);
+        let natives = [
+            Native::Null,
+            Native::from_i64(-5),
+            Native::from_f64(1.5),
+            Native::from_text("hello-λ"),
+            Native::from_slice(&[0, 1, 255]).unwrap(),
+        ];
+
+        let mut writer = FrameWriter::new(Arc::clone(&budget));
+        let mut frame = writer.begin_point_table(&encoded_cols, cols.len()).unwrap();
+        for (idx, val) in natives.iter().enumerate() {
+            frame.push_column(idx, val.as_ref()).unwrap();
+        }
+        assert!(frame.finish(true).unwrap());
+
+        let expected_hit = postcard::to_allocvec(&SqlAnswer::Tables(vec![Table {
+            columns: cols.map(String::from).to_vec(),
+            rows: vec![vec![
+                Value::Null,
+                Value::Integer(-5),
+                Value::Real(1.5),
+                Value::Text("hello-λ".into()),
+                Value::Blob(vec![0, 1, 255]),
+            ]],
+            affected: 0,
+            last_insert_rowid: 0,
+        }]))
+        .unwrap();
+        let bytes = writer.bytes();
+        assert_eq!(
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize,
+            expected_hit.len()
+        );
+        assert_eq!(&bytes[4..], expected_hit.as_slice());
+
+        let mut miss_writer = FrameWriter::new(budget);
+        let miss_frame = miss_writer
+            .begin_point_table(&encoded_cols, cols.len())
+            .unwrap();
+        assert!(miss_frame.finish(false).unwrap());
+        let expected_miss = postcard::to_allocvec(&SqlAnswer::Tables(vec![Table {
+            columns: cols.map(String::from).to_vec(),
+            rows: vec![],
+            affected: 0,
+            last_insert_rowid: 0,
+        }]))
+        .unwrap();
+        let miss_bytes = miss_writer.bytes();
+        assert_eq!(
+            u32::from_le_bytes(miss_bytes[..4].try_into().unwrap()) as usize,
+            expected_miss.len()
+        );
+        assert_eq!(&miss_bytes[4..], expected_miss.as_slice());
     }
 }
