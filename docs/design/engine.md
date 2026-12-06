@@ -402,7 +402,12 @@ versions and their heads, each transaction's write and read records, the commits
 validation) is charged to one budget, reserved before anything changes and refused past it with a
 typed `MemoryBudget`, the change refused whole. Commits are kept for validation only while a
 transaction begun before them is open: a read-only snapshot never validates. A transaction's reads
-that the budget can't take become its whole tree, one span. The budget is the shell's
+that the budget can't take become its whole tree, one span. Whether a tree is already read whole is
+one check per kept read however many spans are kept (`Reads::whole`: a `tree & 63` bitmask rules
+most trees out, and a set of the trees read whole, charged with the reads, decides the rest, so
+trees 1 and 65 never stand for each other); an index build's walk of its source table beside its
+index probes keeps a million spans in linear time and still validates every one
+(`Txn::validate_fully`, `AC-NS.2.1`). The budget is the shell's
 (`Versioned::with_budget`, the process's memory as `crates/amphora/src/memory.rs` learns it where
 it runs); until the shell opens this storage, the pool's own bytes.
 
@@ -500,7 +505,12 @@ writes the tree is there for; a commit's buffered writes, checkpoints' correctio
 version clearing see the current state, and commit validation, which needs only a tree's order,
 finds it while the slot is there. The slot is retired (`TreeTable::drop_tree_advancing`, then epoch
 reclamation) once the low watermark (`Clock::low_watermark`) reaches the drop, at the next collection
-or drop; until then it waits in `Versioned::pending_drops`, at most one entry per tree id, and a
+or drop; until then it waits in `Versioned::pending_drops`, at most one entry per tree id. A drop, or
+a retired slot still waiting for the operation epochs that may read it, keeps collection owed
+(`Versioned::has_pending_drops`); when no row versions are owed the background collection retires
+and reclaims them alone (`Versioned::reclaim_dropped_trees`) rather than sweeping every live tree's
+heads. A tree's order is recorded only while the tree is live (`Database::order_tree` checks it
+under the exclusive gate), so no order of a dropped tree reaches the log or `orders`. A
 versioned index's key order stays with the switch (`Switch::check` reads by it). `Versioned::drop_tree`, for a
 tree no reader can have seen (recovery's replay, a making whose record failed), drops it for every
 snapshot at once.

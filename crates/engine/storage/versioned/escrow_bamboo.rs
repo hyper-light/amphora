@@ -32,15 +32,56 @@ pub struct EscrowSlot {
     committed: AtomicI64,
     floor: AtomicI64,
     ceil: AtomicI64,
+    domain: IntDomain,
+}
+
+/// The integers a column's type holds: an outcome outside them is an overflow (SQLSTATE
+/// `22003`, PostgreSQL 16 §8.1.1 "Integer Types"), not a bound's refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntDomain {
+    /// PostgreSQL `int4` / `integer`: `i32::MIN..=i32::MAX`.
+    Int4,
+    /// PostgreSQL `int8` / `bigint`, and SQLite's `INTEGER`: `i64::MIN..=i64::MAX`.
+    Int8,
+}
+
+impl IntDomain {
+    /// The least and greatest value the type holds.
+    pub fn range(self) -> (i64, i64) {
+        match self {
+            Self::Int4 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            Self::Int8 => (i64::MIN, i64::MAX),
+        }
+    }
 }
 
 impl EscrowSlot {
     pub fn new(committed: i64) -> Self {
+        Self::holding(committed, IntDomain::Int8)
+    }
+
+    fn holding(committed: i64, domain: IntDomain) -> Self {
         Self {
             committed: AtomicI64::new(committed),
             floor: AtomicI64::new(committed),
             ceil: AtomicI64::new(committed),
+            domain,
         }
+    }
+
+    /// A slot for a row's stored value of a `domain` column. A stored SQL `NULL` takes none
+    /// (`NULL + d` is `NULL`: the update runs as a read-modify-write); a column declared nullable
+    /// whose stored value is an integer takes one like any other. A stored value outside `domain`
+    /// is refused with [`LimboError::IntegerOverflow`].
+    pub fn seeded(stored: Option<i64>, domain: IntDomain) -> Result<Option<Self>, LimboError> {
+        let Some(committed) = stored else {
+            return Ok(None);
+        };
+        let (least, greatest) = domain.range();
+        if committed < least || committed > greatest {
+            return Err(LimboError::IntegerOverflow);
+        }
+        Ok(Some(Self::holding(committed, domain)))
     }
 
     /// The value every committed delta has been applied to.
@@ -59,7 +100,7 @@ impl EscrowSlot {
     }
 
     /// Reserves `delta`, admitted only when every outcome in which it commits stays inside
-    /// `[min_bound, max_bound]` and inside `i64`.
+    /// `[min_bound, max_bound]` and inside the slot's [`IntDomain`].
     ///
     /// The edge the delta moves (the floor for a withdrawal, the ceiling for a deposit) is tested
     /// and moved by one compare-exchange, so no later combination of commits and aborts can carry
@@ -68,7 +109,7 @@ impl EscrowSlot {
     /// them, so neither bound can be broken.
     ///
     /// Refusals: [`LimboError::Constraint`] for a bound, [`LimboError::IntegerOverflow`] for an
-    /// outcome outside `i64`, [`LimboError::InvalidArgument`] for `min_bound > max_bound`.
+    /// outcome outside the domain, [`LimboError::InvalidArgument`] for `min_bound > max_bound`.
     pub fn try_reserve(
         &self,
         delta: i64,
@@ -100,6 +141,10 @@ impl EscrowSlot {
             } else {
                 (other, moved)
             };
+            let (least, greatest) = self.domain.range();
+            if lowest < least || highest > greatest {
+                return Err(LimboError::IntegerOverflow);
+            }
             if let Some(min) = min_bound {
                 if lowest < min {
                     return Err(LimboError::Constraint(format!(
@@ -330,9 +375,12 @@ pub enum Guard<'e> {
 /// Recognizes `SET column = column + d` (or `d + column`, `column - d`) on an integer column, with
 /// `d` an integer literal or a bound parameter that `param` resolves, as a commutative delta.
 ///
-/// Every `AND` term of every guard must be either a bound on the column (`column [+-] k` compared
-/// by `>=`, `>`, `<=` or `<` with an integer, either side) or an equality on another column (the
-/// row's key); any other term returns `None`, and the update runs as a read-modify-write.
+/// Every `AND` term of every guard must be a bound on the column (`column [+-] k` compared by
+/// `>=`, `>`, `<=` or `<` with an integer, either side), save one term of the `WHERE`: an
+/// equality of another column with an integer, the row's key lookup, whose column the caller
+/// checks is the primary key it looks the row up by. Any other term (a second equality, which
+/// would be a predicate the delta never tests, or an equality in a `CHECK`, which constrains the
+/// row) returns `None`, and the update runs as a read-modify-write.
 pub fn classify_escrow_update(
     column: &str,
     value: &Expr,
@@ -349,10 +397,11 @@ pub fn classify_escrow_update(
         max_bound: None,
     };
     let mut terms: Vec<&Expr> = Vec::new();
+    let mut key_seen = false;
     for guard in guards {
-        let (expr, shift) = match guard {
-            Guard::Where(expr) => (*expr, delta),
-            Guard::Check(expr) => (*expr, 0),
+        let (expr, shift, looks_up) = match guard {
+            Guard::Where(expr) => (*expr, delta, true),
+            Guard::Check(expr) => (*expr, 0, false),
         };
         terms.clear();
         terms.push(expr);
@@ -363,7 +412,8 @@ pub fn classify_escrow_update(
                     terms.push(rhs);
                 }
                 term => match bound_of(column, term, shift, param)? {
-                    Bound::Key => {}
+                    Bound::Key if looks_up && !key_seen => key_seen = true,
+                    Bound::Key => return None,
                     Bound::Min(min) => {
                         found.min_bound = Some(found.min_bound.map_or(min, |held| held.max(min)));
                     }

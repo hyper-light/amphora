@@ -1863,10 +1863,12 @@ impl Database {
     /// logged as a record of its own, durable before it returns: given before any row of the tree
     /// is written, so recovery orders the tree by it (`open_ordered`'s `order`) before it replays
     /// one. Row changes and checkpoints wait for it.
+    /// Refused for a tree already dropped: its order would outlive it in `orders` and the log.
     pub fn order_tree(&self, d: &mut Descender, tree: u64, order: Vec<u8>) -> Result<()> {
         let tree = self.user_tree(tree)?;
         let _alone = self.gate.write();
         self.redo.usable()?;
+        self.v.with_tree(tree, |_| Ok(()))?;
         let op = Op::Ordered { tree, order };
         self.log_alone(d, op.clone(), |_| Ok(()))?;
         if let Op::Ordered { tree, order } = op {
@@ -3645,9 +3647,22 @@ impl Database {
         }
         let owed = c.drain_all_owed();
         let kept = c.kept.load(Ordering::Acquire);
-        if (owed == 0 || owed < kept) && !self.v.has_pending_drops() {
+        if owed == 0 || owed < kept {
             if owed > 0 {
                 c.owed.fetch_add(owed, Ordering::AcqRel);
+            }
+            // A drop alone retires its slot without the sweep's write latch on every live
+            // tree's heads (`AC-NS.2.5`).
+            if self.v.has_pending_drops() {
+                if let Err(error) = self.v.reclaim_dropped_trees() {
+                    c.refused.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        target: "amphora.versioned",
+                        event = "collect_refused",
+                        %error,
+                        "a dropped tree's slot was left for the next collection to retire"
+                    );
+                }
             }
             c.running.store(false, Ordering::Release);
             return;
