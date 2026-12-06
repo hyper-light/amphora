@@ -353,6 +353,31 @@ pub struct StarProbesData {
     pub order: crate::StarFilterOrder,
 }
 
+/// One output cascade filter initialized by [`Insn::FilterInit`].
+#[derive(Debug, Clone, Copy)]
+pub struct FilterInitOutput {
+    pub cursor_id: CursorID,
+    pub sizing: crate::vdbe::bloom_filter::FilterSizing,
+}
+
+/// Amphora (QT.5, PL.5, W3-5): initializes output cascade filters for an RPT+ transfer stage and
+/// short-circuits directly to `pc_if_empty` when any upstream filter in `check_empty` is empty
+/// (`Store::NoKeys`). Boxed to keep `Insn` compact.
+#[derive(Debug, Clone)]
+pub struct FilterInitData {
+    pub outputs: Box<[FilterInitOutput]>,
+    pub check_empty: Box<[CursorID]>,
+    pub pc_if_empty: BranchOffset,
+}
+
+/// Amphora (QT.5, PL.5, W3-5): seals output cascade filters at the end of a transfer stage and
+/// records simultaneous peak memory across all active `tracked_cursors`.
+#[derive(Debug, Clone)]
+pub struct FilterSealData {
+    pub seal_cursors: Box<[CursorID]>,
+    pub tracked_cursors: Box<[CursorID]>,
+}
+
 /// Amphora (PL.13): an adaptive join's hash table, built (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct JoinSwitchBuiltData {
@@ -2711,6 +2736,18 @@ pub enum Insn {
         data: Box<StarProbesData>,
     },
 
+    /// Amphora (QT.5, PL.5, W3-5): initializes output cascade filters for one RPT+ transfer stage
+    /// and jumps to `data.pc_if_empty` (marking outputs empty) when any upstream filter is empty.
+    FilterInit {
+        data: Box<FilterInitData>,
+    },
+
+    /// Amphora (QT.5, PL.5, W3-5): seals an RPT+ transfer stage's output cascade filters once its
+    /// scan completes and updates peak `star_filter_bytes`.
+    FilterSeal {
+        data: Box<FilterSealData>,
+    },
+
     /// Amphora (lane skip-5, T-SKU.6): `PRAGMA skipping`'s setting, acted on when the statement
     /// runs: keeps a skipping summary of `column` of `table` built from the rows there now
     /// (`kind` `None`: drops it), as `skipping::set_skipping` does; lane skip-9 (T-SKU.11): a
@@ -3011,6 +3048,8 @@ impl InsnVariants {
             InsnVariants::SorterCounted => execute::op_sorter_counted,
             InsnVariants::SubqueryCounted => execute::op_subquery_counted,
             InsnVariants::StarProbes => execute::op_star_probes,
+            InsnVariants::FilterInit => execute::op_filter_init,
+            InsnVariants::FilterSeal => execute::op_filter_seal,
             InsnVariants::SetSkipping => execute::op_set_skipping,
             InsnVariants::BulkInsert => execute::op_bulk_insert,
             InsnVariants::PgUpsertRowid => execute::op_pg_upsert_rowid,
