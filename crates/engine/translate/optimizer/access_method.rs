@@ -1006,21 +1006,33 @@ fn scale_granules_skipped(total_granules: u64, selectivity: f64) -> u64 {
     lo
 }
 
+struct ColumnarScanInputs<'a> {
+    rhs_table: &'a JoinedTable,
+    rhs_constraints: &'a TableConstraints,
+    best_access_method: &'a AccessMethod,
+    where_clause: &'a [WhereTerm],
+    input_cardinality: f64,
+    base_row_count: RowCountEstimate,
+    params: &'a CostModelParams,
+    whole_reads: WholeReads,
+    columnar_catalog: ColumnarCatalog<'a>,
+}
+
 /// Evaluates an `AccessMethodParams::ColumnarScan` candidate for a table declared `COLUMNAR`
 /// on versioned storage, costing zone-map granule skipping (`skipped_granules / total_granules`),
 /// column projection width, queued deltas, and measured copy-vs-row scan rates via `column_path`.
-#[allow(clippy::too_many_arguments)]
-fn consider_columnar_scan(
-    rhs_table: &JoinedTable,
-    rhs_constraints: &TableConstraints,
-    best_access_method: &AccessMethod,
-    where_clause: &[WhereTerm],
-    input_cardinality: f64,
-    base_row_count: RowCountEstimate,
-    params: &CostModelParams,
-    whole_reads: WholeReads,
-    columnar_catalog: ColumnarCatalog<'_>,
-) -> Result<Option<AccessMethod>> {
+fn consider_columnar_scan(inputs: ColumnarScanInputs<'_>) -> Result<Option<AccessMethod>> {
+    let ColumnarScanInputs {
+        rhs_table,
+        rhs_constraints,
+        best_access_method,
+        where_clause,
+        input_cardinality,
+        base_row_count,
+        params,
+        whole_reads,
+        columnar_catalog,
+    } = inputs;
     if columnar_catalog.0.is_none() || whole_reads != WholeReads::Allowed || input_cardinality > 1.0
     {
         return Ok(None);
@@ -1588,17 +1600,17 @@ fn find_best_access_method_for_btree(
     // Skip alternative access methods (columnar scan, in-seek, multi-index) when INDEXED BY or
     // NOT INDEXED is specified — the user explicitly requested a specific index or no index.
     if rhs_table.indexed.is_none() && rhs_table.btree().is_some_and(|b| b.has_rowid) {
-        if let Some(columnar_method) = consider_columnar_scan(
+        if let Some(columnar_method) = consider_columnar_scan(ColumnarScanInputs {
             rhs_table,
             rhs_constraints,
-            &best_access_method,
+            best_access_method: &best_access_method,
             where_clause,
             input_cardinality,
             base_row_count,
             params,
             whole_reads,
             columnar_catalog,
-        )? {
+        })? {
             replace_if_cheaper(
                 &mut best_access_method,
                 &mut best_cost_with_filters,
