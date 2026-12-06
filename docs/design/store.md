@@ -2329,7 +2329,9 @@ Amphora's crate denies `unsafe`); and on Unix the process's own soft `RLIMIT_AS`
 queues, images, caches) charges what it holds as it takes it and gives it back when the charge drops; its room is the
 limit less what the rest of the process holds, the larger of the resident bytes and every charge counted, its own
 given back. Both readings are taken again at every ask, so a limit moved while the process runs is followed. Where
-the limit can't be read the budget refuses, `Unavailable`, naming the platform: there is no fallback.
+the limit can't be read the budget refuses, `Unavailable`, naming the platform: there is no fallback. How often the
+budget reads the system is [memory.md](memory.md): macOS's `hw.memsize`, which no process may change, is read once,
+and a run of charges takes them from a `Lease`, whose spare bytes a holder short of room takes back.
 
 **What is left.** A Windows job object's memory limit isn't read (`QueryInformationJobObject`): the machine's memory
 bounds such a process from above. The owners' queues don't charge the budget yet (their piece, next in the goal's
