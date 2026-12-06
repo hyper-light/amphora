@@ -1025,7 +1025,8 @@ const PQ_RECV_BUFFER_SIZE: usize = 8192;
 /// waiting in the socket. A client sends nothing more until it reads the request's answer, so a
 /// byte there now came with the request; those waiting are taken ([`take_unread`]).
 fn sent_with_ssl_request(plain: &TcpStream, input: &[u8]) -> Result<bool, hyper_rt::RtError> {
-    Ok(!input.is_empty() || take_unread(plain)? > 0)
+    let taken = take_unread(plain)?;
+    Ok(!input.is_empty() || taken > 0)
 }
 
 /// Takes the bytes waiting in `plain`'s socket without waiting for more, up to what PostgreSQL's

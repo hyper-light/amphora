@@ -1381,7 +1381,7 @@ fn pg_plaintext_pipelined_after_ssl_or_gssenc_request_without_tls_is_refused_08p
 /// Requirement citations: `AC-PG.1.4`, `T-PG.1.4`. As
 /// [`pg_plaintext_pipelined_after_ssl_or_gssenc_request_without_tls_is_refused_08p01`], on a
 /// daemon with TLS: a `GSSENCRequest` is answered `N` there too, and bytes that came with it are
-/// refused FATAL 08P01.
+/// refused FATAL 08P01; so are more than one read of bytes sent with an `SSLRequest`, never reset.
 #[test]
 fn pg_plaintext_pipelined_after_gssenc_request_with_tls_is_refused_08p01() {
     let dir = tempfile::tempdir().unwrap();
@@ -1391,9 +1391,11 @@ fn pg_plaintext_pipelined_after_gssenc_request_with_tls_is_refused_08p01() {
     spec.tls = Some(tls);
     let daemon = Daemon::start(spec).unwrap();
     let pg_addr = daemon.pg_addr().unwrap();
-    for padding in [0, PAST_ONE_READ] {
-        let (answered, ended) = answer_to_pipelined_negotiation(pg_addr, 80_877_104, padding);
-        assert_refused_08p01(&answered, ended);
+    for code in [80_877_104u32, 80_877_103] {
+        for padding in [0, PAST_ONE_READ] {
+            let (answered, ended) = answer_to_pipelined_negotiation(pg_addr, code, padding);
+            assert_refused_08p01(&answered, ended);
+        }
     }
     daemon.shutdown().unwrap();
 }
