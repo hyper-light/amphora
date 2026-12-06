@@ -531,18 +531,26 @@ fn oracle_02_rowid_zero_undone_by_rollback_to_then_rollback_sqlite() {
     }
 }
 
+fn explain_has_bulk_insert(conn: &Arc<Connection>, sql: &str) -> bool {
+    query(conn, &format!("EXPLAIN {sql}"))
+        .into_iter()
+        .any(|row| matches!(row.get(1), Some(Value::Text(op)) if op.as_str() == "BulkInsert"))
+}
+
 /// Case 2 at the least rowid (`T-T1.7.1`, `AC-T1.8.6`):
 /// Do: under SQLite dialect, insert rowid `-9223372036854775808` (`i64::MIN`, SQLite's least
-/// rowid) then `NULL`, in one statement, on a fresh table and on a table whose only auto rowid
-/// a `ROLLBACK` undid.
-/// Expect: SQLite 3.54.1 numbers the auto rowid `-9223372036854775807`, one past `i64::MIN`.
+/// rowid, a literal so the statement runs as one `BulkInsert`) then `NULL`, in one statement, on
+/// a fresh table and on a table whose only auto rowid a `ROLLBACK` undid; and on a table holding
+/// only a committed `i64::MIN`, insert two `NULL`s in their own statement.
+/// Expect: SQLite 3.54.1 numbers the first auto rowid `-9223372036854775807`, one past
+/// `i64::MIN`.
 #[test]
 fn oracle_02_least_rowid_then_auto_rowid_sqlite() {
     for backend in BACKENDS {
         let ctx = format!("Sqlite/{backend:?}");
         let db = open_db(DialectKind::Sqlite, backend, default_opts());
         let conn = &db.conn;
-        for table in ["fresh", "rolled"] {
+        for table in ["fresh", "rolled", "committed"] {
             conn.execute(format!(
                 "CREATE TABLE {table}(id INTEGER PRIMARY KEY, x TEXT)"
             ))
@@ -555,10 +563,14 @@ fn oracle_02_least_rowid_then_auto_rowid_sqlite() {
 
         for table in ["fresh", "rolled"] {
             let ctx = format!("{ctx}/{table}");
-            conn.execute(format!(
-                "INSERT INTO {table}(id, x) VALUES (-9223372036854775807 - 1, 'least'), (NULL, 'next')"
-            ))
-            .unwrap();
+            let insert = format!(
+                "INSERT INTO {table}(id, x) VALUES (-9223372036854775808, 'least'), (NULL, 'next')"
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &insert),
+                "{ctx}: the statement must run as a BulkInsert"
+            );
+            conn.execute(insert).unwrap();
             assert_eq!(conn.last_insert_rowid(), i64::MIN + 1, "{ctx}");
             assert_query_typed(
                 conn,
@@ -570,6 +582,27 @@ fn oracle_02_least_rowid_then_auto_rowid_sqlite() {
                 &format!("{ctx}: least rowid then NULL"),
             );
         }
+
+        let ctx = format!("{ctx}/committed");
+        conn.execute("INSERT INTO committed VALUES (-9223372036854775808, 'least')")
+            .unwrap();
+        let insert = "INSERT INTO committed(x) VALUES ('next'), ('after')";
+        assert!(
+            explain_has_bulk_insert(conn, insert),
+            "{ctx}: the statement must run as a BulkInsert"
+        );
+        conn.execute(insert).unwrap();
+        assert_eq!(conn.last_insert_rowid(), i64::MIN + 2, "{ctx}");
+        assert_query_typed(
+            conn,
+            "SELECT id, x FROM committed ORDER BY id",
+            &[
+                vec![int(i64::MIN), text("least")],
+                vec![int(i64::MIN + 1), text("next")],
+                vec![int(i64::MIN + 2), text("after")],
+            ],
+            &format!("{ctx}: committed least rowid then NULL"),
+        );
         assert_integrity_ok(conn, &ctx);
     }
 }
