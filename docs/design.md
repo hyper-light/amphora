@@ -80,6 +80,9 @@ SQLite is [p13] with one framed protocol between processes [p22] [p23], is
 | local-owner-transport | – | The tests' budgets (2026-10-31) | [local-owner-transport.md](design/local-owner-transport.md#the-tests-budgets-2026-10-31) |
 | local-owner-transport | – | Owner guards (2026-11-06) | [local-owner-transport.md](design/local-owner-transport.md#owner-guards-2026-11-06) |
 | local-owner-transport | – | Decision (lane constants): one descriptor budget (2026-11-21) | [local-owner-transport.md](design/local-owner-transport.md#decision-lane-constants-one-descriptor-budget-2026-11-21) |
+| memory | 1 | macOS's `hw.memsize` is read once | [memory.md](design/memory.md#decision-1-macoss-hwmemsize-is-read-once) |
+| memory | 2 | A run of charges takes them from a lease | [memory.md](design/memory.md#decision-2-a-run-of-charges-takes-them-from-a-lease) |
+| memory | 3 | One reading per ask, its limit reused on refusal | [memory.md](design/memory.md#decision-3-one-reading-per-ask-its-limit-reused-on-refusal) |
 | online-schema | – | Decision (lane online-schema): an index is built absent, delete-only, write-only, public | [online-schema.md](design/online-schema.md#decision-lane-online-schema-an-index-is-built-absent-delete-only-write-only-public) |
 | online-schema | – | Decision (lane online-schema-5): a column is added with its states run together | [online-schema.md](design/online-schema.md#decision-lane-online-schema-5-a-column-is-added-with-its-states-run-together) |
 | online-schema | – | Decision (lane online-schema-6): a constraint is added write-only, validated, then public | [online-schema.md](design/online-schema.md#decision-lane-online-schema-6-a-constraint-is-added-write-only-validated-then-public) |
