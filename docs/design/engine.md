@@ -790,7 +790,7 @@ All five contracts below are locked before any `W4-C1`..`W4-C5` code lands.
 | `41..41+body_len` | `body_len` | `payload` | `[u8]` | Raw `ops_stream` directly from `&txn.redo.bytes` (`flags == 0`) or `lz4_flex::block::compress_into(ops_stream, &mut out)` (`flags == 0x01`). |
 
 **Uncompressed `ops_stream` layout (`raw_len` bytes, starting cleanly at byte offset `0`):**
-- Exactly `op_count` concatenated, self-contained logical tree operations starting at byte `0` (with zero leading count prefix inside `ops_stream` or `RedoBuf::bytes`), using the exact `Op` encoding (`redo.rs:42-67, 90-118`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`, `6` = `Header`, `7` = `EpochSeal`, `8` = `EscrowAdd`, §16.6), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`, and for `kind == 8` `col_idx: u16` LE + `delta: i64` LE.
+- Exactly `op_count` concatenated, self-contained logical tree operations starting at byte `0` (with zero leading count prefix inside `ops_stream` or `RedoBuf::bytes`), using the exact `Op` encoding (`redo.rs:162, 210, 366, 626`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`, `6` = `Header`, `7` = `EpochSeal`, `8` = `EscrowAdd`, §16.6), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`, and for `kind == 8` `col_idx: u16` LE + `delta: i64` LE.
 - Every logical mutation — primary table rows, every secondary-index entry, and every overflow chunk (`overflow.rs`) — is logged in full. Secondary-index ops are never omitted (`AC-NS.2.1`, `AC-NS.2.4`).
 
 **Contiguous per-`Txn` `RedoBuf` (exact backing-capacity accounting) and off-lock commit pipeline (`W4-C1`, `W4-C2b`):**
@@ -1272,11 +1272,13 @@ reads are validated (Precision, OCC, SSI) and a schema change since it began ref
 (`SchemaConflict`). Its write set holds every row it holds a reservation on, read from its
 `Op::EscrowAdd` records (`Versioned::sorted_write_set`): blind deltas commute, so escrow writers
 that read nothing (pgbench's `UPDATE ... SET bbalance = bbalance + $1`) never conflict with each
-other, while a transaction that read an escrowed row (`VTree::read`, or `Versioned::escrow_value`,
-which keeps a point read under every validation but snapshot isolation) meets a concurrent delta's
-commit as it would a put of the row: Precision and SSI through the kept write set (an `rw`
-antidependency either way round), OCC through the slot's newest commit timestamp
-(`Versioned::escrow_moved_since` in `occ_pinned`). Kept commits are charged to the budget and given
+other, while a transaction that read an escrowed row (`VTree::read`, a span read covering it, or
+`Versioned::escrow_value`, which keeps a point read unless the transaction is validated by snapshot
+isolation and takes no SIREAD locks) meets a concurrent delta's commit as it would a put of the
+row: Precision and SSI through the kept write set (an `rw` antidependency either way round), OCC
+through the slot's newest commit timestamp, for a point read (`Versioned::escrow_moved_since`)
+and for a span read, including points a tight budget widened to a span
+(`Versioned::escrow_span_moved_since`), in `occ_pinned`. Kept commits are charged to the budget and given
 back by the next publish or collection once no open transaction began before them. Before it is logged,
 under that lock, every reservation is checked to commit (`Versioned::check_escrow_commit`: the
 slot holds as many, and nothing newer than the last commit); a settlement refused after that is a
@@ -1296,17 +1298,32 @@ every history buffer and refunds all remaining capacity. A `start` older than wh
 is refused, never answered stale. A column registered after commits starts its history at the
 newest visible commit, so a snapshot older than its registration is refused the same way.
 
-**General writes and drops.** A row with escrow columns takes no general write: every mutation
-path checks the registry under the gate `register_escrow_column` takes exclusive
-(`Database::put`, `remove`, `put_on_vtree`, `put_if_absent_on_vtree`,
+**General writes and drops.** A row's cell holds its registered value, not the value the slot
+holds: a general put of an escrowed row would write that stale value back over every committed
+delta, and a delta committed after a general removal would leave recovery no row to replay it on.
+So a row with escrow columns takes no general write and no row lock: every mutation path checks
+the registry (`Versioned::refuse_escrowed_write`) under the gate `register_escrow_column` takes
+exclusive (`Database::put`, `remove`, `lock`, `put_on_vtree`, `put_if_absent_on_vtree`,
 `put_sorted_fresh_rowid_batch`, and a buffered put or removal as its commit flushes it), so a
 registration is wholly before a write's check or wholly after its install, and each is refused
-`InvalidArgument`. A tree's drop is refused `Busy` while a transaction holds a reservation on one
-of its rows (`Versioned::open_changes`); once dropped, its rows leave the registry, their charge is
-given back, and their slots are retired (`EscrowSlot::retire`): a reservation or a commit on one
-is refused `SchemaConflict`, so no `Op::EscrowAdd` is ever logged after the tree's `Op::Dropped`.
-Recovery refuses as `Corrupt` a delta naming a chunked row or growing a row to its cell's overflow
-length (`overflow::inline_len`), which registration never admits.
+`InvalidArgument`. After a reopen no column is registered, and the recovered row takes general
+writes again. A tree's drop is refused `Busy` while a transaction holds a reservation on one of
+its rows (`Versioned::open_changes`); once dropped, its slots are retired (`EscrowSlot::retire`):
+a reservation or a commit on one is refused `SchemaConflict` (the refused commit's reads' charge
+given back), so no `Op::EscrowAdd` is ever logged after the tree's `Op::Dropped`. Its rows stay in
+the registry marked with the drop's timestamp while a snapshot begun before the drop is open: that
+snapshot reads their escrow values, as it reads the tree, and its OCC validation still sees their
+deltas; a snapshot begun at or past the drop is refused them. They leave the registry, their
+charge given back, as the tree's slot retires (`Versioned::reclaim_dropped_trees`). Recovery
+refuses as `Corrupt` a delta naming a chunked row or growing a row to its cell's overflow length
+(`overflow::inline_len`), which registration never admits. These pieces are not built yet:
+
+- An `UPDATE`/`DELETE` that reads and writes an escrowed row by quiescing its slot (materializing
+  the slot's value into a new version of the row, then retiring the registration).
+- A read path that patches a row's escrow columns to a snapshot's value. Rows are read through
+  `Versioned::escrow_value` today.
+- Column copies (`columns.rs`): `Database::whole_from_redo` refuses an `Op::EscrowAdd` while column
+  copies are kept, so a copy never holds a stale balance.
 
 **Recovery.** A row's cell keeps the value its escrow column held when registered; the slot holds
 every delta since. A checkpoint at `T` (§7) therefore lists each escrowed row whole in its
@@ -1324,20 +1341,6 @@ column's bytes are kept. A row that is missing or removed, a column past the rec
 column that is not an integer, and a delta that overflows are refused with `Corrupt`, so recovery
 fails closed and never writes a wrong row. Escrow commits take the logged path's `Custom` publish,
 never its parallel fast path.
-
-**General writes.** A row's cell holds its registered value, not the value the slot holds. A
-general put of an escrowed row would write that stale value back over every committed delta. A
-delta committed after a general removal would leave recovery no row to replay it on. So
-`durable::Database::put` and `remove` refuse a row with escrow columns
-(`Versioned::refuse_escrowed_write`, `InvalidArgument`). After a reopen no column is registered,
-and the recovered row takes general writes again. These pieces are not built yet:
-
-- An `UPDATE`/`DELETE` that reads and writes an escrowed row by quiescing its slot (materializing
-  the slot's value into a new version of the row, then retiring the registration).
-- A read path that patches a row's escrow columns to a snapshot's value. Rows are read through
-  `Versioned::escrow_value` today.
-- Column copies (`columns.rs`): `Database::whole_from_redo` refuses an `Op::EscrowAdd` while column
-  copies are kept, so a copy never holds a stale balance.
 
 **Falsified by.** A run of concurrent escrow transactions with savepoint rollbacks whose final
 value differs from the sum of the deltas its threads committed, or that leaves `floor`, `ceil`

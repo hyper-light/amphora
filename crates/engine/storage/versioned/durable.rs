@@ -2656,7 +2656,10 @@ impl Database {
         seen: Ts,
     ) -> Result<RowLock> {
         let id = self.user_tree(tree)?;
+        // A row lock takes the row as a write would: refused on an escrowed row, checked under
+        // the gate `register_escrow_column` takes exclusive (§16.6).
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(id, key)?;
         let locked = self.v.with_tree(id, |t| {
             t.lock(&self.v.pool, d, &self.v.clock, txn, key, seen)
         })?;

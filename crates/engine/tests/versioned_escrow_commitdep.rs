@@ -20,7 +20,7 @@ use amphora_engine::storage::versioned::{
     memory::{Capped, Source},
     overflow,
     pool::Pool,
-    version::{Validation, Versioned},
+    version::{Rules, Validation, Versioned},
 };
 use amphora_engine::types::{ImmutableRecord, Value};
 use amphora_engine::LimboError;
@@ -2133,4 +2133,225 @@ fn a_replayed_delta_growing_a_row_to_the_overflow_sentinel_is_corrupt() {
         Database::open(disk, 64, 1, cmp),
         Err(LimboError::Corrupt(_))
     ));
+}
+
+/// G2-item write skew through a span read (Adya, MIT 1999 §4.4.2), §16.6: under OCC, `T1` scans
+/// the whole tree (a span covering escrowed `B`) and writes `A`; `T2` reads `A` and commits a
+/// delta of -100 on `B` first. Then both scan and each commits a delta on its own escrowed row
+/// (`A` and `B` both escrowed), in either order. Expect one of each pair refused
+/// `SerializationFailure`, never both committed.
+#[test]
+fn an_occ_span_reader_of_an_escrowed_row_conflicts_with_a_concurrent_delta() {
+    let v = write_skew_store(Validation::Occ);
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+    let mut t1 = v.clock.begin().unwrap();
+    let mut t2 = v.clock.begin().unwrap();
+    assert_eq!(
+        t.read_range(&v.pool, &mut d, &v.clock, &mut t1, None, 10)
+            .unwrap()
+            .len(),
+        2
+    );
+    t.read(&v.pool, &mut d, &v.clock, &mut t2, b"A").unwrap();
+    t.put(&v.pool, &mut d, &v.clock, &mut t1, b"A", &branch_row(0))
+        .unwrap();
+    v.escrow_add(&mut t2, 0, b"B", BBALANCE, plain(-100))
+        .unwrap();
+    v.commit(t2, &mut d).unwrap();
+    assert!(matches!(
+        v.commit(t1, &mut d),
+        Err(LimboError::SerializationFailure)
+    ));
+
+    for t2_first in [true, false] {
+        let v = write_skew_store(Validation::Occ);
+        v.register_escrow_column(0, b"A", BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut t1 = v.clock.begin().unwrap();
+        let mut t2 = v.clock.begin().unwrap();
+        t.read_range(&v.pool, &mut d, &v.clock, &mut t1, None, 10)
+            .unwrap();
+        t.read_range(&v.pool, &mut d, &v.clock, &mut t2, None, 10)
+            .unwrap();
+        v.escrow_add(&mut t1, 0, b"A", BBALANCE, plain(-100))
+            .unwrap();
+        v.escrow_add(&mut t2, 0, b"B", BBALANCE, plain(-100))
+            .unwrap();
+        let (r1, r2) = if t2_first {
+            let r2 = v.commit(t2, &mut d);
+            (v.commit(t1, &mut d), r2)
+        } else {
+            let r1 = v.commit(t1, &mut d);
+            (r1, v.commit(t2, &mut d))
+        };
+        assert!(
+            r1.is_err() || r2.is_err(),
+            "t2 first {t2_first}: both committed"
+        );
+        for refused in [r1, r2].into_iter().filter_map(Result::err) {
+            assert!(matches!(refused, LimboError::SerializationFailure));
+        }
+    }
+}
+
+/// `CLAUDE.md §2`, §16.6: ten transactions each read 50 rows of tree 0 and hold a delta on an
+/// escrowed row of tree 1, which is then dropped. Expect each commit refused `SchemaConflict` and,
+/// after a collection, the budget equal to a twin store's whose transactions aborted instead (the
+/// independent oracle): a refused commit gives its reads' charge back.
+#[test]
+fn a_commit_refused_for_a_dropped_escrow_row_gives_its_reads_charge_back() {
+    let held_after = |commit: bool| {
+        let v = Versioned::new(64, 2, |_| cmp())
+            .unwrap()
+            .with_validation(Validation::Precision);
+        let t0 = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        v.enable_escrow(4).unwrap();
+        v.register_escrow_column(1, BRANCH, BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        let mut txns = Vec::new();
+        for _ in 0..10 {
+            let mut txn = v.clock.begin().unwrap();
+            for r in 0..50u32 {
+                t0.read(&v.pool, &mut d, &v.clock, &mut txn, &r.to_be_bytes())
+                    .unwrap();
+            }
+            assert_eq!(v.escrow_value(&mut txn, 1, BRANCH, BBALANCE).unwrap(), 100);
+            v.escrow_add(&mut txn, 1, BRANCH, BBALANCE, plain(1))
+                .unwrap();
+            txns.push(txn);
+        }
+        v.drop_tree(1).unwrap();
+        for txn in txns {
+            if commit {
+                assert!(matches!(
+                    v.commit(txn, &mut d),
+                    Err(LimboError::SchemaConflict)
+                ));
+            } else {
+                v.abort(txn, &mut d).unwrap();
+            }
+        }
+        v.collect(&mut d).unwrap();
+        v.budget_held()
+    };
+    assert_eq!(held_after(true), held_after(false));
+}
+
+/// `AC-NS.2.5`, §16.6, G2-item: on a durable database, OCC transaction `T1` reads escrowed `B` of
+/// tree 1 and writes `A` of tree 0; `T2` reads `A` and commits a delta of -100 on `B`; a snapshot
+/// begins; tree 1 is dropped. Expect the snapshot, begun before the drop, to read `B`'s escrow
+/// value 0 as it reads the row, one begun after the drop to be refused it, and `T1`'s commit
+/// refused `SerializationFailure`.
+#[test]
+fn a_snapshot_begun_before_a_drop_reads_and_validates_its_escrowed_rows() {
+    let disk = Arc::new(Simulated::new(906, 1).unwrap());
+    let db = Database::open(disk, 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 0, b"A", &branch_row(100))
+        .unwrap();
+    db.put(&mut d, &mut init, 1, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let occ = Rules {
+        validation: Some(Validation::Occ),
+        waits: false,
+        follows: false,
+    };
+    let mut t1 = db.begin().unwrap();
+    t1.isolate(occ);
+    let mut t2 = db.begin().unwrap();
+    t2.isolate(occ);
+    assert_eq!(
+        db.v.escrow_value(&mut t1, 1, BRANCH, BBALANCE).unwrap(),
+        100
+    );
+    let t0 = db.v.tree(0).unwrap();
+    t0.read(&db.v.pool, &mut d, &db.v.clock, &mut t2, b"A")
+        .unwrap();
+    db.put(&mut d, &mut t1, 0, b"A", &branch_row(0)).unwrap();
+    db.v.escrow_add(&mut t2, 1, BRANCH, BBALANCE, plain(-100))
+        .unwrap();
+    db.commit(t2, &mut d, db.lane(), true).unwrap();
+    let mut before = db.begin().unwrap();
+    db.drop_tree(&mut d, 1).unwrap();
+    assert!(db
+        .get(&mut d, &before.snapshot(), 1, BRANCH)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        db.v.escrow_value(&mut before, 1, BRANCH, BBALANCE).unwrap(),
+        0
+    );
+    db.abort(before, &mut d).unwrap();
+    let mut after = db.begin().unwrap();
+    assert!(db.v.escrow_value(&mut after, 1, BRANCH, BBALANCE).is_err());
+    db.abort(after, &mut d).unwrap();
+    assert!(matches!(
+        db.commit(t1, &mut d, db.lane(), true),
+        Err(LimboError::SerializationFailure)
+    ));
+}
+
+/// `CLAUDE.md §2`, §16.6: on a store validated by snapshot isolation, read an escrowed column 100
+/// times. Expect the budget unchanged: snapshot isolation validates no read, so none is kept.
+#[test]
+fn escrow_reads_on_a_snapshot_isolation_store_keep_nothing() {
+    let v = Versioned::new(64, 1, |_| cmp())
+        .unwrap()
+        .with_validation(Validation::Snapshot);
+    let mut d = Descender::new();
+    v.enable_escrow(4).unwrap();
+    v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(100))
+        .unwrap()
+        .unwrap();
+    let mut txn = v.clock.begin().unwrap();
+    let before = v.budget_held();
+    for _ in 0..100 {
+        assert_eq!(v.escrow_value(&mut txn, 0, BRANCH, BBALANCE).unwrap(), 100);
+    }
+    assert_eq!(v.budget_held(), before);
+    v.abort(txn, &mut d).unwrap();
+}
+
+/// §16.6, `SELECT ... FOR UPDATE`: lock an escrowed row after a delta on it committed. Expect the
+/// lock refused `InvalidArgument`, as a general write of the row is, and a later delta to commit.
+#[test]
+fn a_row_lock_of_an_escrowed_row_is_refused() {
+    let disk = Arc::new(Simulated::new(907, 1).unwrap());
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    let mut d = Descender::new();
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 0, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 0, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let mut locker = db.begin().unwrap();
+    let seen = locker.snapshot().start;
+    let mut delta = db.begin().unwrap();
+    db.v.escrow_add(&mut delta, 0, BRANCH, BBALANCE, plain(-50))
+        .unwrap();
+    db.commit(delta, &mut d, db.lane(), true).unwrap();
+    assert!(matches!(
+        db.lock(&mut d, &mut locker, 0, BRANCH, seen),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    db.abort(locker, &mut d).unwrap();
+    let mut later = db.begin().unwrap();
+    db.v.escrow_add(&mut later, 0, BRANCH, BBALANCE, plain(-25))
+        .unwrap();
+    db.commit(later, &mut d, db.lane(), true).unwrap();
 }
