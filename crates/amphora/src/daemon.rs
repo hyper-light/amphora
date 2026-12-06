@@ -1767,14 +1767,15 @@ async fn run_native_q_loop(
 
 /// A connection refused admission: answered with its refusal once the client's `Hello` (no more
 /// than one takes) is read, or the request deadline passes, so the client reads the refusal rather
-/// than a reset; then ended. It opens no session.
+/// than a reset (a TCP socket closed with bytes unread is reset, RFC 1122 §4.2.2.13); then ended.
+/// It opens no session, and reading the `Hello` takes nothing from the memory budget, whatever
+/// room it has left.
 async fn refuse_admission(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
     refused: Refused,
 ) -> anyhow::Result<()> {
-    let mut reader = FrameReader::new(hello_bound()?, Arc::clone(&ctx.budget));
-    match with_deadline(ctx.deadline, read_frame(stream, &mut reader)).await {
+    match with_deadline(ctx.deadline, drain_hello(stream)).await {
         Some(Ok(false)) => return Ok(()),
         Some(Err(error)) => return Err(error),
         Some(Ok(true)) | None => {}
@@ -1784,33 +1785,44 @@ async fn refuse_admission(
     send(stream, ctx, writer.bytes()).await
 }
 
-/// Reads until `reader` holds a whole frame, or one it refuses: `false` if the client ended the
-/// connection first.
-async fn read_frame(stream: &mut AsyncStream, reader: &mut FrameReader) -> anyhow::Result<bool> {
-    loop {
-        match reader.next() {
-            Ok(Next::More) => {}
-            Ok(Next::Frame(_)) | Err(_) => return Ok(true),
-        }
-        let Ok(room) = reader.room() else {
-            return Ok(true);
-        };
-        let room_len = room.len();
+/// Reads one frame no longer than a `Hello` and drops it, through a buffer on the stack: `false`
+/// if the client ended the connection first. Of a longer frame only its length is read.
+async fn drain_hello(stream: &mut AsyncStream) -> anyhow::Result<bool> {
+    let mut chunk = [0u8; 4];
+    if !stream.read_exact(&mut chunk).await? {
+        return Ok(false);
+    }
+    let mut left = usize::try_from(u32::from_le_bytes(chunk)).unwrap_or(usize::MAX);
+    if left > hello_bound()? {
+        return Ok(true);
+    }
+    let size = chunk.len();
+    while let Some(room) = chunk
+        .get_mut(..left.min(size))
+        .filter(|room| !room.is_empty())
+    {
         let read = stream.read(room).await?;
-        reader.filled(room_len, read);
         if read == 0 {
             return Ok(false);
         }
+        left = left.saturating_sub(read);
     }
+    Ok(true)
 }
 
 /// The most bytes a `Hello` takes as a frame's payload: postcard's varints at their widest.
 fn hello_bound() -> anyhow::Result<usize> {
-    Ok(postcard::to_allocvec(&SqlRequest::Hello {
-        oldest: u32::MAX,
-        newest: u32::MAX,
-    })?
-    .len())
+    Ok(postcard::serialize_with_flavor::<
+        _,
+        postcard::ser_flavors::Size,
+        usize,
+    >(
+        &SqlRequest::Hello {
+            oldest: u32::MAX,
+            newest: u32::MAX,
+        },
+        postcard::ser_flavors::Size::default(),
+    )?)
 }
 
 /// `bytes` written whole on `stream` within the request deadline: a client that stops reading its
@@ -1855,8 +1867,10 @@ async fn answer_frame(
                 );
                 writer.push_refusal(refusal)?;
             } else {
-                *agreed = Some(both);
-                writer.push(&SqlAnswer::Agreed(both))?;
+                match writer.push(&SqlAnswer::Agreed(both)) {
+                    Ok(_) => *agreed = Some(both),
+                    Err(refusal) => writer.push_refusal(refusal)?,
+                }
             }
             return Ok(());
         }
@@ -1883,24 +1897,34 @@ async fn answer_frame(
     };
     match request {
         SqlRequest::Prepare { sql } => {
-            let answer = match ctx.lifecycle.enter_in_flight() {
-                Err(refused) => SqlAnswer::Refused(Refusal::from(refused)),
-                Ok(_guard) => match engine.prepare(ctx, sql).await {
-                    Ok((id, columns)) => SqlAnswer::Prepared { id, columns },
-                    Err(refusal) => SqlAnswer::Refused(refusal),
-                },
+            let prepared = match ctx.lifecycle.enter_in_flight() {
+                Err(refused) => Err(Refusal::from(refused)),
+                Ok(_guard) => engine.prepare(ctx, sql).await,
             };
-            writer.push(&answer)?;
+            match prepared {
+                Ok((id, columns)) => {
+                    // An id the client never learns of is closed, its memory given back.
+                    if let Err(refusal) = writer.push(&SqlAnswer::Prepared { id, columns }) {
+                        writer.push_refusal(engine.close(id).err().unwrap_or(refusal))?;
+                    }
+                }
+                Err(refusal) => writer.push_refusal(refusal)?,
+            }
         }
         SqlRequest::ClosePrepared { id } => {
-            let answer = match ctx.lifecycle.enter_in_flight() {
-                Err(refused) => SqlAnswer::Refused(Refusal::from(refused)),
-                Ok(_guard) => match engine.close(id) {
-                    Ok(()) => SqlAnswer::Closed,
-                    Err(refusal) => SqlAnswer::Refused(refusal),
-                },
+            let closed = match ctx.lifecycle.enter_in_flight() {
+                Err(refused) => Err(Refusal::from(refused)),
+                Ok(_guard) => engine.close(id),
             };
-            writer.push(&answer)?;
+            match closed {
+                Ok(()) => {
+                    // Closed, though the answer saying so can't be held.
+                    if writer.push(&SqlAnswer::Closed).is_err() {
+                        writer.push_refusal(Refusal::UnknownOutcome)?;
+                    }
+                }
+                Err(refusal) => writer.push_refusal(refusal)?,
+            }
         }
         SqlRequest::ExecRead { id, params } => {
             let started = Instant::now();
@@ -3372,6 +3396,8 @@ impl SqlPipe for LocalOwnerClient {
     /// The requests' answers on the connection held, or a new one when the last exchange left
     /// none to reuse and none of this client's prepared ids names a statement on the one it left.
     fn pipeline(&mut self, requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
+        // Encoded before the connection is taken: a request refused here leaves it held.
+        let bytes = crate::serve::pipelined(requests)?;
         let stream = match self.stream.take() {
             Some(stream) => stream,
             None => {
@@ -3383,7 +3409,6 @@ impl SqlPipe for LocalOwnerClient {
                 open_local(&mut self.runtime, &self.path, self.deadline)?
             }
         };
-        let bytes = crate::serve::pipelined(requests)?;
         let tables: Vec<usize> = requests.iter().map(SqlRequest::tables).collect();
         let deadline = self.deadline;
         let (returned_stream, outcome) = self

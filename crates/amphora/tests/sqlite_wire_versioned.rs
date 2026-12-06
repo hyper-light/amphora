@@ -1074,24 +1074,43 @@ fn a_frame_trickled_past_the_request_deadline_ends_its_connection() {
     raw.set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     let frame = local_frames(&[SqlRequest::Read(st("SELECT 7", vec![]))]);
+    let waited = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    };
     let mut received = Vec::new();
     let mut buf = [0u8; 256];
+    let mut closed = false;
     for byte in &frame[1..] {
         if raw.write_all(std::slice::from_ref(byte)).is_err() {
+            closed = true;
             break;
         }
         match raw.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                closed = true;
+                break;
+            }
             Ok(read) => received.extend_from_slice(&buf[..read]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => break,
+            Err(e) if waited(&e) => {}
+            Err(_) => {
+                closed = true;
+                break;
+            }
         }
     }
-    let _ = raw.read_to_end(&mut received);
+    if !closed {
+        closed = match raw.read_to_end(&mut received) {
+            Ok(_) => true,
+            Err(e) => !waited(&e),
+        };
+    }
+    assert!(
+        closed,
+        "the server must end the connection once the frame's deadline passes"
+    );
     let answers = decode_answers(&received);
     assert!(
         matches!(answers.as_slice(), [SqlAnswer::Agreed(4)]),
@@ -1254,6 +1273,146 @@ fn a_connection_refused_for_memory_is_answered_typed_with_no_room_left() {
         ),
         "{answers:?}"
     );
+    // REV-SQLITE-W3B-R4 P2 #3: the same over TCP, where a refusal sent before the client's
+    // Hello is read could be lost to the reset that closing on unread bytes sends.
+    limit.store(1, std::sync::atomic::Ordering::SeqCst);
+    let over_tcp = SqlClient::connect(
+        &daemon.native_addr().unwrap().to_string(),
+        &Keys::plain(SECRET.to_vec()),
+        Duration::from_secs(30),
+    );
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let Err(error) = over_tcp else {
+        panic!("a TCP connection admitted with no room left");
+    };
+    assert!(
+        matches!(
+            error.downcast_ref::<Refusal>(),
+            Some(Refusal::Unavailable(_))
+        ),
+        "{error:#}"
+    );
+    // The Hello sent in two parts: nothing is answered before its last byte is read, so the
+    // connection never ends on bytes the server left unread. The 200 ms wait can only let an
+    // early answer go unseen, never fail a server that waits.
+    use std::io::Read as _;
+    limit.store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    let hello = local_frames(&[SqlRequest::Hello {
+        oldest: 1,
+        newest: 4,
+    }]);
+    let (part, last) = hello.split_at(hello.len() - 1);
+    raw.write_all(part).unwrap();
+    raw.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let early = raw.read(&mut [0u8; 64]);
+    assert!(
+        matches!(&early, Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )),
+        "answered before the Hello was whole: {early:?}"
+    );
+    raw.write_all(last).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let answers = answers_until_closed(&mut raw);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SqlAnswer::Refused(Refusal::Unavailable(_))]
+        ),
+        "{answers:?}"
+    );
+}
+
+/// REV-SQLITE-W3B-R4 P1 #1 (T-T1.3.1, CLAUDE.md §3): a table whose 64 columns' names take 4 KiB
+/// each; then a daemon whose budget is set 64 KiB past every charge held, and one TCP pipeline
+/// of a read and a `Prepare` of `SELECT *` on that table, whose answer (its columns' names, about
+/// 256 KiB) is past that room. Expect both answered in order, the read's rows then the prepare
+/// refused `TooLarge`, rather than the connection ended with neither; and, the budget restored,
+/// the connection still serving.
+#[test]
+fn a_prepare_whose_answer_is_past_the_memory_budget_is_refused_behind_the_answers_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut conn = tcp(&daemon);
+    let columns: Vec<String> = (0..64)
+        .map(|i| format!("c{i}_{}", "x".repeat(4 << 10)))
+        .collect();
+    conn.write(vec![st(
+        &format!("CREATE TABLE wide ({})", columns.join(", ")),
+        vec![],
+    )])
+    .unwrap();
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    limit.store(
+        held_total(&budget) + (64 << 10),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let answers = pipe.pipeline(&[
+        SqlRequest::Read(st("SELECT 1", vec![])),
+        SqlRequest::Prepare {
+            sql: "SELECT * FROM wide".to_owned(),
+        },
+    ]);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let answers = answers.unwrap_or_else(|e| panic!("{e:#}"));
+    let [first, refused]: [SqlAnswer; 2] = answers.try_into().unwrap();
+    assert_eq!(table_of(first).rows, [[Value::Integer(1)]]);
+    assert!(
+        matches!(refused, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(
+        table_of(pipe.ask(&SqlRequest::Read(st("SELECT 3", vec![]))).unwrap()).rows,
+        [[Value::Integer(3)]]
+    );
+}
+
+/// REV-SQLITE-W3B-R4 P2 #2 (T-T1.3.1, CLAUDE.md §3): three TCP clients in turn, each sending one
+/// 8 MiB write to a daemon whose budget is then set 1 MiB past every charge held: the daemon
+/// refuses the write's frame for memory from its length alone and ends the connection while the
+/// client is still sending it. Expect every client its one answer, the write refused `TooLarge`,
+/// read though its send failed, rather than the send's failure (a broken pipe or a reset).
+#[test]
+fn a_tcp_client_refused_before_it_sent_its_one_request_reads_the_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    for round in 0..3 {
+        let mut conn = tcp(&daemon);
+        let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+        limit.store(
+            held_total(&budget) + (1 << 20),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let answers = pipe.pipeline(&[SqlRequest::Write(vec![st(
+            "SELECT ?1",
+            vec![Value::Text("x".repeat(8 << 20))],
+        )])]);
+        limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+        let answers = answers.unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [SqlAnswer::Refused(Refusal::TooLarge { .. })]
+            ),
+            "round {round}: {answers:?}"
+        );
+    }
 }
 
 /// REV-SQLITE-W3B-R3 P2 #2 (T-T1.3.1, CLAUDE.md §2): a daemon whose request deadline is 500 ms,

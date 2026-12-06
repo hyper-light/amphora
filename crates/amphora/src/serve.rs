@@ -2263,11 +2263,12 @@ impl SqlClient {
 }
 
 impl SqlPipe for SqlClient {
-    /// A member reads a request's frame whole before it answers, so one request goes out whole
-    /// before its answer is read. Past one, the member answers while the rest still come: over a
-    /// plain link, what the socket's send buffer won't take at once goes from a second thread
-    /// while this one reads the answers, so neither side waits on the other. A TLS link's session
-    /// reads and writes through one state, so its pipeline goes out whole first.
+    /// The member answers while requests still come, and may answer one before reading it whole
+    /// (a frame it refuses from its length alone), then end the connection. Over a plain link,
+    /// what the socket's send buffer takes at once goes from this thread and the rest from a
+    /// second while this one reads the answers, so neither side waits on the other and answers
+    /// sent before the member ended the connection are read, not lost with the failed write. A
+    /// TLS link's session reads and writes through one state, so its pipeline goes out whole first.
     fn pipeline(&mut self, requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
         ensure!(
             !self.broken,
@@ -2276,8 +2277,8 @@ impl SqlPipe for SqlClient {
         let bytes = pipelined(requests)?;
         self.broken = true;
         let (answers, whole) = match self.r.get_ref() {
-            Link::Plain(_) if requests.len() > 1 => self.duplex(&bytes, requests)?,
-            Link::Plain(_) | Link::Accepted(_) | Link::Dialed(_) => {
+            Link::Plain(_) => self.duplex(&bytes, requests)?,
+            Link::Accepted(_) | Link::Dialed(_) => {
                 let link = self.r.get_mut();
                 link.write_all(&bytes)?;
                 link.flush()?;
@@ -2296,32 +2297,42 @@ impl SqlClient {
     /// thread; the rest, once its send buffer is full, from a second thread on the socket. The
     /// answers, and whether every byte was sent. A write that fails (the member refused a request
     /// early and ended the connection) shuts only the socket's sending side, so the answers the
-    /// member sent before it ended are still read; its failure is the error only when they don't
-    /// come. Reading them failing shuts the socket whole, so the second thread's write ends too.
+    /// member sent before it ended are still read; a write's failure is the error only when they
+    /// don't come and it failed before reading them did. Reading them failing shuts the socket
+    /// whole, so the second thread's write ends too, its failure then the reader's doing.
     fn duplex(
         &mut self,
         bytes: &[u8],
         requests: &[SqlRequest],
     ) -> anyhow::Result<(Vec<SqlAnswer>, bool)> {
-        let sent = send_now(&self.socket, bytes)?;
+        let (sent, failed) = send_now(&self.socket, bytes)?;
+        if let Some(write) = failed {
+            return match answers(&mut self.r, requests, self.deadline) {
+                Ok(answers) => Ok((answers, false)),
+                Err(_) => Err(write.into()),
+            };
+        }
         let rest = bytes.get(sent..).unwrap_or_default();
         if rest.is_empty() {
             return Ok((answers(&mut self.r, requests, self.deadline)?, true));
         }
         let socket = &self.socket;
         let (r, deadline) = (&mut self.r, self.deadline);
+        let write_failed = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let writer = std::thread::Builder::new()
                 .name("amphora-sql-pipeline".to_owned())
-                .spawn_scoped(scope, move || {
+                .spawn_scoped(scope, || {
                     let mut w = socket;
                     let wrote = w.write_all(rest);
                     if wrote.is_err() {
+                        write_failed.store(true, Ordering::SeqCst);
                         let _ = socket.shutdown(std::net::Shutdown::Write);
                     }
                     wrote
                 })?;
             let answered = answers(r, requests, deadline);
+            let failed_first = answered.is_err() && write_failed.load(Ordering::SeqCst);
             if answered.is_err() {
                 let _ = socket.shutdown(std::net::Shutdown::Both);
             }
@@ -2330,33 +2341,34 @@ impl SqlClient {
                 .map_err(|_| anyhow!("a pipeline's writer ended without finishing"))?;
             match (answered, wrote) {
                 (Ok(answers), wrote) => Ok((answers, wrote.is_ok())),
-                (Err(_), Err(write)) => Err(write.into()),
-                (Err(error), Ok(())) => Err(error),
+                (Err(_), Err(write)) if failed_first => Err(write.into()),
+                (Err(error), _) => Err(error),
             }
         })
     }
 }
 
-/// As much of `bytes` as `socket`'s send buffer takes without waiting: the bytes sent.
-fn send_now(socket: &TcpStream, bytes: &[u8]) -> anyhow::Result<usize> {
+/// As much of `bytes` as `socket`'s send buffer takes without waiting: the bytes sent, and the
+/// write's failure if one ended it (the member refused a request early and ended the connection),
+/// left for the caller to report once it has read the answers sent before it.
+fn send_now(socket: &TcpStream, bytes: &[u8]) -> anyhow::Result<(usize, Option<std::io::Error>)> {
     socket.set_nonblocking(true)?;
     let mut w = socket;
     let mut sent = 0;
-    let wrote = loop {
+    let failed = loop {
         let Some(rest) = bytes.get(sent..).filter(|rest| !rest.is_empty()) else {
-            break Ok(());
+            break None;
         };
         match w.write(rest) {
-            Ok(0) => break Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            Ok(0) => break Some(std::io::Error::from(std::io::ErrorKind::WriteZero)),
             Ok(n) => sent = sent.saturating_add(n),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break None,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => break Err(e),
+            Err(e) => break Some(e),
         }
     };
     socket.set_nonblocking(false)?;
-    wrote?;
-    Ok(sent)
+    Ok((sent, failed))
 }
 
 /// Each of `requests`' answers read from `r`, in order.

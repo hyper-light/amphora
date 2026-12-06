@@ -352,12 +352,13 @@ impl FrameWriter {
     /// Appends `refusal`'s answer as one frame, never refused for the budget: charged while the
     /// budget covers it, else held uncharged (a refusal's few bytes, as `serve.rs`'s
     /// `refused_frame` sends them) with the writer [`Self::full`], so its connection runs nothing
-    /// more until it and every answer before it have left.
+    /// more until it and every answer before it have left. A frame past what the buffer can
+    /// address is refused, nothing of it kept.
     pub(crate) fn push_refusal(&mut self, refusal: Refusal) -> Result<(), Refusal> {
         let answer = SqlAnswer::Refused(refusal);
         let frame = framed_size(&answer)?;
         if self.reserve(frame).is_err() {
-            self.buf.reserve_exact(frame);
+            self.buf.try_reserve_exact(frame).map_err(|_| overflow())?;
             self.full = true;
         }
         self.encode(&answer)?;
