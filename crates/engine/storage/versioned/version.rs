@@ -42,7 +42,10 @@
 //! readers, writers, rollbacks, cleanups, collections and validations never wait on each other in
 //! a cycle.
 
-use super::blink::{Cell, Change, Descender, InlineStampHint, LeafBatchOutcome, Tree};
+use super::blink::{
+    Cell, Change, Descender, FreshMemoryMeter, FreshPageAllocator, FreshTreeBuilder,
+    FreshTreeBuilt, InlineStampHint, LeafBatchOutcome, Tree, TreeStructureStats,
+};
 use super::credit_lease::{CreditLease, HierarchicalBudget};
 use super::epoch_slots::{
     EpochGuard, TreeSlotState, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED,
@@ -1742,7 +1745,226 @@ impl Budget {
     pub fn credit_source(&self) -> Arc<dyn Source> {
         Arc::clone(self.credit_budget()) as Arc<dyn Source>
     }
+}
 
+impl FreshMemoryMeter for Budget {
+    fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+        self.credit_budget().take(what, bytes)
+    }
+
+    fn give(&self, bytes: u64) {
+        self.credit_budget().give(bytes);
+    }
+}
+
+/// Reusable pool-page recycler for unreachable pages allocated by aborted, rolled-back, or
+/// replaced [`FreshTreeBuilder`] runs so retries and failures leak zero pool pages (`I2`).
+pub(super) struct PageFreeList {
+    pages: Mutex<Vec<u64>>,
+    available: AtomicUsize,
+    reclaimed_total: AtomicU64,
+    reused_total: AtomicU64,
+}
+
+impl PageFreeList {
+    pub(super) fn new() -> Self {
+        Self {
+            pages: Mutex::new(Vec::new()),
+            available: AtomicUsize::new(0),
+            reclaimed_total: AtomicU64::new(0),
+            reused_total: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn available(&self) -> usize {
+        self.available.load(Ordering::Acquire)
+    }
+
+    pub(super) fn reclaimed_total(&self) -> u64 {
+        self.reclaimed_total.load(Ordering::Acquire)
+    }
+
+    pub(super) fn reused_total(&self) -> u64 {
+        self.reused_total.load(Ordering::Acquire)
+    }
+
+    pub(super) fn push_pages(&self, pages: &[u64]) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut list = self.pages.lock();
+        let mut added = 0u64;
+        for &p in pages {
+            if p != 0 {
+                list.push(p);
+                added = added.saturating_add(1);
+            }
+        }
+        self.available.store(list.len(), Ordering::Release);
+        drop(list);
+        if added > 0 {
+            self.reclaimed_total.fetch_add(added, Ordering::AcqRel);
+        }
+    }
+
+    fn pop_page(&self) -> Option<u64> {
+        if self.available.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut list = self.pages.lock();
+        let page = list.pop()?;
+        self.available.store(list.len(), Ordering::Release);
+        drop(list);
+        self.reused_total.fetch_add(1, Ordering::AcqRel);
+        Some(page)
+    }
+}
+
+impl FreshPageAllocator for PageFreeList {
+    fn alloc_page(&self, pool: &Pool) -> Result<u64> {
+        if let Some(reused) = self.pop_page() {
+            return Ok(reused);
+        }
+        pool.allocate()
+    }
+
+    fn reclaim_pages(&self, pages: &[u64]) {
+        self.push_pages(pages);
+    }
+}
+
+/// Summary of one finished bottom-up fresh tree build staged on a transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshTreeSummary {
+    pub tree: u64,
+    pub root_page: u64,
+    pub height: u8,
+    pub key_count: u64,
+    pub page_count: u64,
+}
+
+/// Uncommitted bottom-up fresh tree build owned by an active [`Txn`] until commit, rollback,
+/// abort, or drop.
+pub(super) struct StagedFreshTree {
+    pub(super) tree: u64,
+    pub(super) root_page: u64,
+    pub(super) height: u8,
+    pub(super) key_count: u64,
+    pub(super) allocated_pages: Vec<u64>,
+    pub(super) root_index: usize,
+    pub(super) alloc_cap_charged: u64,
+}
+
+/// Active bottom-up fresh tree build session on [`Versioned`], holding exclusive build ownership
+/// of `tree` for `txn_id` and automatically reclaiming all allocated pages and releasing
+/// ownership on mid-stream error, explicit abort, or drop before [`Self::finish_and_stage`].
+pub struct VFreshTreeSession<'a> {
+    v: &'a Versioned,
+    tree: u64,
+    txn_id: u64,
+    builder: Option<FreshTreeBuilder<'a>>,
+    disarmed: bool,
+}
+
+impl VFreshTreeSession<'_> {
+    #[inline]
+    #[must_use]
+    pub fn tree(&self) -> u64 {
+        self.tree
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn key_count(&self) -> u64 {
+        self.builder.as_ref().map_or(0, FreshTreeBuilder::key_count)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn allocated_page_count(&self) -> usize {
+        self.builder
+            .as_ref()
+            .map_or(0, FreshTreeBuilder::allocated_page_count)
+    }
+
+    fn release_on_failure(&mut self) {
+        self.builder = None;
+        if !self.disarmed {
+            let _ = self
+                .v
+                .with_tree_or_dropped_unpinned(self.tree, |t| t.release_fresh_builder(self.txn_id));
+            self.disarmed = true;
+        }
+    }
+
+    /// Appends one strictly ascending `(key, value)` pair to the fresh tree; on any error
+    /// (duplicate key, out-of-order key, `TooBig`, `MemoryBudget`, `DatabaseFull`), immediately
+    /// reclaims every allocated page and releases tree build ownership.
+    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let Some(builder) = self.builder.as_mut() else {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: fresh tree build session already ended".into(),
+            ));
+        };
+        match builder.push(key, value) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.release_on_failure();
+                Err(err)
+            }
+        }
+    }
+
+    /// Flushes remaining open levels and stages the finished tree atomically on `txn` for root
+    /// publication at commit time.
+    pub fn finish_and_stage(mut self, txn: &mut Txn) -> Result<FreshTreeSummary> {
+        if txn.id != self.txn_id {
+            self.release_on_failure();
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: fresh tree build staged onto a different transaction".into(),
+            ));
+        }
+        let Some(builder) = self.builder.take() else {
+            self.release_on_failure();
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: fresh tree build session already ended".into(),
+            ));
+        };
+        let built = match builder.finish() {
+            Ok(built) => built,
+            Err(err) => {
+                self.release_on_failure();
+                return Err(err);
+            }
+        };
+        let page_count =
+            u64::try_from(built.allocated_pages.len()).map_err(|_| LimboError::IntegerOverflow)?;
+        let summary = FreshTreeSummary {
+            tree: self.tree,
+            root_page: built.root_page,
+            height: built.height,
+            key_count: built.key_count,
+            page_count,
+        };
+        txn.push_staged_fresh(self.tree, built, self.v.page_free_list());
+        self.disarmed = true;
+        Ok(summary)
+    }
+
+    /// Explicitly aborts the session, reclaiming every allocated page and releasing ownership.
+    pub fn abort(mut self) {
+        self.release_on_failure();
+    }
+}
+
+impl Drop for VFreshTreeSession<'_> {
+    fn drop(&mut self) {
+        self.release_on_failure();
+    }
+}
+
+/// Placeholder wrapper to keep the preceding `impl Budget` block cleanly terminated.
+impl Budget {
     #[cfg(test)]
     fn current_shard(&self) -> usize {
         self.inner.current_shard()
@@ -2583,6 +2805,12 @@ pub struct Txn {
     /// The escrow state of the store its reservations are held in ([`Versioned::escrow_add`]
     /// adopts its store's while it holds none).
     escrow_state: Option<Arc<EscrowState>>,
+    /// Uncommitted bottom-up fresh tree builds staged on this transaction; published atomically
+    /// on commit or reclaimed into `page_free_list` on rollback/abort/drop.
+    staged_fresh: Vec<StagedFreshTree>,
+    /// Shared page recycler attached only when staging a fresh tree build (zero `Arc` churn on
+    /// regular transactions).
+    page_free_list: Option<Arc<PageFreeList>>,
 }
 
 /// One escrow reservation a transaction holds: its slot, and the delta whose headroom the slot
@@ -3209,6 +3437,26 @@ impl Reads {
         }
         Ok(false)
     }
+
+    /// Whether these reads cover any tree in `whole_trees` (point read, span read, or whole-tree
+    /// read), used for O(1) serializability validation against [`FreshTreeBuilder`] commits.
+    fn intersects_whole_trees(&self, whole_trees: &[u64]) -> bool {
+        if whole_trees.is_empty() || self.is_empty() {
+            return false;
+        }
+        for &tree in whole_trees {
+            if !self.may_cover(tree) {
+                continue;
+            }
+            if self.points.iter().any(|(t, _)| *t == tree)
+                || self.spans.iter().any(|s| s.tree == tree)
+                || ((self.whole_mask & tree_bit(tree)) != 0 && self.whole_trees.contains(&tree))
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// The bytes a row read keeps (its key and its entry).
@@ -3329,6 +3577,7 @@ struct PublishCommitInput<'a> {
     reads: &'a mut Reads,
     read_bytes: u64,
     prepared_writes: &'a mut KeptWrites,
+    whole_write_trees: &'a [u64],
     txn_write_mask: u64,
 }
 
@@ -3789,6 +4038,7 @@ impl Drop for CombinerActiveGuard<'_> {
 #[derive(Clone, Copy)]
 struct WriteSetView<'a> {
     writes: &'a [(u64, ReadKey)],
+    whole_trees: &'a [u64],
     tree_mask: u64,
 }
 
@@ -3819,7 +4069,9 @@ struct Committed {
     /// Committed keys sorted by `(tree, t.tree.compare())` using inline [`KeptWrites`] storage
     /// (zero heap allocations for single-row `<= 24B` key commits).
     writes: KeptWrites,
-    /// Bitmask of `tree & 63` over `writes` for 1-instruction disjoint-tree pruning.
+    /// Trees published wholesale by [`FreshTreeBuilder`] in this commit (empty for normal writes).
+    whole_write_trees: SmallVec<[u64; 1]>,
+    /// Bitmask of `tree & 63` over `writes` and `whole_write_trees` for 1-instruction pruning.
     write_tree_mask: u64,
     reads: Reads,
     /// Whether it read rows under the database's serializable validation (precision or OCC)
@@ -3842,7 +4094,75 @@ impl Txn {
     pub fn wrote(&self) -> bool {
         !self.changed.is_empty()
             || !self.redo.is_empty()
+            || !self.staged_fresh.is_empty()
             || self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
+    }
+
+    #[inline]
+    pub(super) fn has_staged_fresh_trees(&self) -> bool {
+        !self.staged_fresh.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn staged_fresh_trees(&self) -> &[StagedFreshTree] {
+        &self.staged_fresh
+    }
+
+    /// Stages a finished fresh tree build on `self`, transferring ownership of its allocated pages
+    /// and their exact budget charge so commit publishes them and rollback/abort/drop reclaims them.
+    pub(super) fn push_staged_fresh(
+        &mut self,
+        tree: u64,
+        built: FreshTreeBuilt,
+        free_list: &Arc<PageFreeList>,
+    ) {
+        if self.page_free_list.is_none() {
+            self.page_free_list = Some(Arc::clone(free_list));
+        }
+        self.staged_fresh.push(StagedFreshTree {
+            tree,
+            root_page: built.root_page,
+            height: built.height,
+            key_count: built.key_count,
+            allocated_pages: built.allocated_pages,
+            root_index: built.root_index,
+            alloc_cap_charged: built.allocated_cap_charged,
+        });
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+    }
+
+    /// Discards staged fresh trees from `keep..`, releasing their `fresh_builder` owner tokens,
+    /// returning every allocated page to `page_free_list`, and refunding their budget charges.
+    fn discard_staged_fresh_from(&mut self, keep: usize) {
+        if self.staged_fresh.len() <= keep {
+            return;
+        }
+        let table = self.rowid_table.as_ref().and_then(Weak::upgrade);
+        let free_list = self.page_free_list.as_ref();
+        let mut refunded = 0u64;
+        for staged in self.staged_fresh.drain(keep..) {
+            if let Some(ref table) = table {
+                if let Some(slot_id) = staged.tree.checked_add(1) {
+                    if let Some(entry) = table.get_initialized_unpinned(slot_id) {
+                        entry.with_vtree(|t| t.release_fresh_builder(self.id));
+                    }
+                }
+            }
+            if let Some(fl) = free_list {
+                fl.push_pages(&staged.allocated_pages);
+            }
+            refunded = refunded.saturating_add(staged.alloc_cap_charged);
+            drop(staged.allocated_pages);
+        }
+        if refunded > 0 {
+            if let Some(ref budget) = self.budget {
+                budget.credit_budget().give(refunded);
+            }
+        }
+        if self.staged_fresh.is_empty() {
+            self.staged_fresh = Vec::new();
+            self.page_free_list = None;
+        }
     }
 
     /// Whether it holds an escrow reservation ([`Versioned::escrow_add`]).
@@ -4251,6 +4571,7 @@ impl Txn {
             rowid_trees_len: self.rowid_trees.len(),
             rowid_marks,
             escrow_len: self.escrow.len(),
+            staged_fresh_len: self.staged_fresh.len(),
         }
     }
 
@@ -4722,6 +5043,8 @@ impl Txn {
                 && self.trees.capacity() == 0
                 && self.locked.is_empty()
                 && self.locked.capacity() == 0
+                && self.staged_fresh.is_empty()
+                && self.staged_fresh.capacity() == 0
                 && !self.inline_writes.spilled()
                 && self
                     .arena
@@ -5204,6 +5527,7 @@ impl Txn {
 
 impl Drop for Txn {
     fn drop(&mut self) {
+        self.discard_staged_fresh_from(0);
         if let Err(error) = self.release_escrow_from(0) {
             tracing::error!(
                 target: "amphora.escrow",
@@ -5316,6 +5640,8 @@ pub struct Savepoint {
     rowid_marks: [RowidTreeMark; ROWID_INLINE_TREES],
     /// The escrow reservations it held ([`Txn::escrow`]).
     escrow_len: usize,
+    /// Staged fresh tree builds held when this savepoint was taken.
+    staged_fresh_len: usize,
 }
 
 pub(super) fn no_tree(id: u64) -> LimboError {
@@ -6226,6 +6552,8 @@ impl Clock {
             escrow: SmallVec::new(),
             escrow_cap_charged: 0,
             escrow_state: None,
+            staged_fresh: Vec::new(),
+            page_free_list: None,
         })
     }
 
@@ -7832,6 +8160,9 @@ pub struct VTree {
     /// handles keep live charges accounted in `Source` past `Versioned::drop` and handles obtained
     /// before `Versioned::with_budget` always bind to the replacement budget (zero `Arc` cycles).
     budget: OnceLock<Arc<BudgetInner>>,
+    /// Active transaction ID owning a bottom-up [`FreshTreeBuilder`] on this tree (`0` when none).
+    /// Structurally serializes concurrent writers against an in-flight fresh build without locks.
+    fresh_builder: AtomicU64,
 }
 
 const HEAD_ANY_BIT: u64 = 1;
@@ -7869,7 +8200,87 @@ impl VTree {
             head_state: CachePadded(AtomicU64::new(0)),
             last_compacted_ts: AtomicU64::new(0),
             budget: OnceLock::new(),
+            fresh_builder: AtomicU64::new(0),
         }
+    }
+
+    /// Creates a replacement [`VTree`] sharing `self`'s id, comparator, and byte-order mode,
+    /// anchored at freshly constructed `new_root`.
+    pub(super) fn new_from_existing(&self, new_root: u64) -> Self {
+        Self::new(self.id, self.tree.with_new_root(new_root))
+    }
+
+    #[inline]
+    pub(super) fn has_active_fresh_builder(&self) -> bool {
+        self.fresh_builder.load(Ordering::Acquire) != 0
+    }
+
+    /// Claims exclusive bottom-up fresh-build ownership of this tree for `txn_id` after verifying
+    /// the tree has zero rows, zero version heads, and zero open writers.
+    pub(super) fn claim_fresh_builder(&self, pool: &Pool, txn_id: u64) -> Result<()> {
+        if txn_id == 0 {
+            return Err(LimboError::InvalidArgument(
+                "versioned storage: invalid transaction id for fresh tree build".into(),
+            ));
+        }
+        if self
+            .fresh_builder
+            .compare_exchange(0, txn_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(LimboError::WriteWriteConflict);
+        }
+        let check = (|| -> Result<()> {
+            if self.has_any_heads() {
+                for shard in &self.heads {
+                    if shard.len.load(Ordering::Acquire) > 0 && !shard.read().is_empty() {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "versioned storage: tree {} is not empty for fresh tree build",
+                            self.id
+                        )));
+                    }
+                }
+            }
+            for shard in &self.open_inline {
+                if shard.count.load(Ordering::Acquire) > 0 {
+                    return Err(LimboError::WriteWriteConflict);
+                }
+            }
+            let r = pool.read(self.tree.root())?;
+            if page::kind(&r)? != page::Kind::Leaf
+                || page::count(&r)? != 0
+                || page::right(&r)?.is_some()
+                || page::high(&r)?.is_some()
+            {
+                return Err(LimboError::InvalidArgument(format!(
+                    "versioned storage: tree {} is not empty for fresh tree build",
+                    self.id
+                )));
+            }
+            Ok(())
+        })();
+        if let Err(err) = check {
+            let _ =
+                self.fresh_builder
+                    .compare_exchange(txn_id, 0, Ordering::AcqRel, Ordering::Acquire);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn release_fresh_builder(&self, txn_id: u64) {
+        let _ = self
+            .fresh_builder
+            .compare_exchange(txn_id, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    #[inline]
+    fn check_no_fresh_builder(&self) -> Result<()> {
+        if self.fresh_builder.load(Ordering::Acquire) != 0 {
+            return Err(LimboError::WriteWriteConflict);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -9717,6 +10128,7 @@ impl VTree {
         key: &[u8],
         seen: Ts,
     ) -> Result<Locked> {
+        self.check_no_fresh_builder()?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
         txn.reserve_lock(clock.budget.credit_budget())?;
@@ -9823,6 +10235,7 @@ impl VTree {
         key: &[u8],
         value: &[u8],
     ) -> Result<bool> {
+        self.check_no_fresh_builder()?;
         Tree::check_row(key, value)?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
@@ -9967,6 +10380,7 @@ impl VTree {
         row: (&[u8], &[u8]),
         map_before: impl FnOnce(Option<&[u8]>) -> R,
     ) -> Result<R> {
+        self.check_no_fresh_builder()?;
         let (key, value) = row;
         Tree::check_row(key, value)?;
         txn.check_budget(&clock.budget)?;
@@ -10075,6 +10489,7 @@ impl VTree {
         if rows.is_empty() {
             return Ok(BatchInsertOutcome::AllInserted);
         }
+        self.check_no_fresh_builder()?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
         self.bind_budget(&clock.budget)?;
@@ -10335,6 +10750,7 @@ impl VTree {
         key: &[u8],
         map_before: impl FnOnce(Option<&[u8]>) -> R,
     ) -> Result<R> {
+        self.check_no_fresh_builder()?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
         let op_len = redo::remove_encoded_len(key.len())?;
@@ -11107,9 +11523,16 @@ fn tree_table_capacity() -> usize {
     usize::try_from(u32::MAX).unwrap_or(usize::MAX.saturating_sub(1))
 }
 
+/// Previous [`VTree`] retained strictly for snapshots started before `published_at` after an
+/// atomic [`FreshTreeBuilder`] root publication replaced it.
+struct ReplacedTree {
+    published_at: Ts,
+    prev: Arc<VTree>,
+}
+
 /// Lock-free epoch-pinned tree slot entry stored inside [`TreeTable`].
 ///
-/// Hot reads (`with_ref`) borrow `&VTree` with zero `RwLock`, zero `Arc::clone`, and zero
+/// Hot reads (`with_ref_at`) borrow `&VTree` with zero `RwLock`, zero `Arc::clone`, and zero
 /// refcount bouncing (`arc_swap::ArcSwapOption::load`), while `clear` drops the `Arc<VTree>`
 /// immediately once active operation epochs advance past `drop_epoch`.
 struct TreeSlotEntry {
@@ -11117,6 +11540,11 @@ struct TreeSlotEntry {
     tree: arc_swap::ArcSwapOption<VTree>,
     #[cfg(shuttle)]
     tree: Mutex<Option<Arc<VTree>>>,
+    /// Commit timestamp of the latest [`FreshTreeBuilder`] root replacement (`0` when never
+    /// replaced or once all older snapshots have closed — zero hot-path overhead).
+    published_at: AtomicU64,
+    /// Historical `VTree` versions visible to snapshots with `start < published_at`, oldest first.
+    replaced: Mutex<Vec<ReplacedTree>>,
     /// The commit timestamp of the tree's drop, [`TREE_NOT_DROPPED`] while it is not dropped: a
     /// snapshot started before it still reads the tree (`AC-NS.2.5`).
     dropped_at: AtomicU64,
@@ -11225,6 +11653,8 @@ impl TreeSlotEntry {
         {
             Self {
                 tree: arc_swap::ArcSwapOption::from(Some(tree)),
+                published_at: AtomicU64::new(0),
+                replaced: Mutex::new(Vec::new()),
                 dropped_at: AtomicU64::new(TREE_NOT_DROPPED),
             }
         }
@@ -11232,6 +11662,8 @@ impl TreeSlotEntry {
         {
             Self {
                 tree: Mutex::new(Some(tree)),
+                published_at: AtomicU64::new(0),
+                replaced: Mutex::new(Vec::new()),
                 dropped_at: AtomicU64::new(TREE_NOT_DROPPED),
             }
         }
@@ -11242,6 +11674,116 @@ impl TreeSlotEntry {
     #[inline]
     fn seen_at(&self, at: Option<Ts>) -> bool {
         tree_seen_at(self.dropped_at.load(Ordering::Acquire), at)
+    }
+
+    /// Resolves the [`VTree`] visible at snapshot `at` (`None`: current head). Common path
+    /// (`published_at == 0` or `at >= published_at`) takes zero locks and zero `Arc` clones.
+    #[inline]
+    fn with_ref_at<R>(
+        &self,
+        at: Option<Ts>,
+        f: impl FnOnce(&VTree) -> Result<R>,
+    ) -> Option<Result<R>> {
+        if let Some(start) = at {
+            let pub_at = self.published_at.load(Ordering::Acquire);
+            if pub_at != 0 && start < pub_at {
+                let hist = {
+                    let replaced = self.replaced.lock();
+                    replaced
+                        .iter()
+                        .find(|r| start < r.published_at)
+                        .map(|r| Arc::clone(&r.prev))
+                };
+                if let Some(vt) = hist {
+                    return Some(f(&vt));
+                }
+            }
+        }
+        self.with_ref(f)
+    }
+
+    #[inline]
+    fn clone_arc_at(&self, at: Option<Ts>) -> Option<Arc<VTree>> {
+        if let Some(start) = at {
+            let pub_at = self.published_at.load(Ordering::Acquire);
+            if pub_at != 0 && start < pub_at {
+                let hist = {
+                    let replaced = self.replaced.lock();
+                    replaced
+                        .iter()
+                        .find(|r| start < r.published_at)
+                        .map(|r| Arc::clone(&r.prev))
+                };
+                if hist.is_some() {
+                    return hist;
+                }
+            }
+        }
+        self.clone_arc()
+    }
+
+    /// Pre-reserves capacity in `replaced` before a commit logs its redo record so
+    /// [`TreeSlotEntry::install_replaced`] is infallible after logging.
+    fn reserve_replaced(&self) -> Result<()> {
+        self.replaced
+            .lock()
+            .try_reserve(1)
+            .map_err(|_| LimboError::OutOfMemory)
+    }
+
+    /// Atomically replaces the active [`VTree`] at commit timestamp `at`, preserving the prior
+    /// [`VTree`] in `replaced` for older snapshots (`start < at`).
+    fn install_replaced(&self, new_tree: Arc<VTree>, at: Ts) -> Option<Arc<VTree>> {
+        let mut replaced = self.replaced.lock();
+        #[cfg(not(shuttle))]
+        let old = self.tree.swap(Some(new_tree));
+        #[cfg(shuttle)]
+        let old = self.tree.lock().replace(new_tree);
+        if let Some(ref prev) = old {
+            replaced.push(ReplacedTree {
+                published_at: at,
+                prev: Arc::clone(prev),
+            });
+            self.published_at.store(at, Ordering::Release);
+        }
+        old
+    }
+
+    /// Unconditionally replaces the active [`VTree`] during crash recovery (no open snapshots).
+    fn install_plain(&self, new_tree: Arc<VTree>) {
+        let mut replaced = self.replaced.lock();
+        replaced.clear();
+        self.published_at.store(0, Ordering::Release);
+        #[cfg(not(shuttle))]
+        {
+            drop(self.tree.swap(Some(new_tree)));
+        }
+        #[cfg(shuttle)]
+        {
+            drop(self.tree.lock().replace(new_tree));
+        }
+    }
+
+    /// Retires historical replaced [`VTree`]s whose replacement timestamp is `<= low`, returning
+    /// them outside the lock so callers can recycle their unreachable root pages.
+    fn retire_replaced_before(&self, low: Ts) -> Vec<Arc<VTree>> {
+        let mut replaced = self.replaced.lock();
+        if replaced.is_empty() {
+            return Vec::new();
+        }
+        let mut retired = Vec::new();
+        let mut i = 0usize;
+        while let Some(entry) = replaced.get(i) {
+            if entry.published_at <= low {
+                retired.push(replaced.remove(i).prev);
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+        if replaced.is_empty() {
+            self.published_at.store(0, Ordering::Release);
+        }
+        retired
     }
 
     #[inline]
@@ -11305,6 +11847,8 @@ impl TreeSlotEntry {
     }
 
     fn clear(&self) {
+        self.replaced.lock().clear();
+        self.published_at.store(0, Ordering::Release);
         #[cfg(not(shuttle))]
         {
             drop(self.tree.swap(None));
@@ -11431,6 +11975,12 @@ pub struct Versioned {
     /// `pending_drops`' length, stored under its lock at each change: read without the lock by
     /// collection's gates ([`Versioned::has_pending_drops`]).
     pending_drop_count: AtomicUsize,
+    /// Replaced tree slots retaining a prior [`VTree`] for older snapshots after a
+    /// [`FreshTreeBuilder`] root publication, retired once `low_watermark >= published_at`.
+    pending_replacements: Mutex<Vec<(u64, Ts)>>,
+    pending_replace_count: AtomicUsize,
+    /// Recycled unreachable pool pages returned by aborted/rolled-back/replaced fresh tree builds.
+    page_free_list: Arc<PageFreeList>,
     /// Monotonic count of mutations to `trees`, bumped under `tree_ddl`.
     catalog_epoch: AtomicU64,
     validation: Validation,
@@ -11531,6 +12081,9 @@ impl Versioned {
             tree_ddl: Mutex::new(()),
             pending_drops: Mutex::new(Vec::new()),
             pending_drop_count: AtomicUsize::new(0),
+            pending_replacements: Mutex::new(Vec::new()),
+            pending_replace_count: AtomicUsize::new(0),
+            page_free_list: Arc::new(PageFreeList::new()),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: RwLock::new(RecentLog::default()),
@@ -11620,6 +12173,9 @@ impl Versioned {
             tree_ddl: Mutex::new(()),
             pending_drops: Mutex::new(Vec::new()),
             pending_drop_count: AtomicUsize::new(0),
+            pending_replacements: Mutex::new(Vec::new()),
+            pending_replace_count: AtomicUsize::new(0),
+            page_free_list: Arc::new(PageFreeList::new()),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: RwLock::new(RecentLog::default()),
@@ -11663,6 +12219,42 @@ impl Versioned {
         };
         if let Some(low) = low {
             self.forget_dropped_escrow(low)?;
+        }
+        if self.pending_replace_count.load(Ordering::Acquire) > 0 {
+            let low = self.clock.low_watermark();
+            let mut retired_vtrees: Vec<Arc<VTree>> = Vec::new();
+            {
+                let _ddl = self.tree_ddl.lock();
+                let mut repls = self.pending_replacements.lock();
+                let mut i = 0usize;
+                while let Some(&(slot_id, at)) = repls.get(i) {
+                    if at > low {
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                    if let Some(entry) = self.trees.get_initialized_unpinned(slot_id) {
+                        retired_vtrees.extend(entry.retire_replaced_before(low));
+                    }
+                    repls.swap_remove(i);
+                }
+                self.pending_replace_count
+                    .store(repls.len(), Ordering::Release);
+            }
+            for prev in retired_vtrees {
+                if let Ok(owned) = Arc::try_unwrap(prev) {
+                    let old_root = owned.tree.root();
+                    if let Ok(r) = self.pool.read(old_root) {
+                        if page::kind(&r).ok() == Some(page::Kind::Leaf)
+                            && page::count(&r).ok() == Some(0)
+                            && page::right(&r).ok() == Some(None)
+                            && page::high(&r).ok() == Some(None)
+                        {
+                            drop(r);
+                            self.page_free_list.push_pages(&[old_root]);
+                        }
+                    }
+                }
+            }
         }
         if self.trees.pending_retired_count() == 0 {
             return Ok(());
@@ -11768,7 +12360,7 @@ impl Versioned {
         let Some(entry) = self.trees.get(slot_id, guard).filter(|e| e.seen_at(at)) else {
             return Err(no_tree(id));
         };
-        entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)))
+        entry.with_ref_at(at, f).unwrap_or_else(|| Err(no_tree(id)))
     }
 
     /// Tree `id` while its slot is there, dropped or not: for what needs only its order, which a
@@ -12031,7 +12623,9 @@ impl Versioned {
         if !tree_seen_at(dropped_at, Some(snap.start)) {
             return Err(no_tree(id));
         }
-        let vtree = entry.clone_arc().ok_or_else(|| no_tree(id))?;
+        let vtree = entry
+            .clone_arc_at(Some(snap.start))
+            .ok_or_else(|| no_tree(id))?;
         Ok(HeldTree {
             id,
             vtree,
@@ -12040,12 +12634,172 @@ impl Versioned {
         })
     }
 
-    /// Makes an empty tree ordered by `cmp` under the next id, which it returns (`AC-NS.2.5`).
-    pub(super) fn mark_tree_byte_order(&self, id: u64) {
+    /// Marks tree `id` as strictly lexicographical byte-ordered (e.g. a rowid table tree).
+    pub fn mark_tree_byte_order(&self, id: u64) {
         let _ = self.with_tree(id, |t| {
             t.tree.mark_byte_order();
             Ok(())
         });
+    }
+
+    pub(super) fn page_free_list(&self) -> &Arc<PageFreeList> {
+        &self.page_free_list
+    }
+
+    /// Currently available reclaimed pool pages awaiting reuse by future fresh tree builds.
+    #[inline]
+    #[must_use]
+    pub fn reclaimed_pages(&self) -> usize {
+        self.page_free_list.available()
+    }
+
+    /// Cumulative pool pages reclaimed back into the recycler across aborted/replaced builds.
+    #[inline]
+    #[must_use]
+    pub fn total_reclaimed_pages(&self) -> u64 {
+        self.page_free_list.reclaimed_total()
+    }
+
+    /// Cumulative pool pages reused from the recycler by subsequent fresh tree builds.
+    #[inline]
+    #[must_use]
+    pub fn total_reused_pages(&self) -> u64 {
+        self.page_free_list.reused_total()
+    }
+
+    /// Verifies every B-link structural invariant of live tree `id`.
+    pub fn verify_tree_structure(&self, id: u64) -> Result<TreeStructureStats> {
+        self.with_tree(id, |t| t.tree.verify_structure(&self.pool))
+    }
+
+    /// Begins a bottom-up [`FreshTreeBuilder`] build on empty tree `id` owned exclusively by
+    /// `txn` until staged, committed, aborted, or dropped.
+    pub fn begin_fresh_tree_build(&self, txn: &mut Txn, id: u64) -> Result<VFreshTreeSession<'_>> {
+        txn.check_budget(&self.clock.budget)?;
+        let (cmp, byte_order) = self.with_tree(id, |t| {
+            t.claim_fresh_builder(&self.pool, txn.id)?;
+            Ok((t.tree.shared_comparator(), t.tree.is_byte_order()))
+        })?;
+        if let Err(err) = self.clock.writes_to(txn, id) {
+            let _ = self.with_tree_or_dropped_unpinned(id, |t| t.release_fresh_builder(txn.id));
+            return Err(err);
+        }
+        self.attach_trees(txn);
+        match FreshTreeBuilder::with_hooks(
+            &self.pool,
+            cmp,
+            byte_order,
+            Some(&*self.page_free_list),
+            Some(&self.clock.budget),
+        ) {
+            Ok(builder) => Ok(VFreshTreeSession {
+                v: self,
+                tree: id,
+                txn_id: txn.id,
+                builder: Some(builder),
+                disarmed: false,
+            }),
+            Err(err) => {
+                let _ = self.with_tree_or_dropped_unpinned(id, |t| t.release_fresh_builder(txn.id));
+                Err(err)
+            }
+        }
+    }
+
+    /// Installs freshly recovered `new_root` onto tree `id` directly during crash recovery (no
+    /// concurrent snapshots exist).
+    pub(super) fn install_fresh_tree_plain(&self, id: u64, new_root: u64) -> Result<()> {
+        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+        let _ddl = self.tree_ddl.lock();
+        let entry = self
+            .trees
+            .get_live_unpinned(slot_id)
+            .filter(|e| e.seen_at(None))
+            .ok_or_else(|| no_tree(id))?;
+        let new_vtree = entry
+            .with_ref(|old| Ok(Arc::new(old.new_from_existing(new_root))))
+            .ok_or_else(|| no_tree(id))??;
+        entry.install_plain(new_vtree);
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn tree_published_after(&self, id: u64, start: Ts) -> bool {
+        id.checked_add(1)
+            .and_then(|slot_id| self.trees.get_initialized_unpinned(slot_id))
+            .is_some_and(|entry| entry.published_at.load(Ordering::Acquire) > start)
+    }
+
+    /// Pre-allocates replacement [`VTree`]s and reserves slot/retirement vector capacities before
+    /// logging the commit record so [`Versioned::install_prepared_fresh`] cannot fail after log.
+    fn prepare_fresh_publishes(&self, txn: &Txn) -> Result<Vec<(u64, u64, Arc<VTree>)>> {
+        if txn.staged_fresh.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::new();
+        prepared
+            .try_reserve_exact(txn.staged_fresh.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        {
+            let mut repls = self.pending_replacements.lock();
+            repls
+                .try_reserve(txn.staged_fresh.len())
+                .map_err(|_| LimboError::OutOfMemory)?;
+        }
+        for staged in &txn.staged_fresh {
+            let slot_id = staged
+                .tree
+                .checked_add(1)
+                .ok_or_else(|| no_tree(staged.tree))?;
+            let entry = self
+                .trees
+                .get_live_unpinned(slot_id)
+                .filter(|e| e.seen_at(None))
+                .ok_or_else(|| no_tree(staged.tree))?;
+            entry.reserve_replaced()?;
+            let new_vt = entry
+                .with_ref(|old| {
+                    if old.fresh_builder.load(Ordering::Acquire) != txn.id {
+                        return Err(LimboError::WriteWriteConflict);
+                    }
+                    Ok(Arc::new(old.new_from_existing(staged.root_page)))
+                })
+                .ok_or_else(|| no_tree(staged.tree))??;
+            prepared.push((staged.tree, slot_id, new_vt));
+        }
+        Ok(prepared)
+    }
+
+    /// Atomically installs prepared replacement [`VTree`]s at commit timestamp `ts` under
+    /// `Clock::publish` before `visible` advances, releasing builder ownership and staging memory.
+    fn install_prepared_fresh(&self, prepared: Vec<(u64, u64, Arc<VTree>)>, txn: &mut Txn, ts: Ts) {
+        if prepared.is_empty() {
+            return;
+        }
+        let mut repls = self.pending_replacements.lock();
+        for (_tree, slot_id, new_vt) in prepared {
+            if let Some(entry) = self.trees.get_live_unpinned(slot_id) {
+                if let Some(old_vt) = entry.install_replaced(new_vt, ts) {
+                    old_vt.release_fresh_builder(txn.id);
+                    repls.push((slot_id, ts));
+                }
+            }
+        }
+        self.pending_replace_count
+            .store(repls.len(), Ordering::Release);
+        drop(repls);
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+
+        let mut refunded = 0u64;
+        for staged in txn.staged_fresh.drain(..) {
+            refunded = refunded.saturating_add(staged.alloc_cap_charged);
+            drop(staged.allocated_pages);
+        }
+        txn.staged_fresh = Vec::new();
+        txn.page_free_list = None;
+        if refunded > 0 {
+            self.clock.budget.credit_budget().give(refunded);
+        }
     }
 
     pub fn make_tree(&self, cmp: super::blink::Comparator) -> Result<u64> {
@@ -12133,6 +12887,7 @@ impl Versioned {
     #[inline]
     pub(crate) fn has_pending_drops(&self) -> bool {
         self.pending_drop_count.load(Ordering::Acquire) > 0
+            || self.pending_replace_count.load(Ordering::Acquire) > 0
             || self.trees.pending_retired_count() > 0
             || self.escrow_trees_dropped()
     }
@@ -12253,6 +13008,9 @@ impl Versioned {
         }
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
         self.with_tree_pinned(id, None, &guard, |t| {
+            if t.has_active_fresh_builder() {
+                return Ok(true);
+            }
             for shard in &t.heads {
                 for head in shard.read().values() {
                     if matches!(
@@ -12576,6 +13334,7 @@ impl Versioned {
             reads,
             read_bytes,
             prepared_writes,
+            whole_write_trees,
             txn_write_mask,
         } = input;
         let ts = ctx
@@ -12611,6 +13370,7 @@ impl Versioned {
                 reads,
                 txn_writes: WriteSetView {
                     writes: prepared_writes.as_slice(),
+                    whole_trees: whole_write_trees,
                     tree_mask: txn_write_mask,
                 },
                 recent: ctx.recent,
@@ -12656,6 +13416,7 @@ impl Versioned {
             vmeta,
             reads,
             prepared_writes,
+            whole_write_trees,
             KeptCommitMeta {
                 write_tree_mask: txn_write_mask,
                 read_bytes,
@@ -12744,6 +13505,7 @@ impl Versioned {
                 reads: &mut req.reads,
                 read_bytes: req.read_bytes,
                 prepared_writes: &mut req.prepared_writes,
+                whole_write_trees: &[],
                 txn_write_mask: req.write_tree_mask,
             },
             ctx,
@@ -12798,6 +13560,7 @@ impl Versioned {
                 reads: &mut empty_reads,
                 read_bytes: 0,
                 prepared_writes: &mut prepared_writes,
+                whole_write_trees: &[],
                 txn_write_mask: tree_bit(tree_id),
             },
             ctx,
@@ -13169,7 +13932,7 @@ impl Versioned {
                 return Err(e);
             }
         };
-        if (!txn.changed.is_empty() || txn.holds_escrow())
+        if (!txn.changed.is_empty() || txn.holds_escrow() || !txn.staged_fresh.is_empty())
             && self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen
         {
             drop(prepared);
@@ -13255,7 +14018,8 @@ impl Versioned {
                 "versioned storage: escrow reservations commit only under the publish lock".into(),
             ));
         }
-        let has_changes = !txn.changed.is_empty() || txn.holds_escrow();
+        let has_changes =
+            !txn.changed.is_empty() || txn.holds_escrow() || !txn.staged_fresh.is_empty();
         let changes_catalog = self.changes_catalog(txn);
 
         // Parallel Lock-Free Epoch Commit Sequencer (`AC-NS.2.1`, `T-T1.3.1`, `no-shared-writes`):
@@ -13267,6 +14031,7 @@ impl Versioned {
         // transaction validates against these commits via `validate_reads_against_tree`.
         let parallel_eligible = defer_visible
             && txn.overflow.is_none()
+            && txn.staged_fresh.is_empty()
             && has_changes
             && !changes_catalog
             && reads.is_empty()
@@ -13554,15 +14319,23 @@ impl Versioned {
             } else {
                 KeptWrites::Empty
             };
+            let whole_write_trees: SmallVec<[u64; 1]> = txn
+                .staged_fresh
+                .iter()
+                .filter(|s| s.key_count > 0)
+                .map(|s| s.tree)
+                .collect();
             let txn_write_mask = txn
                 .changed
                 .iter()
                 .map(|(tree, _)| *tree)
                 .chain(prepared_writes.as_slice().iter().map(|(tree, _)| *tree))
+                .chain(whole_write_trees.iter().copied())
                 .fold(0u64, |mask, tree| mask | tree_bit(tree));
 
-            let use_fast_combiner =
-                txn.overflow.is_none() && !matches!(eff_validation, Validation::Occ);
+            let use_fast_combiner = txn.overflow.is_none()
+                && txn.staged_fresh.is_empty()
+                && !matches!(eff_validation, Validation::Occ);
             match target {
                 CommitLogTarget::RedoFast {
                     redo,
@@ -13820,6 +14593,7 @@ impl Versioned {
                                     reads: &mut reads,
                                     read_bytes,
                                     prepared_writes: &mut prepared_writes,
+                                    whole_write_trees: &[],
                                     txn_write_mask,
                                 },
                                 &mut ctx,
@@ -13869,6 +14643,10 @@ impl Versioned {
                     let (res, batch_freed) = {
                         let (_pub_guard, last) = self.clock.lock_publish_exclusive();
                         let escrow_ready = self.check_escrow_commit(txn, last);
+                        let fresh_ready = match escrow_ready {
+                            Ok(()) => self.prepare_fresh_publishes(txn),
+                            Err(e) => Err(e),
+                        };
                         let mut recent = self.recent.write();
                         let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
                             self.clock.parallel_max_ts()
@@ -13878,13 +14656,15 @@ impl Versioned {
                         let mut batch_freed = self.let_go_accum(&mut recent, parallel_max_ts);
                         let mut batch_ts = last;
                         let mut committed_rowids: SmallVec<[(u64, i64); 8]> = SmallVec::new();
-                        let res = match escrow_ready {
+                        let mut prepared_fresh = Vec::new();
+                        let res = match fresh_ready {
                             Err(e) => {
                                 reads.clear();
                                 batch_freed = batch_freed.saturating_add(read_bytes);
                                 Err(e)
                             }
-                            Ok(()) => {
+                            Ok(fresh) => {
+                                prepared_fresh = fresh;
                                 let mut ctx = PublishBatchCtx {
                                     batch_ts: &mut batch_ts,
                                     recent: &mut recent,
@@ -13908,6 +14688,7 @@ impl Versioned {
                                         reads: &mut reads,
                                         read_bytes,
                                         prepared_writes: &mut prepared_writes,
+                                        whole_write_trees: &whole_write_trees,
                                         txn_write_mask,
                                     },
                                     &mut ctx,
@@ -13916,11 +14697,12 @@ impl Versioned {
                                 )
                             }
                         };
-                        // Before `ts` is visible, so no snapshot at or after it misses a delta. A
-                        // refusal here broke a slot invariant `check_escrow_commit` holds: the
-                        // commit is logged and published, so it is never rolled back, and `ts`
-                        // is not made visible with a delta missing from its slot.
+                        // Before `ts` is visible, so no snapshot at or after it misses a delta or a
+                        // freshly published tree root. A refusal here broke a slot invariant
+                        // `check_escrow_commit` holds: the commit is logged and published, so it is
+                        // never rolled back, and `ts` is not made visible with a delta missing.
                         if let Ok(ts) = &res {
+                            self.install_prepared_fresh(prepared_fresh, txn, *ts);
                             match self.commit_escrow(txn, *ts) {
                                 Ok(()) => {
                                     if !committed_rowids.is_empty() {
@@ -14502,17 +15284,19 @@ impl Versioned {
                                 if (reads.tree_mask & c.write_tree_mask) == 0 {
                                     continue;
                                 }
-                                let hit = match &c.writes {
-                                    KeptWrites::Empty => false,
-                                    KeptWrites::One((ct, ck)) => {
-                                        *ct == rt && ck.as_slice() == rk_bytes
-                                    }
-                                    KeptWrites::Many(ws) => ws
-                                        .binary_search_by(|(ct, ck)| {
-                                            ct.cmp(&rt).then_with(|| ck.as_slice().cmp(rk_bytes))
-                                        })
-                                        .is_ok(),
-                                };
+                                let hit = c.whole_write_trees.contains(&rt)
+                                    || match &c.writes {
+                                        KeptWrites::Empty => false,
+                                        KeptWrites::One((ct, ck)) => {
+                                            *ct == rt && ck.as_slice() == rk_bytes
+                                        }
+                                        KeptWrites::Many(ws) => ws
+                                            .binary_search_by(|(ct, ck)| {
+                                                ct.cmp(&rt)
+                                                    .then_with(|| ck.as_slice().cmp(rk_bytes))
+                                            })
+                                            .is_ok(),
+                                    };
                                 if hit {
                                     return Err(LimboError::SerializationFailure);
                                 }
@@ -14525,6 +15309,9 @@ impl Versioned {
                 for c in since() {
                     if (reads.tree_mask & c.write_tree_mask) == 0 {
                         continue;
+                    }
+                    if reads.intersects_whole_trees(&c.whole_write_trees) {
+                        return Err(LimboError::SerializationFailure);
                     }
                     let guard = match pinned.as_ref() {
                         Some(guard) => guard,
@@ -14549,11 +15336,15 @@ impl Versioned {
                 let mut pinned: Option<EpochGuard<'_>> = None;
                 for c in since() {
                     let out = if (reads.tree_mask & c.write_tree_mask) != 0 {
-                        let guard = match pinned.as_ref() {
-                            Some(guard) => guard,
-                            None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
-                        };
-                        reads.intersects_sorted_writes(self, c.writes.as_slice(), guard)?
+                        if reads.intersects_whole_trees(&c.whole_write_trees) {
+                            true
+                        } else {
+                            let guard = match pinned.as_ref() {
+                                Some(guard) => guard,
+                                None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
+                            };
+                            reads.intersects_sorted_writes(self, c.writes.as_slice(), guard)?
+                        }
                     } else {
                         false
                     };
@@ -14567,13 +15358,17 @@ impl Versioned {
                     }
                     let mut came_in = c.reads_unkept && !read_only;
                     if !came_in && !read_only && (c.reads.tree_mask & txn_writes.tree_mask) != 0 {
-                        let guard = match pinned.as_ref() {
-                            Some(guard) => guard,
-                            None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
-                        };
-                        came_in =
-                            c.reads
-                                .intersects_sorted_writes(self, txn_writes.writes, guard)?;
+                        if c.reads.intersects_whole_trees(txn_writes.whole_trees) {
+                            came_in = true;
+                        } else {
+                            let guard = match pinned.as_ref() {
+                                Some(guard) => guard,
+                                None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
+                            };
+                            came_in =
+                                c.reads
+                                    .intersects_sorted_writes(self, txn_writes.writes, guard)?;
+                        }
                     }
                     if came_in {
                         in_last = Some(in_last.map_or(c.in_at, |i| i.max(c.in_at)));
@@ -14826,6 +15621,9 @@ impl Versioned {
             Ok(newest > txn.start)
         };
         for (tree, key) in &reads.points {
+            if self.tree_published_after(*tree, txn.start) {
+                return Err(LimboError::SerializationFailure);
+            }
             let refused = self.with_tree_pinned(*tree, Some(txn.start), guard, |t| {
                 let mut had_head = false;
                 let shard = t.heads(key)?;
@@ -14869,6 +15667,9 @@ impl Versioned {
             }
         }
         for s in &reads.spans {
+            if self.tree_published_after(s.tree, txn.start) {
+                return Err(LimboError::SerializationFailure);
+            }
             let refused = self.with_tree_pinned(s.tree, Some(txn.start), guard, |t| {
                 let cmp = t.tree.compare();
                 let mut hit = false;
@@ -14983,6 +15784,7 @@ impl Versioned {
         vmeta: ValidateMeta,
         reads: &mut Reads,
         prepared_writes: &mut KeptWrites,
+        whole_write_trees: &[u64],
         meta: KeptCommitMeta,
         batch_freed: &mut u64,
     ) -> Result<Option<Committed>> {
@@ -15005,8 +15807,9 @@ impl Versioned {
         }
         // An escrow writer's write set holds its escrowed rows (`sorted_write_set`): blind deltas
         // commute, but a transaction that read one of those rows conflicts with them.
-        let writes_kept =
-            keeps_writes && vmeta.has_changes && !prepared_writes.as_slice().is_empty();
+        let writes_kept = keeps_writes
+            && vmeta.has_changes
+            && (!prepared_writes.as_slice().is_empty() || !whole_write_trees.is_empty());
         let keep = writes_kept || keep_reads;
         let read_bytes = if keep_reads {
             meta.read_bytes
@@ -15017,7 +15820,13 @@ impl Versioned {
         if !keep {
             return Ok(None);
         }
-        let size = size_of::<Committed>().saturating_add(prepared_writes.heap_bytes());
+        let whole_heap = whole_write_trees
+            .len()
+            .saturating_sub(1)
+            .saturating_mul(size_of::<u64>());
+        let size = size_of::<Committed>()
+            .saturating_add(prepared_writes.heap_bytes())
+            .saturating_add(whole_heap);
         let size_u64 = u64::try_from(size).map_err(|_| LimboError::IntegerOverflow)?;
         if *batch_freed >= size_u64 {
             *batch_freed = batch_freed.saturating_sub(size_u64);
@@ -15041,6 +15850,11 @@ impl Versioned {
         } else {
             KeptWrites::Empty
         };
+        let kept_whole = if writes_kept {
+            SmallVec::from_slice(whole_write_trees)
+        } else {
+            SmallVec::new()
+        };
         Ok(Some(Committed {
             ts: meta.ts,
             in_at: if !vmeta.has_changes {
@@ -15049,6 +15863,7 @@ impl Versioned {
                 meta.ts
             },
             writes,
+            whole_write_trees: kept_whole,
             write_tree_mask: meta.write_tree_mask,
             reads: kept_reads,
             reads_unkept,
@@ -15274,6 +16089,7 @@ impl Versioned {
             }
         }
         txn.inline_writes.clear();
+        txn.discard_staged_fresh_from(0);
         let escrow_released = txn.release_escrow_from(0);
         let aborted = self.clock.set_aborted(txn, left);
         let rowid_rewound = self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees);
@@ -15313,6 +16129,7 @@ impl Versioned {
             || sp.locked > txn.locked.len()
             || sp.rowid_trees_len > txn.rowid_trees.len()
             || sp.escrow_len > txn.escrow.len()
+            || sp.staged_fresh_len > txn.staged_fresh.len()
             || rowid_mark_invalid
         {
             return Err(LimboError::InternalError(
@@ -15512,6 +16329,7 @@ impl Versioned {
                     .ok_or(LimboError::IntegerOverflow)
             })?;
         txn.release_escrow_from(sp.escrow_len)?;
+        txn.discard_staged_fresh_from(sp.staged_fresh_len);
         txn.redo.bytes.truncate(sp.ops_bytes);
         txn.redo.op_count = sp.ops_count;
         txn.changed.truncate(sp.changed);
