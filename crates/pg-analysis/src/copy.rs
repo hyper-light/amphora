@@ -2025,7 +2025,7 @@ fn split_text(line: &[u8], delimiter: u8, null: &[u8]) -> RawFields {
     let mut fields = Vec::new();
     let mut rest = line;
     loop {
-        let mut field = Vec::new();
+        let mut field = Vec::with_capacity(text_field_len(rest, delimiter));
         let mut at = 0usize;
         let mut ended = false;
         let start = rest;
@@ -2084,6 +2084,21 @@ fn split_text(line: &[u8], delimiter: u8, null: &[u8]) -> RawFields {
         }
         rest = start.get(at..).unwrap_or_default();
     }
+}
+
+/// The raw length of the text-format field `rest` begins with: its bytes up to the first
+/// delimiter no backslash escapes. Its decoded bytes are never more, as each escape sequence
+/// decodes to one byte, and a delimiter is never a digit or `x` (`22023`), so an escape's octal or
+/// hex digits never end the field.
+fn text_field_len(rest: &[u8], delimiter: u8) -> usize {
+    let mut at = 0usize;
+    while let Some(&c) = rest.get(at) {
+        if c == delimiter {
+            return at;
+        }
+        at = at.saturating_add(if c == b'\\' { 2 } else { 1 });
+    }
+    rest.len()
 }
 
 /// Mode of PostgreSQL's 2-state CSV field parser (`CopyReadAttributesCSV`).
