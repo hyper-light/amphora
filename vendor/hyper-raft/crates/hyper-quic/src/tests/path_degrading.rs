@@ -1,5 +1,5 @@
-//! A client's path degrading (VENDORED.md §45): nothing it sent acknowledged for four probe
-//! timeouts, quiche's rule.
+//! A path degrading (VENDORED.md §45): nothing a side sent acknowledged for four probe
+//! timeouts, quiche's rule, told to either side of a connection, the client's or the server's.
 
 use super::*;
 
@@ -83,7 +83,7 @@ fn a_client_whose_server_stops_answering_is_told_its_path_degrading_then_progres
     pair.drive();
     assert_eq!(path_events(pair.client_conn_mut(client_ch)), (0, 1));
     assert_eq!(stream_chunks(pair.server_recv(server_ch, s)), b"hello");
-    // The server, the side that cannot go elsewhere, was told nothing.
+    // The server, with nothing of its own unacknowledged, was told nothing.
     assert_eq!(path_events(pair.server_conn_mut(server_ch)), (0, 0));
 
     // A second silence is a second degrading path.

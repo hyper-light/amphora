@@ -27,9 +27,26 @@ index 7404e62dbfba88f945045d04107c4819084c02a3..eedf62682d3dd628a9c31329a07dd4f5
              && self.spaces.get(SpaceId::Handshake).crypto.is_none()
              && self.spaces.get(SpaceId::Data).crypto.is_some()
 diff --git a/crates/hyper-quic/src/tests/path_degrading.rs b/crates/hyper-quic/src/tests/path_degrading.rs
-index 8c76414c9a5aaf3df11e50b650565fd3eb6e9184..b37567b0843ec9032b992bb4e9c103c2b7107115 100644
+index 8c76414c9a5aaf3df11e50b650565fd3eb6e9184..ed87f686c63bd38b0e76fd583ca5a09db9eba815 100644
 --- a/crates/hyper-quic/src/tests/path_degrading.rs
 +++ b/crates/hyper-quic/src/tests/path_degrading.rs
+@@ -1,5 +1,5 @@
+-//! A client's path degrading (VENDORED.md §45): nothing it sent acknowledged for four probe
+-//! timeouts, quiche's rule.
++//! A path degrading (VENDORED.md §45): nothing a side sent acknowledged for four probe
++//! timeouts, quiche's rule, told to either side of a connection, the client's or the server's.
+ 
+ use super::*;
+ 
+@@ -83,7 +83,7 @@ fn a_client_whose_server_stops_answering_is_told_its_path_degrading_then_progres
+     pair.drive();
+     assert_eq!(path_events(pair.client_conn_mut(client_ch)), (0, 1));
+     assert_eq!(stream_chunks(pair.server_recv(server_ch, s)), b"hello");
+-    // The server, the side that cannot go elsewhere, was told nothing.
++    // The server, with nothing of its own unacknowledged, was told nothing.
+     assert_eq!(path_events(pair.server_conn_mut(server_ch)), (0, 0));
+ 
+     // A second silence is a second degrading path.
 @@ -129,10 +129,11 @@ fn a_client_whose_server_answers_is_never_told_its_path_degrading() {
      );
  }

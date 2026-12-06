@@ -704,7 +704,7 @@ fn ask_each(net: &mut Net) -> (Vec<(PeerId, Kind, Class)>, Vec<Ended>) {
 }
 
 /// S14.5.4, do: a gateway, configured as one, opens every kind to a member. Expect: it may open
-/// only a query, served at P2; every other kind is refused before a byte is sent, the role
+/// only a query, served at P1; every other kind is refused before a byte is sent, the role
 /// refusal.
 #[test]
 fn s14_5_4_a_gateway_may_ask_queries_alone() {
@@ -738,7 +738,7 @@ fn s14_5_4_a_gateway_may_ask_queries_alone() {
 /// S14.5.4, do: a gateway forges a member's role in its own configuration and sends appends,
 /// votes, heartbeats and bulk. Expect: the member refuses each itself (`by_peer`), from the role
 /// its own directory gives the gateway's certificate, with the role refusal; the query alone is
-/// served, at P2.
+/// served, at P1.
 #[test]
 fn s14_5_4_a_forged_member_role_is_refused_by_the_peer() {
     let two = Two::new();
