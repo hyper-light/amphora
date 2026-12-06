@@ -1538,7 +1538,7 @@ mod tests {
                 SqlRequest::ExecRead { params, .. } | SqlRequest::ExecWrite { params, .. } => {
                     params
                 }
-                _ => unreachable!(),
+                _ => panic!("expected ExecRead or ExecWrite"),
             };
             assert_eq!(scratch, want_params);
         }

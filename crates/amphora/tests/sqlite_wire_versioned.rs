@@ -2251,7 +2251,7 @@ fn pipelined_exec_read_burst_reads_budget_once_and_refuses_oversized_tail() {
         assert_eq!(tight_answers.len(), 65, "uds={use_uds}");
         let mut tight_iter = tight_answers.into_iter();
         for i in 0..63 {
-            let id = i64::try_from(i).unwrap() + 1;
+            let id = i64::from(i) + 1;
             let ans = tight_iter.next().unwrap();
             assert_eq!(
                 table_of(ans).rows,
@@ -2323,12 +2323,13 @@ fn pipelined_exec_write_burst_reads_budget_once_and_preserves_durability() {
         let (upd, _) = pipe.prepare("UPDATE w SET v = ?2 WHERE id = ?1").unwrap();
 
         // Warm FrameReader (2 bursts), FrameWriter (2 full-burst rounds), and versioned storage
-        // shard credits so steady-state pipelining does zero buffer growth.
+        // shard credits using the exact same varint width as the measured batch so steady-state
+        // pipelining does zero buffer growth.
         for round in 1..=4i64 {
             let warmup: Vec<SqlRequest> = (1..=64)
                 .map(|id| SqlRequest::ExecWrite {
                     id: upd,
-                    params: vec![Value::Integer(id), Value::Integer(id * 10 + round)],
+                    params: vec![Value::Integer(id), Value::Integer(id * 100 + round)],
                 })
                 .collect();
             let ans = pipe.pipeline(&warmup).unwrap();
@@ -2476,7 +2477,7 @@ fn prepared_cache_charges_memory_footprint_refuses_tight_budget_and_refunds_zero
                 "{label}: Use::Sessions never returned to 0 (still {})",
                 budget.held(amphora::memory::Use::Sessions)
             );
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::yield_now();
         }
     };
     wait_sessions_zero(&budget, "after setup drop");

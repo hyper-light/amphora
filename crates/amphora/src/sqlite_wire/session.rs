@@ -299,17 +299,31 @@ enum Control {
 struct Statements {
     budget: Arc<Budget>,
     cache: HashMap<String, Cached>,
+    cache_schema_gen: u64,
     prepared: Slots,
     clock: u64,
 }
 
 impl Statements {
-    fn new(budget: Arc<Budget>) -> Self {
+    fn new(budget: Arc<Budget>, schema_gen: u64) -> Self {
         Self {
             budget,
             cache: HashMap::new(),
+            cache_schema_gen: schema_gen,
             prepared: Slots::default(),
             clock: 0,
+        }
+    }
+
+    /// Drops ad-hoc SQL cache entries compiled before a schema mutation so stale-schema bytecode
+    /// (including one-shot DDL such as `CREATE TABLE`) releases its `Use::Sessions` charge
+    /// immediately rather than pinning dead statements until LRU eviction.
+    #[inline]
+    fn drop_stale_cache(&mut self, conn: &Connection) {
+        let schema_gen = conn.schema_generation();
+        if schema_gen != self.cache_schema_gen {
+            self.cache = HashMap::new();
+            self.cache_schema_gen = schema_gen;
         }
     }
 
@@ -388,6 +402,7 @@ impl Statements {
     }
 
     fn compile(&mut self, conn: &Arc<Connection>, storage: &Storage, sql: &str) -> Result<(), Ran> {
+        self.drop_stale_cache(conn);
         if self.cache.contains_key(sql) {
             return Ok(());
         }
@@ -557,11 +572,12 @@ impl Session {
             commit: compile("COMMIT")?,
             rollback: compile("ROLLBACK")?,
         });
+        let schema_gen = conn.schema_generation();
         Ok(Self {
             conn,
             storage,
             controls,
-            statements: Statements::new(budget),
+            statements: Statements::new(budget, schema_gen),
             timeout_ms: 0,
         })
     }
@@ -655,6 +671,7 @@ impl Session {
     /// Compiles and validates `sql` into a prepared statement id, charging `Use::Sessions` for the
     /// exact `Statement::memory_footprint_bytes()`, shell, column metadata, and slot table.
     pub(crate) fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<String>), Refusal> {
+        self.statements.drop_stale_cache(&self.conn);
         crate::sql::validate_autocommit(sql).map_err(|e| Ran::Sql(e).refusal(0))?;
         let reads = crate::sql::selects(sql).map_err(|e| Ran::Sql(e).refusal(0))?;
         let pre_bytes = sql.len().saturating_add(std::mem::size_of::<Prepared>());
@@ -939,15 +956,17 @@ impl Session {
     ) -> Result<Vec<Table>, Refusal> {
         self.roll_back().await?;
         let mut conflicted: Option<String> = None;
-        loop {
+        let result = loop {
             let ran = self.transact(ops, until).await;
-            self.end_open_transaction("SQL write").await?;
+            if let Err(refusal) = self.end_open_transaction("SQL write").await {
+                break Err(refusal);
+            }
             let why = match ran {
-                Ok(tables) => return Ok(tables),
+                Ok(tables) => break Ok(tables),
                 Err(Failed::Refused(Refusal::Timeout)) if conflicted.is_some() => {
                     conflicted.take().unwrap_or_default()
                 }
-                Err(Failed::Refused(refusal)) => return Err(refusal),
+                Err(Failed::Refused(refusal)) => break Err(refusal),
                 Err(Failed::Conflict(error)) if Instant::now() < until => {
                     conflicted = Some(error.to_string());
                     yield_now().await;
@@ -955,11 +974,13 @@ impl Session {
                 }
                 Err(Failed::Conflict(error)) => error.to_string(),
             };
-            return Err(Refusal::Serialization {
+            break Err(Refusal::Serialization {
                 what: "SQL write".into(),
                 why,
             });
-        }
+        };
+        self.statements.drop_stale_cache(&self.conn);
+        result
     }
 
     /// Runs a single prepared write draining `params` directly into `Statement::bind_at` once
@@ -1040,17 +1061,19 @@ impl Session {
         until: Instant,
     ) -> Result<WriteReply, Refusal> {
         let mut conflicted: Option<String> = None;
-        loop {
+        let result = loop {
             let ran = self
                 .transact_single_bound(target, returns_rows, until)
                 .await;
-            self.end_open_transaction("SQL write").await?;
+            if let Err(refusal) = self.end_open_transaction("SQL write").await {
+                break Err(refusal);
+            }
             let why = match ran {
-                Ok(reply) => return Ok(reply),
+                Ok(reply) => break Ok(reply),
                 Err(Failed::Refused(Refusal::Timeout)) if conflicted.is_some() => {
                     conflicted.take().unwrap_or_default()
                 }
-                Err(Failed::Refused(refusal)) => return Err(refusal),
+                Err(Failed::Refused(refusal)) => break Err(refusal),
                 Err(Failed::Conflict(error)) if Instant::now() < until => {
                     conflicted = Some(error.to_string());
                     yield_now().await;
@@ -1058,11 +1081,13 @@ impl Session {
                 }
                 Err(Failed::Conflict(error)) => error.to_string(),
             };
-            return Err(Refusal::Serialization {
+            break Err(Refusal::Serialization {
                 what: "SQL write".into(),
                 why,
             });
-        }
+        };
+        self.statements.drop_stale_cache(&self.conn);
+        result
     }
 
     async fn transact_single_bound(
@@ -2634,5 +2659,67 @@ mod tests {
         let ready = writer.ready(u64::MAX);
         writer.sent(ready);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    /// W2C (`AC-MB.1.2`, `CLAUDE.md §2`): DDL that mutates the connection schema immediately drops
+    /// stale ad-hoc SQL cache entries and refunds their `Use::Sessions` charge to 0 while keeping
+    /// explicitly prepared statements alive across schema changes.
+    #[test]
+    fn ddl_invalidates_stale_ad_hoc_sql_cache_and_refunds_sessions_budget() {
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("state.db"), Arc::clone(&budget)).unwrap();
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        assert_eq!(budget.held(Use::Sessions), 0);
+
+        // Single-statement DDL via `write_sql_owned` bumps schema_generation and must not leave
+        // the compiled CREATE TABLE pinned in `Statements::cache`.
+        block_on(session.write_sql_owned(
+            vec![sql(
+                "CREATE TABLE wide (id INTEGER PRIMARY KEY, a TEXT, b INTEGER)",
+            )],
+            far(),
+        ))
+        .unwrap();
+        assert!(
+            session.statements.cache.is_empty(),
+            "DDL must drop stale ad-hoc cache entries immediately"
+        );
+        assert_eq!(
+            budget.held(Use::Sessions),
+            0,
+            "stale DDL cache charge must refund to 0 immediately"
+        );
+
+        // Ad-hoc DML/SELECT is cached normally while schema is unchanged.
+        block_on(session.write_sql_owned(vec![sql("INSERT INTO wide VALUES (1, 'v', 7)")], far()))
+            .unwrap();
+        assert_eq!(session.statements.cache.len(), 1);
+        assert!(budget.held(Use::Sessions) > 0);
+
+        // Explicitly prepared statement survives subsequent DDL while stale ad-hoc cache clears.
+        let (sel_id, cols) = session.prepare("SELECT * FROM wide WHERE id = ?1").unwrap();
+        assert_eq!(cols, ["id", "a", "b"]);
+        block_on(session.write_sql_owned(
+            vec![sql("ALTER TABLE wide ADD COLUMN extra INTEGER DEFAULT 9")],
+            far(),
+        ))
+        .unwrap();
+        assert!(session.statements.cache.is_empty());
+        let got = read_encoded(&mut session, &budget, sel_id, 1);
+        assert_eq!(got.columns, ["id", "a", "b", "extra"]);
+        assert_eq!(
+            got.rows,
+            [[
+                Value::Integer(1),
+                Value::Text("v".into()),
+                Value::Integer(7),
+                Value::Integer(9),
+            ]]
+        );
+        session.close(sel_id).unwrap();
+        assert_eq!(budget.held(Use::Sessions), 0);
     }
 }
