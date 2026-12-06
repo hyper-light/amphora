@@ -632,11 +632,16 @@ where
         Ok(read)
     }
 
+    /// A write of `buf`; one of nothing is done at once, as TLS's write of nothing waits on a
+    /// read of the peer, and one that writes nothing of more fails the exchange.
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         self.held()?;
         let written = self.peer.stream.write(buf);
         let written = self.noted(written)?;
-        if written == 0 && !buf.is_empty() {
+        if written == 0 {
             self.failed = true;
             return Err(std::io::ErrorKind::WriteZero.into());
         }
@@ -708,7 +713,8 @@ impl<S> Drop for Received<'_, S> {
 /// A message sent to a TCP fallback peer: the stream its answer is read from and more is written
 /// on, each read and write held to the deadline it was sent by. Dropped after a failed read or
 /// write, or after a read of the peer's end of the connection, it leaves its connection
-/// mid-message ([`TcpRefusal::Closed`]).
+/// mid-message ([`TcpRefusal::Closed`]). An answer carries no head of its own, so a caller that
+/// sends on the connection again reads the whole answer it expects before letting this go.
 pub struct Sent<'a, S>(Exchange<'a, S>);
 
 impl<C, F> std::io::Read for Sent<'_, Mutual<C, F>>

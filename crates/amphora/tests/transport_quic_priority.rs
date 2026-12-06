@@ -1749,26 +1749,33 @@ fn parked_until(until: Instant) {
     }
 }
 
+/// A deadline a one-message exchange on a loopback connection meets many times over however
+/// loaded the machine, for a test that then waits it out.
+const EXCHANGE_WINDOW: Duration = Duration::from_secs(5);
+
 /// S14.5.4 over the TCP fallback (REV-P14-5-R4 P2), do: node 1 sends a query of `q` by a
-/// deadline, node 2 answers it at once, and node 1 reads the answer only once the deadline has
-/// passed, then sends again. Expect: the read is refused `ErrorKind::TimedOut` though the answer
-/// is there, and the send after it `TcpRefusal::Closed`. Before it, the answer was read past the
-/// deadline and the connection stayed open.
+/// deadline, node 2 answers it at once, and node 1, told the answer is flushed, reads it only
+/// once the deadline has passed, then sends again. Expect: the read is refused
+/// `ErrorKind::TimedOut` though the answer is there, and the send after it `TcpRefusal::Closed`.
+/// Before it, the answer was read past the deadline and the connection stayed open.
 #[test]
 fn s14_5_4_a_tcp_fallback_answer_read_past_its_deadline_closes_its_connection() {
+    let (flushed, answer_flushed) = std::sync::mpsc::channel();
     let mut after = None;
     tcp_connection(
         Role::Member,
-        |peer, until| {
+        move |peer, until| {
             let mut received = peer.receive(until).unwrap();
             let mut body = Vec::new();
             received.read_to_end(&mut body).unwrap();
             received.write_all(&body).unwrap();
             received.flush().unwrap();
+            flushed.send(()).unwrap();
         },
         |peer, later| {
-            let until = Instant::now() + Duration::from_secs(1);
+            let until = Instant::now() + EXCHANGE_WINDOW;
             let mut sent = peer.send(Kind::Query, b"q", until).unwrap();
+            answer_flushed.recv().unwrap();
             parked_until(until);
             let mut answer = [0u8; 1];
             let read = sent.read(&mut answer).map_err(|e| e.kind());
@@ -1779,6 +1786,68 @@ fn s14_5_4_a_tcp_fallback_answer_read_past_its_deadline_closes_its_connection() 
     assert_eq!(
         after,
         Some((Err(std::io::ErrorKind::TimedOut), Err(TcpRefusal::Closed)))
+    );
+}
+
+/// S14.5.4 over the TCP fallback (REV-P14-5-R5 P2), do: node 1 sends a query of `q`; node 2
+/// reads it, writes nothing to its answer, then answers `q`. On another connection, node 1 sends
+/// a query, writes nothing to it once its deadline has passed, then sends again. Expect: each
+/// write of nothing is `Ok(0)`; the answer after it is written, flushed and read whole, and the
+/// send after it is not refused. Before it, a write of nothing waited on a read of the peer to its
+/// deadline, so the answer after it was refused `ErrorKind::TimedOut`; and past the deadline it
+/// failed its exchange, so the send after it was refused `TcpRefusal::Closed`.
+#[test]
+fn s14_5_4_a_tcp_fallback_write_of_nothing_waits_on_nothing_and_fails_nothing() {
+    let mut read = None;
+    let answered = tcp_connection(
+        Role::Member,
+        |peer, _| {
+            let mut received = peer.receive(Instant::now() + EXCHANGE_WINDOW).unwrap();
+            let mut body = Vec::new();
+            received.read_to_end(&mut body).unwrap();
+            let nothing = received.write(&[]).map_err(|e| e.kind());
+            let answer = received
+                .write_all(&body)
+                .and_then(|()| received.flush())
+                .map_err(|e| e.kind());
+            (nothing, answer)
+        },
+        |peer, until| {
+            let mut sent = peer.send(Kind::Query, b"q", until).unwrap();
+            let mut answer = [0u8; 1];
+            read = Some(
+                sent.read_exact(&mut answer)
+                    .map(|()| answer)
+                    .map_err(|e| e.kind()),
+            );
+        },
+    );
+
+    let (sent_again, all_sent) = std::sync::mpsc::channel();
+    let mut after = None;
+    let after_past = &mut after;
+    tcp_connection(
+        Role::Member,
+        move |peer, until| {
+            let mut received = peer.receive(until).unwrap();
+            received.read_to_end(&mut Vec::new()).unwrap();
+            drop(received);
+            all_sent.recv().unwrap();
+        },
+        move |peer, later| {
+            let until = Instant::now() + EXCHANGE_WINDOW;
+            let mut sent = peer.send(Kind::Query, b"q", until).unwrap();
+            parked_until(until);
+            let nothing = sent.write(&[]).map_err(|e| e.kind());
+            drop(sent);
+            *after_past = Some((nothing, peer.send(Kind::Query, b"r", later).map(|_| ())));
+            sent_again.send(()).unwrap();
+        },
+    );
+
+    assert_eq!(
+        (answered, read, after),
+        ((Ok(0), Ok(())), Some(Ok(*b"q")), Some((Ok(0), Ok(())))),
     );
 }
 
