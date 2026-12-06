@@ -274,6 +274,26 @@ impl OptimisticFrame {
         Some(WriteLatch {
             frame: self,
             unlock_seq: begun.wrapping_add(1),
+            dirty: std::cell::Cell::new(false),
+        })
+    }
+
+    /// Acquires [`WriteLatch`] when the caller already holds exclusive external mutual exclusion
+    /// over this frame (e.g. `Pool::Frame::page` write guard), avoiding an unnecessary CAS while
+    /// preserving Boehm MSPC 2012 odd-sequence ordering before any word store.
+    #[inline]
+    pub(crate) fn write_lock_exclusive(&self) -> Option<WriteLatch<'_>> {
+        let even = self.seq.load(Ordering::Relaxed);
+        if (even & 1) == 1 {
+            return None;
+        }
+        let begun = even.wrapping_add(1);
+        self.seq.store(begun, Ordering::Relaxed);
+        fence(Ordering::Release);
+        Some(WriteLatch {
+            frame: self,
+            unlock_seq: begun.wrapping_add(1),
+            dirty: std::cell::Cell::new(false),
         })
     }
 
@@ -305,6 +325,11 @@ impl OptimisticFrame {
 
     pub(crate) fn clear_referenced(&self) {
         self.referenced.store(false, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn take_referenced(&self) -> bool {
+        self.referenced.swap(false, Ordering::Relaxed)
     }
 
     #[must_use]
@@ -570,6 +595,7 @@ fn read_atomic_byte_range(
 pub struct WriteLatch<'f> {
     frame: &'f OptimisticFrame,
     unlock_seq: u64,
+    dirty: std::cell::Cell<bool>,
 }
 
 impl WriteLatch<'_> {
@@ -578,6 +604,13 @@ impl WriteLatch<'_> {
     #[inline]
     pub fn read_u16_locked(&self, at: usize) -> Result<u16, OutOfFrame> {
         read_atomic_u16(&self.frame.words, at).ok_or(OutOfFrame { at, len: 2 })
+    }
+
+    /// Reads a little-endian `u64` at `at` from the exclusively latched frame with 1–2 relaxed word
+    /// loads.
+    #[inline]
+    pub fn read_u64_le_locked(&self, at: usize) -> Result<u64, OutOfFrame> {
+        read_atomic_u64_le(&self.frame.words, at).ok_or(OutOfFrame { at, len: 8 })
     }
 
     /// Reads a big-endian `u64` at `at` from the exclusively latched frame with 1–2 relaxed word
@@ -617,7 +650,7 @@ impl WriteLatch<'_> {
         let end = at.checked_add(words.len()).ok_or(refused)?;
         let dest = self.frame.words.get(at..end).ok_or(refused)?;
         if !words.is_empty() {
-            self.frame.bump_mutation_epoch();
+            self.dirty.set(true);
         }
         for (slot, word) in dest.iter().zip(words) {
             slot.store(*word, Ordering::Relaxed);
@@ -641,7 +674,7 @@ impl WriteLatch<'_> {
         if len == 0 {
             return Ok(0);
         }
-        self.frame.bump_mutation_epoch();
+        self.dirty.set(true);
         let mut pos = byte_offset;
         let mut read = 0usize;
         let mut words_written = 0usize;
@@ -649,12 +682,15 @@ impl WriteLatch<'_> {
         if head_rem != 0 {
             let take = (8usize.checked_sub(head_rem).ok_or(refused)?).min(len);
             let slot = self.frame.words.get(pos >> 3).ok_or(refused)?;
-            let mut le = slot.load(Ordering::Relaxed).to_le_bytes();
-            let dst = le
-                .get_mut(head_rem..head_rem.checked_add(take).ok_or(refused)?)
-                .ok_or(refused)?;
-            dst.copy_from_slice(bytes.get(..take).ok_or(refused)?);
-            slot.store(u64::from_le_bytes(le), Ordering::Relaxed);
+            let mut val = 0u64;
+            let mut mask = 0u64;
+            for (k, &b) in bytes.get(..take).ok_or(refused)?.iter().enumerate() {
+                let shift = head_rem.checked_add(k).ok_or(refused)? << 3;
+                val |= u64::from(b) << shift;
+                mask |= 0xffu64 << shift;
+            }
+            let cur = slot.load(Ordering::Relaxed);
+            slot.store((cur & !mask) | val, Ordering::Relaxed);
             pos = pos.checked_add(take).ok_or(refused)?;
             read = take;
             words_written = words_written.checked_add(1).ok_or(refused)?;
@@ -680,19 +716,221 @@ impl WriteLatch<'_> {
         let tail = len.checked_sub(read).ok_or(refused)?;
         if tail > 0 {
             let slot = self.frame.words.get(pos >> 3).ok_or(refused)?;
-            let mut le = slot.load(Ordering::Relaxed).to_le_bytes();
-            le.get_mut(..tail)
-                .ok_or(refused)?
-                .copy_from_slice(bytes.get(read..len).ok_or(refused)?);
-            slot.store(u64::from_le_bytes(le), Ordering::Relaxed);
+            let mut val = 0u64;
+            for (k, &b) in bytes.get(read..len).ok_or(refused)?.iter().enumerate() {
+                val |= u64::from(b) << (k << 3);
+            }
+            let keep_mask = !0u64 << (tail << 3);
+            let cur = slot.load(Ordering::Relaxed);
+            slot.store((cur & keep_mask) | val, Ordering::Relaxed);
             words_written = words_written.checked_add(1).ok_or(refused)?;
         }
         Ok(words_written)
     }
 
+    /// Writes a 2-byte-aligned little-endian `u16` directly in one `AtomicU64` word RMW.
+    #[inline]
+    pub fn write_u16_aligned(&self, byte_offset: usize, val: u16) -> Result<usize, OutOfFrame> {
+        let refused = OutOfFrame {
+            at: byte_offset,
+            len: 2,
+        };
+        let end = byte_offset.checked_add(2).ok_or(refused)?;
+        if (byte_offset & 1) != 0 || end > PAGE_SIZE {
+            return Err(refused);
+        }
+        let slot = self.frame.words.get(byte_offset >> 3).ok_or(refused)?;
+        let shift = (byte_offset & 7) << 3;
+        let mask = !(0xffffu64 << shift);
+        self.dirty.set(true);
+        let cur = slot.load(Ordering::Relaxed);
+        slot.store((cur & mask) | (u64::from(val) << shift), Ordering::Relaxed);
+        Ok(1)
+    }
+
+    /// Writes the page header `(count, content)` pair at bytes `2..6` inside word 0 in one word RMW.
+    #[inline]
+    pub fn write_header_count_content(
+        &self,
+        count: u16,
+        content: u16,
+    ) -> Result<usize, OutOfFrame> {
+        let slot0 = self
+            .frame
+            .words
+            .first()
+            .ok_or(OutOfFrame { at: 2, len: 4 })?;
+        self.dirty.set(true);
+        let cur = slot0.load(Ordering::Relaxed);
+        let next = (cur & !0x0000_ffff_ffff_0000u64)
+            | (u64::from(count) << 16)
+            | (u64::from(content) << 32);
+        slot0.store(next, Ordering::Relaxed);
+        Ok(1)
+    }
+
+    /// Writes a little-endian `u64` at `byte_offset` directly using 1–2 word stores without a
+    /// byte-range bounce loop.
+    #[inline]
+    pub fn write_u64_le(&self, byte_offset: usize, val: u64) -> Result<usize, OutOfFrame> {
+        let refused = OutOfFrame {
+            at: byte_offset,
+            len: 8,
+        };
+        let end = byte_offset.checked_add(8).ok_or(refused)?;
+        if end > PAGE_SIZE {
+            return Err(refused);
+        }
+        let w = byte_offset >> 3;
+        let rem = byte_offset & 7;
+        self.dirty.set(true);
+        if rem == 0 {
+            self.frame
+                .words
+                .get(w)
+                .ok_or(refused)?
+                .store(val, Ordering::Relaxed);
+            return Ok(1);
+        }
+        let shift = rem << 3;
+        let inv = 64usize.checked_sub(shift).ok_or(refused)?;
+        let lo_slot = self.frame.words.get(w).ok_or(refused)?;
+        let hi_slot = self
+            .frame
+            .words
+            .get(w.checked_add(1).ok_or(refused)?)
+            .ok_or(refused)?;
+        let lo_keep = 1u64
+            .checked_shl(u32::try_from(shift).map_err(|_| refused)?)
+            .ok_or(refused)?
+            .wrapping_sub(1);
+        let lo_cur = lo_slot.load(Ordering::Relaxed);
+        lo_slot.store((lo_cur & lo_keep) | (val << shift), Ordering::Relaxed);
+        let hi_cur = hi_slot.load(Ordering::Relaxed);
+        hi_slot.store((hi_cur & !lo_keep) | (val >> inv), Ordering::Relaxed);
+        Ok(2)
+    }
+
+    /// Shifts `shift_slots` consecutive 2-byte slots starting at 2-byte-aligned `slot_pos` right
+    /// by one slot (`+2` bytes) in place across `self.frame.words` and writes `new_slot` at
+    /// `slot_pos`, with zero scratch-buffer copy-out/copy-in.
+    #[inline]
+    pub fn shift_u16_slots_right(
+        &self,
+        slot_pos: usize,
+        shift_slots: usize,
+        new_slot: u16,
+    ) -> Result<usize, OutOfFrame> {
+        if shift_slots == 0 {
+            return self.write_u16_aligned(slot_pos, new_slot);
+        }
+        let total_slots = shift_slots.checked_add(1).ok_or(OutOfFrame {
+            at: slot_pos,
+            len: 2,
+        })?;
+        let total_bytes = total_slots.checked_mul(2).ok_or(OutOfFrame {
+            at: slot_pos,
+            len: 2,
+        })?;
+        let refused = OutOfFrame {
+            at: slot_pos,
+            len: total_bytes,
+        };
+        let dst_end = slot_pos.checked_add(total_bytes).ok_or(refused)?;
+        if (slot_pos & 1) != 0 || dst_end > PAGE_SIZE {
+            return Err(refused);
+        }
+        let start_w = slot_pos >> 3;
+        let end_w = dst_end.checked_sub(1).ok_or(refused)? >> 3;
+        self.dirty.set(true);
+        if start_w == end_w {
+            let lo_bit = (slot_pos & 7) << 3;
+            let end_bytes = dst_end.checked_sub(start_w << 3).ok_or(refused)?;
+            let hi_bit = end_bytes << 3;
+            let lo_mask = 1u64
+                .checked_shl(u32::try_from(lo_bit).map_err(|_| refused)?)
+                .ok_or(refused)?
+                .wrapping_sub(1);
+            let hi_mask = if hi_bit == 64 {
+                !0u64
+            } else {
+                1u64.checked_shl(u32::try_from(hi_bit).map_err(|_| refused)?)
+                    .ok_or(refused)?
+                    .wrapping_sub(1)
+            };
+            let span_mask = hi_mask & !lo_mask;
+            let src_hi_bit = hi_bit.checked_sub(16).ok_or(refused)?;
+            let src_hi_mask = 1u64
+                .checked_shl(u32::try_from(src_hi_bit).map_err(|_| refused)?)
+                .ok_or(refused)?
+                .wrapping_sub(1);
+            let src_mask = src_hi_mask & !lo_mask;
+            let slot = self.frame.words.get(start_w).ok_or(refused)?;
+            let cur = slot.load(Ordering::Relaxed);
+            let shifted = ((cur & src_mask) << 16) | (u64::from(new_slot) << lo_bit);
+            slot.store((cur & !span_mask) | shifted, Ordering::Relaxed);
+            return Ok(1);
+        }
+
+        let end_bytes = dst_end.checked_sub(end_w << 3).ok_or(refused)?;
+        let hi_bit = end_bytes << 3;
+        let dst_mask = if hi_bit == 64 {
+            !0u64
+        } else {
+            1u64.checked_shl(u32::try_from(hi_bit).map_err(|_| refused)?)
+                .ok_or(refused)?
+                .wrapping_sub(1)
+        };
+        let mut prev_w = end_w.checked_sub(1).ok_or(refused)?;
+        let end_slot = self.frame.words.get(end_w).ok_or(refused)?;
+        let end_cur = end_slot.load(Ordering::Relaxed);
+        let mut prev_val = self
+            .frame
+            .words
+            .get(prev_w)
+            .ok_or(refused)?
+            .load(Ordering::Relaxed);
+        let end_shifted = ((end_cur << 16) | (prev_val >> 48)) & dst_mask;
+        end_slot.store((end_cur & !dst_mask) | end_shifted, Ordering::Relaxed);
+
+        let mut cur_w = prev_w;
+        while cur_w > start_w {
+            prev_w = cur_w.checked_sub(1).ok_or(refused)?;
+            let next_prev = self
+                .frame
+                .words
+                .get(prev_w)
+                .ok_or(refused)?
+                .load(Ordering::Relaxed);
+            self.frame
+                .words
+                .get(cur_w)
+                .ok_or(refused)?
+                .store((prev_val << 16) | (next_prev >> 48), Ordering::Relaxed);
+            prev_val = next_prev;
+            cur_w = prev_w;
+        }
+
+        let lo_bit = (slot_pos & 7) << 3;
+        let keep_mask = 1u64
+            .checked_shl(u32::try_from(lo_bit).map_err(|_| refused)?)
+            .ok_or(refused)?
+            .wrapping_sub(1);
+        let start_shifted = ((prev_val & !keep_mask) << 16) | (u64::from(new_slot) << lo_bit);
+        self.frame
+            .words
+            .get(start_w)
+            .ok_or(refused)?
+            .store((prev_val & keep_mask) | start_shifted, Ordering::Relaxed);
+        end_w
+            .checked_sub(start_w)
+            .and_then(|d| d.checked_add(1))
+            .ok_or(refused)
+    }
+
     /// Stores all `PAGE_SIZE` bytes of `bytes` as little-endian words.
     pub(crate) fn write_bytes(&self, bytes: &[u8; PAGE_SIZE]) {
-        self.frame.bump_mutation_epoch();
+        self.dirty.set(true);
         for (slot, chunk) in self.frame.words.iter().zip(bytes.as_chunks::<8>().0) {
             slot.store(u64::from_le_bytes(*chunk), Ordering::Relaxed);
         }
@@ -700,7 +938,7 @@ impl WriteLatch<'_> {
 
     /// Zeroes every word of the page.
     pub(crate) fn fill_zero(&self) {
-        self.frame.bump_mutation_epoch();
+        self.dirty.set(true);
         for slot in &self.frame.words {
             slot.store(0, Ordering::Relaxed);
         }
@@ -727,7 +965,7 @@ impl WriteLatch<'_> {
     }
 
     pub(crate) fn retag_page(&self, page: Option<PageId>) {
-        self.frame.bump_mutation_epoch();
+        self.dirty.set(true);
         self.frame
             .tag
             .store(page.map_or(EMPTY_TAG, PageId::get), Ordering::Relaxed);
@@ -736,6 +974,9 @@ impl WriteLatch<'_> {
 
 impl Drop for WriteLatch<'_> {
     fn drop(&mut self) {
+        if self.dirty.get() {
+            self.frame.mutation_epoch.fetch_add(1, Ordering::Release);
+        }
         self.frame.seq.store(self.unlock_seq, Ordering::Release);
     }
 }
@@ -845,24 +1086,72 @@ pub struct PoolStats {
     pub resident_pages: usize,
 }
 
-/// Doubling contiguous slab segments of [`OptimisticFrame`]s, sized from a machine's slab unit
-/// (`MachineProfile::slab_align_bytes`). Published via [`OnceLock`], so lookups are lock-free and
-/// frames never move while the pool lives.
+/// Doubling levels in [`FrameSegments::tail_dirs`], covering up to `2^32 - 1` uniform tail
+/// chunks lazily with zero upfront heap allocation even when `capacity == u32::MAX`.
+const TAIL_DIR_LEVELS: usize = u32::BITS as usize;
+
+/// Located position of a [`FrameId`] inside [`FrameSegments`]: either inside the doubling prefix
+/// (`id < prefix_frames`) or inside the uniform bounded-chunk tail directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentPos {
+    Prefix {
+        seg: usize,
+        offset: usize,
+    },
+    Tail {
+        dir: usize,
+        dir_off: usize,
+        offset: usize,
+    },
+}
+
+/// Hardware-derived maximum segment size in frames: the largest power-of-two frame count fitting
+/// within one OS page-table span (`os_page_size * PAGE_WORDS`: 2 MiB on 4 KiB kernels, 8 MiB on
+/// 16 KiB Apple Silicon, 32 MiB on 64 KiB arm64 Linux), never smaller than `first_segment_frames`
+/// (`no-picked-constants`, `CLAUDE.md §5`). Bounds every growth allocation and fault pause to a
+/// few milliseconds instead of multi-gigabyte doubling cliffs.
+fn max_segment_shift(first_shift: u32) -> u32 {
+    let os_page = super::memory::os_page_size().unwrap_or(PAGE_SIZE);
+    let span_bytes = os_page.saturating_mul(PAGE_WORDS);
+    let fit =
+        u32::try_from(span_bytes.checked_div(FRAME_BYTES).unwrap_or(0).max(1)).unwrap_or(u32::MAX);
+    fit.checked_ilog2().unwrap_or(0).max(first_shift)
+}
+
+/// Lazily initialized contiguous frame segment slot.
+type SegmentSlot = OnceLock<Box<[OptimisticFrame]>>;
+/// Lazily initialized directory level of uniform tail [`SegmentSlot`]s.
+type TailDirSlot = OnceLock<Box<[SegmentSlot]>>;
+
+/// Contiguous slab segments of [`OptimisticFrame`]s that double from `first_segment_frames`
+/// (derived from `MachineProfile::slab_align_bytes`) up to a hardware-bounded chunk size
+/// (`max_segment_frames`), then grow in uniform bounded chunks through a lazy two-level
+/// [`OnceLock`] directory so lookups remain lock-free O(1), frames never move, and RSS/fault
+/// pauses never jump by gigabytes.
 pub(crate) struct FrameSegments {
     first_segment_frames: u32,
     first_shift: u32,
+    max_segment_frames: u32,
+    max_shift: u32,
+    prefix_frames: u32,
     capacity: u32,
-    segments: Box<[OnceLock<Box<[OptimisticFrame]>>]>,
+    prefix_segs: Box<[SegmentSlot]>,
+    tail_dirs: [TailDirSlot; TAIL_DIR_LEVELS],
 }
 
 impl FrameSegments {
     pub(crate) fn new(slab_align_bytes: usize, capacity: u32) -> Self {
+        let empty_dirs = || std::array::from_fn(|_| OnceLock::new());
         if capacity == 0 {
             return Self {
                 first_segment_frames: 1,
                 first_shift: 0,
+                max_segment_frames: 1,
+                max_shift: 0,
+                prefix_frames: 0,
                 capacity: 0,
-                segments: Box::new([]),
+                prefix_segs: Box::new([]),
+                tail_dirs: empty_dirs(),
             };
         }
         let per_slab = slab_align_bytes
@@ -872,12 +1161,20 @@ impl FrameSegments {
         let fit = u32::try_from(per_slab).unwrap_or(u32::MAX).min(capacity);
         let first_shift = fit.checked_ilog2().unwrap_or(0);
         let first_segment_frames = 1u32.checked_shl(first_shift).unwrap_or(1);
-        let segments = segment_count(first_segment_frames, capacity);
+        let max_shift = max_segment_shift(first_shift);
+        let max_segment_frames = 1u32.checked_shl(max_shift).unwrap_or(first_segment_frames);
+        let prefix_frames = max_segment_frames.saturating_sub(first_segment_frames);
+        let prefix_cap = capacity.min(prefix_frames);
+        let prefix_count = segment_count(first_segment_frames, prefix_cap);
         Self {
             first_segment_frames,
             first_shift,
+            max_segment_frames,
+            max_shift,
+            prefix_frames,
             capacity,
-            segments: (0..segments).map(|_| OnceLock::new()).collect(),
+            prefix_segs: (0..prefix_count).map(|_| OnceLock::new()).collect(),
+            tail_dirs: empty_dirs(),
         }
     }
 
@@ -885,80 +1182,159 @@ impl FrameSegments {
         self.capacity
     }
 
-    /// Segment and offset of frame `id`: segment `s` begins at frame `first * (2^s - 1)`, so
-    /// `id + first` has its top bit at `s + log2(first)` and its offset below it.
-    fn locate(&self, id: FrameId) -> Option<(usize, usize)> {
+    /// O(1) lock-free location of frame `id`: doubling prefix while `id < prefix_frames`, else
+    /// uniform `max_segment_frames` chunks indexed via doubling `tail_dirs`.
+    #[inline]
+    fn locate(&self, id: FrameId) -> Option<SegmentPos> {
         if id.0 >= self.capacity {
             return None;
         }
-        let shifted = u64::from(id.0).checked_add(u64::from(self.first_segment_frames))?;
-        let top = shifted.checked_ilog2()?;
-        let segment = top.checked_sub(self.first_shift)?;
-        let offset = shifted.checked_sub(1u64.checked_shl(top)?)?;
-        Some((
-            usize::try_from(segment).ok()?,
-            usize::try_from(offset).ok()?,
-        ))
+        if id.0 < self.prefix_frames {
+            let shifted = u64::from(id.0).checked_add(u64::from(self.first_segment_frames))?;
+            let top = shifted.checked_ilog2()?;
+            let seg = top.checked_sub(self.first_shift)?;
+            let offset = shifted.checked_sub(1u64.checked_shl(top)?)?;
+            Some(SegmentPos::Prefix {
+                seg: usize::try_from(seg).ok()?,
+                offset: usize::try_from(offset).ok()?,
+            })
+        } else {
+            let tail = u64::from(id.0.checked_sub(self.prefix_frames)?);
+            let chunk = tail.checked_shr(self.max_shift)?;
+            let mask = u64::from(self.max_segment_frames.saturating_sub(1));
+            let offset = tail & mask;
+            let c1 = chunk.checked_add(1)?;
+            let dir = c1.checked_ilog2()?;
+            let dir_off = c1.checked_sub(1u64.checked_shl(dir)?)?;
+            Some(SegmentPos::Tail {
+                dir: usize::try_from(dir).ok()?,
+                dir_off: usize::try_from(dir_off).ok()?,
+                offset: usize::try_from(offset).ok()?,
+            })
+        }
     }
 
     /// Lock-free lookup of a frame whose segment has already been made.
     #[inline]
     pub(crate) fn get(&self, id: FrameId) -> Option<&OptimisticFrame> {
-        let (segment, offset) = self.locate(id)?;
-        self.segments.get(segment)?.get()?.get(offset)
+        match self.locate(id)? {
+            SegmentPos::Prefix { seg, offset } => self.prefix_segs.get(seg)?.get()?.get(offset),
+            SegmentPos::Tail {
+                dir,
+                dir_off,
+                offset,
+            } => self
+                .tail_dirs
+                .get(dir)?
+                .get()?
+                .get(dir_off)?
+                .get()?
+                .get(offset),
+        }
     }
 
-    /// Frames segment `segment` holds: `first << segment`, but the last holds the capacity's rest.
-    fn segment_len(&self, segment: u32) -> Option<usize> {
-        let first = u64::from(self.first_segment_frames);
-        let start = first.checked_mul(1u64.checked_shl(segment)?.checked_sub(1)?)?;
-        let full = first.checked_shl(segment)?;
-        let rest = u64::from(self.capacity).checked_sub(start)?;
-        usize::try_from(full.min(rest)).ok()
-    }
-
-    /// Frame count of the segment containing `id`.
+    /// Frame count of the segment containing `id`, clamped at `capacity`.
     pub(crate) fn segment_len_for(&self, id: FrameId) -> Option<usize> {
-        let (segment, _) = self.locate(id)?;
-        let seg_u32 = u32::try_from(segment).ok()?;
-        self.segment_len(seg_u32)
+        match self.locate(id)? {
+            SegmentPos::Prefix { seg, .. } => {
+                let seg_u32 = u32::try_from(seg).ok()?;
+                let first = u64::from(self.first_segment_frames);
+                let start = first.checked_mul(1u64.checked_shl(seg_u32)?.checked_sub(1)?)?;
+                let full = first.checked_shl(seg_u32)?;
+                let rest = u64::from(self.capacity).checked_sub(start)?;
+                usize::try_from(full.min(rest)).ok()
+            }
+            SegmentPos::Tail { dir, dir_off, .. } => {
+                let dir_u32 = u32::try_from(dir).ok()?;
+                let chunk = 1u64
+                    .checked_shl(dir_u32)?
+                    .checked_sub(1)?
+                    .checked_add(u64::try_from(dir_off).ok()?)?;
+                let start = u64::from(self.prefix_frames)
+                    .checked_add(chunk.checked_shl(self.max_shift)?)?;
+                let rest = u64::from(self.capacity).checked_sub(start)?;
+                usize::try_from(u64::from(self.max_segment_frames).min(rest)).ok()
+            }
+        }
     }
 
-    /// Ensures the segment holding `id` is allocated and pre-faulted.
-    pub(crate) fn ensure_segment(&self, id: FrameId) -> crate::Result<()> {
-        let (segment, _) = self.locate(id).ok_or_else(|| lost(id))?;
-        let slot = self.segments.get(segment).ok_or_else(|| lost(id))?;
-        if slot.get().is_none() {
-            let len = u32::try_from(segment)
-                .ok()
-                .and_then(|segment| self.segment_len(segment))
-                .ok_or_else(|| lost(id))?;
-            let mut frames = Vec::new();
-            frames
-                .try_reserve_exact(len)
-                .map_err(|_| LimboError::OutOfMemory)?;
-            // Every word stored as the segment is made: its pages faulted in now, not on a read.
-            frames.extend((0..len).map(|_| OptimisticFrame::empty()));
-            if slot.set(frames.into_boxed_slice()).is_err() {
-                return Err(lost(id));
+    /// Allocates and pre-faults the backing frame slice for the segment containing `id` without
+    /// installing it into the directory (safe to run outside any lock).
+    pub(crate) fn allocate_segment(&self, id: FrameId) -> crate::Result<Box<[OptimisticFrame]>> {
+        let len = self.segment_len_for(id).ok_or_else(|| lost(id))?;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(len)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        // Every word stored as the segment is made: its pages faulted in now, not on a read.
+        frames.extend((0..len).map(|_| OptimisticFrame::empty()));
+        Ok(frames.into_boxed_slice())
+    }
+
+    /// Publishes a pre-allocated segment into the slot for `id`.
+    pub(crate) fn install_segment(
+        &self,
+        id: FrameId,
+        frames: Box<[OptimisticFrame]>,
+    ) -> crate::Result<()> {
+        let pos = self.locate(id).ok_or_else(|| lost(id))?;
+        let slot = match pos {
+            SegmentPos::Prefix { seg, .. } => self.prefix_segs.get(seg).ok_or_else(|| lost(id))?,
+            SegmentPos::Tail { dir, dir_off, .. } => {
+                let dir_cell = self.tail_dirs.get(dir).ok_or_else(|| lost(id))?;
+                if dir_cell.get().is_none() {
+                    let dir_u32 = u32::try_from(dir).map_err(|_| lost(id))?;
+                    let dir_len = 1usize.checked_shl(dir_u32).ok_or_else(|| lost(id))?;
+                    let mut cells = Vec::new();
+                    cells
+                        .try_reserve_exact(dir_len)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                    cells.resize_with(dir_len, OnceLock::new);
+                    let _ = dir_cell.set(cells.into_boxed_slice());
+                }
+                dir_cell
+                    .get()
+                    .and_then(|d| d.get(dir_off))
+                    .ok_or_else(|| lost(id))?
             }
+        };
+        if slot.get().is_none() && slot.set(frames).is_err() {
+            return Err(lost(id));
         }
         Ok(())
     }
 
+    /// Ensures the segment holding `id` is allocated and pre-faulted.
+    pub(crate) fn ensure_segment(&self, id: FrameId) -> crate::Result<()> {
+        if self.get(id).is_some() {
+            return Ok(());
+        }
+        let frames = self.allocate_segment(id)?;
+        self.install_segment(id, frames)
+    }
+
     pub(crate) fn stats(&self) -> (usize, usize) {
-        let made = self.segments.iter().filter_map(OnceLock::get);
-        made.fold((0usize, 0usize), |(count, frames), segment| {
-            (
-                count.saturating_add(1),
-                frames.saturating_add(segment.len()),
-            )
-        })
+        let mut count = 0usize;
+        let mut frames = 0usize;
+        for seg in self.prefix_segs.iter().filter_map(OnceLock::get) {
+            count = count.saturating_add(1);
+            frames = frames.saturating_add(seg.len());
+        }
+        for dir in self.tail_dirs.iter().filter_map(OnceLock::get) {
+            for seg in dir.iter().filter_map(OnceLock::get) {
+                count = count.saturating_add(1);
+                frames = frames.saturating_add(seg.len());
+            }
+        }
+        (count, frames)
     }
 
     pub(crate) fn clear(&mut self) {
-        for cell in self.segments.iter_mut() {
+        for cell in self.prefix_segs.iter_mut() {
             drop(cell.take());
+        }
+        for dir in self.tail_dirs.iter_mut() {
+            drop(dir.take());
         }
     }
 }
@@ -1022,6 +1398,7 @@ pub(crate) struct FrameSlab {
     grow_lock: Mutex<()>,
     grown: AtomicU32,
     prepared: AtomicU32,
+    prefetching: AtomicBool,
     free_total: PaddedAtomicUsize,
     free_shards: Box<[FreeShard]>,
     free_mask: usize,
@@ -1037,6 +1414,7 @@ impl FrameSlab {
             grow_lock: Mutex::new(()),
             grown: AtomicU32::new(0),
             prepared: AtomicU32::new(0),
+            prefetching: AtomicBool::new(false),
             free_total: PaddedAtomicUsize(AtomicUsize::new(0)),
             free_shards,
             free_mask: shard_count.saturating_sub(1),
@@ -1076,6 +1454,67 @@ impl FrameSlab {
         None
     }
 
+    /// Pre-reserves each deterministic `id.0 & free_mask` shard before publishing `prepared`
+    /// so `release(id)` never allocates or fails. Caller must hold `self.grow_lock`.
+    fn reserve_free_shards_locked(&self, new_prep: u32) -> crate::Result<()> {
+        let new_prep_usize = usize::try_from(new_prep).map_err(|_| LimboError::OutOfMemory)?;
+        for (s_idx, shard) in self.free_shards.iter().enumerate() {
+            let target_cap = if new_prep_usize <= s_idx {
+                0
+            } else {
+                new_prep_usize
+                    .saturating_sub(1)
+                    .saturating_sub(s_idx)
+                    .checked_shr(self.free_shift)
+                    .unwrap_or(0)
+                    .saturating_add(1)
+            };
+            if target_cap > 0 {
+                let mut list = shard.list.lock();
+                if list.capacity() < target_cap {
+                    let extra = target_cap.saturating_sub(list.len());
+                    list.try_reserve(extra)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocates and pre-faults the next uniform tail segment strictly outside `self.grow_lock`
+    /// while peer threads consume the remaining half of the active segment lock-free.
+    #[cold]
+    #[inline(never)]
+    fn prefetch_next_segment(&self, prep: u32) {
+        struct PrefetchGuard<'a>(&'a AtomicBool);
+        impl Drop for PrefetchGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = PrefetchGuard(&self.prefetching);
+        let next_id = FrameId(prep);
+        let Ok(boxed) = self.segments.allocate_segment(next_id) else {
+            return;
+        };
+        let Ok(seg_len_u32) = u32::try_from(boxed.len()) else {
+            return;
+        };
+        let Some(new_prep) = prep.checked_add(seg_len_u32) else {
+            return;
+        };
+        let _grow = self.grow_lock.lock();
+        if self.prepared.load(Ordering::Acquire) != prep {
+            return;
+        }
+        if self.reserve_free_shards_locked(new_prep).is_err() {
+            return;
+        }
+        if self.segments.install_segment(next_id, boxed).is_ok() {
+            self.prepared.store(new_prep, Ordering::Release);
+        }
+    }
+
     /// Checks out a free or newly grown [`OptimisticFrame`] from the slab without touching any
     /// pool `Source`. Lock-free in steady-state growth once the current segment is prepared.
     pub(crate) fn acquire(&self) -> crate::Result<Option<FrameId>> {
@@ -1099,6 +1538,18 @@ impl FrameSlab {
                     )
                     .is_ok()
                 {
+                    let half = self.segments.max_segment_frames.checked_shr(1).unwrap_or(0);
+                    if half > 0
+                        && prep >= self.segments.prefix_frames
+                        && prep < self.segments.capacity()
+                        && cur == prep.saturating_sub(half)
+                        && self
+                            .prefetching
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        self.prefetch_next_segment(prep);
+                    }
                     return Ok(Some(FrameId(cur)));
                 }
                 continue;
@@ -1123,29 +1574,7 @@ impl FrameSlab {
             let new_prep = prep_now
                 .checked_add(seg_len_u32)
                 .ok_or_else(|| lost(next_id))?;
-            // Pre-reserve each deterministic `id.0 & free_mask` shard before publishing `prepared`
-            // so `release(id)` never allocates or fails.
-            let new_prep_usize = usize::try_from(new_prep).map_err(|_| LimboError::OutOfMemory)?;
-            for (s_idx, shard) in self.free_shards.iter().enumerate() {
-                let target_cap = if new_prep_usize <= s_idx {
-                    0
-                } else {
-                    new_prep_usize
-                        .saturating_sub(1)
-                        .saturating_sub(s_idx)
-                        .checked_shr(self.free_shift)
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                };
-                if target_cap > 0 {
-                    let mut list = shard.list.lock();
-                    if list.capacity() < target_cap {
-                        let extra = target_cap.saturating_sub(list.len());
-                        list.try_reserve(extra)
-                            .map_err(|_| LimboError::OutOfMemory)?;
-                    }
-                }
-            }
+            self.reserve_free_shards_locked(new_prep)?;
             self.segments.ensure_segment(next_id)?;
             self.prepared.store(new_prep, Ordering::Release);
         }
@@ -1175,6 +1604,7 @@ impl FrameSlab {
         self.free_total.0.store(0, Ordering::Release);
         self.grown.store(0, Ordering::Release);
         self.prepared.store(0, Ordering::Release);
+        self.prefetching.store(false, Ordering::Release);
     }
 }
 
@@ -1984,4 +2414,117 @@ fn lost(id: FrameId) -> LimboError {
         "seqlock pool: frame {} is not where it was made",
         id.0
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_segments_caps_chunk_growth_and_maps_prefix_and_tail_bijectively() {
+        // Huge `u32::MAX` capacity must allocate zero frames while idle and cap every tail chunk.
+        let huge = FrameSegments::new(16 << 10, u32::MAX);
+        assert_eq!(huge.stats(), (0, 0));
+        let cap_frames = huge.max_segment_frames as usize;
+        assert!(cap_frames >= 1 && cap_frames.is_power_of_two());
+        let tail_id = FrameId(
+            huge.prefix_frames
+                .saturating_add(huge.max_segment_frames * 5),
+        );
+        assert_eq!(huge.segment_len_for(tail_id), Some(cap_frames));
+
+        // Grow through the entire doubling prefix plus 4 uniform tail chunks and a partial final
+        // chunk via `FrameSlab::acquire`, proving every boundary aligns and every frame is distinct.
+        let total = huge.prefix_frames + huge.max_segment_frames * 4 + 17;
+        let slab = FrameSlab::new(16 << 10, total);
+        let mut seen = Vec::with_capacity(total as usize);
+        for expected in 0..total {
+            let id = slab.acquire().unwrap().expect("frame within capacity");
+            assert_eq!(id.index(), expected);
+            let seg_len = slab.segments.segment_len_for(id).unwrap();
+            assert!(seg_len <= cap_frames);
+            let frame = slab.get(id).expect("acquired frame must resolve");
+            let latch = frame.try_write_lock().expect("fresh frame unlatched");
+            latch.retag_page(PageId::new(u64::from(expected) + 1));
+            seen.push(id);
+        }
+        assert!(slab.acquire().unwrap().is_none());
+        let (_seg_count, made_frames) = slab.segments.stats();
+        assert_eq!(made_frames, total as usize);
+        for (idx, id) in seen.iter().enumerate() {
+            let pid = PageId::new(idx as u64 + 1).unwrap();
+            let frame = slab.get(*id).unwrap();
+            assert!(frame.begin_read(pid).is_ok());
+        }
+    }
+
+    #[test]
+    fn write_latch_word_ops_match_byte_oracle_across_all_alignments() {
+        let frame = OptimisticFrame::empty();
+        let mut oracle = [0u8; PAGE_SIZE];
+        for (i, b) in oracle.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(13) & 0xff) as u8;
+        }
+        {
+            let latch = frame.try_write_lock().expect("unlatched");
+            latch.write_byte_range(0, &oracle).unwrap();
+
+            // `write_header_count_content` at word 0 bytes 2..6.
+            latch.write_header_count_content(0x1234, 0x0fed).unwrap();
+            oracle[2..4].copy_from_slice(&0x1234u16.to_le_bytes());
+            oracle[4..6].copy_from_slice(&0x0fedu16.to_le_bytes());
+
+            // `write_u64_le` + `read_u64_le_locked` across all 8 byte alignments (0..=7).
+            for align in 0..8usize {
+                let off = 64 + align * 16 + align;
+                let val = 0x0123_4567_89ab_cdef_u64.rotate_left((align * 7) as u32);
+                latch.write_u64_le(off, val).unwrap();
+                oracle[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                assert_eq!(latch.read_u64_le_locked(off).unwrap(), val);
+            }
+
+            // `shift_u16_slots_right` across all 2-byte alignments (0, 2, 4, 6) and lengths 0..=40.
+            for base_align in [0usize, 2, 4, 6] {
+                for shift_slots in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40] {
+                    let slot_pos = 512 + base_align;
+                    let new_slot =
+                        (0xa000u16).wrapping_add((base_align * 100 + shift_slots) as u16);
+                    // Oracle shift right by 2 bytes then insert new_slot at slot_pos.
+                    let byte_len = shift_slots * 2;
+                    oracle.copy_within(slot_pos..slot_pos + byte_len, slot_pos + 2);
+                    oracle[slot_pos..slot_pos + 2].copy_from_slice(&new_slot.to_le_bytes());
+                    latch
+                        .shift_u16_slots_right(slot_pos, shift_slots, new_slot)
+                        .unwrap();
+
+                    let mut actual = [0u8; PAGE_SIZE];
+                    latch.read_full_locked(&mut actual);
+                    assert_eq!(
+                        actual, oracle,
+                        "mismatch at base_align={base_align}, shift_slots={shift_slots}"
+                    );
+                }
+            }
+
+            // `write_byte_range` bit-packed head/body/tail across all 8 alignments and lengths 0..=33.
+            let mut src = [0u8; 33];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(53).wrapping_add(7) & 0xff) as u8;
+            }
+            for align in 0..8usize {
+                for len in 0..=33usize {
+                    let off = 1024 + align * 48 + align;
+                    let slice = &src[..len];
+                    latch.write_byte_range(off, slice).unwrap();
+                    oracle[off..off + len].copy_from_slice(slice);
+                    let mut actual = [0u8; PAGE_SIZE];
+                    latch.read_full_locked(&mut actual);
+                    assert_eq!(
+                        actual, oracle,
+                        "write_byte_range mismatch at align={align}, len={len}"
+                    );
+                }
+            }
+        }
+    }
 }

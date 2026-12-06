@@ -21,21 +21,23 @@
 //! turn that one switched from ([`Redo::switch`]).
 //!
 //! A record (`MAGIC_V2`, `HEAD_V2 = 41` bytes LE, `docs/design/engine.md §16.1`):
-//! `magic` (`u32` = `0x3244_5241` `b"ARD2"`), `flags` (`u8`: `0` raw, `1` LZ4; bits `1..=7`
-//! reserved `0`), `op_count` (`u32`), `raw_len` (`u32`), `body_len` (`u32`), `ts` (`u64`),
-//! `body_hash` (`u64` XXH3 over `payload`), `header_hash` (`u64` XXH3 over bytes `0..33`), then
-//! `payload` (`body_len` bytes). Uncompressed `ops_stream` (`raw_len` bytes) starts at byte `0`
-//! with `op_count` concatenated operations: `tree` (`u64`), `kind` (`u8`: `1` put, `2` remove,
-//! `3` made, `4` dropped, `5` ordered, `6` header), `key_len` (`u32`) + `key`, and for `kind == 1`
-//! only `val_len` (`u32`) + `value`.
+//! `magic` (`u32` = `0x3244_5241` `b"ARD2"`), `flags` (`u8`: bit `0` = `FLAG_LZ4`, bit `1` =
+//! `FLAG_EPOCH_MEMBER`; bits `2..=7` reserved `0`), `op_count` (`u32`), `raw_len` (`u32`),
+//! `body_len` (`u32`), `ts` (`u64`), `body_hash` (`u64` XXH3 over `payload`), `header_hash`
+//! (`u64` XXH3 over bytes `0..33`), then `payload` (`body_len` bytes). Uncompressed `ops_stream`
+//! (`raw_len` bytes) starts at byte `0` with `op_count` concatenated operations: `tree` (`u64`),
+//! `kind` (`u8`: `1` put, `2` remove, `3` made, `4` dropped, `5` ordered, `6` header, `7`
+//! epoch_seal), `key_len` (`u32`) + `key`, and for `kind == 1` only `val_len` (`u32`) + `value`.
 
 use super::disk::{Disk, File};
+use super::page::PAGE_SIZE;
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{contention_shard_count, CachePadded};
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, Weak};
 use crate::Result;
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -53,6 +55,12 @@ const HEADER_HASHED_LEN: usize = 33;
 pub const FLAG_RAW: u8 = 0x00;
 /// `lz4_flex::block`-compressed `ops_stream` payload flag (uncompressed length in `raw_len`).
 pub const FLAG_LZ4: u8 = 0x01;
+/// Parallel epoch-member commit flag (`T-T1.3.1`): written unsorted across thread-local stripes
+/// via zero-copy `pwritev` and committed atomically on recovery iff covered by a valid durable
+/// [`Op::EpochSeal`] fence.
+pub const FLAG_EPOCH_MEMBER: u8 = 0x02;
+/// Bitmask of all defined `MAGIC_V2` header flag bits.
+const VALID_FLAGS_MASK: u8 = FLAG_LZ4 | FLAG_EPOCH_MEMBER;
 /// Minimum encoded `Op` width (`tree: u64` + `kind: u8` + `key_len: u32` = 13 bytes).
 const MIN_OP_BYTES: usize = 13;
 
@@ -342,6 +350,15 @@ pub fn build_header(
 
 /// Encodes one `MAGIC_V2` record with `FLAG_RAW` (`0x00`) payload.
 pub fn encode(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
+    encode_with_flags(ts, ops, FLAG_RAW)
+}
+
+/// Encodes one `MAGIC_V2` parallel epoch-member record (`FLAG_EPOCH_MEMBER`, `T-T1.3.1`).
+pub fn encode_epoch_member(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
+    encode_with_flags(ts, ops, FLAG_EPOCH_MEMBER)
+}
+
+fn encode_with_flags(ts: u64, ops: &[Op], flags: u8) -> Result<Vec<u8>> {
     let op_count = u32::try_from(ops.len()).map_err(|_| LimboError::TooBig)?;
     let mut raw_len = 0usize;
     for op in ops {
@@ -361,7 +378,7 @@ pub fn encode(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
         .get(HEAD_V2..)
         .ok_or_else(|| corrupt("encoded redo payload slice out of range"))?;
     let body_hash = twox_hash::XxHash3_64::oneshot(payload);
-    let header = build_header(FLAG_RAW, op_count, raw_len_u32, raw_len_u32, ts, body_hash);
+    let header = build_header(flags, op_count, raw_len_u32, raw_len_u32, ts, body_hash);
     if let Some(slot) = out.get_mut(..HEAD_V2) {
         slot.copy_from_slice(&header);
     }
@@ -488,9 +505,10 @@ fn parse_authenticated_header(hashed: &[u8]) -> Result<HeaderV2> {
         .u64()
         .ok_or_else(|| corrupt("truncated redo header body_hash"))?;
 
-    if flags & !FLAG_LZ4 != 0 {
+    if flags & !VALID_FLAGS_MASK != 0 {
         return Err(corrupt("redo header has nonzero reserved flags"));
     }
+    let is_lz4 = (flags & FLAG_LZ4) != 0;
     let max_ops = raw_len.checked_div(MIN_OP_BYTES).unwrap_or(0);
     if op_count > max_ops {
         return Err(corrupt("redo header op_count exceeds payload capacity"));
@@ -498,10 +516,10 @@ fn parse_authenticated_header(hashed: &[u8]) -> Result<HeaderV2> {
     if op_count == 0 && (raw_len != 0 || body_len != 0 || flags != FLAG_RAW) {
         return Err(corrupt("empty redo record has nonzero payload or flags"));
     }
-    if flags == FLAG_RAW && raw_len != body_len {
+    if !is_lz4 && raw_len != body_len {
         return Err(corrupt("raw redo record raw_len does not match body_len"));
     }
-    if flags == FLAG_LZ4 && body_len >= raw_len {
+    if is_lz4 && body_len >= raw_len {
         return Err(corrupt(
             "compressed redo record body_len is not smaller than raw_len",
         ));
@@ -632,7 +650,10 @@ fn decode_verified_payload(
     payload: &[u8],
     scratch: &mut Vec<u8>,
 ) -> Result<Record> {
-    let ops = match hdr.flags {
+    if hdr.flags & !VALID_FLAGS_MASK != 0 {
+        return Err(corrupt("redo header has nonzero reserved flags"));
+    }
+    let ops = match hdr.flags & FLAG_LZ4 {
         FLAG_RAW => decode_ops_stream(payload, hdr.op_count)?,
         FLAG_LZ4 => {
             validate_lz4_block_len(payload, hdr.raw_len)?;
@@ -692,6 +713,11 @@ pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
         return Err(corrupt("sealed redo record header checksum mismatch"));
     }
     let hdr = parse_authenticated_header(hashed)?;
+    if (hdr.flags & FLAG_EPOCH_MEMBER) != 0 {
+        return Err(corrupt(
+            "sealed redo record must not carry FLAG_EPOCH_MEMBER",
+        ));
+    }
     let end = HEAD_V2
         .checked_add(hdr.body_len)
         .ok_or_else(|| corrupt("sealed redo record length overflow"))?;
@@ -717,6 +743,13 @@ pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
 /// unrecognized/non-prefix magic at offset `0`, authenticated header structural corruption, or
 /// payload decode errors after both checksums pass.
 pub fn decode_spans(bytes: &[u8]) -> Result<Vec<(Record, usize)>> {
+    Ok(decode_spans_flagged(bytes)?
+        .into_iter()
+        .map(|(record, end, _)| (record, end))
+        .collect())
+}
+
+fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, bool)>> {
     let mut out = Vec::new();
     let mut lz4_scratch = Vec::new();
     let mut offset = 0usize;
@@ -789,7 +822,7 @@ pub fn decode_spans(bytes: &[u8]) -> Result<Vec<(Record, usize)>> {
             break;
         }
         let record = decode_verified_payload(&hdr, payload, &mut lz4_scratch)?;
-        out.push((record, end));
+        out.push((record, end, (hdr.flags & FLAG_EPOCH_MEMBER) != 0));
         offset = end;
     }
 
@@ -893,6 +926,15 @@ impl PreparedFrame {
         })
     }
 
+    /// Marks this frame as a parallel epoch-member commit (`FLAG_EPOCH_MEMBER`, `T-T1.3.1`).
+    #[inline]
+    pub const fn with_epoch_member(mut self) -> Self {
+        if self.op_count > 0 {
+            self.flags |= FLAG_EPOCH_MEMBER;
+        }
+        self
+    }
+
     /// Stamps `ts` and computes the O(1) 33-byte `header_hash` under `Clock::publish`.
     pub fn stamp(&self, ts: u64) -> [u8; HEAD_V2] {
         build_header(
@@ -930,6 +972,9 @@ struct StripeTurn {
     first_ts: u64,
     last_ts: u64,
     sorted: bool,
+    /// True iff every record currently buffered in `bytes` carries `FLAG_EPOCH_MEMBER`, allowing
+    /// zero-sort, zero-copy vectored `pwritev` directly out of stripe buffers (`T-T1.3.1`).
+    all_epoch_member: bool,
 }
 
 impl StripeTurn {
@@ -940,6 +985,7 @@ impl StripeTurn {
             first_ts: 0,
             last_ts: 0,
             sorted: true,
+            all_epoch_member: true,
         }
     }
 
@@ -949,6 +995,7 @@ impl StripeTurn {
         self.first_ts = 0;
         self.last_ts = 0;
         self.sorted = true;
+        self.all_epoch_member = true;
     }
 
     fn clear_keep_cap(&mut self) {
@@ -957,6 +1004,7 @@ impl StripeTurn {
         self.first_ts = 0;
         self.last_ts = 0;
         self.sorted = true;
+        self.all_epoch_member = true;
     }
 
     /// Extracts all records with `ts <= ceiling` into `spare` (reusing its allocated buffers to
@@ -1017,6 +1065,7 @@ impl StripeTurn {
             };
             spare.last_ts = kept_last;
             spare.sorted = true;
+            spare.all_epoch_member = self.all_epoch_member;
             std::mem::swap(self, spare);
             return !spare.index.is_empty();
         }
@@ -1025,15 +1074,20 @@ impl StripeTurn {
         let mut kept_first = u64::MAX;
         let mut kept_last = 0u64;
         let mut kept_sorted = true;
+        let mut kept_all_epoch_member = true;
         for &(rec_ts, off, len) in &self.index {
             let start = usize::try_from(off).unwrap_or(usize::MAX);
             let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
             let Some(slice) = self.bytes.get(start..end) else {
                 continue;
             };
+            let rec_epoch_member = slice.get(4).is_some_and(|&f| (f & FLAG_EPOCH_MEMBER) != 0);
             if rec_ts <= ceiling {
                 let dst_off = u32::try_from(spare.bytes.len()).unwrap_or(u32::MAX);
                 spare.bytes.extend_from_slice(slice);
+                if !rec_epoch_member {
+                    spare.all_epoch_member = false;
+                }
                 if spare.index.is_empty() {
                     spare.first_ts = rec_ts;
                     spare.last_ts = rec_ts;
@@ -1049,6 +1103,9 @@ impl StripeTurn {
             } else {
                 let dst_off = u32::try_from(kept_bytes.len()).unwrap_or(u32::MAX);
                 kept_bytes.extend_from_slice(slice);
+                if !rec_epoch_member {
+                    kept_all_epoch_member = false;
+                }
                 if kept_index.is_empty() {
                     kept_first = rec_ts;
                     kept_last = rec_ts;
@@ -1070,6 +1127,7 @@ impl StripeTurn {
         self.first_ts = if self.index.is_empty() { 0 } else { kept_first };
         self.last_ts = kept_last;
         self.sorted = kept_sorted;
+        self.all_epoch_member = kept_all_epoch_member;
         !spare.index.is_empty()
     }
 
@@ -1127,23 +1185,38 @@ impl StripePending {
     }
 }
 
-/// Cache-line-isolated append stripe on a [`Lane`] eliminating cross-core mutex and atomic
-/// contention during parallel off-`Clock::publish` redo appends (`no-shared-writes`).
+/// One epoch-parity bucket (`0` or `1`) of a stripe's pending `MAGIC_V2` records, isolated on its
+/// own cache line and mutex so parallel writers appending to the new epoch parity never contend
+/// with the durable flusher draining the frozen prior epoch parity (`no-shared-writes`, `T-T1.3.1`).
 #[repr(align(128))]
-struct AppendStripe {
+struct ParityBucket {
     pending: Mutex<StripePending>,
     dirty_since_ts: AtomicU64,
     unreported_logged: [AtomicU64; 2],
     has_pending: [AtomicBool; 2],
 }
 
-impl AppendStripe {
+impl ParityBucket {
     fn new() -> Self {
         Self {
             pending: Mutex::new(StripePending::new()),
             dirty_since_ts: AtomicU64::new(u64::MAX),
             unreported_logged: [AtomicU64::new(0), AtomicU64::new(0)],
             has_pending: [AtomicBool::new(false), AtomicBool::new(false)],
+        }
+    }
+}
+
+/// Cache-line-isolated double-buffered append stripe on a [`Lane`] eliminating cross-core mutex
+/// contention and tail-copy memmoves between concurrent writers and `amphora-vflush`.
+struct AppendStripe {
+    buckets: [ParityBucket; 2],
+}
+
+impl AppendStripe {
+    fn new() -> Self {
+        Self {
+            buckets: [ParityBucket::new(), ParityBucket::new()],
         }
     }
 }
@@ -1644,9 +1717,9 @@ impl Adaptive {
         self.probe_cv.notify_all();
     }
 
-    fn wait_transition(&self, wait_gen: u64, failed: &AtomicBool) {
+    fn wait_transition(&self, wait_gen: u64, failed: &OnceLock<Failure>) {
         let mut state = self.probe.lock();
-        while state.transition_gen == wait_gen && !failed.load(Ordering::Acquire) {
+        while state.transition_gen == wait_gen && failed.get().is_none() {
             self.probe_cv.wait(&mut state);
         }
     }
@@ -2111,22 +2184,17 @@ impl Adaptive {
 /// passed over, so a seal pass ends on the active turn instead of draining nothing forever.
 fn turn_to_flush(lane: &Lane, current_turn: usize, ceiling: u64) -> Option<usize> {
     let other = 1usize.saturating_sub(current_turn);
-    let flagged = |s: &AppendStripe, t: usize| {
-        s.has_pending
+    let flagged = |b: &ParityBucket, t: usize| {
+        b.has_pending
             .get(t)
             .is_some_and(|f| f.load(Ordering::Acquire))
     };
-    if !lane
-        .stripes
-        .iter()
-        .any(|s| flagged(s, other) || flagged(s, current_turn))
-    {
+    let buckets = || lane.stripes.iter().flat_map(|s| s.buckets.iter());
+    if !buckets().any(|b| flagged(b, other) || flagged(b, current_turn)) {
         return None;
     }
-    let other_due = lane
-        .stripes
-        .iter()
-        .any(|s| flagged(s, other) && s.pending.lock().holds_through(other, ceiling));
+    let other_due =
+        buckets().any(|b| flagged(b, other) && b.pending.lock().holds_through(other, ceiling));
     Some(if other_due { other } else { current_turn })
 }
 
@@ -2232,6 +2300,7 @@ struct SyncTask {
     disk: Arc<dyn Disk>,
     lane: usize,
     ts: u64,
+    strict_cap: bool,
     batch: Arc<SyncBatch>,
 }
 
@@ -2275,7 +2344,7 @@ impl SyncPool {
                         fn drop(&mut self) {
                             if let Some(task) = self.task.take() {
                                 if let Some(redo) = task.redo.upgrade() {
-                                    redo.poison();
+                                    redo.poison(&failed());
                                 }
                                 task.batch.finish_one(Err(failed()));
                             }
@@ -2296,9 +2365,13 @@ impl SyncPool {
                         };
                         let mut guard = TaskPanicGuard { task: Some(task) };
                         let res = match guard.task.as_ref().and_then(|t| {
-                            t.redo.upgrade().map(|r| (r, t.disk.clone(), t.lane, t.ts))
+                            t.redo
+                                .upgrade()
+                                .map(|r| (r, t.disk.clone(), t.lane, t.ts, t.strict_cap))
                         }) {
-                            Some((redo, disk, lane, ts)) => redo.flush_through(&*disk, lane, ts),
+                            Some((redo, disk, lane, ts, strict_cap)) => {
+                                redo.flush_through_with_seal(&*disk, lane, ts, None, strict_cap)
+                            }
                             None => Err(failed()),
                         };
                         if let Some(task) = guard.task.take() {
@@ -2345,7 +2418,7 @@ impl Drop for SyncPool {
             state.closed = true;
             while let Some(task) = state.queue.pop_front() {
                 if let Some(redo) = task.redo.upgrade() {
-                    redo.poison();
+                    redo.poison(&failed());
                 }
                 task.batch.finish_one(Err(failed()));
             }
@@ -2372,6 +2445,10 @@ pub struct Redo {
     lanes: Vec<Lane>,
     /// The turn appends go to; switched by a checkpoint, under the clock's publish lock as appends.
     turn: CachePadded<AtomicUsize>,
+    /// Active double-buffer parity (`0` or `1`) flipped exclusively under `publish_gate.write()`
+    /// when sealing an epoch for durable flush so new-epoch writers never contend on closing-epoch
+    /// stripe buffers (`no-shared-writes`, `T-T1.3.1`).
+    epoch_parity: CachePadded<AtomicUsize>,
     /// Commit timestamp durably covered by `File::Data` checkpoints (`<= redo_durable`).
     checkpoint_durable: AtomicU64,
     /// The newest commit appended to any lane: set after its record is in its lane's pending bytes,
@@ -2392,13 +2469,13 @@ pub struct Redo {
     /// a checkpoint last cut the turn ([`Redo::cut`]), with what they held as the log was
     /// recovered ([`Redo::logged`]).
     logged: [CachePadded<AtomicU64>; 2],
-    /// Stripe-local logged bytes each stripe holds back before folding them into `logged`: the
-    /// checkpoint threshold split across every stripe ([`Redo::bound_logged_lag`]), so
+    /// Bucket-local logged bytes each stripe parity bucket holds back before folding them into
+    /// `logged`: the checkpoint threshold split across every bucket ([`Redo::bound_logged_lag`]), so
     /// [`Redo::logged_fast`] trails the exact count by at most one threshold.
     fold_bytes: CachePadded<AtomicU64>,
-    /// A flush failed, of the log or a checkpoint: what it held may be lost, so nothing more is
-    /// logged or made durable (as the store's flusher, store.md decision 9).
-    failed: CachePadded<AtomicBool>,
+    /// Set once, by the first flush to fail, of the log or a checkpoint: what it held may be lost,
+    /// so nothing more is logged or made durable (as the store's flusher, store.md decision 9).
+    failed: CachePadded<OnceLock<Failure>>,
     /// Per-slot in-flight commit timestamps for parallel off-`Clock::publish` redo appends
     /// (`T-T1.3.1` prefix fence).
     in_flight: Box<[InFlightSlot]>,
@@ -2410,6 +2487,15 @@ pub struct Redo {
     in_flight_waiters: AtomicUsize,
     in_flight_wait_lock: parking_lot::Mutex<()>,
     in_flight_cv: parking_lot::Condvar,
+}
+
+/// Why the log stopped ([`Redo::poison`]).
+#[derive(Clone, Copy)]
+enum Failure {
+    /// The disk failed a write, sync or truncate: every later refusal is that I/O error, so a
+    /// caller maps it as one (PostgreSQL's `58030`).
+    Disk(crate::error::CompletionError),
+    Other,
 }
 
 fn failed() -> LimboError {
@@ -2479,6 +2565,7 @@ impl Redo {
                 })
                 .collect(),
             turn: CachePadded(AtomicUsize::new(turn)),
+            epoch_parity: CachePadded(AtomicUsize::new(0)),
             checkpoint_durable: AtomicU64::new(checkpoint_durable),
             appended: CachePadded(AtomicU64::new(redo_durable)),
             routing_lanes: CachePadded(AtomicUsize::new(lane_count)),
@@ -2489,7 +2576,7 @@ impl Redo {
             flushed: AtomicU64::new(0),
             logged: logged.map(|v| CachePadded(AtomicU64::new(v))),
             fold_bytes: CachePadded(AtomicU64::new(1)),
-            failed: CachePadded(AtomicBool::new(false)),
+            failed: CachePadded(OnceLock::new()),
             in_flight,
             in_flight_overflow: parking_lot::Mutex::new(SmallVec::new()),
             in_flight_overflow_count: CachePadded(AtomicUsize::new(0)),
@@ -2794,23 +2881,52 @@ impl Redo {
         }
     }
 
+    /// Active double-buffer epoch parity (`0` or `1`) for stripe appends.
+    #[inline]
+    pub(crate) fn current_parity(&self) -> usize {
+        self.epoch_parity.load(Ordering::Acquire) & 1
+    }
+
+    /// Flips the active double-buffer epoch parity (`0 <-> 1`) and returns the newly closed parity.
+    /// Must be invoked exclusively under `Clock::publish_gate.write()` inside
+    /// `seal_for_durable_flush` so all closing-epoch writers have exited before the flip and all
+    /// subsequent writers target the opposite parity (`T-T1.3.1`, `no-shared-writes`).
+    #[inline]
+    pub(crate) fn flip_epoch_parity(&self) -> usize {
+        self.epoch_parity.fetch_xor(1, Ordering::AcqRel) & 1
+    }
+
     /// Appends a framed `MAGIC_V2` record into the caller's thread-local stripe on `lane`
     /// (called under `Clock::publish` for custom/DDL commits).
     pub fn push_framed(&self, ready: ReadyFrame<'_>) -> Result<()> {
         let turn = self.turn.load(Ordering::Acquire);
-        self.push_framed_inner(ready, turn, true)
+        let parity = self.current_parity();
+        self.push_framed_inner(ready, turn, parity, true)
     }
 
     /// Parallel off-`Clock::publish` append for commits whose `ts` and `turn` were stamped under
     /// `Clock::publish` + `begin_in_flight` while holding `gate.read()` (`T-T1.3.1`).
     pub(crate) fn push_framed_parallel(&self, ready: ReadyFrame<'_>, turn: usize) -> Result<()> {
-        self.push_framed_inner(ready, turn, false)
+        let parity = self.current_parity();
+        self.push_framed_inner(ready, turn, parity, false)
+    }
+
+    /// Parallel append targeting an explicit double-buffer `parity` (`0` or `1`) captured under
+    /// `Clock::publish_gate` (`no-shared-writes`, `T-T1.3.1`).
+    pub(crate) fn push_framed_parallel_parity(
+        &self,
+        ready: ReadyFrame<'_>,
+        turn: usize,
+        parity: usize,
+    ) -> Result<()> {
+        self.push_framed_inner(ready, turn, parity, false)
     }
 
     fn push_framed_inner(
         &self,
         ready: ReadyFrame<'_>,
         turn: usize,
+        parity: usize,
         update_appended: bool,
     ) -> Result<()> {
         let ReadyFrame {
@@ -2851,8 +2967,9 @@ impl Redo {
             }
         };
         let stripe = target.stripes.get(stripe_idx).ok_or_else(missing)?;
+        let bucket = stripe.buckets.get(parity & 1).ok_or_else(missing)?;
         let fold_delta = {
-            let mut p = stripe.pending.lock();
+            let mut p = bucket.pending.lock();
             let turn_buf = p.turns.get_mut(turn).ok_or_else(missing)?;
             let off_u32 = u32::try_from(turn_buf.bytes.len()).map_err(|_| LimboError::TooBig)?;
             turn_buf
@@ -2868,11 +2985,16 @@ impl Redo {
             if !suffix.is_empty() {
                 turn_buf.bytes.extend_from_slice(suffix);
             }
+            let rec_epoch_member = header.get(4).is_some_and(|&f| (f & FLAG_EPOCH_MEMBER) != 0);
             if turn_buf.index.is_empty() {
                 turn_buf.first_ts = ts;
                 turn_buf.last_ts = ts;
                 turn_buf.sorted = true;
+                turn_buf.all_epoch_member = rec_epoch_member;
             } else {
+                if !rec_epoch_member {
+                    turn_buf.all_epoch_member = false;
+                }
                 if ts <= turn_buf.last_ts {
                     turn_buf.sorted = false;
                 }
@@ -2884,15 +3006,15 @@ impl Redo {
                 }
             }
             turn_buf.index.push((ts, off_u32, total_u32));
-            if let Some(flag) = stripe.has_pending.get(turn) {
+            if let Some(flag) = bucket.has_pending.get(turn) {
                 if !flag.load(Ordering::Relaxed) {
                     flag.store(true, Ordering::Release);
                 }
             }
-            if ts < stripe.dirty_since_ts.load(Ordering::Relaxed) {
-                stripe.dirty_since_ts.store(ts, Ordering::Release);
+            if ts < bucket.dirty_since_ts.load(Ordering::Relaxed) {
+                bucket.dirty_since_ts.store(ts, Ordering::Release);
             }
-            if let Some(unrep) = stripe.unreported_logged.get(turn) {
+            if let Some(unrep) = bucket.unreported_logged.get(turn) {
                 let next = unrep.load(Ordering::Relaxed).saturating_add(n);
                 if next >= self.fold_bytes.load(Ordering::Relaxed) {
                     unrep.store(0, Ordering::Release);
@@ -2937,8 +3059,10 @@ impl Redo {
             .map_or(0, |n| n.load(Ordering::Acquire));
         for lane in &self.lanes {
             for stripe in &lane.stripes {
-                if let Some(u) = stripe.unreported_logged.get(turn) {
-                    total = total.saturating_add(u.load(Ordering::Acquire));
+                for bucket in &stripe.buckets {
+                    if let Some(u) = bucket.unreported_logged.get(turn) {
+                        total = total.saturating_add(u.load(Ordering::Acquire));
+                    }
                 }
             }
         }
@@ -2951,9 +3075,11 @@ impl Redo {
         if lane.durable.load(Ordering::Acquire) >= ts {
             return true;
         }
-        lane.stripes
-            .iter()
-            .all(|s| s.dirty_since_ts.load(Ordering::Acquire) > ts)
+        lane.stripes.iter().all(|s| {
+            s.buckets
+                .iter()
+                .all(|b| b.dirty_since_ts.load(Ordering::Acquire) > ts)
+        })
     }
 
     /// Makes every commit through `ts` durable, skipping clean lanes lock-free and flushing all
@@ -2995,23 +3121,29 @@ impl Redo {
         seal: Option<(u64, u64)>,
     ) -> Result<()> {
         let Some((from_ts, seal_ts)) = seal else {
-            return self.sync_lanes_arc(disk, None, ts);
+            return self.sync_lanes_arc_inner(disk, None, ts, false);
         };
         self.usable()?;
-        self.note_published(ts);
-        self.wait_in_flight_through(ts)?;
+        self.wait_in_flight_through(seal_ts)?;
         let other_lane_dirty = self
             .lanes
             .iter()
             .enumerate()
             .skip(1)
-            .any(|(_, lane)| !self.is_clean_for(lane, ts));
-        if !other_lane_dirty {
-            return self.flush_through_with_seal(&**disk, 0, ts, Some((from_ts, seal_ts)));
+            .any(|(_, lane)| !self.is_clean_for(lane, seal_ts));
+        if other_lane_dirty {
+            // Strictly cap pre-seal multi-lane data flushes at `seal_ts - 1` so no commit with
+            // `ts >= seal_ts` is ever written on lane 0 ahead of `Op::EpochSeal` at `seal_ts`.
+            let data_ts = seal_ts.saturating_sub(1);
+            self.sync_lanes_arc_inner(disk, None, data_ts, true)?;
         }
-        let data_ts = seal_ts.saturating_sub(1);
-        self.sync_lanes_arc(disk, None, data_ts)?;
-        self.flush_through_with_seal(&**disk, 0, ts, Some((from_ts, seal_ts)))
+        self.flush_through_with_seal(&**disk, 0, seal_ts, Some((from_ts, seal_ts)), true)?;
+        // The epoch's commits count as published only once the seal sealing them is on disk.
+        self.note_published(ts.max(seal_ts));
+        if ts > seal_ts {
+            self.sync_lanes_arc_inner(disk, None, ts, false)?;
+        }
+        Ok(())
     }
 
     fn sync_lanes_arc(
@@ -3019,6 +3151,16 @@ impl Redo {
         disk: &Arc<dyn Disk>,
         own_lane: Option<usize>,
         ts: u64,
+    ) -> Result<()> {
+        self.sync_lanes_arc_inner(disk, own_lane, ts, false)
+    }
+
+    fn sync_lanes_arc_inner(
+        self: &Arc<Self>,
+        disk: &Arc<dyn Disk>,
+        own_lane: Option<usize>,
+        ts: u64,
+        strict_cap: bool,
     ) -> Result<()> {
         self.usable()?;
         if let Some(own) = own_lane {
@@ -3045,12 +3187,14 @@ impl Redo {
             (false, None, true) => Ok(()),
             (true, None, true) => {
                 if let Some(own) = own_lane {
-                    self.flush_through(&**disk, own, ts)
+                    self.flush_through_with_seal(&**disk, own, ts, None, strict_cap)
                 } else {
                     Ok(())
                 }
             }
-            (false, Some(only), true) => self.flush_through(&**disk, only, ts),
+            (false, Some(only), true) => {
+                self.flush_through_with_seal(&**disk, only, ts, None, strict_cap)
+            }
             _ => {
                 let (inline_lane, parallel_lanes): (usize, SmallVec<[usize; 16]>) = if own_is_dirty
                 {
@@ -3066,9 +3210,13 @@ impl Redo {
                 let max_workers = self.lanes.len().saturating_sub(1).max(1);
                 let pool = self.sync_pool.get_or_init(|| SyncPool::start(max_workers));
                 if pool.worker_count() == 0 {
-                    let mut first_err = self.flush_through(&**disk, inline_lane, ts).err();
+                    let mut first_err = self
+                        .flush_through_with_seal(&**disk, inline_lane, ts, None, strict_cap)
+                        .err();
                     for lane_idx in parallel_lanes {
-                        if let Err(e) = self.flush_through(&**disk, lane_idx, ts) {
+                        if let Err(e) =
+                            self.flush_through_with_seal(&**disk, lane_idx, ts, None, strict_cap)
+                        {
                             if first_err.is_none() {
                                 first_err = Some(e);
                             }
@@ -3086,9 +3234,12 @@ impl Redo {
                     disk: Arc::clone(disk),
                     lane: lane_idx,
                     ts,
+                    strict_cap,
                     batch: Arc::clone(&batch),
                 }));
-                let mut first_err = self.flush_through(&**disk, inline_lane, ts).err();
+                let mut first_err = self
+                    .flush_through_with_seal(&**disk, inline_lane, ts, None, strict_cap)
+                    .err();
                 if let Some(worker_err) = batch.wait_and_take_err() {
                     if first_err.is_none() {
                         first_err = Some(worker_err);
@@ -3170,7 +3321,7 @@ impl Redo {
                             Ok(Ok(())) => None,
                             Ok(Err(e)) => Some(e),
                             Err(_) => {
-                                self.poison();
+                                self.poison(&failed());
                                 Some(LimboError::InternalError(
                                     "versioned storage: a redo flush thread panicked".into(),
                                 ))
@@ -3194,7 +3345,7 @@ impl Redo {
     /// into strictly ascending `ts` order into the reusable scratch buffer, writes and syncs once,
     /// and updates `durable` and stripe `dirty_since_ts` (`docs/design/engine.md §16.2`, `T-T1.3.1`).
     fn flush_through(&self, disk: &dyn Disk, i: usize, ts: u64) -> Result<()> {
-        self.flush_through_with_seal(disk, i, ts, None)
+        self.flush_through_with_seal(disk, i, ts, None, false)
     }
 
     fn flush_through_with_seal(
@@ -3203,6 +3354,7 @@ impl Redo {
         i: usize,
         ts: u64,
         mut pending_seal: Option<(u64, u64)>,
+        strict_cap: bool,
     ) -> Result<()> {
         let lane = self.get(i)?;
         loop {
@@ -3229,7 +3381,8 @@ impl Redo {
                 let published = self.appended.fetch_max(ts, Ordering::AcqRel).max(ts);
                 // Lane 0 carries the `Op::EpochSeal` fences, so a plain flush there stops at its
                 // own target: a seal reserved below later commits must reach disk before them.
-                if i == 0 {
+                // A strict-cap caller stops at its own target on every lane.
+                if i == 0 || strict_cap {
                     ts
                 } else {
                     published
@@ -3240,11 +3393,11 @@ impl Redo {
                     let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
                     let end = ends.offsets.get(current_turn).copied().unwrap_or(0);
                     let n = u64::try_from(seal_bytes.len()).map_err(|_| {
-                        self.poison();
+                        self.poison(&LimboError::IntegerOverflow);
                         LimboError::IntegerOverflow
                     })?;
                     let next_end = end.checked_add(n).ok_or_else(|| {
-                        self.poison();
+                        self.poison(&LimboError::IntegerOverflow);
                         LimboError::IntegerOverflow
                     })?;
                     let file = File::Redo {
@@ -3255,7 +3408,7 @@ impl Redo {
                         .preallocate(file, next_end)
                         .and_then(|()| disk.write_sync(file, end, &seal_bytes))
                     {
-                        self.poison();
+                        self.poison(&e);
                         drop(ends);
                         return Err(e);
                     }
@@ -3272,10 +3425,12 @@ impl Redo {
                 }
                 let d = lane.durable.load(Ordering::Acquire);
                 for stripe in &lane.stripes {
-                    if stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
-                        let mut p = stripe.pending.lock();
-                        let next_dirty = p.earliest_undurable(d);
-                        stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                    for bucket in &stripe.buckets {
+                        if bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
+                            let mut p = bucket.pending.lock();
+                            let next_dirty = p.earliest_undurable(d);
+                            bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
+                        }
                     }
                 }
                 return Ok(());
@@ -3301,7 +3456,7 @@ impl Redo {
             }
             let safe_ceiling = batch_ceiling;
             let other_t = 1usize.saturating_sub(t);
-            let mut drained: SmallVec<[StripeTurn; 32]> = SmallVec::new();
+            let mut drained: SmallVec<[StripeTurn; 64]> = SmallVec::new();
             // A record at or below the ceiling left in the other turn: nothing past it is durable
             // after this pass, and no seal goes ahead of it.
             let mut other_below_ceiling = false;
@@ -3309,69 +3464,86 @@ impl Redo {
             let mut drained_last = 0u64;
             let mut total_bytes = 0usize;
             let mut folded_logged = 0u64;
+            // Probe the frozen opposite parity first, then the active parity; any bucket whose
+            // `dirty_since_ts > safe_ceiling` holds exclusively post-seal records and is skipped
+            // lock-free without ever contending with concurrent new-epoch writers.
+            let closed_parity = self.current_parity() ^ 1;
+            let parity_order = [closed_parity, closed_parity ^ 1];
 
             for stripe in &lane.stripes {
-                let has_t = stripe
-                    .has_pending
-                    .get(t)
-                    .is_some_and(|f| f.load(Ordering::Acquire));
-                let has_other = stripe
-                    .has_pending
-                    .get(other_t)
-                    .is_some_and(|f| f.load(Ordering::Acquire));
-                if !has_t {
-                    if has_other && !other_below_ceiling {
-                        other_below_ceiling =
-                            stripe.pending.lock().holds_through(other_t, safe_ceiling);
+                for parity in parity_order {
+                    let Some(bucket) = stripe.buckets.get(parity) else {
+                        continue;
+                    };
+                    // Every record a bucket holds, in either turn, is at or past its
+                    // `dirty_since_ts`: past the ceiling, it holds nothing this pass drains or
+                    // must keep ahead of a seal.
+                    if bucket.dirty_since_ts.load(Ordering::Acquire) > safe_ceiling {
+                        continue;
                     }
-                    continue;
-                }
-                let mut spare = ends.reusable_stripes.pop().unwrap_or_else(StripeTurn::new);
-                let taken_any = {
-                    let mut p = stripe.pending.lock();
-                    if let Some(unrep) = stripe.unreported_logged.get(t) {
-                        folded_logged =
-                            folded_logged.saturating_add(unrep.swap(0, Ordering::AcqRel));
+                    let has_t = bucket
+                        .has_pending
+                        .get(t)
+                        .is_some_and(|f| f.load(Ordering::Acquire));
+                    let has_other = bucket
+                        .has_pending
+                        .get(other_t)
+                        .is_some_and(|f| f.load(Ordering::Acquire));
+                    if !has_t {
+                        if has_other && !other_below_ceiling {
+                            other_below_ceiling =
+                                bucket.pending.lock().holds_through(other_t, safe_ceiling);
+                        }
+                        continue;
                     }
-                    let took = if let Some(turn_buf) = p.turns.get_mut(t) {
-                        let took = turn_buf.take_through_reusing(safe_ceiling, &mut spare);
-                        let still_has_t = !turn_buf.index.is_empty();
-                        if let Some(flag) = stripe.has_pending.get(t) {
-                            flag.store(still_has_t, Ordering::Release);
+                    let mut spare = ends.reusable_stripes.pop().unwrap_or_else(StripeTurn::new);
+                    let taken_any = {
+                        let mut p = bucket.pending.lock();
+                        if let Some(unrep) = bucket.unreported_logged.get(t) {
+                            folded_logged =
+                                folded_logged.saturating_add(unrep.swap(0, Ordering::AcqRel));
+                        }
+                        let took = if let Some(turn_buf) = p.turns.get_mut(t) {
+                            let took = turn_buf.take_through_reusing(safe_ceiling, &mut spare);
+                            let still_has_t = !turn_buf.index.is_empty();
+                            if let Some(flag) = bucket.has_pending.get(t) {
+                                flag.store(still_has_t, Ordering::Release);
+                            }
+                            took
+                        } else {
+                            false
+                        };
+                        let rem_t_first = p
+                            .turns
+                            .get(t)
+                            .filter(|tb| !tb.index.is_empty())
+                            .map_or(u64::MAX, |tb| tb.first_ts);
+                        let other_first = p
+                            .turns
+                            .get(other_t)
+                            .filter(|ot| !ot.index.is_empty())
+                            .map_or(u64::MAX, |ot| ot.first_ts);
+                        other_below_ceiling |= other_first <= safe_ceiling;
+                        // Records just drained stay un-durable until the write returns, so a drain
+                        // never raises `dirty_since_ts` past them: `durable()` and `is_clean_for`
+                        // read it, and the post-write pass below lifts it once the bytes are on
+                        // disk.
+                        if !took {
+                            bucket
+                                .dirty_since_ts
+                                .store(rem_t_first.min(other_first), Ordering::Release);
                         }
                         took
-                    } else {
-                        false
                     };
-                    let rem_t_first = p
-                        .turns
-                        .get(t)
-                        .filter(|tb| !tb.index.is_empty())
-                        .map_or(u64::MAX, |tb| tb.first_ts);
-                    let other_first = p
-                        .turns
-                        .get(other_t)
-                        .filter(|ot| !ot.index.is_empty())
-                        .map_or(u64::MAX, |ot| ot.first_ts);
-                    other_below_ceiling |= other_first <= safe_ceiling;
-                    // Records just drained stay un-durable until `write_sync` returns, so a drain
-                    // never raises `dirty_since_ts` past them: `durable()` and `is_clean_for` read
-                    // it, and the post-write pass below lifts it once the bytes are on disk.
-                    if !took {
-                        stripe
-                            .dirty_since_ts
-                            .store(rem_t_first.min(other_first), Ordering::Release);
+                    if taken_any {
+                        records = records
+                            .saturating_add(u64::try_from(spare.index.len()).unwrap_or(u64::MAX));
+                        drained_last = drained_last.max(spare.last_ts);
+                        total_bytes = total_bytes.saturating_add(spare.bytes.len());
+                        drained.push(spare);
+                    } else {
+                        ends.reusable_stripes.push(spare);
                     }
-                    took
-                };
-                if taken_any {
-                    records = records
-                        .saturating_add(u64::try_from(spare.index.len()).unwrap_or(u64::MAX));
-                    drained_last = drained_last.max(spare.last_ts);
-                    total_bytes = total_bytes.saturating_add(spare.bytes.len());
-                    drained.push(spare);
-                } else {
-                    ends.reusable_stripes.push(spare);
                 }
             }
             if folded_logged > 0 {
@@ -3394,124 +3566,198 @@ impl Redo {
                 }
             }
 
-            ends.scratch.clear();
-            if drained.len() == 1 && drained.first().is_some_and(|s| s.sorted) {
-                if let Some(mut single) = drained.pop() {
-                    std::mem::swap(&mut ends.scratch, &mut single.bytes);
-                    single.clear_keep_cap();
-                    ends.reusable_stripes.push(single);
-                }
-            } else if !drained.is_empty() {
-                ends.merge_entries.clear();
-                let rec_usize = usize::try_from(records).unwrap_or(usize::MAX);
-                if ends.merge_entries.capacity() < rec_usize
-                    && ends.merge_entries.try_reserve(rec_usize).is_err()
-                {
-                    self.poison();
+            let wrote_seal = seal_to_append.is_some();
+            let vectored_epoch_fast =
+                !drained.is_empty() && drained.iter().all(|st| st.all_epoch_member);
+            if vectored_epoch_fast {
+                let seal_buf = seal_to_append
+                    .map(|(from_ts, seal_ts)| encode_epoch_seal_record(from_ts, seal_ts));
+                let seal_len = seal_buf.as_ref().map_or(0, |b| b.len());
+                let Some(write_len) = total_bytes.checked_add(seal_len) else {
+                    self.poison(&LimboError::IntegerOverflow);
                     drop(ends);
                     drop(ticket);
-                    return Err(LimboError::OutOfMemory);
-                }
-                for (s_idx, st) in drained.iter().enumerate() {
-                    let s_u16 = match u16::try_from(s_idx) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            self.poison();
-                            drop(ends);
-                            drop(ticket);
-                            return Err(LimboError::IntegerOverflow);
-                        }
+                    return Err(LimboError::IntegerOverflow);
+                };
+                if write_len > 0 {
+                    let end = ends.offsets.get(t).copied().unwrap_or(0);
+                    let Ok(n) = u64::try_from(write_len) else {
+                        self.poison(&LimboError::IntegerOverflow);
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::IntegerOverflow);
                     };
-                    for &(rec_ts, off, len) in &st.index {
-                        ends.merge_entries.push((rec_ts, s_u16, off, len));
+                    let Some(next_end) = end.checked_add(n) else {
+                        self.poison(&LimboError::IntegerOverflow);
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::IntegerOverflow);
+                    };
+                    let mut slices: SmallVec<[&[u8]; 64]> = SmallVec::new();
+                    for st in &drained {
+                        if !st.bytes.is_empty() {
+                            slices.push(st.bytes.as_slice());
+                        }
                     }
-                }
-                ends.merge_entries.sort_unstable_by_key(|e| e.0);
-                if ends.scratch.capacity() < total_bytes
-                    && ends.scratch.try_reserve(total_bytes).is_err()
-                {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(LimboError::OutOfMemory);
-                }
-                let LaneEnds {
-                    scratch,
-                    merge_entries,
-                    reusable_stripes,
-                    ..
-                } = &mut *ends;
-                for &(_, s_u16, off, len) in merge_entries.iter() {
-                    let s_idx = usize::from(s_u16);
-                    let start = usize::try_from(off).unwrap_or(usize::MAX);
-                    let end_off = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
-                    if let Some(slice) = drained
-                        .get(s_idx)
-                        .and_then(|st| st.bytes.get(start..end_off))
+                    if let Some(ref sb) = seal_buf {
+                        slices.push(sb.as_slice());
+                    }
+                    let file = File::Redo { lane: i, turn: t };
+                    if let Err(e) = disk
+                        .preallocate(file, next_end)
+                        .and_then(|()| disk.write_vectored_sync(file, end, &slices))
                     {
-                        scratch.extend_from_slice(slice);
+                        self.poison(&e);
+                        drop(ends);
+                        drop(ticket);
+                        return Err(e);
+                    }
+                    if let Some(e) = ends.offsets.get_mut(t) {
+                        *e = next_end;
+                    }
+                    if let Some((_, seal_ts)) = seal_to_append {
+                        ends.sealed_through = ends.sealed_through.max(seal_ts);
+                    }
+                    if seal_len > 0 {
+                        if let Some(logged) = self.logged.get(t) {
+                            logged
+                                .fetch_add(u64::try_from(seal_len).unwrap_or(0), Ordering::AcqRel);
+                        }
                     }
                 }
                 for mut st in drained {
-                    st.clear_keep_cap();
-                    reusable_stripes.push(st);
+                    let used = st.bytes.len();
+                    if st.bytes.capacity() > used.saturating_mul(4)
+                        && st.bytes.capacity() > PAGE_SIZE
+                    {
+                        st.clear_reset();
+                    } else {
+                        st.clear_keep_cap();
+                    }
+                    if ends.reusable_stripes.len() < lane.stripes.len() {
+                        ends.reusable_stripes.push(st);
+                    }
                 }
-            }
-
-            let wrote_seal = seal_to_append.is_some();
-            if let Some((from_ts, seal_ts)) = seal_to_append {
-                let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
-                if ends.scratch.try_reserve(seal_bytes.len()).is_err() {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(LimboError::OutOfMemory);
-                }
-                ends.scratch.extend_from_slice(&seal_bytes);
-                if let Some(logged) = self.logged.get(t) {
-                    logged.fetch_add(
-                        u64::try_from(seal_bytes.len()).unwrap_or(0),
-                        Ordering::AcqRel,
-                    );
-                }
-            }
-
-            let write_len = ends.scratch.len();
-            if write_len > 0 {
-                let end = ends.offsets.get(t).copied().unwrap_or(0);
-                let Ok(n) = u64::try_from(write_len) else {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(LimboError::IntegerOverflow);
-                };
-                let Some(next_end) = end.checked_add(n) else {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(LimboError::IntegerOverflow);
-                };
-                let file = File::Redo { lane: i, turn: t };
-                if let Err(e) = disk
-                    .preallocate(file, next_end)
-                    .and_then(|()| disk.write_sync(file, end, &ends.scratch))
-                {
-                    self.poison();
-                    drop(ends);
-                    drop(ticket);
-                    return Err(e);
-                }
-                if let Some(e) = ends.offsets.get_mut(t) {
-                    *e = next_end;
-                }
-                if let Some((_, seal_ts)) = seal_to_append {
-                    ends.sealed_through = ends.sealed_through.max(seal_ts);
-                }
-            }
-            if ends.scratch.capacity() > write_len.saturating_mul(4) {
-                ends.scratch = Vec::new();
             } else {
                 ends.scratch.clear();
+                if drained.len() == 1 && drained.first().is_some_and(|s| s.sorted) {
+                    if let Some(mut single) = drained.pop() {
+                        std::mem::swap(&mut ends.scratch, &mut single.bytes);
+                        single.clear_keep_cap();
+                        ends.reusable_stripes.push(single);
+                    }
+                } else if !drained.is_empty() {
+                    ends.merge_entries.clear();
+                    let rec_usize = usize::try_from(records).unwrap_or(usize::MAX);
+                    if ends.merge_entries.capacity() < rec_usize
+                        && ends.merge_entries.try_reserve(rec_usize).is_err()
+                    {
+                        self.poison(&LimboError::OutOfMemory);
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::OutOfMemory);
+                    }
+                    for (s_idx, st) in drained.iter().enumerate() {
+                        let s_u16 = match u16::try_from(s_idx) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                self.poison(&LimboError::IntegerOverflow);
+                                drop(ends);
+                                drop(ticket);
+                                return Err(LimboError::IntegerOverflow);
+                            }
+                        };
+                        for &(rec_ts, off, len) in &st.index {
+                            ends.merge_entries.push((rec_ts, s_u16, off, len));
+                        }
+                    }
+                    ends.merge_entries.sort_unstable_by_key(|e| e.0);
+                    if ends.scratch.capacity() < total_bytes
+                        && ends.scratch.try_reserve(total_bytes).is_err()
+                    {
+                        self.poison(&LimboError::OutOfMemory);
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::OutOfMemory);
+                    }
+                    let LaneEnds {
+                        scratch,
+                        merge_entries,
+                        reusable_stripes,
+                        ..
+                    } = &mut *ends;
+                    for &(_, s_u16, off, len) in merge_entries.iter() {
+                        let s_idx = usize::from(s_u16);
+                        let start = usize::try_from(off).unwrap_or(usize::MAX);
+                        let end_off =
+                            start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+                        if let Some(slice) = drained
+                            .get(s_idx)
+                            .and_then(|st| st.bytes.get(start..end_off))
+                        {
+                            scratch.extend_from_slice(slice);
+                        }
+                    }
+                    for mut st in drained {
+                        st.clear_keep_cap();
+                        reusable_stripes.push(st);
+                    }
+                }
+
+                if let Some((from_ts, seal_ts)) = seal_to_append {
+                    let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts);
+                    if ends.scratch.try_reserve(seal_bytes.len()).is_err() {
+                        self.poison(&LimboError::OutOfMemory);
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::OutOfMemory);
+                    }
+                    ends.scratch.extend_from_slice(&seal_bytes);
+                    if let Some(logged) = self.logged.get(t) {
+                        logged.fetch_add(
+                            u64::try_from(seal_bytes.len()).unwrap_or(0),
+                            Ordering::AcqRel,
+                        );
+                    }
+                }
+
+                let write_len = ends.scratch.len();
+                if write_len > 0 {
+                    let end = ends.offsets.get(t).copied().unwrap_or(0);
+                    let Ok(n) = u64::try_from(write_len) else {
+                        self.poison(&LimboError::IntegerOverflow);
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::IntegerOverflow);
+                    };
+                    let Some(next_end) = end.checked_add(n) else {
+                        self.poison(&LimboError::IntegerOverflow);
+                        drop(ends);
+                        drop(ticket);
+                        return Err(LimboError::IntegerOverflow);
+                    };
+                    let file = File::Redo { lane: i, turn: t };
+                    if let Err(e) = disk
+                        .preallocate(file, next_end)
+                        .and_then(|()| disk.write_sync(file, end, &ends.scratch))
+                    {
+                        self.poison(&e);
+                        drop(ends);
+                        drop(ticket);
+                        return Err(e);
+                    }
+                    if let Some(e) = ends.offsets.get_mut(t) {
+                        *e = next_end;
+                    }
+                    if let Some((_, seal_ts)) = seal_to_append {
+                        ends.sealed_through = ends.sealed_through.max(seal_ts);
+                    }
+                }
+                if ends.scratch.capacity() > write_len.saturating_mul(4) {
+                    ends.scratch = Vec::new();
+                } else {
+                    ends.scratch.clear();
+                }
             }
             if records > 0 || wrote_seal {
                 self.flushes.fetch_add(1, Ordering::Relaxed);
@@ -3528,10 +3774,12 @@ impl Redo {
             }
             let d = lane.durable.load(Ordering::Acquire).max(through_t);
             for stripe in &lane.stripes {
-                if stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
-                    let mut p = stripe.pending.lock();
-                    let next_dirty = p.earliest_undurable(d);
-                    stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                for bucket in &stripe.buckets {
+                    if bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
+                        let mut p = bucket.pending.lock();
+                        let next_dirty = p.earliest_undurable(d);
+                        bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
+                    }
                 }
             }
             lane.durable.fetch_max(d, Ordering::AcqRel);
@@ -3553,18 +3801,20 @@ impl Redo {
         self.held(0).saturating_add(self.held(1))
     }
 
-    /// Splits `checkpoint_threshold` redo bytes across every append stripe as the bytes each holds
-    /// back before folding them into [`Redo::logged_fast`], which then trails the exact
+    /// Splits `checkpoint_threshold` redo bytes across every append stripe's parity buckets as the
+    /// bytes each holds back before folding them into [`Redo::logged_fast`], which then trails the exact
     /// [`Redo::logged`] by less than one threshold: a due checkpoint is seen by twice it at most.
     pub(crate) fn bound_logged_lag(&self, checkpoint_threshold: u64) {
-        let stripes = self
+        // Each parity bucket of a stripe holds back its own bytes.
+        let buckets = self
             .lanes
             .iter()
-            .map(|lane| lane.stripes.len())
+            .flat_map(|lane| lane.stripes.iter())
+            .map(|stripe| stripe.buckets.len())
             .sum::<usize>()
             .max(1);
-        let per_stripe = checkpoint_threshold / u64::try_from(stripes).unwrap_or(u64::MAX);
-        self.fold_bytes.store(per_stripe.max(1), Ordering::Relaxed);
+        let per_bucket = checkpoint_threshold / u64::try_from(buckets).unwrap_or(u64::MAX);
+        self.fold_bytes.store(per_bucket.max(1), Ordering::Relaxed);
     }
 
     /// Fast O(1) folded byte count for commit-path `checkpoint_when_due` checks (less than one
@@ -3593,9 +3843,11 @@ impl Redo {
             .min(min_inflight.saturating_sub(1));
         for lane in &self.lanes {
             for stripe in &lane.stripes {
-                let ds = stripe.dirty_since_ts.load(Ordering::Acquire);
-                if ds <= prefix {
-                    prefix = ds.saturating_sub(1);
+                for bucket in &stripe.buckets {
+                    let ds = bucket.dirty_since_ts.load(Ordering::Acquire);
+                    if ds <= prefix {
+                        prefix = ds.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -3604,16 +3856,20 @@ impl Redo {
 
     /// Refused once a flush has failed.
     pub fn usable(&self) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) {
-            Err(failed())
-        } else {
-            Ok(())
+        match self.failed.get() {
+            None => Ok(()),
+            Some(Failure::Disk(io)) => Err(LimboError::CompletionError(*io)),
+            Some(Failure::Other) => Err(failed()),
         }
     }
 
-    /// Stops logging and flushing until reopened: a flush something durable depends on failed.
-    pub fn poison(&self) {
-        self.failed.store(true, Ordering::Release);
+    /// Stops logging and flushing until reopened: a flush something durable depends on failed
+    /// with `cause`. The first cause is the one every later refusal reports.
+    pub fn poison(&self, cause: &LimboError) {
+        let _ = self.failed.set(match cause {
+            LimboError::CompletionError(io) => Failure::Disk(*io),
+            _ => Failure::Other,
+        });
         if let Some(adaptive) = self.adaptive.get() {
             adaptive.notify_poisoned();
         }
@@ -3633,17 +3889,19 @@ impl Redo {
         for (i, lane) in self.lanes.iter().enumerate() {
             let mut ends = lane.ends.lock();
             for stripe in &lane.stripes {
-                if let Some(unrep) = stripe.unreported_logged.get(turn) {
-                    unrep.store(0, Ordering::Release);
-                }
-                if stripe
-                    .has_pending
-                    .get(turn)
-                    .is_some_and(|f| f.swap(false, Ordering::AcqRel))
-                {
-                    let mut p = stripe.pending.lock();
-                    if let Some(tb) = p.turns.get_mut(turn) {
-                        tb.clear_reset();
+                for bucket in &stripe.buckets {
+                    if let Some(unrep) = bucket.unreported_logged.get(turn) {
+                        unrep.store(0, Ordering::Release);
+                    }
+                    if bucket
+                        .has_pending
+                        .get(turn)
+                        .is_some_and(|f| f.swap(false, Ordering::AcqRel))
+                    {
+                        let mut p = bucket.pending.lock();
+                        if let Some(tb) = p.turns.get_mut(turn) {
+                            tb.clear_reset();
+                        }
                     }
                 }
             }
@@ -3654,14 +3912,14 @@ impl Redo {
                 match disk.len(file) {
                     Ok(n) => n > 0,
                     Err(e) => {
-                        self.poison();
+                        self.poison(&e);
                         return Err(e);
                     }
                 }
             };
             if had_bytes {
                 if let Err(e) = disk.truncate(file, 0).and_then(|()| disk.sync(file)) {
-                    self.poison();
+                    self.poison(&e);
                     return Err(e);
                 }
             }
@@ -3671,14 +3929,16 @@ impl Redo {
             ends.scratch = Vec::new();
             let d = lane.durable.load(Ordering::Acquire).max(covered);
             for stripe in &lane.stripes {
-                let has_other = stripe
-                    .has_pending
-                    .get(other)
-                    .is_some_and(|f| f.load(Ordering::Acquire));
-                if has_other || stripe.dirty_since_ts.load(Ordering::Acquire) <= d {
-                    let mut p = stripe.pending.lock();
-                    let next_dirty = p.earliest_undurable(d);
-                    stripe.dirty_since_ts.store(next_dirty, Ordering::Release);
+                for bucket in &stripe.buckets {
+                    let has_other = bucket
+                        .has_pending
+                        .get(other)
+                        .is_some_and(|f| f.load(Ordering::Acquire));
+                    if has_other || bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
+                        let mut p = bucket.pending.lock();
+                        let next_dirty = p.earliest_undurable(d);
+                        bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
+                    }
                 }
             }
             lane.durable.fetch_max(d, Ordering::AcqRel);
@@ -3691,11 +3951,12 @@ impl Redo {
     }
 }
 
-/// A redo file's records as recovery read them, each with the offset its bytes end at.
+/// A redo file's records as recovery read them, each with the offset its bytes end at and whether
+/// the record carried [`FLAG_EPOCH_MEMBER`].
 pub struct Found {
     pub lane: usize,
     pub turn: usize,
-    records: Vec<(Record, u64)>,
+    records: Vec<(Record, u64, bool)>,
 }
 
 impl Found {
@@ -3718,10 +3979,11 @@ pub fn read(disk: &dyn Disk) -> Result<Vec<Found>> {
         let n = disk.read_at(file, 0, &mut bytes)?;
         bytes.truncate(n);
         let mut records = Vec::new();
-        for (record, end) in decode_spans(&bytes)? {
+        for (record, end, is_epoch_member) in decode_spans_flagged(&bytes)? {
             records.push((
                 record,
                 u64::try_from(end).map_err(|_| LimboError::IntegerOverflow)?,
+                is_epoch_member,
             ));
         }
         Ok(Found {
@@ -3783,32 +4045,127 @@ fn extract_epoch_seal(record: &Record) -> Result<Option<u64>> {
     Ok(found_seal)
 }
 
+/// Recovery classification of a decoded redo record in [`merge`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeRecordKind {
+    /// Legacy serial record (`!FLAG_EPOCH_MEMBER`): strict monotonic `ts > prev` per file and
+    /// eligible for gap-free `newest + 1` advancement.
+    Serial,
+    /// Unsorted stripe-level parallel epoch commit (`FLAG_EPOCH_MEMBER`): never bridges
+    /// `newest + 1`; committed atomically iff covered by a valid durable [`Op::EpochSeal`].
+    EpochMember,
+    /// Prefix-completeness [`Op::EpochSeal`] fence.
+    Seal,
+}
+
 /// The commit-order merge: the lanes' records after checkpoint `t`, by timestamp, advancing across
 /// both legacy gap-free commits (`ts == prev + 1`) and sealed parallel epochs (`Op::EpochSeal`),
-/// and stopping cleanly at the first unsealed gap or torn tail epoch (`T-T1.3.1`). A file whose
-/// records aren't in strictly increasing timestamp order, two records of one timestamp in the
-/// recovered prefix, or a malformed epoch seal are damage no append makes.
+/// and stopping cleanly at the first unsealed gap or torn tail epoch (`T-T1.3.1`).
+///
+/// Legacy `!FLAG_EPOCH_MEMBER` records must remain strictly ascending per file (`ts > floor`).
+/// `FLAG_EPOCH_MEMBER` records may drop `ts` across thread-local stripe boundaries inside an
+/// epoch as long as every member satisfies `ts > floor`, has no duplicate `ts`, and—when closed by
+/// an [`Op::EpochSeal`] in the same file—lies strictly inside `(from_ts, seal_ts)`. Unsealed
+/// `FLAG_EPOCH_MEMBER` tails are discarded atomically and truncated at `ends`.
 pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
-    let mut after: Vec<(u64, bool)> = Vec::new();
+    let mut after: Vec<(u64, MergeRecordKind)> = Vec::new();
     let mut seals: Vec<(u64, u64)> = Vec::new();
     for f in &found {
-        let mut last = 0u64;
-        for (record, _) in &f.records {
-            if record.ts <= last {
-                return Err(LimboError::Corrupt(format!(
-                    "versioned storage: redo lane {} turn {} holds commit {} after {last}",
-                    f.lane, f.turn, record.ts
-                )));
-            }
-            last = record.ts;
+        let mut floor = 0u64;
+        let mut pending_epoch: Vec<u64> = Vec::new();
+        let mut pending_epoch_max = 0u64;
+        let mut file_seen: FxHashSet<u64> = FxHashSet::default();
+        for (record, _, is_epoch_member) in &f.records {
             let seal_from = extract_epoch_seal(record)?;
-            if record.ts > t {
-                if let Some(from_ts) = seal_from {
-                    seals.push((from_ts, record.ts));
-                    after.push((record.ts, true));
-                } else {
-                    after.push((record.ts, false));
+            match (*is_epoch_member, seal_from) {
+                (true, Some(_)) => {
+                    return Err(corrupt("epoch seal must not carry FLAG_EPOCH_MEMBER"));
                 }
+                (true, None) => {
+                    if record.ts <= floor {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds epoch commit {} at or \
+                             before floor {floor}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if !file_seen.insert(record.ts) {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds duplicate commit {}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    pending_epoch_max = pending_epoch_max.max(record.ts);
+                    pending_epoch.push(record.ts);
+                }
+                (false, Some(from_ts)) => {
+                    if record.ts <= floor {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds epoch seal {} after \
+                             {floor}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if !file_seen.insert(record.ts) {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds duplicate commit {}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    for &member_ts in &pending_epoch {
+                        if member_ts <= from_ts || member_ts >= record.ts {
+                            return Err(LimboError::Corrupt(format!(
+                                "versioned storage: redo lane {} turn {} holds epoch commit \
+                                 {member_ts} outside EpochSeal({from_ts}, {})",
+                                f.lane, f.turn, record.ts
+                            )));
+                        }
+                    }
+                    for member_ts in pending_epoch.drain(..) {
+                        if member_ts > t {
+                            after.push((member_ts, MergeRecordKind::EpochMember));
+                        }
+                    }
+                    pending_epoch_max = 0;
+                    if record.ts > t {
+                        seals.push((from_ts, record.ts));
+                        after.push((record.ts, MergeRecordKind::Seal));
+                    }
+                    floor = record.ts;
+                }
+                (false, None) => {
+                    if record.ts <= floor {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds commit {} after {floor}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if record.ts <= pending_epoch_max {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds serial commit {} out \
+                             of order with preceding epoch commits",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if !file_seen.insert(record.ts) {
+                        return Err(LimboError::Corrupt(format!(
+                            "versioned storage: redo lane {} turn {} holds duplicate commit {}",
+                            f.lane, f.turn, record.ts
+                        )));
+                    }
+                    if record.ts > t {
+                        after.push((record.ts, MergeRecordKind::Serial));
+                    }
+                    floor = record.ts;
+                }
+            }
+        }
+        // Any remaining `FLAG_EPOCH_MEMBER` records in `pending_epoch` have no in-file seal: they
+        // are recovered iff covered by an `Op::EpochSeal` on another lane/turn, and otherwise
+        // discarded atomically (never eligible for legacy `newest + 1` bridging).
+        for member_ts in pending_epoch.drain(..) {
+            if member_ts > t {
+                after.push((member_ts, MergeRecordKind::EpochMember));
             }
         }
     }
@@ -3847,14 +4204,14 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
             }
             idx = idx.saturating_add(1);
         }
-        // 2. Legacy gap-free contiguous step (`ts == newest + 1`).
-        if let Some(&(ts, is_seal)) = after.get(idx) {
+        // 2. Legacy gap-free contiguous step (`ts == newest + 1`): strictly Serial only.
+        if let Some(&(ts, kind)) = after.get(idx) {
             if ts == newest {
                 return Err(LimboError::Corrupt(format!(
                     "versioned storage: two redo records of commit {ts}"
                 )));
             }
-            if !is_seal && Some(ts) == newest.checked_add(1) {
+            if kind == MergeRecordKind::Serial && Some(ts) == newest.checked_add(1) {
                 newest = ts;
                 idx = idx.saturating_add(1);
                 progressed = true;
@@ -3869,9 +4226,17 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
     let mut records = Vec::new();
     for f in found {
         let mut keep = 0u64;
-        for (record, end) in f.records {
+        let mut saw_unsealed_tail = false;
+        for (record, end, _) in f.records {
             if record.ts > newest {
-                break;
+                saw_unsealed_tail = true;
+                continue;
+            }
+            if saw_unsealed_tail {
+                return Err(LimboError::Corrupt(format!(
+                    "versioned storage: redo lane {} turn {} holds commit {} after unsealed tail",
+                    f.lane, f.turn, record.ts
+                )));
             }
             keep = end;
             if record.ts > t && extract_epoch_seal(&record)?.is_none() {
@@ -3997,13 +4362,62 @@ mod tests {
         }
     }
 
+    /// A disk whose every sync fails with a typed I/O error.
+    struct FailingSync(Simulated);
+
+    const FAILED_SYNC: crate::error::CompletionError =
+        crate::error::CompletionError::IOError(std::io::ErrorKind::StorageFull, "sync");
+
+    impl Disk for FailingSync {
+        fn lanes(&self) -> usize {
+            self.0.lanes()
+        }
+        fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.0.read_at(file, offset, buf)
+        }
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.0.write_at(file, offset, data)
+        }
+        fn sync(&self, _file: File) -> Result<()> {
+            Err(LimboError::CompletionError(FAILED_SYNC))
+        }
+        fn len(&self, file: File) -> Result<u64> {
+            self.0.len(file)
+        }
+        fn truncate(&self, file: File, len: u64) -> Result<()> {
+            self.0.truncate(file, len)
+        }
+    }
+
+    /// Do: append a commit and flush it on a disk whose sync fails with an I/O error, then ask
+    /// again. Expect: the failed flush and every refusal after it are that I/O error, never an
+    /// untyped internal one, so a caller maps a refusal after the poison as the I/O failure it is
+    /// (PostgreSQL's `58030`, T-T1.3.1).
+    #[test]
+    fn every_refusal_after_a_disk_failure_is_that_io_error() {
+        let disk = FailingSync(Simulated::new(7, 1).unwrap());
+        let redo = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
+        let lane = redo.lane();
+        redo.append(lane, 1, &ops(1)).unwrap();
+        for refused in [
+            redo.sync(&disk, lane, 1),
+            redo.usable(),
+            redo.sync(&disk, lane, 1),
+        ] {
+            match refused {
+                Err(LimboError::CompletionError(io)) => assert_eq!(io, FAILED_SYNC),
+                other => panic!("expected the disk's I/O error, got {other:?}"),
+            }
+        }
+    }
+
     /// The timestamps lane `lane`'s file of turn `turn` holds.
     fn held(disk: &dyn Disk, lane: usize, turn: usize) -> Vec<u64> {
         read(disk)
             .unwrap()
             .into_iter()
             .find(|f| f.lane == lane && f.turn == turn)
-            .map(|f| f.records.iter().map(|(r, _)| r.ts).collect())
+            .map(|f| f.records.iter().map(|(r, _, _)| r.ts).collect())
             .unwrap_or_default()
     }
 
@@ -4186,7 +4600,7 @@ mod tests {
                 let stripes: Vec<_> = redo.lanes[i]
                     .stripes
                     .iter()
-                    .map(|s| s.pending.lock())
+                    .flat_map(|s| s.buckets.iter().map(|b| b.pending.lock()))
                     .collect();
                 (ends, stripes)
             })
@@ -4226,13 +4640,13 @@ mod tests {
         let _l0_stripes: Vec<_> = redo.lanes[0]
             .stripes
             .iter()
-            .map(|s| s.pending.lock())
+            .flat_map(|s| s.buckets.iter().map(|b| b.pending.lock()))
             .collect();
         let _l2_ends = redo.lanes[2].ends.lock();
         let _l2_stripes: Vec<_> = redo.lanes[2]
             .stripes
             .iter()
-            .map(|s| s.pending.lock())
+            .flat_map(|s| s.buckets.iter().map(|b| b.pending.lock()))
             .collect();
         let (tx3, rx3) = std::sync::mpsc::channel();
         let (disk_t3, redo_t3) = (disk.clone(), redo.clone());
@@ -4297,5 +4711,116 @@ mod tests {
         let replay = merge(read(&disk).unwrap(), 1, 0).unwrap();
         let got_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
         assert_eq!(got_ts, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn multilane_sync_with_seal_strictly_caps_pre_seal_flush_below_seal_ts() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(19, 2).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0], [0, 0]], 0, 0, 0).unwrap());
+        let encode_epoch = |ts: u64| {
+            let mut raw = Vec::new();
+            let o = ops(u8::try_from(ts).unwrap());
+            for op in &o {
+                encode_op_into(&mut raw, op).unwrap();
+            }
+            let frame = PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap())
+                .unwrap()
+                .with_epoch_member();
+            (raw, frame)
+        };
+        let (r2, f2) = encode_epoch(2);
+        let (r3, f3) = encode_epoch(3);
+        let (r5, f5) = encode_epoch(5);
+        redo.push_framed_parallel(redo.ready_framed(LaneId(0), 2, &f2, &r2).unwrap(), 0)
+            .unwrap();
+        redo.push_framed_parallel(redo.ready_framed(LaneId(1), 3, &f3, &r3).unwrap(), 0)
+            .unwrap();
+        // Commit 5 is already buffered on lane 0 past `seal_ts = 4` (and advertised in `appended`).
+        redo.push_framed_parallel(redo.ready_framed(LaneId(0), 5, &f5, &r5).unwrap(), 0)
+            .unwrap();
+        redo.note_published(5);
+
+        // Pre-seal multi-lane flush MUST NOT flush commit 5 onto lane 0 before `EpochSeal(0, 4)`.
+        redo.sync_all_arc_with_seal(&disk, 4, Some((0, 4))).unwrap();
+        assert_eq!(held(&*disk, 0, 0), vec![2, 4]);
+        assert_eq!(held(&*disk, 1, 0), vec![3]);
+
+        let replay = merge(read(&*disk).unwrap(), 2, 0).unwrap();
+        assert_eq!(replay.newest, 4);
+        let got_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
+        assert_eq!(got_ts, vec![2, 3]);
+    }
+
+    #[test]
+    fn epoch_parity_double_buffer_flushes_closed_epoch_without_locking_active_parity() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(29, 1).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0]], 0, 0, 0).unwrap());
+        let encode_epoch = |ts: u64| {
+            let o = ops(u8::try_from(ts).unwrap());
+            let mut raw = Vec::new();
+            for op in &o {
+                encode_op_into(&mut raw, op).unwrap();
+            }
+            let frame = PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap())
+                .unwrap()
+                .with_epoch_member();
+            (raw, frame)
+        };
+        let p0 = redo.current_parity();
+        let (r2, f2) = encode_epoch(2);
+        let (r3, f3) = encode_epoch(3);
+        redo.push_framed_parallel_parity(redo.ready_framed(LaneId(0), 2, &f2, &r2).unwrap(), 0, p0)
+            .unwrap();
+        redo.push_framed_parallel_parity(redo.ready_framed(LaneId(0), 3, &f3, &r3).unwrap(), 0, p0)
+            .unwrap();
+
+        // Simulate `seal_for_durable_flush` flipping parity before releasing `publish_gate.write()`.
+        let closed = redo.flip_epoch_parity();
+        assert_eq!(closed, p0);
+        let p1 = redo.current_parity();
+        assert_ne!(p0, p1);
+
+        // Concurrent next-epoch writers append to `p1` with `ts > seal_ts (4)`.
+        let (r6, f6) = encode_epoch(6);
+        redo.push_framed_parallel_parity(redo.ready_framed(LaneId(0), 6, &f6, &r6).unwrap(), 0, p1)
+            .unwrap();
+
+        // Hold EVERY stripe mutex on the active parity `p1`: flushing the closed epoch + seal at
+        // `ts = 4` MUST NEVER touch `p1`'s mutexes (zero writer contention / zero tail copy).
+        let active_locks: Vec<_> = redo.lanes[0]
+            .stripes
+            .iter()
+            .map(|s| s.buckets[p1].pending.lock())
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (disk_t, redo_t) = (disk.clone(), redo.clone());
+        let handle = std::thread::spawn(move || {
+            let res = redo_t.sync_all_arc_with_seal(&disk_t, 4, Some((0, 4)));
+            tx.send(res).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("flushing closed parity must never lock active parity buckets")
+            .unwrap();
+        handle.join().unwrap();
+        drop(active_locks);
+
+        assert_eq!(held(&*disk, 0, 0), vec![2, 3, 4]);
+        let replay = merge(read(&*disk).unwrap(), 1, 0).unwrap();
+        assert_eq!(replay.newest, 4);
+        assert_eq!(
+            replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+
+        // Subsequent flush drains `p1` cleanly and seals at `ts = 7`.
+        let _ = redo.flip_epoch_parity();
+        redo.sync_all_arc_with_seal(&disk, 7, Some((4, 7))).unwrap();
+        assert_eq!(held(&*disk, 0, 0), vec![2, 3, 4, 6, 7]);
+        let replay2 = merge(read(&*disk).unwrap(), 1, 0).unwrap();
+        assert_eq!(replay2.newest, 7);
+        assert_eq!(
+            replay2.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![2, 3, 6]
+        );
     }
 }

@@ -8,36 +8,153 @@
 //! the statement is planned, so neither path takes a lock or a lookup as it runs.
 
 use crate::stats::TableStat;
-use crate::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex};
 use crate::util::normalize_ident;
 use std::collections::HashMap;
 
+/// Cache-line-isolated signed counter shard (`no-shared-writes`).
+#[repr(align(128))]
+#[derive(Debug)]
+struct CachePaddedI64(AtomicI64);
+
+/// Cache-line-isolated unsigned counter shard (`no-shared-writes`).
+#[repr(align(128))]
+#[derive(Debug)]
+struct CachePaddedU64(AtomicU64);
+
+/// Hardware-derived power-of-two shard count for row-change counters (`no-picked-constants`).
+fn shard_count() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .next_power_of_two()
+}
+
+/// Stable per-thread stripe index so concurrent writers update isolated L1-resident cache lines.
+#[inline]
+fn thread_stripe() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static STRIPE: usize = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    STRIPE.try_with(|&s| s).unwrap_or(0)
+}
+
+/// Cache-line-sharded signed per-table row-change counter: writers update only their own thread's
+/// isolated stripe with zero cross-core cache-line bouncing, while planners sum across shards on
+/// cold reads.
+#[derive(Debug)]
+pub(crate) struct ShardedCounter {
+    shards: Box<[CachePaddedI64]>,
+    /// Bitmask of shards written since last reset (`shards.len() <= 64`): steady-state writers
+    /// check with a single relaxed load and never bounce this line once their bit is set, while
+    /// readers skip unwritten shards instead of scanning every cache-line shard.
+    dirty_mask: CachePaddedU64,
+}
+
+impl ShardedCounter {
+    fn new() -> Self {
+        let count = shard_count();
+        let shards: Box<[CachePaddedI64]> = (0..count)
+            .map(|_| CachePaddedI64(AtomicI64::new(0)))
+            .collect();
+        Self {
+            shards,
+            dirty_mask: CachePaddedU64(AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn add_on_stripe(&self, stripe: usize, delta: i64) {
+        let mask = self.shards.len().saturating_sub(1);
+        let idx = stripe & mask;
+        if let Some(slot) = self.shards.get(idx).or_else(|| self.shards.first()) {
+            // Acquire pairs with [`ShardedCounter::store`]'s release of the zeroed stripe: an add
+            // landing after a reset sees the reset's `dirty_mask` and sets its bit again.
+            slot.0.fetch_add(delta, Ordering::AcqRel);
+            if self.shards.len() <= u64::BITS as usize {
+                let bit = 1u64.wrapping_shl(u32::try_from(idx).unwrap_or(0));
+                if (self.dirty_mask.0.load(Ordering::Relaxed) & bit) == 0 {
+                    self.dirty_mask.0.fetch_or(bit, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Exact sum of row changes across all writer stripes.
+    #[inline]
+    pub(crate) fn load(&self, ordering: Ordering) -> i64 {
+        if self.shards.len() <= u64::BITS as usize {
+            let mut active = self.dirty_mask.0.load(ordering);
+            let mut sum = 0i64;
+            while active != 0 {
+                let idx = usize::try_from(active.trailing_zeros()).unwrap_or(0);
+                active &= active.wrapping_sub(1);
+                if let Some(slot) = self.shards.get(idx) {
+                    sum = sum.saturating_add(slot.0.load(ordering));
+                }
+            }
+            return sum;
+        }
+        self.shards
+            .iter()
+            .fold(0i64, |acc, s| acc.saturating_add(s.0.load(ordering)))
+    }
+
+    /// Resets the counter to `val` (used by `ANALYZE` and adaptive replan recalibration) with
+    /// `ordering` at least `Release`. The mask goes first: an add racing the reset either lands
+    /// before its stripe is zeroed (and is reset away) or after, when it sees this mask and marks
+    /// its stripe dirty, so no add survives in a stripe [`ShardedCounter::load`] skips.
+    pub(crate) fn store(&self, val: i64, ordering: Ordering) {
+        let mask = if val == 0 { 0u64 } else { 1u64 };
+        self.dirty_mask.0.store(mask, Ordering::SeqCst);
+        if let Some(first) = self.shards.first() {
+            first.0.store(val, ordering);
+        }
+        for slot in self.shards.iter().skip(1) {
+            slot.0.store(0, ordering);
+        }
+    }
+}
+
 /// Every table's counter, one per table name a statement planned against or wrote to. Bound: one
 /// entry for each table the database's schema has named while it is open (a dropped table's entry
 /// stays, a few bytes, until the database closes).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RowChanges {
-    tables: Mutex<HashMap<String, Arc<AtomicI64>>>,
-    /// How many times a finished write folded its change count in (T-PL.9.2: the write path's
-    /// overhead, counted rather than timed).
-    folds: AtomicU64,
+    tables: Mutex<HashMap<String, Arc<ShardedCounter>>>,
+    /// Cache-line-sharded count of finished writes that folded their change count in (T-PL.9.2).
+    folds: Box<[CachePaddedU64]>,
+}
+
+impl Default for RowChanges {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RowChanges {
     pub fn new() -> Self {
-        Self::default()
+        let count = shard_count();
+        let folds: Box<[CachePaddedU64]> = (0..count)
+            .map(|_| CachePaddedU64(AtomicU64::new(0)))
+            .collect();
+        Self {
+            tables: Mutex::new(HashMap::new()),
+            folds,
+        }
     }
 
     /// The counter of `table`, made at zero the first time. Keyed by the normalized name, as
     /// ANALYZE's statistics are.
-    pub(crate) fn counter(&self, table: &str) -> Arc<AtomicI64> {
+    pub(crate) fn counter(&self, table: &str) -> Arc<ShardedCounter> {
         let table = normalize_ident(table);
         let mut tables = self.tables.lock();
         if let Some(counter) = tables.get(&table) {
             return counter.clone();
         }
-        let counter = Arc::new(AtomicI64::new(0));
+        let counter = Arc::new(ShardedCounter::new());
         tables.insert(table, counter.clone());
         counter
     }
@@ -63,14 +180,16 @@ impl RowChanges {
 
     /// How many finished writes have folded their change count in since the database opened.
     pub fn folds(&self) -> u64 {
-        self.folds.load(Ordering::Relaxed)
+        self.folds.iter().fold(0u64, |acc, s| {
+            acc.saturating_add(s.0.load(Ordering::Relaxed))
+        })
     }
 }
 
 /// What a finished INSERT or DELETE adds to its table's counter: its change count, with this sign.
 #[derive(Debug, Clone)]
 pub struct WriteTarget {
-    pub(crate) counter: Arc<AtomicI64>,
+    pub(crate) counter: Arc<ShardedCounter>,
     pub(crate) changes: Arc<RowChanges>,
     /// 1 for an INSERT, -1 for a DELETE.
     pub(crate) sign: i64,
@@ -78,13 +197,23 @@ pub struct WriteTarget {
 
 impl WriteTarget {
     /// The statement finished having changed `rows` rows of its table.
+    #[inline]
     pub(crate) fn fold(&self, rows: i64) {
         if rows == 0 {
             return;
         }
+        let stripe = thread_stripe();
         self.counter
-            .fetch_add(self.sign.saturating_mul(rows), Ordering::AcqRel);
-        self.changes.folds.fetch_add(1, Ordering::Relaxed);
+            .add_on_stripe(stripe, self.sign.saturating_mul(rows));
+        let mask = self.changes.folds.len().saturating_sub(1);
+        if let Some(slot) = self
+            .changes
+            .folds
+            .get(stripe & mask)
+            .or_else(|| self.changes.folds.first())
+        {
+            slot.0.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -93,7 +222,7 @@ impl WriteTarget {
 #[derive(Debug, Clone)]
 pub struct PlannedTable {
     pub(crate) table: String,
-    pub(crate) counter: Arc<AtomicI64>,
+    pub(crate) counter: Arc<ShardedCounter>,
     pub(crate) analyzed_rows: f64,
     pub(crate) planned_changes: i64,
     pub(crate) error: f64,
@@ -182,5 +311,42 @@ mod tests {
         changes.analyzed([String::from("t")].iter());
         assert_eq!(changes.changed_since_analyze("t"), 0);
         assert_eq!(changes.changed_since_analyze("never"), 0);
+    }
+
+    #[test]
+    fn t_pl_9_2_sharded_counters_sum_exact_across_concurrent_writers() {
+        let changes = Arc::new(RowChanges::new());
+        let target = WriteTarget {
+            counter: changes.counter("events"),
+            changes: changes.clone(),
+            sign: 1,
+        };
+        let delete = WriteTarget {
+            sign: -1,
+            ..target.clone()
+        };
+        let threads = 8usize;
+        let per_thread = 1_000i64;
+        std::thread::scope(|scope| {
+            for i in 0..threads {
+                let wt = if i % 2 == 0 {
+                    target.clone()
+                } else {
+                    delete.clone()
+                };
+                scope.spawn(move || {
+                    for _ in 0..per_thread {
+                        wt.fold(if i % 2 == 0 { 3 } else { 1 });
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            changes.changed_since_analyze("events"),
+            4 * per_thread * 3 - 4 * per_thread
+        );
+        assert_eq!(changes.folds(), (threads as u64) * (per_thread as u64));
+        changes.analyzed([String::from("events")].iter());
+        assert_eq!(changes.changed_since_analyze("events"), 0);
     }
 }

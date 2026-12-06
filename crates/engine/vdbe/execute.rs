@@ -4468,9 +4468,17 @@ pub fn op_make_record(
         .into());
     }
 
-    // Serialize into the destination register's spent record buffer: per-row
-    // paths become allocation-free once the buffer has grown to the row size.
-    let buf = state.registers[dest_reg].take_buf();
+    // Serialize into the destination register's spent record buffer (or the statement's
+    // recycled buffer from `ProgramState::reset`): per-row paths become allocation-free once
+    // the buffer has grown to the row size.
+    let buf = match std::mem::replace(&mut state.registers[dest_reg], Register::Value(Value::Null))
+    {
+        Register::Record(record) => record.retire(),
+        _ => state
+            .recycled_record_buf
+            .take()
+            .unwrap_or_else(crate::types::RecordBuf::alloc),
+    };
     let regs = &state.registers[start_reg..start_reg + count];
     let record = ImmutableRecord::build_from_registers(regs, buf)?;
     state.registers[dest_reg].put_record_into_null_register(record);
@@ -16453,12 +16461,7 @@ pub fn op_not_exists(
                             && !flag.has(InsertFlags::SKIP_LAST_ROWID)
                             && table_name != SQLITE_SEQUENCE_TABLE_NAME
                             && !program_has_dependent_views(program, state, table_name)
-                            && skipping_watched_root(program, state, *cursor).is_none()
-                            && program
-                                .connection
-                                .named_savepoints
-                                .try_read()
-                                .is_some_and(|s| s.is_empty());
+                            && skipping_watched_root(program, state, *cursor).is_none();
                         if eligible_insert {
                             if let Some(&Value::Numeric(Numeric::Integer(rowid))) =
                                 state.registers.get(*rowid_reg).map(Register::get_value)

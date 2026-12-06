@@ -16,9 +16,9 @@
 use super::coro_sched::{
     Cancelled, CoreCoroScheduler, CoroProbeBackend, FailedIo, Frame, Inspected, ProbeTicket,
 };
-use super::page::{self, Compare, Kind, Tail};
-use super::pool::{DirectErr, DirectPageWrite, Pool};
-use super::seqlock_pool::{ReadRefused, ReadSnapshot};
+use super::page::{self, Compare, Kind, SplitOpts, Tail};
+use super::pool::{DirectErr, DirectPageWrite, Pool, PoolFrameHint};
+use super::seqlock_pool::{FrameId, ReadRefused, ReadSnapshot};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::Result;
@@ -36,9 +36,7 @@ const PAGE_MAX_SLOTS: usize = match page::PAGE_SIZE.checked_sub(PAGE_HEADER) {
     },
     None => 0,
 };
-const KEY_LEN_MASK: u16 = 0x3fff;
-const VERSIONED_BIT: u16 = 0x8000;
-const REMOVED_BIT: u16 = 0x4000;
+const KEY_LEN_MASK: u16 = page::KEY_LEN;
 const KIND_LEAF: u8 = 1;
 const KIND_INNER: u8 = 2;
 
@@ -62,6 +60,19 @@ static NEXT_TREE_UID: AtomicU64 = AtomicU64::new(1);
 
 fn next_tree_uid() -> u64 {
     NEXT_TREE_UID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Location hints for O(1) commit stamping via [`Tree::stamp_inline_writer`]: the leaf and pool
+/// frame last holding the cell, and (when `writer_off != 0`) the byte offset of its 8-byte
+/// `INLINE_WRITER` word with the slot `slot_idx` that pointed at the cell. The fast path stamps
+/// only while that slot still points at the cell, so a cell a later rewrite left dead on the page
+/// is never stamped in place of the live one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InlineStampHint {
+    pub leaf: u64,
+    pub frame: Option<PoolFrameHint>,
+    pub writer_off: u16,
+    pub slot_idx: u16,
 }
 
 /// A B-link tree in a pool: its root, which a split of the root replaces under the root's latch
@@ -91,17 +102,34 @@ struct Pause {
     release: std::sync::mpsc::Receiver<()>,
 }
 
-/// Parsed 8-byte byte-order inner page stored in flat sorted `(separator_u64_be, child_page)`
-/// layout for zero-lock, zero-fence inner routing in [`Descender`], reusing its `seps` buffer in
-/// place across version refreshes (`ZERO` heap allocation on leaf splits).
+/// Sentinel marking an unpopulated route-embedded [`FrameId`] hint (valid `FrameId`s lie strictly
+/// in `0..u32::MAX`).
+const UNHINTED_FRAME: u32 = u32::MAX;
+
+#[inline]
+fn decode_hint(raw: u32) -> Option<FrameId> {
+    if raw == UNHINTED_FRAME {
+        None
+    } else {
+        Some(FrameId::from_index(raw))
+    }
+}
+
+/// Parsed 8-byte byte-order inner page stored in cache-dense Structure-of-Arrays layout
+/// (`sep_keys` separate from `sep_children` and route-embedded `FrameId` hints) for zero-lock,
+/// zero-fence inner routing in [`Descender`], reusing buffers in place across version refreshes.
 struct FastInnerPage {
     version: u64,
     validated_gen: u64,
     level: u8,
+    page_hint: u32,
     first: u64,
+    first_hint: u32,
     high: Option<u64>,
     right: Option<u64>,
-    seps: Vec<(u64, u64)>,
+    sep_keys: Vec<u64>,
+    sep_children: Vec<u64>,
+    sep_hints: Vec<u32>,
 }
 
 enum BoundedStep {
@@ -113,7 +141,105 @@ enum BoundedStep {
         level: u8,
         low_be: Option<u64>,
         high_be: Option<u64>,
+        slot_idx: Option<usize>,
+        hint: Option<FrameId>,
     },
+}
+
+/// Location inside [`FastInnerCache`] of the route entry that yielded a leaf page, allowing
+/// `Tree::read_cell` to populate the route-embedded [`FrameId`] hint on cold miss in O(1).
+#[derive(Clone, Copy)]
+enum LeafHintLoc {
+    RootFirst,
+    RootSep(usize),
+    InnerFirst(u64),
+    InnerSep(u64, usize),
+    None,
+}
+
+/// Where `target` should sit among `n` strictly ascending 8-byte keys bounded by
+/// `[lo_key, hi_key)`, by linear interpolation (Perl, Itai & Avni, "Interpolation search: a
+/// log log N search", CACM 21(7), 1978): exact for densely packed rowids, and only a starting
+/// point for [`guided_search`] otherwise. `None` when the bounds don't bracket `target`.
+#[inline]
+fn interpolate_index(target: u64, lo_key: u64, hi_key: u64, n: usize) -> Option<usize> {
+    let span = hi_key.checked_sub(lo_key).filter(|&span| span > 0)?;
+    let offset = target.checked_sub(lo_key).filter(|&offset| offset < span)?;
+    let count = u64::try_from(n).ok()?;
+    // A hardware 64-bit divide; 128-bit software division only when `offset * n` overflows.
+    let estimate = match offset.checked_mul(count) {
+        Some(product) => product.checked_div(span)?,
+        None => u64::try_from(
+            u128::from(offset)
+                .checked_mul(u128::from(count))?
+                .checked_div(u128::from(span))?,
+        )
+        .ok()?,
+    };
+    let last = n.checked_sub(1)?;
+    Some(usize::try_from(estimate).ok()?.min(last))
+}
+
+/// Searches `n` strictly ascending keys, where `cmp_at(i)` orders the key at `i` against the
+/// target: from `guess` outward by exponential search (Bentley & Yao, "An almost optimal
+/// algorithm for unbounded searching", IPL 5(3), 1976), so a guess `e` slots off costs
+/// `O(log e)` probes, then by bisection inside the bracket it found; by bisection alone without
+/// a guess. Every probe narrows `[lo, hi)`, so the answer is exact whatever the guess.
+/// `Ok(i)`: the key at `i` is the target; `Err(i)`: `i` keys order below it.
+#[inline]
+fn guided_search(
+    n: usize,
+    guess: Option<usize>,
+    mut cmp_at: impl FnMut(usize) -> std::result::Result<Order, ReadRefused>,
+) -> std::result::Result<std::result::Result<usize, usize>, ReadRefused> {
+    let (mut lo, mut hi) = (0usize, n);
+    if let Some(at) = guess.filter(|&at| at < n) {
+        match cmp_at(at)? {
+            Order::Equal => return Ok(Ok(at)),
+            Order::Less => {
+                lo = at.checked_add(1).ok_or(ReadRefused::OutOfFrame)?;
+                let mut step = 1usize;
+                while let Some(probe) = at.checked_add(step).filter(|&probe| probe < hi) {
+                    match cmp_at(probe)? {
+                        Order::Equal => return Ok(Ok(probe)),
+                        Order::Less => lo = probe.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+                        Order::Greater => {
+                            hi = probe;
+                            break;
+                        }
+                    }
+                    step = step.checked_mul(2).ok_or(ReadRefused::OutOfFrame)?;
+                }
+            }
+            Order::Greater => {
+                hi = at;
+                let mut step = 1usize;
+                while let Some(probe) = at.checked_sub(step).filter(|&probe| probe >= lo) {
+                    match cmp_at(probe)? {
+                        Order::Equal => return Ok(Ok(probe)),
+                        Order::Greater => hi = probe,
+                        Order::Less => {
+                            lo = probe.checked_add(1).ok_or(ReadRefused::OutOfFrame)?;
+                            break;
+                        }
+                    }
+                    step = step.checked_mul(2).ok_or(ReadRefused::OutOfFrame)?;
+                }
+            }
+        }
+    }
+    while lo < hi {
+        let mid = hi
+            .checked_sub(lo)
+            .and_then(|width| lo.checked_add(width >> 1))
+            .ok_or(ReadRefused::OutOfFrame)?;
+        match cmp_at(mid)? {
+            Order::Equal => return Ok(Ok(mid)),
+            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+            Order::Greater => hi = mid,
+        }
+    }
+    Ok(Err(lo))
 }
 
 impl FastInnerPage {
@@ -122,76 +248,98 @@ impl FastInnerPage {
             version: u64::MAX,
             validated_gen: 0,
             level: 0,
+            page_hint: UNHINTED_FRAME,
             first: 0,
+            first_hint: UNHINTED_FRAME,
             high: None,
             right: None,
-            seps: Vec::new(),
+            sep_keys: Vec::new(),
+            sep_children: Vec::new(),
+            sep_hints: Vec::new(),
         }
     }
 
+    /// The child covering `target_be`, with its key bounds and cached [`FrameId`] hint, found by
+    /// [`guided_search`] over dense 8-byte `sep_keys`.
     #[inline]
-    fn route_with_bounds(&self, target_be: u64, parent_low: Option<u64>) -> BoundedStep {
+    fn route_with_bounds(
+        &self,
+        target_be: u64,
+        parent_low: Option<u64>,
+    ) -> std::result::Result<BoundedStep, ReadRefused> {
         if let Some(high) = self.high {
             if target_be >= high {
-                return BoundedStep::MoveRight {
+                return Ok(BoundedStep::MoveRight {
                     next: self.right,
                     low_be: high,
-                };
+                });
             }
         }
-        let (mut lo, mut hi) = (0usize, self.seps.len());
-        while lo < hi {
-            let Some(mid) = hi.checked_sub(lo).and_then(|d| lo.checked_add(d >> 1)) else {
-                break;
-            };
-            let Some(&(sep, child)) = self.seps.get(mid) else {
-                break;
-            };
-            match sep.cmp(&target_be) {
-                Order::Less => match mid.checked_add(1) {
-                    Some(next) => lo = next,
-                    None => break,
-                },
-                Order::Greater => hi = mid,
-                Order::Equal => {
-                    let next_hi = mid
-                        .checked_add(1)
-                        .and_then(|next| self.seps.get(next))
-                        .map(|&(s, _)| s)
-                        .or(self.high);
-                    return BoundedStep::Child {
-                        child,
-                        level: self.level,
-                        low_be: Some(sep),
-                        high_be: next_hi,
-                    };
-                }
-            }
-        }
-        match lo.checked_sub(1) {
-            Some(prev) => {
-                let (low_be, child) = self
-                    .seps
-                    .get(prev)
-                    .map_or((parent_low, self.first), |&(s, c)| (Some(s), c));
-                let next_hi = self.seps.get(lo).map(|&(s, _)| s).or(self.high);
-                BoundedStep::Child {
+        let n = self.sep_keys.len();
+        let guess = if n > 1 {
+            let lo_key = parent_low.or_else(|| self.sep_keys.first().copied());
+            let hi_key = self
+                .high
+                .or_else(|| self.sep_keys.last().and_then(|&sep| sep.checked_add(1)));
+            lo_key
+                .zip(hi_key)
+                .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, n))
+        } else {
+            None
+        };
+        let found = guided_search(n, guess, |i| {
+            self.sep_keys
+                .get(i)
+                .map(|&sep| sep.cmp(&target_be))
+                .ok_or(ReadRefused::OutOfFrame)
+        })?;
+        let (child, low_be, next, slot_idx, hint_raw) = match found {
+            Ok(at) => {
+                let &sep = self.sep_keys.get(at).ok_or(ReadRefused::OutOfFrame)?;
+                let &child = self.sep_children.get(at).ok_or(ReadRefused::OutOfFrame)?;
+                let hint_raw = self.sep_hints.get(at).copied().unwrap_or(UNHINTED_FRAME);
+                (
                     child,
-                    level: self.level,
-                    low_be,
-                    high_be: next_hi,
-                }
+                    Some(sep),
+                    at.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+                    Some(at),
+                    hint_raw,
+                )
             }
-            None => {
-                let next_hi = self.seps.first().map(|&(s, _)| s).or(self.high);
-                BoundedStep::Child {
-                    child: self.first,
-                    level: self.level,
-                    low_be: parent_low,
-                    high_be: next_hi,
+            Err(below) => match below.checked_sub(1) {
+                Some(prev) => {
+                    let &sep = self.sep_keys.get(prev).ok_or(ReadRefused::OutOfFrame)?;
+                    let &child = self.sep_children.get(prev).ok_or(ReadRefused::OutOfFrame)?;
+                    let hint_raw = self.sep_hints.get(prev).copied().unwrap_or(UNHINTED_FRAME);
+                    (child, Some(sep), below, Some(prev), hint_raw)
                 }
-            }
-        }
+                None => (self.first, parent_low, 0, None, self.first_hint),
+            },
+        };
+        Ok(BoundedStep::Child {
+            child,
+            level: self.level,
+            low_be,
+            high_be: self.sep_keys.get(next).copied().or(self.high),
+            slot_idx,
+            hint: decode_hint(hint_raw),
+        })
+    }
+}
+
+/// Lean last-visited leaf cache for read-only descents (32 bytes, zero `Path` copy).
+#[derive(Clone, Copy)]
+struct CachedReadLeaf {
+    leaf_page: u64,
+    low_be: Option<u64>,
+    high_be: Option<u64>,
+    frame_hint: Option<FrameId>,
+}
+
+impl CachedReadLeaf {
+    #[inline]
+    fn contains_bounds(&self, target_be: u64) -> bool {
+        self.low_be.is_none_or(|lo| target_be >= lo) && self.high_be.is_none_or(|hi| target_be < hi)
     }
 }
 
@@ -222,6 +370,17 @@ impl CachedLeaf {
     }
 }
 
+/// Result of a lean read-only [`Tree::descend_leaf_u64`] traversal.
+type LeafDescent = (u64, Fences, Option<FrameId>, LeafHintLoc);
+
+/// A leaf's key bounds as its parent's separators gave them on the way down: every key in the
+/// leaf is at least `low` and below `high` (`None`: open, a tree's leftmost or rightmost leaves).
+#[derive(Clone, Copy, Default)]
+struct Fences {
+    low: Option<u64>,
+    high: Option<u64>,
+}
+
 /// Per-descender flat inner-page routing cache validated lazily per page by frame version so a
 /// leaf split anywhere in the tree never drops unchanged root/inner entries or reallocates `Vec`s.
 struct FastInnerCache {
@@ -232,6 +391,7 @@ struct FastInnerCache {
     root_entry: Option<FastInnerPage>,
     pages: FxHashMap<u64, FastInnerPage>,
     last_leaf: Option<CachedLeaf>,
+    last_read_leaf: Option<CachedReadLeaf>,
 }
 
 impl FastInnerCache {
@@ -244,6 +404,7 @@ impl FastInnerCache {
             root_entry: None,
             pages: FxHashMap::default(),
             last_leaf: None,
+            last_read_leaf: None,
         }
     }
 
@@ -257,11 +418,13 @@ impl FastInnerCache {
             self.root_entry = None;
             self.pages.clear();
             self.last_leaf = None;
+            self.last_read_leaf = None;
             return;
         }
         if self.root_page != root_page {
             self.root_entry = None;
             self.last_leaf = None;
+            self.last_read_leaf = None;
             self.root_page = root_page;
             self.epoch = epoch;
             self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
@@ -270,6 +433,51 @@ impl FastInnerCache {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
+        }
+    }
+
+    #[inline]
+    fn update_leaf_hint(&mut self, loc: LeafHintLoc, leaf_page: u64, fid: FrameId) {
+        let raw = fid.index();
+        match loc {
+            LeafHintLoc::RootFirst => {
+                if let Some(root) = self.root_entry.as_mut() {
+                    if root.first == leaf_page {
+                        root.first_hint = raw;
+                    }
+                }
+            }
+            LeafHintLoc::RootSep(idx) => {
+                if let Some(root) = self.root_entry.as_mut() {
+                    if root.sep_children.get(idx).copied() == Some(leaf_page) {
+                        if let Some(slot) = root.sep_hints.get_mut(idx) {
+                            *slot = raw;
+                        }
+                    }
+                }
+            }
+            LeafHintLoc::InnerFirst(parent) => {
+                if let Some(inner) = self.pages.get_mut(&parent) {
+                    if inner.first == leaf_page {
+                        inner.first_hint = raw;
+                    }
+                }
+            }
+            LeafHintLoc::InnerSep(parent, idx) => {
+                if let Some(inner) = self.pages.get_mut(&parent) {
+                    if inner.sep_children.get(idx).copied() == Some(leaf_page) {
+                        if let Some(slot) = inner.sep_hints.get_mut(idx) {
+                            *slot = raw;
+                        }
+                    }
+                }
+            }
+            LeafHintLoc::None => {}
+        }
+        if let Some(ref mut cached) = self.last_read_leaf {
+            if cached.leaf_page == leaf_page {
+                cached.frame_hint = Some(fid);
+            }
         }
     }
 }
@@ -292,11 +500,23 @@ impl Default for ScratchBufs {
 
 /// The copies of inner pages one reader or writer descends through, by page, each under the
 /// frame version it was copied at.
-#[derive(Default)]
 pub struct Descender {
     copies: FxHashMap<u64, (u64, Vec<u8>)>,
     fast_inner: Option<Box<FastInnerCache>>,
     scratch: ScratchBufs,
+    /// Last leaf written by this descender: `(tree_uid, leaf_page, frame_hint, last_ins_idx)`.
+    last_write_leaf: (u64, u64, Option<PoolFrameHint>, u16),
+}
+
+impl Default for Descender {
+    fn default() -> Self {
+        Self {
+            copies: FxHashMap::default(),
+            fast_inner: None,
+            scratch: ScratchBufs::default(),
+            last_write_leaf: (0, 0, None, u16::MAX),
+        }
+    }
 }
 
 impl Descender {
@@ -313,6 +533,29 @@ impl Descender {
     fn clear_last_leaf(&mut self) {
         if let Some(cache) = self.fast_inner.as_mut() {
             cache.last_leaf = None;
+            cache.last_read_leaf = None;
+        }
+    }
+
+    #[inline]
+    fn update_leaf_hint(&mut self, loc: LeafHintLoc, leaf_page: u64, fid: FrameId) {
+        if let Some(cache) = self.fast_inner.as_mut() {
+            cache.update_leaf_hint(loc, leaf_page, fid);
+        }
+    }
+
+    #[inline]
+    fn update_cached_path_level(&mut self, tree_uid: u64, lvl: usize, page: u64) {
+        if let Some(cache) = self.fast_inner.as_mut() {
+            if cache.tree_uid == tree_uid {
+                if let Some(ref mut cached) = cache.last_leaf {
+                    if lvl < cached.path_len {
+                        if let Some(slot) = cached.path_pages.get_mut(lvl) {
+                            *slot = page;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -333,6 +576,17 @@ impl Descender {
                         if target_be >= sep_be {
                             cached.leaf_page = right_page;
                             cached.low_be = Some(sep_be);
+                        } else {
+                            cached.high_be = Some(sep_be);
+                        }
+                    }
+                }
+                if let Some(ref mut cached) = cache.last_read_leaf {
+                    if cached.leaf_page == left_page {
+                        if target_be >= sep_be {
+                            cached.leaf_page = right_page;
+                            cached.low_be = Some(sep_be);
+                            cached.frame_hint = None;
                         } else {
                             cached.high_be = Some(sep_be);
                         }
@@ -498,12 +752,24 @@ fn parse_fast_inner_snap_into(
     } else {
         None
     };
-    dst.seps.clear();
-    if dst.seps.capacity() < hdr.count
+    dst.sep_keys.clear();
+    dst.sep_children.clear();
+    dst.sep_hints.clear();
+    if (dst.sep_keys.capacity() < hdr.count
         && dst
-            .seps
-            .try_reserve(hdr.count.saturating_sub(dst.seps.len()))
-            .is_err()
+            .sep_keys
+            .try_reserve(hdr.count.saturating_sub(dst.sep_keys.len()))
+            .is_err())
+        || (dst.sep_children.capacity() < hdr.count
+            && dst
+                .sep_children
+                .try_reserve(hdr.count.saturating_sub(dst.sep_children.len()))
+                .is_err())
+        || (dst.sep_hints.capacity() < hdr.count
+            && dst
+                .sep_hints
+                .try_reserve(hdr.count.saturating_sub(dst.sep_hints.len()))
+                .is_err())
     {
         return Err(ReadRefused::Changed);
     }
@@ -517,10 +783,13 @@ fn parse_fast_inner_snap_into(
         let kend = kstart.checked_add(8).ok_or(ReadRefused::OutOfFrame)?;
         let sep = snap.read_u64_be(kstart)?;
         let child = snap.read_u64_le(kend)?;
-        dst.seps.push((sep, child));
+        dst.sep_keys.push(sep);
+        dst.sep_children.push(child);
+        dst.sep_hints.push(UNHINTED_FRAME);
     }
     dst.level = hdr.level;
     dst.first = hdr.first;
+    dst.first_hint = UNHINTED_FRAME;
     dst.high = high;
     dst.right = hdr.right;
     Ok(true)
@@ -544,10 +813,22 @@ fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool
         None => None,
     };
     let count = page::count(p)?;
-    dst.seps.clear();
-    if dst.seps.capacity() < count {
-        dst.seps
-            .try_reserve(count.saturating_sub(dst.seps.len()))
+    dst.sep_keys.clear();
+    dst.sep_children.clear();
+    dst.sep_hints.clear();
+    if dst.sep_keys.capacity() < count {
+        dst.sep_keys
+            .try_reserve(count.saturating_sub(dst.sep_keys.len()))
+            .map_err(|_| LimboError::OutOfMemory)?;
+    }
+    if dst.sep_children.capacity() < count {
+        dst.sep_children
+            .try_reserve(count.saturating_sub(dst.sep_children.len()))
+            .map_err(|_| LimboError::OutOfMemory)?;
+    }
+    if dst.sep_hints.capacity() < count {
+        dst.sep_hints
+            .try_reserve(count.saturating_sub(dst.sep_hints.len()))
             .map_err(|_| LimboError::OutOfMemory)?;
     }
     for i in 0..count {
@@ -555,16 +836,19 @@ fn parse_fast_inner_slice_into(p: &[u8], dst: &mut FastInnerPage) -> Result<bool
         let Ok(arr) = <[u8; 8]>::try_from(k) else {
             return Ok(false);
         };
-        dst.seps.push((u64::from_be_bytes(arr), page::child(p, i)?));
+        dst.sep_keys.push(u64::from_be_bytes(arr));
+        dst.sep_children.push(page::child(p, i)?);
+        dst.sep_hints.push(UNHINTED_FRAME);
     }
     dst.level = level;
     dst.first = page::first(p)?;
+    dst.first_hint = UNHINTED_FRAME;
     dst.high = high;
     dst.right = page::right(p)?;
     Ok(true)
 }
 
-/// Refreshes `dst` in place (reusing `dst.seps` with zero heap allocation) only when `page`'s
+/// Refreshes `dst` in place (reusing SoA buffers with zero heap allocation) only when `page`'s
 /// own frame version changed since `dst.version`. Returns `Ok(true)` if `dst` holds a valid
 /// 8-byte inner page for `validation_gen`, `Ok(false)` if `page` is a leaf or non-8-byte inner.
 #[inline]
@@ -584,24 +868,29 @@ fn ensure_fast_inner_page(
             return Ok(true);
         }
     }
-    if let Some((ok, ver)) =
-        pool.try_read_optimistic(page, |snap| parse_fast_inner_snap_into(snap, dst))?
-    {
+    let page_hint = decode_hint(dst.page_hint);
+    if let Some((ok, ver, fid)) = pool.try_read_optimistic_hinted(page, page_hint, |snap| {
+        parse_fast_inner_snap_into(snap, dst)
+    })? {
         if ok {
+            dst.page_hint = fid.index();
             dst.version = ver;
             dst.validated_gen = validation_gen;
             return Ok(true);
         }
+        dst.page_hint = UNHINTED_FRAME;
         dst.version = u64::MAX;
         dst.validated_gen = 0;
         return Ok(false);
     }
     let r = pool.read(page)?;
     if parse_fast_inner_slice_into(&r, dst)? {
+        dst.page_hint = UNHINTED_FRAME;
         dst.version = r.version();
         dst.validated_gen = validation_gen;
         Ok(true)
     } else {
+        dst.page_hint = UNHINTED_FRAME;
         dst.version = u64::MAX;
         dst.validated_gen = 0;
         Ok(false)
@@ -625,10 +914,7 @@ fn snap_key_at(
     key_buf: &mut [u8; page::MAX_CELL],
 ) -> std::result::Result<(page::Flags, usize, usize), ReadRefused> {
     let hdr = snap_u16(snap, at)?;
-    let flags = page::Flags {
-        versioned: hdr & VERSIONED_BIT != 0,
-        removed: hdr & REMOVED_BIT != 0,
-    };
+    let flags = page::Flags::from_bits(hdr);
     let klen = usize::from(hdr & KEY_LEN_MASK);
     if klen > page::MAX_CELL {
         return Err(ReadRefused::Changed);
@@ -763,7 +1049,11 @@ fn image_step(image: &[u8], key: &[u8], cmp: Compare<'_>) -> Result<InnerStep> {
 enum LeafProbe {
     MoveRight(Option<u64>),
     Absent,
-    Cell { flags: page::Flags, val_len: usize },
+    Cell {
+        flags: page::Flags,
+        inline_writer: Option<u64>,
+        val_len: usize,
+    },
 }
 
 /// Targeted-word optimistic point lookup on a B-link leaf without copying 4 KiB, returning the
@@ -804,13 +1094,26 @@ fn optimistic_leaf_lookup(
             Order::Greater => hi = mid,
             Order::Equal => {
                 if flags.removed {
-                    return Ok(LeafProbe::Cell { flags, val_len: 0 });
+                    return Ok(LeafProbe::Cell {
+                        flags,
+                        inline_writer: None,
+                        val_len: 0,
+                    });
                 }
-                let vlen = usize::from(snap_u16(snap, key_end)?);
+                let (inline_writer, vlen_off) = if flags.inline_writer {
+                    let w = snap_u64(snap, key_end)?;
+                    let vo = key_end
+                        .checked_add(page::INLINE_WRITER_BYTES)
+                        .ok_or(ReadRefused::OutOfFrame)?;
+                    (Some(w), vo)
+                } else {
+                    (None, key_end)
+                };
+                let vlen = usize::from(snap_u16(snap, vlen_off)?);
                 if vlen > page::MAX_CELL {
                     return Err(ReadRefused::Changed);
                 }
-                let vstart = key_end.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+                let vstart = vlen_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
                 let vend = vstart.checked_add(vlen).ok_or(ReadRefused::OutOfFrame)?;
                 if vend > page::PAGE_SIZE {
                     return Err(ReadRefused::Changed);
@@ -820,6 +1123,7 @@ fn optimistic_leaf_lookup(
                 }
                 return Ok(LeafProbe::Cell {
                     flags,
+                    inline_writer,
                     val_len: vlen,
                 });
             }
@@ -840,10 +1144,7 @@ fn snap_cmp_key_bytes(
     key_buf: &mut [u8; page::MAX_CELL],
 ) -> std::result::Result<(page::Flags, Order, usize), ReadRefused> {
     let hdr = snap.read_u16(at)?;
-    let flags = page::Flags {
-        versioned: hdr & VERSIONED_BIT != 0,
-        removed: hdr & REMOVED_BIT != 0,
-    };
+    let flags = page::Flags::from_bits(hdr);
     let klen = usize::from(hdr & KEY_LEN_MASK);
     if klen > page::MAX_CELL {
         return Err(ReadRefused::Changed);
@@ -942,7 +1243,13 @@ fn optimistic_leaf_lookup_bytes(
     val_buf: &mut [u8; page::MAX_CELL],
 ) -> std::result::Result<LeafProbe, ReadRefused> {
     if let Ok(arr) = <[u8; 8]>::try_from(key) {
-        return optimistic_leaf_lookup_bytes_u64(snap, u64::from_be_bytes(arr), key_buf, val_buf);
+        return optimistic_leaf_lookup_bytes_u64(
+            snap,
+            u64::from_be_bytes(arr),
+            Fences::default(),
+            key_buf,
+            val_buf,
+        );
     }
     let hdr = snap_header_unvalidated(snap)?;
     if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
@@ -967,13 +1274,26 @@ fn optimistic_leaf_lookup_bytes(
             Order::Greater => hi = mid,
             Order::Equal => {
                 if flags.removed {
-                    return Ok(LeafProbe::Cell { flags, val_len: 0 });
+                    return Ok(LeafProbe::Cell {
+                        flags,
+                        inline_writer: None,
+                        val_len: 0,
+                    });
                 }
-                let vlen = usize::from(snap.read_u16(key_end)?);
+                let (inline_writer, vlen_off) = if flags.inline_writer {
+                    let w = snap.read_u64_le(key_end)?;
+                    let vo = key_end
+                        .checked_add(page::INLINE_WRITER_BYTES)
+                        .ok_or(ReadRefused::OutOfFrame)?;
+                    (Some(w), vo)
+                } else {
+                    (None, key_end)
+                };
+                let vlen = usize::from(snap.read_u16(vlen_off)?);
                 if vlen > page::MAX_CELL {
                     return Err(ReadRefused::Changed);
                 }
-                let vstart = key_end.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+                let vstart = vlen_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
                 let vend = vstart.checked_add(vlen).ok_or(ReadRefused::OutOfFrame)?;
                 if vend > page::PAGE_SIZE {
                     return Err(ReadRefused::Changed);
@@ -983,6 +1303,7 @@ fn optimistic_leaf_lookup_bytes(
                 }
                 return Ok(LeafProbe::Cell {
                     flags,
+                    inline_writer,
                     val_len: vlen,
                 });
             }
@@ -992,12 +1313,14 @@ fn optimistic_leaf_lookup_bytes(
 }
 
 /// Specialized 8-byte big-endian rowid optimistic leaf lookup with zero intermediate seqlock
-/// fences (`Pool::try_read_optimistic` validates once at completion) and zero `Option` branching
-/// inside the binary search loop.
+/// fences (`Pool::try_read_optimistic` validates once at completion): a [`guided_search`] from
+/// the position interpolated between the leaf's [`Fences`] as the descent found them (its high
+/// key where the descent's is open), so the first probe need not wait for the high key's read.
 #[inline]
 fn optimistic_leaf_lookup_bytes_u64(
     snap: &ReadSnapshot<'_>,
     target_be: u64,
+    fences: Fences,
     key_buf: &mut [u8; page::MAX_CELL],
     val_buf: &mut [u8; page::MAX_CELL],
 ) -> std::result::Result<LeafProbe, ReadRefused> {
@@ -1005,81 +1328,146 @@ fn optimistic_leaf_lookup_bytes_u64(
     if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
     }
-    if hdr.high_off != 0 {
+    let routed_guess = fences
+        .low
+        .zip(fences.high)
+        .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, hdr.count));
+    let check_high_key = |key_buf: &mut [u8; page::MAX_CELL]| -> std::result::Result<(bool, Option<u64>), ReadRefused> {
+        if hdr.high_off == 0 {
+            return Ok((false, None));
+        }
         let ch = snap.read_u16(hdr.high_off)?;
         let klen = usize::from(ch & KEY_LEN_MASK);
         let start = hdr.high_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
-        let ord = if klen == 8 {
-            snap.read_u64_be(start)?.cmp(&target_be)
+        let (ord, high_fence) = if klen == 8 {
+            let high = snap.read_u64_be(start)?;
+            (high.cmp(&target_be), Some(high))
         } else {
             let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
             if klen > page::MAX_CELL || end > page::PAGE_SIZE {
                 return Err(ReadRefused::Changed);
             }
+            snap.read_bytes(start..end, key_buf)?;
+            let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
+            (cell_key.cmp(&target_be.to_be_bytes()), None)
+        };
+        Ok((ord != Order::Greater, high_fence))
+    };
+    // When parent route fences already bracket `target_be`, defer reading the in-page high key
+    // (a separate cache line at the page's end): if the key is found in this leaf under a valid
+    // seqlock snapshot, B-link invariants guarantee `target_be < high_key`; only on miss do we
+    // check `high_off` to drive `MoveRight`.
+    let (checked_high, guess) = if routed_guess.is_some() {
+        (false, routed_guess)
+    } else {
+        let (move_right, high_fence) = check_high_key(key_buf)?;
+        if move_right {
+            return Ok(LeafProbe::MoveRight(hdr.right));
+        }
+        let guess = fences
+            .low
+            .zip(high_fence)
+            .and_then(|(lo, hi)| interpolate_index(target_be, lo, hi, hdr.count));
+        (true, guess)
+    };
+    let mut hit = None;
+    let found = guided_search(hdr.count, guess, |i| {
+        let cell_off = snap_slot_offset(snap, i)?;
+        let ch = snap.read_u16(cell_off)?;
+        let klen = usize::from(ch & KEY_LEN_MASK);
+        let start = cell_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+        let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
+        if klen > page::MAX_CELL || end > page::PAGE_SIZE {
+            return Err(ReadRefused::Changed);
+        }
+        let ord = if klen == 8 {
+            snap.read_u64_be(start)?.cmp(&target_be)
+        } else {
             snap.read_bytes(start..end, key_buf)?;
             let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
             cell_key.cmp(&target_be.to_be_bytes())
         };
-        if ord != Order::Greater {
-            return Ok(LeafProbe::MoveRight(hdr.right));
+        if ord == Order::Equal {
+            hit = Some((ch, end));
         }
+        Ok(ord)
+    })?;
+    if found.is_err() {
+        if !checked_high {
+            let (move_right, _) = check_high_key(key_buf)?;
+            if move_right {
+                return Ok(LeafProbe::MoveRight(hdr.right));
+            }
+        }
+        return Ok(LeafProbe::Absent);
     }
-    let (mut lo, mut hi) = (0usize, hdr.count);
-    while lo < hi {
-        let mid = hi
-            .checked_sub(lo)
-            .and_then(|d| lo.checked_add(d >> 1))
+    let (ch, key_end) = hit.ok_or(ReadRefused::Changed)?;
+    let flags = page::Flags::from_bits(ch);
+    if flags.removed {
+        return Ok(LeafProbe::Cell {
+            flags,
+            inline_writer: None,
+            val_len: 0,
+        });
+    }
+    let (inline_writer, vlen_off) = if flags.inline_writer {
+        let w = snap.read_u64_le(key_end)?;
+        let vo = key_end
+            .checked_add(page::INLINE_WRITER_BYTES)
             .ok_or(ReadRefused::OutOfFrame)?;
-        let cell_off = snap_slot_offset(snap, mid)?;
-        let ch = snap.read_u16(cell_off)?;
-        let klen = usize::from(ch & KEY_LEN_MASK);
-        let start = cell_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
-        let (ord, key_end) = if klen == 8 {
-            let end = start.checked_add(8).ok_or(ReadRefused::OutOfFrame)?;
-            if end > page::PAGE_SIZE {
-                return Err(ReadRefused::Changed);
+        (Some(w), vo)
+    } else {
+        (None, key_end)
+    };
+    let vlen = usize::from(snap.read_u16(vlen_off)?);
+    if vlen > page::MAX_CELL {
+        return Err(ReadRefused::Changed);
+    }
+    let vstart = vlen_off.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+    let vend = vstart.checked_add(vlen).ok_or(ReadRefused::OutOfFrame)?;
+    if vend > page::PAGE_SIZE {
+        return Err(ReadRefused::Changed);
+    }
+    snap_copy_value(snap, vstart, vlen, val_buf)?;
+    Ok(LeafProbe::Cell {
+        flags,
+        inline_writer,
+        val_len: vlen,
+    })
+}
+
+/// Copies the `len` value bytes at `start` into `out` a word at a time, reading on past the
+/// value's end while the page and `out` have room (`out` past `len` is scratch), so a short value
+/// costs whole-word loads and stores instead of variable-length copies.
+#[inline]
+fn snap_copy_value(
+    snap: &ReadSnapshot<'_>,
+    start: usize,
+    len: usize,
+    out: &mut [u8; page::MAX_CELL],
+) -> std::result::Result<(), ReadRefused> {
+    const WORD: usize = std::mem::size_of::<u64>();
+    let mut done = 0usize;
+    while done < len {
+        let at = start.checked_add(done).ok_or(ReadRefused::OutOfFrame)?;
+        let next = done.checked_add(WORD).ok_or(ReadRefused::OutOfFrame)?;
+        let in_page = at
+            .checked_add(WORD)
+            .is_some_and(|word_end| word_end <= page::PAGE_SIZE);
+        match out.get_mut(done..next) {
+            Some(dst) if in_page => {
+                dst.copy_from_slice(&snap.read_u64_le(at)?.to_le_bytes());
+                done = next;
             }
-            (snap.read_u64_be(start)?.cmp(&target_be), end)
-        } else {
-            let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
-            if klen > page::MAX_CELL || end > page::PAGE_SIZE {
-                return Err(ReadRefused::Changed);
-            }
-            snap.read_bytes(start..end, key_buf)?;
-            let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
-            (cell_key.cmp(&target_be.to_be_bytes()), end)
-        };
-        match ord {
-            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
-            Order::Greater => hi = mid,
-            Order::Equal => {
-                let flags = page::Flags {
-                    versioned: ch & VERSIONED_BIT != 0,
-                    removed: ch & REMOVED_BIT != 0,
-                };
-                if flags.removed {
-                    return Ok(LeafProbe::Cell { flags, val_len: 0 });
-                }
-                let vlen = usize::from(snap.read_u16(key_end)?);
-                if vlen > page::MAX_CELL {
-                    return Err(ReadRefused::Changed);
-                }
-                let vstart = key_end.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
-                let vend = vstart.checked_add(vlen).ok_or(ReadRefused::OutOfFrame)?;
-                if vend > page::PAGE_SIZE {
-                    return Err(ReadRefused::Changed);
-                }
-                if vlen > 0 {
-                    snap.read_bytes(vstart..vend, val_buf)?;
-                }
-                return Ok(LeafProbe::Cell {
-                    flags,
-                    val_len: vlen,
-                });
+            _ => {
+                let end = start.checked_add(len).ok_or(ReadRefused::OutOfFrame)?;
+                let dst = out.get_mut(done..len).ok_or(ReadRefused::OutOfFrame)?;
+                snap.read_bytes(at..end, dst)?;
+                return Ok(());
             }
         }
     }
-    Ok(LeafProbe::Absent)
+    Ok(())
 }
 
 fn corrupt_page(what: &str) -> LimboError {
@@ -1116,9 +1504,9 @@ impl DirectPageErr {
 
 type DirectResult<T> = std::result::Result<T, DirectPageErr>;
 
+#[inline]
 fn flags_to_bits(flags: page::Flags) -> u16 {
-    (if flags.versioned { VERSIONED_BIT } else { 0 })
-        | (if flags.removed { REMOVED_BIT } else { 0 })
+    flags.bits()
 }
 
 #[inline]
@@ -1126,51 +1514,27 @@ fn direct_u16(w: &DirectPageWrite<'_>, at: usize) -> DirectResult<u16> {
     Ok(w.read_u16_raw(at)?)
 }
 
+#[inline]
 fn direct_header(w: &DirectPageWrite<'_>) -> DirectResult<PageHeader> {
-    let mut raw = [0u8; PAGE_HEADER];
-    w.read_at_raw(0..PAGE_HEADER, &mut raw)?;
-    let kind = *raw.first().ok_or(DirectPageErr::Corrupt("empty header"))?;
-    let level = *raw.get(1).ok_or(DirectPageErr::Corrupt("empty header"))?;
-    let count = usize::from(u16::from_le_bytes(
-        raw.get(2..4)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header count"))?,
-    ));
+    let w0 = w.read_u64_le_raw(0)?;
+    let w1 = w.read_u64_le_raw(8)?;
+    let w2 = w.read_u64_le_raw(16)?;
+    let kind = u8::try_from(w0 & 0xff).unwrap_or(0);
+    let level = u8::try_from((w0 >> 8) & 0xff).unwrap_or(0);
+    let count = usize::try_from((w0 >> 16) & 0xffff).unwrap_or(usize::MAX);
     if count > PAGE_MAX_SLOTS {
         return Err(DirectPageErr::Corrupt("slot count past page"));
     }
-    let content = usize::from(u16::from_le_bytes(
-        raw.get(4..6)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header content"))?,
-    ));
-    let high_off = usize::from(u16::from_le_bytes(
-        raw.get(6..8)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header high"))?,
-    ));
-    let right_raw = u64::from_le_bytes(
-        raw.get(8..16)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header right"))?,
-    );
-    let first = u64::from_le_bytes(
-        raw.get(16..24)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .ok_or(DirectPageErr::Corrupt("truncated header first"))?,
-    );
+    let content = usize::try_from((w0 >> 32) & 0xffff).unwrap_or(0);
+    let high_off = usize::try_from((w0 >> 48) & 0xffff).unwrap_or(0);
     Ok(PageHeader {
         kind,
         level,
         count,
         content,
         high_off,
-        right: if right_raw == 0 {
-            None
-        } else {
-            Some(right_raw)
-        },
-        first,
+        right: if w1 == 0 { None } else { Some(w1) },
+        first: w2,
     })
 }
 
@@ -1192,10 +1556,7 @@ fn direct_key_at(
     key_buf: &mut [u8; page::MAX_CELL],
 ) -> DirectResult<(u16, page::Flags, usize, usize)> {
     let raw_hdr = direct_u16(w, at)?;
-    let flags = page::Flags {
-        versioned: raw_hdr & VERSIONED_BIT != 0,
-        removed: raw_hdr & REMOVED_BIT != 0,
-    };
+    let flags = page::Flags::from_bits(raw_hdr);
     let klen = usize::from(raw_hdr & KEY_LEN_MASK);
     if klen > page::MAX_CELL {
         return Err(DirectPageErr::Corrupt("key length past max cell"));
@@ -1214,25 +1575,110 @@ struct FoundLeafCell {
     cell_off: usize,
     raw_hdr: u16,
     flags: page::Flags,
+    inline_writer: Option<u64>,
+    writer_off: usize,
     vlen_off: usize,
     vlen: usize,
     vstart: usize,
 }
 
+struct DirectKeyHit {
+    slot_idx: usize,
+    cell_off: usize,
+    raw_hdr: u16,
+    flags: page::Flags,
+    key_end: usize,
+}
+
+#[inline]
+fn finish_direct_found(
+    w: &DirectPageWrite<'_>,
+    hit: DirectKeyHit,
+    read_value: bool,
+    val_buf: &mut [u8; page::MAX_CELL],
+) -> DirectResult<FoundLeafCell> {
+    let DirectKeyHit {
+        slot_idx,
+        cell_off,
+        raw_hdr,
+        flags,
+        key_end,
+    } = hit;
+    let (inline_writer, vlen_off) = if flags.inline_writer {
+        let writer = w.read_u64_le_raw(key_end)?;
+        let vo = key_end
+            .checked_add(page::INLINE_WRITER_BYTES)
+            .ok_or(DirectPageErr::Overflow)?;
+        (Some(writer), vo)
+    } else {
+        (None, key_end)
+    };
+    let vstart = vlen_off.checked_add(2).ok_or(DirectPageErr::Overflow)?;
+    if !read_value {
+        return Ok(FoundLeafCell {
+            slot_idx,
+            cell_off,
+            raw_hdr,
+            flags,
+            inline_writer,
+            writer_off: key_end,
+            vlen_off,
+            vlen: 0,
+            vstart,
+        });
+    }
+    let vlen = usize::from(direct_u16(w, vlen_off)?);
+    if vlen > page::MAX_CELL {
+        return Err(DirectPageErr::Corrupt("value length past max cell"));
+    }
+    let vend = vstart.checked_add(vlen).ok_or(DirectPageErr::Overflow)?;
+    if vend > page::PAGE_SIZE {
+        return Err(DirectPageErr::Corrupt("a value past the page"));
+    }
+    if vlen > 0 {
+        w.read_at_raw(vstart..vend, val_buf)?;
+    }
+    Ok(FoundLeafCell {
+        slot_idx,
+        cell_off,
+        raw_hdr,
+        flags,
+        inline_writer,
+        writer_off: key_end,
+        vlen_off,
+        vlen,
+        vstart,
+    })
+}
+
+struct DirectSearchSpec<'a> {
+    hdr: &'a PageHeader,
+    key: &'a [u8],
+    byte_order: bool,
+    cmp: Compare<'a>,
+    read_value: bool,
+}
+
 fn direct_search_leaf(
     w: &DirectPageWrite<'_>,
-    hdr: &PageHeader,
-    key: &[u8],
-    byte_order: bool,
-    cmp: Compare<'_>,
+    spec: DirectSearchSpec<'_>,
     key_buf: &mut [u8; page::MAX_CELL],
     val_buf: &mut [u8; page::MAX_CELL],
 ) -> DirectResult<std::result::Result<FoundLeafCell, usize>> {
+    let DirectSearchSpec {
+        hdr,
+        key,
+        byte_order,
+        cmp,
+        read_value,
+    } = spec;
     let target_u64 = if byte_order {
         <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes)
     } else {
         None
     };
+    let mut hi = hdr.count;
+    let mut hi_key_u64: Option<u64> = None;
     if let (Some(target_be), Some(last_idx)) = (target_u64, hdr.count.checked_sub(1)) {
         let last_off = direct_slot_offset(w, last_idx)?;
         let last_hdr = direct_u16(w, last_off)?;
@@ -1240,27 +1686,147 @@ fn direct_search_leaf(
         if last_klen == 8 {
             let start = last_off.checked_add(2).ok_or(DirectPageErr::Overflow)?;
             let end = start.checked_add(8).ok_or(DirectPageErr::Overflow)?;
-            if end <= page::PAGE_SIZE && w.read_u64_be_raw(start)? < target_be {
-                return Ok(Err(hdr.count));
+            if end <= page::PAGE_SIZE {
+                let last_be = w.read_u64_be_raw(start)?;
+                match last_be.cmp(&target_be) {
+                    Order::Less => return Ok(Err(hdr.count)),
+                    Order::Equal => {
+                        return Ok(Ok(finish_direct_found(
+                            w,
+                            DirectKeyHit {
+                                slot_idx: last_idx,
+                                cell_off: last_off,
+                                raw_hdr: last_hdr,
+                                flags: page::Flags::from_bits(last_hdr),
+                                key_end: end,
+                            },
+                            read_value,
+                            val_buf,
+                        )?));
+                    }
+                    Order::Greater => {
+                        hi = last_idx;
+                        hi_key_u64 = Some(last_be);
+                        if let Some(pen_idx) = last_idx.checked_sub(1) {
+                            let pen_off = direct_slot_offset(w, pen_idx)?;
+                            let pen_hdr = direct_u16(w, pen_off)?;
+                            let pen_klen = usize::from(pen_hdr & KEY_LEN_MASK);
+                            if pen_klen == 8 {
+                                let pstart =
+                                    pen_off.checked_add(2).ok_or(DirectPageErr::Overflow)?;
+                                let pend = pstart.checked_add(8).ok_or(DirectPageErr::Overflow)?;
+                                if pend <= page::PAGE_SIZE {
+                                    let pen_be = w.read_u64_be_raw(pstart)?;
+                                    match pen_be.cmp(&target_be) {
+                                        Order::Less => return Ok(Err(last_idx)),
+                                        Order::Equal => {
+                                            return Ok(Ok(finish_direct_found(
+                                                w,
+                                                DirectKeyHit {
+                                                    slot_idx: pen_idx,
+                                                    cell_off: pen_off,
+                                                    raw_hdr: pen_hdr,
+                                                    flags: page::Flags::from_bits(pen_hdr),
+                                                    key_end: pend,
+                                                },
+                                                read_value,
+                                                val_buf,
+                                            )?));
+                                        }
+                                        Order::Greater => {
+                                            hi = pen_idx;
+                                            hi_key_u64 = Some(pen_be);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            return Ok(Err(0));
+                        }
+                    }
+                }
             }
         }
     }
-    let (mut lo, mut hi) = (0usize, hdr.count);
+    let mut lo = 0usize;
+    // Interpolation seed for larger 8-byte leaves when the key sits in the interior.
+    if let (Some(target_be), Some(hi_be)) = (target_u64, hi_key_u64) {
+        if hi > 4 {
+            let first_off = direct_slot_offset(w, 0)?;
+            let first_hdr = direct_u16(w, first_off)?;
+            if usize::from(first_hdr & KEY_LEN_MASK) == 8 {
+                let fstart = first_off.checked_add(2).ok_or(DirectPageErr::Overflow)?;
+                let fend = fstart.checked_add(8).ok_or(DirectPageErr::Overflow)?;
+                if fend <= page::PAGE_SIZE {
+                    let lo_be = w.read_u64_be_raw(fstart)?;
+                    match lo_be.cmp(&target_be) {
+                        Order::Greater => return Ok(Err(0)),
+                        Order::Equal => {
+                            return Ok(Ok(finish_direct_found(
+                                w,
+                                DirectKeyHit {
+                                    slot_idx: 0,
+                                    cell_off: first_off,
+                                    raw_hdr: first_hdr,
+                                    flags: page::Flags::from_bits(first_hdr),
+                                    key_end: fend,
+                                },
+                                read_value,
+                                val_buf,
+                            )?));
+                        }
+                        Order::Less => {
+                            lo = 1;
+                            if let Some(guess) = interpolate_index(target_be, lo_be, hi_be, hi) {
+                                let at = guess.clamp(lo, hi.saturating_sub(1));
+                                let g_off = direct_slot_offset(w, at)?;
+                                let g_hdr = direct_u16(w, g_off)?;
+                                if usize::from(g_hdr & KEY_LEN_MASK) == 8 {
+                                    let gstart =
+                                        g_off.checked_add(2).ok_or(DirectPageErr::Overflow)?;
+                                    let gend =
+                                        gstart.checked_add(8).ok_or(DirectPageErr::Overflow)?;
+                                    if gend <= page::PAGE_SIZE {
+                                        match w.read_u64_be_raw(gstart)?.cmp(&target_be) {
+                                            Order::Equal => {
+                                                return Ok(Ok(finish_direct_found(
+                                                    w,
+                                                    DirectKeyHit {
+                                                        slot_idx: at,
+                                                        cell_off: g_off,
+                                                        raw_hdr: g_hdr,
+                                                        flags: page::Flags::from_bits(g_hdr),
+                                                        key_end: gend,
+                                                    },
+                                                    read_value,
+                                                    val_buf,
+                                                )?));
+                                            }
+                                            Order::Less => {
+                                                lo = at
+                                                    .checked_add(1)
+                                                    .ok_or(DirectPageErr::Overflow)?;
+                                            }
+                                            Order::Greater => hi = at,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     while lo < hi {
-        let mid = lo
-            .checked_add(
-                hi.checked_sub(lo)
-                    .and_then(|d| d.checked_div(2))
-                    .ok_or(DirectPageErr::Overflow)?,
-            )
+        let mid = hi
+            .checked_sub(lo)
+            .and_then(|d| lo.checked_add(d >> 1))
             .ok_or(DirectPageErr::Overflow)?;
         let cell_off = direct_slot_offset(w, mid)?;
         let (raw_hdr, flags, ord, key_end) = if let Some(target_be) = target_u64 {
             let raw_hdr = direct_u16(w, cell_off)?;
-            let flags = page::Flags {
-                versioned: raw_hdr & VERSIONED_BIT != 0,
-                removed: raw_hdr & REMOVED_BIT != 0,
-            };
+            let flags = page::Flags::from_bits(raw_hdr);
             let klen = usize::from(raw_hdr & KEY_LEN_MASK);
             if klen > page::MAX_CELL {
                 return Err(DirectPageErr::Corrupt("key length past max cell"));
@@ -1296,27 +1862,18 @@ fn direct_search_leaf(
             Order::Less => lo = mid.checked_add(1).ok_or(DirectPageErr::Overflow)?,
             Order::Greater => hi = mid,
             Order::Equal => {
-                let vlen = usize::from(direct_u16(w, key_end)?);
-                if vlen > page::MAX_CELL {
-                    return Err(DirectPageErr::Corrupt("value length past max cell"));
-                }
-                let vstart = key_end.checked_add(2).ok_or(DirectPageErr::Overflow)?;
-                let vend = vstart.checked_add(vlen).ok_or(DirectPageErr::Overflow)?;
-                if vend > page::PAGE_SIZE {
-                    return Err(DirectPageErr::Corrupt("a value past the page"));
-                }
-                if vlen > 0 {
-                    w.read_at_raw(vstart..vend, val_buf)?;
-                }
-                return Ok(Ok(FoundLeafCell {
-                    slot_idx: mid,
-                    cell_off,
-                    raw_hdr,
-                    flags,
-                    vlen_off: key_end,
-                    vlen,
-                    vstart,
-                }));
+                return Ok(Ok(finish_direct_found(
+                    w,
+                    DirectKeyHit {
+                        slot_idx: mid,
+                        cell_off,
+                        raw_hdr,
+                        flags,
+                        key_end,
+                    },
+                    read_value,
+                    val_buf,
+                )?));
             }
         }
     }
@@ -1330,6 +1887,7 @@ struct DirectLeafInsert<'a> {
     key: &'a [u8],
     value: &'a [u8],
     flags: page::Flags,
+    inline_writer: Option<u64>,
 }
 
 /// Inserts a new leaf cell directly into `w` without a 4 KiB shadow copy-in/copy-out whenever
@@ -1339,33 +1897,44 @@ fn direct_insert_leaf(
     w: &mut DirectPageWrite<'_>,
     ins: DirectLeafInsert<'_>,
     key_buf: &mut [u8; page::MAX_CELL],
-    val_buf: &mut [u8; page::MAX_CELL],
-) -> DirectResult<bool> {
+) -> DirectResult<Option<u16>> {
     let DirectLeafInsert {
         hdr,
         ins_idx,
         key,
         value,
         flags,
+        inline_writer,
     } = ins;
     if ins_idx > hdr.count || key.len() > usize::from(KEY_LEN_MASK) {
-        return Ok(false);
+        return Ok(None);
     }
+    let eff_flags = if inline_writer.is_some() {
+        page::Flags::inline_live()
+    } else {
+        flags
+    };
+    let writer_bytes = if inline_writer.is_some() {
+        page::INLINE_WRITER_BYTES
+    } else {
+        0
+    };
     let after = hdr.count.checked_add(1).ok_or(DirectPageErr::Overflow)?;
     let floor = direct_slot_pos(after)?;
     let cell_len = 2usize
         .checked_add(key.len())
+        .and_then(|n| n.checked_add(writer_bytes))
         .and_then(|n| n.checked_add(2))
         .and_then(|n| n.checked_add(value.len()))
         .ok_or(DirectPageErr::Overflow)?;
     if cell_len > key_buf.len() {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(at) = hdr.content.checked_sub(cell_len).filter(|&a| a >= floor) else {
-        return Ok(false);
+        return Ok(None);
     };
     let k_hdr =
-        u16::try_from(key.len()).map_err(|_| DirectPageErr::Overflow)? | flags_to_bits(flags);
+        u16::try_from(key.len()).map_err(|_| DirectPageErr::Overflow)? | flags_to_bits(eff_flags);
     let v_len = u16::try_from(value.len()).map_err(|_| DirectPageErr::Overflow)?;
     let at_u16 = u16::try_from(at).map_err(|_| DirectPageErr::Overflow)?;
     let after_u16 = u16::try_from(after).map_err(|_| DirectPageErr::Overflow)?;
@@ -1373,7 +1942,6 @@ fn direct_insert_leaf(
     let key_end = 2usize
         .checked_add(key.len())
         .ok_or(DirectPageErr::Overflow)?;
-    let val_start = key_end.checked_add(2).ok_or(DirectPageErr::Overflow)?;
     key_buf
         .get_mut(..2)
         .ok_or(DirectPageErr::Corrupt("cell scratch header"))?
@@ -1382,8 +1950,25 @@ fn direct_insert_leaf(
         .get_mut(2..key_end)
         .ok_or(DirectPageErr::Corrupt("cell scratch key"))?
         .copy_from_slice(key);
+    let (vlen_off, writer_off_u16) = if let Some(writer) = inline_writer {
+        let w_end = key_end
+            .checked_add(page::INLINE_WRITER_BYTES)
+            .ok_or(DirectPageErr::Overflow)?;
+        key_buf
+            .get_mut(key_end..w_end)
+            .ok_or(DirectPageErr::Corrupt("cell scratch inline writer"))?
+            .copy_from_slice(&writer.to_le_bytes());
+        let woff = at
+            .checked_add(key_end)
+            .and_then(|o| u16::try_from(o).ok())
+            .ok_or(DirectPageErr::Overflow)?;
+        (w_end, woff)
+    } else {
+        (key_end, 0u16)
+    };
+    let val_start = vlen_off.checked_add(2).ok_or(DirectPageErr::Overflow)?;
     key_buf
-        .get_mut(key_end..val_start)
+        .get_mut(vlen_off..val_start)
         .ok_or(DirectPageErr::Corrupt("cell scratch vlen"))?
         .copy_from_slice(&v_len.to_le_bytes());
     if !value.is_empty() {
@@ -1398,37 +1983,13 @@ fn direct_insert_leaf(
     w.write_at_raw(at, cell_bytes)?;
 
     let slot_pos = direct_slot_pos(ins_idx)?;
-    if ins_idx < hdr.count {
-        let shift_slots = hdr
-            .count
-            .checked_sub(ins_idx)
-            .ok_or(DirectPageErr::Overflow)?;
-        let total_bytes = shift_slots
-            .checked_mul(PAGE_SLOT)
-            .ok_or(DirectPageErr::Overflow)?;
-        let mut rem = total_bytes;
-        while rem > 0 {
-            let take = rem.min(val_buf.len());
-            let off = rem.checked_sub(take).ok_or(DirectPageErr::Overflow)?;
-            let src_start = slot_pos.checked_add(off).ok_or(DirectPageErr::Overflow)?;
-            let src_end = src_start.checked_add(take).ok_or(DirectPageErr::Overflow)?;
-            let dst_start = src_start
-                .checked_add(PAGE_SLOT)
-                .ok_or(DirectPageErr::Overflow)?;
-            w.read_at_raw(src_start..src_end, val_buf)?;
-            let slice = val_buf
-                .get(..take)
-                .ok_or(DirectPageErr::Corrupt("slot shift slice"))?;
-            w.write_at_raw(dst_start, slice)?;
-            rem = off;
-        }
-    }
-    w.write_at_raw(slot_pos, &at_u16.to_le_bytes())?;
-    let [a0, a1] = after_u16.to_le_bytes();
-    let [t0, t1] = at_u16.to_le_bytes();
-    let hdr_upd = [a0, a1, t0, t1];
-    w.write_at_raw(2, &hdr_upd)?;
-    Ok(true)
+    let shift_slots = hdr
+        .count
+        .checked_sub(ins_idx)
+        .ok_or(DirectPageErr::Overflow)?;
+    w.shift_u16_slots_right_raw(slot_pos, shift_slots, at_u16)?;
+    w.write_header_count_content_raw(after_u16, at_u16)?;
+    Ok(Some(writer_off_u16))
 }
 
 fn direct_remove_slot(w: &mut DirectPageWrite<'_>, count: usize, at: usize) -> DirectResult<()> {
@@ -1591,7 +2152,6 @@ fn direct_insert_inner(
     key: &[u8],
     child: u64,
     key_buf: &mut [u8; page::MAX_CELL],
-    shift_buf: &mut [u8; page::MAX_CELL],
 ) -> DirectResult<bool> {
     if hdr.kind != 2 || ins_idx > hdr.count || key.len() > usize::from(KEY_LEN_MASK) {
         return Ok(false);
@@ -1633,36 +2193,12 @@ fn direct_insert_inner(
     w.write_at_raw(at, cell_bytes)?;
 
     let slot_pos = direct_slot_pos(ins_idx)?;
-    if ins_idx < hdr.count {
-        let shift_slots = hdr
-            .count
-            .checked_sub(ins_idx)
-            .ok_or(DirectPageErr::Overflow)?;
-        let total_bytes = shift_slots
-            .checked_mul(PAGE_SLOT)
-            .ok_or(DirectPageErr::Overflow)?;
-        let mut rem = total_bytes;
-        while rem > 0 {
-            let take = rem.min(shift_buf.len());
-            let off = rem.checked_sub(take).ok_or(DirectPageErr::Overflow)?;
-            let src_start = slot_pos.checked_add(off).ok_or(DirectPageErr::Overflow)?;
-            let src_end = src_start.checked_add(take).ok_or(DirectPageErr::Overflow)?;
-            let dst_start = src_start
-                .checked_add(PAGE_SLOT)
-                .ok_or(DirectPageErr::Overflow)?;
-            w.read_at_raw(src_start..src_end, shift_buf)?;
-            let slice = shift_buf
-                .get(..take)
-                .ok_or(DirectPageErr::Corrupt("inner slot shift slice"))?;
-            w.write_at_raw(dst_start, slice)?;
-            rem = off;
-        }
-    }
-    w.write_at_raw(slot_pos, &at_u16.to_le_bytes())?;
-    let [a0, a1] = after_u16.to_le_bytes();
-    let [t0, t1] = at_u16.to_le_bytes();
-    let hdr_upd = [a0, a1, t0, t1];
-    w.write_at_raw(2, &hdr_upd)?;
+    let shift_slots = hdr
+        .count
+        .checked_sub(ins_idx)
+        .ok_or(DirectPageErr::Overflow)?;
+    w.shift_u16_slots_right_raw(slot_pos, shift_slots, at_u16)?;
+    w.write_header_count_content_raw(after_u16, at_u16)?;
     Ok(true)
 }
 
@@ -1755,29 +2291,120 @@ impl Tree {
         }
     }
 
-    /// Fast flat-array inner routing for 8-byte keys on byte-order trees with per-page version
-    /// reuse (zero heap allocations across leaf splits) and O(1) last-leaf caching so
-    /// `op_not_exists` -> `op_insert` and sequential runs avoid double inner descents.
+    /// Lean read-only flat-array inner routing for 8-byte keys on byte-order trees with zero
+    /// `Path` construction/copying and route-embedded [`FrameId`] hints so steady-state point
+    /// reads skip `Pool::slot` page-table lookups completely.
     #[inline]
     fn descend_leaf_u64(
         &self,
         pool: &Pool,
         d: &mut Descender,
         target_be: u64,
-    ) -> Result<Option<u64>> {
-        self.descend_fast_u64(pool, d, target_be)
-            .map(|opt| opt.map(|(leaf, _)| leaf))
+    ) -> Result<Option<LeafDescent>> {
+        let root = self.root();
+        if let Some(cache) = d.fast_inner.as_ref() {
+            if cache.tree_uid == self.uid && cache.root_page == root {
+                if let Some(cached) = cache.last_read_leaf {
+                    if cached.contains_bounds(target_be) {
+                        let fences = Fences {
+                            low: cached.low_be,
+                            high: cached.high_be,
+                        };
+                        return Ok(Some((
+                            cached.leaf_page,
+                            fences,
+                            cached.frame_hint,
+                            LeafHintLoc::None,
+                        )));
+                    }
+                }
+            }
+        }
+        let epoch = self.inner_epoch.load(Ordering::Acquire);
+        let cache = d
+            .fast_inner
+            .get_or_insert_with(|| Box::new(FastInnerCache::new(self.uid, epoch, root)));
+        cache.sync_epoch(self.uid, epoch, root);
+        let vgen = cache.validation_gen;
+        let mut page = root;
+        let mut cur_low: Option<u64> = None;
+        for _ in 0..MAX_LEVELS {
+            let mut moves = 0u64;
+            let (child, level, next_low, next_high, slot_idx, hint, from_root, parent_page) = loop {
+                let is_root = page == cache.root_page;
+                let step = if is_root {
+                    let entry = cache.root_entry.get_or_insert_with(FastInnerPage::empty);
+                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                        cache.root_entry = None;
+                        return Ok(None);
+                    }
+                    entry.route_with_bounds(target_be, cur_low)
+                } else {
+                    let entry = if let Some(existing) = cache.pages.get_mut(&page) {
+                        existing
+                    } else {
+                        if cache.pages.len() >= COPIES {
+                            cache.pages.clear();
+                        }
+                        cache.pages.entry(page).or_insert_with(FastInnerPage::empty)
+                    };
+                    if !ensure_fast_inner_page(pool, page, vgen, entry)? {
+                        cache.pages.remove(&page);
+                        return Ok(None);
+                    }
+                    entry.route_with_bounds(target_be, cur_low)
+                }
+                .map_err(|_| corrupt_page("inner route past its separators"))?;
+                match step {
+                    BoundedStep::MoveRight { next, low_be } => {
+                        page = step_right(pool, &mut moves, page, next)?;
+                        cur_low = Some(low_be);
+                    }
+                    BoundedStep::Child {
+                        child,
+                        level,
+                        low_be,
+                        high_be,
+                        slot_idx,
+                        hint,
+                    } => break (child, level, low_be, high_be, slot_idx, hint, is_root, page),
+                }
+            };
+            if level == 1 {
+                let loc = match (from_root, slot_idx) {
+                    (true, None) => LeafHintLoc::RootFirst,
+                    (true, Some(idx)) => LeafHintLoc::RootSep(idx),
+                    (false, None) => LeafHintLoc::InnerFirst(parent_page),
+                    (false, Some(idx)) => LeafHintLoc::InnerSep(parent_page, idx),
+                };
+                cache.last_read_leaf = Some(CachedReadLeaf {
+                    leaf_page: child,
+                    low_be: next_low,
+                    high_be: next_high,
+                    frame_hint: hint,
+                });
+                let fences = Fences {
+                    low: next_low,
+                    high: next_high,
+                };
+                return Ok(Some((child, fences, hint, loc)));
+            }
+            page = child;
+            cur_low = next_low;
+        }
+        Err(too_tall())
     }
 
-    /// Same as [`Tree::descend_leaf_u64`], also returning the recorded inner descent [`Path`] for
-    /// writers (reusing the cached leaf + path on hit with zero inner-page routing).
+    /// Writer flat-array inner routing for 8-byte keys, returning the recorded inner descent
+    /// [`Path`] for splits (reusing the cached leaf + path on hit with zero inner-page routing),
+    /// and the leaf's [`Fences`] from its parent's separators.
     #[inline]
     fn descend_fast_u64(
         &self,
         pool: &Pool,
         d: &mut Descender,
         target_be: u64,
-    ) -> Result<Option<(u64, Path)>> {
+    ) -> Result<Option<(u64, Path, Fences)>> {
         let root = self.root();
         // Fast leaf-bounds check BEFORE touching `self.inner_epoch`: under B-link monotonicity
         // (no leaf merges, keys only split right), a cached leaf covering `[low_be, high_be)`
@@ -1787,7 +2414,11 @@ impl Tree {
             if cache.tree_uid == self.uid && cache.root_page == root {
                 if let Some(cached) = cache.last_leaf {
                     if cached.contains_bounds(target_be) {
-                        return Ok(Some((cached.leaf_page, cached.path())));
+                        let fences = Fences {
+                            low: cached.low_be,
+                            high: cached.high_be,
+                        };
+                        return Ok(Some((cached.leaf_page, cached.path(), fences)));
                     }
                 }
             }
@@ -1812,16 +2443,21 @@ impl Tree {
                     }
                     entry.route_with_bounds(target_be, cur_low)
                 } else {
-                    if !cache.pages.contains_key(&page) && cache.pages.len() >= COPIES {
-                        cache.pages.clear();
-                    }
-                    let entry = cache.pages.entry(page).or_insert_with(FastInnerPage::empty);
+                    let entry = if let Some(existing) = cache.pages.get_mut(&page) {
+                        existing
+                    } else {
+                        if cache.pages.len() >= COPIES {
+                            cache.pages.clear();
+                        }
+                        cache.pages.entry(page).or_insert_with(FastInnerPage::empty)
+                    };
                     if !ensure_fast_inner_page(pool, page, vgen, entry)? {
                         cache.pages.remove(&page);
                         return Ok(None);
                     }
                     entry.route_with_bounds(target_be, cur_low)
-                };
+                }
+                .map_err(|_| corrupt_page("inner route past its separators"))?;
                 match step {
                     BoundedStep::MoveRight { next, low_be } => {
                         page = step_right(pool, &mut moves, page, next)?;
@@ -1832,6 +2468,7 @@ impl Tree {
                         level,
                         low_be,
                         high_be,
+                        ..
                     } => break (child, level, low_be, high_be),
                 }
             };
@@ -1845,7 +2482,11 @@ impl Tree {
                     path_pages: path.pages,
                     path_len: path.len,
                 });
-                return Ok(Some((child, path)));
+                let fences = Fences {
+                    low: next_low,
+                    high: next_high,
+                };
+                return Ok(Some((child, path, fences)));
             }
             page = child;
             cur_low = next_low;
@@ -1861,8 +2502,10 @@ impl Tree {
         let byte_order = self.is_byte_order();
         if byte_order {
             if let Ok(arr) = <[u8; 8]>::try_from(key) {
-                if let Some(hit) = self.descend_fast_u64(pool, d, u64::from_be_bytes(arr))? {
-                    return Ok(hit);
+                if let Some((leaf, path, _)) =
+                    self.descend_fast_u64(pool, d, u64::from_be_bytes(arr))?
+                {
+                    return Ok((leaf, path));
                 }
             }
         }
@@ -1916,7 +2559,7 @@ impl Tree {
         let leaf = if self.is_byte_order() {
             if let Ok(arr) = <[u8; 8]>::try_from(key) {
                 match self.descend_leaf_u64(pool, d, u64::from_be_bytes(arr))? {
-                    Some(leaf) => leaf,
+                    Some((leaf, _, _, _)) => leaf,
                     None => self.descend(pool, d, key)?.0,
                 }
             } else {
@@ -1958,11 +2601,19 @@ impl Tree {
                         continue;
                     }
                     LeafProbe::Absent => return f(None),
-                    LeafProbe::Cell { flags, val_len } if !flags.versioned => {
+                    LeafProbe::Cell {
+                        flags,
+                        inline_writer,
+                        val_len,
+                    } if !flags.versioned => {
                         let value = val_buf.get(..val_len).ok_or_else(|| {
                             LimboError::Corrupt("versioned page: cell value past scratch".into())
                         })?;
-                        return f(Some(Cell { flags, value }));
+                        return f(Some(Cell {
+                            flags,
+                            inline_writer,
+                            value,
+                        }));
                     }
                     LeafProbe::Cell { .. } => {}
                 }
@@ -1973,10 +2624,14 @@ impl Tree {
                 continue;
             }
             let cell = match page::search(&r, key, cmp)? {
-                Ok(i) => Some(Cell {
-                    flags: page::flags(&r, i)?,
-                    value: page::value(&r, i)?,
-                }),
+                Ok(i) => {
+                    let (flags, inline_writer, value) = page::leaf_cell(&r, i)?;
+                    Some(Cell {
+                        flags,
+                        inline_writer,
+                        value,
+                    })
+                }
                 Err(_) => None,
             };
             return f(cell);
@@ -2002,33 +2657,56 @@ impl Tree {
         } else {
             None
         };
-        let mut leaf = match target_u64 {
+        let (mut leaf, mut fences, mut leaf_hint, hint_loc) = match target_u64 {
             Some(be) => match self.descend_leaf_u64(pool, d, be)? {
-                Some(leaf) => leaf,
-                None => self.descend(pool, d, key)?.0,
+                Some(found) => found,
+                None => (
+                    self.descend(pool, d, key)?.0,
+                    Fences::default(),
+                    None,
+                    LeafHintLoc::None,
+                ),
             },
-            None => self.descend(pool, d, key)?.0,
+            None => (
+                self.descend(pool, d, key)?.0,
+                Fences::default(),
+                None,
+                LeafHintLoc::None,
+            ),
         };
         let cmp = self.compare();
         let mut moves = 0u64;
+        let mut refreshed_hint: Option<FrameId> = None;
         let out = {
             let (key_buf, val_buf) = d.scratch_mut();
             loop {
                 let probed = match target_u64 {
-                    Some(be) => pool.try_read_optimistic(leaf, |snap| {
-                        optimistic_leaf_lookup_bytes_u64(snap, be, key_buf, val_buf)
+                    Some(be) => pool.try_read_optimistic_hinted(leaf, leaf_hint, |snap| {
+                        optimistic_leaf_lookup_bytes_u64(snap, be, fences, key_buf, val_buf)
                     })?,
-                    None if byte_order => pool.try_read_optimistic(leaf, |snap| {
-                        optimistic_leaf_lookup_bytes(snap, key, key_buf, val_buf)
-                    })?,
-                    None => pool.try_read_optimistic(leaf, |snap| {
-                        optimistic_leaf_lookup(snap, key, cmp, key_buf, val_buf)
-                    })?,
+                    None if byte_order => pool
+                        .try_read_optimistic(leaf, |snap| {
+                            optimistic_leaf_lookup_bytes(snap, key, key_buf, val_buf)
+                        })?
+                        .map(|(p, v)| (p, v, FrameId::from_index(UNHINTED_FRAME))),
+                    None => pool
+                        .try_read_optimistic(leaf, |snap| {
+                            optimistic_leaf_lookup(snap, key, cmp, key_buf, val_buf)
+                        })?
+                        .map(|(p, v)| (p, v, FrameId::from_index(UNHINTED_FRAME))),
                 };
-                if let Some((probe, ver)) = probed {
+                if let Some((probe, ver, actual_fid)) = probed {
+                    if moves == 0
+                        && actual_fid.index() != UNHINTED_FRAME
+                        && leaf_hint != Some(actual_fid)
+                    {
+                        refreshed_hint = Some(actual_fid);
+                    }
                     match probe {
                         LeafProbe::MoveRight(next) => {
                             leaf = step_right(pool, &mut moves, leaf, next)?;
+                            fences = Fences::default();
+                            leaf_hint = None;
                             continue;
                         }
                         LeafProbe::Absent => {
@@ -2038,15 +2716,24 @@ impl Tree {
                                 }
                             }
                         }
-                        LeafProbe::Cell { flags, val_len } => {
+                        LeafProbe::Cell {
+                            flags,
+                            inline_writer,
+                            val_len,
+                        } => {
                             let value = val_buf.get(..val_len).ok_or_else(|| {
                                 LimboError::Corrupt(
                                     "versioned page: cell value past scratch".into(),
                                 )
                             })?;
-                            if let Some((res, needs_revalidate)) =
-                                f(Some(Cell { flags, value }), true)?
-                            {
+                            if let Some((res, needs_revalidate)) = f(
+                                Some(Cell {
+                                    flags,
+                                    inline_writer,
+                                    value,
+                                }),
+                                true,
+                            )? {
                                 if !flags.versioned
                                     || !needs_revalidate
                                     || pool.version(leaf)? == ver
@@ -2060,13 +2747,19 @@ impl Tree {
                 let r = pool.read(leaf)?;
                 if page::beyond(&r, key, cmp)? {
                     leaf = step_right(pool, &mut moves, leaf, page::right(&r)?)?;
+                    fences = Fences::default();
+                    leaf_hint = None;
                     continue;
                 }
                 let cell = match page::search(&r, key, cmp)? {
-                    Ok(i) => Some(Cell {
-                        flags: page::flags(&r, i)?,
-                        value: page::value(&r, i)?,
-                    }),
+                    Ok(i) => {
+                        let (flags, inline_writer, value) = page::leaf_cell(&r, i)?;
+                        Some(Cell {
+                            flags,
+                            inline_writer,
+                            value,
+                        })
+                    }
                     Err(_) => None,
                 };
                 break f(cell, false)?.map(|(res, _)| res).ok_or_else(|| {
@@ -2078,6 +2771,8 @@ impl Tree {
         };
         if moves > 0 {
             d.clear_last_leaf();
+        } else if let Some(fid) = refreshed_hint {
+            d.update_leaf_hint(hint_loc, leaf, fid);
         }
         Ok(out)
     }
@@ -2096,10 +2791,11 @@ impl Tree {
         d: &mut Descender,
         rows: &[(&[u8], &[u8])],
         flags: page::Flags,
-        mut on_accept: impl FnMut(usize) -> Result<bool>,
+        inline_writer: Option<u64>,
+        mut on_accept: impl FnMut(usize, u64) -> Result<bool>,
     ) -> Result<LeafBatchOutcome> {
         let Some(&(first_key, _)) = rows.first() else {
-            return Ok(LeafBatchOutcome::Inserted(0));
+            return Ok(LeafBatchOutcome::Inserted { count: 0, leaf: 0 });
         };
         if !self.is_byte_order() {
             return Ok(LeafBatchOutcome::NeedsSplitFirst);
@@ -2128,14 +2824,35 @@ impl Tree {
             }
             break (w, hdr, None);
         };
-        let mut ins_idx = match direct_search_leaf(&w, &hdr, first_key, true, cmp, key_buf, val_buf)
-            .map_err(DirectPageErr::into_limbo)?
+        let mut ins_idx = match direct_search_leaf(
+            &w,
+            DirectSearchSpec {
+                hdr: &hdr,
+                key: first_key,
+                byte_order: true,
+                cmp,
+                read_value: false,
+            },
+            key_buf,
+            val_buf,
+        )
+        .map_err(DirectPageErr::into_limbo)?
         {
             Ok(_) => return Ok(LeafBatchOutcome::ExistingFirst),
             Err(at) => at,
         };
 
-        let flag_bits = flags_to_bits(flags);
+        let eff_flags = if inline_writer.is_some() {
+            page::Flags::inline_live()
+        } else {
+            flags
+        };
+        let flag_bits = flags_to_bits(eff_flags);
+        let writer_bytes = if inline_writer.is_some() {
+            page::INLINE_WRITER_BYTES
+        } else {
+            0
+        };
         let mut count = hdr.count;
         let mut content = hdr.content;
         let mut inserted = 0usize;
@@ -2144,13 +2861,10 @@ impl Tree {
 
         let flush_header =
             |w: &mut DirectPageWrite<'_>, count: usize, content: usize| -> Result<()> {
-                let [c0, c1] = u16::try_from(count)
-                    .map_err(|_| LimboError::IntegerOverflow)?
-                    .to_le_bytes();
-                let [k0, k1] = u16::try_from(content)
-                    .map_err(|_| LimboError::IntegerOverflow)?
-                    .to_le_bytes();
-                w.write_at(2, &[c0, c1, k0, k1])?;
+                let c_u16 = u16::try_from(count).map_err(|_| LimboError::IntegerOverflow)?;
+                let k_u16 = u16::try_from(content).map_err(|_| LimboError::IntegerOverflow)?;
+                w.write_header_count_content_raw(c_u16, k_u16)
+                    .map_err(DirectErr::into_limbo)?;
                 Ok(())
             };
 
@@ -2233,8 +2947,19 @@ impl Tree {
                                 right: hdr.right,
                                 first: hdr.first,
                             };
-                            match direct_search_leaf(&w, &sub_hdr, key, true, cmp, key_buf, val_buf)
-                                .map_err(DirectPageErr::into_limbo)?
+                            match direct_search_leaf(
+                                &w,
+                                DirectSearchSpec {
+                                    hdr: &sub_hdr,
+                                    key,
+                                    byte_order: true,
+                                    cmp,
+                                    read_value: false,
+                                },
+                                key_buf,
+                                val_buf,
+                            )
+                            .map_err(DirectPageErr::into_limbo)?
                             {
                                 Ok(_) => break,
                                 Err(at) => ins_idx = at,
@@ -2252,6 +2977,7 @@ impl Tree {
                 let floor = direct_slot_pos(after).map_err(DirectPageErr::into_limbo)?;
                 let cell_len = 2usize
                     .checked_add(key.len())
+                    .and_then(|n| n.checked_add(writer_bytes))
                     .and_then(|n| n.checked_add(2))
                     .and_then(|n| n.checked_add(value.len()))
                     .ok_or(LimboError::IntegerOverflow)?;
@@ -2274,32 +3000,25 @@ impl Tree {
                 let key_end = 2usize
                     .checked_add(key.len())
                     .ok_or(LimboError::IntegerOverflow)?;
-                let val_start = key_end.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+                let vlen_off = key_end
+                    .checked_add(writer_bytes)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let val_start = vlen_off.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
                 let slot_pos = direct_slot_pos(ins_idx).map_err(DirectPageErr::into_limbo)?;
-                let total_shift_bytes = if ins_idx < count {
-                    let shift_slots = count
-                        .checked_sub(ins_idx)
-                        .ok_or(LimboError::IntegerOverflow)?;
-                    let bytes = shift_slots
-                        .checked_mul(PAGE_SLOT)
-                        .ok_or(LimboError::IntegerOverflow)?;
-                    let dst_end = slot_pos
-                        .checked_add(bytes)
-                        .and_then(|n| n.checked_add(PAGE_SLOT))
-                        .ok_or(LimboError::IntegerOverflow)?;
-                    if dst_end > page::PAGE_SIZE {
-                        return Err(corrupt_page("leaf batch slot shift past page"));
-                    }
-                    bytes
-                } else {
-                    let slot_end = slot_pos
-                        .checked_add(PAGE_SLOT)
-                        .ok_or(LimboError::IntegerOverflow)?;
-                    if slot_end > page::PAGE_SIZE {
-                        return Err(corrupt_page("leaf batch slot past page"));
-                    }
-                    0
-                };
+                let shift_slots = count
+                    .checked_sub(ins_idx)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let dst_end = slot_pos
+                    .checked_add(
+                        shift_slots
+                            .checked_add(1)
+                            .and_then(|s| s.checked_mul(PAGE_SLOT))
+                            .ok_or(LimboError::IntegerOverflow)?,
+                    )
+                    .ok_or(LimboError::IntegerOverflow)?;
+                if dst_end > page::PAGE_SIZE {
+                    return Err(corrupt_page("leaf batch slot shift past page"));
+                }
                 key_buf
                     .get_mut(..2)
                     .ok_or_else(|| corrupt_page("cell scratch header"))?
@@ -2308,8 +3027,14 @@ impl Tree {
                     .get_mut(2..key_end)
                     .ok_or_else(|| corrupt_page("cell scratch key"))?
                     .copy_from_slice(key);
+                if let Some(writer) = inline_writer {
+                    key_buf
+                        .get_mut(key_end..vlen_off)
+                        .ok_or_else(|| corrupt_page("cell scratch inline writer"))?
+                        .copy_from_slice(&writer.to_le_bytes());
+                }
                 key_buf
-                    .get_mut(key_end..val_start)
+                    .get_mut(vlen_off..val_start)
                     .ok_or_else(|| corrupt_page("cell scratch vlen"))?
                     .copy_from_slice(&v_len.to_le_bytes());
                 if !value.is_empty() {
@@ -2319,7 +3044,7 @@ impl Tree {
                         .copy_from_slice(value);
                 }
 
-                if !on_accept(idx)? {
+                if !on_accept(idx, leaf)? {
                     if idx == 0 {
                         declined_first = true;
                     }
@@ -2330,30 +3055,8 @@ impl Tree {
                     .get(..cell_len)
                     .ok_or_else(|| corrupt_page("cell scratch slice"))?;
                 w.write_at(cell_at, cell_bytes)?;
-
-                if total_shift_bytes > 0 {
-                    let mut rem = total_shift_bytes;
-                    while rem > 0 {
-                        let take = rem.min(val_buf.len());
-                        let off = rem.checked_sub(take).ok_or(LimboError::IntegerOverflow)?;
-                        let src_start = slot_pos
-                            .checked_add(off)
-                            .ok_or(LimboError::IntegerOverflow)?;
-                        let src_end = src_start
-                            .checked_add(take)
-                            .ok_or(LimboError::IntegerOverflow)?;
-                        let dst_start = src_start
-                            .checked_add(PAGE_SLOT)
-                            .ok_or(LimboError::IntegerOverflow)?;
-                        let slice = val_buf
-                            .get_mut(..take)
-                            .ok_or_else(|| corrupt_page("slot shift scratch"))?;
-                        w.read_at(src_start..src_end, slice)?;
-                        w.write_at(dst_start, slice)?;
-                        rem = off;
-                    }
-                }
-                w.write_at(slot_pos, &at_u16.to_le_bytes())?;
+                w.shift_u16_slots_right_raw(slot_pos, shift_slots, at_u16)
+                    .map_err(DirectErr::into_limbo)?;
 
                 count = after;
                 ins_idx = next_ins_idx;
@@ -2372,7 +3075,10 @@ impl Tree {
         loop_res?;
 
         if inserted > 0 {
-            Ok(LeafBatchOutcome::Inserted(inserted))
+            Ok(LeafBatchOutcome::Inserted {
+                count: inserted,
+                leaf,
+            })
         } else if declined_first {
             Ok(LeafBatchOutcome::ExistingFirst)
         } else {
@@ -2395,28 +3101,66 @@ impl Tree {
         key: &[u8],
         f: impl FnOnce(Option<Cell<'_>>) -> Result<(Change<'v>, R)>,
     ) -> Result<R> {
+        self.modify_with_lwm(pool, d, key, || None, f)
+            .map(|(out, _)| out)
+    }
+
+    /// [`Tree::modify`], additionally returning the [`InlineStampHint`] of the leaf `key` ended
+    /// on: its `writer_off`/`slot_idx` are set (non-zero offset) when an inline cell was placed
+    /// directly without materialization/splitting (enabling O(1) commit stamping without
+    /// re-searching the leaf), its `frame` caches the pool frame index so commit stamping bypasses
+    /// page-table lookups, and `strip_lwm()` is queried lazily only when compaction/splitting
+    /// materializes the page.
+    pub fn modify_with_lwm<'v, R>(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        key: &[u8],
+        strip_lwm: impl FnOnce() -> Option<u64>,
+        f: impl FnOnce(Option<Cell<'_>>) -> Result<(Change<'v>, R)>,
+    ) -> Result<(R, InlineStampHint)> {
         let byte_order = self.is_byte_order();
         let cmp = self.compare();
         let (mut leaf, path) = self.descend(pool, d, key)?;
+        let (cached_hint, prev_ins_idx) =
+            if d.last_write_leaf.0 == self.uid && d.last_write_leaf.1 == leaf {
+                (d.last_write_leaf.2, d.last_write_leaf.3)
+            } else {
+                (None, u16::MAX)
+            };
         let mut moves = 0u64;
-        let (out, split, grew) = {
+        let (out, split, grew, final_leaf, writer_off_hint, final_frame_hint, new_ins_idx) = {
             let (key_buf, val_buf) = d.scratch_mut();
-            let (mut w, hdr) = loop {
-                let w = pool.write_direct(leaf)?;
+            let mut cur_hint = cached_hint;
+            let (mut w, hdr, leaf_frame_hint) = loop {
+                let (w, resolved_hint) = pool.write_direct_hinted(leaf, cur_hint)?;
                 let hdr = direct_header(&w).map_err(DirectPageErr::into_limbo)?;
                 if direct_beyond(&w, &hdr, key, byte_order, cmp, key_buf)
                     .map_err(DirectPageErr::into_limbo)?
                 {
                     leaf = step_right(pool, &mut moves, leaf, hdr.right)?;
+                    cur_hint = None;
                     continue;
                 }
-                break (w, hdr);
+                break (w, hdr, resolved_hint);
             };
-            let found = direct_search_leaf(&w, &hdr, key, byte_order, cmp, key_buf, val_buf)
-                .map_err(DirectPageErr::into_limbo)?;
+            let found = direct_search_leaf(
+                &w,
+                DirectSearchSpec {
+                    hdr: &hdr,
+                    key,
+                    byte_order,
+                    cmp,
+                    read_value: true,
+                },
+                key_buf,
+                val_buf,
+            )
+            .map_err(DirectPageErr::into_limbo)?;
             let cell = match &found {
                 Ok(loc) => Some(Cell {
                     flags: loc.flags,
+                    inline_writer: loc.inline_writer,
                     value: val_buf
                         .get(..loc.vlen)
                         .ok_or_else(|| corrupt_page("cell value past scratch"))?,
@@ -2424,10 +3168,18 @@ impl Tree {
                 Err(_) => None,
             };
             let (change, out) = f(cell)?;
+            let mut writer_off_hint: (u16, u16) = (0, 0);
+            let mut new_ins_idx: u16 = u16::MAX;
             // A split root makes the new root before its latch goes (the module's note).
             let (split, grew) = match (change, found) {
                 (Change::Keep, _) => (None, false),
                 (Change::Mark(flags), Ok(loc)) => {
+                    if loc.flags.inline_writer != flags.inline_writer {
+                        return Err(LimboError::InternalError(
+                            "versioned storage: cannot toggle inline_writer via Change::Mark"
+                                .into(),
+                        ));
+                    }
                     let new_hdr = (loc.raw_hdr & KEY_LEN_MASK) | flags_to_bits(flags);
                     if new_hdr != loc.raw_hdr {
                         w.write_at(loc.cell_off, &new_hdr.to_le_bytes())?;
@@ -2445,43 +3197,84 @@ impl Tree {
                     (None, false)
                 }
                 (Change::Remove, Err(_)) => (None, false),
-                (Change::Put(value, flags), Ok(loc)) if value.len() <= loc.vlen => {
+                (Change::Put(value, flags), Ok(loc))
+                    if !flags.inline_writer
+                        && ((!loc.flags.inline_writer && value.len() <= loc.vlen)
+                            || (loc.flags.inline_writer
+                                && value.len()
+                                    <= loc.vlen.saturating_add(page::INLINE_WRITER_BYTES))) =>
+                {
                     let new_hdr = (loc.raw_hdr & KEY_LEN_MASK) | flags_to_bits(flags);
                     if new_hdr != loc.raw_hdr {
                         w.write_at(loc.cell_off, &new_hdr.to_le_bytes())?;
                     }
-                    if value.len() != loc.vlen {
+                    if loc.flags.inline_writer {
+                        // Converting inline_writer cell -> plain/head cell in place: `[vlen][val]`
+                        // overwrites starting at `loc.writer_off` (8 bytes earlier, always fits).
                         let new_vlen =
                             u16::try_from(value.len()).map_err(|_| LimboError::IntegerOverflow)?;
-                        w.write_at(loc.vlen_off, &new_vlen.to_le_bytes())?;
+                        w.write_at(loc.writer_off, &new_vlen.to_le_bytes())?;
+                        let vstart = loc
+                            .writer_off
+                            .checked_add(2)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                        if !value.is_empty() {
+                            w.write_at(vstart, &value)?;
+                        }
+                    } else {
+                        if value.len() != loc.vlen {
+                            let new_vlen = u16::try_from(value.len())
+                                .map_err(|_| LimboError::IntegerOverflow)?;
+                            w.write_at(loc.vlen_off, &new_vlen.to_le_bytes())?;
+                        }
+                        if !value.is_empty() {
+                            w.write_at(loc.vstart, &value)?;
+                        }
                     }
-                    w.write_at(loc.vstart, &value)?;
                     (None, false)
                 }
                 (Change::Put(value, flags), Ok(loc)) => {
+                    let lwm = strip_lwm();
                     let mut full = w.materialize();
                     page::remove(&mut full, loc.slot_idx)?;
-                    if page::insert_flagged(
+                    if page::insert_flagged_with_lwm(
                         &mut full,
                         loc.slot_idx,
                         key,
                         Tail::Value(&value),
                         flags,
+                        lwm,
                     )? {
                         (None, false)
                     } else {
-                        match self.split_and_insert(pool, &mut full, leaf, key, &value, flags) {
+                        match self.split_and_insert_with_lwm(
+                            pool,
+                            &mut full,
+                            leaf,
+                            (key, Tail::Value(&value), flags),
+                            SplitOpts {
+                                strip_le_ts: lwm,
+                                sequential_at_ins: false,
+                            },
+                        ) {
                             Ok(split) => {
                                 let grew = self.grow(pool, &split)?;
                                 (Some(split), grew)
                             }
                             Err(err) => {
                                 if let Some(old_val) = val_buf.get(..loc.vlen) {
+                                    let old_tail = match loc.inline_writer {
+                                        Some(writer) => Tail::InlineValue {
+                                            writer,
+                                            value: old_val,
+                                        },
+                                        None => Tail::Value(old_val),
+                                    };
                                     let _ = page::insert_flagged(
                                         &mut full,
                                         loc.slot_idx,
                                         key,
-                                        Tail::Value(old_val),
+                                        old_tail,
                                         loc.flags,
                                     );
                                 }
@@ -2491,6 +3284,9 @@ impl Tree {
                     }
                 }
                 (Change::Put(value, flags), Err(ins_idx)) => {
+                    let seq_ins = moves == 0
+                        && prev_ins_idx != u16::MAX
+                        && ins_idx == usize::from(prev_ins_idx).saturating_add(1);
                     if direct_insert_leaf(
                         &mut w,
                         DirectLeafInsert {
@@ -2499,34 +3295,187 @@ impl Tree {
                             key,
                             value: &value,
                             flags,
+                            inline_writer: None,
                         },
                         key_buf,
-                        val_buf,
                     )
                     .map_err(DirectPageErr::into_limbo)?
+                    .is_some()
                     {
+                        new_ins_idx = u16::try_from(ins_idx).unwrap_or(u16::MAX);
                         (None, false)
                     } else {
+                        let lwm = strip_lwm();
                         let mut full = w.materialize();
-                        if page::insert_flagged(
+                        if page::insert_flagged_with_lwm(
                             &mut full,
                             ins_idx,
                             key,
                             Tail::Value(&value),
                             flags,
+                            lwm,
                         )? {
+                            new_ins_idx = u16::try_from(ins_idx).unwrap_or(u16::MAX);
                             (None, false)
                         } else {
-                            let split =
-                                self.split_and_insert(pool, &mut full, leaf, key, &value, flags)?;
+                            let split = self.split_and_insert_with_lwm(
+                                pool,
+                                &mut full,
+                                leaf,
+                                (key, Tail::Value(&value), flags),
+                                SplitOpts {
+                                    strip_le_ts: lwm,
+                                    sequential_at_ins: seq_ins,
+                                },
+                            )?;
+                            let grew = self.grow(pool, &split)?;
+                            (Some(split), grew)
+                        }
+                    }
+                }
+                (Change::PutInline(value, writer), Ok(loc))
+                    if loc.flags.inline_writer && value.len() <= loc.vlen =>
+                {
+                    if loc.inline_writer != Some(writer) {
+                        w.write_u64_le_raw(loc.writer_off, writer)
+                            .map_err(DirectErr::into_limbo)?;
+                    }
+                    if value.len() != loc.vlen {
+                        let new_vlen =
+                            u16::try_from(value.len()).map_err(|_| LimboError::IntegerOverflow)?;
+                        w.write_at(loc.vlen_off, &new_vlen.to_le_bytes())?;
+                    }
+                    if !value.is_empty() {
+                        w.write_at(loc.vstart, &value)?;
+                    }
+                    writer_off_hint = u16::try_from(loc.writer_off)
+                        .ok()
+                        .zip(u16::try_from(loc.slot_idx).ok())
+                        .unwrap_or((0, 0));
+                    (None, false)
+                }
+                (Change::PutInline(value, writer), Ok(loc)) => {
+                    let lwm = strip_lwm();
+                    let flags = page::Flags::inline_live();
+                    let tail = Tail::InlineValue {
+                        writer,
+                        value: &value,
+                    };
+                    let mut full = w.materialize();
+                    page::remove(&mut full, loc.slot_idx)?;
+                    if page::insert_flagged_with_lwm(
+                        &mut full,
+                        loc.slot_idx,
+                        key,
+                        tail,
+                        flags,
+                        lwm,
+                    )? {
+                        (None, false)
+                    } else {
+                        match self.split_and_insert_with_lwm(
+                            pool,
+                            &mut full,
+                            leaf,
+                            (key, tail, flags),
+                            SplitOpts {
+                                strip_le_ts: lwm,
+                                sequential_at_ins: false,
+                            },
+                        ) {
+                            Ok(split) => {
+                                let grew = self.grow(pool, &split)?;
+                                (Some(split), grew)
+                            }
+                            Err(err) => {
+                                if let Some(old_val) = val_buf.get(..loc.vlen) {
+                                    let old_tail = match loc.inline_writer {
+                                        Some(old_w) => Tail::InlineValue {
+                                            writer: old_w,
+                                            value: old_val,
+                                        },
+                                        None => Tail::Value(old_val),
+                                    };
+                                    let _ = page::insert_flagged(
+                                        &mut full,
+                                        loc.slot_idx,
+                                        key,
+                                        old_tail,
+                                        loc.flags,
+                                    );
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                (Change::PutInline(value, writer), Err(ins_idx)) => {
+                    let seq_ins = moves == 0
+                        && prev_ins_idx != u16::MAX
+                        && ins_idx == usize::from(prev_ins_idx).saturating_add(1);
+                    let flags = page::Flags::inline_live();
+                    if let Some(woff) = direct_insert_leaf(
+                        &mut w,
+                        DirectLeafInsert {
+                            hdr: &hdr,
+                            ins_idx,
+                            key,
+                            value: &value,
+                            flags,
+                            inline_writer: Some(writer),
+                        },
+                        key_buf,
+                    )
+                    .map_err(DirectPageErr::into_limbo)?
+                    {
+                        new_ins_idx = u16::try_from(ins_idx).unwrap_or(u16::MAX);
+                        if new_ins_idx != u16::MAX {
+                            writer_off_hint = (woff, new_ins_idx);
+                        }
+                        (None, false)
+                    } else {
+                        let lwm = strip_lwm();
+                        let tail = Tail::InlineValue {
+                            writer,
+                            value: &value,
+                        };
+                        let mut full = w.materialize();
+                        if page::insert_flagged_with_lwm(&mut full, ins_idx, key, tail, flags, lwm)?
+                        {
+                            new_ins_idx = u16::try_from(ins_idx).unwrap_or(u16::MAX);
+                            (None, false)
+                        } else {
+                            let split = self.split_and_insert_with_lwm(
+                                pool,
+                                &mut full,
+                                leaf,
+                                (key, tail, flags),
+                                SplitOpts {
+                                    strip_le_ts: lwm,
+                                    sequential_at_ins: seq_ins,
+                                },
+                            )?;
                             let grew = self.grow(pool, &split)?;
                             (Some(split), grew)
                         }
                     }
                 }
             };
-            (out, split, grew)
+            let (final_leaf, final_frame_hint) = match &split {
+                Some(s) if cmp(key, &s.separator) != Order::Less => (s.right, s.right_hint),
+                _ => (leaf, leaf_frame_hint),
+            };
+            (
+                out,
+                split,
+                grew,
+                final_leaf,
+                writer_off_hint,
+                final_frame_hint,
+                new_ins_idx,
+            )
         };
+        d.last_write_leaf = (self.uid, final_leaf, final_frame_hint, new_ins_idx);
         #[cfg(test)]
         if grew {
             self.pause_after_root_split();
@@ -2564,7 +3513,269 @@ impl Tree {
                 );
             }
         }
-        Ok(out)
+        let (writer_off, slot_idx) = writer_off_hint;
+        Ok((
+            out,
+            InlineStampHint {
+                leaf: final_leaf,
+                frame: final_frame_hint,
+                writer_off,
+                slot_idx,
+            },
+        ))
+    }
+
+    /// Stamps `commit_ts` into an `INLINE_WRITER` leaf cell matching `expected_writer` in place,
+    /// probing `hint` (`leaf`, `frame`, `writer_off`) in O(1) directly on the leaf first (zero
+    /// page-table probe and zero leaf search on steady-state commits) and falling back cleanly to
+    /// `direct_search_leaf` / B-link right hops if a concurrent compaction or split moved the cell.
+    pub fn stamp_inline_writer(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        hint: InlineStampHint,
+        key: &[u8],
+        expected_writer: u64,
+        commit_ts: u64,
+    ) -> Result<()> {
+        let byte_order = self.is_byte_order();
+        let cmp = self.compare();
+        let (mut leaf, mut cur_hint) = if hint.leaf != 0 {
+            (hint.leaf, hint.frame)
+        } else {
+            (self.descend(pool, d, key)?.0, None)
+        };
+        let mut try_fast_off = hint.writer_off;
+        let mut moves = 0u64;
+        loop {
+            let (mut w, _) = pool.write_direct_hinted(leaf, cur_hint)?;
+            let (key_buf, val_buf) = d.scratch_mut();
+            if try_fast_off != 0 {
+                let woff = usize::from(try_fast_off);
+                try_fast_off = 0;
+                // Read word 0 only (`kind`, `level`, `content`) on the O(1) direct-stamp fast path.
+                let w0 = w.read_u64_le_raw(0).map_err(DirectErr::into_limbo)?;
+                let kind = u8::try_from(w0 & 0xff).unwrap_or(0);
+                let level = u8::try_from((w0 >> 8) & 0xff).unwrap_or(0);
+                let count = usize::try_from((w0 >> 16) & 0xffff).unwrap_or(0);
+                let content = usize::try_from((w0 >> 32) & 0xffff).unwrap_or(0);
+                let slot = usize::from(hint.slot_idx);
+                if kind == KIND_LEAF && level == 0 && slot < count.min(PAGE_MAX_SLOTS) {
+                    if let Some(cell_off) =
+                        woff.checked_sub(key.len()).and_then(|n| n.checked_sub(2))
+                    {
+                        if cell_off >= content
+                            && woff
+                                .checked_add(page::INLINE_WRITER_BYTES)
+                                .is_some_and(|end| end <= page::PAGE_SIZE)
+                            && direct_slot_offset(&w, slot).map_err(DirectPageErr::into_limbo)?
+                                == cell_off
+                        {
+                            let k_hdr =
+                                direct_u16(&w, cell_off).map_err(DirectPageErr::into_limbo)?;
+                            let hdr_ok = (k_hdr & page::INLINE_WRITER) != 0
+                                && usize::from(k_hdr & KEY_LEN_MASK) == key.len();
+                            let key_ok = hdr_ok
+                                && match <[u8; 8]>::try_from(key) {
+                                    Ok(arr) => {
+                                        w.read_u64_be_raw(cell_off.saturating_add(2))
+                                            .map_err(DirectErr::into_limbo)?
+                                            == u64::from_be_bytes(arr)
+                                    }
+                                    Err(_) => {
+                                        if let Some(dst) = key_buf.get_mut(..key.len()) {
+                                            w.read_at_raw(cell_off.saturating_add(2)..woff, dst)
+                                                .map_err(DirectErr::into_limbo)?;
+                                            dst == key
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                };
+                            if key_ok
+                                && w.read_u64_le_raw(woff).map_err(DirectErr::into_limbo)?
+                                    == expected_writer
+                            {
+                                w.write_u64_le_raw(woff, commit_ts)
+                                    .map_err(DirectErr::into_limbo)?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            let hdr = direct_header(&w).map_err(DirectPageErr::into_limbo)?;
+            if hdr.kind != KIND_LEAF || hdr.level != 0 {
+                drop(w);
+                try_fast_off = 0;
+                cur_hint = None;
+                leaf = self.descend(pool, d, key)?.0;
+                continue;
+            }
+            if direct_beyond(&w, &hdr, key, byte_order, cmp, key_buf)
+                .map_err(DirectPageErr::into_limbo)?
+            {
+                let right = hdr.right;
+                drop(w);
+                cur_hint = None;
+                leaf = step_right(pool, &mut moves, leaf, right)?;
+                continue;
+            }
+            if let Ok(loc) = direct_search_leaf(
+                &w,
+                DirectSearchSpec {
+                    hdr: &hdr,
+                    key,
+                    byte_order,
+                    cmp,
+                    read_value: false,
+                },
+                key_buf,
+                val_buf,
+            )
+            .map_err(DirectPageErr::into_limbo)?
+            {
+                if loc.flags.inline_writer && loc.inline_writer == Some(expected_writer) {
+                    w.write_u64_le_raw(loc.writer_off, commit_ts)
+                        .map_err(DirectErr::into_limbo)?;
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    /// Stamps a contiguous run of keys sharing `leaf_hint` under ONE exclusive leaf latch when
+    /// none split off the hinted page, falling back cleanly per key via [`Self::stamp_inline_writer`]
+    /// if any key moved right across a split.
+    pub fn stamp_inline_run(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        leaf_hint: u64,
+        keys: &[&[u8]],
+        expected_writer: u64,
+        commit_ts: u64,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.len() == 1 || leaf_hint == 0 {
+            let hint = InlineStampHint {
+                leaf: leaf_hint,
+                ..InlineStampHint::default()
+            };
+            for &key in keys {
+                self.stamp_inline_writer(pool, d, hint, key, expected_writer, commit_ts)?;
+            }
+            return Ok(());
+        }
+        let byte_order = self.is_byte_order();
+        let cmp = self.compare();
+        let mut spilled_start: Option<usize> = None;
+        {
+            let (key_buf, val_buf) = d.scratch_mut();
+            let mut w = pool.write_direct(leaf_hint)?;
+            let hdr = direct_header(&w).map_err(DirectPageErr::into_limbo)?;
+            if hdr.kind != KIND_LEAF || hdr.level != 0 {
+                spilled_start = Some(0);
+            } else {
+                for (i, &key) in keys.iter().enumerate() {
+                    if direct_beyond(&w, &hdr, key, byte_order, cmp, key_buf)
+                        .map_err(DirectPageErr::into_limbo)?
+                    {
+                        spilled_start = Some(i);
+                        break;
+                    }
+                    if let Ok(loc) = direct_search_leaf(
+                        &w,
+                        DirectSearchSpec {
+                            hdr: &hdr,
+                            key,
+                            byte_order,
+                            cmp,
+                            read_value: false,
+                        },
+                        key_buf,
+                        val_buf,
+                    )
+                    .map_err(DirectPageErr::into_limbo)?
+                    {
+                        if loc.flags.inline_writer && loc.inline_writer == Some(expected_writer) {
+                            w.write_u64_le_raw(loc.writer_off, commit_ts)
+                                .map_err(DirectErr::into_limbo)?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(start) = spilled_start {
+            let hint = InlineStampHint {
+                leaf: leaf_hint,
+                ..InlineStampHint::default()
+            };
+            for &key in keys.get(start..).unwrap_or(&[]) {
+                self.stamp_inline_writer(pool, d, hint, key, expected_writer, commit_ts)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes an uncommitted `INLINE_WRITER` leaf cell owned by `expected_writer` (used on abort
+    /// and savepoint rollback), starting directly at `leaf_hint`.
+    pub fn remove_inline_writer(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        leaf_hint: u64,
+        key: &[u8],
+        expected_writer: u64,
+    ) -> Result<()> {
+        let byte_order = self.is_byte_order();
+        let cmp = self.compare();
+        let mut leaf = if leaf_hint != 0 {
+            leaf_hint
+        } else {
+            self.descend(pool, d, key)?.0
+        };
+        let mut moves = 0u64;
+        loop {
+            let mut w = pool.write_direct(leaf)?;
+            let hdr = direct_header(&w).map_err(DirectPageErr::into_limbo)?;
+            if hdr.kind != KIND_LEAF || hdr.level != 0 {
+                drop(w);
+                leaf = self.descend(pool, d, key)?.0;
+                continue;
+            }
+            let (key_buf, val_buf) = d.scratch_mut();
+            if direct_beyond(&w, &hdr, key, byte_order, cmp, key_buf)
+                .map_err(DirectPageErr::into_limbo)?
+            {
+                let right = hdr.right;
+                drop(w);
+                leaf = step_right(pool, &mut moves, leaf, right)?;
+                continue;
+            }
+            if let Ok(loc) = direct_search_leaf(
+                &w,
+                DirectSearchSpec {
+                    hdr: &hdr,
+                    key,
+                    byte_order,
+                    cmp,
+                    read_value: false,
+                },
+                key_buf,
+                val_buf,
+            )
+            .map_err(DirectPageErr::into_limbo)?
+            {
+                if loc.flags.inline_writer && loc.inline_writer == Some(expected_writer) {
+                    direct_remove_slot(&mut w, hdr.count, loc.slot_idx)
+                        .map_err(DirectPageErr::into_limbo)?;
+                }
+            }
+            return Ok(());
+        }
     }
 
     /// The value under `key`, if any.
@@ -2633,32 +3844,28 @@ impl Tree {
         })
     }
 
-    /// Splits the full, latched `w` (page `no`) into it and a new page, inserts `key`'s cell into
-    /// whichever half covers it, and returns the separator and the new page for the parent.
-    fn split_and_insert(
+    /// Splits the full, latched `w` (page `no`) into it and a new page, inserts `new`'s cell into
+    /// whichever half covers it (applying [`SplitOpts`]), and returns the separator and the new
+    /// page for the parent.
+    fn split_and_insert_with_lwm(
         &self,
         pool: &Pool,
         w: &mut [u8],
         no: u64,
-        key: &[u8],
-        value: &[u8],
-        flags: page::Flags,
+        new: (&[u8], Tail<'_>, page::Flags),
+        opts: SplitOpts,
     ) -> Result<Split> {
         let cmp = self.compare();
         let level = page::level(w)?;
         let root = self.reserve_root(pool, no, level)?;
         let right_no = pool.allocate()?;
-        let mut right = pool.write(right_no)?;
-        let separator = page::split(
-            w,
-            &mut right,
-            right_no,
-            (key, Tail::Value(value), flags),
-            cmp,
-        )?;
+        let (dw, right_hint) = pool.write_direct_hinted(right_no, None)?;
+        let mut right = dw.materialize();
+        let separator = page::split_with_lwm(w, &mut right, right_no, new, cmp, opts)?;
         Ok(Split {
             left: no,
             right: right_no,
+            right_hint,
             separator,
             level,
             root,
@@ -2689,13 +3896,15 @@ impl Tree {
         let mut split = first;
         let mut levels = path.iter();
         let mut key_buf = [0u8; page::MAX_CELL];
-        let mut shift_buf = [0u8; page::MAX_CELL];
-        for _ in 0..MAX_LEVELS {
+        for lvl in 0..MAX_LEVELS {
             let parent = match levels.next() {
                 Some(&p) => p,
                 // The tree grew since the descent: the parent is found from the root, which is
                 // above this split's page (a split root grows before its latch goes).
-                None => self.parent_of(pool, d, &split)?,
+                None => {
+                    d.clear_last_leaf();
+                    self.parent_of(pool, d, &split)?
+                }
             };
             let mut node = parent;
             let mut moves = 0u64;
@@ -2720,30 +3929,37 @@ impl Tree {
                     &split.separator,
                     split.right,
                     &mut key_buf,
-                    &mut shift_buf,
                 )
                 .map_err(DirectPageErr::into_limbo)?
                 {
                     drop(dw);
                     self.inner_epoch.fetch_add(1, Ordering::Release);
+                    if moves > 0 {
+                        d.update_cached_path_level(self.uid, lvl, node);
+                    }
                     return Ok(());
                 }
                 let mut w = dw.materialize();
                 if page::insert(&mut w, at, &split.separator, Tail::Child(split.right))? {
                     drop(w);
                     self.inner_epoch.fetch_add(1, Ordering::Release);
+                    if moves > 0 {
+                        d.update_cached_path_level(self.uid, lvl, node);
+                    }
                     return Ok(());
                 }
                 let next = self.split_inner(pool, &mut w, node, &split)?;
                 if self.grow(pool, &next)? {
                     drop(w);
                     self.inner_epoch.fetch_add(1, Ordering::Release);
+                    d.clear_last_leaf();
                     #[cfg(test)]
                     self.pause_after_root_split();
                     return Ok(());
                 }
                 drop(w);
                 self.inner_epoch.fetch_add(1, Ordering::Release);
+                d.clear_last_leaf();
                 break next;
             };
             split = next;
@@ -2772,6 +3988,7 @@ impl Tree {
         Ok(Split {
             left: no,
             right: right_no,
+            right_hint: None,
             separator,
             level,
             root,
@@ -2862,9 +4079,11 @@ impl Tree {
                     if from.is_some_and(|f| cmp(k, f) == Order::Less) {
                         continue;
                     }
+                    let (flags, inline_writer, value) = page::leaf_cell(&page_buf, i)?;
                     let cell = Cell {
-                        flags: page::flags(&page_buf, i)?,
-                        value: page::value(&page_buf, i)?,
+                        flags,
+                        inline_writer,
+                        value,
                     };
                     if !f(k, cell)? {
                         return Ok(());
@@ -2884,9 +4103,11 @@ impl Tree {
                 if from.is_some_and(|f| cmp(k, f) == Order::Less) {
                     continue;
                 }
+                let (flags, inline_writer, value) = page::leaf_cell(&r, i)?;
                 let cell = Cell {
-                    flags: page::flags(&r, i)?,
-                    value: page::value(&r, i)?,
+                    flags,
+                    inline_writer,
+                    value,
                 };
                 if !f(k, cell)? {
                     return Ok(());
@@ -2919,39 +4140,52 @@ impl Tree {
     }
 
     /// Drops removed rows' tombstone cells on recovery (no snapshot outlives the process, decision
-    /// 8). Live cells whose `versioned` bit is set remain universally visible when `t.heads` is
-    /// empty (`head_state == 0`), so leaves without tombstones stay clean and avoid dirtying
-    /// multi-GB databases on reopen; leaves that do hold tombstones clear both tombstones and
-    /// `versioned` flags under one write latch.
+    /// 8), and inline cells still naming an open writer (`TX | id`): the checkpoint's corrections
+    /// and the replay put every change committed by then back as a plain cell, so one still
+    /// naming its writer is a change no transaction committed. Live cells whose `versioned` bit
+    /// is set remain universally visible when `t.heads` is empty (`head_state == 0`), so leaves
+    /// holding neither stay clean and avoid dirtying multi-GB databases on reopen; leaves that do
+    /// drop both and clear `versioned` flags under one write latch.
     pub fn clear_versions(&self, pool: &Pool, d: &mut Descender) -> Result<()> {
+        let dead = |p: &[u8], i: usize| -> Result<bool> {
+            let f = page::flags(p, i)?;
+            Ok(f.removed
+                || (f.inline_writer && page::leaf_cell(p, i)?.1.is_some_and(page::unstamped)))
+        };
         let mut leaf = self.leftmost(pool, d)?;
         let mut moves = 0u64;
         loop {
-            let (has_removed, right) = {
+            let (has_dead, right) = {
                 let r = pool.read(leaf)?;
-                let mut has_removed = false;
+                let mut has_dead = false;
                 for i in 0..page::count(&r)? {
-                    if page::flags(&r, i)?.removed {
-                        has_removed = true;
+                    if dead(&r, i)? {
+                        has_dead = true;
                         break;
                     }
                 }
-                (has_removed, page::right(&r)?)
+                (has_dead, page::right(&r)?)
             };
-            if has_removed {
+            if has_dead {
                 let mut w = pool.write(leaf)?;
+                let mut has_inline = false;
                 // Each turn removes a cell or moves past one.
                 let mut i = 0usize;
                 while i < page::count(&w)? {
-                    let f = page::flags(&w, i)?;
-                    if f.removed {
+                    if dead(&w, i)? {
                         page::remove(&mut w, i)?;
                         continue;
                     }
-                    if f.versioned {
+                    let f = page::flags(&w, i)?;
+                    if f.inline_writer {
+                        has_inline = true;
+                    } else if f.versioned {
                         page::set_flags(&mut w, i, page::Flags::default())?;
                     }
                     i = i.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                }
+                if has_inline {
+                    page::compact_stripping_inline(&mut w, u64::MAX)?;
                 }
             }
             match right {
@@ -3101,10 +4335,12 @@ impl Tree {
     }
 }
 
-/// A key's cell as a tree hands it to a callback: its flags and its value, in the latched page.
+/// A key's cell as a tree hands it to a callback: its flags, optional inline MVCC writer, and its
+/// value, in the latched page.
 #[derive(Clone, Copy, Debug)]
 pub struct Cell<'a> {
     pub flags: page::Flags,
+    pub inline_writer: Option<u64>,
     pub value: &'a [u8],
 }
 
@@ -3115,6 +4351,8 @@ pub enum Change<'a> {
     Keep,
     /// Puts this value with these flags (the cell made if there was none).
     Put(Cow<'a, [u8]>, page::Flags),
+    /// Puts this value with an 8-byte inline MVCC writer (`VERSIONED | INLINE_WRITER`).
+    PutInline(Cow<'a, [u8]>, u64),
     /// Sets the cell's flags.
     Mark(page::Flags),
     /// Removes the cell.
@@ -3124,9 +4362,9 @@ pub enum Change<'a> {
 /// Outcome of [`Tree::insert_sorted_fresh_leaf_batch`] for a strictly ascending slice of rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeafBatchOutcome {
-    /// Inserted `count` consecutive rows starting at index `0` into one leaf under a single latch
+    /// Inserted `count` consecutive rows starting at index `0` into `leaf` under a single latch
     /// and seqlock publish.
-    Inserted(usize),
+    Inserted { count: usize, leaf: u64 },
     /// `rows[0]` already exists on the leaf or was declined by `on_accept`; caller handles it via
     /// the single-row path.
     ExistingFirst,
@@ -3570,6 +4808,7 @@ fn free_slots(
 struct Split {
     left: u64,
     right: u64,
+    right_hint: Option<PoolFrameHint>,
     separator: Vec<u8>,
     level: u8,
     /// The page taken to become the new root when `left` was the root ([`Tree::reserve_root`]).
@@ -3588,6 +4827,99 @@ mod tests {
 
     fn key(n: u64) -> Vec<u8> {
         n.to_be_bytes().to_vec()
+    }
+
+    /// The ascending keys of each shape a rowid table holds: dense, sparse, skewed, a lone key,
+    /// none, the extremes of `i64` (as `rowid_key` orders them), and duplicates-free gaps.
+    fn search_shapes() -> Vec<(&'static str, Vec<u64>)> {
+        let rowid = |r: i64| u64::from_be_bytes(super::super::cursor::rowid_key(r));
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut sparse: Vec<u64> = (0..300)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            })
+            .collect();
+        sparse.sort_unstable();
+        sparse.dedup();
+        vec![
+            ("empty", Vec::new()),
+            ("one", vec![rowid(7)]),
+            ("dense", (1..=120).map(rowid).collect()),
+            (
+                "dense_with_holes",
+                (1..=200).filter(|r| r % 7 != 0).map(rowid).collect(),
+            ),
+            ("skewed", (0..60).map(|e| rowid(1i64 << e)).collect()),
+            ("negative", (-150..-30).map(rowid).collect()),
+            (
+                "extremes",
+                vec![
+                    rowid(i64::MIN),
+                    rowid(-1),
+                    rowid(0),
+                    rowid(1),
+                    rowid(i64::MAX),
+                ],
+            ),
+            ("sparse_u64", sparse),
+        ]
+    }
+
+    /// Do: search every key, every gap between keys, below the least and above the greatest,
+    /// from no guess and from every slot as the guess. Expect: `guided_search` answers exactly as
+    /// `slice::binary_search` (`AC-NS.2.1`), within `2 * (log2(n) + 1) + 1` probes.
+    #[test]
+    fn guided_search_matches_binary_search_from_any_guess() {
+        for (shape, keys) in search_shapes() {
+            let mut targets: Vec<u64> = Vec::new();
+            for &k in &keys {
+                targets.extend([k.wrapping_sub(1), k, k.wrapping_add(1)]);
+            }
+            targets.extend([0, u64::MAX]);
+            let n = keys.len();
+            let bound = 2 * (usize::BITS - n.leading_zeros()) as usize + 1;
+            let guesses: Vec<Option<usize>> =
+                std::iter::once(None).chain((0..=n).map(Some)).collect();
+            for &target in &targets {
+                let want = keys.binary_search(&target);
+                for &guess in &guesses {
+                    let mut probes = 0usize;
+                    let got = guided_search(n, guess, |i| {
+                        probes += 1;
+                        Ok(keys[i].cmp(&target))
+                    })
+                    .unwrap();
+                    assert_eq!(got, want, "{shape}: target {target:#x} guess {guess:?}");
+                    assert!(
+                        probes <= bound.max(1),
+                        "{shape}: {probes} probes > {bound} for target {target:#x} guess {guess:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Do: interpolate each key of a dense run of rowids between the run's fences. Expect: the
+    /// key's own slot (one probe on densely packed keys); `None` outside `[lo, hi)` or for an
+    /// empty or inverted span; an in-range slot for skewed keys.
+    #[test]
+    fn interpolation_lands_on_dense_keys_and_refuses_outside_fences() {
+        let rowid = |r: i64| u64::from_be_bytes(super::super::cursor::rowid_key(r));
+        let keys: Vec<u64> = (500..560).map(rowid).collect();
+        let (lo, hi) = (rowid(500), rowid(560));
+        for (slot, &k) in keys.iter().enumerate() {
+            assert_eq!(interpolate_index(k, lo, hi, keys.len()), Some(slot));
+        }
+        assert_eq!(interpolate_index(rowid(499), lo, hi, keys.len()), None);
+        assert_eq!(interpolate_index(hi, lo, hi, keys.len()), None);
+        assert_eq!(interpolate_index(lo, lo, lo, keys.len()), None);
+        assert_eq!(interpolate_index(lo, hi, lo, keys.len()), None);
+        assert_eq!(interpolate_index(lo, lo, hi, 0), None);
+        let wide = interpolate_index(u64::MAX - 1, 0, u64::MAX, 4096);
+        assert!(wide.is_some_and(|slot| slot < 4096), "{wide:?}");
     }
 
     /// Do: put, replace and remove 20,000 random keys with values of random sizes in one tree.
@@ -3841,11 +5173,12 @@ mod tests {
                     &mut d,
                     &pairs_even[pos..],
                     page::Flags::default(),
-                    |_| Ok(true),
+                    None,
+                    |_, _| Ok(true),
                 )
                 .unwrap()
             {
-                LeafBatchOutcome::Inserted(n) if n > 0 => {
+                LeafBatchOutcome::Inserted { count: n, .. } if n > 0 => {
                     for (k, v) in &pairs_even[pos..pos + n] {
                         want.insert(k.to_vec(), v.to_vec());
                     }
@@ -3875,11 +5208,12 @@ mod tests {
                     &mut d,
                     &pairs_odd[pos..],
                     page::Flags::default(),
-                    |_| Ok(true),
+                    None,
+                    |_, _| Ok(true),
                 )
                 .unwrap()
             {
-                LeafBatchOutcome::Inserted(n) if n > 0 => {
+                LeafBatchOutcome::Inserted { count: n, .. } if n > 0 => {
                     for (k, v) in &pairs_odd[pos..pos + n] {
                         want.insert(k.to_vec(), v.to_vec());
                     }
@@ -3900,7 +5234,8 @@ mod tests {
                 &mut d,
                 &[pairs_even[10]],
                 page::Flags::default(),
-                |_| Ok(true),
+                None,
+                |_, _| Ok(true),
             )
             .unwrap();
         assert_eq!(dup_outcome, LeafBatchOutcome::ExistingFirst);
@@ -3911,6 +5246,36 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn sequential_splits_past_inner_split_keep_cached_path_fresh() {
+        let pool = Pool::new(2_048);
+        let tree = Tree::create(&pool, bytes()).unwrap();
+        tree.mark_byte_order();
+        let mut d = Descender::new();
+        let val = [0xABu8; 320];
+        // ~11 cells per leaf * ~220 children per inner page => ~2,500 inserts forces >1 inner split.
+        for i in 1u64..=3_200 {
+            let k = i.to_be_bytes();
+            tree.put(&pool, &mut d, &k, &val).unwrap();
+        }
+        // After the last insert, the cached leaf's parent (`path_pages[0]`) must cover the
+        // current rightmost leaf directly (its right link must be None, not an old left sibling
+        // from before the inner split).
+        let cached = d
+            .fast_inner
+            .as_ref()
+            .and_then(|c| c.last_leaf)
+            .expect("sequential puts cache last_leaf");
+        assert!(cached.path_len >= 2, "tree must reach at least height 2");
+        let cached_parent = cached.path_pages[0];
+        let parent_img = pool.read(cached_parent).unwrap();
+        assert_eq!(
+            page::right(&parent_img).unwrap(),
+            None,
+            "cached parent inner page must advance past inner splits instead of staying stale"
+        );
     }
 
     /// AC-NS.2.1: a descender that followed an inner page's right link before the split reached the

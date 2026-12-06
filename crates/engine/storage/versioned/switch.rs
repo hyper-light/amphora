@@ -19,6 +19,7 @@ use super::blink::{Comparator, Descender};
 use super::cursor::{rowid_key, Access, KeyOrder, SharedTxn, VersionedCursor};
 use super::disk::{Disk, Files, Simulated};
 use super::durable::Database as VDatabase;
+use super::epoch_slots::WorkerTable;
 use super::memory::Source;
 use super::overflow;
 use super::pool::Room;
@@ -592,9 +593,10 @@ impl Level {
     }
 }
 
-/// Per-statement cached tree handle, [`Descender`], and scratch buffer for
-/// [`Switch::read_rowid_point_fast`], avoiding per-query `Arc<VTree>` refcount churn and
-/// `Descender` inner-page cache rebuilds across `Statement::reset()`.
+/// Per-statement cached tree handle, [`Descender`], leased read snapshot slot, and scratch buffer
+/// for [`Switch::read_rowid_point_fast`], avoiding per-query `Arc<VTree>` refcount churn,
+/// `WorkerSlot::in_use` CAS churn, and `Descender` inner-page cache rebuilds across
+/// `Statement::reset()`.
 #[derive(Default)]
 pub(crate) struct FastRowidCache {
     epoch: u64,
@@ -602,6 +604,15 @@ pub(crate) struct FastRowidCache {
     vtree: Option<Arc<VTree>>,
     descender: Descender,
     scratch: Vec<u8>,
+    leased_slot: Option<(Arc<WorkerTable>, usize)>,
+}
+
+impl Drop for FastRowidCache {
+    fn drop(&mut self) {
+        if let Some((workers, slot)) = self.leased_slot.take() {
+            workers.release_read_snapshot_slot(slot);
+        }
+    }
 }
 
 /// Outcome of [`Switch::read_rowid_point_fast`].
@@ -882,6 +893,13 @@ pub struct Switch {
 
 impl Drop for Switch {
     fn drop(&mut self) {
+        // AC-NS.2.1: a transaction still open here rolls back, so its versions, its count among
+        // each tree's writers, and the waits on it end with it.
+        if !self.is_idle_clean() {
+            if let Err(error) = self.finish(true) {
+                tracing::error!(target: "amphora.versioned", event = "rollback_failed", %error);
+            }
+        }
         if SyncMode::from_u8(self.sync_mode.swap(SyncMode::Full as u8, Ordering::AcqRel))
             == SyncMode::Deferred
         {
@@ -1877,25 +1895,39 @@ impl Switch {
         } else {
             None
         };
-        let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
-        let hint = if raw_hint == usize::MAX {
-            None
-        } else {
-            Some(raw_hint)
+        let workers = self.db.v.clock.snap_workers();
+        let slot = match cache.leased_slot.as_ref() {
+            Some((held_workers, slot)) if Arc::ptr_eq(held_workers, workers) => *slot,
+            _ => {
+                if let Some((old_workers, old_slot)) = cache.leased_slot.take() {
+                    old_workers.release_read_snapshot_slot(old_slot);
+                }
+                let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
+                let hint = if raw_hint == usize::MAX {
+                    None
+                } else {
+                    Some(raw_hint)
+                };
+                let Ok(acquired) = self.db.v.clock.acquire_leased_read_slot(hint) else {
+                    return Ok(FastRowidOutcome::Fallback);
+                };
+                self.last_snap_slot.store(acquired, Ordering::Relaxed);
+                cache.leased_slot = Some((Arc::clone(workers), acquired));
+                acquired
+            }
         };
-        let Some((slot, snap)) = self.db.v.clock.pin_durable_read_snapshot_slot(hint)? else {
+        let Some(snap) = self.db.v.clock.pin_leased_durable_read_snapshot(slot)? else {
             return Ok(FastRowidOutcome::Fallback);
         };
-        self.last_snap_slot.store(slot, Ordering::Relaxed);
 
-        struct SlotReleaseGuard<'a>(&'a Clock, usize);
-        impl Drop for SlotReleaseGuard<'_> {
+        struct LeasedUnpinGuard<'a>(&'a Clock, usize);
+        impl Drop for LeasedUnpinGuard<'_> {
             #[inline]
             fn drop(&mut self) {
-                self.0.close_snapshot_slot(self.1);
+                self.0.unpin_leased_read_snapshot(self.1);
             }
         }
-        let guard = SlotReleaseGuard(&self.db.v.clock, slot);
+        let guard = LeasedUnpinGuard(&self.db.v.clock, slot);
 
         let safe = !self.needs_latest_snapshot(snap.start, false)
             && (!is_ssi
@@ -2281,53 +2313,127 @@ impl Switch {
     ) -> Result<Option<Ts>> {
         let mode = self.sync_mode();
         let durable = mode == SyncMode::Full;
-        let fast_read_snap = {
-            let mut state = self.state.lock();
-            if let ActiveTx::ReadOnlySnap {
-                slot,
-                ssi_seq_before,
-                ..
-            } = state.tx
-            {
-                if with.is_none()
-                    && state.made.is_empty()
-                    && state.dropped.is_empty()
-                    && state.undone.is_empty()
-                    && state.statements.is_empty()
-                    && state.named.is_empty()
-                {
-                    state.tx = ActiveTx::None;
-                    Some((slot, ssi_seq_before))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((slot, ssi_seq_before)) = fast_read_snap {
-            self.db.v.clock.close_snapshot_slot(slot);
-            if !rollback {
-                if let Some(seq_before) = ssi_seq_before {
-                    if self.db.v.clock.out_first_seq() != seq_before {
-                        return Err(LimboError::SerializationFailure);
-                    }
-                }
-                if durable && self.owes.load(Ordering::Acquire) != 0 {
-                    self.clear_owed_through(self.db.durable());
-                }
-            }
-            return Ok(None);
-        }
+        let mut pending_durable_ts: Option<Ts> = None;
+        let mut in_place_done: Option<Result<()>> = None;
         let (made, dropped, mut gone, active_tx) = {
             let mut state = self.state.lock();
-            state.statements.clear();
-            state.named.clear();
-            let made = std::mem::take(&mut state.made);
-            let dropped = std::mem::take(&mut state.dropped);
-            let gone = std::mem::take(&mut state.undone);
-            let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-            (made, dropped, gone, active_tx)
+            let clean_meta = state.made.is_empty()
+                && state.dropped.is_empty()
+                && state.undone.is_empty()
+                && state.statements.is_empty()
+                && state.named.is_empty();
+            if clean_meta && with.is_none() {
+                if let ActiveTx::ReadOnlySnap {
+                    slot,
+                    ssi_seq_before,
+                    ..
+                } = state.tx
+                {
+                    state.tx = ActiveTx::None;
+                    drop(state);
+                    self.db.v.clock.close_snapshot_slot(slot);
+                    if !rollback {
+                        if let Some(seq_before) = ssi_seq_before {
+                            if self.db.v.clock.out_first_seq() != seq_before {
+                                return Err(LimboError::SerializationFailure);
+                            }
+                        }
+                        if durable && self.owes.load(Ordering::Acquire) != 0 {
+                            self.clear_owed_through(self.db.durable());
+                        }
+                    }
+                    return Ok(None);
+                }
+                if !rollback && matches!(state.tx, ActiveTx::Txn(_)) {
+                    let prev_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
+                    if let ActiveTx::Txn(mut s) = prev_tx {
+                        let ran_in_place =
+                            if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut) {
+                                if let Some(txn) = slot_opt.as_mut() {
+                                    if txn.wrote() && txn.can_recycle_in_place() {
+                                        let durability = match mode {
+                                            SyncMode::Full => {
+                                                super::durable::CommitDurability::GroupFlusher
+                                            }
+                                            SyncMode::Deferred => {
+                                                super::durable::CommitDurability::Deferred
+                                            }
+                                            SyncMode::Off => {
+                                                super::durable::CommitDurability::Unflushed
+                                            }
+                                        };
+                                        let res = {
+                                            let mut d = self.d.lock();
+                                            self.db.commit_opt_with_routed_in_place(
+                                                txn,
+                                                &mut d,
+                                                durability,
+                                                None::<fn() -> Result<()>>,
+                                            )
+                                        };
+                                        match res {
+                                            Ok((ts, _)) => {
+                                                self.last_commit_ts.store(ts, Ordering::Release);
+                                                match durability {
+                                                super::durable::CommitDurability::GroupFlusher => {
+                                                    self.owes.fetch_max(ts, Ordering::Release);
+                                                    pending_durable_ts = Some(ts);
+                                                }
+                                                super::durable::CommitDurability::SyncInline => {
+                                                    self.clear_owed_through(ts);
+                                                }
+                                                super::durable::CommitDurability::Unflushed
+                                                | super::durable::CommitDurability::Deferred => {
+                                                    self.owes.fetch_max(ts, Ordering::Release);
+                                                }
+                                            }
+                                                in_place_done = Some(Ok(()));
+                                                true
+                                            }
+                                            Err(e) => {
+                                                *slot_opt = None;
+                                                in_place_done = Some(Err(e));
+                                                true
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                        if ran_in_place {
+                            if state.spare_txn.is_none() {
+                                state.spare_txn =
+                                    Some(if in_place_done.as_ref().is_some_and(Result::is_ok) {
+                                        SpareTxn::Warm(s)
+                                    } else {
+                                        SpareTxn::Empty(s)
+                                    });
+                            }
+                            (Vec::new(), Vec::new(), Vec::new(), ActiveTx::None)
+                        } else {
+                            (Vec::new(), Vec::new(), Vec::new(), ActiveTx::Txn(s))
+                        }
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), prev_tx)
+                    }
+                } else {
+                    let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
+                    (Vec::new(), Vec::new(), Vec::new(), active_tx)
+                }
+            } else {
+                state.statements.clear();
+                state.named.clear();
+                let made = std::mem::take(&mut state.made);
+                let dropped = std::mem::take(&mut state.dropped);
+                let gone = std::mem::take(&mut state.undone);
+                let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
+                (made, dropped, gone, active_tx)
+            }
         };
         let (shared, read_snap_ended) = match active_tx {
             ActiveTx::None => (None, None),
@@ -2342,10 +2448,8 @@ impl Switch {
             ActiveTx::Txn(s) => (Some(s), None),
         };
         let mut returned_scratch: Option<TxnScratch> = None;
-        let mut pending_durable_ts: Option<Ts> = None;
-        let mut in_place_done: Option<Result<()>> = None;
         let mut shared = shared;
-        if !rollback && with.is_none() {
+        if in_place_done.is_none() && !rollback && with.is_none() {
             if let Some(mut s) = shared.take() {
                 let ran_in_place = if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut)
                 {
@@ -2569,6 +2673,98 @@ mod tests {
             stmt.run_collect_rows().unwrap(),
             vec![vec![crate::Value::from_i64(1000)]]
         );
+    }
+
+    /// AC-NS.2.1: do: a switch beside the connection's holds a transaction that wrote a row of
+    /// `t`, and is dropped with it still open. Expect: the transaction rolled back as the switch
+    /// goes: `t` counted with one writer before, none after, so no wait for `t`'s writers to end
+    /// is left waiting on it, and `t` still empty to the connection.
+    #[test]
+    fn a_switch_dropped_with_its_transaction_open_rolls_it_back() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
+        let (conn, tree) = conn_with_t();
+        let main = conn.versioned.as_ref().unwrap().clone();
+        let beside = super::Switch::new(main.storage.clone());
+        hold_a_write(&beside, tree);
+        drop(beside);
+        assert_eq!(main.db.v.clock.writers_of(tree), 0);
+        let rows = conn
+            .prepare("SELECT count(*) FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, vec![vec![crate::Value::from_i64(0)]]);
+    }
+
+    /// AC-NS.2.1: do: a connection in autocommit, with no transaction of its own begun, is
+    /// dropped while its switch holds an open transaction that wrote a row of `t` (a nested or
+    /// cut-short statement's), the switch kept alive past the connection. Expect: the
+    /// connection's drop rolls that transaction back: `t` counted with one writer before, none
+    /// after.
+    #[test]
+    fn a_connection_dropped_with_its_switchs_transaction_open_rolls_it_back() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
+        let (conn, tree) = conn_with_t();
+        let main = conn.versioned.as_ref().unwrap().clone();
+        hold_a_write(&main, tree);
+        assert!(conn.get_auto_commit());
+        drop(conn);
+        assert_eq!(main.db.v.clock.writers_of(tree), 0);
+    }
+
+    /// AC-NS.2.1: do: a connection in autocommit, with no transaction of its own begun, is
+    /// closed while its switch holds an open transaction that wrote a row of `t` (a nested or
+    /// cut-short statement's), the switch kept alive past the connection. Expect: the close
+    /// returns `Ok` having rolled that transaction back: `t` counted with one writer before,
+    /// none after, though the closed connection's drop rolls back nothing.
+    #[test]
+    fn a_connection_closed_with_its_switchs_transaction_open_rolls_it_back() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
+        let (conn, tree) = conn_with_t();
+        let main = conn.versioned.as_ref().unwrap().clone();
+        hold_a_write(&main, tree);
+        assert!(conn.get_auto_commit());
+        conn.close().unwrap();
+        assert_eq!(main.db.v.clock.writers_of(tree), 0);
+    }
+
+    /// A connection on versioned storage with a table `t`, and `t`'s tree.
+    fn conn_with_t() -> (Arc<crate::Connection>, u64) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y TEXT)")
+            .unwrap();
+        let rows = conn
+            .prepare("SELECT rootpage FROM sqlite_schema WHERE name = 't'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let root = (1..64)
+            .find(|n| rows.first().and_then(|r| r.first()) == Some(&crate::Value::from_i64(*n)))
+            .unwrap();
+        (conn, super::tree_of(root).unwrap())
+    }
+
+    /// Makes `switch`'s transaction an open one that wrote a row of tree `tree`.
+    fn hold_a_write(switch: &super::Switch, tree: u64) {
+        let v = &switch.db.v;
+        let t = v.tree(tree).unwrap();
+        let mut d = super::Descender::new();
+        let mut txn = v.clock.begin().unwrap();
+        t.put(
+            &v.pool,
+            &mut d,
+            &v.clock,
+            &mut txn,
+            &7u64.to_be_bytes(),
+            b"x",
+        )
+        .unwrap();
+        assert_eq!(v.clock.writers_of(tree), 1);
+        switch.state.lock().tx = super::ActiveTx::Txn(Arc::new(super::Mutex::new(Some(txn))));
     }
 
     /// AUDIT 2.4, AC-NS.2.1: do autocommit SELECTs, then an INSERT; expect the SELECTs to log

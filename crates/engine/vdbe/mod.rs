@@ -932,6 +932,10 @@ pub struct ProgramState {
     pub(crate) index_methods_finalized: bool,
     cursor_seqs: Vec<i64>,
     registers: Box<[Register]>,
+    /// Reusable serialized record buffer retained across same-statement `reset()` calls
+    /// (bounded by `storage::versioned::page::PAGE_SIZE`) so repeated `MakeRecord` executions
+    /// avoid per-row heap allocation/deallocation churn.
+    pub(crate) recycled_record_buf: Option<crate::types::RecordBuf>,
     /// Trace state: register snapshot for diffing.
     pre_op_registers: Option<Box<[String]>>,
     pub(crate) result_row: Option<Row>,
@@ -1496,6 +1500,7 @@ impl ProgramState {
             index_methods_finalized: false,
             cursor_seqs,
             registers,
+            recycled_record_buf: None,
             pre_op_registers: None,
             result_row: None,
             last_compare: None,
@@ -1830,10 +1835,21 @@ impl ProgramState {
         }
         self.index_method_finalize_subprogram = 0;
         self.index_methods_finalized = false;
+        if max_registers.is_some() {
+            self.recycled_record_buf = None;
+        }
         for r in self.registers.iter_mut() {
             match r {
                 Register::Value(Value::Null) => {}
                 Register::Value(v) => *v = Value::Null,
+                Register::Record(rec)
+                    if max_registers.is_none()
+                        && self.recycled_record_buf.is_none()
+                        && rec.get_payload().len()
+                            <= crate::storage::versioned::page::PAGE_SIZE =>
+                {
+                    self.recycled_record_buf = Some(r.take_buf());
+                }
                 _ => r.set_null(),
             }
         }
