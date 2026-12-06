@@ -1154,10 +1154,39 @@ impl Switch {
     /// depends on `start` while that is past `durable_published`.
     #[inline]
     pub(crate) fn read_at(&self, start: Ts) {
-        self.last_read_snapshot_ts.store(start, Ordering::Release);
+        self.last_read_snapshot_ts
+            .fetch_max(start, Ordering::AcqRel);
         if start > self.db.durable_published() {
             self.depend_on(start);
         }
+    }
+
+    /// A read at snapshot `start` outside the connection's transaction (a blob handle whose
+    /// transaction ended, `PRAGMA integrity_check`), held to what a statement's own read is: at
+    /// `FULL` it returns once `start` is durable, and at `OFF` the commits it may show are owed
+    /// to the next `FULL` reader (T-T1.3.1).
+    pub(crate) fn settle_external_read(&self, start: Ts) -> Result<()> {
+        if self.sync_mode() == SyncMode::Off {
+            self.db.record_unflushed_external(start);
+        }
+        self.settle_read_ts(start)?;
+        self.read_at(start);
+        Ok(())
+    }
+
+    /// A refusal returned outside the connection's transaction (a blob handle expired by another
+    /// connection's write), bounded by the newest commit made, as [`Switch::refused`] bounds one,
+    /// and settled as [`Switch::settle_external_read`] settles a read.
+    pub(crate) fn settle_external_refusal(&self) -> Result<()> {
+        let newest = self.db.newest();
+        if self.sync_mode() == SyncMode::Off {
+            self.db.record_unflushed_external(newest);
+        }
+        self.settle_read_ts(newest)?;
+        if newest > self.db.durable_published() {
+            self.depend_on(newest);
+        }
+        Ok(())
     }
 
     /// A refusal returned here (a serialization failure, a failed commit, a statement or
@@ -1886,6 +1915,9 @@ impl Switch {
                                 ));
                             }
                         }
+                        if self.sync_mode() == SyncMode::Off {
+                            self.db.record_unflushed_external(seen);
+                        }
                         self.read_at(seen);
                     }
                 }
@@ -2063,11 +2095,11 @@ impl Switch {
         if self.sync_mode() != SyncMode::Full {
             return Ok(());
         }
-        let start = self
-            .state
-            .lock()
-            .shared_txn()
-            .and_then(|txn| txn.lock().as_ref().map(|txn| txn.start));
+        let start = self.state.lock().shared_txn().and_then(|txn| {
+            txn.lock()
+                .as_ref()
+                .map(|txn| txn.start.max(txn.max_seen_ts()))
+        });
         start.map_or(Ok(()), |start| self.settle_read_ts(start))
     }
 
@@ -2616,15 +2648,18 @@ impl Switch {
     /// tree's order. What it found wrong, at most `most`, as the pragma's lines. It reads a batch
     /// of rows at a time, as many as the pool has frames, so what it holds is bounded by the pool.
     pub fn check(&self, roots: &[i64], most: usize) -> Result<Vec<String>> {
+        let trees = roots
+            .iter()
+            .map(|&root| Ok((root, tree_of(root)?)))
+            .collect::<Result<Vec<_>>>()?;
         let batch = self.db.v.pool.capacity().max(2);
         let snap = self.db.snapshot()?;
         let start = snap.start;
         let mut d = Descender::new();
         let mut found = Vec::new();
         let checked = (|| -> Result<()> {
-            self.settle_read_ts(start)?;
-            for &root in roots {
-                let tree = tree_of(root)?;
+            self.settle_external_read(start)?;
+            for &(root, tree) in &trees {
                 let slot = self.storage.orders.read().get(&tree).cloned();
                 let order = match slot.as_ref().and_then(|s| s.get()) {
                     Some(order) => order.clone(),
@@ -2668,7 +2703,6 @@ impl Switch {
         })();
         self.db.close_snapshot(snap);
         checked?;
-        self.read_at(start);
         found.truncate(most);
         Ok(found)
     }
@@ -2865,9 +2899,9 @@ impl Switch {
                     state.tx = ActiveTx::None;
                     drop(state);
                     self.db.v.clock.close_snapshot_slot(slot);
-                    if rollback {
-                        self.refused();
-                    } else {
+                    // A durable snapshot closed by a rollback answers nothing: the refusal that
+                    // rolled it back, if any, is recorded where it is returned (`Program::abort`).
+                    if !rollback {
                         if let Some(seq_before) = ssi_seq_before {
                             if self.db.v.clock.out_first_seq() != seq_before {
                                 self.refused();
@@ -3153,8 +3187,12 @@ impl Switch {
         // A transaction that didn't commit leaves the trees it made named by no schema row: they
         // are dropped, a failed commit's too. A commit whose flush failed may be durable, but its
         // log is then refused (the redo log is poisoned), so its trees stay for recovery to judge.
-        if rollback || ended.is_err() {
+        // A failed commit's refusal is returned here; a rollback's, if an error caused it, where
+        // that error is returned (`Program::abort`), so a clean reset or drop depends on nothing.
+        if ended.is_err() {
             self.refused();
+        }
+        if rollback || ended.is_err() {
             gone.extend(made);
         } else {
             gone.extend(dropped);
@@ -5655,5 +5693,172 @@ mod tests {
             x.last_dependency_ts()
         );
         let _ = x.execute("ROLLBACK");
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R3 P2 #2): check the table at `OFF` through [`Switch::check`]
+    /// after another connection's deferred commit, then read at `FULL` on a third. Expect the check
+    /// to owe what it read to `FULL` readers, so the `FULL` read shows the deferred row.
+    #[test]
+    fn w2_0_an_off_integrity_check_owes_what_it_read_to_full_readers() {
+        let (c, storage) = connections_on_three_durable_rows(3);
+        let (w, x, r) = (&c[0], &c[1], &c[2]);
+        x.prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let root = x
+            .with_schema_mut(|schema| schema.get_btree_table("t").map(|t| t.root_page))
+            .unwrap()
+            .unwrap();
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let deferred = w.last_versioned_commit_ts();
+        x.execute("PRAGMA synchronous = OFF").unwrap();
+        let switch = x.versioned_for(crate::MAIN_DB_ID).unwrap();
+        assert_eq!(switch.check(&[root], 10).unwrap(), Vec::<String>::new());
+        assert!(
+            storage.durable_published() < deferred,
+            "non-vacuity: the deferred commit is unsynced when the FULL read begins"
+        );
+        let rows = r
+            .prepare("SELECT v FROM t WHERE id = 2")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, vec![vec![crate::Value::build_text("w")]]);
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R3 P1 #1): open a blob handle at `FULL`, end its transaction with
+    /// another statement, change its row on another connection at deferred sync, then read the
+    /// handle. Expect `BlobHandleExpired` only once the commit that expired it is durable.
+    #[test]
+    fn w2_0_a_full_blob_handle_refused_by_an_undurable_commit_waits_for_it() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        r.prepare("SELECT v FROM t WHERE id = 2")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let mut blob = r.blob_open("t", "v", 2, true).unwrap();
+        let mut buf = [0u8; 1];
+        blob.read(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"b");
+        r.prepare("SELECT v FROM t WHERE id = 3")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let deferred = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < deferred,
+            "non-vacuity: the commit that expires the handle is unsynced"
+        );
+        let expired = blob.read(0, &mut buf);
+        assert!(
+            matches!(expired, Err(LimboError::BlobHandleExpired)),
+            "got {expired:?}"
+        );
+        assert!(
+            storage.durable_published() >= deferred,
+            "the refusal returned before the commit that expired the handle was durable"
+        );
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R3 P3 #1): at `FULL`, step a read to its first row and reset it
+    /// while another connection's deferred commit is unsynced, then read again. Expect the clean
+    /// reset to depend on nothing and the next read to take no flush.
+    #[test]
+    fn w2_0_a_clean_reset_of_a_full_read_depends_on_nothing() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let deferred = w.last_versioned_commit_ts();
+        let mut all = r.prepare("SELECT v FROM t ORDER BY id").unwrap();
+        loop {
+            match all.step().unwrap() {
+                crate::StepResult::Row => break,
+                crate::StepResult::IO => all.get_pager().io.step().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        }
+        all.reset().unwrap();
+        let durable = storage.durable_published();
+        assert!(
+            durable < deferred,
+            "non-vacuity: the deferred commit is unsynced"
+        );
+        assert!(
+            r.last_dependency_ts() <= durable,
+            "a clean reset depends on {} past durable {durable}",
+            r.last_dependency_ts()
+        );
+        let rows = r
+            .prepare("SELECT v FROM t WHERE id = 2")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, vec![vec![crate::Value::build_text("b")]]);
+        assert_eq!(
+            storage.durable_published(),
+            durable,
+            "the next FULL read flushed"
+        );
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R3 P2 #4): in an explicit transaction on an attached database,
+    /// insert a key another connection's unsynced commit holds under `UNIQUE`. Expect the
+    /// statement's refusal (an ABORT, which keeps the transaction) to depend on that commit.
+    #[test]
+    fn w2_0_an_attached_abort_in_an_explicit_transaction_depends_on_the_commit_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("refusal_main.db");
+        let aux = dir.path().join("refusal_aux.db");
+        let io: Arc<dyn IO> = Arc::new(crate::PlatformIO::new().unwrap());
+        let opts = crate::OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(crate::DatabaseOpts::new().with_attach(true));
+        let db = Database::open(io, main.to_str().unwrap(), opts).unwrap();
+        let open = || {
+            let conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            conn.execute(format!("ATTACH '{}' AS aux", aux.to_str().unwrap()))
+                .unwrap();
+            conn
+        };
+        let (w, x) = (open(), open());
+        w.execute("CREATE TABLE aux.u (id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
+            .unwrap();
+        w.execute("INSERT INTO aux.u VALUES (1, 'a')").unwrap();
+        let attached = |conn: &Arc<crate::Connection>| {
+            conn.versioned_attached
+                .read()
+                .values()
+                .next()
+                .cloned()
+                .unwrap()
+        };
+        w.execute("PRAGMA aux.synchronous = OFF").unwrap();
+        w.execute("INSERT INTO aux.u VALUES (2, 'dup')").unwrap();
+        let undurable = attached(&w).last_commit_ts();
+        x.execute("PRAGMA aux.synchronous = OFF").unwrap();
+        x.execute("BEGIN").unwrap();
+        let refused = x.execute("INSERT INTO aux.u VALUES (3, 'dup')");
+        assert!(
+            matches!(refused, Err(LimboError::Constraint(_))),
+            "got {refused:?}"
+        );
+        let switch = attached(&x);
+        assert!(
+            switch.db().durable_published() < undurable,
+            "non-vacuity: the commit the refusal names is unsynced"
+        );
+        assert!(
+            switch.last_dependency_ts() >= undurable,
+            "dependency {} below the commit the refusal names {undurable}",
+            switch.last_dependency_ts()
+        );
+        x.execute("ROLLBACK").unwrap();
     }
 }

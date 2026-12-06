@@ -4685,6 +4685,21 @@ impl Program {
                     );
                 }
             }
+            // Amphora (T-T1.3.1): a refusal may name a commit newer than the statement's
+            // snapshot, on the main database or an attached one, whether or not its transaction
+            // rolls back; a clean reset or drop names none.
+            if err.is_some() {
+                if let Err(e) = self.connection.each_versioned(|switch| {
+                    switch.refused();
+                    Ok(())
+                }) {
+                    capture_abort_error(
+                        &mut abort_error,
+                        e,
+                        "Failed to record a refusal's dependency during abort",
+                    );
+                }
+            }
             if err.is_some() && !pager.is_checkpointing() {
                 // For ON CONFLICT FAIL, do NOT rollback the statement savepoint —
                 // changes made before the error should persist.
@@ -4795,18 +4810,6 @@ impl Program {
                                     "Failed to release statement savepoint during abort",
                                 );
                                 committable = false;
-                            }
-                            // Amphora (T-T1.3.1): the refusal keeps the statement's changes and
-                            // its transaction, so no rollback records the commit it may name.
-                            if let Err(e) = self.connection.each_versioned(|switch| {
-                                switch.refused();
-                                Ok(())
-                            }) {
-                                capture_abort_error(
-                                    &mut abort_error,
-                                    e,
-                                    "Failed to record a FAIL refusal's dependency during abort",
-                                );
                             }
                             if committable && can_autocommit_now {
                                 if let Err(e) = execute::vtab_commit_all(&self.connection) {

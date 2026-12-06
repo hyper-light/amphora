@@ -34,7 +34,6 @@ use super::blink::{Comparator, Descender, Leaf};
 use super::durable::Database;
 use super::durable::RowLock;
 use super::overflow;
-use super::switch::Switch;
 use super::version::{
     GetIntoCtx, GetIntoState, HeldTree, LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree,
 };
@@ -762,20 +761,6 @@ impl VersionedCursor {
     /// The pager the cursor's statement runs beside (its statement memory budget).
     pub(crate) fn pager(&self) -> &Arc<Pager> {
         &self.pager
-    }
-
-    /// `f` on the watching connection's switch over this cursor's database: what an answer or a
-    /// refusal read here, outside the transaction's snapshot, depends on (T-T1.3.1).
-    fn on_switch(&self, f: impl Fn(&Switch)) -> Result<()> {
-        let Some(conn) = self.conn.upgrade() else {
-            return Ok(());
-        };
-        conn.each_versioned(|switch| {
-            if Arc::ptr_eq(switch.db(), &self.db) {
-                f(switch);
-            }
-            Ok(())
-        })
     }
 
     /// The cursor watched by `conn` (G7 step 2, `AC-NS.2.7`): its long walks stop at the next leaf
@@ -2230,19 +2215,29 @@ impl VersionedCursor {
         let ended = self.txn.as_ref().is_some_and(|t| t.lock().is_none());
         if ended {
             if let Some(pin) = self.blob.as_ref() {
+                // Read outside the transaction's snapshot, what is answered or refused here
+                // settles on the watching connection's switch (T-T1.3.1).
+                let switch = self
+                    .conn
+                    .upgrade()
+                    .and_then(|conn| conn.versioned_switch_for(&self.db));
                 let snap = self.db.snapshot()?;
                 let start = snap.start;
                 let now = self.db.get(&mut self.d, &snap, self.tree, &pin.key);
                 self.db.close_snapshot(snap);
                 if now?.as_deref() == Some(pin.value.as_slice()) {
-                    self.on_switch(|switch| switch.read_at(start))?;
+                    if let Some(switch) = &switch {
+                        switch.settle_external_read(start)?;
+                    }
                     return self
                         .blob
                         .as_mut()
                         .ok_or_else(|| corrupt("a blob row unpinned"));
                 }
                 self.blob_expired = true;
-                self.on_switch(Switch::refused)?;
+                if let Some(switch) = &switch {
+                    switch.settle_external_refusal()?;
+                }
                 return Err(LimboError::BlobHandleExpired);
             }
         }

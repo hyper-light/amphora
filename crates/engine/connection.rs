@@ -3555,6 +3555,27 @@ impl Connection {
         }
     }
 
+    /// Amphora (T-T1.3.1): the connection's switch over the versioned storage `db`, the main
+    /// database's or an attached one's. The attached map's lock is let go before it returns, so a
+    /// caller may wait on durability through the switch without holding it.
+    pub(crate) fn versioned_switch_for(
+        &self,
+        db: &Arc<crate::storage::versioned::durable::Database>,
+    ) -> Option<Arc<crate::storage::versioned::switch::Switch>> {
+        let main = self.versioned.as_ref()?;
+        if Arc::ptr_eq(main.db(), db) {
+            return Some(main.clone());
+        }
+        if !self.has_non_main_pagers.load(Ordering::Acquire) {
+            return None;
+        }
+        let attached = self.versioned_attached.read();
+        attached
+            .values()
+            .find(|switch| Arc::ptr_eq(switch.db(), db))
+            .cloned()
+    }
+
     /// Amphora (G7 step 2, `AC-NS.2.1`): runs `f` on every versioned storage the connection's
     /// transaction may span, the main database's first, then each attached database's; every one
     /// is run even after one fails, and the first failure is returned.
