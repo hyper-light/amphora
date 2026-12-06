@@ -26,8 +26,9 @@
 //! which no batch runs. So in such a loop no step with an effect stands outside the group step.
 
 use std::borrow::Cow;
+use std::num::NonZeroUsize;
 
-use super::{BatchPlan, LeafBatch, LeafBatches, Slot};
+use super::{decode_direct_value, BatchPlan, DirectColSpec, HeaderLayoutCache, LeafBatches, Slot};
 use crate::error::LimboError;
 use crate::function::{AccumulatorFunc, AggFunc, Func};
 use crate::numeric::Numeric;
@@ -698,11 +699,175 @@ enum FusedJitState {
     Eligible(Box<FusedJitPlan>),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DirectConstInput {
+    InvariantReg {
+        batch_slot: usize,
+        reg: usize,
+        want: ColumnType,
+    },
+    Param {
+        batch_slot: usize,
+        index: NonZeroUsize,
+        want: ColumnType,
+    },
+    ConstReal {
+        batch_slot: usize,
+        bits: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DirectRowIdSlot {
+    batch_slot: usize,
+    want: ColumnType,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DirectReusedCol {
+    dst_slot: usize,
+    src_slot: usize,
+}
+
+/// Pre-planned direct B-tree leaf payload -> `copy_patch::Batch` decoder for one stage.
+#[derive(Debug)]
+struct DirectStagePlan {
+    /// Referenced table columns decoded directly from leaf record payloads, sorted ascending by
+    /// `DirectColSpec::column`.
+    decoded_cols: Vec<DirectColSpec>,
+    /// Columns already decoded into `filter_batch` that `eval_stage` gathers for `passed_rows`
+    /// without re-reading B-tree payloads.
+    reused_cols: Vec<DirectReusedCol>,
+    /// Input slots populated from `cell_table_leaf_read_rowid`.
+    rowid_slots: Vec<DirectRowIdSlot>,
+    /// Loop-invariant inputs (`InvariantReg`, `Param`, `ConstReal`).
+    const_inputs: Vec<DirectConstInput>,
+    /// Highest `batch_slot` written directly by `decoded_cols` or `rowid_slots`.
+    max_write_slot: usize,
+    /// Single-slot uniform-header prefix cache with 1-bit replacement hysteresis.
+    header_cache: HeaderLayoutCache,
+}
+
+impl DirectStagePlan {
+    fn build(
+        stage: &CompiledStage,
+        filter_stage: Option<&CompiledStage>,
+        page_bytes: usize,
+    ) -> Result<Option<Self>> {
+        let mut decoded_cols = Vec::new();
+        let mut reused_cols = Vec::new();
+        let mut rowid_slots = Vec::new();
+        let mut const_inputs = Vec::new();
+        let mut max_write_slot = 0usize;
+
+        for (batch_slot, (src, want)) in stage.inputs.iter().enumerate() {
+            match src {
+                InputSource::Column {
+                    column,
+                    default,
+                    real_affinity,
+                } => {
+                    if let Some(f_stage) = filter_stage {
+                        if let Some(src_slot) = f_stage
+                            .inputs
+                            .iter()
+                            .position(|(f_src, f_want)| f_want == want && f_src == src)
+                        {
+                            reused_cols.try_reserve(1).map_err(super::alloc_error)?;
+                            reused_cols.push(DirectReusedCol {
+                                dst_slot: batch_slot,
+                                src_slot,
+                            });
+                            continue;
+                        }
+                    }
+                    let int_to_real = if *real_affinity {
+                        IntToReal::LossyAffinity
+                    } else {
+                        IntToReal::Forbid
+                    };
+                    let default_encoded = encode_value_bits(
+                        default.as_ref().unwrap_or(&Value::Null),
+                        *want,
+                        int_to_real,
+                    );
+                    decoded_cols.try_reserve(1).map_err(super::alloc_error)?;
+                    decoded_cols.push(DirectColSpec {
+                        column: *column,
+                        batch_slot,
+                        want: *want,
+                        real_affinity: *real_affinity,
+                        default_encoded,
+                    });
+                    max_write_slot = max_write_slot.max(batch_slot);
+                }
+                InputSource::RowId => {
+                    if let Some(f_stage) = filter_stage {
+                        if let Some(src_slot) = f_stage.inputs.iter().position(|(f_src, f_want)| {
+                            f_want == want && matches!(f_src, InputSource::RowId)
+                        }) {
+                            reused_cols.try_reserve(1).map_err(super::alloc_error)?;
+                            reused_cols.push(DirectReusedCol {
+                                dst_slot: batch_slot,
+                                src_slot,
+                            });
+                            continue;
+                        }
+                    }
+                    rowid_slots.try_reserve(1).map_err(super::alloc_error)?;
+                    rowid_slots.push(DirectRowIdSlot {
+                        batch_slot,
+                        want: *want,
+                    });
+                    max_write_slot = max_write_slot.max(batch_slot);
+                }
+                InputSource::InvariantReg(reg) => {
+                    const_inputs.try_reserve(1).map_err(super::alloc_error)?;
+                    const_inputs.push(DirectConstInput::InvariantReg {
+                        batch_slot,
+                        reg: *reg,
+                        want: *want,
+                    });
+                }
+                InputSource::Param(index) => {
+                    const_inputs.try_reserve(1).map_err(super::alloc_error)?;
+                    const_inputs.push(DirectConstInput::Param {
+                        batch_slot,
+                        index: *index,
+                        want: *want,
+                    });
+                }
+                InputSource::ConstReal(f) => {
+                    if *want != ColumnType::Real {
+                        return Ok(None);
+                    }
+                    const_inputs.try_reserve(1).map_err(super::alloc_error)?;
+                    const_inputs.push(DirectConstInput::ConstReal {
+                        batch_slot,
+                        bits: f.to_bits(),
+                    });
+                }
+            }
+        }
+
+        decoded_cols.sort_unstable_by_key(|s| s.column);
+        let header_cache = HeaderLayoutCache::new(&decoded_cols, page_bytes)?;
+        Ok(Some(Self {
+            decoded_cols,
+            reused_cols,
+            rowid_slots,
+            const_inputs,
+            max_write_slot,
+            header_cache,
+        }))
+    }
+}
+
 #[derive(Debug)]
 struct FusedJitPlan {
     loop_plan: VdbeJitLoop,
-    filter_col_slots: Vec<Option<usize>>,
-    eval_col_slots: Vec<Option<usize>>,
+    filter_direct: Option<DirectStagePlan>,
+    eval_direct: DirectStagePlan,
     filter_batch: Option<Batch>,
     eval_batch: Batch,
     filter_interp_ns: u64,
@@ -791,24 +956,6 @@ fn loop_insns(fused: &FusedLoop) -> usize {
         .max(1)
 }
 
-fn resolve_stage_col_slots(stage: &CompiledStage, columns: &[usize]) -> Option<Vec<Option<usize>>> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(stage.inputs.len()).ok()?;
-    for (src, _) in &stage.inputs {
-        match src {
-            InputSource::Column { column, .. } => {
-                let slot = columns.binary_search(column).ok()?;
-                out.push(Some(slot));
-            }
-            InputSource::RowId
-            | InputSource::InvariantReg(_)
-            | InputSource::Param(_)
-            | InputSource::ConstReal(_) => out.push(None),
-        }
-    }
-    Some(out)
-}
-
 fn encode_value_bits(val: &Value, want: ColumnType, int_to_real: IntToReal) -> Option<(u64, u8)> {
     match (val, want) {
         (Value::Null, _) => Some((0, 1)),
@@ -830,181 +977,239 @@ fn encode_value_bits(val: &Value, want: ColumnType, int_to_real: IntToReal) -> O
     }
 }
 
-struct PackInputCtx<'a> {
-    stage: &'a CompiledStage,
-    col_slots: &'a [Option<usize>],
-    leaf_batch: &'a LeafBatch,
-    leaf_for_rowid: Option<&'a TableLeafUnderCursor<'a>>,
+#[inline(always)]
+fn encode_rowid_bits(rowid: i64, want: ColumnType) -> Option<(u64, u8)> {
+    match want {
+        ColumnType::Int => Some((rowid.cast_unsigned(), 0)),
+        ColumnType::Real => exact_i64_to_f64(rowid).map(|f| (f.to_bits(), 0)),
+    }
+}
+
+enum DirectPackOutcome {
+    /// All rows in the selection were packed cleanly.
+    Full { fast_hits: u64 },
+    /// Failed before packing any row (e.g. non-numeric constant parameter/register).
+    BailAll,
+    /// Rows `0..packed` packed cleanly; row `packed` hit overflow, corrupt record, or dynamic
+    /// type mismatch.
+    Partial { packed: usize, fast_hits: u64 },
+}
+
+enum DirectRunOutcome {
+    /// Executed `ran > 0` rows directly from B-tree leaf bytes via `copy_patch` SIMD.
+    Ran(usize),
+    /// Loop is SIMD-eligible, and row 0 bailed (overflow/dynamic type/budget/cancellation): return
+    /// `Ok(0)` so row 0 executes row-at-a-time in VDBE without building an intermediate `LeafBatch`.
+    BailRowAtATime,
+    /// Loop is ineligible for `copy_patch` SIMD (e.g., `GROUP BY`, TEXT/BLOB query): fall through
+    /// to the classic `LeafBatch` + `Step` path.
+    FallbackClassic,
+}
+
+struct DirectPackCtx<'a> {
+    leaf: &'a TableLeafUnderCursor<'a>,
+    filter_batch: Option<&'a Batch>,
     registers: &'a [Register],
     parameters: &'a [Value],
     track_realloc: bool,
     stats: &'a TierStats,
 }
 
-fn pack_stage_inputs(
-    ctx: &PackInputCtx<'_>,
+#[inline(always)]
+fn pack_one_cell_direct(
+    stage_plan: &mut DirectStagePlan,
+    leaf: &TableLeafUnderCursor<'_>,
+    cell_idx: usize,
+    row: usize,
+    stride: usize,
+    vals: &mut [u64],
+    nulls: &mut [u8],
+) -> Option<bool> {
+    let mut fast_hit = false;
+    if !stage_plan.decoded_cols.is_empty() {
+        let (payload, _) = leaf
+            .contents
+            .decode_leaf_cell_without_overflow(cell_idx, leaf.limits)?;
+        let (locs, hit) = stage_plan
+            .header_cache
+            .resolve_row(payload, &stage_plan.decoded_cols)?;
+        fast_hit = hit;
+        for (spec, &loc) in stage_plan.decoded_cols.iter().zip(locs.iter()) {
+            let (bits, is_null) = decode_direct_value(payload, loc)?;
+            let at = spec.batch_slot.wrapping_mul(stride).wrapping_add(row);
+            let v = vals.get_mut(at)?;
+            let n = nulls.get_mut(at)?;
+            *v = bits;
+            *n = is_null;
+        }
+    }
+    if !stage_plan.rowid_slots.is_empty() {
+        let rowid = leaf.contents.cell_table_leaf_read_rowid(cell_idx).ok()?;
+        for rs in &stage_plan.rowid_slots {
+            let (bits, is_null) = encode_rowid_bits(rowid, rs.want)?;
+            let at = rs.batch_slot.wrapping_mul(stride).wrapping_add(row);
+            let v = vals.get_mut(at)?;
+            let n = nulls.get_mut(at)?;
+            *v = bits;
+            *n = is_null;
+        }
+    }
+    Some(fast_hit)
+}
+
+/// Decodes referenced columns directly from raw B-tree leaf cell bytes into `dst`'s contiguous
+/// `copy_patch::Batch` slices in one pass with zero intermediate `LeafBatch`/`Value` allocation.
+fn pack_stage_direct(
+    stage_plan: &mut DirectStagePlan,
+    ctx: &DirectPackCtx<'_>,
     selection: RowSelection<'_>,
     dst: &mut Batch,
-) -> Result<bool> {
-    let stage = ctx.stage;
-    let col_slots = ctx.col_slots;
-    let leaf_batch = ctx.leaf_batch;
-    let leaf_for_rowid = ctx.leaf_for_rowid;
-    let registers = ctx.registers;
-    let parameters = ctx.parameters;
-    let track_realloc = ctx.track_realloc;
-    let stats = ctx.stats;
+) -> Result<DirectPackOutcome> {
     let count = selection.len();
     let realloced = dst
-        .prepare_rows_tracking(count)
+        .prepare_rows_reuse_tracking(count)
         .map_err(|e| internal(&format!("batch resize: {e:?}")))?;
-    if track_realloc && realloced {
-        TierStats::bump(&stats.fused_leaf_batch_reallocs);
+    if ctx.track_realloc && realloced {
+        TierStats::bump(&ctx.stats.fused_leaf_batch_reallocs);
     }
-    for (slot_idx, ((src, want), &leaf_slot)) in
-        stage.inputs.iter().zip(col_slots.iter()).enumerate()
-    {
-        let (vals, nulls) = dst
-            .slot_slices_mut(slot_idx)
-            .ok_or_else(|| internal("batch input slot out of range"))?;
-        match src {
-            InputSource::Column {
-                default,
-                real_affinity,
-                ..
+
+    // 1. Validate and broadcast loop-invariant inputs before touching any B-tree cells.
+    for &cinput in &stage_plan.const_inputs {
+        let (batch_slot, bits, is_null) = match cinput {
+            DirectConstInput::InvariantReg {
+                batch_slot,
+                reg,
+                want,
             } => {
-                let Some(col_slot) = leaf_slot else {
-                    return Ok(false);
-                };
-                let int_to_real = if *real_affinity {
-                    IntToReal::LossyAffinity
-                } else {
-                    IntToReal::Forbid
-                };
-                let default_val = default.as_ref().unwrap_or(&Value::Null);
-                match selection {
-                    RowSelection::Contiguous { start_cell, len } => {
-                        for ((out_v, out_n), offset) in
-                            vals.iter_mut().zip(nulls.iter_mut()).zip(0..len)
-                        {
-                            let cell_idx = start_cell
-                                .checked_add(offset)
-                                .ok_or_else(|| internal("cell index overflow"))?;
-                            let val = match leaf_batch.slot(col_slot, cell_idx) {
-                                Some(Slot::Value(v)) => v,
-                                Some(Slot::PastEnd) => default_val,
-                                _ => return Ok(false),
-                            };
-                            let Some((bits, is_null)) = encode_value_bits(val, *want, int_to_real)
-                            else {
-                                return Ok(false);
-                            };
-                            *out_v = bits;
-                            *out_n = is_null;
-                        }
-                    }
-                    RowSelection::Indexed { base_cell, rows } => {
-                        for ((out_v, out_n), &rel_row) in
-                            vals.iter_mut().zip(nulls.iter_mut()).zip(rows.iter())
-                        {
-                            let cell_idx = base_cell
-                                .checked_add(rel_row)
-                                .ok_or_else(|| internal("cell index overflow"))?;
-                            let val = match leaf_batch.slot(col_slot, cell_idx) {
-                                Some(Slot::Value(v)) => v,
-                                Some(Slot::PastEnd) => default_val,
-                                _ => return Ok(false),
-                            };
-                            let Some((bits, is_null)) = encode_value_bits(val, *want, int_to_real)
-                            else {
-                                return Ok(false);
-                            };
-                            *out_v = bits;
-                            *out_n = is_null;
-                        }
-                    }
-                }
-            }
-            InputSource::RowId => {
-                let Some(leaf) = leaf_for_rowid else {
-                    return Ok(false);
-                };
-                match selection {
-                    RowSelection::Contiguous { start_cell, len } => {
-                        for ((out_v, out_n), offset) in
-                            vals.iter_mut().zip(nulls.iter_mut()).zip(0..len)
-                        {
-                            let cell_idx = start_cell
-                                .checked_add(offset)
-                                .ok_or_else(|| internal("cell index overflow"))?;
-                            let rowid = leaf.contents.cell_table_leaf_read_rowid(cell_idx)?;
-                            let Some((bits, is_null)) = encode_value_bits(
-                                &Value::from_i64(rowid),
-                                *want,
-                                IntToReal::ExactOnly,
-                            ) else {
-                                return Ok(false);
-                            };
-                            *out_v = bits;
-                            *out_n = is_null;
-                        }
-                    }
-                    RowSelection::Indexed { base_cell, rows } => {
-                        for ((out_v, out_n), &rel_row) in
-                            vals.iter_mut().zip(nulls.iter_mut()).zip(rows.iter())
-                        {
-                            let cell_idx = base_cell
-                                .checked_add(rel_row)
-                                .ok_or_else(|| internal("cell index overflow"))?;
-                            let rowid = leaf.contents.cell_table_leaf_read_rowid(cell_idx)?;
-                            let Some((bits, is_null)) = encode_value_bits(
-                                &Value::from_i64(rowid),
-                                *want,
-                                IntToReal::ExactOnly,
-                            ) else {
-                                return Ok(false);
-                            };
-                            *out_v = bits;
-                            *out_n = is_null;
-                        }
-                    }
-                }
-            }
-            InputSource::InvariantReg(reg) => {
-                let val = registers
-                    .get(*reg)
+                let val = ctx
+                    .registers
+                    .get(reg)
                     .ok_or_else(|| internal("invariant register out of range"))?
                     .get_value();
-                let Some((bits, is_null)) = encode_value_bits(val, *want, IntToReal::ExactOnly)
+                let Some((bits, is_null)) = encode_value_bits(val, want, IntToReal::ExactOnly)
                 else {
-                    return Ok(false);
+                    return Ok(DirectPackOutcome::BailAll);
                 };
-                vals.fill(bits);
-                nulls.fill(is_null);
+                (batch_slot, bits, is_null)
             }
-            InputSource::Param(index) => {
+            DirectConstInput::Param {
+                batch_slot,
+                index,
+                want,
+            } => {
                 let val = index
                     .get()
                     .checked_sub(1)
-                    .and_then(|i| parameters.get(i))
+                    .and_then(|i| ctx.parameters.get(i))
                     .unwrap_or(&Value::Null);
-                let Some((bits, is_null)) = encode_value_bits(val, *want, IntToReal::ExactOnly)
+                let Some((bits, is_null)) = encode_value_bits(val, want, IntToReal::ExactOnly)
                 else {
-                    return Ok(false);
+                    return Ok(DirectPackOutcome::BailAll);
                 };
-                vals.fill(bits);
-                nulls.fill(is_null);
+                (batch_slot, bits, is_null)
             }
-            InputSource::ConstReal(f) => {
-                if *want != ColumnType::Real {
-                    return Ok(false);
+            DirectConstInput::ConstReal { batch_slot, bits } => (batch_slot, bits, 0),
+        };
+        let (vals, nulls) = dst
+            .slot_slices_mut(batch_slot)
+            .ok_or_else(|| internal("const input slot out of range"))?;
+        vals.fill(bits);
+        nulls.fill(is_null);
+    }
+
+    // 2. Decode referenced columns & rowids directly from raw B-tree leaf cells in one pass.
+    let mut fast_hits = 0u64;
+    let mut packed_count = count;
+    if !stage_plan.decoded_cols.is_empty() || !stage_plan.rowid_slots.is_empty() {
+        let (vals, nulls, stride) = dst.raw_buffers_mut();
+        let req_len = stage_plan
+            .max_write_slot
+            .checked_add(1)
+            .and_then(|slots| slots.checked_mul(stride))
+            .ok_or_else(|| internal("batch write bounds overflow"))?;
+        if req_len > vals.len() || req_len > nulls.len() {
+            return Err(internal("batch write slot out of range"));
+        }
+        match selection {
+            RowSelection::Contiguous { start_cell, len } => {
+                for row in 0..len {
+                    let cell_idx = start_cell
+                        .checked_add(row)
+                        .ok_or_else(|| internal("cell index overflow"))?;
+                    match pack_one_cell_direct(
+                        stage_plan, ctx.leaf, cell_idx, row, stride, vals, nulls,
+                    ) {
+                        Some(hit) => {
+                            if hit {
+                                fast_hits = fast_hits.wrapping_add(1);
+                            }
+                        }
+                        None => {
+                            packed_count = row;
+                            break;
+                        }
+                    }
                 }
-                vals.fill(f.to_bits());
-                nulls.fill(0);
+            }
+            RowSelection::Indexed { base_cell, rows } => {
+                for (row, &rel_row) in rows.iter().enumerate() {
+                    let cell_idx = base_cell
+                        .checked_add(rel_row)
+                        .ok_or_else(|| internal("cell index overflow"))?;
+                    match pack_one_cell_direct(
+                        stage_plan, ctx.leaf, cell_idx, row, stride, vals, nulls,
+                    ) {
+                        Some(hit) => {
+                            if hit {
+                                fast_hits = fast_hits.wrapping_add(1);
+                            }
+                        }
+                        None => {
+                            packed_count = row;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
-    Ok(true)
+
+    // 3. Gather columns already decoded in `filter_batch` for rows `0..packed_count`.
+    if packed_count > 0 && !stage_plan.reused_cols.is_empty() {
+        let (Some(src_batch), RowSelection::Indexed { rows, .. }) = (ctx.filter_batch, selection)
+        else {
+            return Err(internal("reused filter columns require indexed selection"));
+        };
+        for reused in &stage_plan.reused_cols {
+            let (src_v, src_n) = src_batch
+                .slot_slices(reused.src_slot)
+                .ok_or_else(|| internal("reused filter slot out of range"))?;
+            let (dst_v, dst_n) = dst
+                .slot_slices_mut(reused.dst_slot)
+                .ok_or_else(|| internal("reused eval slot out of range"))?;
+            for ((dv, dn), &rel_row) in dst_v
+                .iter_mut()
+                .zip(dst_n.iter_mut())
+                .zip(rows.iter().take(packed_count))
+            {
+                *dv = *src_v
+                    .get(rel_row)
+                    .ok_or_else(|| internal("reused filter value out of range"))?;
+                *dn = *src_n
+                    .get(rel_row)
+                    .ok_or_else(|| internal("reused filter null out of range"))?;
+            }
+        }
+    }
+
+    if packed_count < count {
+        Ok(DirectPackOutcome::Partial {
+            packed: packed_count,
+            fast_hits,
+        })
+    } else {
+        Ok(DirectPackOutcome::Full { fast_hits })
+    }
 }
 
 fn ensure_agg_payload<'a>(
@@ -2056,64 +2261,65 @@ fn fold_expr_agg_simd(
     Ok(())
 }
 
-struct LeafBatchWindow<'a> {
-    columns: &'a [usize],
-    leaf_batch: &'a LeafBatch,
-    cell: usize,
-    rows: usize,
-}
-
-/// Executes a decoded `LeafBatch` range via `copy_patch` (4-wide NEON Tier 1 or portable 4-wide
-/// SIMD Tier 0) and 4-wide SIMD batch aggregators over L2-derived chunks with zero steady-state
-/// heap allocations. Returns `Ok(Some(ran))` if at least one row ran, or `Ok(None)` to let the
-/// scalar `Step` fallback or row-at-a-time VDBE run cleanly.
-fn try_run_copy_patch_batch(
+/// Executes the current B-tree leaf directly from raw cell payloads into `copy_patch` (4-wide
+/// NEON Tier 1 or portable 4-wide SIMD Tier 0) and 4-wide SIMD batch aggregators in a single pass
+/// without building an intermediate `LeafBatch`. Uses uniform-header prefix caching and
+/// predicate-first late materialization for split filter/aggregate queries.
+fn try_run_copy_patch_direct(
     program: &Program,
     state: &mut ProgramState,
+    _batches: &LeafBatches,
     cache: &mut FusedLeafCache,
     fused: &FusedLoop,
     pager: &Arc<Pager>,
-    window: &LeafBatchWindow<'_>,
-) -> Result<Option<usize>> {
-    let columns = window.columns;
-    let leaf_batch = window.leaf_batch;
-    let cell = window.cell;
-    let rows = window.rows;
+    until: Option<i64>,
+) -> Result<DirectRunOutcome> {
     if program.is_subprogram || fused.group.is_some() {
-        return Ok(None);
+        return Ok(DirectRunOutcome::FallbackClassic);
     }
+    let Some(batch_plan) = program.leaf_batch_plan.as_deref() else {
+        return Ok(DirectRunOutcome::FallbackClassic);
+    };
 
     // Lazily lower the loop once per prepared statement and size reusable batches from
     // `MachineProfile::l2_bytes` bounded by `statement_memory_budget()` and the B-tree page limit.
     if cache.jit.is_none() {
         let Some(rewind_pc) = fused.head.checked_sub(1) else {
             cache.jit = Some(FusedJitState::Ineligible);
-            return Ok(None);
+            return Ok(DirectRunOutcome::FallbackClassic);
         };
         let Some(loop_plan) = analyze_fused_leaf_loop(program, rewind_pc) else {
             cache.jit = Some(FusedJitState::Ineligible);
-            return Ok(None);
+            return Ok(DirectRunOutcome::FallbackClassic);
         };
         if loop_plan.cursor_id != fused.cursor_id
             || loop_plan.next_pc != fused.next_pc
             || matches!(loop_plan.kind, LoopKind::Project { .. })
         {
             cache.jit = Some(FusedJitState::Ineligible);
-            return Ok(None);
+            return Ok(DirectRunOutcome::FallbackClassic);
         }
-        let Some(eval_col_slots) = resolve_stage_col_slots(&loop_plan.eval_stage, columns) else {
-            cache.jit = Some(FusedJitState::Ineligible);
-            return Ok(None);
+        let Ok(page_bytes) = usize::try_from(pager.get_page_size_unchecked().get()) else {
+            return Ok(DirectRunOutcome::FallbackClassic);
         };
-        let filter_col_slots = match &loop_plan.filter_stage {
-            Some(stage) => match resolve_stage_col_slots(stage, columns) {
-                Some(s) => s,
+        let filter_direct = match &loop_plan.filter_stage {
+            Some(stage) => match DirectStagePlan::build(stage, None, page_bytes)? {
+                Some(direct) => Some(direct),
                 None => {
                     cache.jit = Some(FusedJitState::Ineligible);
-                    return Ok(None);
+                    return Ok(DirectRunOutcome::FallbackClassic);
                 }
             },
-            None => Vec::new(),
+            None => None,
+        };
+        let Some(eval_direct) = DirectStagePlan::build(
+            &loop_plan.eval_stage,
+            loop_plan.filter_stage.as_ref(),
+            page_bytes,
+        )?
+        else {
+            cache.jit = Some(FusedJitState::Ineligible);
+            return Ok(DirectRunOutcome::FallbackClassic);
         };
         let max_slots = loop_plan
             .filter_stage
@@ -2122,13 +2328,12 @@ fn try_run_copy_patch_batch(
             .max(loop_plan.eval_stage.plan.slots());
         let l2_rows = Executor::l2_batch_rows(max_slots, pager.statement_memory_budget());
         if l2_rows == 0 {
-            return Ok(None);
+            return Ok(DirectRunOutcome::BailRowAtATime);
         }
-        let page_bytes = usize::try_from(pager.get_page_size_unchecked().get()).unwrap_or(4096);
         let max_leaf_cells = page_bytes
             .checked_div(std::mem::size_of::<u16>())
-            .unwrap_or(rows)
-            .max(rows);
+            .unwrap_or(1)
+            .max(1);
         let init_rows = l2_rows.min(max_leaf_cells).max(1);
         let filter_batch = match &loop_plan.filter_stage {
             Some(stage) => Some(
@@ -2151,8 +2356,8 @@ fn try_run_copy_patch_batch(
             .map_err(super::alloc_error)?;
         cache.jit = Some(FusedJitState::Eligible(Box::new(FusedJitPlan {
             loop_plan,
-            filter_col_slots,
-            eval_col_slots,
+            filter_direct,
+            eval_direct,
             filter_batch,
             eval_batch,
             filter_interp_ns: 0,
@@ -2167,7 +2372,7 @@ fn try_run_copy_patch_batch(
     }
 
     let Some(FusedJitState::Eligible(plan)) = cache.jit.as_mut() else {
-        return Ok(None);
+        return Ok(DirectRunOutcome::FallbackClassic);
     };
 
     let max_slots = plan
@@ -2178,69 +2383,139 @@ fn try_run_copy_patch_batch(
         .max(plan.loop_plan.eval_stage.plan.slots());
     let l2_rows = Executor::l2_batch_rows(max_slots, pager.statement_memory_budget());
     if l2_rows == 0 {
-        return Ok(None);
+        return Ok(DirectRunOutcome::BailRowAtATime);
     }
+    let row_bytes = max_slots
+        .max(1)
+        .saturating_mul(std::mem::size_of::<u64>().saturating_add(std::mem::size_of::<u8>()));
+
+    let (cell, rows, chunk_limit) = {
+        let Some(Some(crate::types::Cursor::BTree(cursor, ..))) =
+            state.cursors.get(fused.cursor_id)
+        else {
+            return Ok(DirectRunOutcome::FallbackClassic);
+        };
+        let Some(leaf) = cursor.table_leaf_under_cursor() else {
+            return Ok(DirectRunOutcome::BailRowAtATime);
+        };
+        let Ok(budget) =
+            super::budget_bytes(super::ScanCursor::Pager(cursor), batch_plan.batched_cursors)
+        else {
+            return Ok(DirectRunOutcome::BailRowAtATime);
+        };
+        let budget_rows = budget.checked_div(row_bytes).unwrap_or(0);
+        let chunk_limit = l2_rows.min(budget_rows);
+        if chunk_limit == 0 {
+            return Ok(DirectRunOutcome::BailRowAtATime);
+        }
+        let cell = leaf.cell;
+        let mut rows = leaf.contents.cell_count().saturating_sub(cell);
+        // Lane skip-5 / skip-7 (T-SKU.4, T-SKU.9): binary-search `until` before decoding any cell
+        // so skipping scans never decode past the candidate run.
+        if let Some(until) = until {
+            let (mut keep, mut over) = (0usize, rows);
+            while keep < over {
+                let mid = over
+                    .checked_sub(keep)
+                    .and_then(|span| keep.checked_add(span.checked_div(2)?))
+                    .ok_or_else(|| internal("a halving out of range"))?;
+                let at = cell
+                    .checked_add(mid)
+                    .ok_or_else(|| internal("a row out of range"))?;
+                if leaf.contents.cell_table_leaf_read_rowid(at)? <= until {
+                    keep = mid
+                        .checked_add(1)
+                        .ok_or_else(|| internal("a halving out of range"))?;
+                } else {
+                    over = mid;
+                }
+            }
+            rows = keep;
+        }
+        let progress_ops = program.connection.progress_ops();
+        if progress_ops > 0 {
+            let max_rows = usize::try_from(progress_ops)
+                .unwrap_or(usize::MAX)
+                .checked_div(loop_insns(fused))
+                .unwrap_or(0);
+            if max_rows == 0 {
+                return Ok(DirectRunOutcome::BailRowAtATime);
+            }
+            rows = rows.min(max_rows);
+        }
+        let Some(last_row) = rows.checked_sub(1) else {
+            return Ok(DirectRunOutcome::BailRowAtATime);
+        };
+        let last_cell = cell
+            .checked_add(last_row)
+            .ok_or_else(|| internal("a row out of range"))?;
+        if !cursor.can_advance_within_leaf_to(last_cell) {
+            return Ok(DirectRunOutcome::BailRowAtATime);
+        }
+        (cell, rows, chunk_limit)
+    };
 
     let executor = program.connection.db.jit_executor();
     let stats = executor.stats();
     let dialect = plan.loop_plan.dialect;
-    let needs_rowid = plan.loop_plan.filter_stage.as_ref().is_some_and(|s| {
-        s.inputs
-            .iter()
-            .any(|(src, _)| matches!(src, InputSource::RowId))
-    }) || plan
-        .loop_plan
-        .eval_stage
-        .inputs
-        .iter()
-        .any(|(src, _)| matches!(src, InputSource::RowId));
 
     let mut offset = 0usize;
+    let mut direct_decode_rows = 0u64;
+    let mut direct_decode_fast_hits = 0u64;
+    let mut late_mat_skipped_rows = 0u64;
+
     while offset < rows {
         if check_cancelled(program, state, pager) {
             break;
         }
-        let chunk_rows = rows.saturating_sub(offset).min(l2_rows);
+        let chunk_rows = rows.saturating_sub(offset).min(chunk_limit);
         let start_cell = cell
             .checked_add(offset)
             .ok_or_else(|| internal("chunk cell overflow"))?;
         let track_realloc = plan.chunks_run > 0;
 
-        let leaf_guard = if needs_rowid {
-            match state.cursors.get(fused.cursor_id) {
-                Some(Some(crate::types::Cursor::BTree(cursor, ..))) => {
-                    cursor.table_leaf_under_cursor()
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-        if let (Some(filter_stage), Some(filter_batch)) = (
+        if let (Some(filter_stage), Some(filter_direct), Some(filter_batch)) = (
             plan.loop_plan.filter_stage.as_ref(),
+            plan.filter_direct.as_mut(),
             plan.filter_batch.as_mut(),
         ) {
-            let packed = pack_stage_inputs(
-                &PackInputCtx {
-                    stage: filter_stage,
-                    col_slots: &plan.filter_col_slots,
-                    leaf_batch,
-                    leaf_for_rowid: leaf_guard.as_ref(),
-                    registers: &state.registers,
-                    parameters: &state.parameters,
-                    track_realloc,
-                    stats,
-                },
-                RowSelection::Contiguous {
-                    start_cell,
-                    len: chunk_rows,
-                },
-                filter_batch,
-            )?;
-            if !packed {
-                break;
-            }
+            let filter_pack = {
+                let Some(Some(crate::types::Cursor::BTree(cursor, ..))) =
+                    state.cursors.get(fused.cursor_id)
+                else {
+                    break;
+                };
+                let Some(leaf) = cursor.table_leaf_under_cursor() else {
+                    break;
+                };
+                pack_stage_direct(
+                    filter_direct,
+                    &DirectPackCtx {
+                        leaf: &leaf,
+                        filter_batch: None,
+                        registers: &state.registers,
+                        parameters: &state.parameters,
+                        track_realloc,
+                        stats,
+                    },
+                    RowSelection::Contiguous {
+                        start_cell,
+                        len: chunk_rows,
+                    },
+                    filter_batch,
+                )?
+            };
+            let (filter_rows, filter_partial, filter_hits) = match filter_pack {
+                DirectPackOutcome::BailAll | DirectPackOutcome::Partial { packed: 0, .. } => break,
+                DirectPackOutcome::Full { fast_hits } => (chunk_rows, false, fast_hits),
+                DirectPackOutcome::Partial { packed, fast_hits } => {
+                    filter_batch
+                        .compact_rows(packed)
+                        .map_err(|e| internal(&format!("filter compact: {e:?}")))?;
+                    (packed, true, fast_hits)
+                }
+            };
+
             let mut session = ScanSession::with_carry(
                 &executor,
                 &filter_stage.plan,
@@ -2275,7 +2550,7 @@ fn try_run_copy_patch_batch(
                     }
                 }
                 InPlaceOutcome::NeedScalar => {
-                    for r in 0..chunk_rows {
+                    for r in 0..filter_batch.rows() {
                         copy_patch::eval_tier0_ops_row(
                             &filter_stage.plan,
                             filter_batch,
@@ -2292,132 +2567,207 @@ fn try_run_copy_patch_batch(
                 }
             }
 
+            let has_late_payload = !plan.eval_direct.decoded_cols.is_empty();
             if plan.passed_rows.is_empty() {
-                offset = offset.saturating_add(chunk_rows);
+                let commit_u64 = u64::try_from(filter_rows).unwrap_or(u64::MAX);
+                offset = offset.saturating_add(filter_rows);
+                direct_decode_rows = direct_decode_rows.saturating_add(commit_u64);
+                direct_decode_fast_hits =
+                    direct_decode_fast_hits.saturating_add(filter_hits.min(commit_u64));
+                if has_late_payload {
+                    late_mat_skipped_rows = late_mat_skipped_rows.saturating_add(commit_u64);
+                }
                 plan.chunks_run = plan.chunks_run.saturating_add(1);
+                if filter_partial {
+                    break;
+                }
                 continue;
             }
 
-            let eval_packed = pack_stage_inputs(
-                &PackInputCtx {
-                    stage: &plan.loop_plan.eval_stage,
-                    col_slots: &plan.eval_col_slots,
-                    leaf_batch,
-                    leaf_for_rowid: leaf_guard.as_ref(),
-                    registers: &state.registers,
-                    parameters: &state.parameters,
-                    track_realloc,
-                    stats,
-                },
-                RowSelection::Indexed {
-                    base_cell: start_cell,
-                    rows: &plan.passed_rows,
-                },
-                &mut plan.eval_batch,
-            )?;
-            if !eval_packed {
-                break;
-            }
-
-            let LoopKind::ExprAgg { steps, .. } = &plan.loop_plan.kind else {
-                return Ok(None);
+            let eval_pack = {
+                let Some(Some(crate::types::Cursor::BTree(cursor, ..))) =
+                    state.cursors.get(fused.cursor_id)
+                else {
+                    break;
+                };
+                let Some(leaf) = cursor.table_leaf_under_cursor() else {
+                    break;
+                };
+                pack_stage_direct(
+                    &mut plan.eval_direct,
+                    &DirectPackCtx {
+                        leaf: &leaf,
+                        filter_batch: Some(filter_batch),
+                        registers: &state.registers,
+                        parameters: &state.parameters,
+                        track_realloc,
+                        stats,
+                    },
+                    RowSelection::Indexed {
+                        base_cell: start_cell,
+                        rows: &plan.passed_rows,
+                    },
+                    &mut plan.eval_batch,
+                )?
             };
-            if plan.loop_plan.eval_stage.plan.ops_len() > 0 {
-                let mut session = ScanSession::with_carry(
-                    &executor,
-                    &plan.loop_plan.eval_stage.plan,
-                    dialect,
-                    plan.eval_interp_ns,
-                    plan.eval_kernel,
-                    true,
-                );
-                session.set_batches_run(plan.eval_batches_run);
-                let outcome = session
-                    .step_batch_in_place(&mut plan.eval_batch)
-                    .map_err(|e| kernel_error_to_limbo(e, dialect))?;
-                plan.eval_interp_ns = session.cumulative_interp_ns();
-                plan.eval_kernel = session.compiled_kernel();
-                plan.eval_batches_run = session.batches_run();
-                TierStats::bump(&stats.fused_leaf_copy_patch_execs);
-                match outcome {
-                    InPlaceOutcome::Ran => {
-                        fold_expr_agg_simd(
-                            program,
-                            state,
-                            &FoldExprAggCtx {
-                                eval_stage: &plan.loop_plan.eval_stage,
-                                batch: &plan.eval_batch,
-                                pred_out_idx: None,
-                                steps,
-                                dialect,
-                                stats,
-                            },
-                        )?;
+            let (eval_rows, commit_rows, eval_partial, eval_hits) = match eval_pack {
+                DirectPackOutcome::BailAll => break,
+                DirectPackOutcome::Full { fast_hits } => {
+                    (plan.passed_rows.len(), filter_rows, false, fast_hits)
+                }
+                DirectPackOutcome::Partial { packed, fast_hits } => {
+                    let Some(&prefix_rows) = plan.passed_rows.get(packed) else {
+                        break;
+                    };
+                    if packed > 0 {
+                        plan.eval_batch
+                            .compact_rows(packed)
+                            .map_err(|e| internal(&format!("eval compact: {e:?}")))?;
                     }
-                    InPlaceOutcome::NeedScalar => {
-                        let passed_len = plan.passed_rows.len();
-                        for r in 0..passed_len {
-                            copy_patch::eval_tier0_ops_row(
-                                &plan.loop_plan.eval_stage.plan,
-                                &plan.eval_batch,
-                                r,
-                                dialect,
-                                &mut cache.regs,
-                            )
-                            .map_err(|e| kernel_error_to_limbo(e, dialect))?;
-                            for &(agg_pc, arg_out_idx) in steps {
-                                let cell_val = match arg_out_idx {
-                                    Some(idx) => {
-                                        let slot = *plan
-                                            .loop_plan
-                                            .eval_stage
-                                            .out_slots
-                                            .get(idx)
-                                            .ok_or_else(|| internal("agg out slot missing"))?;
-                                        Some(cache.regs.get(slot).copied().unwrap_or(Cell::Null))
-                                    }
-                                    None => None,
-                                };
-                                step_agg_cell(program, state, agg_pc, cell_val)?;
+                    (packed, prefix_rows, true, fast_hits)
+                }
+            };
+
+            if eval_rows > 0 {
+                let LoopKind::ExprAgg { steps, .. } = &plan.loop_plan.kind else {
+                    return Ok(DirectRunOutcome::FallbackClassic);
+                };
+                if plan.loop_plan.eval_stage.plan.ops_len() > 0 {
+                    let mut session = ScanSession::with_carry(
+                        &executor,
+                        &plan.loop_plan.eval_stage.plan,
+                        dialect,
+                        plan.eval_interp_ns,
+                        plan.eval_kernel,
+                        true,
+                    );
+                    session.set_batches_run(plan.eval_batches_run);
+                    let outcome = session
+                        .step_batch_in_place(&mut plan.eval_batch)
+                        .map_err(|e| kernel_error_to_limbo(e, dialect))?;
+                    plan.eval_interp_ns = session.cumulative_interp_ns();
+                    plan.eval_kernel = session.compiled_kernel();
+                    plan.eval_batches_run = session.batches_run();
+                    TierStats::bump(&stats.fused_leaf_copy_patch_execs);
+                    match outcome {
+                        InPlaceOutcome::Ran => {
+                            fold_expr_agg_simd(
+                                program,
+                                state,
+                                &FoldExprAggCtx {
+                                    eval_stage: &plan.loop_plan.eval_stage,
+                                    batch: &plan.eval_batch,
+                                    pred_out_idx: None,
+                                    steps,
+                                    dialect,
+                                    stats,
+                                },
+                            )?;
+                        }
+                        InPlaceOutcome::NeedScalar => {
+                            for r in 0..plan.eval_batch.rows() {
+                                copy_patch::eval_tier0_ops_row(
+                                    &plan.loop_plan.eval_stage.plan,
+                                    &plan.eval_batch,
+                                    r,
+                                    dialect,
+                                    &mut cache.regs,
+                                )
+                                .map_err(|e| kernel_error_to_limbo(e, dialect))?;
+                                for &(agg_pc, arg_out_idx) in steps {
+                                    let cell_val = match arg_out_idx {
+                                        Some(idx) => {
+                                            let slot = *plan
+                                                .loop_plan
+                                                .eval_stage
+                                                .out_slots
+                                                .get(idx)
+                                                .ok_or_else(|| internal("agg out slot missing"))?;
+                                            Some(
+                                                cache.regs.get(slot).copied().unwrap_or(Cell::Null),
+                                            )
+                                        }
+                                        None => None,
+                                    };
+                                    step_agg_cell(program, state, agg_pc, cell_val)?;
+                                }
                             }
                         }
                     }
+                } else {
+                    fold_expr_agg_simd(
+                        program,
+                        state,
+                        &FoldExprAggCtx {
+                            eval_stage: &plan.loop_plan.eval_stage,
+                            batch: &plan.eval_batch,
+                            pred_out_idx: None,
+                            steps,
+                            dialect,
+                            stats,
+                        },
+                    )?;
                 }
-            } else {
-                fold_expr_agg_simd(
-                    program,
-                    state,
-                    &FoldExprAggCtx {
-                        eval_stage: &plan.loop_plan.eval_stage,
-                        batch: &plan.eval_batch,
-                        pred_out_idx: None,
-                        steps,
-                        dialect,
-                        stats,
-                    },
-                )?;
             }
-        } else {
-            let eval_packed = pack_stage_inputs(
-                &PackInputCtx {
-                    stage: &plan.loop_plan.eval_stage,
-                    col_slots: &plan.eval_col_slots,
-                    leaf_batch,
-                    leaf_for_rowid: leaf_guard.as_ref(),
-                    registers: &state.registers,
-                    parameters: &state.parameters,
-                    track_realloc,
-                    stats,
-                },
-                RowSelection::Contiguous {
-                    start_cell,
-                    len: chunk_rows,
-                },
-                &mut plan.eval_batch,
-            )?;
-            if !eval_packed {
+
+            if commit_rows > 0 {
+                let commit_u64 = u64::try_from(commit_rows).unwrap_or(u64::MAX);
+                let stage_hits = if filter_direct.decoded_cols.is_empty() {
+                    eval_hits
+                } else {
+                    filter_hits
+                };
+                offset = offset.saturating_add(commit_rows);
+                direct_decode_rows = direct_decode_rows.saturating_add(commit_u64);
+                direct_decode_fast_hits =
+                    direct_decode_fast_hits.saturating_add(stage_hits.min(commit_u64));
+                if has_late_payload {
+                    let skipped =
+                        u64::try_from(commit_rows.saturating_sub(eval_rows)).unwrap_or(u64::MAX);
+                    late_mat_skipped_rows = late_mat_skipped_rows.saturating_add(skipped);
+                }
+                plan.chunks_run = plan.chunks_run.saturating_add(1);
+            }
+            if filter_partial || eval_partial {
                 break;
             }
+        } else {
+            let eval_pack = {
+                let Some(Some(crate::types::Cursor::BTree(cursor, ..))) =
+                    state.cursors.get(fused.cursor_id)
+                else {
+                    break;
+                };
+                let Some(leaf) = cursor.table_leaf_under_cursor() else {
+                    break;
+                };
+                pack_stage_direct(
+                    &mut plan.eval_direct,
+                    &DirectPackCtx {
+                        leaf: &leaf,
+                        filter_batch: None,
+                        registers: &state.registers,
+                        parameters: &state.parameters,
+                        track_realloc,
+                        stats,
+                    },
+                    RowSelection::Contiguous {
+                        start_cell,
+                        len: chunk_rows,
+                    },
+                    &mut plan.eval_batch,
+                )?
+            };
+            let (eval_rows, eval_partial, eval_hits) = match eval_pack {
+                DirectPackOutcome::BailAll | DirectPackOutcome::Partial { packed: 0, .. } => break,
+                DirectPackOutcome::Full { fast_hits } => (chunk_rows, false, fast_hits),
+                DirectPackOutcome::Partial { packed, fast_hits } => {
+                    plan.eval_batch
+                        .compact_rows(packed)
+                        .map_err(|e| internal(&format!("eval compact: {e:?}")))?;
+                    (packed, true, fast_hits)
+                }
+            };
 
             match &plan.loop_plan.kind {
                 LoopKind::FusedAgg { targets } => {
@@ -2451,7 +2801,7 @@ fn try_run_copy_patch_batch(
                                 TierStats::bump(&stats.fused_leaf_simd_agg_execs);
                             }
                             InPlaceOutcome::NeedScalar => {
-                                for r in 0..chunk_rows {
+                                for r in 0..eval_rows {
                                     copy_patch::eval_tier0_ops_row(
                                         &plan.loop_plan.eval_stage.plan,
                                         &plan.eval_batch,
@@ -2506,7 +2856,7 @@ fn try_run_copy_patch_batch(
                             }
                         }
                     } else {
-                        for r in 0..chunk_rows {
+                        for r in 0..eval_rows {
                             copy_patch::eval_tier0_ops_row(
                                 &plan.loop_plan.eval_stage.plan,
                                 &plan.eval_batch,
@@ -2591,7 +2941,7 @@ fn try_run_copy_patch_batch(
                                 )?;
                             }
                             InPlaceOutcome::NeedScalar => {
-                                for r in 0..chunk_rows {
+                                for r in 0..eval_rows {
                                     copy_patch::eval_tier0_ops_row(
                                         &plan.loop_plan.eval_stage.plan,
                                         &plan.eval_batch,
@@ -2654,16 +3004,23 @@ fn try_run_copy_patch_batch(
                         )?;
                     }
                 }
-                LoopKind::Project { .. } => return Ok(None),
+                LoopKind::Project { .. } => return Ok(DirectRunOutcome::FallbackClassic),
+            }
+
+            let eval_u64 = u64::try_from(eval_rows).unwrap_or(u64::MAX);
+            offset = offset.saturating_add(eval_rows);
+            direct_decode_rows = direct_decode_rows.saturating_add(eval_u64);
+            direct_decode_fast_hits =
+                direct_decode_fast_hits.saturating_add(eval_hits.min(eval_u64));
+            plan.chunks_run = plan.chunks_run.saturating_add(1);
+            if eval_partial {
+                break;
             }
         }
-
-        offset = offset.saturating_add(chunk_rows);
-        plan.chunks_run = plan.chunks_run.saturating_add(1);
     }
 
     if offset == 0 {
-        return Ok(None);
+        return Ok(DirectRunOutcome::BailRowAtATime);
     }
 
     let last = offset
@@ -2687,11 +3044,45 @@ fn try_run_copy_patch_batch(
         &stats.fused_leaf_rows,
         u64::try_from(offset).unwrap_or(u64::MAX),
     );
+    TierStats::add(&stats.fused_leaf_direct_decode_rows, direct_decode_rows);
+    TierStats::add(
+        &stats.fused_leaf_direct_decode_fast_hits,
+        direct_decode_fast_hits,
+    );
+    if late_mat_skipped_rows > 0 {
+        TierStats::add(
+            &stats.fused_leaf_late_mat_skipped_rows,
+            late_mat_skipped_rows,
+        );
+    }
     let batched_steps = u64::try_from(offset.saturating_mul(loop_insns(fused))).unwrap_or(u64::MAX);
     state.charge_batched_vm_steps(batched_steps);
     #[cfg(test)]
-    super::tests::note_fused(offset);
-    Ok(Some(offset))
+    {
+        let already_covered = match state.cursors.get(fused.cursor_id) {
+            Some(Some(crate::types::Cursor::BTree(cursor, ..))) => cursor
+                .table_leaf_under_cursor()
+                .and_then(|leaf| {
+                    let b = _batches.by_cursor.get(fused.cursor_id)?;
+                    let leaf_id = super::LeafId::Page {
+                        id: leaf.contents.id(),
+                        peers_epoch: leaf.peers_epoch,
+                    };
+                    if !b.live || b.leaf != leaf_id {
+                        return None;
+                    }
+                    let run_end = cell.saturating_add(offset);
+                    let cov_lo = cell.max(b.first);
+                    let cov_hi = run_end.min(b.first.saturating_add(b.rows));
+                    Some(cov_hi.saturating_sub(cov_lo))
+                })
+                .unwrap_or(0),
+            _ => 0,
+        };
+        super::tests::note_decoded(offset.saturating_sub(already_covered));
+        super::tests::note_fused(offset);
+    }
+    Ok(DirectRunOutcome::Ran(offset))
 }
 
 fn run_batch(
@@ -2712,6 +3103,19 @@ fn run_batch(
     let Some(columns) = plan.columns(fused.cursor_id) else {
         return Ok(0);
     };
+
+    // Fast path: decode referenced numeric columns directly from B-tree leaf bytes into
+    // `copy_patch` + 4-wide SIMD batches without building an intermediate `LeafBatch`.
+    match try_run_copy_patch_direct(program, state, batches, cache, fused, pager, until)? {
+        DirectRunOutcome::Ran(ran) => return Ok(ran),
+        DirectRunOutcome::BailRowAtATime => return Ok(0),
+        DirectRunOutcome::FallbackClassic => {}
+    }
+    // Expression-only loops have no scalar `Step` table: hand back to row-at-a-time VDBE cleanly.
+    if fused.steps.is_empty() {
+        return Ok(0);
+    }
+
     let cursor = match state.cursors.get_mut(fused.cursor_id) {
         Some(Some(crate::types::Cursor::BTree(cursor, ..))) => cursor,
         _ => return Ok(0),
@@ -2805,27 +3209,6 @@ fn run_batch(
         .checked_add(last_row)
         .ok_or_else(|| internal("a row out of range"))?;
     if !cursor.can_advance_within_leaf_to(last_cell) {
-        return Ok(0);
-    }
-
-    // Fast path: run decoded leaf columns directly through copy-and-patch + 4-wide SIMD kernels.
-    if let Some(ran) = try_run_copy_patch_batch(
-        program,
-        state,
-        cache,
-        fused,
-        pager,
-        &LeafBatchWindow {
-            columns,
-            leaf_batch: batch,
-            cell,
-            rows,
-        },
-    )? {
-        return Ok(ran);
-    }
-    // Expression-only loops have no scalar `Step` table: hand back to row-at-a-time VDBE cleanly.
-    if fused.steps.is_empty() {
         return Ok(0);
     }
 

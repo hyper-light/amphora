@@ -994,12 +994,14 @@ fn fused_leaf_batch_respects_interrupt_and_memory_budget() {
 }
 
 /// Do: execute a filtered multi-predicate aggregation over 100,000 rows via prepared statement on
-/// both vectorized copy-patch/SIMD leaf-batch execution and scalar row-at-a-time fallback.
-/// Expect: bit-identical output, `fused_leaf_batches > 0`, `fused_leaf_copy_patch_execs > 0`,
-/// `fused_leaf_batch_reallocs == 0` in steady state (zero allocs per batch), and in release builds
-/// faster best-of-5 wall time than scalar fallback.
+/// both vectorized direct-decode copy-patch/SIMD leaf-batch execution and scalar row-at-a-time
+/// fallback.
+/// Expect: bit-identical output, `fused_leaf_batches > 0`, `fused_leaf_rows >= 499_950`,
+/// `fused_leaf_copy_patch_execs > 0`, `fused_leaf_direct_decode_rows >= 499_950`,
+/// `fused_leaf_direct_decode_fast_hits > 0`, and `fused_leaf_batch_reallocs == 0` in steady state
+/// (zero wall-clock assertions per CLAUDE.md §4; timing is printed for observability only).
 #[test]
-fn simd_leaf_batch_100k_outperforms_scalar_with_zero_batch_allocs() {
+fn simd_leaf_batch_100k_direct_decode_parity_and_zero_batch_allocs() {
     const ROWS: i64 = 100_000;
     let (db, conn) = open_sqlite_mem();
     conn.execute("CREATE TABLE bench100k (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, x REAL)")
@@ -1100,9 +1102,15 @@ fn simd_leaf_batch_100k_outperforms_scalar_with_zero_batch_allocs() {
     let d_reallocs = stats_after
         .fused_leaf_batch_reallocs
         .saturating_sub(stats_before.fused_leaf_batch_reallocs);
+    let d_direct_rows = stats_after
+        .fused_leaf_direct_decode_rows
+        .saturating_sub(stats_before.fused_leaf_direct_decode_rows);
+    let d_fast_hits = stats_after
+        .fused_leaf_direct_decode_fast_hits
+        .saturating_sub(stats_before.fused_leaf_direct_decode_fast_hits);
 
     println!(
-        "100k-row fused leaf_batch SIMD vs scalar: simd_best={simd_best_ns}ns scalar_best={scalar_best_ns}ns speedup={:.2}x batches={d_batches} rows={d_rows} copy_patch_execs={d_cp} reallocs={d_reallocs}",
+        "100k-row fused leaf_batch direct SIMD vs scalar: simd_best={simd_best_ns}ns scalar_best={scalar_best_ns}ns speedup={:.2}x batches={d_batches} rows={d_rows} copy_patch_execs={d_cp} direct_rows={d_direct_rows} fast_hits={d_fast_hits} reallocs={d_reallocs}",
         scalar_best_ns as f64 / simd_best_ns.max(1) as f64
     );
 
@@ -1115,6 +1123,14 @@ fn simd_leaf_batch_100k_outperforms_scalar_with_zero_batch_allocs() {
         "expected almost all 500k steady-state rows to execute via fused SIMD, got {d_rows}"
     );
     assert!(d_cp > 0, "expected steady-state copy_patch invocations > 0");
+    assert!(
+        d_direct_rows >= (ROWS as u64) * 5 - 50,
+        "expected direct leaf decode across steady-state rows, got {d_direct_rows}"
+    );
+    assert!(
+        d_fast_hits > (ROWS as u64) * 3,
+        "expected uniform-header fast-path hits on majority of 500k rows, got {d_fast_hits}"
+    );
     assert_eq!(
         d_reallocs, 0,
         "expected ZERO steady-state batch buffer reallocations, got {d_reallocs}"
@@ -1125,9 +1141,476 @@ fn simd_leaf_batch_100k_outperforms_scalar_with_zero_batch_allocs() {
             "steady-state 100k scan on aarch64 must execute compiled NEON Tier-1 stencils"
         );
     }
-    #[cfg(not(debug_assertions))]
+}
+
+/// Do: exercise direct zero-intermediate leaf-payload decoding across every SQLite numeric serial
+/// type (`0` NULL, `8` const 0, `9` const 1, `1` i8, `2` i16, `3` i24, `4` i32, `5` i48, `6` i64,
+/// `7` f64 including `-0.0`, `+0.0`, `±Inf`, NaN expressions), alternating record headers,
+/// variable-length TEXT/BLOB prefix & suffix columns, `>4 KiB` overflow cells on the same leaves,
+/// and `ALTER TABLE ... ADD COLUMN` defaults (numeric + NULL + text) on both SQLite and PostgreSQL
+/// dialects.
+/// Expect: bit-for-bit parity with the independent plain-VDBE oracle, `direct_decode_rows > 0`,
+/// `direct_decode_fast_hits > 0`, and `fused_leaf_batch_reallocs == 0` on repeated prepared runs.
+#[test]
+fn direct_leaf_decode_all_serial_types_overflow_defaults_and_dialects() {
+    let int_edges: [i64; 18] = [
+        0,
+        1,
+        -1,
+        127,
+        -128,
+        128,
+        -129,
+        32_767,
+        -32_768,
+        8_388_607,
+        -8_388_608,
+        i64::from(i32::MAX),
+        i64::from(i32::MIN),
+        (1i64 << 47) - 1,
+        -(1i64 << 47),
+        (1i64 << 52) + 7,
+        i64::MAX / 4096,
+        i64::MIN / 4096,
+    ];
+
+    // 1. SQLite: all serial types, alternating headers, prefix/suffix TEXT, >4 KiB overflow cells,
+    // and ALTER TABLE ADD COLUMN defaults.
+    let (db, conn) = open_sqlite_mem();
+    conn.execute(
+        "CREATE TABLE widths (
+            id INTEGER PRIMARY KEY,
+            tag TEXT,
+            a INTEGER,
+            b INTEGER,
+            x REAL,
+            tail TEXT
+        )",
+    )
+    .unwrap();
+    conn.execute("BEGIN").unwrap();
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO widths VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+            .unwrap();
+        let big_overflow = "Z".repeat(5_000);
+        for i in 1..=1_600i64 {
+            ins.reset().unwrap();
+            let tag = match i % 4 {
+                0 => "fixed_08".to_string(),
+                1 => "fixed_08".to_string(),
+                2 => format!("v{}", i % 13),
+                _ => "fixed_08".to_string(),
+            };
+            let a = if i % 29 == 0 {
+                Value::Null
+            } else if i <= 400 {
+                // Uniform i16 block -> guarantees uniform-header hits.
+                Value::from_i64(1_000 + (i % 500))
+            } else if i <= 800 {
+                // Alternating two shapes (i8 vs i32).
+                if i % 2 == 0 {
+                    Value::from_i64(17)
+                } else {
+                    Value::from_i64(1_000_000 + i)
+                }
+            } else {
+                // Every serial-type width edge.
+                Value::from_i64(int_edges[(i as usize) % int_edges.len()])
+            };
+            let b = if i % 31 == 0 {
+                Value::Null
+            } else if i <= 400 {
+                Value::from_i64(2_000 + (i % 500))
+            } else {
+                Value::from_i64(int_edges[((i as usize) * 5 + 3) % int_edges.len()])
+            };
+            let x = if i % 23 == 0 {
+                Value::Null
+            } else if i == 11 {
+                Value::from_f64(-0.0)
+            } else if i == 12 {
+                Value::from_f64(0.0)
+            } else if i == 13 {
+                Value::from_f64(f64::INFINITY)
+            } else if i == 14 {
+                Value::from_f64(f64::NEG_INFINITY)
+            } else {
+                Value::from_f64((i as f64 - 800.0) * 0.125)
+            };
+            // Inject >4 KiB overflow cells periodically amid normal rows on the same leaves.
+            let tail = if i % 113 == 0 {
+                Value::build_text(big_overflow.clone())
+            } else {
+                Value::build_text(format!("row_{}", i % 97))
+            };
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::build_text(tag))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), a).unwrap();
+            ins.bind_at(NonZeroUsize::new(4).unwrap(), b).unwrap();
+            ins.bind_at(NonZeroUsize::new(5).unwrap(), x).unwrap();
+            ins.bind_at(NonZeroUsize::new(6).unwrap(), tail).unwrap();
+            assert_eq!(run_stmt(&mut ins).error, None);
+        }
+    }
+    conn.execute("COMMIT").unwrap();
+
+    // Add columns after initial rows exist -> old rows hit PastEnd defaults, new rows store values.
+    conn.execute("ALTER TABLE widths ADD COLUMN added_i INTEGER DEFAULT 42")
+        .unwrap();
+    conn.execute("ALTER TABLE widths ADD COLUMN added_r REAL DEFAULT 1.5")
+        .unwrap();
+    conn.execute("ALTER TABLE widths ADD COLUMN added_null INTEGER")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO widths VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+            .unwrap();
+        for i in 1_601..=1_900i64 {
+            ins.reset().unwrap();
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::build_text("fixed_08"))
+                .unwrap();
+            ins.bind_at(
+                NonZeroUsize::new(3).unwrap(),
+                Value::from_i64(int_edges[(i as usize) % int_edges.len()]),
+            )
+            .unwrap();
+            ins.bind_at(NonZeroUsize::new(4).unwrap(), Value::from_i64(i - 1_700))
+                .unwrap();
+            ins.bind_at(
+                NonZeroUsize::new(5).unwrap(),
+                Value::from_f64((i - 1_750) as f64 * 0.5),
+            )
+            .unwrap();
+            ins.bind_at(NonZeroUsize::new(6).unwrap(), Value::build_text("post"))
+                .unwrap();
+            ins.bind_at(
+                NonZeroUsize::new(7).unwrap(),
+                if i % 7 == 0 {
+                    Value::Null
+                } else {
+                    Value::from_i64(i - 1_600)
+                },
+            )
+            .unwrap();
+            ins.bind_at(
+                NonZeroUsize::new(8).unwrap(),
+                Value::from_f64((i % 19) as f64 * 0.25),
+            )
+            .unwrap();
+            ins.bind_at(
+                NonZeroUsize::new(9).unwrap(),
+                if i % 3 == 0 {
+                    Value::from_i64(7)
+                } else {
+                    Value::Null
+                },
+            )
+            .unwrap();
+            assert_eq!(run_stmt(&mut ins).error, None);
+        }
+    }
+    conn.execute("COMMIT").unwrap();
+
+    // Extreme i64::MIN / i64::MAX table (no SUM overflow because we test MIN/MAX/COUNT/filter).
+    conn.execute("CREATE TABLE extremes (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO extremes VALUES
+            (1, -9223372036854775808, 0),
+            (2, 9223372036854775807, 1),
+            (3, -140737488355328, -8388608),
+            (4, 140737488355327, 8388607),
+            (5, -2147483648, -32768),
+            (6, 2147483647, 32767),
+            (7, -128, -1),
+            (8, 127, 0)",
+    )
+    .unwrap();
+
+    let sqlite_cases: &[(&str, Vec<Value>)] = &[
+        (
+            "SELECT COUNT(*), COUNT(a), SUM(a), MIN(a), MAX(a), COUNT(b), SUM(b), MIN(b), MAX(b) FROM widths",
+            vec![],
+        ),
+        (
+            "SELECT COUNT(*), COUNT(a), SUM(a), MIN(a), MAX(a) FROM widths WHERE a > ?1 AND b <= ?2",
+            vec![Value::from_i64(-500), Value::from_i64(50_000)],
+        ),
+        (
+            "SELECT COUNT(*), COUNT(x), SUM(x), MIN(x), MAX(x) FROM widths WHERE x > ?1",
+            vec![Value::from_f64(-100.0)],
+        ),
+        (
+            "SELECT COUNT(*), COUNT(added_i), SUM(added_i), MIN(added_i), MAX(added_i), SUM(added_r), COUNT(added_null), SUM(added_null) FROM widths WHERE a >= ?1",
+            vec![Value::from_i64(-10_000)],
+        ),
+        (
+            "SELECT COUNT(*), MIN(a), MAX(a), MIN(b), MAX(b) FROM extremes WHERE b >= ?1",
+            vec![Value::from_i64(-10_000_000)],
+        ),
+    ];
+
+    conn.set_parallel_mode(ParallelMode::Off);
+    let mut expected_sqlite = Vec::with_capacity(sqlite_cases.len());
+    conn.set_vectorized_scans(false);
+    for (sql, params) in sqlite_cases {
+        expected_sqlite.push(query_params(&conn, &plain_vdbe_oracle_sql(sql), params));
+    }
+
+    db.set_jit_tier_policy(TierPolicy::ForceTier1);
+    conn.set_vectorized_scans(true);
+    let before_sq = db.jit_stats();
+    for ((sql, params), want) in sqlite_cases.iter().zip(&expected_sqlite) {
+        let mut stmt = conn.prepare(sql).unwrap();
+        for run_idx in 0..3 {
+            stmt.reset().unwrap();
+            for (idx, val) in params.iter().enumerate() {
+                stmt.bind_at(NonZeroUsize::new(idx + 1).unwrap(), val.clone())
+                    .unwrap();
+            }
+            let got = run_stmt(&mut stmt);
+            stmt.reset().unwrap();
+            assert_eq!(
+                got, *want,
+                "SQLite direct decode mismatch (run {run_idx}) for: {sql}"
+            );
+        }
+    }
+    let after_sq = db.jit_stats();
     assert!(
-        simd_best_ns < scalar_best_ns,
-        "release 100k-row fused SIMD ({simd_best_ns}ns) must outperform scalar fallback ({scalar_best_ns}ns)"
+        after_sq.fused_leaf_direct_decode_rows > before_sq.fused_leaf_direct_decode_rows,
+        "SQLite must execute direct leaf decode: {after_sq:?}"
+    );
+    assert!(
+        after_sq.fused_leaf_direct_decode_fast_hits > before_sq.fused_leaf_direct_decode_fast_hits,
+        "SQLite must hit uniform-header fast path: {after_sq:?}"
+    );
+    assert_eq!(
+        after_sq.fused_leaf_batch_reallocs, before_sq.fused_leaf_batch_reallocs,
+        "SQLite steady-state direct decode must perform 0 batch reallocations: {after_sq:?}"
+    );
+
+    // 2. PostgreSQL dialect parity & direct decode non-vacuity across all int widths + overflow.
+    let (pg_db, pg_conn) = open_postgres_mem();
+    pg_conn
+        .execute(
+            "CREATE TABLE pg_widths (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, x DOUBLE PRECISION, pad TEXT)",
+        )
+        .unwrap();
+    pg_conn.execute("BEGIN").unwrap();
+    {
+        let mut ins = pg_conn
+            .prepare("INSERT INTO pg_widths VALUES ($1, $2, $3, $4, $5)")
+            .unwrap();
+        let big_pad = "P".repeat(5_000);
+        for i in 1..=1_200i64 {
+            ins.reset().unwrap();
+            let a = if i % 37 == 0 {
+                Value::Null
+            } else if i <= 600 {
+                Value::from_i64(5_000 + (i % 400))
+            } else {
+                Value::from_i64(int_edges[(i as usize) % int_edges.len()])
+            };
+            let b = if i % 41 == 0 {
+                Value::Null
+            } else if i <= 600 {
+                Value::from_i64(2_000 + (i % 300))
+            } else {
+                Value::from_i64(int_edges[((i as usize) * 3 + 1) % int_edges.len()])
+            };
+            let x = if i % 29 == 0 {
+                Value::Null
+            } else {
+                Value::from_f64((i as f64 - 600.0) * 0.25)
+            };
+            let pad = if i % 109 == 0 {
+                Value::build_text(big_pad.clone())
+            } else {
+                Value::build_text("ok")
+            };
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), a).unwrap();
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), b).unwrap();
+            ins.bind_at(NonZeroUsize::new(4).unwrap(), x).unwrap();
+            ins.bind_at(NonZeroUsize::new(5).unwrap(), pad).unwrap();
+            assert_eq!(run_stmt(&mut ins).error, None);
+        }
+    }
+    pg_conn.execute("COMMIT").unwrap();
+
+    let pg_sql =
+        "SELECT COUNT(*), COUNT(a), SUM(a), MIN(a), MAX(a), SUM(x) FROM pg_widths WHERE a > $1 AND b <= $2";
+    let pg_params = vec![Value::from_i64(-1_000), Value::from_i64(100_000)];
+    pg_conn.set_parallel_mode(ParallelMode::Off);
+    pg_conn.set_vectorized_scans(false);
+    let pg_want = query_params(&pg_conn, &plain_vdbe_oracle_sql(pg_sql), &pg_params);
+
+    pg_db.set_jit_tier_policy(TierPolicy::ForceTier1);
+    pg_conn.set_vectorized_scans(true);
+    let before_pg = pg_db.jit_stats();
+    let pg_got = query_params(&pg_conn, pg_sql, &pg_params);
+    let after_pg = pg_db.jit_stats();
+    assert_eq!(pg_got, pg_want, "PostgreSQL direct decode parity mismatch");
+    assert!(
+        after_pg.fused_leaf_direct_decode_rows > before_pg.fused_leaf_direct_decode_rows,
+        "PostgreSQL must execute direct leaf decode: {after_pg:?}"
+    );
+    assert!(
+        after_pg.fused_leaf_direct_decode_fast_hits > before_pg.fused_leaf_direct_decode_fast_hits,
+        "PostgreSQL must hit uniform-header fast path: {after_pg:?}"
+    );
+}
+
+/// Do: run selective queries (`WHERE a > ?1 AND b <= ?2` matching ~1% of 10,000 rows, plus 0%
+/// matching and mixed-type payload columns on filtered-out AND passing rows) selecting aggregates
+/// over payload-only columns (`SUM(c), MIN(d), MAX(e)` where `c, d, e` are NOT in `WHERE`).
+/// Expect: bit-for-bit parity against the independent plain-VDBE oracle across SQLite and
+/// PostgreSQL, `fused_leaf_late_mat_skipped_rows >= 9_500` (proving >95% of payload decodes were
+/// skipped), `fused_leaf_direct_decode_fast_hits > 0`, and `fused_leaf_batch_reallocs == 0`.
+#[test]
+fn predicate_first_late_materialization_skips_payload_columns_on_selective_scans() {
+    const N: i64 = 10_000;
+    let (db, conn) = open_sqlite_mem();
+    conn.execute(
+        "CREATE TABLE wide (
+            id INTEGER PRIMARY KEY,
+            a INTEGER,
+            b INTEGER,
+            c INTEGER,
+            d INTEGER,
+            e REAL
+        )",
+    )
+    .unwrap();
+    conn.execute("BEGIN").unwrap();
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO wide VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+            .unwrap();
+        for i in 1..=N {
+            ins.reset().unwrap();
+            let a = i % 100; // a > 98 matches 1% (100 rows: i % 100 == 99)
+            let b = i % 50;
+            // Filtered-out row 10 has dynamic TEXT in c to prove late materialization never even
+            // decodes c on filtered-out rows; passing row 599 has normal int.
+            let c = if i == 10 {
+                Value::build_text("skipped_text")
+            } else if i % 1000 == 99 {
+                Value::Null
+            } else {
+                Value::from_i64(i * 3 - 5_000)
+            };
+            let d = Value::from_i64((i * 7919) % 100_000 - 50_000);
+            let e = Value::from_f64((i % 250) as f64 * 0.5 - 60.0);
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(a))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_i64(b))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(4).unwrap(), c).unwrap();
+            ins.bind_at(NonZeroUsize::new(5).unwrap(), d).unwrap();
+            ins.bind_at(NonZeroUsize::new(6).unwrap(), e).unwrap();
+            assert_eq!(run_stmt(&mut ins).error, None);
+        }
+    }
+    conn.execute("COMMIT").unwrap();
+
+    let cases: &[(&str, Vec<Value>, u64)] = &[
+        // 1% selectivity (~100 matching, ~9900 skipped):
+        (
+            "SELECT COUNT(*), SUM(c), MIN(d), MAX(e) FROM wide WHERE a > ?1 AND b <= ?2",
+            vec![Value::from_i64(98), Value::from_i64(49)],
+            9_500,
+        ),
+        // 0% selectivity (all 10,000 skipped -> zero eval_stage decodes):
+        (
+            "SELECT COUNT(*), SUM(c), MIN(d), MAX(e) FROM wide WHERE a > ?1 AND b <= ?2",
+            vec![Value::from_i64(500), Value::from_i64(10)],
+            9_900,
+        ),
+        // Mix of filter column (a) AND payload-only column (c) in SELECT:
+        (
+            "SELECT COUNT(*), SUM(a), SUM(c), MIN(d), MAX(e) FROM wide WHERE a > ?1 AND b <= ?2",
+            vec![Value::from_i64(98), Value::from_i64(49)],
+            9_500,
+        ),
+    ];
+
+    conn.set_parallel_mode(ParallelMode::Off);
+    conn.set_vectorized_scans(false);
+    let mut oracles = Vec::with_capacity(cases.len());
+    for (sql, params, _) in cases {
+        oracles.push(query_params(&conn, &plain_vdbe_oracle_sql(sql), params));
+    }
+
+    db.set_jit_tier_policy(TierPolicy::ForceTier1);
+    conn.set_vectorized_scans(true);
+    for ((sql, params, min_skipped), want) in cases.iter().zip(&oracles) {
+        let mut stmt = conn.prepare(sql).unwrap();
+        // Warmup run.
+        stmt.reset().unwrap();
+        for (idx, val) in params.iter().enumerate() {
+            stmt.bind_at(NonZeroUsize::new(idx + 1).unwrap(), val.clone())
+                .unwrap();
+        }
+        let warm = run_stmt(&mut stmt);
+        stmt.reset().unwrap();
+        assert_eq!(warm, *want, "late-mat warmup mismatch: {sql}");
+
+        // Steady-state measured run.
+        let before = db.jit_stats();
+        for (idx, val) in params.iter().enumerate() {
+            stmt.bind_at(NonZeroUsize::new(idx + 1).unwrap(), val.clone())
+                .unwrap();
+        }
+        let got = run_stmt(&mut stmt);
+        stmt.reset().unwrap();
+        let after = db.jit_stats();
+
+        assert_eq!(got, *want, "late-mat steady-state mismatch: {sql}");
+        let skipped = after
+            .fused_leaf_late_mat_skipped_rows
+            .saturating_sub(before.fused_leaf_late_mat_skipped_rows);
+        let fast_hits = after
+            .fused_leaf_direct_decode_fast_hits
+            .saturating_sub(before.fused_leaf_direct_decode_fast_hits);
+        let reallocs = after
+            .fused_leaf_batch_reallocs
+            .saturating_sub(before.fused_leaf_batch_reallocs);
+        assert!(
+            skipped >= *min_skipped,
+            "expected >= {min_skipped} skipped payload rows, got {skipped} ({after:?}) for: {sql}"
+        );
+        assert!(
+            fast_hits > 0,
+            "expected uniform-header fast hits > 0, got {fast_hits} for: {sql}"
+        );
+        assert_eq!(
+            reallocs, 0,
+            "expected 0 steady-state reallocs, got {reallocs} for: {sql}"
+        );
+    }
+
+    // Passing row with dynamic TEXT in payload column c must bail cleanly for that row and match oracle!
+    conn.execute("UPDATE wide SET c = 'passing_text' WHERE id = 299")
+        .unwrap();
+    let sql = "SELECT COUNT(*), SUM(c), MIN(d), MAX(e) FROM wide WHERE a > ?1 AND b <= ?2";
+    let params = vec![Value::from_i64(98), Value::from_i64(49)];
+    conn.set_vectorized_scans(false);
+    let want_mixed = query_params(&conn, &plain_vdbe_oracle_sql(sql), &params);
+    conn.set_vectorized_scans(true);
+    let got_mixed = query_params(&conn, sql, &params);
+    assert_eq!(
+        got_mixed, want_mixed,
+        "passing row with dynamic TEXT in payload column must match oracle bit-for-bit"
     );
 }

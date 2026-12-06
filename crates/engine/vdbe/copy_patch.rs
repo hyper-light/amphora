@@ -13,10 +13,11 @@
 //! The dialects' differences (PostgreSQL's 22003/22012 errors against SQLite's promotion to real
 //! and NULL) therefore live in Tier 0 alone.
 //!
-//! The stencils are assembled from `a64.s` and `x64.s` (kept beside the lane's report in the astack
-//! automations store, `p2-91-stencils/`) by `gen.py`, which prints the tables below. `aarch64`
-//! runs them; `x86_64`'s tables are stitched and checked byte for byte, and run nowhere until an
-//! `x86_64` host proves them, so `Isa::native` names no ISA there and execution stays on Tier 0.
+//! The stencils are assembled from `a64_neon.s` (25 4-wide AdvSIMD/NEON + scalar-tail tables) and
+//! `x64.s` (15 tables) in the astack automations store (`p2-91-stencils/`) by `gen.py` and verified
+//! byte-for-byte with zero relocations by `verify.py`. `aarch64` runs them; `x86_64`'s tables are
+//! stitched and checked byte for byte, and run nowhere until an `x86_64` host proves them, so
+//! `Isa::native` names no ISA there and execution stays on portable 4-wide SIMD Tier 0.
 
 use crate::vdbe::jit_mem::{CodeArena, CodeArenaError, EpochSlotGuard, ExecPolicy, SlotTicket};
 use std::cmp::Ordering;
@@ -1861,13 +1862,42 @@ impl Batch {
         Ok(())
     }
 
-    /// Resizes this batch to hold `rows` rows, reusing existing backing capacity when possible.
-    /// Returns `true` if either backing vector grew its heap capacity.
-    pub(crate) fn prepare_rows_tracking(&mut self, rows: usize) -> Result<bool, PlanError> {
+    /// Resizes this batch to hold `rows` rows without zero-filling already-allocated elements,
+    /// returning `true` if either backing vector grew its heap capacity. Callers must overwrite
+    /// every input slot `0..self.inputs` for rows `0..rows` before executing a kernel (operations
+    /// overwrite every non-input slot).
+    pub(crate) fn prepare_rows_reuse_tracking(&mut self, rows: usize) -> Result<bool, PlanError> {
+        let cells = self
+            .types
+            .len()
+            .checked_mul(rows)
+            .ok_or(PlanError::SizeOverflow)?;
         let prev_vcap = self.values.capacity();
         let prev_ncap = self.nulls.capacity();
-        self.prepare_rows(rows)?;
+        if self.values.len() < cells {
+            self.values
+                .try_reserve(cells.saturating_sub(self.values.len()))
+                .map_err(|_| PlanError::SizeOverflow)?;
+            self.values.resize(cells, 0);
+        } else {
+            self.values.truncate(cells);
+        }
+        if self.nulls.len() < cells {
+            self.nulls
+                .try_reserve(cells.saturating_sub(self.nulls.len()))
+                .map_err(|_| PlanError::SizeOverflow)?;
+            self.nulls.resize(cells, 0);
+        } else {
+            self.nulls.truncate(cells);
+        }
+        self.rows = rows;
         Ok(self.values.capacity() > prev_vcap || self.nulls.capacity() > prev_ncap)
+    }
+
+    /// Mutably borrows the flat slot-major `(values, nulls, stride)` buffers for direct columnar
+    /// packing (`slot * stride + row`).
+    pub(crate) fn raw_buffers_mut(&mut self) -> (&mut [u64], &mut [u8], usize) {
+        (&mut self.values, &mut self.nulls, self.rows)
     }
 
     /// Borrow a slot's contiguous `(values, nulls)` slices for all `self.rows` rows.
@@ -3671,6 +3701,12 @@ pub struct TierStats {
     pub fused_leaf_simd_agg_execs: AtomicU64,
     /// Heap reallocations of reusable batch buffers inside `leaf_batch/fused.rs` after warmup.
     pub fused_leaf_batch_reallocs: AtomicU64,
+    /// Rows decoded directly from raw B-tree leaf payloads into `copy_patch::Batch` (zero `LeafBatch`).
+    pub fused_leaf_direct_decode_rows: AtomicU64,
+    /// Rows decoded via the cached uniform-header zero-varint-loop fast path.
+    pub fused_leaf_direct_decode_fast_hits: AtomicU64,
+    /// Rows whose payload-only columns were skipped by predicate-first late materialization.
+    pub fused_leaf_late_mat_skipped_rows: AtomicU64,
 }
 
 /// Point-in-time snapshot of [`TierStats`] counters.
@@ -3688,6 +3724,9 @@ pub struct TierStatsSnapshot {
     pub fused_leaf_copy_patch_execs: u64,
     pub fused_leaf_simd_agg_execs: u64,
     pub fused_leaf_batch_reallocs: u64,
+    pub fused_leaf_direct_decode_rows: u64,
+    pub fused_leaf_direct_decode_fast_hits: u64,
+    pub fused_leaf_late_mat_skipped_rows: u64,
 }
 
 impl TierStats {
@@ -3717,6 +3756,9 @@ impl TierStats {
             fused_leaf_copy_patch_execs: Self::get(&self.fused_leaf_copy_patch_execs),
             fused_leaf_simd_agg_execs: Self::get(&self.fused_leaf_simd_agg_execs),
             fused_leaf_batch_reallocs: Self::get(&self.fused_leaf_batch_reallocs),
+            fused_leaf_direct_decode_rows: Self::get(&self.fused_leaf_direct_decode_rows),
+            fused_leaf_direct_decode_fast_hits: Self::get(&self.fused_leaf_direct_decode_fast_hits),
+            fused_leaf_late_mat_skipped_rows: Self::get(&self.fused_leaf_late_mat_skipped_rows),
         }
     }
 }
@@ -4572,7 +4614,7 @@ pub(crate) mod vdbe_loop {
     };
     use crate::vdbe::insn::{AggStepData, CmpInsFlags, Insn};
     use crate::vdbe::{BranchOffset, Program, ProgramState, Register, Row};
-    use rustc_hash::FxHashMap;
+    use rustc_hash::{FxHashMap, FxHashSet};
     use std::collections::VecDeque;
     use std::num::NonZeroUsize;
 
@@ -5158,6 +5200,175 @@ pub(crate) mod vdbe_loop {
         analyze_rewind_loop_inner(program, rewind_pc, true)
     }
 
+    struct TailSplitAnalysis {
+        /// Registers read in `body_pc..next_pc` before any write in `body_pc..next_pc`.
+        live_in_regs: FxHashSet<usize>,
+        /// True when `body_pc..next_pc` loads at least one table column or rowid not already
+        /// present in `filter_inputs` (so late materialization avoids decoding those columns for
+        /// filtered-out rows).
+        has_extra_column: bool,
+        /// True when `body_pc..next_pc` reads a register carrying a computed filter `SymVal::Op`.
+        reads_filter_op: bool,
+    }
+
+    fn analyze_tail_for_split(
+        insns: &[(Insn, usize)],
+        body_pc: usize,
+        next_pc: usize,
+        cursor_id: usize,
+        filter_inputs: &[(InputSource, ColumnType)],
+        filter_reg_state: &FxHashMap<usize, SymVal>,
+    ) -> Option<TailSplitAnalysis> {
+        let mut live_in_regs = FxHashSet::default();
+        let mut written = FxHashSet::default();
+        let mut has_extra_column = false;
+        let mut reads_filter_op = false;
+
+        let filter_has_col = |col: usize| {
+            filter_inputs
+                .iter()
+                .any(|(src, _)| matches!(src, InputSource::Column { column, .. } if *column == col))
+        };
+        let filter_has_rowid = filter_inputs
+            .iter()
+            .any(|(src, _)| matches!(src, InputSource::RowId));
+
+        let mut note_read = |reg: usize, written: &FxHashSet<usize>| {
+            if !written.contains(&reg) {
+                live_in_regs.insert(reg);
+                if matches!(filter_reg_state.get(&reg), Some(SymVal::Op(_, _))) {
+                    reads_filter_op = true;
+                }
+            }
+        };
+
+        let mut pc = body_pc;
+        while pc < next_pc {
+            if let Some((dest, _, lhs, rhs)) = is_zero_or_null_cmp(insns, pc, next_pc) {
+                note_read(lhs, &written);
+                note_read(rhs, &written);
+                written.insert(dest);
+                pc = pc.checked_add(3)?;
+                continue;
+            }
+            let (insn, _) = insns.get(pc)?;
+            match insn {
+                Insn::Noop => {}
+                Insn::Column {
+                    cursor_id: c,
+                    column,
+                    dest,
+                    ..
+                } => {
+                    if *c == cursor_id && !filter_has_col(*column) {
+                        has_extra_column = true;
+                    }
+                    written.insert(*dest);
+                }
+                Insn::ColumnRange {
+                    cursor_id: c,
+                    start_column,
+                    dest,
+                    defaults,
+                } => {
+                    for offset in 0..defaults.len() {
+                        let col = start_column.checked_add(offset)?;
+                        if *c == cursor_id && !filter_has_col(col) {
+                            has_extra_column = true;
+                        }
+                        written.insert(dest.checked_add(offset)?);
+                    }
+                }
+                Insn::RowId { cursor_id: c, dest } => {
+                    if *c == cursor_id && !filter_has_rowid {
+                        has_extra_column = true;
+                    }
+                    written.insert(*dest);
+                }
+                Insn::RealAffinity { register } => {
+                    note_read(*register, &written);
+                    written.insert(*register);
+                }
+                Insn::Integer { dest, .. }
+                | Insn::Real { dest, .. }
+                | Insn::Variable { dest, .. } => {
+                    written.insert(*dest);
+                }
+                Insn::Null { dest, dest_end } => {
+                    let end_reg = dest_end.unwrap_or(*dest);
+                    for reg in *dest..=end_reg {
+                        written.insert(reg);
+                    }
+                }
+                Insn::Copy {
+                    src_reg,
+                    dst_reg,
+                    extra_amount,
+                } => {
+                    for k in 0..=*extra_amount {
+                        note_read(src_reg.checked_add(k)?, &written);
+                        written.insert(dst_reg.checked_add(k)?);
+                    }
+                }
+                Insn::Move {
+                    source_reg,
+                    dest_reg,
+                    count,
+                } => {
+                    for k in 0..*count {
+                        let s = source_reg.checked_add(k)?;
+                        note_read(s, &written);
+                        written.insert(dest_reg.checked_add(k)?);
+                        written.insert(s);
+                    }
+                }
+                Insn::Add { lhs, rhs, dest }
+                | Insn::Subtract { lhs, rhs, dest }
+                | Insn::Multiply { lhs, rhs, dest }
+                | Insn::Divide { lhs, rhs, dest }
+                | Insn::And { lhs, rhs, dest }
+                | Insn::Or { lhs, rhs, dest } => {
+                    note_read(*lhs, &written);
+                    note_read(*rhs, &written);
+                    written.insert(*dest);
+                }
+                Insn::Not { reg, dest } => {
+                    note_read(*reg, &written);
+                    written.insert(*dest);
+                }
+                Insn::Function {
+                    start_reg,
+                    dest,
+                    func,
+                    ..
+                } => {
+                    for k in 0..func.arg_count {
+                        note_read(start_reg.checked_add(k)?, &written);
+                    }
+                    written.insert(*dest);
+                }
+                Insn::AggStep { data } => {
+                    if !matches!(data.func, AccumulatorFunc::Agg(AggFunc::Count0)) {
+                        note_read(data.col, &written);
+                    }
+                }
+                Insn::ResultRow { start_reg, count } => {
+                    for k in 0..*count {
+                        note_read(start_reg.checked_add(k)?, &written);
+                    }
+                }
+                _ => return None,
+            }
+            pc = pc.checked_add(1)?;
+        }
+
+        Some(TailSplitAnalysis {
+            live_in_regs,
+            has_extra_column,
+            reads_filter_op,
+        })
+    }
+
     fn analyze_rewind_loop_inner(
         program: &Program,
         rewind_pc: usize,
@@ -5375,7 +5586,6 @@ pub(crate) mod vdbe_loop {
 
         // Symbolic lowering of filter region `head..body_pc` and tail `body_pc..next_pc`.
         let has_filter = body_pc > head;
-        let split_filter = has_filter && dialect == Dialect::Postgres;
 
         let mut filter_reg_state: FxHashMap<usize, SymVal> = FxHashMap::default();
         let mut filter_written_at: FxHashMap<usize, usize> = FxHashMap::default();
@@ -5452,7 +5662,30 @@ pub(crate) mod vdbe_loop {
             }
         }
 
-        // Now lower the unconditional tail `body_pc..next_pc`.
+        // Now lower the unconditional tail `body_pc..next_pc`. Split `filter_stage` from
+        // `eval_stage` in PostgreSQL (short-circuit safety) and for fused leaf-batch aggregates
+        // whose tail materializes payload columns not read in `WHERE` (predicate-first late
+        // materialization).
+        let tail_split = if has_filter {
+            analyze_tail_for_split(
+                insns,
+                body_pc,
+                next_pc,
+                cursor_id,
+                &filter_builder.inputs,
+                &filter_reg_state,
+            )
+        } else {
+            None
+        };
+        let split_filter = has_filter
+            && (dialect == Dialect::Postgres
+                || (allow_empty_agg_ops
+                    && is_agg
+                    && tail_split
+                        .as_ref()
+                        .is_some_and(|t| t.has_extra_column && !t.reads_filter_op)));
+
         let (filter_stage, mut eval_builder, mut eval_reg_state, mut eval_written_at, fused_pred) =
             if split_filter {
                 let pred = pred_ref_in_filter?;
@@ -5462,9 +5695,16 @@ pub(crate) mod vdbe_loop {
                 for (&reg, sym) in &filter_reg_state {
                     match sym {
                         SymVal::Input(idx, ty) => {
-                            let (src, _) = f_stage.inputs.get(*idx)?;
-                            let new_idx = e_builder.add_input(src.clone(), *ty);
-                            e_regs.insert(reg, SymVal::Input(new_idx, *ty));
+                            if tail_split
+                                .as_ref()
+                                .is_none_or(|t| t.live_in_regs.contains(&reg))
+                            {
+                                let (src, _) = f_stage.inputs.get(*idx)?;
+                                let new_idx = e_builder.add_input(src.clone(), *ty);
+                                e_regs.insert(reg, SymVal::Input(new_idx, *ty));
+                            } else {
+                                e_regs.insert(reg, SymVal::Invalidated);
+                            }
                         }
                         SymVal::ConstInt(v) => {
                             e_regs.insert(reg, SymVal::ConstInt(*v));

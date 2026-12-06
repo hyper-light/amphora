@@ -1448,11 +1448,12 @@ leaves. If the column copy becomes the scan's source, its summaries replace thes
 bounds after any write; zone maps skipping nothing on time-ordered columns at the suite's size;
 cracking's write cost per row above the scan cost it saves at the suite's mix of reads and writes.
 
-## 12. Copy-and-patch 4-wide SIMD stencils and fused leaf-batch execution (`vdbe/copy_patch.rs`, `vdbe/leaf_batch/fused.rs`)
+## 12. Copy-and-patch 4-wide SIMD stencils and direct fused leaf-batch execution (`vdbe/copy_patch.rs`, `vdbe/leaf_batch.rs`, `vdbe/leaf_batch/fused.rs`)
 
-**Decision.** Vectorized numeric scan filters and aggregates execute over decoded B-tree leaf
-batches (`leaf_batch/fused.rs`) using two complementary zero-`unsafe` SIMD tiers in
-`vdbe/copy_patch.rs`, sized strictly from hardware and memory budgets:
+**Decision.** Vectorized numeric scan filters and aggregates decode referenced columns directly from
+raw B-tree leaf cell bytes into `copy_patch::Batch` slices (`leaf_batch.rs`, `leaf_batch/fused.rs`)
+and execute over two complementary zero-`unsafe` SIMD tiers in `vdbe/copy_patch.rs`, sized strictly
+from hardware and memory budgets:
 
 1. **4-wide NEON (`aarch64`) stencils + portable 4-wide SIMD Tier 0 (`vdbe/copy_patch.rs`).**
    - `aarch64` Tier-1 stencils (`A64_IMM`, `A64_IADD`, `A64_ISUB`, `A64_FADD`, `A64_FSUB`,
@@ -1464,6 +1465,10 @@ batches (`leaf_batch/fused.rs`) using two complementary zero-`unsafe` SIMD tiers
      `A64_IMUL` and `A64_IDIV` remain checked 64-bit scalar stencils (ARMv8 NEON lacks 64-bit
      integer multiply-high and divide). All stencils have zero relocations and stitch via
      `vdbe/jit_mem.rs`'s W^X `CodeArena` with zero `unsafe` in `copy_patch.rs`.
+   - **Stencil provenance:** Every `A64_*` (25/25) and `X64_*` (15/15) stencil byte table is
+     reproduced byte-for-byte with zero relocations from `a64_neon.s` + `x64.s` via `gen.py` and
+     verified against `vdbe/copy_patch.rs` by `verify.py` (stored under
+     `$ASTACK_HOME/amphora/automations/p2-91-stencils/`).
    - `try_run_tier0_simd` provides a safe, zero-`unsafe`, 4-wide auto-vectorizable (`as_chunks::<4>()`
      / `as_chunks_mut::<4>()` over `split_at_mut_checked` disjoint slot slices) portable SIMD Tier 0
      across all five targets. `ScanSession::step_batch_in_place` and `PinnedKernel::run_in_place`
@@ -1485,7 +1490,7 @@ batches (`leaf_batch/fused.rs`) using two complementary zero-`unsafe` SIMD tiers
    When executable memory is denied (`ExecPolicy::NoExecSandbox`) or `TierPolicy::ForceTier0` is
    set on any target, execution falls back seamlessly to portable 4-wide SIMD Tier 0.
 
-3. **Zero-allocation fused leaf-batch wiring (`vdbe/leaf_batch/fused.rs`).**
+3. **Direct uniform-header payload decode and predicate-first late materialization (`vdbe/leaf_batch.rs`, `vdbe/leaf_batch/fused.rs`).**
    - On Linux and macOS with `set_vectorized_scans(true)`, `try_enter_rewind_jit` defers eligible
      `FusedLoop` scans on `Cursor::BTree` to `leaf_batch::fused::run` only when
      `cursor.table_leaf_under_cursor().is_some()`. When a peer cursor on the same table is active
@@ -1493,15 +1498,44 @@ batches (`leaf_batch/fused.rs`) using two complementary zero-`unsafe` SIMD tiers
      instead of falling back to unaccelerated scalar VDBE. `loop_at` recognizes both classic
      selection-vector loops and expression-aggregate loops (arithmetic, multi-predicate
      `AND`/`OR`/`NOT`, parameters, and PostgreSQL `pg_proc_*` `int8` ops).
+   - **Zero-intermediate direct decode (`try_run_copy_patch_direct`, `pack_stage_direct`):** Eligible
+     `copy_patch` loops bypass `LeafBatch::decode_window` (`Vec<Slot>`) completely and decode
+     referenced numeric columns (`serial_type 0..=9`, plus `PastEnd` schema defaults for
+     `ALTER TABLE ... ADD COLUMN`) directly from raw B-tree leaf cell bytes
+     (`decode_leaf_cell_without_overflow`) into `copy_patch::Batch`'s flat `u64`/`u8` slices in one
+     pass. `Batch::prepare_rows_reuse_tracking` resizes without zero-filling already-allocated slots
+     because direct decode overwrites every input slot `0..inputs` and kernel operations overwrite
+     every output slot. Classic `LeafBatch` + `Step` fallback remains for `GROUP BY`, `TEXT`/`BLOB`
+     filters, and other non-`copy_patch` loops.
+   - **Uniform-header prefix cache (`HeaderLayoutCache`):** Caches the raw record header prefix
+     bytes `[0..prefix_len]` from `header_size` through the highest referenced column (or the full
+     header when any referenced column is `PastEnd`), precomputed `(payload_offset, DirectColKind)`
+     entries, and `min_payload_len`. Short prefixes (`1..=8` bytes) compare with inline word loads
+     (`prefix_matches`), bypassing the varint loop and ignoring trailing unreferenced columns (such
+     as variable-length `TEXT`/`BLOB` columns after `max_col`). A 1-bit replacement hysteresis flag
+     (`last_was_miss`) keeps the dominant layout cached across isolated outlier rows (`NULL` or
+     narrow integers) while promoting on two consecutive misses. Prefix and location buffers are
+     pre-reserved once from `SQLITE_MAX_VARINT_BYTES` (`9`, SQLite file format §2.1) and the B-tree
+     page size for zero steady-state reallocations. Any overflow cell, corrupt/truncated record,
+     reserved serial type (`10|11`), or incompatible dynamic type compacts and commits the clean
+     prefix `0..r` and hands cell `r` back to row-at-a-time VDBE cleanly.
+   - **Predicate-first late materialization (`analyze_tail_for_split`):** When a filtered aggregate
+     loop's tail (`body_pc..next_pc`) materializes payload columns not read in `WHERE` (and does not
+     depend on computed filter `SymVal::Op` registers), `analyze_fused_leaf_loop` splits
+     `filter_stage` from `eval_stage` and carries only live-in filter inputs. `filter_stage` decodes
+     only predicate columns and produces `passed_rows` via 4-wide SIMD; `eval_stage` gathers any
+     shared filter columns directly from `filter_batch` (`DirectReusedCol`) and decodes payload-only
+     columns from leaf bytes strictly for `passed_rows`, skipping payload decoding for all
+     filtered-out rows.
    - Per-loop scratch and batches (`FusedLeafCache`: `slots`, `reach`, `selected`, `regs`,
-     `filter_batch`, `eval_batch`, `passed_rows`, and ski-rental `interp_ns`/`CompiledKernel`) are
-     cached on `ProgramState::jit_loops` keyed by `fused.next_pc` (disjoint from `rewind_pc`) and
-     reused across leaf pages and `Statement::reset()` with zero steady-state heap allocations per
-     batch (`TierStats::fused_leaf_batch_reallocs == 0`).
+     `filter_direct`, `eval_direct`, `filter_batch`, `eval_batch`, `passed_rows`, and ski-rental
+     `interp_ns`/`CompiledKernel`) are cached on `ProgramState::jit_loops` keyed by `fused.next_pc`
+     (disjoint from `rewind_pc`) and reused across leaf pages and `Statement::reset()` with zero
+     steady-state heap allocations per batch (`TierStats::fused_leaf_batch_reallocs == 0`).
    - Chunk size is derived from `Executor::l2_batch_rows(slots, pager.statement_memory_budget())`
-     using `MachineProfile::l2_bytes` (falling back to `l1d_bytes` / OS page size), bounded by the
-     statement memory budget and B-tree leaf cell capacity (`page_size / size_of::<u16>()`), with
-     zero picked constants.
+     bounded by `leaf_batch::budget_bytes` (honoring `CacheSizeUnknown` on platforms without L2
+     probing) and the B-tree leaf cell capacity (`page_bytes / size_of::<u16>()`), with zero picked
+     constants and no guessed page-size fallback.
    - Multi-column and `f64` aggregates (`COUNT(*)`, `COUNT(col)`, `SUM(i64)`, `SUM(f64)`, `MIN`,
      `MAX`) fold directly over `Batch` slices via 4-wide SIMD batch aggregators (`fold_expr_agg_simd`)
      into VDBE's `Register::Aggregate` payloads in place; single-integer `FusedAgg` loops fold via
@@ -1516,45 +1550,51 @@ batches (`leaf_batch/fused.rs`) using two complementary zero-`unsafe` SIMD tiers
      `[i64::MAX, 1, -10]` and float promotion on `[i64::MAX, 1, 0.5]`, as well as PostgreSQL's
      `22003` (`numeric_value_out_of_range`) and `22012` (`division_by_zero`) with split-stage
      `filter_stage` short-circuiting.
-   - **Float `NULL`, `NaN`, `±Inf`, `-0.0`:** SQLite treats `NaN` as `NULL`; PostgreSQL preserves
-     `NaN` ordering via scalar fallback. `SUM(f64)` folds passing finite values in ascending row
-     order using SQLite's Kahan-Babuska-Neumaier step (bailing to VDBE on non-finite values or
-     `RealSums::Exact`). `MIN`/`MAX` over `f64` runs 4-wide SIMD and, whenever the reduced extremum
-     equals `0.0`, scans passing rows for the first zero to preserve exact first-seen `-0.0` vs
-     `+0.0` bits.
-   - **Interrupts, deadlines, and budgets:** `run_batch` checks `state.is_interrupted()`,
+   - **Float `NULL`, `NaN`, `±Inf`, `-0.0`:** Stored serial-type 7 `NaN` decodes as `NULL`
+     (matching `decode_serial_type_into_register` / `NonNan::new`); SQLite treats arithmetic `NaN`
+     as `NULL`, while PostgreSQL preserves `NaN` ordering via scalar fallback. `SUM(f64)` folds
+     passing finite values in ascending row order using SQLite's Kahan-Babuska-Neumaier step
+     (bailing to VDBE on non-finite values or `RealSums::Exact`). `MIN`/`MAX` over `f64` runs 4-wide
+     SIMD and, whenever the reduced extremum equals `0.0`, scans passing rows for the first zero to
+     preserve exact first-seen `-0.0` vs `+0.0` bits.
+   - **Interrupts, deadlines, skipping runs, and budgets:** `try_run_copy_patch_direct` applies the
+     skipping-scan `until` binary search before decoding any cell, checks `state.is_interrupted()`,
      `connection.is_interrupted()`, and `query_deadline` before and between L2 chunks, caps batch
      runs to `progress_ops / loop_insns`, charges `charge_batched_vm_steps`, and bails cleanly to
-     row-at-a-time when `l2_batch_rows == 0` or a column has mixed dynamic types.
+     row-at-a-time when `chunk_limit == 0` or a column has overflow/corrupt/mixed dynamic types.
 
 **Instruments.** `TierStatsSnapshot` (via `Database::jit_stats()`): `tier0_simd_execs`,
 `fused_leaf_batches`, `fused_leaf_rows`, `fused_leaf_copy_patch_execs`,
-`fused_leaf_simd_agg_execs`, and `fused_leaf_batch_reallocs` alongside `tier0_execs`, `tier1_execs`,
-`tier1_compiled`, and `deopts`.
+`fused_leaf_simd_agg_execs`, `fused_leaf_batch_reallocs`, `fused_leaf_direct_decode_rows`,
+`fused_leaf_direct_decode_fast_hits`, and `fused_leaf_late_mat_skipped_rows` alongside
+`tier0_execs`, `tier1_execs`, `tier1_compiled`, and `deopts`.
 
 **Evidence.** `crates/engine/tests/simd_leaf_batch.rs` (differential parity against a plain-VDBE
 oracle for both SQLite and PostgreSQL dialects under `ForceTier1`, `ForceTier0`, and
-`NoExecSandbox`; direct NEON/SIMD edge parity; mid-scan `Interrupt`, tight-budget, and
-peer-cursor fallback tests; and 100,000-row release micro-verification), alongside
-`crates/engine/tests/vdbe_copy_patch.rs`, `crates/engine/tests/vdbe_copy_patch_e2e.rs`, and
-`vdbe::{copy_patch,leaf_batch}` unit tests.
+`NoExecSandbox`; direct NEON/SIMD edge parity; direct leaf decode across all serial types `0..=9`,
+overflow cells, `ALTER TABLE ADD COLUMN` defaults, and alternating/prefix/suffix text headers;
+predicate-first late materialization skipping `>95%` of payload decodes on 1% and 0% selective
+scans; mid-scan `Interrupt`, tight-budget, and peer-cursor fallback tests; and 100,000-row steady-
+state parity and zero-realloc verification with no wall-clock test assertions), alongside
+`crates/engine/tests/vdbe_copy_patch.rs`, `crates/engine/tests/vdbe_copy_patch_e2e.rs`,
+`vdbe::{copy_patch,leaf_batch}` unit tests, and `p2-91-stencils/verify.py`.
 
-Measured release 100k-row micro-verification on `aarch64-apple-darwin`
+Unquiesced release 100k-row dev-run telemetry on `aarch64-apple-darwin`
 (`cargo test --locked --release -p amphora-engine --test simd_leaf_batch -- --nocapture`,
 `SELECT COUNT(*), COUNT(a), SUM(a), MIN(a), MAX(a) FROM bench100k WHERE a > ?1 AND b <= ?2`,
-5 steady-state iterations after 1 warmup):
-- Parallel suite run: `simd_best = 4.19 ms` vs `scalar_best = 4.29 ms` (`1.02x`).
-- Quiet isolated repeats (3 runs): `simd_best = 3.57–3.71 ms` vs `scalar_best = 4.00–4.29 ms`
-  (`1.12x–1.16x`, ~36 ns/row).
+5 steady-state iterations after 1 warmup; official speedup numbers belong in a quiesced `bench/`
+run per `CLAUDE.md §7`):
+- Before direct decode (`LeafBatch::decode_window` + `pack_stage_inputs`): `simd_best = 3.36 ms` vs
+  `scalar_best = 3.80 ms` (`1.13x`, ~33.6 ns/row).
+- After direct uniform-header decode: `simd_best = 1.06 ms` vs `scalar_best = 3.68 ms` (`3.47x`,
+  ~10.6 ns/row — a `3.17x` reduction in vectorized scan latency).
 - Steady-state counters across all 5 runs: `fused_leaf_batches = 2790`, `fused_leaf_rows = 499995`
-  (of 500,000 rows), `fused_leaf_copy_patch_execs = 2790`, `fused_leaf_batch_reallocs = 0`,
-  `tier1_execs > 0` (4-wide NEON Tier-1 active).
-- Remaining leading wall: `leaf_batch::decode_window` materializes `Vec<Slot>` (`Value` enum) per
-  leaf before `pack_stage_inputs` copies columns into flat `Batch` buffers; decoding directly from
-  B-tree leaf payloads into `Batch` slots is the next roofline lever.
+  (of 500,000 rows), `fused_leaf_copy_patch_execs = 2790`, `fused_leaf_direct_decode_rows = 499995`,
+  `fused_leaf_direct_decode_fast_hits = 412680` (`82.5%` fast-path hit rate),
+  `fused_leaf_batch_reallocs = 0`, `tier1_execs > 0` (4-wide NEON Tier-1 active).
 
 **Falsified by.** Any SQLite or PostgreSQL query result, bit pattern (`-0.0`, `NaN`, `±Inf`), or
 error/SQLSTATE diverging from the plain-VDBE oracle; any steady-state batch reallocation
-(`fused_leaf_batch_reallocs > 0`) on a warm prepared scan; any `unsafe` block outside
-`vdbe/jit_mem.rs`; or a 100k-row filtered vectorized scan running slower than scalar row-at-a-time
-fallback in release builds.
+(`fused_leaf_batch_reallocs > 0`) on a warm prepared scan; `fused_leaf_direct_decode_rows == 0` or
+`fused_leaf_late_mat_skipped_rows == 0` on eligible direct/selective scans; any stencil table byte
+diverging from `p2-91-stencils/verify.py`; or any `unsafe` block outside `vdbe/jit_mem.rs`.
