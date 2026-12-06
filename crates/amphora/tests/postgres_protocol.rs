@@ -1594,3 +1594,66 @@ fn t_pg_9_2_delete_answers_delete_n_binds_its_parameter_and_is_refused_read_only
         assert_eq!(rows, [[0, 1, 0, 0, 0, 1, b'0']]);
     }
 }
+
+/// T-PG.9.2, AC-T1.1.1 (REV-W3-COPY-L2-GEMINI P3 #1): a DELETE, UPDATE or INSERT of a system
+/// catalog, qualified or not, simple or through Parse, is refused 42501 as 19 refuses a catalog's
+/// TRUNCATE (`truncate_check_rel`), changes nothing, and the session goes on.
+#[test]
+fn t_pg_9_2_row_changes_to_a_system_catalog_are_refused_42501() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog_dml.db");
+    let database = execute::Database::open(
+        path.to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let role = execute::SessionRole {
+        name: "ada",
+        superuser: true,
+    };
+    let mut session = log_in(Box::new(database.session(role, "UTC", 1002).unwrap()));
+    let refused = (vec!["E 42501".to_owned()], Some(b'I'));
+    let classes = |session: &mut Session| {
+        told_tags(
+            session,
+            &query(b"SELECT count(*) FROM pg_catalog.pg_class"),
+            Pace::Frames,
+        )
+    };
+    let before = classes(&mut session);
+    for sql in [
+        "DELETE FROM pg_catalog.pg_class",
+        "DELETE FROM pg_catalog.pg_class WHERE oid = 9999999",
+        "DELETE FROM pg_class",
+        "DELETE FROM pg_catalog.pg_type WHERE oid = 23",
+        "DELETE FROM pg_catalog.pg_inherits",
+        "UPDATE pg_catalog.pg_class SET relname = 'x'",
+        "UPDATE pg_class SET relname = 'x' WHERE false",
+        "INSERT INTO pg_catalog.pg_class (relname) VALUES ('x')",
+    ] {
+        for pace in [Pace::Frames, Pace::Bytes] {
+            assert_eq!(
+                told_tags(&mut session, &query(sql.as_bytes()), pace),
+                refused,
+                "{sql}"
+            );
+        }
+    }
+    let mut parse = b"del\0DELETE FROM pg_catalog.pg_class\0".to_vec();
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    let mut extended = frontend(b'P', &parse);
+    extended.extend(frontend(b'S', b""));
+    let (out, next) = drive(&mut session, roles(), &extended, Pace::Frames);
+    assert_eq!(next, None);
+    let answered = messages(&out);
+    assert_eq!(
+        answered.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"EZ".to_vec()
+    );
+    assert_eq!(sqlstate(&answered[0].1), "42501");
+    assert_eq!(classes(&mut session), before);
+    assert_eq!(
+        told_tags(&mut session, &query(b"SELECT 1"), Pace::Frames),
+        (vec!["SELECT 1".to_owned()], Some(b'I'))
+    );
+}

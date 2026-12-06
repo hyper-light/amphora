@@ -403,10 +403,10 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
 
 **COPY waves span CopyData messages** (RES-SCALE10-AND-PG19-GAPS §1.5 L2). pgbench's `PQputline` sends one row per
 CopyData message (REL_19_0 `src/bin/pgbench/pgbench.c:5068-5075`, `src/interfaces/libpq/fe-exec.c:2750`), so a wave
-flushed at the end of each message made one bulk-insert program per row; the `scale_10_init` profile put that flush at
-f = 0.469 of COPY's wall time (research note `scale10_profile_and_pg19_structural_gaps.md` §1.2, §1.4). 19 buffers rows
-across messages too and flushes them as one multi-insert (`copyfrom.c:65`, `:71`, `:448`). A wave now lives across
-messages and is flushed only when:
+flushed at the end of each message made one bulk-insert program per row; a profile of `pgbench -i -s 10`
+(`scale_10_init`) against the release build put that flush, each row's program built, run and dropped, at f = 0.469 of
+COPY's wall time. 19 buffers rows across messages too and flushes them as one multi-insert (`copyfrom.c:65`, `:71`,
+`:448`). A wave now lives across messages and is flushed only when:
 
 - its staging would pass `wave_cap` (`copy.rs`): one core's L2 cache as the machine reports it (`MachineProfile`,
   `crates/engine/storage/machine_profile.rs`), else its L1d, else the engine's page. Rows are decoded into the wave and
@@ -417,9 +417,16 @@ messages and is flushed only when:
   `NOT NULL` or unique refusal, with its CONTEXT line, comes before the later row's;
 - CopyDone or the stream's end. A CopyFail drops the wave unflushed, and the COPY's statement is undone.
 
+A wave's charge doubles as its rows grow, so its charges stay O(log) of its bytes, and stops doubling at `wave_cap`: a
+COPY holds at most its first row's charge plus the cap. A row streamed alone (a table off the bulk path, or a row whose
+wave the budget refused) is inserted at once, and its charge goes back at the end of its message: only a wave of
+buffered rows holds budget between messages.
+
 Evidence: `copy_one_row_per_copydata_message_runs_waves_spanning_messages` (`crates/amphora/tests/postgres_copy_bulk.rs`)
 sends 2,000 one-row messages and holds that they run no more bulk waves than the same rows in one message, where each
-message ran its own before. What would falsify the cap: a paired `scale_10_init` run where waves bounded by the budget
+message ran its own before; `copy_bulk_wave_charge_never_grows_past_the_wave_cap` and
+`copy_streaming_row_by_row_holds_no_budget_between_copydata_messages` hold the charges above, each with a second
+session's COPY fitting beside the first in the budget they share. What would falsify the cap: a paired `scale_10_init` run where waves bounded by the budget
 alone, or by a larger cache level, load faster with no worse tail or peak memory than waves bounded by L2.
 
 **What the start-up queries have so far** (unit 12, lane PG25): pgbench's built-in scripts (`-b tpcb-like`,

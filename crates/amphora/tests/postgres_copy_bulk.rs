@@ -22,6 +22,8 @@ use amphora::postgres::execute::{Database, Executor, SessionRole, system_clock};
 use amphora::postgres::scram::{self, ScramSecret};
 use amphora::postgres::session::{Config, Next, Role, Roles, Seed, Session};
 use amphora::postgres::wire;
+use amphora_engine::storage::machine_profile::MachineProfile;
+use amphora_engine::storage::versioned::page::PAGE_SIZE;
 use amphora_engine::{
     ConnectOpts, Connection, DatabaseOpts, OpenOptions, PlatformIO, PostgresDialect,
 };
@@ -4574,4 +4576,225 @@ fn copy_one_row_per_copydata_message_runs_waves_spanning_messages() {
         )),
         vec![vec![Some("0".into())]]
     );
+}
+
+/// A session on `conn` whose executor charges `budget`, as a server gives each client one.
+fn session_on(conn: &Arc<Connection>, budget: &Arc<Budget>, process_id: i32) -> Session {
+    let executor = Executor::new(
+        Arc::clone(conn),
+        "ada",
+        amphora_pg_analysis::tz::time_zone("UTC").unwrap(),
+        Box::new(system_clock),
+    )
+    .charged_to(Arc::clone(budget));
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(executor))));
+    scram_login(&mut session);
+    session
+}
+
+/// Two connections to one fresh database at `path`.
+fn two_connections(path: &std::path::Path) -> (Arc<Connection>, Arc<Connection>) {
+    let engine = amphora_engine::Database::open_file(
+        Arc::new(PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        Arc::new(PostgresDialect::new()),
+    )
+    .unwrap();
+    let connect = || {
+        engine
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap()
+    };
+    (connect(), connect())
+}
+
+fn sqlstates(msgs: &[(u8, Vec<u8>)]) -> Vec<String> {
+    msgs.iter()
+        .filter(|(tag, _)| *tag == b'E')
+        .map(|(_, body)| error_field(body, b'C').unwrap_or_default())
+        .collect()
+}
+
+/// AC-MB.1.2, T-PG.11.1 (REV-W3-COPY-L2-GEMINI P2 #1): a COPY into a table whose UNIQUE key keeps
+/// it off the bulk path streams each row alone and holds no budget between CopyData messages, so
+/// another session's COPY of a wide row fits in the budget the two share.
+#[test]
+fn copy_streaming_row_by_row_holds_no_budget_between_copydata_messages() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let (conn1, conn2) = two_connections(&dir.path().join("streamed.db"));
+    for ddl in [
+        "CREATE TABLE streamed (k int UNIQUE, a text)",
+        "CREATE TABLE beside (k int UNIQUE, a text)",
+    ] {
+        conn1.execute(ddl).unwrap();
+    }
+    let budget = Budget::new(Box::new(FixedLimit(350 * 1024)));
+    let mut s1 = session_on(&conn1, &budget, 601);
+    let mut s2 = session_on(&conn2, &budget, 602);
+
+    let mut start = query_msg("COPY streamed FROM STDIN");
+    start.extend(copy_data_msg(
+        format!("1\t{}\n", "x".repeat(100_000)).as_bytes(),
+    ));
+    let msgs = drive(&mut s1, &start);
+    assert!(sqlstates(&msgs).is_empty(), "{:?}", sqlstates(&msgs));
+    assert_eq!(budget.held(Use::Sessions), 0, "after a wide row's message");
+    let msgs = drive(&mut s1, &copy_data_msg(b"2\tok\n"));
+    assert!(sqlstates(&msgs).is_empty(), "{:?}", sqlstates(&msgs));
+    assert_eq!(
+        budget.held(Use::Sessions),
+        0,
+        "after a narrow row's message"
+    );
+
+    let mut beside = query_msg("COPY beside FROM STDIN");
+    beside.extend(copy_data_msg(
+        format!("10\t{}\n", "y".repeat(90_000)).as_bytes(),
+    ));
+    beside.extend(copy_done_msg());
+    let msgs = drive(&mut s2, &beside);
+    assert_eq!(sqlstates(&msgs), Vec::<String>::new());
+    assert_eq!(command_tags(&msgs), vec!["COPY 1".to_owned()]);
+
+    let msgs = drive(&mut s1, &copy_done_msg());
+    assert_eq!(command_tags(&msgs), vec!["COPY 2".to_owned()]);
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(
+        data_rows(&drive(
+            &mut s1,
+            &query_msg("SELECT k, length(a) FROM streamed ORDER BY k")
+        )),
+        vec![
+            vec![Some("1".into()), Some("100000".into())],
+            vec![Some("2".into()), Some("2".into())],
+        ]
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut s1,
+            &query_msg("SELECT k, length(a) FROM beside")
+        )),
+        vec![vec![Some("10".into()), Some("90000".into())]]
+    );
+}
+
+/// AC-MB.1.2, T-PG.11.1 (REV-W3-COPY-L2-GEMINI P2 #2): a bulk wave's charge grows geometrically but
+/// never past its cap (one core's L2, else its L1d, else a page): from its first row until its first
+/// wave flushes, a COPY of one row per CopyData message holds at most its first row's charge plus
+/// that cap, so another session's COPY of a row as wide as the cap fits in a budget of the two.
+#[test]
+fn copy_bulk_wave_charge_never_grows_past_the_wave_cap() {
+    let _guard = db_slot();
+    let machine = MachineProfile::current().unwrap();
+    let wave_cap = machine
+        .l2_bytes
+        .or(machine.l1d_bytes)
+        .map_or(PAGE_SIZE, std::num::NonZero::get);
+    let cap = u64::try_from(wave_cap).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (conn1, conn2) = two_connections(&dir.path().join("wave_cap.db"));
+    for ddl in [
+        "CREATE TABLE waves (id int NOT NULL, pad text)",
+        "CREATE TABLE wide (id int NOT NULL, pad text)",
+    ] {
+        conn1.execute(ddl).unwrap();
+    }
+    let pad = "p".repeat(1_000);
+    let line = |i: u64| format!("{i}\t{pad}\n");
+
+    // Alone, with room to spare: its charge after the first row, its most before the first wave
+    // flushes, and the row whose message flushes it.
+    let roomy = Budget::new(Box::new(FixedLimit(cap * 16)));
+    let mut s1 = session_on(&conn1, &roomy, 701);
+    let msgs = drive(&mut s1, &query_msg("COPY waves FROM STDIN"));
+    assert!(sqlstates(&msgs).is_empty(), "{:?}", sqlstates(&msgs));
+    let before = conn1.bulk_insert_fast_path_runs();
+    drive(&mut s1, &copy_data_msg(line(1).as_bytes()));
+    let first_held = roomy.held(Use::Sessions);
+    let mut most = first_held;
+    let mut flushed_at = None;
+    for i in 2..=cap {
+        let msgs = drive(&mut s1, &copy_data_msg(line(i).as_bytes()));
+        assert!(
+            sqlstates(&msgs).is_empty(),
+            "row {i}: {:?}",
+            sqlstates(&msgs)
+        );
+        if conn1.bulk_insert_fast_path_runs() > before {
+            flushed_at = Some(i);
+            break;
+        }
+        most = most.max(roomy.held(Use::Sessions));
+    }
+    let flushed_at = flushed_at.expect("the first wave flushes within the cap's bytes of rows");
+    assert!(
+        most <= first_held + cap,
+        "a wave held {most} B, past its first row's {first_held} B plus the {cap} B wave cap"
+    );
+    let msgs = drive(&mut s1, &copy_done_msg());
+    assert_eq!(command_tags(&msgs), vec![format!("COPY {flushed_at}")]);
+    assert_eq!(roomy.held(Use::Sessions), 0);
+
+    // What a COPY of one row as wide as the cap holds once its row is in its wave.
+    let wide_row = format!("1\t{}\n", "w".repeat(wave_cap));
+    let alone = Budget::new(Box::new(FixedLimit(cap * 16)));
+    let mut s2 = session_on(&conn2, &alone, 702);
+    let mut open = query_msg("COPY wide FROM STDIN");
+    open.extend(copy_data_msg(wide_row.as_bytes()));
+    let msgs = drive(&mut s2, &open);
+    assert!(sqlstates(&msgs).is_empty(), "{:?}", sqlstates(&msgs));
+    let wide_need = alone.held(Use::Sessions);
+    let msgs = drive(&mut s2, &copy_done_msg());
+    assert_eq!(command_tags(&msgs), vec!["COPY 1".to_owned()]);
+    assert_eq!(alone.held(Use::Sessions), 0);
+
+    // Both in a budget of the two, the wide one beside the first wave at its fullest.
+    let shared = Budget::new(Box::new(FixedLimit(first_held * 2 + cap + wide_need)));
+    let mut s1 = session_on(&conn1, &shared, 703);
+    let mut s2 = session_on(&conn2, &shared, 704);
+    let mut stream = query_msg("COPY waves FROM STDIN");
+    for i in 1..flushed_at {
+        stream.extend(copy_data_msg(line(i).as_bytes()));
+    }
+    let msgs = drive(&mut s1, &stream);
+    assert!(sqlstates(&msgs).is_empty(), "{:?}", sqlstates(&msgs));
+    let mut beside = query_msg("COPY wide FROM STDIN");
+    beside.extend(copy_data_msg(wide_row.as_bytes()));
+    beside.extend(copy_done_msg());
+    let msgs = drive(&mut s2, &beside);
+    assert_eq!(sqlstates(&msgs), Vec::<String>::new());
+    assert_eq!(command_tags(&msgs), vec!["COPY 1".to_owned()]);
+    let msgs = drive(&mut s1, &copy_done_msg());
+    assert_eq!(
+        command_tags(&msgs),
+        vec![format!("COPY {}", flushed_at - 1)]
+    );
+    assert_eq!(shared.held(Use::Sessions), 0);
+    for (table, rows) in [("waves", flushed_at * 2 - 1), ("wide", 2)] {
+        assert_eq!(
+            data_rows(&drive(
+                &mut s1,
+                &query_msg(&format!("SELECT count(*) FROM {table}"))
+            )),
+            vec![vec![Some(rows.to_string())]],
+            "{table}"
+        );
+    }
 }

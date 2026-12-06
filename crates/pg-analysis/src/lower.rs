@@ -43,7 +43,7 @@ pub struct Lowered {
     pub sql: String,
     /// `?1`'s type and value, `?2`'s, and so on.
     pub binds: Vec<(u32, Option<Value>)>,
-    /// A SELECT's columns.
+    /// A SELECT's columns, as [`lower`] gives them; [`lower_without_fields`] leaves them empty.
     pub fields: Vec<Field>,
     /// How a SELECT that locks its rows takes each: its statement's rows are the rows it would lock,
     /// in order and without its LIMIT, each with the table's rowid after its columns.
@@ -68,8 +68,22 @@ pub struct RowLock {
     pub relation: String,
 }
 
-/// The engine's statement of a typed one, its parameters' values `params`.
+/// The engine's statement of a typed one, its parameters' values `params`, with a SELECT's columns.
 pub fn lower(
+    query: &Query,
+    session: &Session<'_>,
+    params: &[Option<Value>],
+) -> Result<Lowered, Error> {
+    let fields = fields(query)?;
+    Ok(Lowered {
+        fields,
+        ..lower_without_fields(query, session, params)?
+    })
+}
+
+/// [`lower`] with `fields` left empty, for a caller that has the statement's columns already: a
+/// Bind's portal takes those its statement's analysis gives, so a Bind allocates no others.
+pub fn lower_without_fields(
     query: &Query,
     session: &Session<'_>,
     params: &[Option<Value>],
@@ -95,7 +109,6 @@ pub fn lower(
         bound: vec![0; query.exprs.iter().count()],
     };
     let mut lock = None;
-    let fields = fields(query)?;
     writer.with_series()?;
     match query.command {
         Command::Select => {
@@ -155,7 +168,7 @@ pub fn lower(
     Ok(Lowered {
         sql: writer.sql,
         binds: writer.binds,
-        fields,
+        fields: Vec::new(),
         lock,
     })
 }

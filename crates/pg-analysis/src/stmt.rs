@@ -957,9 +957,21 @@ impl Analysis<'_> {
         })
     }
 
-    /// The table an INSERT, UPDATE or DELETE changes, the range table's first.
+    /// The table an INSERT, UPDATE or DELETE changes, the range table's first. A catalog is no such
+    /// table: Amphora's catalogs are views of its schema that no row change writes, refused as 19
+    /// refuses a catalog's TRUNCATE (`truncate_check_rel`, tablecmds.c; [`crate::utility`]'s
+    /// `user_table`).
     fn assigned_table(&mut self, relation: Option<NodeId>, what: &str) -> Result<Table, Error> {
         let table = self.table(relation.ok_or_else(|| Error::unsupported(what))?)?;
+        let relations = self.session.relations;
+        if let Some((namespace, name)) = relations.name(table.oid)
+            && relations.namespace("public") != Some(namespace)
+        {
+            return Err(Error::new(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied: \"{name}\" is a system catalog"),
+            ));
+        }
         self.tables.push(table.clone());
         Ok(table)
     }

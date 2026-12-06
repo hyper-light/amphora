@@ -1291,12 +1291,14 @@ impl Executor {
                     .checked_sub(copy.wave_charged)
                     .ok_or_else(Self::oom_overflow)?;
                 // Double only the per-row variable budget so O(1) per-wave fixed overhead is never
-                // amplified geometrically and `wave_held` stays O(log(budget)).
+                // amplified geometrically and `wave_held` stays O(log(budget)); the doubling stops
+                // at `wave_cap`, since `next_var` above it flushes the wave and no row reaches it.
                 let var_charged = copy
                     .wave_charged
                     .checked_sub(copy.wave_fixed_bytes)
                     .ok_or_else(Self::oom_overflow)?;
-                let grant = deficit.max(var_charged);
+                let max_var_grant = copy.wave_cap.saturating_sub(var_charged);
+                let grant = deficit.max(var_charged.min(max_var_grant));
                 match self.charge(grant) {
                     Ok(charge) => {
                         Self::reserve_rows_slots(&mut copy.rows, growth_slots)?;
@@ -1467,6 +1469,11 @@ impl Executor {
             self.copy_drain(copy, false)?;
             Self::release_drained_input(copy);
             remaining = rest;
+        }
+        // Only a wave of buffered rows outlives its message: a row streamed alone was inserted
+        // and its bindings cleared ([`Self::copy_insert`]), so its charge goes back now.
+        if copy.rows.is_empty() && copy.wave_charged > 0 {
+            Self::release_wave_charges(copy);
         }
         Ok(())
     }

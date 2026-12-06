@@ -33,7 +33,7 @@ pub mod utility;
 pub use array::Array;
 pub use expr::{Expr, ExprId, ExprKind, Exprs, Form};
 pub use func::{Value, call, eval, input, output};
-pub use lower::{Field, Lowered, fields, lower};
+pub use lower::{Field, Lowered, fields, lower, lower_without_fields};
 pub use stmt::{Query, Target, analyze};
 pub use utility::{Utility, utility};
 

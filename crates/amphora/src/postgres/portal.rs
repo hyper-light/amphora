@@ -21,7 +21,7 @@ use amphora_pg_analysis::expr::{Series, Table};
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::{
     Array, Column, Expr, ExprKind, Field, Lowered, Query, Target, Value, analyze, binary, fields,
-    input, lower,
+    input, lower_without_fields,
 };
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::gram;
@@ -711,14 +711,6 @@ fn same_row_type(given: Option<&[Field]>, now: Option<&[Field]>) -> bool {
     }
 }
 
-/// A result's columns' bytes as they are held.
-fn field_bytes(fields: &[Field]) -> usize {
-    fields
-        .iter()
-        .map(|field| std::mem::size_of::<Field>().saturating_add(field.name.len()))
-        .fold(0, usize::saturating_add)
-}
-
 /// Binds `lowered`'s parameters' values to `statement`, `?1` first.
 pub(super) fn bind_lowered(statement: &mut Statement, lowered: &Lowered) -> Result<(), LimboError> {
     for (at, (type_oid, value)) in lowered.binds.iter().enumerate() {
@@ -975,7 +967,7 @@ impl Executor {
             sql.len().saturating_mul(2),
             tree.bytes(),
             std::mem::size_of_val(params.as_slice()),
-            columns.as_deref().map_or(0, field_bytes),
+            columns.as_deref().map_or(0, fields_held_bytes),
             fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
         ];
         let held = self.charge(held.into_iter().fold(0, usize::saturating_add))?;
@@ -1227,7 +1219,7 @@ impl Executor {
         formats_fit(&formats, columns.len())?;
         let kept = !unit.portal_ends || self.block == Block::Explicit;
         let held: Vec<Charge> = if kept {
-            let bytes = [std::mem::size_of::<Portal>(), field_bytes(columns)];
+            let bytes = [std::mem::size_of::<Portal>(), fields_held_bytes(columns)];
             self.charge(bytes.into_iter().fold(0, usize::saturating_add))?
                 .into_iter()
                 .collect()
@@ -1239,7 +1231,7 @@ impl Executor {
         let unkept = if kept {
             0
         } else {
-            std::mem::size_of::<Portal>().saturating_add(field_bytes(columns))
+            std::mem::size_of::<Portal>().saturating_add(fields_held_bytes(columns))
         };
         let unit_start = out.len();
         wire::message(out, b'2', |_| {})?;
@@ -1636,7 +1628,7 @@ impl Executor {
                 "a SELECT that locks its rows is not supported through Bind",
             ));
         }
-        let planned = match lower(&query, &session, params) {
+        let planned = match lower_without_fields(&query, &session, params) {
             Err(error) if error.runs => Planned::Refused(refusal(error, sql)),
             Err(error) => return Err(refusal(error, sql)),
             Ok(lowered) if query.command == Command::Select => Planned::Select(lowered),
@@ -1699,7 +1691,7 @@ impl Executor {
         let held = [
             std::mem::size_of::<Portal>(),
             name.len(),
-            fields.as_deref().map_or(0, field_bytes),
+            fields.as_deref().map_or(0, fields_held_bytes),
             held,
         ];
         Ok(Portal {
