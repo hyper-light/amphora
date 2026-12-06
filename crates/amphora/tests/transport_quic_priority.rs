@@ -863,7 +863,7 @@ fn p0_votes_pass_load_shedding_and_overtake_a_32_mib_append() {
 /// stream stays in flight; with the flood under way, it asks a vote and a query. Expect: the vote,
 /// P0, and the query, P1, each open a stream and are answered, unrefused, while every snapshot is
 /// still in flight: the bulk class never holds every stream a more urgent exchange needs to open
-/// (hyper-transport's stream reserve, vendor patch 0013).
+/// (hyper-transport's stream reserve, vendor patch 0016).
 #[test]
 fn p0_and_p1_open_beside_bulk_streams_asked_for_every_stream() {
     let two = Two::new();
