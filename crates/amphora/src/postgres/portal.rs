@@ -217,26 +217,14 @@ impl Prepared {
     }
 }
 
-/// What a compiled program is charged with until the engine reports a statement's footprint
-/// itself: the statement, the buffers of its program's instructions, cursor slots and result
-/// columns, the value each register the program uses holds, and its text twice: the statement's
-/// own and the lowered text it was compiled from, which [`Compiled`] keeps beside it. A program
-/// the engine shares between statements is charged to each.
+/// What a compiled program is charged with: what the engine counts the statement holding
+/// (`Statement::memory_footprint_bytes`: itself, its program, registers, bound parameters and
+/// cursors, at their allocated capacity), and the lowered text it was compiled from, which
+/// [`Compiled`] keeps beside it. A program the engine shares between statements is charged to each.
 fn compiled_bytes(statement: &Statement, lowered: &Lowered) -> usize {
-    let program = statement.get_program().prepared();
-    [
-        std::mem::size_of::<Statement>(),
-        buffer_bytes(&program.insns),
-        buffer_bytes(&program.cursor_ref),
-        buffer_bytes(&program.result_columns),
-        program
-            .max_registers
-            .saturating_mul(std::mem::size_of::<Stored>()),
-        statement.get_sql().len(),
-        lowered.sql.capacity(),
-    ]
-    .into_iter()
-    .fold(0, usize::saturating_add)
+    statement
+        .memory_footprint_bytes()
+        .saturating_add(lowered.sql.capacity())
 }
 
 /// The bytes `items`' buffer holds, used or not.
@@ -1258,7 +1246,12 @@ impl Executor {
                 (statement, held, conn.schema_generation())
             }
         };
-        bind_lowered(&mut statement, lowered).map_err(engine)?;
+        if let Err(error) = bind_lowered(&mut statement, lowered) {
+            // The program goes before the charge it is counted in.
+            drop(statement);
+            drop(held);
+            return Err(engine(error));
+        }
         let keep = Keep {
             home: Rc::clone(home),
             generation,
@@ -1304,8 +1297,9 @@ impl Executor {
                         if refused.is_none() {
                             keep.give_back(statement, lowered.sql);
                         } else {
-                            // The program goes before the charge it is counted in.
+                            // The program and its text go before the charge they are counted in.
                             drop(statement);
+                            drop(lowered);
                             drop(keep);
                         }
                         held = rows

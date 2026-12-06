@@ -1046,3 +1046,122 @@ fn a_kept_analysis_charges_query_tables_and_refuses_widened_reanalysis_53200() {
     assert_eq!(tight.held(Use::Sessions), 0, "0 held after session drop");
     assert_eq!(tight.held(Use::Caches), 0, "0 cached after session drop");
 }
+
+/// Runs `future` on this thread, parked until its waker is called (never a timer).
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+        std::thread::park();
+    }
+}
+
+/// AC-T1.1.1 (nothing acknowledged that is not durable) and T-PG.10.1 (pipelined commits share
+/// one flush; docs/design/postgres.md section 12). Do: on an executor given the engine's own
+/// commit pool, pipeline 64 autocommit `Bind`/`Execute`/`Sync` UPDATEs. Expect: every Sync
+/// answers at once (`Flow::Done`, never `Flow::Committing`: no commit leaves the event loop) and
+/// no flush runs for them; the answers since the mark are fenced on the newest commit, which is
+/// not yet durable; one wait on it makes all 64 durable in one flush, and the fence is then clear.
+#[test]
+fn pipelined_autocommit_updates_answer_at_once_fenced_on_one_flush() {
+    use amphora::postgres::execute::Committer;
+    use amphora::postgres::session::Flow;
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("fenced.db"));
+    conn.execute("CREATE TABLE accounts (aid int4 primary key, abalance int4 not null)")
+        .unwrap();
+    for aid in 1..=64 {
+        conn.execute(format!("INSERT INTO accounts VALUES ({aid}, 0)"))
+            .unwrap();
+    }
+    let mut session = executor(&conn).with_committer(Committer::new(1));
+    assert_eq!(
+        parse(
+            &mut session,
+            "upd",
+            "UPDATE accounts SET abalance = abalance + $1 WHERE aid = $2"
+        ),
+        None
+    );
+    let storage = conn.versioned_storage().unwrap();
+    let flushes = storage.durable_flusher_stats().flushes;
+    let mark = session.mark();
+    let mut out = Vec::new();
+    for aid in 1..=64 {
+        let aid = aid.to_string();
+        assert_eq!(bind(&mut session, "", "upd", &["-7", &aid], &mut out), None);
+        assert_eq!(execute_all(&mut session, "", &mut out), None);
+        assert_eq!(session.sync(&mut out).unwrap(), Flow::Done, "Sync {aid}");
+    }
+    let newest = conn.last_versioned_commit_ts();
+    assert!(newest > mark, "64 commits made");
+    assert_eq!(
+        session.fence(mark),
+        Some(newest),
+        "answers wait on the newest commit"
+    );
+    assert!(
+        session.durable() < newest,
+        "not durable before it is waited on"
+    );
+    assert_eq!(
+        storage.durable_flusher_stats().flushes,
+        flushes,
+        "no flush ran per commit"
+    );
+    let updated = out.windows(9).filter(|w| *w == b"UPDATE 1\0").count();
+    assert_eq!(updated, 64, "each Execute answered");
+    block_on(std::future::poll_fn(|cx| session.poll_durable(newest, cx))).unwrap();
+    assert!(session.durable() >= newest);
+    assert_eq!(
+        storage.durable_flusher_stats().flushes,
+        flushes + 1,
+        "one flush made all 64 durable"
+    );
+    assert_eq!(session.fence(newest), None, "nothing left to wait on");
+    let sum = conn
+        .prepare("SELECT sum(abalance) FROM accounts")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(sum, vec![vec![Value::from_i64(-7 * 64)]]);
+}
+
+/// AC-PG.9.3 (REV-W2-4 P1, deferred P4: 19's `heap_truncate_check_FKs` and `DROP`'s dependency
+/// check, src/backend/catalog/heap.c and dependency.c). Do: this session reads `p`; another
+/// session then makes `c` referencing `p` and a row of it; this session runs autocommit
+/// `TRUNCATE p`, then `DROP TABLE p`. Expect: `0A000`, then `2BP01`, `p`'s row kept, and the
+/// connection after each as before: autocommit, its foreign keys enforced.
+#[test]
+fn a_child_another_session_made_refuses_truncate_and_drop_and_leaves_keys_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("child.db"));
+    conn.execute("CREATE TABLE p (id int4 primary key)")
+        .unwrap();
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    let mut session = executor(&conn);
+    assert_eq!(run(&mut session, "SELECT id FROM p"), Vec::<String>::new());
+    let other = other_session(&db);
+    other
+        .execute("CREATE TABLE c (id int4 primary key, pid int4 references p(id))")
+        .unwrap();
+    other.execute("INSERT INTO c VALUES (10, 1)").unwrap();
+    assert_eq!(run(&mut session, "TRUNCATE p"), vec!["0A000".to_owned()]);
+    assert!(conn.get_auto_commit() && conn.foreign_keys_enabled());
+    assert_eq!(
+        run(&mut session, "DROP TABLE IF EXISTS p"),
+        vec!["2BP01".to_owned()]
+    );
+    assert!(conn.get_auto_commit() && conn.foreign_keys_enabled());
+    assert_eq!(count(&conn, "p"), vec![vec![Value::from_i64(1)]]);
+}

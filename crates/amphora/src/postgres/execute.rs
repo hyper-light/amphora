@@ -14,7 +14,7 @@ use std::thread;
 
 use amphora_engine::dialect::postgres::{from_engine, to_engine};
 use amphora_engine::storage::versioned::memory::Source;
-use amphora_engine::storage::versioned::switch::Level;
+use amphora_engine::storage::versioned::switch::{Level, Storage};
 use amphora_engine::storage::versioned::txn_policy::TxnPolicy;
 use amphora_engine::{
     BulkInsertOpts, CompletionError, ConnectOpts, Connection, FkCheckMode, LimboError, PlatformIO,
@@ -598,8 +598,18 @@ pub(super) struct PoolShared {
     condvar: Condvar,
     handles: Mutex<Vec<thread::JoinHandle<()>>>,
     runner: CommitRunner,
+    commits: Commits,
     capacity: usize,
     max_workers: usize,
+}
+
+/// What a pool's commit jobs run: the engine's own `COMMIT`, whose durability a versioned
+/// connection's group-commit flusher carries without a pool thread, or a stand-in a test injects
+/// ([`Committer::with_runner`]), which only the pool runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Commits {
+    Engine,
+    StandIn,
 }
 
 struct CommitPoolInner {
@@ -646,12 +656,22 @@ pub struct Committer(Arc<CommitPoolInner>);
 impl Committer {
     #[must_use]
     pub fn new(max_connections: usize) -> Self {
-        Self::with_runner(max_connections, |conn| conn.execute("COMMIT"))
+        Self::pool(max_connections, Commits::Engine, |conn| {
+            conn.execute("COMMIT")
+        })
     }
 
     #[must_use]
     pub fn with_runner(
         max_connections: usize,
+        runner: impl Fn(&Arc<Connection>) -> Result<(), LimboError> + Send + Sync + 'static,
+    ) -> Self {
+        Self::pool(max_connections, Commits::StandIn, runner)
+    }
+
+    fn pool(
+        max_connections: usize,
+        commits: Commits,
         runner: impl Fn(&Arc<Connection>) -> Result<(), LimboError> + Send + Sync + 'static,
     ) -> Self {
         let capacity = max_connections.max(1);
@@ -669,10 +689,16 @@ impl Committer {
             condvar: Condvar::new(),
             handles: Mutex::new(Vec::new()),
             runner: Arc::new(runner),
+            commits,
             capacity,
             max_workers,
         });
         Self(Arc::new(CommitPoolInner { shared }))
+    }
+
+    /// Whether its commits are the engine's own `COMMIT` rather than a test's stand-in.
+    fn runs_engine_commit(&self) -> bool {
+        self.0.shared.commits == Commits::Engine
     }
 
     pub(super) fn pool_shared(&self) -> Arc<PoolShared> {
@@ -1058,12 +1084,13 @@ impl PendingCommit {
 }
 
 impl Drop for PendingCommit {
+    /// The kept programs outlive the commit even past a worker that unwound holding the slot's
+    /// lock: a poisoned slot still takes them.
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.lock() {
-            *guard = SlotState::Abandoned {
-                _held: std::mem::take(&mut self.held),
-            };
-        }
+        let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = SlotState::Abandoned {
+            _held: std::mem::take(&mut self.held),
+        };
     }
 }
 
@@ -1281,8 +1308,12 @@ pub struct Executor {
     fused: Option<FusedBatch>,
     /// What the statements and portals are charged to: none bounds them by the client's messages alone.
     budget: Option<Arc<Budget>>,
-    /// Bounded commit pool that offloads blocking commits off the event loop when attached.
+    /// Bounded commit pool that offloads blocking commits off the event loop when attached; none
+    /// when the connection's commits are deferred to its storage's group-commit flusher.
     committer: Option<Committer>,
+    /// The versioned storage the connection's commits are made durable on: what the answers that
+    /// wait on a commit ([`Statements::fence`]) wait for.
+    storage: Option<Arc<Storage>>,
     /// Shared event-driven autocommit `INSERT` coalescer when attached.
     coalescer: Option<Coalescer>,
     /// Schema-version-invalidated coalescer lookup cache for this session.
@@ -1416,6 +1447,7 @@ impl Executor {
         let path = SearchPath::new(&["$user", "public"], role, None, |name| {
             catalog.namespace(name)
         });
+        let storage = conn.versioned_storage();
         Self {
             conn: Some(conn),
             catalog,
@@ -1443,6 +1475,7 @@ impl Executor {
             fused: None,
             budget: None,
             committer: None,
+            storage,
             coalescer: None,
             coalesce_cache: CoalesceSessionCache::default(),
             committing: None,
@@ -1533,9 +1566,18 @@ impl Executor {
     }
 
     /// Attaches a bounded off-thread commit pool so durable commits do not block the event loop.
+    /// A pool running the engine's own `COMMIT` is not needed on versioned storage: the connection
+    /// commits at deferred sync, without waiting for the disk, and its answers wait for the
+    /// storage's group-commit flusher instead ([`Statements::fence`], docs/design/postgres.md
+    /// section 12), so no commit leaves the event loop and pipelined commits share one flush.
     #[must_use]
     pub fn with_committer(mut self, committer: Committer) -> Self {
-        self.committer = Some(committer);
+        match (&self.conn, &self.storage) {
+            (Some(conn), Some(_)) if committer.runs_engine_commit() => {
+                conn.set_versioned_deferred_sync(true);
+            }
+            _ => self.committer = Some(committer),
+        }
         self
     }
 
@@ -4220,6 +4262,61 @@ impl Statements for Executor {
             Block::None | Block::Started | Block::Implicit => TxStatus::Idle,
             Block::Explicit => TxStatus::InTransaction,
             Block::Failed => TxStatus::Failed,
+        }
+    }
+
+    fn mark(&self) -> u64 {
+        self.conn
+            .as_ref()
+            .map_or(0, |conn| conn.last_versioned_commit_ts())
+    }
+
+    /// The engine's own record of what this connection's answers depend on: the commit it made
+    /// (`last_versioned_commit_ts`), and the commits it read or was refused by
+    /// (`last_dependency_ts`, `last_read_snapshot_ts`), as the SQLite wire fences its answers.
+    fn fence(&self, mark: u64) -> Option<u64> {
+        let (conn, storage) = (self.conn.as_ref()?, self.storage.as_ref()?);
+        let committed = conn.last_versioned_commit_ts();
+        let needed = committed
+            .max(conn.last_dependency_ts())
+            .max(conn.last_read_snapshot_ts());
+        if committed > mark || needed > storage.durable_published() {
+            Some(needed)
+        } else {
+            None
+        }
+    }
+
+    fn durable(&self) -> u64 {
+        self.storage
+            .as_ref()
+            .map_or(u64::MAX, |storage| storage.durable_published())
+    }
+
+    /// Registers with the storage's group-commit flusher, which wakes it if it sleeps
+    /// (`Storage::register_durable_waker`); a flush that failed refuses `58030` (`io_error`), as a
+    /// commit whose redo write the device refuses is ([`device_failed`]).
+    fn poll_durable(&mut self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
+        let Some(storage) = &self.storage else {
+            return Poll::Ready(Ok(()));
+        };
+        if storage.durable_published() >= ts {
+            return Poll::Ready(Ok(()));
+        }
+        let flushed = storage
+            .durable_wait_error()
+            .and_then(|()| storage.register_durable_waker(ts, cx.waker()));
+        match flushed {
+            Ok(true) => Poll::Ready(Ok(())),
+            Ok(false) => Poll::Pending,
+            Err(error) => {
+                tracing::error!(target: "amphora.postgres.execute", event = "commit_not_durable", %error);
+                Poll::Ready(Err(PgError::error(
+                    SqlState::new("58030"),
+                    "could not make a commit durable",
+                )
+                .with_detail(error.to_string())))
+            }
         }
     }
 

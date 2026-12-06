@@ -1079,6 +1079,54 @@ validator seam of its own, with a simulator and a conformance suite (CLAUDE.md Â
 19 logs in with `oauth_issuer` and `oauth_client_id` against a test issuer, and a bad, expired or
 wrong-audience token is refused `28000` as PostgreSQL refuses it.
 
+## 12. A commit's answer waits on the group-commit flush, never on a thread
+
+**Decision.** A session on the versioned storage whose listener commits with the engine's own
+`COMMIT` (`Committer::new`) commits at deferred sync: the commit is made and visible at once, its
+redo buffered, and nothing on the event loop waits for the disk. What waits is the answer: before
+each message the listener takes the session's newest commit (`Statements::mark`), and after it asks
+what the answers just written depend on (`Statements::fence`: the engine's
+`last_versioned_commit_ts`, `last_dependency_ts` and `last_read_snapshot_ts`, the SQLite wire's
+fence, `sqlite_wire/session.rs`). An answer that depends on a commit not yet durable is fenced
+(`listener.rs`, `Fences`): it and every answer after it stay in the output until
+`durable_published` reaches the fence, so no answer leaves before one asked earlier, and none
+acknowledges (CommandComplete, rows, ReadyForQuery) or refuses on the strength of a commit that a
+crash could still lose. When the session has read all it was sent (`Next::Need`, or a Flush), the
+listener writes what may leave and waits once, on the storage's flusher
+(`Storage::register_durable_waker`, which wakes the flusher if it sleeps), for the first fence; one
+flush makes every commit of the pipeline durable, and its answers leave in one write.
+
+**Why.** PostgreSQL acknowledges a commit only once its WAL is flushed (`XLogFlush` in
+`RecordTransactionCommit`, REL_19_0 src/backend/access/transam/xact.c) and lets concurrent commits
+share a flush (`CommitDelay`, `XLogFlush`'s group flush). Before this, each autocommit statement and
+each Sync's commit went to the off-thread pool (`Committer`) and its session stopped
+(`Flow::Committing`) until its own `F_FULLFSYNC` returned, so a pipeline of 64 UPDATEs paid 64
+flushes in turn: 1,758 UPDATEs/s against PostgreSQL 19.0's 3,515 on the same machine, while the
+SQLite wire on the same storage, which fences the same way, answered 212,299/s (CP2 telemetry,
+2026-12-06, `cp2_2026_12_06_14_48.metrics`: 91,674 samples in `__psynch_cvwait`).
+
+**Failure.** A flush that fails (`durable_wait_error`, or the waker's registration refused) makes
+every held answer a refusal `58030` (`io_error`, as a commit whose redo write the device refuses is):
+each ReadyForQuery held is sent after the refusal, nothing else of what was held leaves, and the
+session goes on (`refuse_held`), as the SQLite wire's `FrameWriter::refuse_held` does.
+
+**Scope.** A pool with a stand-in runner (`Committer::with_runner`, the tests that hold or fail a
+commit) keeps the off-thread path, and so does the autocommit INSERT coalescer, whose commits are on
+its own connection. A connection not on the versioned storage has no fence and nothing deferred.
+
+**Evidence.** `tests/postgres_wire_1000x.rs`
+`pipelined_autocommit_updates_answer_at_once_fenced_on_one_flush`: 64 pipelined autocommit UPDATEs
+each answer at Sync without `Flow::Committing`, no flush runs for them, the answers are fenced on the
+newest commit, and one wait makes all 64 durable in one flush. `tests/postgres_async_commit.rs`
+`pipelined_updates_over_tcp_are_acknowledged_in_order_and_survive_reopen` (64 over TCP, all there
+after a reopen) and `a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged` (the real
+storage refusing every write: each held answer refused `58030`, none of the refused rows there after
+a reopen).
+
+**What would falsify it.** An acknowledgement read by a client for a commit absent after a crash
+(the reopen tests); a pipeline whose commits take one flush each (the flush count above); or an
+answer that leaves before one asked earlier (the in-order assertions).
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

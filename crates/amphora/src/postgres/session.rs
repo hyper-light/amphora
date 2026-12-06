@@ -220,6 +220,27 @@ pub trait Statements {
     fn sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
     /// Answers with `error` a message that can't be read, and ends what a statement's refusal ends.
     fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError>;
+    /// The newest commit this session made, taken before a message so [`Statements::fence`] sees
+    /// the commits the message made.
+    fn mark(&self) -> u64 {
+        0
+    }
+    /// The commit the answers written since `mark` was taken wait on to be durable before they
+    /// may leave (a commit made since, or one they read or were refused by): none when they may
+    /// leave now.
+    fn fence(&self, _mark: u64) -> Option<u64> {
+        None
+    }
+    /// The newest commit durable on disk.
+    fn durable(&self) -> u64 {
+        u64::MAX
+    }
+    /// Ready once commit `ts` is durable, its waker called by the flush that made it so (never a
+    /// timer), or with the refusal of a flush that failed: what it waited on is then lost or
+    /// unknown, and nothing that waits on it may be answered.
+    fn poll_durable(&mut self, _ts: u64, _cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// PostgreSQL's deadlines of one wait for a lock, from when it began (`ProcSleep`, REL_19_0
@@ -1389,6 +1410,32 @@ impl Session {
             };
         }
         Ok(Step { consumed: 0, next })
+    }
+
+    /// The newest commit the session made ([`Statements::mark`]).
+    #[must_use]
+    pub fn mark(&self) -> u64 {
+        self.statements.as_ref().map_or(0, |s| s.mark())
+    }
+
+    /// The commit the answers written since `mark` wait on ([`Statements::fence`]).
+    #[must_use]
+    pub fn fence(&self, mark: u64) -> Option<u64> {
+        self.statements.as_ref().and_then(|s| s.fence(mark))
+    }
+
+    /// The newest commit durable on disk ([`Statements::durable`]).
+    #[must_use]
+    pub fn durable(&self) -> u64 {
+        self.statements.as_ref().map_or(u64::MAX, |s| s.durable())
+    }
+
+    /// Ready once commit `ts` is durable ([`Statements::poll_durable`]).
+    pub fn poll_durable(&mut self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
+        match &mut self.statements {
+            Some(statements) => statements.poll_durable(ts, cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 
     /// Ready once the off-thread commit ([`Next::WaitCommit`]) has finished.

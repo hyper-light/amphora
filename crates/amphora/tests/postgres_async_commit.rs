@@ -984,6 +984,66 @@ fn a_commit_whose_flush_fails_with_an_io_error_is_refused_58030_and_never_acknow
     server.stop();
 }
 
+/// AC-T1.1.1 (no committed update lost, none acknowledged that is not durable) and T-PG.10.1
+/// (pipelined commits share a flush; docs/design/postgres.md section 12). Do: over TCP, on the
+/// engine's own commit pool (versioned storage at deferred sync), pipeline 64 `Bind`/`Execute`/
+/// `Sync` UPDATEs in one write, then stop the server and reopen the database. Expect: each Sync
+/// answered `UPDATE 1` and `ReadyForQuery` idle, in order, and every update there after the reopen.
+#[test]
+fn pipelined_updates_over_tcp_are_acknowledged_in_order_and_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pipelined.db").to_str().unwrap().to_owned();
+    let server = ServerHandle::start(db_path.clone(), u64::MAX, 8, None);
+    let mut client = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    client.log_in();
+    let made = client.query("CREATE TABLE accounts(aid int NOT NULL, abalance int NOT NULL)");
+    assert_eq!(made[0], (b'C', b"CREATE TABLE\0".to_vec()));
+    for aid in 1..=64 {
+        let seeded = client.query(&format!(
+            "INSERT INTO accounts(aid, abalance) VALUES ({aid}, 0)"
+        ));
+        assert_eq!(seeded[0], (b'C', b"INSERT 0 1\0".to_vec()));
+    }
+    let mut parse = b"upd\0UPDATE accounts SET abalance = abalance + $1 WHERE aid = $2\0".to_vec();
+    parse.extend_from_slice(&[0, 0]);
+    let mut pipeline = frontend(b'P', &parse);
+    for aid in 1..=64 {
+        let mut bind = b"\0upd\0".to_vec();
+        bind.extend_from_slice(&[0, 0, 0, 2]);
+        for param in ["5".to_owned(), aid.to_string()] {
+            bind.extend_from_slice(&u32::try_from(param.len()).unwrap().to_be_bytes());
+            bind.extend_from_slice(param.as_bytes());
+        }
+        bind.extend_from_slice(&[0, 0]);
+        pipeline.extend(frontend(b'B', &bind));
+        pipeline.extend(frontend(b'E', &[0, 0, 0, 0, 0]));
+        pipeline.extend(frontend(b'S', b""));
+    }
+    client.send(&pipeline);
+    for sync in 0..64 {
+        let ans = client.read_until_ready();
+        let tags: Vec<u8> = ans.iter().map(|(tag, _)| *tag).collect();
+        let want: &[u8] = if sync == 0 { b"12CZ" } else { b"2CZ" };
+        assert_eq!(tags, want, "Sync {sync}: {ans:?}");
+        assert_eq!(ans[tags.len() - 2], (b'C', b"UPDATE 1\0".to_vec()));
+        assert_eq!(ans[tags.len() - 1], (b'Z', b"I".to_vec()));
+    }
+    drop(client);
+    server.stop();
+
+    let server = ServerHandle::start(db_path, u64::MAX, 8, None);
+    let mut client = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    client.log_in();
+    let check = client.query("SELECT abalance FROM accounts");
+    let balances: Vec<String> = check
+        .iter()
+        .filter(|(tag, _)| *tag == b'D')
+        .map(|(_, body)| data_row_single_text(body))
+        .collect();
+    assert_eq!(balances, vec!["5".to_owned(); 64], "{check:?}");
+    server.stop();
+}
+
 /// The environment variable naming the directory a re-run of this test binary opens its database
 /// in, for [`a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged`].
 #[cfg(unix)]
