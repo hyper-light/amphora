@@ -925,6 +925,108 @@ fn p0_and_p1_open_beside_bulk_streams_asked_for_every_stream() {
     );
 }
 
+/// How the exchanges [`urgent_beside_a_flood`] asked past its flood ended at node 1, each kind's
+/// refusal or `None` for a reply, and how many of the flood had ended by then.
+type BesideFlood = (Vec<(Kind, Option<(Refusal, bool)>)>, usize);
+
+/// Node 1 asks `flood`, in order, each `(kind, count, bytes)` that many exchanges of that kind
+/// whose bodies are `bytes` long, and writes them a piece each in turn, so every one holding a
+/// stream stays in flight; with the flood under way it asks `urgent`, and runs until each of those
+/// has ended.
+fn urgent_beside_a_flood(flood: &[(Kind, u32, u64)], urgent: &[Kind]) -> BesideFlood {
+    let two = Two::new();
+    let now = start();
+    let mut net = Net::new(
+        now,
+        two.node(1, Role::Member, Role::Member, now, 0),
+        two.node(2, Role::Member, Role::Member, now, 0),
+    );
+    let (mut asker, mut server) = (Asker::default(), Server::default());
+    connect(&mut net, &mut asker, &mut server);
+    let mut flooding = Vec::new();
+    for &(kind, count, bytes) in flood {
+        for _ in 0..count {
+            let at = asker
+                .ask(
+                    &mut net.a,
+                    net.now,
+                    kind,
+                    Some(bytes),
+                    Duration::from_secs(600),
+                )
+                .unwrap();
+            flooding.push(at);
+        }
+    }
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        server.read > 0
+    });
+    let asked: Vec<(Kind, usize)> = urgent
+        .iter()
+        .map(|&kind| {
+            let at = asker
+                .ask(&mut net.a, net.now, kind, None, Duration::from_secs(60))
+                .unwrap();
+            (kind, at)
+        })
+        .collect();
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        asked.iter().all(|(_, at)| asker.asked[*at].done)
+    });
+    let ended = flooding.iter().filter(|at| asker.asked[**at].done).count();
+    let urgent = asked
+        .iter()
+        .map(|(kind, at)| (*kind, asker.asked[*at].refused))
+        .collect();
+    (urgent, ended)
+}
+
+/// DISTRIBUTED.md item 14.5, each class below P0 keeps a stream for every class above it, do:
+/// node 1 asks 8 MiB snapshots, P3, for every stream its connection to node 2 is granted but
+/// three, then three 32 MiB appends, P2, writing all of them a piece each in turn; with the flood
+/// under way, it asks a vote and a heartbeat, P0. Expect: both are answered, unrefused, while
+/// every snapshot and append is still in flight: the appends never take the streams the snapshots
+/// left for the classes above them (hyper-transport's stream reserve, vendor patch 0016).
+#[test]
+fn p0_opens_beside_snapshots_and_appends_asked_for_every_stream() {
+    let granted = limits().streams_per_connection;
+    let (urgent, ended) = urgent_beside_a_flood(
+        &[
+            (Kind::Snapshot, granted - 3, 8 << 20),
+            (Kind::Append, 3, 32 << 20),
+        ],
+        &[Kind::Vote, Kind::Heartbeat],
+    );
+    assert_eq!(urgent, vec![(Kind::Vote, None), (Kind::Heartbeat, None)]);
+    assert_eq!(
+        ended, 0,
+        "{ended} of the flood ended before the vote and the heartbeat were answered"
+    );
+}
+
+/// DISTRIBUTED.md item 14.5, P2 below P0 and P1, do: node 1 asks a 32 MiB append, P2, for every
+/// stream its connection to node 2 is granted, writing them a piece each in turn; with the appends
+/// under way, it asks a query, P1, and a vote, P0. Expect: both are answered, unrefused, while
+/// every append is still in flight: the replication class leaves a stream for each class above it
+/// (hyper-transport's stream reserve, vendor patch 0016).
+#[test]
+fn p0_and_p1_open_beside_appends_asked_for_every_stream() {
+    let granted = limits().streams_per_connection;
+    let (urgent, ended) = urgent_beside_a_flood(
+        &[(Kind::Append, granted, 32 << 20)],
+        &[Kind::Query, Kind::Vote],
+    );
+    assert_eq!(urgent, vec![(Kind::Query, None), (Kind::Vote, None)]);
+    assert_eq!(
+        ended, 0,
+        "{ended} appends ended before the query and the vote were answered"
+    );
+}
+
 /// Connects node 1 to node 2 and returns the handshake bytes node 1 received, past the warm-up
 /// padding node 2 sent, and the connection's epoch.
 fn handshake(net: &mut Net) -> (u64, u64) {

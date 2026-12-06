@@ -77,8 +77,8 @@ pub struct Limits {
     pub admission: AdmissionLimits,
     /// The exchanges a peer may have open on one connection at once (QUIC's bidirectional stream
     /// limit, RFC 9000 §4.6). An exchange this side opens past the peer's limit waits its turn, as
-    /// does one of the least urgent class past what that class may hold of it: it leaves a stream
-    /// unopened for each class more urgent than it, of a grant larger than those (`stream_reserve`).
+    /// does one past what its class may hold of it: each class leaves a stream unopened for each
+    /// class more urgent than it, of a grant larger than the classes (`stream_reserve`).
     pub streams_per_connection: u32,
     /// How a connection is given the exchanges its peer may open at once: every one from its
     /// handshake, or as its peer wants them from a pool the owner sizes.
@@ -3837,9 +3837,15 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
                 .fold(0u64, |held, _| held.saturating_add(1))
         });
         let remaining = conn.quic.streams().remaining(Dir::Bi);
-        if remaining == 0
-            || remaining > stream_reserve::<C>(rank, streamed.saturating_add(remaining))
-        {
+        // The peer's grant: what its handshake gave, which a peer holding it raises its limit to
+        // keep as each stream ends, or what it grants past that (`StreamCredit::Pooled`).
+        // `streamed + remaining` alone falls short of it while a MAX_STREAMS for an ended stream
+        // is on its way.
+        let granted = conn
+            .quic
+            .peer_initial_streams(Dir::Bi)
+            .max(streamed.saturating_add(remaining));
+        if remaining == 0 || remaining > stream_reserve::<C>(rank, granted) {
             return true;
         }
         conn.quic.streams().want(Dir::Bi);
@@ -5659,19 +5665,18 @@ fn credit(connection: &mut Connection, rank: u8) -> u64 {
 }
 
 /// The streams a class of `rank` leaves unopened, of the `granted` its peer grants a connection,
-/// for the classes more urgent than it. The least urgent class, whose exchanges are the long
-/// transfers (snapshots, repair), leaves one for each class above it, as the connection credit
-/// leaves one packet's bytes for each ([`class_reserve`]), so its flood never holds every stream a
-/// more urgent exchange needs to open (16 snapshots on a connection granted 16 streams held a vote
-/// and a query until the last snapshot ended: Amphora's lane P14-5-fix-r2). A grant no larger
-/// than those has no stream to keep for each class above beside one of its own, and the class
-/// takes what is free, as the classes above it always do.
+/// for the classes more urgent than it: one for each, as the connection credit leaves one packet's
+/// bytes for each ([`class_reserve`]), so no class's flood holds every stream a more urgent
+/// exchange needs to open (16 snapshots on a connection granted 16 streams held a vote and a query
+/// until the last snapshot ended, Amphora's lane P14-5-fix-r2; 13 snapshots and 3 appends held a
+/// vote, as did 16 appends, while only the least urgent class kept any, lane P14-5-fix-r4). A
+/// grant no larger than the classes has no stream to keep for each class above beside one of each
+/// class's own, and every class takes what is free.
 fn stream_reserve<C: Classes>(rank: u8, granted: u64) -> u64 {
-    let above = u64::from(C::RANKS.saturating_sub(1));
-    if u64::from(rank) < above || granted <= above {
+    if granted <= u64::from(C::RANKS) {
         return 0;
     }
-    above
+    u64::from(rank)
 }
 
 /// QUIC's stream priority for a class of `rank`: higher is sent first, so the most urgent class

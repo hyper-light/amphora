@@ -72,7 +72,7 @@ index 6aae13d4f71b829b43749fe290817728d8f50ce7..947938b91aebfe3baef36676c636ccfb
  /// flight acknowledges the client's 0-RTT packet: its Data packets have room for the ACK frame,
  /// and a bundled or delayed ACK in the Data space is not held back by the ACK the same flight
 diff --git a/crates/hyper-transport/src/endpoint.rs b/crates/hyper-transport/src/endpoint.rs
-index 9e03447371090ee1535b1b4617628d5bda6b684c..9ee2f7fca95fc4baa7b4a5737b49c412716ab317 100644
+index 09f61693a7dafb31702bf0ae5266062f3e4439a0..f26f8ff2619cfd8de7fe1b07a7827271c45813ce 100644
 --- a/crates/hyper-transport/src/endpoint.rs
 +++ b/crates/hyper-transport/src/endpoint.rs
 @@ -1887,18 +1887,33 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C,
