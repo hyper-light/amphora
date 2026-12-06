@@ -1628,7 +1628,7 @@ fn t_pg_9_2_row_changes_to_a_system_catalog_are_refused_42501() {
         "DELETE FROM pg_catalog.pg_type WHERE oid = 23",
         "DELETE FROM pg_catalog.pg_inherits",
         "UPDATE pg_catalog.pg_class SET relname = 'x'",
-        "UPDATE pg_class SET relname = 'x' WHERE false",
+        "UPDATE pg_class SET relname = 'x' WHERE oid = 9999999",
         "INSERT INTO pg_catalog.pg_class (relname) VALUES ('x')",
     ] {
         for pace in [Pace::Frames, Pace::Bytes] {

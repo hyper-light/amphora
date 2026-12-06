@@ -418,9 +418,9 @@ COPY's wall time. 19 buffers rows across messages too and flushes them as one mu
 - CopyDone or the stream's end. A CopyFail drops the wave unflushed, and the COPY's statement is undone.
 
 A wave's charge doubles as its rows grow, so its charges stay O(log) of its bytes, and stops doubling at `wave_cap`: a
-COPY holds at most its first row's charge plus the cap. A row streamed alone (a table off the bulk path, or a row whose
-wave the budget refused) is inserted at once, and its charge goes back at the end of its message: only a wave of
-buffered rows holds budget between messages.
+COPY holds at most its wave's per-table and largest-row scratch charge plus the cap. A row streamed alone (a table off
+the bulk path, or a row whose wave the budget refused) is inserted at once, and its charge goes back at the end of its
+message: only a wave of buffered rows holds budget between messages.
 
 Evidence: `copy_one_row_per_copydata_message_runs_waves_spanning_messages` (`crates/amphora/tests/postgres_copy_bulk.rs`)
 sends 2,000 one-row messages and holds that they run no more bulk waves than the same rows in one message, where each

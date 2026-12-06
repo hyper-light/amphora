@@ -4676,22 +4676,20 @@ fn copy_streaming_row_by_row_holds_no_budget_between_copydata_messages() {
     let msgs = drive(&mut s1, &copy_done_msg());
     assert_eq!(command_tags(&msgs), vec!["COPY 2".to_owned()]);
     assert_eq!(budget.held(Use::Sessions), 0);
+    let msgs = drive(&mut s1, &query_msg("SELECT k, a FROM streamed ORDER BY k"));
+    assert!(sqlstates(&msgs).is_empty(), "{:?}", sqlstates(&msgs));
     assert_eq!(
-        data_rows(&drive(
-            &mut s1,
-            &query_msg("SELECT k, length(a) FROM streamed ORDER BY k")
-        )),
+        data_rows(&msgs),
         vec![
-            vec![Some("1".into()), Some("100000".into())],
-            vec![Some("2".into()), Some("2".into())],
+            vec![Some("1".into()), Some("x".repeat(100_000))],
+            vec![Some("2".into()), Some("ok".into())],
         ]
     );
+    let msgs = drive(&mut s1, &query_msg("SELECT k, a FROM beside"));
+    assert!(sqlstates(&msgs).is_empty(), "{:?}", sqlstates(&msgs));
     assert_eq!(
-        data_rows(&drive(
-            &mut s1,
-            &query_msg("SELECT k, length(a) FROM beside")
-        )),
-        vec![vec![Some("10".into()), Some("90000".into())]]
+        data_rows(&msgs),
+        vec![vec![Some("10".into()), Some("y".repeat(90_000))]]
     );
 }
 
