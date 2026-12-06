@@ -594,8 +594,7 @@ fn simultaneous_5_percent_crash_in_500_node_cell_converges_in_one_cut_round() {
             .collect();
         assert_eq!(expected_survivors.len(), cell_size - crash_count);
 
-        // Every single surviving node MUST converge to the exact same ViewId(2) (1 cut round!)
-        // and the exact same 475-member set (0 split views!).
+        // DISTRIBUTED.md §15.3 / S15.3.2: all survivors converge in one cut round with zero split views.
         let reference_graph = sim.nodes[expected_survivors.first().unwrap()]
             .graph()
             .clone();
@@ -700,7 +699,7 @@ fn partition_rejoin_preserves_monotonic_view_ids_and_prevents_stale_view_resurre
         }
     }
 
-    // Heal the partition!
+    // Heal partition (DISTRIBUTED.md §15.3: monotonic ViewId and incarnation checks).
     sim.partitioned.clear();
 
     // 1. Stale view resurrection resistance: every old ViewId(1) message from healed minority
@@ -820,8 +819,7 @@ fn partition_rejoin_preserves_monotonic_view_ids_and_prevents_stale_view_resurre
         );
     }
 
-    // 3. Rejoin all 5 healed nodes at Incarnation(2) via Rapid JoinRequest -> prospective K
-    //    observers -> cut detector -> Fast-Paxos -> monotonic ViewId(3)+!
+    // 3. Rejoin healed nodes at Incarnation(2) (DISTRIBUTED.md §15.3 monotonic ViewId/incarnation).
     //    If one join commits ViewId(3) before the others' JoinRequest(ViewId(2)) completes, the
     //    remaining evicted nodes receive ViewSync(ViewId(3)) and retry cleanly against the new view.
     for _attempt in 0..10 {
@@ -978,8 +976,7 @@ fn late_homework_protects_slow_progressing_node_and_evicts_promptly_on_stall() {
         assert_eq!(sim.nodes[&NodeId(1)].view_id(), ViewId(1));
     }
 
-    // Now slow_node's disk stalls completely! Even if it replays a duplicate (non-increasing)
-    // measure, ProgressWitness ignores non-monotonic values and expires within 1 stall_window.
+    // S15.3.3: non-monotonic progress measures do not extend ProgressWitness past stall_window.
     let stalled_measure = 100 + 5 * 50;
     let stall_start_ns = sim.now_ns;
     sim.now_ns = stall_start_ns + lh_budget.stall_window_ns + 10 * MS;
@@ -993,8 +990,7 @@ fn late_homework_protects_slow_progressing_node_and_evicts_promptly_on_stall() {
     sim.enqueue_actions(slow_node, dup_progress);
     sim.drain(false);
 
-    // Tick surviving nodes at `stall_start_ns + stall_window_ns + 10ms` -> protection expires ->
-    // consensus commits ViewId(2) evicting slow_node promptly!
+    // S15.3.3: tick past stall_window expires Late Homework protection and commits ViewId(2).
     for id in sim.living_ids() {
         let tick_actions = sim.nodes.get_mut(&id).unwrap().tick(sim.now_ns).unwrap();
         sim.enqueue_actions(id, tick_actions);
@@ -1076,7 +1072,7 @@ fn bounded_unstable_deferral_batches_staggered_faults_and_never_stalls_on_chroni
         "expected Deferred while node_b is Unstable, got {d0:?}"
     );
 
-    // Remaining observers of Node B arrive 40ms later -> both A and B batch into ONE proposal!
+    // DISTRIBUTED.md §15.3: staggered alerts arriving during deferral batch into a single cut.
     for &o in obs_b.iter().skip(usize::from(params.low_watermark())) {
         cut.record_alert(
             EdgeAlert {
@@ -1140,8 +1136,7 @@ fn bounded_unstable_deferral_batches_staggered_faults_and_never_stalls_on_chroni
         }
     ));
 
-    // Advance past deferral stall window without new alerts -> confirmed Node A commits immediately,
-    // leaving unstable Node B un-evicted!
+    // DISTRIBUTED.md Risk #5: deferral expiry commits confirmed >= H subjects only.
     let expired_at = def_budget.stall_window_ns + 50 * MS;
     let CutDecision::Ready(committed) = cut2.evaluate(expired_at) else {
         panic!("deferral must expire and commit confirmed >= H subjects");
@@ -1231,7 +1226,7 @@ fn hyper_liveness_own_proof_suppresses_stalled_observer_and_bridges_copyset_sign
         }
     );
 
-    // 3. Healthy OwnProof + monitored subject suspicion emits EdgeAlert::Remove!
+    // 3. Healthy OwnProof forwards monitored subject suspicion as EdgeAlert::Remove (DISTRIBUTED.md §15.3).
     let healthy_proof = OwnProof {
         durable_ns: Some(240 * MS),
         waited: Some((100 * MS, Some(200 * MS))),
@@ -1378,18 +1373,8 @@ fn fast_paxos_split_vote_and_recovery_preserve_lamport_safety_with_zero_split_vi
     }
     sim.drain(false);
 
-    // Because FastVote conflict was detected on the cut, classic fallback executes and converges!
-    // Trigger explicitly on NodeId(1) in case its alerts arrived after fast votes.
-    if sim.nodes[&NodeId(1)].view_id() == ViewId(1) {
-        let fb = sim
-            .nodes
-            .get_mut(&NodeId(1))
-            .unwrap()
-            .trigger_consensus_fallback(0)
-            .unwrap();
-        sim.enqueue_actions(NodeId(1), fb);
-        sim.drain(false);
-    }
+    // Lamport 2006 §3.2 / DISTRIBUTED.md §15.3: retained fast conflict triggers classic fallback
+    // once alerts form a Ready cut, converging all survivors without manual fallback.
 
     let committed_graph = sim.nodes[&NodeId(1)].graph().clone();
     assert_eq!(sim.nodes[&NodeId(1)].view_id(), ViewId(2));
@@ -1405,12 +1390,9 @@ fn fast_paxos_split_vote_and_recovery_preserve_lamport_safety_with_zero_split_vi
         );
     }
 
-    // Part B: Lamport 2006 Fast-Quorum Safety Proof!
-    // If Proposal A already achieved a fast quorum Q_f(12) = 9 among acceptors 1..=9, and a
-    // coordinator (NodeId(12)) who saw NONE of those votes starts classic Paxos preferring
-    // Proposal B over ANY classic quorum Q_c(12) = 7 (worst case: acceptors 6..=12, which has
-    // 4 fast-A promises and 3 empty/fast-B promises), Lamport's threshold `9 + 7 - 12 = 4` forces
-    // the coordinator to pick Proposal A — NEVER Proposal B!
+    // Part B: Lamport 2006 §3.2 fast-quorum recovery invariant.
+    // With Q_f(12) = 9 fast acceptors for fast_a and worst-case classic quorum Q_c(12) = 7
+    // (acceptors 6..=12, holding 4 fast_a promises), threshold `9 + 7 - 12 = 4` forces fast_a.
     let small_members = make_members(12, 1, 1);
     let mut consensus_nodes: BTreeMap<NodeId, amphora::membership::ViewConsensus> = small_members
         .iter()
@@ -1434,7 +1416,7 @@ fn fast_paxos_split_vote_and_recovery_preserve_lamport_safety_with_zero_split_vi
     }])
     .unwrap();
 
-    // Nodes 1..=9 accept Proposal A in Ballot::FAST (forming a fast quorum Q_f(12) = 9!).
+    // Nodes 1..=9 form a fast quorum Q_f(12) = 9 for fast_a.
     for id in 1..=9u64 {
         let _ = consensus_nodes
             .get_mut(&NodeId(id))
@@ -1451,8 +1433,7 @@ fn fast_paxos_split_vote_and_recovery_preserve_lamport_safety_with_zero_split_vi
             .unwrap();
     }
 
-    // Node 12 initiates classic Paxos fallback preferring alt_b and gathers the worst-case
-    // classic quorum {6, 7, 8, 9, 10, 11, 12} (size 7 = Q_c(12): only 4 of them saw fast_a!).
+    // Worst-case classic quorum {6..=12} (size Q_c(12) = 7, 4 of which accepted fast_a).
     let prep_step = consensus_nodes
         .get_mut(&NodeId(12))
         .unwrap()
@@ -1942,8 +1923,7 @@ fn late_homework_per_node_30_day_clock_offsets_evict_dead_and_protect_progressin
             );
         }
 
-        // Advance simulation time strictly to the earliest pending emitted WakeAt (zero polling!)
-        // and verify dead_node is evicted within 1 RoundBudget.
+        // S15.3.3 / CLAUDE.md §4: step strictly to the earliest emitted WakeAt deadline.
         let mut wake_steps = 0usize;
         while sim.nodes[&survivors[0]].view_id() == ViewId(1) {
             wake_steps += 1;
@@ -2173,7 +2153,7 @@ fn event_driven_wake_deadlines_and_nack_signals_advance_without_polling() {
         assert_eq!(node.next_wake_ns(), Some(wake_ns));
         assert!(wake_ns > 1_000 * MS);
 
-        // trigger_consensus_fallback MUST return typed CutDeferred carrying next_judgement_ns!
+        // CLAUDE.md §3: deferred cut refuses manual fallback with typed CutDeferred.
         assert_eq!(
             node.trigger_consensus_fallback(1_000 * MS),
             Err(MembershipRefusal::CutDeferred {
@@ -2237,8 +2217,7 @@ fn event_driven_wake_deadlines_and_nack_signals_advance_without_polling() {
         sim.run_probe_round();
         sim.drain(false);
 
-        // Node 1 starts fallback at Ballot(round=1, proposer=NodeId(1)), then Node 2 starts
-        // fallback at Ballot(round=1, proposer=NodeId(2)) which outranks Node 1's ballot!
+        // DISTRIBUTED.md §15.3 / Lamport 2006 §3.2: higher-proposer ballot (1, NodeId(2)) preempts (1, NodeId(1)).
         let fb2 = sim
             .nodes
             .get_mut(&NodeId(2))
@@ -2260,8 +2239,7 @@ fn event_driven_wake_deadlines_and_nack_signals_advance_without_polling() {
             .on_message(NodeId(2), prep2, sim.now_ns)
             .unwrap();
 
-        // Now Node 1 starts fallback at Ballot(1, NodeId(1)) and sends Prepare to Node 3 ->
-        // Node 3 replies Nack(promised_ballot: Ballot(1, NodeId(2)))!
+        // Lamport 2006 §3.2: Node 3 rejects lower ballot (1, NodeId(1)) with Nack.
         let fb1 = sim
             .nodes
             .get_mut(&NodeId(1))
@@ -2292,7 +2270,7 @@ fn event_driven_wake_deadlines_and_nack_signals_advance_without_polling() {
             })
             .expect("Node 3 must reply Nack to lower ballot");
 
-        // Delivering Nack to Node 1 MUST emit RapidAction::ConsensusNacked (not drop it!).
+        // CLAUDE.md §3: active ballot Nack surfaces RapidAction::ConsensusNacked.
         let surfaced = sim
             .nodes
             .get_mut(&NodeId(1))
@@ -2310,8 +2288,7 @@ fn event_driven_wake_deadlines_and_nack_signals_advance_without_polling() {
             }]
         );
 
-        // Shell reacts directly to ConsensusNacked by invoking trigger_consensus_fallback ->
-        // Node 1 picks round 2 (> promised round 1) and converges all 20 survivors to ViewId(2)!
+        // DISTRIBUTED.md §15.3: retry selects round 2 (> promised round 1) and commits ViewId(2).
         let retry_actions = sim
             .nodes
             .get_mut(&NodeId(1))
@@ -2338,4 +2315,366 @@ fn event_driven_wake_deadlines_and_nack_signals_advance_without_polling() {
             assert_eq!(node.graph().len(), 20);
         }
     }
+}
+
+#[test]
+fn split_fast_vote_with_unstable_subject_honors_wake_at_and_starts_fallback() {
+    // DISTRIBUTED.md §15.3 / Risk #5 / CLAUDE.md §4:
+    // After a fast-path vote split occurs while the local cut is deferred by an unstable subject,
+    // WakeAt and next_wake_ns() must agree, and ticking strictly at emitted WakeAt deadlines (or
+    // resolving the unstable subject via alerts) must launch classic Paxos fallback automatically.
+    let params = RapidParams::paper_default();
+    let (lh_budget, def_budget) = derived_budgets();
+    let members = make_members(30, 1, 1);
+    let node_a = NodeId(10);
+    let node_b = NodeId(20);
+    let t0 = 1_000 * MS;
+    let t1 = t0 + 5 * MS;
+
+    let prop_a = Proposal::new(vec![MembershipChange::Remove {
+        node_id: node_a,
+        incarnation: Incarnation(1),
+    }])
+    .unwrap();
+    let prop_ab = Proposal::new(vec![
+        MembershipChange::Remove {
+            node_id: node_a,
+            incarnation: Incarnation(1),
+        },
+        MembershipChange::Remove {
+            node_id: node_b,
+            incarnation: Incarnation(1),
+        },
+    ])
+    .unwrap();
+
+    let setup_split_deferred_node = || {
+        let cfg = RapidNodeConfig {
+            local_node: NodeId(1),
+            initial_view_id: ViewId(1),
+            params,
+            max_members: 64,
+            late_homework_budget: lh_budget,
+            deferral_budget: def_budget,
+        };
+        let mut node = RapidNode::new(cfg, &members).unwrap();
+        let mut voted = false;
+        for o in node.graph().observers_of(node_a) {
+            let acts = node
+                .on_message(
+                    o,
+                    RapidMessage::Alert(EdgeAlert {
+                        view_id: ViewId(1),
+                        observer: o,
+                        subject: node_a,
+                        kind: AlertKind::Remove {
+                            incarnation: Incarnation(1),
+                        },
+                    }),
+                    t0,
+                )
+                .unwrap();
+            voted |= acts.iter().any(|a| {
+                matches!(
+                    a,
+                    RapidAction::Broadcast(RapidMessage::Consensus(
+                        ConsensusMessage::FastVote { .. }
+                    ))
+                )
+            });
+        }
+        assert!(voted, "precondition: local node cast its FastVote");
+
+        for o in node
+            .graph()
+            .observers_of(node_b)
+            .into_iter()
+            .take(usize::from(params.low_watermark()))
+        {
+            let acts = node
+                .on_message(
+                    o,
+                    RapidMessage::Alert(EdgeAlert {
+                        view_id: ViewId(1),
+                        observer: o,
+                        subject: node_b,
+                        kind: AlertKind::Remove {
+                            incarnation: Incarnation(1),
+                        },
+                    }),
+                    t0,
+                )
+                .unwrap();
+            assert!(acts.is_empty());
+        }
+
+        // Split fast votes: 8 for prop_a (including local node 1), 8 for prop_ab ->
+        // max(8) + remaining(14) = 22 < Q_f(30) = 23.
+        let mut emitted_wake = None;
+        for v in 2..=8u64 {
+            let acts = node
+                .on_message(
+                    NodeId(v),
+                    RapidMessage::Consensus(ConsensusMessage::FastVote {
+                        view_id: ViewId(1),
+                        voter: NodeId(v),
+                        proposal: prop_a.clone(),
+                    }),
+                    t1,
+                )
+                .unwrap();
+            assert!(acts.is_empty());
+        }
+        for v in 11..=18u64 {
+            let acts = node
+                .on_message(
+                    NodeId(v),
+                    RapidMessage::Consensus(ConsensusMessage::FastVote {
+                        view_id: ViewId(1),
+                        voter: NodeId(v),
+                        proposal: prop_ab.clone(),
+                    }),
+                    t1,
+                )
+                .unwrap();
+            for a in acts {
+                if let RapidAction::WakeAt { at_ns } = a {
+                    emitted_wake = Some(at_ns);
+                }
+            }
+        }
+        let wake_ns = emitted_wake.expect("split vote with deferred cut must emit WakeAt");
+        assert_eq!(
+            node.next_wake_ns(),
+            Some(wake_ns),
+            "next_wake_ns() must match emitted WakeAt after fast conflict"
+        );
+        (node, wake_ns)
+    };
+
+    // Part A: Driving solely via emitted WakeAt deadlines expires deferral and starts Prepare.
+    {
+        let (mut node, wake_ns) = setup_split_deferred_node();
+        let mut cur = Some(wake_ns);
+        let mut started_ballot = None;
+        for _ in 0..32 {
+            let Some(at_ns) = cur else {
+                break;
+            };
+            assert_eq!(node.next_wake_ns(), Some(at_ns));
+            let acts = node.tick(at_ns).unwrap();
+            cur = None;
+            for a in acts {
+                match a {
+                    RapidAction::WakeAt { at_ns: next_ns } => {
+                        assert!(next_ns > at_ns);
+                        cur = Some(next_ns);
+                    }
+                    RapidAction::Broadcast(RapidMessage::Consensus(
+                        ConsensusMessage::Prepare { ballot, .. },
+                    )) => {
+                        started_ballot = Some(ballot);
+                    }
+                    _ => {}
+                }
+            }
+            if started_ballot.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            started_ballot,
+            Some(Ballot {
+                round: 1,
+                proposer: NodeId(1),
+            }),
+            "ticking emitted WakeAt deadlines must launch classic Paxos fallback"
+        );
+        assert_eq!(node.next_wake_ns(), None);
+    }
+
+    // Part B: Resolving unstable subject B via alerts before WakeAt starts fallback immediately.
+    {
+        let (mut node, _wake_ns) = setup_split_deferred_node();
+        let remaining_obs: Vec<NodeId> = node
+            .graph()
+            .observers_of(node_b)
+            .into_iter()
+            .skip(usize::from(params.low_watermark()))
+            .collect();
+        let mut started_ballot = None;
+        for o in remaining_obs {
+            let acts = node
+                .on_message(
+                    o,
+                    RapidMessage::Alert(EdgeAlert {
+                        view_id: ViewId(1),
+                        observer: o,
+                        subject: node_b,
+                        kind: AlertKind::Remove {
+                            incarnation: Incarnation(1),
+                        },
+                    }),
+                    t1 + MS,
+                )
+                .unwrap();
+            for a in acts {
+                if let RapidAction::Broadcast(RapidMessage::Consensus(
+                    ConsensusMessage::Prepare { ballot, .. },
+                )) = a
+                {
+                    started_ballot = Some(ballot);
+                }
+            }
+        }
+        assert_eq!(
+            started_ballot,
+            Some(Ballot {
+                round: 1,
+                proposer: NodeId(1),
+            })
+        );
+        assert_eq!(node.next_wake_ns(), None);
+    }
+}
+
+#[test]
+fn stale_or_non_preempting_nack_does_not_emit_consensus_nacked() {
+    // DISTRIBUTED.md §15.3 / Lamport 2006 §3.2 / CLAUDE.md §3:
+    // Only a Nack carrying promised_ballot strictly greater than this node's active classic ballot
+    // sets nacked_by / emits RapidAction::ConsensusNacked.
+    let params = RapidParams::paper_default();
+    let (lh_budget, def_budget) = derived_budgets();
+    let members = make_members(10, 1, 1);
+    let cfg = RapidNodeConfig {
+        local_node: NodeId(1),
+        initial_view_id: ViewId(1),
+        params,
+        max_members: 32,
+        late_homework_budget: lh_budget,
+        deferral_budget: def_budget,
+    };
+    let mut node = RapidNode::new(cfg, &members).unwrap();
+    let subject = NodeId(9);
+    for o in node.graph().observers_of(subject) {
+        let _ = node
+            .on_message(
+                o,
+                RapidMessage::Alert(EdgeAlert {
+                    view_id: ViewId(1),
+                    observer: o,
+                    subject,
+                    kind: AlertKind::Remove {
+                        incarnation: Incarnation(1),
+                    },
+                }),
+                100 * MS,
+            )
+            .unwrap();
+    }
+
+    // 1. Nack arriving while still in Fast phase (no active classic ballot) emits nothing.
+    let fast_phase_nack = node
+        .on_message(
+            NodeId(3),
+            RapidMessage::Consensus(ConsensusMessage::Nack {
+                view_id: ViewId(1),
+                rejected_ballot: Ballot {
+                    round: 1,
+                    proposer: NodeId(1),
+                },
+                promised_ballot: Ballot {
+                    round: 1,
+                    proposer: NodeId(2),
+                },
+                voter: NodeId(3),
+            }),
+            100 * MS,
+        )
+        .unwrap();
+    assert!(fast_phase_nack.is_empty());
+
+    // 2. Start classic fallback: highest_seen_round was raised to 1 by the Nack above, so this
+    //    fallback picks round 2, Ballot(2, NodeId(1)).
+    let fb = node.trigger_consensus_fallback(100 * MS).unwrap();
+    assert!(fb.iter().any(|a| matches!(
+        a,
+        RapidAction::Broadcast(RapidMessage::Consensus(ConsensusMessage::Prepare {
+            ballot: Ballot {
+                round: 2,
+                proposer: NodeId(1),
+            },
+            ..
+        }))
+    )));
+
+    // 3. Stale Nack carrying lower promised_ballot (1, NodeId(2)) < (2, NodeId(1)) emits nothing.
+    let stale_nack = node
+        .on_message(
+            NodeId(4),
+            RapidMessage::Consensus(ConsensusMessage::Nack {
+                view_id: ViewId(1),
+                rejected_ballot: Ballot {
+                    round: 1,
+                    proposer: NodeId(1),
+                },
+                promised_ballot: Ballot {
+                    round: 1,
+                    proposer: NodeId(2),
+                },
+                voter: NodeId(4),
+            }),
+            100 * MS,
+        )
+        .unwrap();
+    assert!(stale_nack.is_empty());
+
+    // 4. Duplicate-prepare Nack carrying equal promised_ballot (2, NodeId(1)) emits nothing.
+    let self_ballot_nack = node
+        .on_message(
+            NodeId(4),
+            RapidMessage::Consensus(ConsensusMessage::Nack {
+                view_id: ViewId(1),
+                rejected_ballot: Ballot {
+                    round: 2,
+                    proposer: NodeId(1),
+                },
+                promised_ballot: Ballot {
+                    round: 2,
+                    proposer: NodeId(1),
+                },
+                voter: NodeId(4),
+            }),
+            100 * MS,
+        )
+        .unwrap();
+    assert!(self_ballot_nack.is_empty());
+
+    // 5. Higher promised_ballot (2, NodeId(5)) > (2, NodeId(1)) emits ConsensusNacked.
+    let higher = Ballot {
+        round: 2,
+        proposer: NodeId(5),
+    };
+    let preempt_nack = node
+        .on_message(
+            NodeId(5),
+            RapidMessage::Consensus(ConsensusMessage::Nack {
+                view_id: ViewId(1),
+                rejected_ballot: Ballot {
+                    round: 2,
+                    proposer: NodeId(1),
+                },
+                promised_ballot: higher,
+                voter: NodeId(5),
+            }),
+            100 * MS,
+        )
+        .unwrap();
+    assert_eq!(
+        preempt_nack,
+        vec![RapidAction::ConsensusNacked {
+            view_id: ViewId(1),
+            promised_ballot: higher,
+        }]
+    );
 }
