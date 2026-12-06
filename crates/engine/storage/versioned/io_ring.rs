@@ -102,17 +102,21 @@ pub enum BarrierKind {
     /// `pwritev2(..., RWF_DSYNC)` / `io_uring` `Write(RWF_DSYNC)` on Linux, `IORING_OP_FLUSH`
     /// `FILE_FLUSH_MIN_METADATA` with fallback to `FILE_FLUSH_DEFAULT` on Windows).
     ///
-    /// Eligible ONLY when `!metadata_dirty && !has_prior_unflushed_writes && len > 0` and
-    /// `offset + len <= durable_len`.
+    /// Eligible ONLY via `write_sync_in_place` when `!metadata_dirty && !has_prior_unflushed_writes
+    /// && len > 0`, `offset + len <= durable_len`, and `offset + len <= materialized_len`.
     InPlaceDataSync,
 }
 
-/// Counts of durability barriers completed per [`BarrierKind`].
+/// Counts of durability barriers actually executed per [`BarrierKind`], plus runtime fallbacks
+/// where a planned barrier had to be promoted or downgraded to a stronger whole-file barrier
+/// (`RWF_DSYNC` unsupported on Linux, `FILE_FLUSH_MIN_METADATA` unsupported on Windows, or
+/// multi-chunk transfer promotion).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BarrierCounts {
     pub full_metadata: u64,
     pub whole_file_data: u64,
     pub in_place_data_sync: u64,
+    pub fallbacks: u64,
 }
 
 impl BarrierCounts {
@@ -122,6 +126,7 @@ impl BarrierCounts {
             full_metadata: 0,
             whole_file_data: 0,
             in_place_data_sync: 0,
+            fallbacks: 0,
         }
     }
 
@@ -145,6 +150,22 @@ impl BarrierCounts {
             }
         }
     }
+
+    pub fn record_fallback(&mut self) {
+        self.fallbacks = self.fallbacks.saturating_add(1);
+    }
+
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            full_metadata: self.full_metadata.saturating_add(other.full_metadata),
+            whole_file_data: self.whole_file_data.saturating_add(other.whole_file_data),
+            in_place_data_sync: self
+                .in_place_data_sync
+                .saturating_add(other.in_place_data_sync),
+            fallbacks: self.fallbacks.saturating_add(other.fallbacks),
+        }
+    }
 }
 
 /// Point-in-time read-only view of a file's [`FileSyncState`].
@@ -153,6 +174,7 @@ pub struct FileSyncSnapshot {
     pub metadata_dirty: bool,
     pub has_prior_unflushed_writes: bool,
     pub durable_len: u64,
+    pub materialized_len: u64,
 }
 
 /// Epoch-stamped token captured before issuing a barrier so a concurrent metadata or write
@@ -162,20 +184,25 @@ pub struct BarrierToken {
     meta_epoch: u64,
     write_epoch: u64,
     target_len: u64,
+    target_materialized_len: u64,
 }
 
 /// Lock-free per-file durability state tracking metadata dirtiness, prior unflushed `write_at`
-/// writes, and known durable file length (`no-implicit-states`, `no-shared-writes`).
+/// writes, durable file length, and physically materialized length (`no-implicit-states`,
+/// `no-shared-writes`).
 ///
 /// Linux `pwritev2(2)` `RWF_DSYNC` guarantees durability ONLY for the range written by that
-/// single syscall — never for prior unflushed `write_at` writes at other offsets. Tracking both
-/// `metadata_dirty` and `has_prior_unflushed_writes` with epoch guards ensures range-only
-/// `InPlaceDataSync` is selected strictly when safe.
+/// single syscall, and Windows `FILE_FLUSH_MIN_METADATA` requires Valid Data Length (VDL) to be
+/// physically materialized and flushed beforehand. Tracking `metadata_dirty`,
+/// `has_prior_unflushed_writes`, `durable_len`, and `materialized_len` with epoch guards ensures
+/// `InPlaceDataSync` and `FILE_FLUSH_MIN_METADATA` are selected strictly when safe.
 pub struct FileSyncState {
     metadata_dirty: AtomicBool,
     has_prior_unflushed_writes: AtomicBool,
     durable_len: AtomicU64,
+    materialized_len: AtomicU64,
     pending_len: AtomicU64,
+    pending_materialized_len: AtomicU64,
     high_water_data_len: AtomicU64,
     meta_epoch: AtomicU64,
     write_epoch: AtomicU64,
@@ -183,15 +210,19 @@ pub struct FileSyncState {
 
 impl FileSyncState {
     /// Initializes state for a newly opened or created file of observed OS length `initial_len`.
-    /// `metadata_dirty` starts `true` and `durable_len` starts `0`, forcing a full metadata
-    /// barrier before any in-place data sync can be admitted.
+    /// `metadata_dirty` starts `true` and both `durable_len` and `materialized_len` start `0`,
+    /// so reopened or sparse files never admit `InPlaceDataSync` (or Windows
+    /// `FILE_FLUSH_MIN_METADATA`) until `preallocate_materialized` physically materializes them
+    /// and completes a `FullMetadata` barrier.
     #[must_use]
     pub const fn new_opened(initial_len: u64) -> Self {
         Self {
             metadata_dirty: AtomicBool::new(true),
             has_prior_unflushed_writes: AtomicBool::new(false),
             durable_len: AtomicU64::new(0),
+            materialized_len: AtomicU64::new(0),
             pending_len: AtomicU64::new(initial_len),
+            pending_materialized_len: AtomicU64::new(0),
             high_water_data_len: AtomicU64::new(initial_len),
             meta_epoch: AtomicU64::new(1),
             write_epoch: AtomicU64::new(0),
@@ -204,6 +235,7 @@ impl FileSyncState {
             metadata_dirty: self.metadata_dirty.load(Ordering::Acquire),
             has_prior_unflushed_writes: self.has_prior_unflushed_writes.load(Ordering::Acquire),
             durable_len: self.durable_len.load(Ordering::Acquire),
+            materialized_len: self.materialized_len.load(Ordering::Acquire),
         }
     }
 
@@ -223,6 +255,11 @@ impl FileSyncState {
     }
 
     #[must_use]
+    pub fn materialized_len(&self) -> u64 {
+        self.materialized_len.load(Ordering::Acquire)
+    }
+
+    #[must_use]
     pub fn high_water_data_len(&self) -> u64 {
         self.high_water_data_len.load(Ordering::Acquire)
     }
@@ -234,30 +271,37 @@ impl FileSyncState {
     }
 
     /// Records a sparse `preallocate` / `set_len` extension to `new_len`: metadata is dirty and
-    /// `pending_len` rises, while `durable_len` and `high_water_data_len` remain unchanged until
-    /// materialized and synced.
+    /// `pending_len` rises, while `durable_len`, `materialized_len`, `pending_materialized_len`,
+    /// and `high_water_data_len` remain unchanged.
     pub fn record_preallocate(&self, new_len: u64) {
         self.meta_epoch.fetch_add(1, Ordering::AcqRel);
         self.metadata_dirty.store(true, Ordering::Release);
         self.pending_len.fetch_max(new_len, Ordering::AcqRel);
     }
 
-    /// Records zero-materialization through `new_len` before the mandatory full metadata barrier.
+    /// Records physical zero-materialization through `new_len` before the mandatory full metadata
+    /// barrier (`materialized_len` advances only after that barrier succeeds).
     pub fn record_materialized_range(&self, new_len: u64) {
         self.meta_epoch.fetch_add(1, Ordering::AcqRel);
         self.metadata_dirty.store(true, Ordering::Release);
         self.pending_len.fetch_max(new_len, Ordering::AcqRel);
+        self.pending_materialized_len
+            .fetch_max(new_len, Ordering::AcqRel);
         self.high_water_data_len
             .fetch_max(new_len, Ordering::AcqRel);
     }
 
     /// Records a `truncate(new_len)` mutation: marks metadata dirty, updates `pending_len`, and
-    /// clamps `durable_len` and `high_water_data_len` to `<= new_len`.
+    /// clamps `durable_len`, `materialized_len`, `pending_materialized_len`, and
+    /// `high_water_data_len` to `<= new_len`.
     pub fn record_truncate(&self, new_len: u64) {
         self.meta_epoch.fetch_add(1, Ordering::AcqRel);
         self.metadata_dirty.store(true, Ordering::Release);
         self.pending_len.store(new_len, Ordering::Release);
         self.durable_len.fetch_min(new_len, Ordering::AcqRel);
+        self.materialized_len.fetch_min(new_len, Ordering::AcqRel);
+        self.pending_materialized_len
+            .fetch_min(new_len, Ordering::AcqRel);
         self.high_water_data_len
             .fetch_min(new_len, Ordering::AcqRel);
     }
@@ -298,13 +342,30 @@ impl FileSyncState {
             .store(true, Ordering::Release);
     }
 
-    /// Selects the barrier required for a standalone `sync(file)` call.
+    /// Selects the barrier required for a standalone `sync(file)` call on the host platform.
     #[must_use]
     pub fn plan_sync(&self) -> (BarrierKind, BarrierToken) {
+        self.plan_sync_for_platform(cfg!(target_os = "windows"))
+    }
+
+    /// Selects the barrier required for a standalone `sync(file)` call with an explicit Windows
+    /// NTFS Valid Data Length (VDL) materialization guard.
+    #[must_use]
+    pub fn plan_sync_for_platform(
+        &self,
+        enforce_vdl_materialization: bool,
+    ) -> (BarrierKind, BarrierToken) {
         let meta_epoch = self.meta_epoch.load(Ordering::Acquire);
         let write_epoch = self.write_epoch.load(Ordering::Acquire);
         let target_len = self.pending_len.load(Ordering::Acquire);
-        let kind = if self.metadata_dirty.load(Ordering::Acquire) {
+        let target_materialized_len = self
+            .pending_materialized_len
+            .load(Ordering::Acquire)
+            .min(target_len);
+        let materialized = self.materialized_len.load(Ordering::Acquire);
+        let kind = if self.metadata_dirty.load(Ordering::Acquire)
+            || (enforce_vdl_materialization && target_len > materialized)
+        {
             BarrierKind::FullMetadata
         } else {
             BarrierKind::WholeFileData
@@ -315,6 +376,7 @@ impl FileSyncState {
                 meta_epoch,
                 write_epoch,
                 target_len,
+                target_materialized_len,
             },
         )
     }
@@ -325,27 +387,59 @@ impl FileSyncState {
         let meta_epoch = self.meta_epoch.load(Ordering::Acquire);
         let write_epoch = self.write_epoch.load(Ordering::Acquire);
         let len = self.pending_len.load(Ordering::Acquire).max(target_len);
+        let target_materialized_len = self
+            .pending_materialized_len
+            .load(Ordering::Acquire)
+            .min(len);
         BarrierToken {
             meta_epoch,
             write_epoch,
             target_len: len,
+            target_materialized_len,
         }
     }
 
-    /// Classifies a synced write `[offset .. offset + len)` and returns its required
-    /// [`BarrierKind`], completion [`BarrierToken`], and checked end offset.
+    /// Classifies a standard `Disk::write_sync` / `Disk::write_vectored_sync` call.
     ///
-    /// If `offset + len > durable_len`, immediately sets `metadata_dirty = true` before I/O.
+    /// Always selects a whole-file barrier (`FullMetadata` or `WholeFileData`), NEVER
+    /// `InPlaceDataSync`. On Windows, any write past `materialized_len` forces `FullMetadata` so
+    /// `FILE_FLUSH_MIN_METADATA` is never issued past NTFS Valid Data Length.
     pub fn plan_write_sync(
         &self,
         offset: u64,
         len: usize,
+    ) -> std::result::Result<(BarrierKind, BarrierToken, u64), IoRingError> {
+        self.plan_write_sync_for_platform(offset, len, false, cfg!(target_os = "windows"))
+    }
+
+    /// Classifies an opt-in `Disk::write_sync_in_place` call.
+    ///
+    /// Selects `InPlaceDataSync` ONLY when `!metadata_dirty && !has_prior_unflushed_writes &&
+    /// len > 0`, `offset + len <= durable_len`, and `offset + len <= materialized_len`.
+    pub fn plan_write_sync_in_place(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> std::result::Result<(BarrierKind, BarrierToken, u64), IoRingError> {
+        self.plan_write_sync_for_platform(offset, len, true, cfg!(target_os = "windows"))
+    }
+
+    /// Shared barrier planner for `write_sync` (`allow_in_place = false`) and
+    /// `write_sync_in_place` (`allow_in_place = true`) with an explicit Windows VDL guard so
+    /// cross-platform tests can verify Windows behavior on every host OS.
+    pub fn plan_write_sync_for_platform(
+        &self,
+        offset: u64,
+        len: usize,
+        allow_in_place: bool,
+        enforce_vdl_materialization: bool,
     ) -> std::result::Result<(BarrierKind, BarrierToken, u64), IoRingError> {
         let len_u64 = u64::try_from(len).map_err(|_| IoRingError::OffsetOverflow)?;
         let end = offset
             .checked_add(len_u64)
             .ok_or(IoRingError::OffsetOverflow)?;
         let durable = self.durable_len.load(Ordering::Acquire);
+        let materialized = self.materialized_len.load(Ordering::Acquire);
         if end > durable {
             self.meta_epoch.fetch_add(1, Ordering::AcqRel);
             self.metadata_dirty.store(true, Ordering::Release);
@@ -353,11 +447,17 @@ impl FileSyncState {
         let meta_epoch = self.meta_epoch.load(Ordering::Acquire);
         let write_epoch = self.write_epoch.load(Ordering::Acquire);
         let target_len = self.pending_len.load(Ordering::Acquire).max(end);
+        let target_materialized_len = self
+            .pending_materialized_len
+            .load(Ordering::Acquire)
+            .min(target_len);
         let meta_dirty = self.metadata_dirty.load(Ordering::Acquire);
         let prior_unflushed = self.has_prior_unflushed_writes.load(Ordering::Acquire);
-        let kind = if meta_dirty || end > durable {
+        let vdl_needs_full = enforce_vdl_materialization
+            && (end > materialized || (len == 0 && target_len > materialized));
+        let kind = if meta_dirty || end > durable || vdl_needs_full {
             BarrierKind::FullMetadata
-        } else if prior_unflushed || len == 0 {
+        } else if !allow_in_place || prior_unflushed || len == 0 || end > materialized {
             BarrierKind::WholeFileData
         } else {
             BarrierKind::InPlaceDataSync
@@ -368,6 +468,7 @@ impl FileSyncState {
                 meta_epoch,
                 write_epoch,
                 target_len,
+                target_materialized_len,
             },
             end,
         ))
@@ -379,6 +480,8 @@ impl FileSyncState {
             BarrierKind::FullMetadata => {
                 if self.meta_epoch.load(Ordering::Acquire) == token.meta_epoch {
                     self.durable_len.store(token.target_len, Ordering::Release);
+                    self.materialized_len
+                        .store(token.target_materialized_len, Ordering::Release);
                     self.metadata_dirty.store(false, Ordering::Release);
                 }
                 if self.write_epoch.load(Ordering::Acquire) == token.write_epoch {
@@ -398,14 +501,23 @@ impl FileSyncState {
 }
 
 /// Win32 `FILE_FLUSH_DEFAULT` (`0`) matching `windows_sys::Win32::Storage::FileSystem`.
+#[cfg(target_os = "windows")]
+pub const WIN_FILE_FLUSH_DEFAULT: i32 = windows_sys::Win32::Storage::FileSystem::FILE_FLUSH_DEFAULT;
+/// Win32 `FILE_FLUSH_DEFAULT` (`0`) matching `windows_sys::Win32::Storage::FileSystem`.
+#[cfg(not(target_os = "windows"))]
 pub const WIN_FILE_FLUSH_DEFAULT: i32 = 0;
 
 /// Win32 `FILE_FLUSH_MIN_METADATA` (`2`) matching `windows_sys::Win32::Storage::FileSystem`.
+#[cfg(target_os = "windows")]
+pub const WIN_FILE_FLUSH_MIN_METADATA: i32 =
+    windows_sys::Win32::Storage::FileSystem::FILE_FLUSH_MIN_METADATA;
+/// Win32 `FILE_FLUSH_MIN_METADATA` (`2`) matching `windows_sys::Win32::Storage::FileSystem`.
+#[cfg(not(target_os = "windows"))]
 pub const WIN_FILE_FLUSH_MIN_METADATA: i32 = 2;
 
 /// Selects the Win11+ `IORING_OP_FLUSH` mode for `barrier`: `FILE_FLUSH_MIN_METADATA` is used
-/// ONLY when `!metadata_dirty` (`WholeFileData` / `InPlaceDataSync`) and runtime fallback has not
-/// disabled it; otherwise `FILE_FLUSH_DEFAULT`.
+/// ONLY when `!metadata_dirty` and materialized (`WholeFileData` / `InPlaceDataSync`) and runtime
+/// fallback has not disabled it; otherwise `FILE_FLUSH_DEFAULT`.
 #[must_use]
 pub const fn select_windows_flush_mode(barrier: BarrierKind, min_metadata_supported: bool) -> i32 {
     match barrier {
@@ -447,13 +559,6 @@ pub const fn is_linux_rwf_dsync_unsupported(errno: i32) -> bool {
     const LINUX_EOPNOTSUPP: i32 = 95;
     errno == LINUX_EOPNOTSUPP || errno == LINUX_EINVAL || errno == LINUX_ENOSYS
 }
-
-#[cfg(target_os = "linux")]
-const _: () = {
-    assert!(is_linux_rwf_dsync_unsupported(libc::EOPNOTSUPP));
-    assert!(is_linux_rwf_dsync_unsupported(libc::EINVAL));
-    assert!(is_linux_rwf_dsync_unsupported(libc::ENOSYS));
-};
 
 /// Registered slab slice targeting a registered file handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1357,7 +1462,11 @@ pub trait IoRingBackend: Send {
         hint: WriteStreamHint,
         sync: bool,
     ) -> Result<()> {
-        let barrier = sync.then_some(BarrierKind::FullMetadata);
+        let barrier = if sync {
+            Some(BarrierKind::FullMetadata)
+        } else {
+            None
+        };
         self.submit_write_with_barrier(token, file_off, src, hint, barrier)
     }
 
@@ -1378,6 +1487,11 @@ pub trait IoRingBackend: Send {
     /// Returns the registered OS file handle at `file_idx`, when backed by live OS files.
     fn registered_file(&self, _file_idx: u16) -> Option<&std::fs::File> {
         None
+    }
+
+    /// Counts of durability barriers actually executed by this backend.
+    fn barrier_counts(&self) -> BarrierCounts {
+        BarrierCounts::new()
     }
 }
 
@@ -1578,7 +1692,7 @@ fn file_pwrite_chunk(_f: &std::fs::File, _offset: u64, _data: &[u8]) -> std::io:
 #[cfg(target_os = "linux")]
 enum DsyncWriteOutcome {
     Done,
-    UnsupportedAt { written: usize },
+    UnsupportedAt { written: usize, errno: i32 },
     Err(IoRingError),
 }
 
@@ -1606,7 +1720,10 @@ fn file_pwrite_dsync_chunk(f: &std::fs::File, offset: u64, data: &[u8]) -> Dsync
             }
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) if is_linux_rwf_dsync_unsupported(e.raw_os_error()) => {
-                return DsyncWriteOutcome::UnsupportedAt { written: done };
+                return DsyncWriteOutcome::UnsupportedAt {
+                    written: done,
+                    errno: e.raw_os_error(),
+                };
             }
             Err(e) => {
                 return DsyncWriteOutcome::Err(IoRingError::Os {
@@ -1711,6 +1828,7 @@ pub struct PosixRingBackend {
     ready: VecDeque<IoCompletion>,
     scratch: Box<[u8]>,
     scratch_charged: u64,
+    barrier_counts: BarrierCounts,
     #[cfg(target_os = "linux")]
     rwf_dsync_supported: bool,
 }
@@ -1772,6 +1890,7 @@ impl PosixRingBackend {
             ready,
             scratch: scratch.into_boxed_slice(),
             scratch_charged,
+            barrier_counts: BarrierCounts::new(),
             #[cfg(target_os = "linux")]
             rwf_dsync_supported: true,
         })
@@ -1878,6 +1997,7 @@ impl PosixRingBackend {
                     }
                     match file_pwrite_dsync_chunk(file, op.file_off, buf) {
                         DsyncWriteOutcome::Done => {
+                            self.barrier_counts.record(BarrierKind::InPlaceDataSync);
                             return IoCompletion::ok(
                                 op.token,
                                 u32::try_from(total).unwrap_or(u32::MAX),
@@ -1886,7 +2006,15 @@ impl PosixRingBackend {
                         DsyncWriteOutcome::Err(err) => {
                             return IoCompletion::failed(op.token, err);
                         }
-                        DsyncWriteOutcome::UnsupportedAt { written } => {
+                        DsyncWriteOutcome::UnsupportedAt { written, errno } => {
+                            if self.rwf_dsync_supported {
+                                tracing::warn!(
+                                    target: "amphora.versioned",
+                                    event = "rwf_dsync_fallback",
+                                    errno,
+                                    "Linux portable backend pwritev2(RWF_DSYNC) unsupported; falling back to fdatasync on this channel"
+                                );
+                            }
                             self.rwf_dsync_supported = false;
                             let Some(rest) = buf.get(written..) else {
                                 return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
@@ -1915,6 +2043,8 @@ impl PosixRingBackend {
                             ) {
                                 return IoCompletion::failed(op.token, err);
                             }
+                            self.barrier_counts.record(BarrierKind::WholeFileData);
+                            self.barrier_counts.record_fallback();
                             return IoCompletion::ok(
                                 op.token,
                                 u32::try_from(total).unwrap_or(u32::MAX),
@@ -1951,13 +2081,42 @@ impl PosixRingBackend {
                 }
                 if let Some(kind) = barrier {
                     // Multi-chunk writes cannot rely on range-only sync; promote to whole-file.
-                    let effective = if total > chunk_cap && kind == BarrierKind::InPlaceDataSync {
+                    let promoted = total > chunk_cap && kind == BarrierKind::InPlaceDataSync;
+                    let effective = if promoted {
                         BarrierKind::WholeFileData
                     } else {
                         kind
                     };
                     if let Err(err) = sync_file_portable(file, self.config.sync_mode, effective) {
                         return IoCompletion::failed(op.token, err);
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.barrier_counts.record(BarrierKind::FullMetadata);
+                        if promoted {
+                            self.barrier_counts.record_fallback();
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let executed = match effective {
+                            BarrierKind::FullMetadata => BarrierKind::FullMetadata,
+                            BarrierKind::WholeFileData | BarrierKind::InPlaceDataSync => {
+                                BarrierKind::WholeFileData
+                            }
+                        };
+                        self.barrier_counts.record(executed);
+                        if kind == BarrierKind::InPlaceDataSync {
+                            self.barrier_counts.record_fallback();
+                        }
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    {
+                        // Windows/other portable sync calls `FlushFileBuffers` / full sync.
+                        self.barrier_counts.record(BarrierKind::FullMetadata);
+                        if kind != BarrierKind::FullMetadata {
+                            self.barrier_counts.record_fallback();
+                        }
                     }
                 }
                 IoCompletion::ok(op.token, u32::try_from(done).unwrap_or(u32::MAX))
@@ -2059,6 +2218,10 @@ impl IoRingBackend for PosixRingBackend {
 
     fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
         self.files.get(usize::from(file_idx))
+    }
+
+    fn barrier_counts(&self) -> BarrierCounts {
+        self.barrier_counts
     }
 }
 
@@ -2737,6 +2900,10 @@ impl IoRingBackend for SimulatedIoRing {
     fn slab_registry(&self) -> &SlabBankRegistry {
         &self.slabs
     }
+
+    fn barrier_counts(&self) -> BarrierCounts {
+        self.barrier_counts
+    }
 }
 
 #[cfg(any(
@@ -2755,9 +2922,9 @@ enum NativeOpenError {
 #[cfg(target_os = "macos")]
 mod macos_kqueue {
     use super::{
-        validate_submission, BackendCapabilities, BarrierKind, CompletionWake, EventBellWake,
-        IoCompletion, IoRingBackend, IoRingConfig, IoRingError, QueuedOp, QueuedOpKind,
-        RegisteredSlice, SlabBankRegistry, SyncMode, WakeKind, WriteStreamHint,
+        validate_submission, BackendCapabilities, BarrierCounts, BarrierKind, CompletionWake,
+        EventBellWake, IoCompletion, IoRingBackend, IoRingConfig, IoRingError, QueuedOp,
+        QueuedOpKind, RegisteredSlice, SlabBankRegistry, SyncMode, WakeKind, WriteStreamHint,
     };
     use crate::error::LimboError;
     use crate::storage::versioned::memory;
@@ -3080,7 +3247,11 @@ mod macos_kqueue {
                 QueuedOpKind::Read
             } else {
                 // macOS always executes full `F_FULLFSYNC` under `SyncMode::FullDurability`.
-                let barrier = ((flags & 0b10u8) != 0).then_some(BarrierKind::FullMetadata);
+                let barrier = if (flags & 0b10u8) != 0 {
+                    Some(BarrierKind::FullMetadata)
+                } else {
+                    None
+                };
                 let hint = WriteStreamHint::from_bits((flags >> 2) & 0b11u8);
                 QueuedOpKind::Write { hint, barrier }
             };
@@ -3304,6 +3475,7 @@ mod macos_kqueue {
         sq_wake: EventBellWake,
         cq_wake: KqueueUserWake,
         sync_mode: SyncMode,
+        full_metadata_barriers: AtomicU64,
         shutdown: AtomicBool,
     }
 
@@ -3411,6 +3583,9 @@ mod macos_kqueue {
                     if let Err(err) = sync_fd(fd, shared.sync_mode) {
                         return IoCompletion::failed(op.token, err);
                     }
+                    shared
+                        .full_metadata_barriers
+                        .fetch_add(1, Ordering::Release);
                 }
                 IoCompletion::ok(op.token, u32::try_from(done).unwrap_or(u32::MAX))
             }
@@ -3516,6 +3691,7 @@ mod macos_kqueue {
                 sq_wake: EventBellWake::new(),
                 cq_wake,
                 sync_mode: config.sync_mode,
+                full_metadata_barriers: AtomicU64::new(0),
                 shutdown: AtomicBool::new(false),
             });
             let worker_shared = Arc::clone(&shared);
@@ -3684,6 +3860,15 @@ mod macos_kqueue {
         fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
             self.shared.files.get(usize::from(file_idx))
         }
+
+        fn barrier_counts(&self) -> BarrierCounts {
+            BarrierCounts {
+                full_metadata: self.shared.full_metadata_barriers.load(Ordering::Acquire),
+                whole_file_data: 0,
+                in_place_data_sync: 0,
+                fallbacks: 0,
+            }
+        }
     }
 
     #[cfg(test)]
@@ -3739,6 +3924,7 @@ mod macos_kqueue {
                     waits: AtomicU64::new(0),
                 },
                 sync_mode: config.sync_mode,
+                full_metadata_barriers: AtomicU64::new(0),
                 shutdown: AtomicBool::new(false),
             });
             let mut backend = MacOsRingBackend {
@@ -3777,8 +3963,8 @@ pub use macos_kqueue::{KqueueUserWake, MacOsRingBackend};
 mod linux_uring {
     use super::{
         drain_ready_queue, is_linux_rwf_dsync_unsupported, validate_submission,
-        BackendCapabilities, BarrierKind, IoCompletion, IoRingBackend, IoRingConfig, IoRingError,
-        NativeProbeFailure, RegisteredSlice, SlabBankRegistry, WriteStreamHint,
+        BackendCapabilities, BarrierCounts, BarrierKind, IoCompletion, IoRingBackend, IoRingConfig,
+        IoRingError, NativeProbeFailure, RegisteredSlice, SlabBankRegistry, WriteStreamHint,
     };
     use crate::error::LimboError;
     use crate::storage::versioned::memory;
@@ -3819,6 +4005,8 @@ mod linux_uring {
         file_off: u64,
         expected_len: u32,
         stream_id: u8,
+        executed_barrier: Option<BarrierKind>,
+        barrier_fell_back: bool,
         write_res: Option<i32>,
         sync_res: Option<i32>,
     }
@@ -3849,6 +4037,7 @@ mod linux_uring {
         files_registered: bool,
         sparse_buffers_enabled: bool,
         rwf_dsync_supported: bool,
+        barrier_counts: BarrierCounts,
         slots: Box<[Option<InFlightSlot>]>,
         free_slots: Vec<u32>,
         ready: VecDeque<IoCompletion>,
@@ -3948,6 +4137,7 @@ mod linux_uring {
                 files_registered,
                 sparse_buffers_enabled,
                 rwf_dsync_supported: true,
+                barrier_counts: BarrierCounts::new(),
                 slots: slots.into_boxed_slice(),
                 free_slots,
                 ready,
@@ -4140,6 +4330,8 @@ mod linux_uring {
             }
             if let Some(entry_opt) = self.slots.get_mut(slot_idx) {
                 *entry_opt = Some(InFlightSlot {
+                    executed_barrier: Some(BarrierKind::WholeFileData),
+                    barrier_fell_back: true,
                     write_res: None,
                     sync_res: None,
                     ..state
@@ -4171,6 +4363,12 @@ mod linux_uring {
                             let completion = if res < 0 {
                                 IoCompletion::failed(state.token, neg_errno("io_uring_op", res))
                             } else {
+                                if let Some(b) = state.executed_barrier {
+                                    self.barrier_counts.record(b);
+                                    if state.barrier_fell_back {
+                                        self.barrier_counts.record_fallback();
+                                    }
+                                }
                                 IoCompletion::ok(
                                     state.token,
                                     u32::try_from(res).unwrap_or(u32::MAX),
@@ -4179,11 +4377,16 @@ mod linux_uring {
                             self.ready.push_back(completion);
                         }
                         PHASE_DSYNC_SINGLE => {
-                            if res < 0
-                                && is_linux_rwf_dsync_unsupported(
-                                    res.checked_neg().unwrap_or(i32::MAX),
-                                )
-                            {
+                            let errno = res.checked_neg().unwrap_or(i32::MAX);
+                            if res < 0 && is_linux_rwf_dsync_unsupported(errno) {
+                                if self.rwf_dsync_supported {
+                                    tracing::warn!(
+                                        target: "amphora.versioned",
+                                        event = "rwf_dsync_fallback",
+                                        errno,
+                                        "Linux io_uring RWF_DSYNC unsupported; falling back to linked fdatasync on this channel"
+                                    );
+                                }
                                 self.rwf_dsync_supported = false;
                                 dsync_retries.push(slot_idx);
                                 continue;
@@ -4199,6 +4402,7 @@ mod linux_uring {
                             } else if res == 0 && state.expected_len > 0 {
                                 IoCompletion::failed(state.token, IoRingError::WriteZero)
                             } else {
+                                self.barrier_counts.record(BarrierKind::InPlaceDataSync);
                                 IoCompletion::ok(
                                     state.token,
                                     u32::try_from(res).unwrap_or(u32::MAX),
@@ -4215,6 +4419,7 @@ mod linux_uring {
                                 &self.slabs,
                                 &mut self.in_flight,
                                 &mut self.ready,
+                                &mut self.barrier_counts,
                                 slot_idx,
                             );
                         }
@@ -4227,6 +4432,7 @@ mod linux_uring {
                                 &self.slabs,
                                 &mut self.in_flight,
                                 &mut self.ready,
+                                &mut self.barrier_counts,
                                 slot_idx,
                             );
                         }
@@ -4245,6 +4451,7 @@ mod linux_uring {
             slabs: &SlabBankRegistry,
             in_flight: &mut u32,
             ready: &mut VecDeque<IoCompletion>,
+            barrier_counts: &mut BarrierCounts,
             slot_idx: usize,
         ) {
             let Some(entry_opt) = slots.get_mut(slot_idx) else {
@@ -4269,6 +4476,12 @@ mod linux_uring {
             } else if s < 0 {
                 IoCompletion::failed(state.token, neg_errno("fsync", s))
             } else {
+                if let Some(b) = state.executed_barrier {
+                    barrier_counts.record(b);
+                    if state.barrier_fell_back {
+                        barrier_counts.record_fallback();
+                    }
+                }
                 IoCompletion::ok(state.token, u32::try_from(w).unwrap_or(u32::MAX))
             };
             ready.push_back(completion);
@@ -4388,6 +4601,8 @@ mod linux_uring {
                     file_off,
                     expected_len: dst.len,
                     stream_id: 0,
+                    executed_barrier: None,
+                    barrier_fell_back: false,
                     write_res: None,
                     sync_res: None,
                 });
@@ -4465,13 +4680,13 @@ mod linux_uring {
                 rw_flags: 0,
                 user_data: 0,
             };
-            let push_res = match barrier {
+            let (executed_barrier, barrier_fell_back, push_res) = match barrier {
                 None => {
                     let entry = self.build_write_sqe(WriteSqeSpec {
                         user_data: encode_user_data(slot_idx, PHASE_SINGLE),
                         ..base_spec
                     });
-                    self.push_sqe(&entry)
+                    (None, false, self.push_sqe(&entry))
                 }
                 Some(kind) if src.len == 0 => {
                     let mut sync_entry = self.build_fsync_sqe(
@@ -4483,7 +4698,17 @@ mod linux_uring {
                     if self.in_flight > 0 {
                         sync_entry = sync_entry.flags(squeue::Flags::IO_DRAIN);
                     }
-                    self.push_sqe(&sync_entry)
+                    let executed = match kind {
+                        BarrierKind::FullMetadata => BarrierKind::FullMetadata,
+                        BarrierKind::WholeFileData | BarrierKind::InPlaceDataSync => {
+                            BarrierKind::WholeFileData
+                        }
+                    };
+                    (
+                        Some(executed),
+                        kind == BarrierKind::InPlaceDataSync,
+                        self.push_sqe(&sync_entry),
+                    )
                 }
                 Some(BarrierKind::InPlaceDataSync) if self.rwf_dsync_supported => {
                     let entry = self.build_write_sqe(WriteSqeSpec {
@@ -4491,7 +4716,11 @@ mod linux_uring {
                         user_data: encode_user_data(slot_idx, PHASE_DSYNC_SINGLE),
                         ..base_spec
                     });
-                    self.push_sqe(&entry)
+                    (
+                        Some(BarrierKind::InPlaceDataSync),
+                        false,
+                        self.push_sqe(&entry),
+                    )
                 }
                 Some(kind) => {
                     let link_flags = if self.in_flight > 0 {
@@ -4511,7 +4740,17 @@ mod linux_uring {
                         kind,
                         encode_user_data(slot_idx, PHASE_SYNC_LINKED),
                     );
-                    self.push_linked_pair(&write_entry, &sync_entry)
+                    let executed = match kind {
+                        BarrierKind::FullMetadata => BarrierKind::FullMetadata,
+                        BarrierKind::WholeFileData | BarrierKind::InPlaceDataSync => {
+                            BarrierKind::WholeFileData
+                        }
+                    };
+                    (
+                        Some(executed),
+                        kind == BarrierKind::InPlaceDataSync,
+                        self.push_linked_pair(&write_entry, &sync_entry),
+                    )
                 }
             };
 
@@ -4533,6 +4772,8 @@ mod linux_uring {
                     file_off,
                     expected_len: src.len,
                     stream_id,
+                    executed_barrier,
+                    barrier_fell_back,
                     write_res: None,
                     sync_res: None,
                 });
@@ -4630,6 +4871,10 @@ mod linux_uring {
         fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
             self.files.get(usize::from(file_idx))
         }
+
+        fn barrier_counts(&self) -> BarrierCounts {
+            self.barrier_counts
+        }
     }
 
     impl Drop for LinuxUringBackend {
@@ -4659,9 +4904,9 @@ pub use linux_uring::LinuxUringBackend;
 mod windows_ioring {
     use super::{
         drain_ready_queue, is_windows_min_metadata_unsupported, select_windows_flush_mode,
-        validate_submission, BackendCapabilities, BarrierKind, IoCompletion, IoRingBackend,
-        IoRingConfig, IoRingError, NativeProbeFailure, PosixRingBackend, RegisteredSlice,
-        SlabBankRegistry, WriteStreamHint, WIN_FILE_FLUSH_DEFAULT, WIN_FILE_FLUSH_MIN_METADATA,
+        validate_submission, BackendCapabilities, BarrierCounts, BarrierKind, IoCompletion,
+        IoRingBackend, IoRingConfig, IoRingError, NativeProbeFailure, PosixRingBackend,
+        RegisteredSlice, SlabBankRegistry, WriteStreamHint,
     };
     use crate::error::LimboError;
     use crate::storage::versioned::memory;
@@ -4684,15 +4929,6 @@ mod windows_ioring {
         IORING_OP_WRITE, IORING_REF_RAW, IORING_REF_REGISTERED, IORING_REGISTERED_BUFFER,
         IORING_SQE_FLAGS, IORING_VERSION, IORING_VERSION_3, IOSQE_FLAGS_DRAIN_PRECEDING_OPS,
         IOSQE_FLAGS_NONE,
-    };
-
-    const _: () = {
-        assert!(WIN_FILE_FLUSH_DEFAULT == FILE_FLUSH_DEFAULT);
-        assert!(WIN_FILE_FLUSH_MIN_METADATA == FILE_FLUSH_MIN_METADATA);
-        assert!(is_windows_min_metadata_unsupported(E_NOTIMPL));
-        assert!(is_windows_min_metadata_unsupported(
-            IORING_E_REQUIRED_FLAG_NOT_SUPPORTED
-        ));
     };
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Threading::INFINITE;
@@ -4951,7 +5187,9 @@ mod windows_ioring {
         file_idx: u16,
         buf_idx: u16,
         expected_len: u32,
+        planned_barrier: Option<BarrierKind>,
         flush_was_min_metadata: bool,
+        barrier_fell_back: bool,
         write_hr: Option<(HRESULT, usize)>,
         flush_hr: Option<HRESULT>,
     }
@@ -4985,6 +5223,7 @@ mod windows_ioring {
         files_registered: bool,
         buffers_dirty: bool,
         min_metadata_flush_supported: bool,
+        barrier_counts: BarrierCounts,
         slots: Box<[Option<WinOpSlot>]>,
         free_slots: Vec<usize>,
         ready: VecDeque<IoCompletion>,
@@ -5215,6 +5454,7 @@ mod windows_ioring {
                 files_registered,
                 buffers_dirty: false,
                 min_metadata_flush_supported: true,
+                barrier_counts: BarrierCounts::new(),
                 slots: slots.into_boxed_slice(),
                 free_slots,
                 ready,
@@ -5374,7 +5614,7 @@ mod windows_ioring {
             handle_ref: IORING_HANDLE_REF,
             barrier: BarrierKind,
             user_data: usize,
-        ) -> (HRESULT, bool) {
+        ) -> (HRESULT, bool, bool) {
             let mode = select_windows_flush_mode(barrier, self.min_metadata_flush_supported);
             // SAFETY: `self.ring` and `handle_ref` remain live until completion;
             // `IOSQE_FLAGS_DRAIN_PRECEDING_OPS` orders flush strictly after preceding ops.
@@ -5389,6 +5629,14 @@ mod windows_ioring {
             };
             if hr < 0 && mode == FILE_FLUSH_MIN_METADATA && is_windows_min_metadata_unsupported(hr)
             {
+                if self.min_metadata_flush_supported {
+                    tracing::warn!(
+                        target: "amphora.versioned",
+                        event = "windows_min_metadata_fallback",
+                        hresult = hr,
+                        "Windows IORING_OP_FLUSH FILE_FLUSH_MIN_METADATA unsupported; falling back to FILE_FLUSH_DEFAULT on this channel"
+                    );
+                }
                 self.min_metadata_flush_supported = false;
                 // SAFETY: The rejected `FILE_FLUSH_MIN_METADATA` call queued no SQE; retrying
                 // immediately with `FILE_FLUSH_DEFAULT` stages a single full metadata flush.
@@ -5401,9 +5649,11 @@ mod windows_ioring {
                         IOSQE_FLAGS_DRAIN_PRECEDING_OPS,
                     )
                 };
-                return (retry_hr, false);
+                return (retry_hr, false, true);
             }
-            (hr, mode == FILE_FLUSH_MIN_METADATA)
+            let used_min_meta = mode == FILE_FLUSH_MIN_METADATA;
+            let fell_back = !used_min_meta && barrier != BarrierKind::FullMetadata;
+            (hr, used_min_meta, fell_back)
         }
 
         fn drain_completions(&mut self) {
@@ -5455,9 +5705,21 @@ mod windows_ioring {
                             && state.flush_was_min_metadata
                             && is_windows_min_metadata_unsupported(cqe.ResultCode)
                         {
+                            if self.min_metadata_flush_supported {
+                                tracing::warn!(
+                                    target: "amphora.versioned",
+                                    event = "windows_min_metadata_fallback",
+                                    hresult = cqe.ResultCode,
+                                    "Windows IORING_OP_FLUSH CQE rejected FILE_FLUSH_MIN_METADATA; falling back to FlushFileBuffers on this channel"
+                                );
+                            }
                             self.min_metadata_flush_supported = false;
                             match self.flush_handle_fallback(state.file_idx) {
-                                Ok(()) => IoCompletion::ok(state.token, 0),
+                                Ok(()) => {
+                                    self.barrier_counts.record(BarrierKind::FullMetadata);
+                                    self.barrier_counts.record_fallback();
+                                    IoCompletion::ok(state.token, 0)
+                                }
                                 Err(err) => IoCompletion::failed(state.token, err),
                             }
                         } else if cqe.ResultCode < 0 {
@@ -5469,6 +5731,16 @@ mod windows_ioring {
                                 },
                             )
                         } else {
+                            if state.flush_was_min_metadata {
+                                let executed =
+                                    state.planned_barrier.unwrap_or(BarrierKind::WholeFileData);
+                                self.barrier_counts.record(executed);
+                            } else {
+                                self.barrier_counts.record(BarrierKind::FullMetadata);
+                                if state.barrier_fell_back {
+                                    self.barrier_counts.record_fallback();
+                                }
+                            }
                             IoCompletion::ok(state.token, 0)
                         };
                         self.ready.push_back(comp);
@@ -5516,9 +5788,19 @@ mod windows_ioring {
                 && state.flush_was_min_metadata
                 && is_windows_min_metadata_unsupported(f_hr)
             {
+                if self.min_metadata_flush_supported {
+                    tracing::warn!(
+                        target: "amphora.versioned",
+                        event = "windows_min_metadata_fallback",
+                        hresult = f_hr,
+                        "Windows linked IORING_OP_FLUSH rejected FILE_FLUSH_MIN_METADATA; falling back to FlushFileBuffers on this channel"
+                    );
+                }
                 self.min_metadata_flush_supported = false;
                 match self.flush_handle_fallback(state.file_idx) {
                     Ok(()) => {
+                        self.barrier_counts.record(BarrierKind::FullMetadata);
+                        self.barrier_counts.record_fallback();
                         IoCompletion::ok(state.token, u32::try_from(bytes).unwrap_or(u32::MAX))
                     }
                     Err(err) => IoCompletion::failed(state.token, err),
@@ -5532,6 +5814,15 @@ mod windows_ioring {
                     },
                 )
             } else {
+                if state.flush_was_min_metadata {
+                    let executed = state.planned_barrier.unwrap_or(BarrierKind::WholeFileData);
+                    self.barrier_counts.record(executed);
+                } else {
+                    self.barrier_counts.record(BarrierKind::FullMetadata);
+                    if state.barrier_fell_back {
+                        self.barrier_counts.record_fallback();
+                    }
+                }
                 IoCompletion::ok(state.token, u32::try_from(bytes).unwrap_or(u32::MAX))
             };
             self.ready.push_back(comp);
@@ -5613,7 +5904,9 @@ mod windows_ioring {
                     file_idx: dst.file_idx,
                     buf_idx: dst.buf_idx,
                     expected_len: dst.len,
+                    planned_barrier: None,
                     flush_was_min_metadata: false,
+                    barrier_fell_back: false,
                     write_hr: None,
                     flush_hr: None,
                 });
@@ -5668,11 +5961,12 @@ mod windows_ioring {
             };
             if let Some(kind) = barrier.filter(|_| pure_flush) {
                 let _ = self.slabs.begin_in_flight(src.buf_idx)?;
-                let (f_hr, flush_was_min_metadata) = self.build_flush_sqe_with_fallback(
-                    handle_ref,
-                    kind,
-                    encode_ud(slot_idx, PHASE_FLUSH_ONLY),
-                );
+                let (f_hr, flush_was_min_metadata, barrier_fell_back) = self
+                    .build_flush_sqe_with_fallback(
+                        handle_ref,
+                        kind,
+                        encode_ud(slot_idx, PHASE_FLUSH_ONLY),
+                    );
                 if f_hr < 0 {
                     self.slabs.end_in_flight(src.buf_idx);
                     self.free_slots.push(slot_idx);
@@ -5689,7 +5983,9 @@ mod windows_ioring {
                         file_idx: src.file_idx,
                         buf_idx: src.buf_idx,
                         expected_len: 0,
+                        planned_barrier: Some(kind),
                         flush_was_min_metadata,
+                        barrier_fell_back,
                         write_hr: None,
                         flush_hr: None,
                     });
@@ -5734,8 +6030,9 @@ mod windows_ioring {
             }
             self.sq_pending = self.sq_pending.saturating_add(1);
             let mut flush_was_min_metadata = false;
+            let mut barrier_fell_back = false;
             if let Some(kind) = barrier {
-                let (f_hr, used_min_meta) = self.build_flush_sqe_with_fallback(
+                let (f_hr, used_min_meta, fell_back) = self.build_flush_sqe_with_fallback(
                     handle_ref,
                     kind,
                     encode_ud(slot_idx, PHASE_FLUSH),
@@ -5752,6 +6049,7 @@ mod windows_ioring {
                     .into());
                 }
                 flush_was_min_metadata = used_min_meta;
+                barrier_fell_back = fell_back;
                 self.sq_pending = self.sq_pending.saturating_add(1);
             }
             if let Some(slot) = self.slots.get_mut(slot_idx) {
@@ -5760,7 +6058,9 @@ mod windows_ioring {
                     file_idx: src.file_idx,
                     buf_idx: src.buf_idx,
                     expected_len: src.len,
+                    planned_barrier: barrier,
                     flush_was_min_metadata,
+                    barrier_fell_back,
                     write_hr: None,
                     flush_hr: None,
                 });
@@ -5868,6 +6168,10 @@ mod windows_ioring {
         fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
             self.files.get(usize::from(file_idx))
         }
+
+        fn barrier_counts(&self) -> BarrierCounts {
+            self.barrier_counts
+        }
     }
 
     struct IocpOpSlot {
@@ -5875,7 +6179,7 @@ mod windows_ioring {
         token: u32,
         file_idx: u16,
         buf_idx: u16,
-        sync: bool,
+        barrier: Option<BarrierKind>,
         active: bool,
     }
 
@@ -5890,6 +6194,7 @@ mod windows_ioring {
         slabs: Arc<SlabBankRegistry>,
         config: IoRingConfig,
         caps: BackendCapabilities,
+        barrier_counts: BarrierCounts,
         slots: Box<[IocpOpSlot]>,
         free_slots: Vec<usize>,
         ready: VecDeque<IoCompletion>,
@@ -6022,7 +6327,7 @@ mod windows_ioring {
                     token: 0,
                     file_idx: 0,
                     buf_idx: 0,
-                    sync: false,
+                    barrier: None,
                     active: false,
                 });
             }
@@ -6049,6 +6354,7 @@ mod windows_ioring {
                     native_ring: false,
                     fallback_reason: Some(fallback_reason),
                 },
+                barrier_counts: BarrierCounts::new(),
                 slots: slots.into_boxed_slice(),
                 free_slots,
                 ready,
@@ -6152,7 +6458,7 @@ mod windows_ioring {
             slot.token = token;
             slot.file_idx = dst.file_idx;
             slot.buf_idx = dst.buf_idx;
-            slot.sync = false;
+            slot.barrier = None;
             slot.active = true;
 
             let _ = self.slabs.begin_in_flight(dst.buf_idx)?;
@@ -6196,7 +6502,6 @@ mod windows_ioring {
             _hint: WriteStreamHint,
             barrier: Option<BarrierKind>,
         ) -> Result<()> {
-            let sync = barrier.is_some();
             if self.lost {
                 return Err(IoRingError::BackendLost {
                     reason: "windows iocp wait failed with in-flight buffers",
@@ -6263,7 +6568,7 @@ mod windows_ioring {
             slot.token = token;
             slot.file_idx = src.file_idx;
             slot.buf_idx = src.buf_idx;
-            slot.sync = sync;
+            slot.barrier = barrier;
             slot.active = true;
 
             let _ = self.slabs.begin_in_flight(src.buf_idx)?;
@@ -6343,10 +6648,10 @@ mod windows_ioring {
                 let Some(slot_idx) = self.find_slot_by_overlapped(overlapped_ptr) else {
                     continue;
                 };
-                let (token, file_idx, buf_idx, sync) = match self.slots.get_mut(slot_idx) {
+                let (token, file_idx, buf_idx, barrier) = match self.slots.get_mut(slot_idx) {
                     Some(slot) => {
                         slot.active = false;
-                        (slot.token, slot.file_idx, slot.buf_idx, slot.sync)
+                        (slot.token, slot.file_idx, slot.buf_idx, slot.barrier)
                     }
                     None => continue,
                 };
@@ -6368,12 +6673,16 @@ mod windows_ioring {
                             },
                         )
                     }
-                } else if sync {
+                } else if let Some(planned) = barrier {
                     let flush_ok = self.files.get(usize::from(file_idx)).is_some_and(|f| {
                         // SAFETY: `f` owns a live Win32 file handle.
                         unsafe { FlushFileBuffers(f.as_raw_handle()) != 0 }
                     });
                     if flush_ok {
+                        self.barrier_counts.record(BarrierKind::FullMetadata);
+                        if planned != BarrierKind::FullMetadata {
+                            self.barrier_counts.record_fallback();
+                        }
                         IoCompletion::ok(token, transferred)
                     } else {
                         // SAFETY: Read Win32 error code immediately after `FlushFileBuffers`.
@@ -6410,11 +6719,28 @@ mod windows_ioring {
         fn registered_file(&self, file_idx: u16) -> Option<&std::fs::File> {
             self.files.get(usize::from(file_idx))
         }
+
+        fn barrier_counts(&self) -> BarrierCounts {
+            self.barrier_counts
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn windows_flush_mode_and_hresult_constants_match_windows_sys() {
+            assert_eq!(super::super::WIN_FILE_FLUSH_DEFAULT, FILE_FLUSH_DEFAULT);
+            assert_eq!(
+                super::super::WIN_FILE_FLUSH_MIN_METADATA,
+                FILE_FLUSH_MIN_METADATA
+            );
+            assert!(is_windows_min_metadata_unsupported(E_NOTIMPL));
+            assert!(is_windows_min_metadata_unsupported(
+                IORING_E_REQUIRED_FLAG_NOT_SUPPORTED
+            ));
+        }
 
         #[test]
         fn sq_has_room_guards_write_flush_pair_and_overflow() {
@@ -6739,5 +7065,15 @@ mod tests {
             .read_bytes(bank, len_u32, &mut got)
             .unwrap();
         assert!(got == bytes, "read back differs from what was written");
+    }
+
+    /// Do: verify `is_linux_rwf_dsync_unsupported` matches the platform `libc` errno constants
+    /// without using production `assert!` macros (`CLAUDE.md §1`, `T-T1.3.1`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_rwf_dsync_unsupported_errnos_match_libc() {
+        assert!(is_linux_rwf_dsync_unsupported(libc::EOPNOTSUPP));
+        assert!(is_linux_rwf_dsync_unsupported(libc::EINVAL));
+        assert!(is_linux_rwf_dsync_unsupported(libc::ENOSYS));
     }
 }

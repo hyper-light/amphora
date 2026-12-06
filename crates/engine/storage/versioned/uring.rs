@@ -126,9 +126,11 @@ mod tests {
     }
 
     /// Do: preallocate_materialized + write_sync_in_place through `Uring`, including a prior
-    /// unflushed `write_at` on page A before disjoint `write_sync_in_place` on page B.
-    /// Expect: clean `metadata_dirty` transitions, whole-file barrier when page A is unflushed,
-    /// `InPlaceDataSync` once clean, and exact readback of both pages.
+    /// unflushed `write_at` on page A before disjoint `write_sync_in_place` on page B (`AC-NS.2.4`,
+    /// `T-T1.3.1`).
+    /// Expect: clean `metadata_dirty` and `materialized_len` transitions, whole-file barrier when
+    /// page A is unflushed, executed `InPlaceDataSync` (or counted fallback if the host kernel
+    /// refuses `RWF_DSYNC`) once clean, and exact readback of both pages.
     #[test]
     fn preallocate_materialized_and_in_place_overwrite_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
@@ -144,6 +146,7 @@ mod tests {
         assert!(!st.metadata_dirty);
         assert!(!st.has_prior_unflushed_writes);
         assert_eq!(st.durable_len, (page * 4) as u64);
+        assert_eq!(st.materialized_len, (page * 4) as u64);
 
         let page_a = vec![0xAAu8; page];
         let page_b = vec![0xBBu8; page];
@@ -152,12 +155,19 @@ mod tests {
         assert!(d.file_sync_state(lane).unwrap().has_prior_unflushed_writes);
         d.write_sync_in_place(lane, page as u64, &page_b).unwrap();
         assert!(!d.file_sync_state(lane).unwrap().has_prior_unflushed_writes);
-        assert_eq!(d.barrier_counts(lane).unwrap().in_place_data_sync, 0);
-        assert_eq!(d.barrier_counts(lane).unwrap().whole_file_data, 1);
+        let c1 = d.barrier_counts(lane).unwrap();
+        assert_eq!(c1.in_place_data_sync, 0);
+        assert_eq!(c1.whole_file_data, 1);
 
         d.write_sync_in_place(lane, (page * 2) as u64, &page_c)
             .unwrap();
-        assert_eq!(d.barrier_counts(lane).unwrap().in_place_data_sync, 1);
+        let c2 = d.barrier_counts(lane).unwrap();
+        assert_eq!(c2.total(), 3);
+        assert!(
+            (c2.in_place_data_sync == 1 && c2.fallbacks == 0)
+                || (c2.in_place_data_sync == 0 && c2.fallbacks == 1 && c2.whole_file_data == 2),
+            "expected executed InPlaceDataSync or counted fallback, got {c2:?}"
+        );
 
         let mut got = vec![0u8; page * 3];
         assert_eq!(d.read_at(lane, 0, &mut got).unwrap(), page * 3);

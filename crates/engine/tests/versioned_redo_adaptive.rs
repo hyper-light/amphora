@@ -1217,13 +1217,25 @@ fn w2_3a_redo_preallocate_materialized_in_place_overwrite_and_power_cut_recovery
 
             let files = Files::open(dir.path(), 1).unwrap();
             files.preallocate_materialized(redo0, page_u64 * 2).unwrap();
-            assert!(!files.file_sync_state(redo0).unwrap().metadata_dirty);
+            let st = files.file_sync_state(redo0).unwrap();
+            assert!(!st.metadata_dirty);
+            assert_eq!(st.materialized_len, page_u64 * 2);
             files.write_sync_in_place(redo0, 0, &rec1).unwrap();
             files
                 .write_sync_in_place(redo0, u64::try_from(rec1.len()).unwrap(), &rec2)
                 .unwrap();
-            assert_eq!(files.barrier_counts(redo0).unwrap().full_metadata, 1);
-            assert_eq!(files.barrier_counts(redo0).unwrap().in_place_data_sync, 2);
+            let counts = files.barrier_counts(redo0).unwrap();
+            assert_eq!(counts.total(), 3);
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(counts.full_metadata, 3);
+                assert_eq!(counts.in_place_data_sync, 0);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                assert_eq!(counts.full_metadata, 1);
+                assert_eq!(counts.in_place_data_sync + counts.fallbacks, 2);
+            }
         }
         let reopened_files = Arc::new(Files::open(dir.path(), 1).unwrap());
         let db = Database::open(reopened_files, 128, 1, cmp).unwrap();

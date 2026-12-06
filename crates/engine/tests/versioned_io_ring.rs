@@ -1612,36 +1612,77 @@ fn w2_3a_metadata_dirty_lifecycle_fault_persistence_and_growth_truncate_reset() 
             let files = Files::open(dir.path(), 1).unwrap();
             assert!(files.file_sync_state(redo).unwrap().metadata_dirty);
 
-            // Sparse `preallocate` keeps `metadata_dirty = true` until a full metadata barrier.
+            // Sparse `preallocate` keeps `metadata_dirty = true` and `materialized_len == 0`.
             files.preallocate(redo, page_u64 * 2).unwrap();
-            assert!(files.file_sync_state(redo).unwrap().metadata_dirty);
+            let st_pre = files.file_sync_state(redo).unwrap();
+            assert!(st_pre.metadata_dirty);
+            assert_eq!(st_pre.materialized_len, 0);
             files.write_sync_in_place(redo, 0, &p0).unwrap();
-            assert!(!files.file_sync_state(redo).unwrap().metadata_dirty);
+            let st_after_first = files.file_sync_state(redo).unwrap();
+            assert!(!st_after_first.metadata_dirty);
+            assert_eq!(st_after_first.materialized_len, 0);
             assert_eq!(files.barrier_counts(redo).unwrap().full_metadata, 1);
 
-            // Clean in-bounds overwrite uses `InPlaceDataSync` (still full `F_FULLFSYNC` on macOS).
+            // Sparse region is NOT materialized yet -> `in_place_data_sync` stays 0.
             files
                 .write_sync_in_place(redo, PAGE_SIZE as u64, &p1)
                 .unwrap();
-            assert_eq!(files.barrier_counts(redo).unwrap().in_place_data_sync, 1);
+            assert_eq!(files.barrier_counts(redo).unwrap().in_place_data_sync, 0);
 
-            // Truncate immediately re-sets `metadata_dirty`.
+            // Materialize explicitly, then in-place overwrite inside `materialized_len`.
+            files.preallocate_materialized(redo, page_u64 * 2).unwrap();
+            assert_eq!(
+                files.file_sync_state(redo).unwrap().materialized_len,
+                page_u64 * 2
+            );
+            let before_in_place = files.barrier_counts(redo).unwrap();
+            files
+                .write_sync_in_place(redo, PAGE_SIZE as u64, &p1)
+                .unwrap();
+            let after_in_place = files.barrier_counts(redo).unwrap();
+            assert_eq!(after_in_place.total(), before_in_place.total() + 1);
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(
+                    after_in_place.full_metadata,
+                    before_in_place.full_metadata + 1
+                );
+                assert_eq!(after_in_place.in_place_data_sync, 0);
+            }
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(
+                (after_in_place.in_place_data_sync - before_in_place.in_place_data_sync)
+                    + (after_in_place.fallbacks - before_in_place.fallbacks),
+                1
+            );
+
+            // Truncate immediately re-sets `metadata_dirty` and clamps `materialized_len`.
             files.truncate(redo, page_u64).unwrap();
-            assert!(files.file_sync_state(redo).unwrap().metadata_dirty);
+            let st_trunc = files.file_sync_state(redo).unwrap();
+            assert!(st_trunc.metadata_dirty);
+            assert_eq!(st_trunc.materialized_len, page_u64);
+            let full_before_trunc_sync = files.barrier_counts(redo).unwrap().full_metadata;
             files.sync(redo).unwrap();
             assert!(!files.file_sync_state(redo).unwrap().metadata_dirty);
-            assert_eq!(files.barrier_counts(redo).unwrap().full_metadata, 2);
+            assert_eq!(
+                files.barrier_counts(redo).unwrap().full_metadata,
+                full_before_trunc_sync + 1
+            );
         }
 
-        // Reopen starts fresh with `metadata_dirty = true` and forces `FullMetadata` on first sync.
+        // Reopen starts fresh with `metadata_dirty = true` and `materialized_len = 0`.
         let reopened = Files::open(dir.path(), 1).unwrap();
-        assert!(reopened.file_sync_state(redo).unwrap().metadata_dirty);
+        let st_reopen = reopened.file_sync_state(redo).unwrap();
+        assert!(st_reopen.metadata_dirty);
+        assert_eq!(st_reopen.materialized_len, 0);
         reopened.write_sync_in_place(redo, 0, &p0).unwrap();
         assert_eq!(reopened.barrier_counts(redo).unwrap().full_metadata, 1);
         assert_eq!(reopened.barrier_counts(redo).unwrap().in_place_data_sync, 0);
         assert!(!reopened.file_sync_state(redo).unwrap().metadata_dirty);
+        assert_eq!(reopened.file_sync_state(redo).unwrap().materialized_len, 0);
+        // Still unmaterialized after reopen -> refuses `InPlaceDataSync`.
         reopened.write_sync_in_place(redo, 0, &p1).unwrap();
-        assert_eq!(reopened.barrier_counts(redo).unwrap().in_place_data_sync, 1);
+        assert_eq!(reopened.barrier_counts(redo).unwrap().in_place_data_sync, 0);
         let mut back = [0u8; PAGE_SIZE];
         assert_eq!(reopened.read_at(redo, 0, &mut back).unwrap(), PAGE_SIZE);
         assert_eq!(back, p1);
@@ -1825,9 +1866,15 @@ fn w2_3a_prior_unflushed_write_at_forces_whole_file_barrier_not_range_only_dsync
             );
             files.write_sync_in_place(redo, page_u64, &page_b).unwrap();
             let counts = files.barrier_counts(redo).unwrap();
-            assert_eq!(counts.full_metadata, 1);
-            assert_eq!(counts.whole_file_data, 1);
+            assert_eq!(counts.total(), 2);
             assert_eq!(counts.in_place_data_sync, 0);
+            #[cfg(target_os = "macos")]
+            assert_eq!(counts.full_metadata, 2);
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(counts.full_metadata, 1);
+                assert_eq!(counts.whole_file_data, 1);
+            }
             assert!(
                 !files
                     .file_sync_state(redo)
@@ -1883,6 +1930,7 @@ fn w2_3a_preallocate_materialized_preserves_existing_data_aligns_pages_and_survi
         assert!(!st.metadata_dirty);
         assert!(!st.has_prior_unflushed_writes);
         assert_eq!(st.durable_len, expected_aligned);
+        assert_eq!(st.materialized_len, expected_aligned);
 
         // Verify existing prefix survived untouched and [prefix.len()..expected_aligned) is zeroed.
         let mut whole = vec![0xFFu8; usize::try_from(expected_aligned).unwrap()];
@@ -1907,7 +1955,15 @@ fn w2_3a_preallocate_materialized_preserves_existing_data_aligns_pages_and_survi
         files
             .write_sync_in_place(redo, page_u64 * 2, &slot2)
             .unwrap();
-        assert_eq!(files.barrier_counts(redo).unwrap().in_place_data_sync, 3);
+        let after_slots = files.barrier_counts(redo).unwrap();
+        assert_eq!(after_slots.total(), 4);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(after_slots.full_metadata, 4);
+            assert_eq!(after_slots.in_place_data_sync, 0);
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(after_slots.in_place_data_sync + after_slots.fallbacks, 3);
 
         // Steady-state `write_sync_in_place` allocates 0 heap bytes.
         let allocs = count_allocations(|| {
@@ -2011,4 +2067,257 @@ fn w2_3a_windows_flush_mode_and_linux_dsync_fallback_policy() {
         "stale barrier completion must not clear metadata_dirty after concurrent truncate"
     );
     assert_eq!(state.durable_len(), 0);
+}
+
+/// W2-3A-R2: `Disk::write_sync` MUST ALWAYS use whole-file barriers (never `InPlaceDataSync`),
+/// even after `preallocate` or `preallocate_materialized`, so existing redo callers never enter
+/// range-only `RWF_DSYNC` or Windows `FILE_FLUSH_MIN_METADATA` beyond NTFS VDL (`AC-NS.2.4`,
+/// `T-T1.3.1`).
+#[test]
+fn w2_3a_r2_sparse_preallocate_and_write_sync_never_use_in_place_data_sync() {
+    let page = memory::os_page_size().unwrap_or(PAGE_SIZE).max(PAGE_SIZE);
+    let page_u64 = u64::try_from(page).unwrap();
+    let p0 = encode_oracle_page(1, 1, 0xA001);
+    let p1 = encode_oracle_page(2, 2, 0xA002);
+
+    // Part A: `Simulated` — even after `preallocate_materialized`, `write_sync` must use
+    // `WholeFileData`, NEVER `InPlaceDataSync`.
+    let sim = Simulated::new(101, 1).unwrap();
+    let redo = DiskFile::Redo { lane: 0, turn: 0 };
+    sim.preallocate_materialized(redo, page_u64 * 4).unwrap();
+    let before = sim.barrier_counts();
+    sim.write_sync(redo, 0, &p0).unwrap();
+    sim.write_sync(redo, page_u64, &p1).unwrap();
+    let after = sim.barrier_counts();
+    assert_eq!(
+        after.in_place_data_sync, before.in_place_data_sync,
+        "write_sync must NEVER execute InPlaceDataSync"
+    );
+    assert_eq!(
+        after.whole_file_data,
+        before.whole_file_data + 2,
+        "write_sync on clean file must execute WholeFileData"
+    );
+
+    // Part B: Direct `FileSyncState` sparse `preallocate` + `write_sync` sequence matching
+    // `redo.rs`: flush #0 executes `FullMetadata`, flush #1 MUST NOT execute `InPlaceDataSync`.
+    let state = FileSyncState::new_opened(0);
+    state.record_preallocate(page_u64 * 4);
+    let (k0, t0, e0) = state.plan_write_sync(0, PAGE_SIZE).unwrap();
+    assert_eq!(k0, BarrierKind::FullMetadata);
+    state.finish_written_range(e0);
+    state.on_barrier_succeeded(k0, t0);
+    assert_eq!(state.materialized_len(), 0);
+    let (k1, _t1, _e1) = state.plan_write_sync(PAGE_SIZE as u64, PAGE_SIZE).unwrap();
+    assert_ne!(
+        k1,
+        BarrierKind::InPlaceDataSync,
+        "sparse preallocate + write_sync must NEVER select InPlaceDataSync"
+    );
+
+    // Part C: Windows NTFS Valid Data Length (VDL) guard (`enforce_vdl_materialization = true`):
+    // before `preallocate_materialized`, BOTH `write_sync`, `write_sync_in_place`, and `sync`
+    // MUST force `FullMetadata` (`WIN_FILE_FLUSH_DEFAULT`), never `FILE_FLUSH_MIN_METADATA`.
+    let (wk_sync, _, _) = state
+        .plan_write_sync_for_platform(PAGE_SIZE as u64, PAGE_SIZE, false, true)
+        .unwrap();
+    assert_eq!(wk_sync, BarrierKind::FullMetadata);
+    assert_eq!(
+        select_windows_flush_mode(wk_sync, true),
+        WIN_FILE_FLUSH_DEFAULT
+    );
+    let (wk_ip, _, _) = state
+        .plan_write_sync_for_platform(PAGE_SIZE as u64, PAGE_SIZE, true, true)
+        .unwrap();
+    assert_eq!(wk_ip, BarrierKind::FullMetadata);
+    let (wk_standalone, _) = state.plan_sync_for_platform(true);
+    assert_eq!(wk_standalone, BarrierKind::FullMetadata);
+
+    // Once materialized through `page_u64 * 4` and synced `FullMetadata`, Windows admits
+    // `InPlaceDataSync` -> `WIN_FILE_FLUSH_MIN_METADATA` within `materialized_len` ONLY.
+    state.record_materialized_range(page_u64 * 4);
+    let mat_tok = state.plan_full_metadata_barrier(page_u64 * 4);
+    state.on_barrier_succeeded(BarrierKind::FullMetadata, mat_tok);
+    assert_eq!(state.materialized_len(), page_u64 * 4);
+    let (wk_ip_after, _, _) = state
+        .plan_write_sync_for_platform(PAGE_SIZE as u64, PAGE_SIZE, true, true)
+        .unwrap();
+    assert_eq!(wk_ip_after, BarrierKind::InPlaceDataSync);
+    assert_eq!(
+        select_windows_flush_mode(wk_ip_after, true),
+        WIN_FILE_FLUSH_MIN_METADATA
+    );
+    // And standard `write_sync` STILL never picks `InPlaceDataSync` even after materialization.
+    let (wk_ws_after, _, _) = state
+        .plan_write_sync_for_platform(PAGE_SIZE as u64, PAGE_SIZE, false, true)
+        .unwrap();
+    assert_eq!(wk_ws_after, BarrierKind::WholeFileData);
+}
+
+/// W2-3A-R2: Sparse `preallocate` leaves OS holes; calling `preallocate_materialized` on a file
+/// with sparse holes (including a reopened sparse file) MUST physically allocate every block
+/// (`st_blocks * 512 >= aligned_target` on Unix) while preserving existing prefix bytes
+/// (`AC-NS.2.4`, `T-T1.3.1`).
+#[test]
+fn w2_3a_r2_preallocate_materialized_physically_fills_sparse_holes_and_reopened_files() {
+    let page = memory::os_page_size().unwrap_or(PAGE_SIZE).max(PAGE_SIZE);
+    let page_u64 = u64::try_from(page).unwrap();
+    let target = page_u64 * 16;
+    let redo = DiskFile::Redo { lane: 0, turn: 0 };
+    let prefix = b"must-survive-sparse-hole-materialization-intact!";
+
+    // Case 1: In-process sparse `preallocate` -> `preallocate_materialized`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files::open(dir.path(), 1).unwrap();
+        files.write_at(redo, 0, prefix).unwrap();
+        files.preallocate(redo, target).unwrap();
+        files.preallocate_materialized(redo, target).unwrap();
+
+        let path = dir.path().join("redo-0-0");
+        let meta = std::fs::metadata(&path).unwrap();
+        assert!(meta.len() >= target);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let allocated_bytes = meta.blocks().saturating_mul(512);
+            assert!(
+                allocated_bytes >= target,
+                "sparse preallocate + preallocate_materialized must physically allocate >= {target} B, got {allocated_bytes} B (st_blocks={})",
+                meta.blocks()
+            );
+        }
+        let mut head = vec![0u8; prefix.len()];
+        assert_eq!(files.read_at(redo, 0, &mut head).unwrap(), prefix.len());
+        assert_eq!(head.as_slice(), prefix);
+    }
+
+    // Case 2: Reopened sparse file (created with sparse `set_len` in an earlier process).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let files = Files::open(dir.path(), 1).unwrap();
+            files.write_at(redo, 0, prefix).unwrap();
+            files.preallocate(redo, target).unwrap();
+            files.sync(redo).unwrap();
+        }
+        let path = dir.path().join("redo-0-0");
+        let reopened = Files::open(dir.path(), 1).unwrap();
+        assert_eq!(
+            reopened.file_sync_state(redo).unwrap().materialized_len,
+            0,
+            "reopened sparse file must start with materialized_len == 0"
+        );
+        reopened.preallocate_materialized(redo, target).unwrap();
+        assert_eq!(
+            reopened.file_sync_state(redo).unwrap().materialized_len,
+            target
+        );
+
+        let meta = std::fs::metadata(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let allocated_bytes = meta.blocks().saturating_mul(512);
+            assert!(
+                allocated_bytes >= target,
+                "reopened sparse file + preallocate_materialized must physically allocate >= {target} B, got {allocated_bytes} B (st_blocks={})",
+                meta.blocks()
+            );
+        }
+        let mut head = vec![0u8; prefix.len()];
+        assert_eq!(reopened.read_at(redo, 0, &mut head).unwrap(), prefix.len());
+        assert_eq!(head.as_slice(), prefix);
+    }
+}
+
+/// W2-3A-R2: A reopened sparse file MUST NOT admit `InPlaceDataSync` even after its first
+/// `FullMetadata` barrier completes, until `preallocate_materialized` has materialized it
+/// (`AC-NS.2.4`, `T-T1.3.1`).
+#[test]
+fn w2_3a_r2_reopened_sparse_file_refuses_in_place_sync_until_materialized() {
+    let page = memory::os_page_size().unwrap_or(PAGE_SIZE).max(PAGE_SIZE);
+    let page_u64 = u64::try_from(page).unwrap();
+    let p0 = encode_oracle_page(1, 1, 0xB001);
+    let p1 = encode_oracle_page(2, 2, 0xB002);
+
+    // On `Simulated`, after `power_cut` resets file open state (`new_opened`), `materialized_len`
+    // starts at 0 so `write_sync_in_place` must NOT select `InPlaceDataSync` after the first
+    // `FullMetadata` sync until `preallocate_materialized` runs.
+    let sim = Simulated::new(202, 1).unwrap();
+    let redo = DiskFile::Redo { lane: 0, turn: 0 };
+    sim.preallocate_materialized(redo, page_u64 * 4).unwrap();
+    sim.power_cut().unwrap();
+
+    let c0 = sim.barrier_counts();
+    sim.write_sync_in_place(redo, 0, &p0).unwrap();
+    let c1 = sim.barrier_counts();
+    assert_eq!(c1.full_metadata, c0.full_metadata + 1);
+    assert_eq!(c1.in_place_data_sync, c0.in_place_data_sync);
+
+    // Second write after reopen WITHOUT `preallocate_materialized`: MUST NOT use InPlaceDataSync!
+    sim.write_sync_in_place(redo, page_u64, &p1).unwrap();
+    let c2 = sim.barrier_counts();
+    assert_eq!(
+        c2.in_place_data_sync, c1.in_place_data_sync,
+        "reopened file must NOT admit InPlaceDataSync until preallocate_materialized runs"
+    );
+
+    // Now run `preallocate_materialized`: subsequent `write_sync_in_place` admits `InPlaceDataSync`.
+    sim.preallocate_materialized(redo, page_u64 * 4).unwrap();
+    let c3 = sim.barrier_counts();
+    sim.write_sync_in_place(redo, page_u64 * 2, &p1).unwrap();
+    let c4 = sim.barrier_counts();
+    assert_eq!(c4.in_place_data_sync, c3.in_place_data_sync + 1);
+}
+
+/// W2-3A-R2: `barrier_counts` records the barrier ACTUALLY EXECUTED by the OS backend (not the
+/// planned barrier): on macOS every real `Files` barrier runs `F_FULLFSYNC` (`FullMetadata`), so
+/// `in_place_data_sync` on macOS `Files` must remain `0` while `full_metadata` counts every sync
+/// (`AC-NS.2.4`, `T-T1.3.1`).
+#[test]
+fn w2_3a_r2_barrier_counts_record_executed_barriers_not_planned() {
+    let page = memory::os_page_size().unwrap_or(PAGE_SIZE).max(PAGE_SIZE);
+    let page_u64 = u64::try_from(page).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::open(dir.path(), 1).unwrap();
+    let redo = DiskFile::Redo { lane: 0, turn: 0 };
+    let p0 = encode_oracle_page(1, 1, 0xC001);
+
+    files.preallocate_materialized(redo, page_u64 * 2).unwrap();
+    files.write_sync_in_place(redo, 0, &p0).unwrap();
+    let counts = files.barrier_counts(redo).unwrap();
+    assert_eq!(counts.total(), 2);
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            counts.full_metadata, 2,
+            "macOS executes F_FULLFSYNC for every barrier; barrier_counts must record executed FullMetadata"
+        );
+        assert_eq!(
+            counts.in_place_data_sync, 0,
+            "macOS never executes range-only InPlaceDataSync; must not report planned kind as executed"
+        );
+    }
+
+    // Multi-chunk `write_sync_in_place` promotes to `WholeFileData` and increments `fallbacks`.
+    let sim = Simulated::new(303, 1).unwrap();
+    let big_len = (16 * 1024 * 1024usize).max(page * 256);
+    let target_u64 = u64::try_from(big_len).unwrap();
+    sim.preallocate_materialized(redo, target_u64).unwrap();
+    let before = sim.barrier_counts();
+    let big_payload = vec![0x5Au8; big_len];
+    sim.write_sync_in_place(redo, 0, &big_payload).unwrap();
+    let after = sim.barrier_counts();
+    assert_eq!(after.total(), before.total() + 1);
+    assert_eq!(
+        after.in_place_data_sync, before.in_place_data_sync,
+        "multi-chunk write_sync_in_place must promote out of range-only InPlaceDataSync"
+    );
+    assert_eq!(after.whole_file_data, before.whole_file_data + 1);
+    assert_eq!(
+        after.fallbacks,
+        before.fallbacks + 1,
+        "multi-chunk promotion must increment explicit fallback counter"
+    );
 }

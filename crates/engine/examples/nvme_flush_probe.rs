@@ -1049,8 +1049,12 @@ fn disk_in_place_slots(dir: &Path, block: usize) -> Res<(Body, String)> {
         .checked_mul(u64::try_from(UNITS)?)
         .ok_or("size overflow")?;
     files.preallocate_materialized(redo, len)?;
-    if files.file_sync_state(redo)?.metadata_dirty {
-        return Err("metadata_dirty must clear after preallocate_materialized".into());
+    let st = files.file_sync_state(redo)?;
+    if st.metadata_dirty || st.materialized_len < len {
+        return Err(
+            "metadata_dirty must clear and materialized_len cover len after preallocate_materialized"
+                .into(),
+        );
     }
     let caps = files.capabilities();
     let described = match caps.fallback_reason {
@@ -1697,6 +1701,48 @@ fn main() -> Res<()> {
                 mode.id, mode.verified
             ));
         }
+        let barrier_counts = match body {
+            Body::Slots(s) => match &s.unit {
+                Unit::DiskInPlace(files) => {
+                    let counts = files.barrier_counts(DiskFile::Redo { lane: 0, turn: 0 })?;
+                    let expected_writes = u64::try_from(WARMUP)?
+                        .checked_add(u64::try_from(ROUNDS.saturating_mul(UNITS))?)
+                        .ok_or("barrier count overflow")?;
+                    let expected_total = expected_writes
+                        .checked_add(1)
+                        .ok_or("barrier count overflow")?;
+                    if counts.total() != expected_total {
+                        problems.push(format!(
+                            "{} executed {} barriers, expected {expected_total} ({counts:?})",
+                            mode.id,
+                            counts.total()
+                        ));
+                    }
+                    #[cfg(target_os = "macos")]
+                    if counts.full_metadata != expected_total || counts.in_place_data_sync != 0 {
+                        problems.push(format!(
+                            "{} on macOS expected {expected_total} F_FULLFSYNC FullMetadata barriers, got {counts:?}",
+                            mode.id
+                        ));
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    if counts.in_place_data_sync != expected_writes || counts.fallbacks != 0 {
+                        problems.push(format!(
+                            "{} fell back from InPlaceDataSync ({counts:?}; expected {expected_writes} in-place barriers with 0 fallbacks)",
+                            mode.id
+                        ));
+                    }
+                    Some(serde_json::json!({
+                        "full_metadata": counts.full_metadata,
+                        "whole_file_data": counts.whole_file_data,
+                        "in_place_data_sync": counts.in_place_data_sync,
+                        "fallbacks": counts.fallbacks,
+                    }))
+                }
+                _ => None,
+            },
+            Body::Append(_) | Body::Lanes(_) => None,
+        };
         writeln!(
             stdout,
             "| {} | {} | {n} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.3} | {} | {} | {:.0} | {:.2} | {}/{} {} | {} |",
@@ -1734,6 +1780,7 @@ fn main() -> Res<()> {
             "min_ns": sorted.first().copied().unwrap_or(0), "max_ns": sorted.last().copied().unwrap_or(0),
             "round_p50_ns": mode.round_p50, "barriers_per_s": barriers_per_s, "mb_per_s": mb_per_s,
             "crc_verified": mode.verified, "crc_expected": expected, "crc_ok": crc_ok,
+            "barrier_counts": barrier_counts,
             "cut_ns": cuts, "wave_mean_ns": wave_mean, "wave_ns": waves,
             "latencies_ns": mode.lat,
         }));
