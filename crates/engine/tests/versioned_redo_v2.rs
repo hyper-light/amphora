@@ -112,11 +112,14 @@ fn oracle_encode_op(out: &mut Vec<u8>, op: &Op) {
             out.extend_from_slice(&u32::try_from(encoded.len()).unwrap().to_le_bytes());
             out.extend_from_slice(&encoded);
         }
-        Op::EpochSeal { from_ts } => {
+        Op::EpochSeal { from_ts, members } => {
             out.extend_from_slice(&redo::EPOCH_SEAL_TREE.to_le_bytes());
             out.push(7);
-            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&32u32.to_le_bytes());
             out.extend_from_slice(&from_ts.to_le_bytes());
+            out.extend_from_slice(&members.counted_after.to_le_bytes());
+            out.extend_from_slice(&members.count.to_le_bytes());
+            out.extend_from_slice(&members.digest.to_le_bytes());
         }
     }
 }
@@ -2351,8 +2354,10 @@ fn t1_3_1_epoch_seal_merge_replays_sealed_and_discards_unsealed_tail() {
         )
         .unwrap()
     };
-    let seal_bytes =
-        |from_ts: u64, seal_ts: u64| redo::encode(seal_ts, &[Op::EpochSeal { from_ts }]).unwrap();
+    let seal_bytes = |from_ts: u64, seal_ts: u64| {
+        let members = redo::EpochMembers::default();
+        redo::encode(seal_ts, &[Op::EpochSeal { from_ts, members }]).unwrap()
+    };
 
     // Lane 0: legacy ts=1, epoch 1 (ts=3, 35) + EpochSeal(1->36), legacy ts=37,
     //         torn epoch 2 (ts=39, 71) with NO EpochSeal.
@@ -2416,7 +2421,10 @@ fn t1_3_1_epoch_seal_merge_replays_sealed_and_discards_unsealed_tail() {
         decoded,
         vec![Record {
             ts: 36,
-            ops: vec![Op::EpochSeal { from_ts: 1 }],
+            ops: vec![Op::EpochSeal {
+                from_ts: 1,
+                members: redo::EpochMembers::default(),
+            }],
         }]
     );
 
@@ -2477,8 +2485,12 @@ fn t_t1_3_1_epoch_member_six_cut_points_and_multilane_recovery() {
     };
     let serial = |ts: u64| redo::encode(ts, &put(ts)).unwrap();
     let member = |ts: u64| redo::encode_epoch_member(ts, &put(ts)).unwrap();
-    let seal =
-        |from_ts: u64, seal_ts: u64| redo::encode(seal_ts, &[Op::EpochSeal { from_ts }]).unwrap();
+    // Every timestamp between a seal's `from_ts` and its own is one of its members here.
+    let seal = |from_ts: u64, seal_ts: u64| {
+        let in_range: Vec<Vec<u8>> = (from_ts + 1..seal_ts).map(member).collect();
+        let members = redo::epoch_members(0, in_range.iter().map(Vec::as_slice)).unwrap();
+        redo::encode(seal_ts, &[Op::EpochSeal { from_ts, members }]).unwrap()
+    };
 
     // Sealed journal records must reject FLAG_EPOCH_MEMBER fail-closed.
     let sample_member = member(1);
@@ -2845,8 +2857,10 @@ fn a_redo_write_still_under_way_is_not_reported_durable() {
     );
 }
 
+/// A seal over serial commits alone: it vouches for no epoch member.
 fn seal_record(from_ts: u64, seal_ts: u64) -> Vec<u8> {
-    redo::encode(seal_ts, &[Op::EpochSeal { from_ts }]).unwrap()
+    let members = redo::EpochMembers::default();
+    redo::encode(seal_ts, &[Op::EpochSeal { from_ts, members }]).unwrap()
 }
 
 fn put_record(ts: u64) -> Vec<u8> {
