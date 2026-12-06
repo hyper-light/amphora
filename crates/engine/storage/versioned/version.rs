@@ -129,6 +129,25 @@ fn contract_emptied<T>(v: &mut Vec<T>, ewma_len: u64) {
     }
 }
 
+/// The rows a transaction's [`Txn::locked`] held at most since its last finish, as an EWMA
+/// sample: the high water its put-back or savepoint rollbacks recorded, or its length now.
+#[inline]
+fn locked_sample(used: usize, len: usize) -> u64 {
+    u64::try_from(used.max(len)).unwrap_or(u64::MAX)
+}
+
+/// What a refusal to grow a transaction's [`Txn::locked`] names.
+const LOCKED_ROWS: &str = "a transaction's locked rows";
+
+/// Frees the emptied `v`, then refunds `cap_charged`, the charge for exactly its capacity.
+fn free_emptied_charged<T>(v: &mut Vec<T>, cap_charged: &mut u64, payer: &mut CreditPayer<'_>) {
+    drop(std::mem::take(v));
+    let freed = std::mem::take(cap_charged);
+    if freed > 0 {
+        payer.release(freed);
+    }
+}
+
 /// Ids at or above this name a transaction; below it, a commit timestamp.
 const TX: u64 = 1 << 63;
 
@@ -2203,8 +2222,10 @@ pub struct TxnScratch {
     key_pool_keys_charged: u64,
     trees: Vec<u64>,
     locked: Vec<LockedRow>,
+    /// The charge for the capacity `locked` keeps: the next transaction's `locked_cap_charged`.
+    locked_cap_charged: u64,
     reads: Reads,
-    /// The charge for the capacity `trees`, `locked` and `reads` keep: the next transaction's
+    /// The charge for the capacity `trees` and `reads` keep: the next transaction's
     /// `read_bytes` starts at it.
     retained_charged: u64,
     ewma_redo_bytes: u64,
@@ -2238,6 +2259,7 @@ struct TxnScratchParts {
     key_pool_keys_charged: u64,
     trees: Vec<u64>,
     locked: Vec<LockedRow>,
+    locked_cap_charged: u64,
     reads: Reads,
     retained_charged: u64,
     ewma_redo_bytes: u64,
@@ -2271,6 +2293,7 @@ impl TxnScratch {
             key_pool_keys_charged: 0,
             trees: Vec::new(),
             locked: Vec::new(),
+            locked_cap_charged: 0,
             reads: Reads::default(),
             retained_charged: 0,
             ewma_redo_bytes: 0,
@@ -2300,6 +2323,7 @@ impl TxnScratch {
         let key_pool_keys_charged = std::mem::take(&mut self.key_pool_keys_charged);
         let trees = std::mem::take(&mut self.trees);
         let locked = std::mem::take(&mut self.locked);
+        let locked_cap_charged = std::mem::take(&mut self.locked_cap_charged);
         let reads = std::mem::take(&mut self.reads);
         let retained_charged = std::mem::take(&mut self.retained_charged);
         let rowid_table = self.rowid_table.take();
@@ -2320,6 +2344,7 @@ impl TxnScratch {
             key_pool_keys_charged,
             trees,
             locked,
+            locked_cap_charged,
             reads,
             retained_charged,
             ewma_redo_bytes: self.ewma_redo_bytes,
@@ -2367,6 +2392,7 @@ impl Drop for TxnScratch {
         let key_pool_keys_charged = std::mem::take(&mut self.key_pool_keys_charged);
         let trees = std::mem::take(&mut self.trees);
         let locked = std::mem::take(&mut self.locked);
+        let locked_cap_charged = std::mem::take(&mut self.locked_cap_charged);
         let reads = std::mem::take(&mut self.reads);
         let retained_charged = std::mem::take(&mut self.retained_charged);
         let arena = self.arena.take();
@@ -2381,6 +2407,7 @@ impl Drop for TxnScratch {
             .saturating_add(changed_cap_charged)
             .saturating_add(key_pool_cap_charged)
             .saturating_add(key_pool_keys_charged)
+            .saturating_add(locked_cap_charged)
             .saturating_add(retained_charged);
         if total > 0 {
             if let Some(mut lease) = self.lease.take() {
@@ -2485,8 +2512,8 @@ pub struct Txn {
     /// Head-entry bytes charged through this transaction's [`CreditLease`] during `VTree::take`,
     /// folded into `lease.record_txn_footprint` so adaptive refill quanta cover version-head churn.
     head_bytes_charged: u64,
-    /// The charge for its reads and for the capacity `locked` grew to, plus, when it began from a
-    /// [`TxnScratch`], the capacity that scratch's `reads`, `trees` and `locked` kept.
+    /// The charge for its reads, plus, when it began from a [`TxnScratch`], the capacity that
+    /// scratch's `reads` and `trees` kept.
     read_bytes: u64,
     rules: Rules,
     /// Whether its reads stand as PostgreSQL's SIREAD locks: kept past its commit for the SSI
@@ -2499,8 +2526,15 @@ pub struct Txn {
     /// The rows [`VTree::lock`] took for it, in lock order, each by its entry in `changed` (so a
     /// rollback to a [`Savepoint`] drops the ones taken after it with them): one its statement
     /// then left as it was is put back as it was, unchanged, at its commit. Its capacity is
-    /// charged in `read_bytes`.
+    /// charged in `locked_cap_charged`, never in `read_bytes`: a commit kept for its reads
+    /// (`Committed::charge_bytes`) holds nothing of it.
     locked: Vec<LockedRow>,
+    /// Exact backing-array byte capacity charged for `locked` (`capacity_bytes(&locked)`).
+    locked_cap_charged: u64,
+    /// The most rows `locked` held at once since its last finish: its commit's put-back clears
+    /// `locked` and a rollback to a savepoint cuts it, so its length alone undercounts the
+    /// transaction's locks for `ewma_locked_len`.
+    locked_used: usize,
     /// Upper bound inside `changed` (`..fww_subsumed_end`) of keys inserted by
     /// `put_sorted_fresh_batch` / `put_sorted_fresh_rowid_batch` without recording a separate
     /// point read; `rollback_to` restores point reads for `sp.changed..fww_subsumed_end` before
@@ -4089,15 +4123,16 @@ impl Txn {
         }
     }
 
-    /// Room for one more row in `locked`, its capacity charged in `read_bytes`, made before
-    /// [`VTree::lock`] takes the row so that recording the lock is never refused after the take.
+    /// Room for one more row in `locked`, its capacity charged in `locked_cap_charged`, made
+    /// before [`VTree::lock`] takes the row so that recording the lock is never refused after the
+    /// take.
     fn reserve_lock(&mut self, budget: &Arc<HierarchicalBudget>) -> Result<()> {
         let needed = self
             .locked
             .len()
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
-        let mut cap_charged = capacity_bytes(&self.locked);
+        let mut locked_total = self.locked_cap_charged;
         let mut payer = CreditPayer {
             lease: &mut self.credit_lease,
             budget,
@@ -4105,10 +4140,10 @@ impl Txn {
         grow_vec_budgeted(
             &mut self.locked,
             needed,
-            &mut cap_charged,
-            &mut self.read_bytes,
+            &mut self.locked_cap_charged,
+            &mut locked_total,
             &mut payer,
-            "a transaction's locked rows",
+            LOCKED_ROWS,
         )?;
         Ok(())
     }
@@ -4401,6 +4436,7 @@ impl Txn {
                 let mut ewma_changed = self.ewma_changed_len;
                 let mut ewma_key = self.ewma_key_bytes;
                 let mut ewma_trees = self.ewma_trees_len;
+                let mut ewma_locked = self.ewma_locked_len;
                 let mut ewma_reads = self.ewma_reads_len;
                 update_scratch_ewma(&mut ewma_redo, used_redo);
                 update_scratch_ewma(&mut ewma_changed, 1);
@@ -4408,6 +4444,7 @@ impl Txn {
                     update_scratch_ewma(&mut ewma_key, max_key_len);
                 }
                 update_scratch_ewma(&mut ewma_trees, 0);
+                update_scratch_ewma(&mut ewma_locked, locked_sample(self.locked_used, 0));
                 update_scratch_ewma(&mut ewma_reads, 0);
                 let redo_high = ewma_redo.saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
                 let changed_high = ewma_changed.saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
@@ -4445,6 +4482,8 @@ impl Txn {
                     self.ewma_changed_len = ewma_changed;
                     self.ewma_key_bytes = ewma_key;
                     self.ewma_trees_len = ewma_trees;
+                    self.ewma_locked_len = ewma_locked;
+                    self.locked_used = 0;
                     self.ewma_reads_len = ewma_reads;
                     if let Some(lease) = self.credit_lease.as_mut() {
                         if commit_footprint > 0 {
@@ -4462,7 +4501,8 @@ impl Txn {
                 m.max(u64::try_from(k.len()).unwrap_or(u64::MAX))
             });
             let used_trees = u64::try_from(self.trees.len()).unwrap_or(u64::MAX);
-            let used_locked = u64::try_from(self.locked.len()).unwrap_or(u64::MAX);
+            let used_locked = locked_sample(self.locked_used, self.locked.len());
+            self.locked_used = 0;
             let head_bytes_charged = std::mem::take(&mut self.head_bytes_charged);
             let commit_footprint = self
                 .charged
@@ -4552,9 +4592,6 @@ impl Txn {
                     update_scratch_ewma(&mut self.ewma_key_bytes, max_key_len);
                 }
                 update_scratch_ewma(&mut self.ewma_trees_len, used_trees);
-                if used_locked > 0 {
-                    update_scratch_ewma(&mut self.ewma_locked_len, used_locked);
-                }
 
                 // CLRS §17.4 adaptive contraction of pooled commit buffers past 4x EWMA -> 2x EWMA.
                 let mut payer = CreditPayer {
@@ -4663,20 +4700,31 @@ impl Txn {
                 let freed_pool = std::mem::take(&mut self.key_pool_cap_charged)
                     .saturating_add(std::mem::take(&mut self.key_pool_keys_charged));
                 payer.release(freed_pool);
+                free_emptied_charged(&mut self.locked, &mut self.locked_cap_charged, &mut payer);
             }
 
-            // The emptied `reads`, `trees` and `locked` keep their capacity only charged: the
-            // reads' charge covers it first, any shortfall is reserved, and a refusal frees them.
+            // The emptied `locked` is charged on its own and freed past its high water. The
+            // emptied `reads` and `trees` keep their capacity only charged: the reads' charge
+            // covers it first, any shortfall is reserved, and a refusal frees them.
+            update_scratch_ewma(&mut self.ewma_locked_len, used_locked);
+            let locked_high = self
+                .ewma_locked_len
+                .saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
+            if u64::try_from(self.locked.capacity()).unwrap_or(u64::MAX) > locked_high {
+                let mut payer = CreditPayer {
+                    lease: &mut self.credit_lease,
+                    budget: cb,
+                };
+                free_emptied_charged(&mut self.locked, &mut self.locked_cap_charged, &mut payer);
+            }
             update_scratch_ewma(&mut self.ewma_reads_len, used_reads);
             contract_emptied(&mut self.reads.points, self.ewma_reads_len);
             contract_emptied(&mut self.reads.spans, self.ewma_reads_len);
             contract_emptied(&mut self.trees, self.ewma_trees_len);
-            contract_emptied(&mut self.locked, self.ewma_locked_len);
             let retained = self
                 .reads
                 .capacity_bytes()
-                .saturating_add(capacity_bytes(&self.trees))
-                .saturating_add(capacity_bytes(&self.locked));
+                .saturating_add(capacity_bytes(&self.trees));
             let retained_charged = {
                 let mut payer = CreditPayer {
                     lease: &mut self.credit_lease,
@@ -4694,7 +4742,6 @@ impl Txn {
                 } else {
                     self.reads = Reads::default();
                     self.trees = Vec::new();
-                    self.locked = Vec::new();
                     payer.release(read_bytes);
                     0
                 }
@@ -4742,10 +4789,12 @@ impl Txn {
             let key_pool_keys_charged = std::mem::take(&mut self.key_pool_keys_charged);
             let trees = std::mem::take(&mut self.trees);
             let locked = std::mem::take(&mut self.locked);
+            let locked_cap_charged = std::mem::take(&mut self.locked_cap_charged);
             let reads = std::mem::take(&mut self.reads);
             let rowid_table = self.rowid_table.take();
             let commit_waiter = self.commit_waiter.take();
-            // Ownership of `redo.charged + changed_cap_charged` moved into `TxnScratch`.
+            // Ownership of `redo.charged + changed_cap_charged` and `locked_cap_charged` moved
+            // into `TxnScratch`.
             self.charged = 0;
 
             *out = Some(TxnScratch {
@@ -4764,6 +4813,7 @@ impl Txn {
                 key_pool_keys_charged,
                 trees,
                 locked,
+                locked_cap_charged,
                 reads,
                 retained_charged,
                 ewma_redo_bytes: self.ewma_redo_bytes,
@@ -4792,6 +4842,7 @@ impl Txn {
         self.redo.charged = 0;
         let reads = std::mem::take(&mut self.reads);
         let locked = std::mem::take(&mut self.locked);
+        self.locked_used = 0;
         let trees = std::mem::take(&mut self.trees);
         let arena = self.arena.take();
         self.rowid_table = None;
@@ -4806,7 +4857,9 @@ impl Txn {
 
         let charged = std::mem::take(&mut self.charged);
         let read_bytes = std::mem::take(&mut self.read_bytes);
-        let extra_charged = key_pool_charged.saturating_add(inline_writes_charged);
+        let extra_charged = key_pool_charged
+            .saturating_add(inline_writes_charged)
+            .saturating_add(std::mem::take(&mut self.locked_cap_charged));
         let total_footprint = charged
             .saturating_add(read_bytes)
             .saturating_add(extra_charged);
@@ -5673,6 +5726,7 @@ impl Clock {
             key_pool_keys_charged,
             trees,
             locked,
+            locked_cap_charged,
             reads,
             read_bytes,
             ewma_redo_bytes,
@@ -5718,6 +5772,7 @@ impl Clock {
                     parts.key_pool_keys_charged,
                     parts.trees,
                     parts.locked,
+                    parts.locked_cap_charged,
                     parts.reads,
                     parts.retained_charged,
                     parts.ewma_redo_bytes,
@@ -5747,6 +5802,7 @@ impl Clock {
                     0,
                     Vec::new(),
                     Vec::new(),
+                    0,
                     Reads::default(),
                     0,
                     0,
@@ -5814,6 +5870,8 @@ impl Clock {
             siread: false,
             reading: None,
             locked,
+            locked_cap_charged,
+            locked_used: 0,
             fww_subsumed_end: 0,
             rowid_trees: SmallVec::new(),
             rowid_table,
@@ -9492,7 +9550,6 @@ impl VTree {
                 );
                 drop(heads);
                 txn.redo.push_put_unchecked_cap(self.id, key, value)?;
-                txn.note_written(self.id, key);
                 txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
                 let flags = Flags {
                     versioned: true,
@@ -9506,6 +9563,8 @@ impl VTree {
             Ok((out, hint)) => {
                 if updated_own_inline {
                     txn.refresh_inline_hint(self.id, key, hint);
+                } else {
+                    txn.note_written(self.id, key);
                 }
                 Ok(out)
             }
@@ -12202,9 +12261,10 @@ impl Versioned {
             }
 
             if reads.is_empty() && !reads.lost {
-                // Return the empty `Reads` buffers and any retained scratch-capacity charge
-                // (`trees` / `locked` / `reads`) back to `txn` so `finish_buffers` reconciles them
-                // with zero credit churn and `parallel_eligible` sees zero un-subsumed read bytes.
+                // Nothing read is kept: the emptied `Reads` buffers and what is left of
+                // `read_bytes` (the capacity a scratch's `reads` and `trees` kept, unless the
+                // subsumption above released it) go back to `txn` for `finish_buffers`, and
+                // `parallel_eligible` sees no read bytes. `locked` is charged apart, never here.
                 txn.reads = reads;
                 txn.read_bytes = read_bytes;
                 (Reads::default(), 0)
@@ -13088,6 +13148,7 @@ impl Versioned {
     /// The rows `txn` locked and left as they were ([`VTree::lock`]) are no change of its: put back,
     /// so that no snapshot older than its commit takes one for changed (19's row locks are none).
     fn put_back_unwritten(&self, txn: &mut Txn, d: &mut Descender) -> Result<()> {
+        txn.locked_used = txn.locked_used.max(txn.locked.len());
         if txn.locked.iter().all(|l| l.written) {
             txn.locked.clear();
             return Ok(());
@@ -14346,6 +14407,7 @@ impl Versioned {
         txn.changed.truncate(sp.changed);
         // The locks taken after `sp` index the changes just dropped; a write of a lock kept that
         // came after `sp` is undone, so the commit looks each kept one up in the redo again.
+        txn.locked_used = txn.locked_used.max(txn.locked.len());
         txn.locked.truncate(sp.locked);
         for lock in &mut txn.locked {
             lock.written = false;
@@ -14373,6 +14435,15 @@ impl Versioned {
             &mut txn.charged,
             &mut payer,
             "a transaction's changes",
+        )?;
+        let mut locked_total = txn.locked_cap_charged;
+        shrink_vec_budgeted(
+            &mut txn.locked,
+            sp.locked,
+            &mut txn.locked_cap_charged,
+            &mut locked_total,
+            &mut payer,
+            LOCKED_ROWS,
         )?;
         txn.redo
             .shrink_to_budgeted(sp.ops_bytes, &mut payer, &mut txn.charged)
@@ -15983,8 +16054,8 @@ mod tests {
         });
         let mut other = v.clock.begin().unwrap();
         let seen = b.snapshot().start;
+        let held_before_sp = v.budget_held();
         let sp = b.savepoint();
-        let mut held_after_first = None;
         for round in 0..10_000u32 {
             assert_eq!(
                 t.lock(&v.pool, &mut d, &v.clock, &mut b, b"k", seen)
@@ -15993,13 +16064,152 @@ mod tests {
             );
             v.rollback_to(&mut b, sp, &mut d).unwrap();
             assert_eq!((b.changed.len(), b.locked.len()), (0, 0), "round {round}");
-            let held = v.budget_held();
-            assert_eq!(*held_after_first.get_or_insert(held), held, "round {round}");
+            assert_eq!(v.budget_held(), held_before_sp, "round {round}");
         }
         v.commit(b, &mut d).unwrap();
         t.put(&v.pool, &mut d, &v.clock, &mut other, b"k", b"1")
             .unwrap();
         v.commit(other, &mut d).unwrap();
+    }
+
+    /// Commits `txn` keeping its scratch, logging nothing.
+    fn commit_keeping_scratch(v: &Versioned, txn: Txn, d: &mut Descender) -> TxnScratch {
+        v.commit_logged_returning_scratch(txn, d, |_| Ok(()), |_, _, ()| Ok(()))
+            .unwrap()
+            .1
+            .unwrap()
+    }
+
+    /// 1,024 committed rows `[0, 0]..[3, 255]` in `t`, written 64 to a transaction and collected
+    /// after each.
+    fn lock_burst_rows(v: &Versioned, t: &VTree, d: &mut Descender) -> Vec<[u8; 2]> {
+        let rows: Vec<[u8; 2]> = (0u16..1024).map(u16::to_be_bytes).collect();
+        for chunk in rows.chunks(64) {
+            let mut w = v.clock.begin().unwrap();
+            for key in chunk {
+                t.put(&v.pool, d, &v.clock, &mut w, key, b"0").unwrap();
+            }
+            v.commit(w, d).unwrap();
+            v.collect(d).unwrap();
+        }
+        rows
+    }
+
+    /// Do: under SSI and a 256 KiB budget with a reader open, a transaction reads the unwritten
+    /// row `r`, locks 1,024 committed rows (16,384 B of locks), writes the row `t` and commits,
+    /// kept for the reader; then one locks the
+    /// 1,024 rows and aborts keeping its scratch, which 10 transactions in turn reuse, each
+    /// reading `r` and writing one row. Expect: after a collection, the commit kept for the reader
+    /// holds less than the locks' bytes, and every reuse commits (no `MemoryBudget`) with the
+    /// budget grown by less than the locks' bytes over all 10 (T-PG.15.1, docs/design/engine.md
+    /// §16.4).
+    #[test]
+    fn ssi_locked_budget_is_never_a_kept_commits_charge() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
+        let v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Ssi)
+            .with_budget(256 * 1024);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let rows = lock_burst_rows(&v, &t, &mut d);
+        let lock_bytes = u64::try_from(rows.len() * size_of::<LockedRow>()).unwrap();
+        assert_eq!(lock_bytes, 16_384);
+        let r0 = v.clock.begin().unwrap();
+        let held_before = v.budget_held();
+        let mut t1 = v.clock.begin().unwrap();
+        let seen = t1.snapshot().start;
+        assert_eq!(
+            t.read(&v.pool, &mut d, &v.clock, &mut t1, b"r").unwrap(),
+            None
+        );
+        for key in &rows {
+            assert_eq!(
+                t.lock(&v.pool, &mut d, &v.clock, &mut t1, key, seen)
+                    .unwrap(),
+                Locked::Held
+            );
+        }
+        t.put(&v.pool, &mut d, &v.clock, &mut t1, b"t", b"1")
+            .unwrap();
+        v.commit(t1, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        let kept = v.budget_held().saturating_sub(held_before);
+        assert!(kept < lock_bytes, "the kept commit holds {kept} B");
+
+        let mut burst = v
+            .clock
+            .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+            .unwrap();
+        let seen = burst.snapshot().start;
+        for key in &rows {
+            assert_eq!(
+                t.lock(&v.pool, &mut d, &v.clock, &mut burst, key, seen)
+                    .unwrap(),
+                Locked::Held
+            );
+        }
+        let mut scratch = v.abort_returning_scratch(burst, &mut d).unwrap().unwrap();
+        v.collect(&mut d).unwrap();
+        let held_after_abort = v.budget_held();
+        for i in 0u8..10 {
+            let mut w = v.clock.begin_with_scratch(scratch).unwrap();
+            assert_eq!(
+                t.read(&v.pool, &mut d, &v.clock, &mut w, b"r").unwrap(),
+                None
+            );
+            if let Err(e) = t.put(&v.pool, &mut d, &v.clock, &mut w, &[b'w', i], b"1") {
+                panic!("reuse {i} refused: {e:?}");
+            }
+            scratch = commit_keeping_scratch(&v, w, &mut d);
+        }
+        v.collect(&mut d).unwrap();
+        let grown = v.budget_held().saturating_sub(held_after_abort);
+        assert!(grown < lock_bytes, "10 reuses grew the budget {grown} B");
+        drop(scratch);
+        drop(r0);
+    }
+
+    /// Do: a transaction locks 1,024 committed rows (16,384 B of locks) and aborts keeping its
+    /// scratch; 100 transactions in turn reuse it, each writing one row. Expect: the scratch then
+    /// holds less than the locks' bytes of the budget: what dropping it gives back (T-PG.15.1).
+    #[test]
+    fn aborted_lock_burst_gives_its_room_back_to_reuses() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
+        let v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Snapshot)
+            .with_budget(256 * 1024);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let rows = lock_burst_rows(&v, &t, &mut d);
+        let lock_bytes = u64::try_from(rows.len() * size_of::<LockedRow>()).unwrap();
+        let mut burst = v
+            .clock
+            .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+            .unwrap();
+        let seen = burst.snapshot().start;
+        for key in &rows {
+            assert_eq!(
+                t.lock(&v.pool, &mut d, &v.clock, &mut burst, key, seen)
+                    .unwrap(),
+                Locked::Held
+            );
+        }
+        let mut scratch = v.abort_returning_scratch(burst, &mut d).unwrap().unwrap();
+        for i in 0u8..100 {
+            let mut w = v.clock.begin_with_scratch(scratch).unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut w, &[b'w', i], b"1")
+                .unwrap();
+            scratch = commit_keeping_scratch(&v, w, &mut d);
+        }
+        let held_with_scratch = v.budget_held();
+        drop(scratch);
+        let retained = held_with_scratch.saturating_sub(v.budget_held());
+        assert!(
+            retained < lock_bytes,
+            "the reused scratch holds {retained} B"
+        );
     }
 
     /// Do: two open transactions change the same row; then one commits and a transaction begun
