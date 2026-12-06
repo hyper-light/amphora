@@ -130,9 +130,7 @@ impl Database {
     }
 
     /// A session of `role`, `process_id` its backend's: an executor on a connection of its own. A
-    /// refusal ends the session, as PostgreSQL's does one it can't open a database for. Its
-    /// foreign keys are enforced, as 19 enforces every one (`RI_FKey_check`,
-    /// src/backend/utils/adt/ri_triggers.c), refused `23503`.
+    /// refusal ends the session, as PostgreSQL's does one it can't open a database for.
     pub fn session(
         &self,
         role: SessionRole<'_>,
@@ -146,7 +144,6 @@ impl Database {
         let zone = amphora_pg_analysis::tz::time_zone(time_zone)
             .map_err(|error| fatal(refusal(error, "")))?;
         let conn = self.connect().map_err(|error| fatal(engine(error)))?;
-        conn.set_foreign_keys_enabled(true);
         let mut executor = Executor::new(conn, role.name, zone, Box::new(system_clock));
         executor.process_id = process_id;
         executor.waiting = Arc::clone(&self.waiting);
@@ -1374,6 +1371,8 @@ pub fn system_clock() -> i64 {
 }
 
 impl Executor {
+    /// An executor over `conn`, whose foreign keys it enforces from here on, as 19 enforces every
+    /// one (`RI_FKey_check`, src/backend/utils/adt/ri_triggers.c), refused `23503`.
     #[must_use]
     pub fn new(
         conn: Arc<Connection>,
@@ -1381,6 +1380,7 @@ impl Executor {
         time_zone: TimeZone,
         clock: Box<dyn Fn() -> i64>,
     ) -> Self {
+        conn.set_foreign_keys_enabled(true);
         let catalog = Catalog {
             conn: Some(Arc::clone(&conn)),
             budget: None,
@@ -1724,6 +1724,73 @@ impl Executor {
         self.run(command, lowered, out)
     }
 
+    /// The order a utility's parts run in. A TRUNCATE of several tables (`ExecuteTruncate`,
+    /// tablecmds.c) empties them as one, so 19 accepts `TRUNCATE p, c` whichever way the list names
+    /// a parent and its child; each part here is a DELETE whose keys the engine checks, so a table
+    /// whose rows reference another table of the list is emptied first. Tables whose keys reference
+    /// each other in a cycle keep their order, and the engine refuses what that would leave (23503).
+    fn emptying_order<'u>(&self, utility: &'u Utility) -> Vec<&'u str> {
+        let given: Vec<&str> = utility.sql.iter().map(String::as_str).collect();
+        let (Effect::Emptied(oids), Some(conn)) = (&utility.effect, &self.conn) else {
+            return given;
+        };
+        if oids.len() != given.len() || given.len() < 2 {
+            return given;
+        }
+        let names: Vec<Option<String>> = oids
+            .iter()
+            .map(|oid| self.catalog.name(*oid).map(|(_, name)| name))
+            .collect();
+        let at = |table: &str| {
+            names.iter().position(|name| {
+                name.as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(table))
+            })
+        };
+        let schema = conn.current_schema();
+        // `references[i]`: the tables of the list table `i`'s keys reference; `waits[j]`: how many
+        // keys of the list's other tables reference table `j` and are not emptied yet.
+        let mut references: Vec<Vec<usize>> = Vec::with_capacity(names.len());
+        let mut waits = vec![0usize; names.len()];
+        for (child, name) in names.iter().enumerate() {
+            let mut parents = Vec::new();
+            let keys = name
+                .as_deref()
+                .and_then(|name| schema.resolved_fks_for_child(name).ok())
+                .unwrap_or_default();
+            for key in keys {
+                if let Some(parent) = at(&key.fk.parent_table).filter(|parent| *parent != child)
+                    && let Some(wait) = waits.get_mut(parent)
+                {
+                    *wait = wait.saturating_add(1);
+                    parents.push(parent);
+                }
+            }
+            references.push(parents);
+        }
+        let mut order = Vec::with_capacity(given.len());
+        let mut emptied = vec![false; given.len()];
+        for _ in 0..given.len() {
+            let next = (0..given.len())
+                .find(|k| emptied.get(*k) == Some(&false) && waits.get(*k) == Some(&0));
+            let Some(next) = next else { break };
+            if let Some(done) = emptied.get_mut(next) {
+                *done = true;
+            }
+            order.push(next);
+            for parent in references.get(next).into_iter().flatten() {
+                if let Some(wait) = waits.get_mut(*parent) {
+                    *wait = wait.saturating_sub(1);
+                }
+            }
+        }
+        order.extend((0..given.len()).filter(|k| emptied.get(*k) == Some(&false)));
+        order
+            .into_iter()
+            .filter_map(|k| given.get(k).copied())
+            .collect()
+    }
+
     /// Runs a utility statement's parts, all or none, and its notices and tag.
     fn run_utility(&mut self, utility: &Utility, out: &mut Vec<u8>) -> Result<(), Stop> {
         for text in &utility.notices {
@@ -1737,7 +1804,7 @@ impl Executor {
             self.conn()?.execute("BEGIN").map_err(engine)?;
         }
         let mut ran = Ok(());
-        for sql in &utility.sql {
+        for sql in self.emptying_order(utility) {
             ran = self.change_schema(sql);
             if ran.is_err() {
                 break;
