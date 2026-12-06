@@ -5,9 +5,10 @@
 //!
 //! Chunk nodes hold only sealed shards and their CRC-32C digests, never a key: a shard is
 //! encrypted at rest and in transit, and a node can check and repair what it holds without being
-//! able to read it. A reader checks every shard against the manifest's digests, rebuilds damaged or
-//! missing ones from their local group, then opens the segment, whose GCM tag fails on any change
-//! the digests let through.
+//! able to read it. A reader or a repair checks every shard against the manifest's SHA-256 of it,
+//! which the segment's key commits to, since a node can forge bytes that keep their CRC-32C;
+//! rebuilds damaged or missing ones from their local group; and a reader then opens the segment,
+//! whose GCM tag fails on any change the hashes let through.
 //!
 //! - [`manifest`]: the stripe's record, the codec choice and the CAS that publishes it.
 //! - [`server`]: a chunk node's store and the RPCs it serves behind the cell-scoped role check

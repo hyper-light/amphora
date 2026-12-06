@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use amphora::chunk::client::{self, SegmentWrite};
 use amphora::chunk::manifest::{
-    CodecKind, MANIFEST_FAMILY, MAX_ENCODED_MANIFEST_BYTES, ManifestStore, Placement,
+    CodecKind, MANIFEST_FAMILY, MAX_ENCODED_MANIFEST_BYTES, ManifestStore, Placement, SHARD_HASH,
     SegmentManifest, Tier,
 };
 use amphora::chunk::server::{ChunkServer, Fault, MemoryMesh, MemorySession};
@@ -48,7 +48,7 @@ const CELL: u32 = 7;
 /// Room for every stripe a scenario writes on one node.
 const NODE_CAPACITY: u64 = 1 << 24;
 /// The tests in this file that hold keys.
-const KEYED_TESTS: usize = 15;
+const KEYED_TESTS: usize = 16;
 /// Keys this test process holds at once: each keyed test, run in parallel, holds its cell key and
 /// one segment key.
 const KEYS_HELD: usize = KEYED_TESTS * 2;
@@ -809,6 +809,11 @@ fn manifest_parser_refuses_hostile_bytes() {
     let mut fewer = published.manifest.clone();
     fewer.digests.pop();
     assert!(malformed(SegmentManifest::decode(&fewer.encode().unwrap())));
+    let mut fewer_hashes = published.manifest.clone();
+    fewer_hashes.shard_hashes.pop();
+    assert!(malformed(SegmentManifest::decode(
+        &fewer_hashes.encode().unwrap()
+    )));
     let mut shrunk = published.manifest.clone();
     shrunk.placement = Placement::spread(CodecKind::Lrc4_2_1, &cell.nodes[..7]).unwrap();
     assert!(malformed(SegmentManifest::decode(
@@ -842,11 +847,52 @@ fn manifest_parser_refuses_hostile_bytes() {
             "{nodes:?}: shards sharing a node"
         );
     }
+    let mut six = published.manifest.clone();
+    six.codec = CodecKind::Lrc4_2_1;
+    six.shard_len = 777_u64.div_ceil(4);
+    six.digests = vec![0; 7];
+    six.shard_hashes = vec![[0; SHARD_HASH]; 7];
+    six.placement = Placement::spread(CodecKind::Lrc4_2_1, &cell.nodes[..6]).unwrap();
+    assert_eq!(
+        SegmentManifest::decode(&six.encode().unwrap()),
+        Ok(six.clone()),
+        "six hosts, the two local parities on one"
+    );
+    let d0_beside_g0: Placement = postcard::from_bytes(
+        &postcard::to_allocvec(&[1, 2, 3, 4, 6, 6, 1].map(NodeId).to_vec()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(d0_beside_g0.nodes(), [1, 2, 3, 4, 6, 6, 1].map(NodeId));
+    six.placement = d0_beside_g0.clone();
+    assert!(
+        malformed(SegmentManifest::decode(&six.encode().unwrap())),
+        "data shard 0 and the global parity on one host"
+    );
+    let mut transport = cell.mesh.session(writer.clone());
+    assert!(
+        matches!(
+            client::stage(
+                &mut transport,
+                &cell.cell_key,
+                SegmentWrite {
+                    segment: segment(90),
+                    generation: 0,
+                    payload: &bytes,
+                    codec: CodecKind::Lrc4_2_1,
+                    placement: d0_beside_g0,
+                },
+            ),
+            Err(ChunkError::MalformedManifest { .. })
+        ),
+        "a stage never writes a placement the parser refuses"
+    );
+    assert_eq!(chunks(&mut transport, &cell.nodes, segment(90)), vec![]);
     let mut widest = published.manifest.clone();
     widest.stripe.generation = u64::MAX;
     widest.payload_len = u64::MAX;
     widest.shard_len = u64::MAX;
     widest.digests = vec![u32::MAX; 16];
+    widest.shard_hashes = vec![[u8::MAX; SHARD_HASH]; 16];
     widest.placement =
         postcard::from_bytes(&postcard::to_allocvec(&vec![NodeId(u64::MAX); 16]).unwrap()).unwrap();
     assert_eq!(
@@ -1194,18 +1240,27 @@ fn forge(bytes: &[u8]) -> Vec<u8> {
     forged
 }
 
-/// S14.4.2's write-back boundary: lose data shard 0 and XOR shard 1 with a CRC-32C-preserving
-/// difference, so shard 1 passes its digest and shard 0 rebuilds from it to bytes that pass theirs;
-/// expect the read refused as tampered and shard 0's node never given the forged bytes.
-#[test]
-fn a_crc_preserving_forgery_is_tampered_and_never_written_back() {
+/// A 4 KiB segment striped LRC(12,2,2) over sixteen hosts, then its data shard 0 lost and
+/// [`CRC_PRESERVING`] XORed bit by bit into shard 1 on its node, the stored CRC-32C unchanged.
+struct Forged {
+    cell: Cell,
+    writer: VerifiedSpiffePeer,
+    id: SegmentId,
+    bytes: Vec<u8>,
+    manifest: SegmentManifest,
+    original: Vec<Vec<u8>>,
+    lost: (NodeId, ChunkKey),
+    forged: (NodeId, ChunkKey),
+}
+
+fn forged_stripe(seed: u64) -> Forged {
     let mut ca = ca();
     let writer = peer(&mut ca, "log", CELL, 100);
     let mut cell = cell(16);
     let codec = CodecKind::Lrc12_2_2;
     let placement = Placement::spread(codec, &cell.nodes).unwrap();
-    let bytes = payload(77, 4_096);
-    let id = segment(77);
+    let bytes = payload(seed, 4_096);
+    let id = segment(seed);
     let manifest = write(
         &mut cell,
         &writer,
@@ -1221,28 +1276,56 @@ fn a_crc_preserving_forgery_is_tampered_and_never_written_back() {
     .unwrap()
     .manifest;
     let original = shards_of(&mut cell.mesh.session(writer.clone()), &manifest);
-
-    let (lost_node, lost) = key(&manifest, 0);
+    let lost = key(&manifest, 0);
     cell.mesh
         .inject(Fault::Lose {
-            node: lost_node,
-            key: lost,
+            node: lost.0,
+            key: lost.1,
         })
         .unwrap();
-    let (forged_node, forged) = key(&manifest, 1);
+    let forged = key(&manifest, 1);
     for (at, delta) in CRC_PRESERVING.iter().enumerate() {
         for bit in (0..8u64).filter(|bit| delta >> bit & 1 == 1) {
             cell.mesh
                 .inject(Fault::FlipBit {
-                    node: forged_node,
-                    key: forged,
+                    node: forged.0,
+                    key: forged.1,
                     bit: at as u64 * 8 + bit,
                 })
                 .unwrap();
         }
     }
-    let mut transport = cell.mesh.session(writer.clone());
-    let served = match transport.call(forged_node, ChunkRequest::Get { key: forged }) {
+    Forged {
+        cell,
+        writer,
+        id,
+        bytes,
+        manifest,
+        original,
+        lost,
+        forged,
+    }
+}
+
+/// S14.4.2's write-back boundary: lose data shard 0 and XOR shard 1 with a CRC-32C-preserving
+/// difference, so shard 1 passes its CRC-32C and shard 0 would rebuild from it to bytes that pass
+/// theirs; expect shard 1 found forged by its SHA-256, the segment read back bit-identical from
+/// honest parity, shard 0's node given exactly its original bytes, and shard 1's node's refusal to
+/// replace bytes of the same CRC-32C reported.
+#[test]
+fn a_crc_preserving_forgery_is_found_and_never_written_back() {
+    let Forged {
+        mut cell,
+        writer,
+        id,
+        bytes,
+        manifest,
+        original,
+        lost,
+        forged,
+    } = forged_stripe(77);
+    let mut transport = cell.mesh.session(writer);
+    let served = match transport.call(forged.0, ChunkRequest::Get { key: forged.1 }) {
         Ok(ChunkReply::Shard(bytes)) => bytes,
         other => panic!("get answered {other:?}"),
     };
@@ -1250,16 +1333,62 @@ fn a_crc_preserving_forgery_is_tampered_and_never_written_back() {
     assert_eq!(crc32c(&served), manifest.digests[1]);
 
     let meta = ManifestStore::new(&cell.records);
-    let read = client::read(&mut transport, &meta, &cell.cell_key, id, until());
-    assert_eq!(read, Err(ChunkError::Tampered { segment: id }));
+    let read = client::read(&mut transport, &meta, &cell.cell_key, id, until()).unwrap();
+    assert_eq!(read.payload, bytes);
+    assert_eq!(read.rebuilt, ShardMask::from_indices([0, 1]).unwrap());
     assert_eq!(
-        transport.call(lost_node, ChunkRequest::Get { key: lost }),
-        Err(ChunkError::Missing {
-            node: lost_node,
-            key: lost
-        }),
-        "nothing is written back before the MAC opens"
+        read.unhealed,
+        vec![client::Unhealed {
+            shard: 1,
+            error: ChunkError::Conflict { key: forged.1 },
+        }]
     );
+    assert_eq!(
+        transport.call(lost.0, ChunkRequest::Get { key: lost.1 }),
+        Ok(ChunkReply::Shard(original[0].clone())),
+        "shard 0's node is given its original bytes, never the forgery's"
+    );
+}
+
+/// S14.4.2's repair boundary (REV-P14-4B-R2 P2): lose data shard 0 and XOR shard 1 with a
+/// CRC-32C-preserving difference, then repair the stripe without its key; expect shard 1 found
+/// forged and both rebuilt from honest parity, shard 0's node given exactly its original bytes,
+/// shard 1's node's refusal to replace bytes its CRC-32C cannot tell from the original reported,
+/// and the segment then read back bit-identical.
+#[test]
+fn a_keyless_repair_finds_a_crc_preserving_forgery_and_never_spreads_it() {
+    let Forged {
+        mut cell,
+        writer,
+        id,
+        bytes,
+        original,
+        lost,
+        forged,
+        ..
+    } = forged_stripe(78);
+    let meta = ManifestStore::new(&cell.records);
+    let mut transport = cell.mesh.session(writer);
+    let repaired = client::repair(&mut transport, &meta, id, until()).unwrap();
+    assert_eq!(
+        transport.call(lost.0, ChunkRequest::Get { key: lost.1 }),
+        Ok(ChunkReply::Shard(original[0].clone())),
+        "shard 0's node holds its original bytes, never ones rebuilt from the forgery"
+    );
+    assert_eq!(
+        repaired.rebuilt,
+        ShardMask::from_indices([0, 1]).unwrap(),
+        "shard 1 found forged"
+    );
+    assert_eq!(
+        repaired.unhealed,
+        vec![client::Unhealed {
+            shard: 1,
+            error: ChunkError::Conflict { key: forged.1 },
+        }]
+    );
+    let read = client::read(&mut transport, &meta, &cell.cell_key, id, until()).unwrap();
+    assert_eq!(read.payload, bytes);
 }
 
 /// S14.4.4's fault tolerance: a six-host cell's LRC(4,2,1) stripe with any two of its hosts down;
@@ -1327,8 +1456,8 @@ fn six_hosts_lrc_4_2_1_reads_through_every_two_host_loss() {
 }
 
 /// S14.4.3's ordering: after generation 1 publishes, stage generation 1 again and then generation
-/// 0, each against the published manifest; expect each refused with its shards taken back and the
-/// published manifest unchanged.
+/// 0, each against the published manifest, and generation 2 against another segment's manifest;
+/// expect each refused with its shards taken back and the published manifest unchanged.
 #[test]
 fn publish_refuses_a_generation_not_past_the_published_one() {
     let mut ca = ca();
@@ -1364,6 +1493,22 @@ fn publish_refuses_a_generation_not_past_the_published_one() {
             })
         );
     }
+    let staged = client::stage(&mut transport, &cell.cell_key, write_at(2)).unwrap();
+    let mut foreign = current.manifest.clone();
+    foreign.stripe.segment = segment(32);
+    assert!(
+        matches!(
+            client::publish(
+                &mut transport,
+                &meta,
+                staged,
+                Some((&foreign, current.rev)),
+                until()
+            ),
+            Err(ChunkError::MalformedManifest { .. })
+        ),
+        "a manifest read of another segment is no prior of this one"
+    );
     assert_eq!(
         meta.load(id, until()).unwrap(),
         Some((current.manifest.clone(), current.rev))

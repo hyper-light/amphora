@@ -1,18 +1,20 @@
-//! A stripe's manifest: which codec wrote it, where each shard lives, each shard's CRC-32C, and the
-//! segment's key wrapped under the cell's key. A manifest is a Meta row keyed by its segment, and
-//! moves only by compare-and-swap: the first publish needs the row absent, each later one the row
-//! at the revision its writer read, so of two compactors that read the same revision exactly one
-//! publishes.
+//! A stripe's manifest: which codec wrote it, where each shard lives, each shard's CRC-32C and
+//! SHA-256, and the segment's key wrapped under the cell's key. A manifest is a Meta row keyed by
+//! its segment, and moves only by compare-and-swap: the first publish needs the row absent, each
+//! later one the row at the revision its writer read, so of two compactors that read the same
+//! revision exactly one publishes.
 
 use std::time::Instant;
 
 use amphora_api::{Cond, Consistency, Records, Refusal, Rev, Tx, Write};
-use amphora_erasure::{Clay, ErasureError, Lrc, LrcProfile, ShardDigests};
+use amphora_erasure::{Clay, ErasureError, Lrc, LrcProfile};
+use hmac::digest::typenum::Unsigned;
+use hmac::digest::{CtOutput, OutputSizeUser};
 use hmac::{Hmac, Mac};
 use hyper_seal::keys::{COMMITMENT, RECORD, Wrapped};
 use hyper_seal::{SealError, Secret32, TAG};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use super::{ChunkError, SegmentId, StripeId};
 use crate::reshard::NodeId;
@@ -53,13 +55,12 @@ impl CodecKind {
     ///
     /// An archival stripe is Clay(14,10) when every one of its shards gets a domain of its own.
     /// Otherwise the most storage-efficient LRC whose shards each get a domain of their own
-    /// ([`LrcProfile::for_host_count`]); and below that, the narrowest LRC as long as its local
-    /// groups do, its global parity sharing a domain with one member: losing that domain costs the
-    /// stripe two shards, within what LRC(4,2,1) always rebuilds, and its group one, rebuilt
-    /// locally.
+    /// ([`LrcProfile::for_host_count`]); and below that, the narrowest LRC on one domain per data
+    /// shard, one for its global parity and one its two local parities share
+    /// ([`Self::disjoint_shards`]).
     ///
     /// # Errors
-    /// [`ChunkError::InsufficientDomains`] below the narrowest stripe's local groups.
+    /// [`ChunkError::InsufficientDomains`] below the narrowest stripe's domains.
     pub fn for_domains(domains: usize, tier: Tier) -> Result<Self, ChunkError> {
         if tier == Tier::Archival && domains >= Self::Clay14_10.total_shards() {
             return Ok(Self::Clay14_10);
@@ -264,7 +265,7 @@ impl Placement {
 
     /// Whether this is the placement [`Self::spread`] makes for `codec` over its own nodes: each
     /// node in one domain, and shards sharing a node only where `codec` lets them.
-    fn is_spread_of(&self, codec: CodecKind) -> bool {
+    pub(super) fn is_spread_of(&self, codec: CodecKind) -> bool {
         let width = self
             .0
             .iter()
@@ -315,11 +316,12 @@ pub struct SealedKey {
 const COMMIT_LABEL: &[u8] = b"amphora.chunk.manifest.v1";
 
 impl SealedKey {
-    /// The data key `secret`'s commitment to a stripe's identity, codec and lengths: HMAC-SHA-256
-    /// (RFC 2104) over the label, segment, generation, attempt, codec, payload and shard lengths.
-    /// GCM authenticates the sealed bytes and the segment; this binds the key to the rest, so a
-    /// manifest rewritten in Meta (a payload cut short, another codec, another generation) and a
-    /// key that is not the one sealed are caught before anything opens.
+    /// The data key `secret`'s commitment to a stripe's identity, codec, lengths and shards:
+    /// HMAC-SHA-256 (RFC 2104) over the label, segment, generation, attempt, codec, payload and
+    /// shard lengths, and each shard's SHA-256 in shard order. GCM authenticates the sealed bytes
+    /// and the segment; this binds the key to the rest, so a manifest rewritten in Meta (a payload
+    /// cut short, another codec, another generation, other shards) and a key that is not the one
+    /// sealed are caught before anything opens.
     ///
     /// # Errors
     /// [`ChunkError::Seal`] when the MAC refuses the key.
@@ -329,11 +331,14 @@ impl SealedKey {
         codec: CodecKind,
         payload_len: u64,
         shard_len: u64,
+        shard_hashes: &[[u8; SHARD_HASH]],
     ) -> Result<[u8; COMMITMENT], ChunkError> {
-        Ok(Self::mac(secret, stripe, codec, payload_len, shard_len)?
-            .finalize()
-            .into_bytes()
-            .into())
+        Ok(
+            Self::mac(secret, stripe, codec, payload_len, shard_len, shard_hashes)?
+                .finalize()
+                .into_bytes()
+                .into(),
+        )
     }
 
     fn mac(
@@ -342,6 +347,7 @@ impl SealedKey {
         codec: CodecKind,
         payload_len: u64,
         shard_len: u64,
+        shard_hashes: &[[u8; SHARD_HASH]],
     ) -> Result<Hmac<Sha256>, ChunkError> {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.bytes())
             .map_err(|_| ChunkError::Seal(SealError::Seal))?;
@@ -352,6 +358,9 @@ impl SealedKey {
         mac.update(&[codec.tag()]);
         mac.update(&payload_len.to_le_bytes());
         mac.update(&shard_len.to_le_bytes());
+        for hash in shard_hashes {
+            mac.update(hash);
+        }
         Ok(mac)
     }
 
@@ -373,10 +382,30 @@ pub struct SegmentManifest {
     /// The segment's bytes; the stripe's data shards hold them sealed and padded.
     pub payload_len: u64,
     pub shard_len: u64,
-    /// Each shard's CRC-32C, shard order.
+    /// Each shard's CRC-32C, shard order: what its node checks it against.
     pub digests: Vec<u32>,
+    /// Each shard's SHA-256, shard order, which the key commits to: what a reader or a repair
+    /// checks it against, since a node can forge bytes that keep their CRC-32C.
+    pub shard_hashes: Vec<[u8; SHARD_HASH]>,
     pub placement: Placement,
     pub key: SealedKey,
+}
+
+/// A shard's SHA-256 (FIPS 180-4) digest's bytes.
+pub const SHARD_HASH: usize = <<Sha256 as OutputSizeUser>::OutputSize as Unsigned>::USIZE;
+
+/// Shard `shard`'s SHA-256.
+pub(super) fn shard_hash(shard: &[u8]) -> [u8; SHARD_HASH] {
+    Sha256::digest(shard).into()
+}
+
+/// The sealed bytes of a `codec` stripe of shards `shard_len` long, its data shards, while one
+/// AES-GCM invocation seals them; `None` past that.
+pub(super) fn sealed_len(codec: CodecKind, shard_len: usize) -> Option<usize> {
+    codec
+        .data_shards()
+        .checked_mul(shard_len)
+        .filter(|sealed| u64::try_from(*sealed).is_ok_and(|sealed| sealed <= GCM_MAX_PLAINTEXT))
 }
 
 impl SegmentManifest {
@@ -399,8 +428,8 @@ impl SegmentManifest {
             .ok_or(ChunkError::Overflow { what: "generation" })
     }
 
-    /// Whether `secret`, unwrapped from this manifest's key record, committed to its stripe, codec
-    /// and lengths, compared in constant time.
+    /// Whether `secret`, unwrapped from this manifest's key record, committed to its stripe, codec,
+    /// lengths and shard hashes, compared in constant time.
     ///
     /// # Errors
     /// [`ChunkError::Tampered`] when it did not, [`ChunkError::Seal`] when the MAC refuses the key.
@@ -411,6 +440,7 @@ impl SegmentManifest {
             self.codec,
             self.payload_len,
             self.shard_len,
+            &self.shard_hashes,
         )?
         .verify_slice(&self.key.commitment)
         .map_err(|_| ChunkError::Tampered {
@@ -418,10 +448,11 @@ impl SegmentManifest {
         })
     }
 
-    /// The digests as the codec checks them.
-    #[must_use]
-    pub fn shard_digests(&self) -> ShardDigests {
-        ShardDigests::from_digests(self.digests.clone())
+    /// Whether `bytes` are shard `shard`'s by its SHA-256, compared in constant time.
+    pub(super) fn is_shard(&self, shard: usize, bytes: &[u8]) -> bool {
+        self.shard_hashes.get(shard).is_some_and(|hash| {
+            CtOutput::<Sha256>::new(Sha256::digest(bytes)) == CtOutput::new((*hash).into())
+        })
     }
 
     /// The manifest's Meta bytes.
@@ -433,8 +464,8 @@ impl SegmentManifest {
     }
 
     /// Parses a manifest from Meta, refusing one longer than any manifest, with bytes past its
-    /// end, or whose parts disagree with its codec: its digests and placement, the shard length
-    /// its payload needs, a stripe past memory, or sealed bytes past one GCM message.
+    /// end, or whose parts disagree with its codec: its digests, shard hashes and placement, the
+    /// shard length its payload needs, a stripe past memory, or sealed bytes past one GCM message.
     ///
     /// # Errors
     /// [`ChunkError::MalformedManifest`] naming what does not hold.
@@ -455,6 +486,11 @@ impl SegmentManifest {
         if manifest.digests.len() != total {
             return Err(ChunkError::MalformedManifest {
                 why: "digest count",
+            });
+        }
+        if manifest.shard_hashes.len() != total {
+            return Err(ChunkError::MalformedManifest {
+                why: "shard hash count",
             });
         }
         if manifest.placement.nodes().len() != total {
@@ -493,12 +529,7 @@ impl SegmentManifest {
                 why: "stripe past memory",
             });
         }
-        let sealed = manifest
-            .codec
-            .data_shards()
-            .checked_mul(expected)
-            .and_then(|sealed| u64::try_from(sealed).ok());
-        if sealed.is_none_or(|sealed| sealed > GCM_MAX_PLAINTEXT) {
+        if sealed_len(manifest.codec, expected).is_none() {
             return Err(ChunkError::MalformedManifest {
                 why: "sealed bytes past one GCM message",
             });
@@ -532,6 +563,8 @@ pub const MAX_ENCODED_MANIFEST_BYTES: usize = 16
     + VARINT_U64
     + SEQ_LEN
     + MAX_SHARDS * VARINT_U32
+    + SEQ_LEN
+    + MAX_SHARDS * SHARD_HASH
     + SEQ_LEN
     + MAX_SHARDS * VARINT_U64
     + SEQ_LEN
@@ -578,10 +611,11 @@ impl<'a, R: Records + ?Sized> ManifestStore<'a, R> {
     }
 
     /// Publishes `manifest` if its segment's row is still where its writer read it: absent for
-    /// `read: None`, and for `Some` the manifest read at that revision, which `manifest` must
-    /// supersede with a later generation, so a segment's generations only rise.
+    /// `read: None`, and for `Some` the segment's manifest read at that revision, which `manifest`
+    /// must supersede with a later generation, so a segment's generations only rise.
     ///
     /// # Errors
+    /// [`ChunkError::MalformedManifest`] for a manifest read of another segment,
     /// [`ChunkError::StaleGeneration`] for a generation not past the one read,
     /// [`ChunkError::ManifestRaced`] when another writer published first, or Meta's refusal.
     pub fn publish(
@@ -598,6 +632,11 @@ impl<'a, R: Records + ?Sized> ManifestStore<'a, R> {
                 family: family.clone(),
                 key: key.clone(),
             },
+            Some((prior, _)) if prior.stripe.segment != segment => {
+                return Err(ChunkError::MalformedManifest {
+                    why: "prior manifest is another segment's",
+                });
+            }
             Some((prior, _)) if manifest.stripe.generation <= prior.stripe.generation => {
                 return Err(ChunkError::StaleGeneration {
                     segment,
