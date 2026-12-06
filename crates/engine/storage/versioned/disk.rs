@@ -9,9 +9,11 @@
 //! allocations and NVMe FDP [`WriteStreamHint`] stream tagging.
 
 use super::io_ring::{
-    self, BackendCapabilities, FaultStage, IoCompletion, IoRingBackend, IoRingConfig, IoRingError,
-    ProbeOverride, RegisteredSlice, SimulatedIoRing, WriteStreamHint,
+    self, BackendCapabilities, BarrierCounts, BarrierKind, FaultStage, FileSyncSnapshot,
+    FileSyncState, IoCompletion, IoRingBackend, IoRingConfig, IoRingError, ProbeOverride,
+    RegisteredSlice, SimulatedIoRing, WriteStreamHint,
 };
+use super::memory;
 use super::page::PAGE_SIZE;
 use crate::error::LimboError;
 use crate::storage::machine_profile::MachineProfile;
@@ -159,6 +161,72 @@ pub trait Disk: Send + Sync {
     /// updates on APFS/ext4/NTFS while [`Disk::write_sync`] preserves exact file length semantics.
     fn preallocate(&self, _file: File, _min_end: u64) -> Result<()> {
         Ok(())
+    }
+    /// Pre-allocates and zero-materializes `file` through at least `target_len` bytes (rounded up
+    /// to the host OS page size while preserving any existing bytes) and executes a full metadata
+    /// durability barrier before returning so subsequent [`Disk::write_sync_in_place`] calls
+    /// within the materialized extent avoid allocation and unwritten-extent stalls.
+    fn preallocate_materialized(&self, file: File, target_len: u64) -> Result<()> {
+        let align = os_page_align();
+        let aligned_target = align_up_u64(target_len, align)?;
+        if aligned_target == 0 {
+            return Ok(());
+        }
+        let cur = self.len(file)?;
+        if cur < aligned_target {
+            let chunk_cap = io_chunk_bytes(align);
+            let delta = aligned_target.saturating_sub(cur);
+            let buf_len = usize::try_from(delta)
+                .unwrap_or(chunk_cap)
+                .min(chunk_cap)
+                .max(1);
+            let mut zeros = Vec::new();
+            zeros
+                .try_reserve_exact(buf_len)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            zeros.resize(buf_len, 0u8);
+            let mut at = cur;
+            while at < aligned_target {
+                let rem = aligned_target.saturating_sub(at);
+                let step = usize::try_from(rem).unwrap_or(buf_len).min(buf_len);
+                let slice = zeros.get(..step).ok_or(LimboError::IntegerOverflow)?;
+                self.write_at(file, at, slice)?;
+                let step_u64 = u64::try_from(step).map_err(|_| LimboError::IntegerOverflow)?;
+                at = at
+                    .checked_add(step_u64)
+                    .ok_or(LimboError::IntegerOverflow)?;
+            }
+        }
+        self.sync(file)
+    }
+    /// Writes `data` at `offset` and makes every write to `file` durable, using single-operation
+    /// in-place data sync (`RWF_DSYNC` on Linux, `FILE_FLUSH_MIN_METADATA` on Windows) only when
+    /// file metadata is clean, no prior unflushed `write_at` writes exist, `data` is non-empty,
+    /// and `offset + data.len()` lies within the known durable materialized file size; otherwise
+    /// executes a full whole-file barrier (and always full `F_FULLFSYNC` on macOS).
+    fn write_sync_in_place(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+        self.write_sync(file, offset, data)
+    }
+}
+
+/// Host OS virtual-memory page alignment (at least [`PAGE_SIZE`]), zero picked constants.
+fn os_page_align() -> usize {
+    memory::os_page_size().unwrap_or(PAGE_SIZE).max(PAGE_SIZE)
+}
+
+/// Rounds `value` up to a multiple of `align` with checked arithmetic (`0` stays `0`).
+fn align_up_u64(value: u64, align: usize) -> Result<u64> {
+    if value == 0 {
+        return Ok(0);
+    }
+    let align_u64 = u64::try_from(align.max(1)).map_err(|_| LimboError::IntegerOverflow)?;
+    let rem = value.checked_rem(align_u64).unwrap_or(0);
+    if rem == 0 {
+        Ok(value)
+    } else {
+        value
+            .checked_add(align_u64.saturating_sub(rem))
+            .ok_or(LimboError::IntegerOverflow)
     }
 }
 
@@ -347,21 +415,21 @@ impl RingSlot {
         Ok(done)
     }
 
-    fn write_at<B: IoRingBackend + ?Sized>(
+    fn write_at_with_barrier<B: IoRingBackend + ?Sized>(
         &mut self,
         backend: &mut B,
         file_idx: u16,
         offset: u64,
         data: &[u8],
         hint: WriteStreamHint,
-        sync: bool,
+        barrier: Option<BarrierKind>,
     ) -> Result<()> {
         if data.is_empty() {
-            if !sync {
+            let Some(kind) = barrier else {
                 return Ok(());
-            }
+            };
             let token = self.next_token();
-            backend.submit_write_and_sync(
+            backend.submit_write_with_barrier(
                 token,
                 offset,
                 RegisteredSlice {
@@ -371,7 +439,7 @@ impl RingSlot {
                     len: 0,
                 },
                 hint,
-                true,
+                Some(kind),
             )?;
             let _ = Self::await_one(backend, token)?;
             return Ok(());
@@ -379,6 +447,7 @@ impl RingSlot {
 
         self.maybe_grow_bank(backend, data.len());
         let chunk_cap = self.bank_len.max(1);
+        let multi_chunk = data.len() > chunk_cap;
         let mut done = 0usize;
         while done < data.len() {
             let remaining = data.len().saturating_sub(done);
@@ -395,7 +464,20 @@ impl RingSlot {
                 .checked_add(u64::try_from(done).map_err(|_| LimboError::IntegerOverflow)?)
                 .ok_or(LimboError::IntegerOverflow)?;
             let token = self.next_token();
-            backend.submit_write_and_sync(
+            // Multi-chunk transfers write earlier chunks without sync; never rely on range-only
+            // `InPlaceDataSync` on the final chunk because earlier chunks would remain unsynced.
+            let step_barrier = if is_last {
+                barrier.map(|kind| {
+                    if multi_chunk && kind == BarrierKind::InPlaceDataSync {
+                        BarrierKind::WholeFileData
+                    } else {
+                        kind
+                    }
+                })
+            } else {
+                None
+            };
+            backend.submit_write_with_barrier(
                 token,
                 at,
                 RegisteredSlice {
@@ -405,7 +487,7 @@ impl RingSlot {
                     len: len_u32,
                 },
                 hint,
-                sync && is_last,
+                step_barrier,
             )?;
             let comp = Self::await_one(backend, token)?;
             let wrote = usize::try_from(comp.bytes)
@@ -425,11 +507,23 @@ impl RingSlot {
 struct RingChannel {
     backend: Box<dyn IoRingBackend>,
     slot: RingSlot,
+    file_states: Box<[FileSyncState]>,
+    barrier_counts: BarrierCounts,
+    #[cfg(target_os = "linux")]
+    rwf_dsync_supported: bool,
 }
 
 impl RingChannel {
     fn open(files: Vec<std::fs::File>, probe: ProbeOverride) -> Result<Self> {
         let max_files = u16::try_from(files.len()).map_err(|_| LimboError::IntegerOverflow)?;
+        let mut states = Vec::new();
+        states
+            .try_reserve_exact(files.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for f in &files {
+            let len = f.metadata().map_err(|e| io("a length", e))?.len();
+            states.push(FileSyncState::new_opened(len));
+        }
         let base_cfg = IoRingConfig::for_host(RING_QUEUE_DEPTH, 1, max_files)?;
         let initial_bank = base_cfg.alignment_bytes.max(PAGE_SIZE);
         let max_bank = io_chunk_bytes(base_cfg.alignment_bytes);
@@ -440,6 +534,10 @@ impl RingChannel {
         Ok(Self {
             backend,
             slot: RingSlot::new(bank_idx, initial_bank, max_bank, config.alignment_bytes),
+            file_states: states.into_boxed_slice(),
+            barrier_counts: BarrierCounts::new(),
+            #[cfg(target_os = "linux")]
+            rwf_dsync_supported: true,
         })
     }
 
@@ -449,10 +547,115 @@ impl RingChannel {
             .ok_or_else(|| LimboError::InternalError("versioned storage: a missing file".into()))
     }
 
-    /// Writes `data` at `offset` (optionally syncing): unless the backend supports hardware FDP
-    /// stream placement on a small registered slab slice, bypasses `RingSlot`'s chunked bounce-copy
-    /// loop via direct positional write followed by the backend's platform durability barrier
-    /// (`F_FULLFSYNC` / `fdatasync` / `FlushFileBuffers`).
+    fn file_state(&self, local_idx: u16) -> Result<&FileSyncState> {
+        self.file_states.get(usize::from(local_idx)).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: a missing file state".into())
+        })
+    }
+
+    fn sync_only(
+        &mut self,
+        local_idx: u16,
+        hint: WriteStreamHint,
+        barrier: BarrierKind,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if !self.backend.capabilities().native_ring {
+            return sync_fd_linux(self.file(local_idx)?, barrier);
+        }
+        self.slot
+            .write_at_with_barrier(&mut *self.backend, local_idx, 0, &[], hint, Some(barrier))
+    }
+
+    fn exec_write_with_barrier(
+        &mut self,
+        local_idx: u16,
+        offset: u64,
+        data: &[u8],
+        hint: WriteStreamHint,
+        barrier: BarrierKind,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if barrier == BarrierKind::InPlaceDataSync && !data.is_empty() {
+                if self.backend.capabilities().native_ring && data.len() <= self.slot.max_bank_len {
+                    return self.slot.write_at_with_barrier(
+                        &mut *self.backend,
+                        local_idx,
+                        offset,
+                        data,
+                        hint,
+                        Some(BarrierKind::InPlaceDataSync),
+                    );
+                }
+                if self.rwf_dsync_supported {
+                    match pwritev2_dsync_all(self.file(local_idx)?, offset, data)
+                        .map_err(|e| io("a write", e))?
+                    {
+                        DsyncStatus::Done => return Ok(()),
+                        DsyncStatus::UnsupportedAt { written } => {
+                            self.rwf_dsync_supported = false;
+                            let rest = data.get(written..).ok_or(LimboError::IntegerOverflow)?;
+                            if !rest.is_empty() {
+                                let at = offset
+                                    .checked_add(
+                                        u64::try_from(written)
+                                            .map_err(|_| LimboError::IntegerOverflow)?,
+                                    )
+                                    .ok_or(LimboError::IntegerOverflow)?;
+                                pwrite_all(self.file(local_idx)?, at, rest)
+                                    .map_err(|e| io("a write", e))?;
+                            }
+                            return self.sync_only(local_idx, hint, BarrierKind::WholeFileData);
+                        }
+                    }
+                }
+                pwrite_all(self.file(local_idx)?, offset, data).map_err(|e| io("a write", e))?;
+                return self.sync_only(local_idx, hint, BarrierKind::WholeFileData);
+            }
+            if !data.is_empty()
+                && data.len() <= self.slot.max_bank_len
+                && (self.backend.capabilities().fdp_hints
+                    || self.backend.capabilities().native_ring)
+            {
+                return self.slot.write_at_with_barrier(
+                    &mut *self.backend,
+                    local_idx,
+                    offset,
+                    data,
+                    hint,
+                    Some(barrier),
+                );
+            }
+            if !data.is_empty() {
+                pwrite_all(self.file(local_idx)?, offset, data).map_err(|e| io("a write", e))?;
+            }
+            self.sync_only(local_idx, hint, barrier)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if !data.is_empty()
+                && data.len() < self.slot.max_bank_len
+                && self.backend.capabilities().fdp_hints
+            {
+                return self.slot.write_at_with_barrier(
+                    &mut *self.backend,
+                    local_idx,
+                    offset,
+                    data,
+                    hint,
+                    Some(barrier),
+                );
+            }
+            if !data.is_empty() {
+                pwrite_all(self.file(local_idx)?, offset, data).map_err(|e| io("a write", e))?;
+            }
+            self.sync_only(local_idx, hint, barrier)
+        }
+    }
+
+    /// Writes `data` at `offset` (optionally syncing), maintaining exact per-file
+    /// [`FileSyncState`] transitions across both success and failure paths.
     fn write_bytes(
         &mut self,
         local_idx: u16,
@@ -461,18 +664,42 @@ impl RingChannel {
         hint: WriteStreamHint,
         sync: bool,
     ) -> Result<()> {
-        if !sync || data.len() >= self.slot.max_bank_len || !self.backend.capabilities().fdp_hints {
-            if !data.is_empty() {
-                pwrite_all(self.file(local_idx)?, offset, data).map_err(|e| io("a write", e))?;
+        if !sync {
+            if data.is_empty() {
+                return Ok(());
             }
-            if sync {
-                self.slot
-                    .write_at(&mut *self.backend, local_idx, 0, &[], hint, true)?;
-            }
+            let end = self
+                .file_state(local_idx)?
+                .begin_unflushed_write(offset, data.len())
+                .map_err(LimboError::from)?;
+            pwrite_all(self.file(local_idx)?, offset, data).map_err(|e| io("a write", e))?;
+            self.file_state(local_idx)?.finish_written_range(end);
             return Ok(());
         }
-        self.slot
-            .write_at(&mut *self.backend, local_idx, offset, data, hint, sync)
+        let (barrier, token, end) = self
+            .file_state(local_idx)?
+            .plan_write_sync(offset, data.len())
+            .map_err(LimboError::from)?;
+        if let Err(err) = self.exec_write_with_barrier(local_idx, offset, data, hint, barrier) {
+            self.file_state(local_idx)?.record_write_sync_failed();
+            return Err(err);
+        }
+        let state = self.file_state(local_idx)?;
+        state.finish_written_range(end);
+        state.on_barrier_succeeded(barrier, token);
+        self.barrier_counts.record(barrier);
+        Ok(())
+    }
+
+    /// Issues a standalone durability barrier for `local_idx` (`FullMetadata` when
+    /// `metadata_dirty`, else `WholeFileData`).
+    fn sync_file(&mut self, local_idx: u16, hint: WriteStreamHint) -> Result<()> {
+        let (barrier, token) = self.file_state(local_idx)?.plan_sync();
+        self.sync_only(local_idx, hint, barrier)?;
+        self.file_state(local_idx)?
+            .on_barrier_succeeded(barrier, token);
+        self.barrier_counts.record(barrier);
+        Ok(())
     }
 
     /// Writes `slices` contiguously from `offset` and issues one platform durability barrier.
@@ -497,24 +724,195 @@ impl RingChannel {
         }
         let total_u64 = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
         if non_empty == 0 {
-            self.slot
-                .write_at(&mut *self.backend, local_idx, 0, &[], hint, true)?;
+            self.sync_file(local_idx, hint)?;
             return Ok(0);
         }
-        if non_empty == 1
-            && total <= self.slot.max_bank_len
-            && self.backend.capabilities().fdp_hints
-        {
-            self.slot
-                .write_at(&mut *self.backend, local_idx, offset, single, hint, true)?;
+        if non_empty == 1 {
+            self.write_bytes(local_idx, offset, single, hint, true)?;
             return Ok(total_u64);
         }
-        pwritev_all(self.file(local_idx)?, offset, slices)
-            .map_err(|e| io("a vectored write", e))?;
-        self.slot
-            .write_at(&mut *self.backend, local_idx, 0, &[], hint, true)?;
+        let (barrier, token, end) = self
+            .file_state(local_idx)?
+            .plan_write_sync(offset, total)
+            .map_err(LimboError::from)?;
+        let res = (|| -> Result<()> {
+            #[cfg(target_os = "linux")]
+            if barrier == BarrierKind::InPlaceDataSync
+                && self.rwf_dsync_supported
+                && !self.backend.capabilities().fdp_hints
+            {
+                match pwritev2_dsync_slices(self.file(local_idx)?, offset, slices)
+                    .map_err(|e| io("a vectored write", e))?
+                {
+                    DsyncStatus::Done => return Ok(()),
+                    DsyncStatus::UnsupportedAt { written } => {
+                        self.rwf_dsync_supported = false;
+                        write_remaining_slices(self.file(local_idx)?, offset, slices, written)
+                            .map_err(|e| io("a vectored write", e))?;
+                        return self.sync_only(local_idx, hint, BarrierKind::WholeFileData);
+                    }
+                }
+            }
+            pwritev_all(self.file(local_idx)?, offset, slices)
+                .map_err(|e| io("a vectored write", e))?;
+            self.sync_only(local_idx, hint, barrier)
+        })();
+        if let Err(err) = res {
+            self.file_state(local_idx)?.record_write_sync_failed();
+            return Err(err);
+        }
+        let state = self.file_state(local_idx)?;
+        state.finish_written_range(end);
+        state.on_barrier_succeeded(barrier, token);
+        self.barrier_counts.record(barrier);
         Ok(total_u64)
     }
+
+    /// Pre-allocates and zero-materializes `local_idx` to `align_up(target_len, os_page)` while
+    /// preserving any already-written bytes `[0 .. high_water_data_len)`, then runs a full
+    /// metadata durability barrier before clearing `metadata_dirty`.
+    fn preallocate_materialized(
+        &mut self,
+        local_idx: u16,
+        target_len: u64,
+        hint: WriteStreamHint,
+    ) -> Result<u64> {
+        let align = self.slot.alignment.max(PAGE_SIZE);
+        let aligned_target = align_up_u64(target_len, align)?;
+        if aligned_target == 0 {
+            return Ok(0);
+        }
+        let cur_os_len = self
+            .file(local_idx)?
+            .metadata()
+            .map_err(|e| io("a length", e))?
+            .len();
+        let state = self.file_state(local_idx)?;
+        let high_water = state.high_water_data_len().min(cur_os_len);
+        if cur_os_len >= aligned_target
+            && high_water >= aligned_target
+            && !state.is_metadata_dirty()
+            && !state.has_prior_unflushed_writes()
+            && state.durable_len() >= aligned_target
+        {
+            return Ok(cur_os_len);
+        }
+        if cur_os_len < aligned_target || high_water < aligned_target {
+            self.file_state(local_idx)?.mark_metadata_dirty();
+            if cur_os_len < aligned_target {
+                prealloc_extents(self.file(local_idx)?, cur_os_len, aligned_target)?;
+            }
+            if let Err(err) = materialize_zeros(
+                self.file(local_idx)?,
+                high_water,
+                aligned_target,
+                align,
+                self.slot.max_bank_len.max(align),
+            ) {
+                if cur_os_len < aligned_target {
+                    let _ = self.file(local_idx).map(|f| f.set_len(cur_os_len));
+                }
+                return Err(err);
+            }
+            self.file_state(local_idx)?
+                .record_materialized_range(aligned_target);
+        }
+        let final_len = cur_os_len.max(aligned_target);
+        let token = self
+            .file_state(local_idx)?
+            .plan_full_metadata_barrier(final_len);
+        if let Err(err) = self.sync_only(local_idx, hint, BarrierKind::FullMetadata) {
+            self.file_state(local_idx)?.record_write_sync_failed();
+            return Err(err);
+        }
+        self.file_state(local_idx)?
+            .on_barrier_succeeded(BarrierKind::FullMetadata, token);
+        self.barrier_counts.record(BarrierKind::FullMetadata);
+        Ok(final_len)
+    }
+}
+
+/// Allocates extents covering `[existing_len .. target_len)` using native OS primitives
+/// (`F_PREALLOCATE`+`ftruncate` via `rustix::fs::fallocate` on macOS, `fallocate(0)` on Linux,
+/// `SetEndOfFile` on Windows), falling back to `set_len` only when the filesystem does not
+/// support `fallocate`.
+fn prealloc_extents(f: &std::fs::File, existing_len: u64, target_len: u64) -> Result<()> {
+    let delta = target_len.saturating_sub(existing_len);
+    if delta == 0 {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        loop {
+            match rustix::fs::fallocate(f, rustix::fs::FallocateFlags::empty(), existing_len, delta)
+            {
+                Ok(()) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e)
+                    if e == rustix::io::Errno::OPNOTSUPP
+                        || e == rustix::io::Errno::NOTSUP
+                        || e == rustix::io::Errno::NOSYS
+                        || e == rustix::io::Errno::INVAL =>
+                {
+                    return f
+                        .set_len(target_len)
+                        .map_err(|err| io("a preallocate", err));
+                }
+                Err(e) => return Err(io("a preallocate", e.into())),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        f.set_len(target_len).map_err(|e| io("a preallocate", e))
+    }
+}
+
+/// Zero-writes `[start .. end)` in OS-page-aligned chunks up to `chunk_cap` bytes so every block
+/// is physically materialized on APFS/ext4/XFS/NTFS (advancing NTFS Valid Data Length) without
+/// disturbing any bytes in `[0 .. start)`.
+fn materialize_zeros(
+    f: &std::fs::File,
+    start: u64,
+    end: u64,
+    align: usize,
+    chunk_cap: usize,
+) -> Result<()> {
+    if start >= end {
+        return Ok(());
+    }
+    let delta = end.saturating_sub(start);
+    let align_u64 = u64::try_from(align.max(1)).map_err(|_| LimboError::IntegerOverflow)?;
+    let buf_len = usize::try_from(delta)
+        .unwrap_or(chunk_cap)
+        .min(chunk_cap.max(align))
+        .max(1);
+    let mut zeros = Vec::new();
+    zeros
+        .try_reserve_exact(buf_len)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    zeros.resize(buf_len, 0u8);
+
+    let mut at = start;
+    let rem = at.checked_rem(align_u64).unwrap_or(0);
+    if rem != 0 {
+        let head = align_u64.saturating_sub(rem).min(end.saturating_sub(at));
+        let head_usize = usize::try_from(head).map_err(|_| LimboError::IntegerOverflow)?;
+        let slice = zeros.get(..head_usize).ok_or(LimboError::IntegerOverflow)?;
+        pwrite_all(f, at, slice).map_err(|e| io("a preallocate", e))?;
+        at = at.checked_add(head).ok_or(LimboError::IntegerOverflow)?;
+    }
+    while at < end {
+        let left = end.saturating_sub(at);
+        let step = usize::try_from(left).unwrap_or(buf_len).min(buf_len);
+        let slice = zeros.get(..step).ok_or(LimboError::IntegerOverflow)?;
+        pwrite_all(f, at, slice).map_err(|e| io("a preallocate", e))?;
+        let step_u64 = u64::try_from(step).map_err(|_| LimboError::IntegerOverflow)?;
+        at = at
+            .checked_add(step_u64)
+            .ok_or(LimboError::IntegerOverflow)?;
+    }
+    Ok(())
 }
 
 /// Anchors a database directory to its identity at [`Files::open`] time so lazy `File::Spill`,
@@ -935,6 +1333,59 @@ impl Files {
         self.caps
     }
 
+    /// Snapshot of `file`'s current durability tracking state (`metadata_dirty`,
+    /// `has_prior_unflushed_writes`, `durable_len`) without activating unopened lazy channels.
+    pub fn file_sync_state(&self, file: File) -> Result<FileSyncSnapshot> {
+        match file {
+            File::Data => Ok(self.base_ring.lock().file_state(0)?.snapshot()),
+            File::Journal => Ok(self.base_ring.lock().file_state(1)?.snapshot()),
+            File::JournalNext => Ok(self.base_ring.lock().file_state(2)?.snapshot()),
+            File::Spill => match &*self.spill_ring.lock() {
+                LazyFileRing::Active(ch) => Ok(ch.file_state(0)?.snapshot()),
+                LazyFileRing::Prepared { .. } | LazyFileRing::Unopened { .. } => {
+                    Ok(FileSyncSnapshot {
+                        metadata_dirty: true,
+                        has_prior_unflushed_writes: false,
+                        durable_len: 0,
+                    })
+                }
+            },
+            File::Redo { lane, turn } => {
+                let (mu, local) = self.lane_ring(lane, turn)?;
+                match &*mu.lock() {
+                    LaneChannel::Active { ch, .. } => Ok(ch.file_state(local)?.snapshot()),
+                    LaneChannel::Unopened { .. } => Ok(FileSyncSnapshot {
+                        metadata_dirty: true,
+                        has_prior_unflushed_writes: false,
+                        durable_len: 0,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Completed durability barrier counts on the channel owning `file`.
+    pub fn barrier_counts(&self, file: File) -> Result<BarrierCounts> {
+        match file {
+            File::Data | File::Journal | File::JournalNext => {
+                Ok(self.base_ring.lock().barrier_counts)
+            }
+            File::Spill => match &*self.spill_ring.lock() {
+                LazyFileRing::Active(ch) => Ok(ch.barrier_counts),
+                LazyFileRing::Prepared { .. } | LazyFileRing::Unopened { .. } => {
+                    Ok(BarrierCounts::new())
+                }
+            },
+            File::Redo { lane, turn } => {
+                let (mu, _) = self.lane_ring(lane, turn)?;
+                match &*mu.lock() {
+                    LaneChannel::Active { ch, .. } => Ok(ch.barrier_counts),
+                    LaneChannel::Unopened { .. } => Ok(BarrierCounts::new()),
+                }
+            }
+        }
+    }
+
     fn lane_ring(&self, lane: usize, turn: usize) -> Result<(&Mutex<LaneChannel>, u16)> {
         if lane >= self.lanes || turn >= 2 {
             return Err(LimboError::InternalError(format!(
@@ -969,6 +1420,178 @@ impl Files {
                 let ch = guard.ensure_active(&self.dir, lane)?;
                 f(ch, local)
             }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum DsyncStatus {
+    Done,
+    UnsupportedAt { written: usize },
+}
+
+/// Safe single-call `pwritev2(..., RWF_DSYNC)` for in-place Linux overwrites (zero `unsafe`).
+#[cfg(target_os = "linux")]
+fn pwritev2_dsync_all(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<DsyncStatus> {
+    let mut done = 0usize;
+    while done < data.len() {
+        let Some(at) = u64::try_from(done).ok().and_then(|d| offset.checked_add(d)) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "offset overflow",
+            ));
+        };
+        let Some(rest) = data.get(done..) else {
+            break;
+        };
+        match rustix::io::pwritev2(
+            f,
+            &[std::io::IoSlice::new(rest)],
+            at,
+            rustix::io::ReadWriteFlags::DSYNC,
+        ) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "pwritev2 wrote zero bytes",
+                ));
+            }
+            Ok(n) => done = done.saturating_add(n),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) if io_ring::is_linux_rwf_dsync_unsupported(e.raw_os_error()) => {
+                return Ok(DsyncStatus::UnsupportedAt { written: done });
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(DsyncStatus::Done)
+}
+
+/// Safe vectored `pwritev2(..., RWF_DSYNC)` for in-place Linux overwrites (zero `unsafe`).
+#[cfg(target_os = "linux")]
+fn pwritev2_dsync_slices(
+    f: &std::fs::File,
+    offset: u64,
+    slices: &[&[u8]],
+) -> std::io::Result<DsyncStatus> {
+    let mut done = 0usize;
+    let mut k = 0usize;
+    let mut within = 0usize;
+    let mut io_slices: SmallVec<[std::io::IoSlice<'_>; 64]> = SmallVec::new();
+    while k < slices.len() {
+        while let Some(s) = slices.get(k) {
+            if within < s.len() {
+                break;
+            }
+            k = k.saturating_add(1);
+            within = 0;
+        }
+        if k >= slices.len() {
+            break;
+        }
+        let Some(at) = u64::try_from(done).ok().and_then(|d| offset.checked_add(d)) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "offset overflow",
+            ));
+        };
+        io_slices.clear();
+        if let Some(first) = slices.get(k).and_then(|s| s.get(within..)) {
+            if !first.is_empty() {
+                io_slices.push(std::io::IoSlice::new(first));
+            }
+        }
+        for s in slices.get(k.saturating_add(1)..).unwrap_or_default() {
+            if !s.is_empty() {
+                io_slices.push(std::io::IoSlice::new(s));
+            }
+        }
+        if io_slices.is_empty() {
+            break;
+        }
+        let wrote = match rustix::io::pwritev2(f, &io_slices, at, rustix::io::ReadWriteFlags::DSYNC)
+        {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "pwritev2 wrote zero bytes",
+                ));
+            }
+            Ok(n) => n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) if io_ring::is_linux_rwf_dsync_unsupported(e.raw_os_error()) => {
+                return Ok(DsyncStatus::UnsupportedAt { written: done });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        done = done.checked_add(wrote).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "write length overflow")
+        })?;
+        let mut left = wrote;
+        while left > 0 {
+            let room = slices.get(k).map_or(0, |s| s.len().saturating_sub(within));
+            if left < room {
+                within = within.saturating_add(left);
+                left = 0;
+            } else {
+                left = left.saturating_sub(room);
+                k = k.saturating_add(1);
+                within = 0;
+                if room == 0 && k >= slices.len() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(DsyncStatus::Done)
+}
+
+#[cfg(target_os = "linux")]
+fn write_remaining_slices(
+    f: &std::fs::File,
+    offset: u64,
+    slices: &[&[u8]],
+    skip: usize,
+) -> std::io::Result<()> {
+    let mut rem_skip = skip;
+    let mut tail: SmallVec<[&[u8]; 64]> = SmallVec::new();
+    for s in slices {
+        if rem_skip >= s.len() {
+            rem_skip = rem_skip.saturating_sub(s.len());
+            continue;
+        }
+        if let Some(part) = s.get(rem_skip..) {
+            if !part.is_empty() {
+                tail.push(part);
+            }
+        }
+        rem_skip = 0;
+    }
+    if tail.is_empty() {
+        return Ok(());
+    }
+    let at = u64::try_from(skip)
+        .ok()
+        .and_then(|d| offset.checked_add(d))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow"))?;
+    pwritev_all(f, at, &tail)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_fd_linux(f: &std::fs::File, barrier: BarrierKind) -> Result<()> {
+    let what = match barrier {
+        BarrierKind::FullMetadata => "an fsync",
+        BarrierKind::WholeFileData | BarrierKind::InPlaceDataSync => "an fdatasync",
+    };
+    loop {
+        let res = match barrier {
+            BarrierKind::FullMetadata => rustix::fs::fsync(f),
+            BarrierKind::WholeFileData | BarrierKind::InPlaceDataSync => rustix::fs::fdatasync(f),
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(io(what, e.into())),
         }
     }
 }
@@ -1305,19 +1928,10 @@ impl Disk for Files {
                 return Ok(());
             }
             let ch = guard.ensure_active(&self.dir, lane)?;
-            return ch
-                .slot
-                .write_at(&mut *ch.backend, local, 0, &[], file.stream_hint(), true);
+            return ch.sync_file(local, file.stream_hint());
         }
         self.with_active_ring(file, |ch, local_idx| {
-            ch.slot.write_at(
-                &mut *ch.backend,
-                local_idx,
-                0,
-                &[],
-                file.stream_hint(),
-                true,
-            )
+            ch.sync_file(local_idx, file.stream_hint())
         })
     }
 
@@ -1335,13 +1949,36 @@ impl Disk for Files {
                     .checked_next_power_of_two()
                     .unwrap_or(min_end)
                     .max(page);
+                ch.file_state(local)?.mark_metadata_dirty();
                 ch.file(local)?
                     .set_len(next_alloc)
                     .map_err(|e| io("a preallocate", e))?;
+                ch.file_state(local)?.record_preallocate(next_alloc);
                 *slot = (*slot).max(next_alloc);
             }
         }
         Ok(())
+    }
+
+    fn preallocate_materialized(&self, file: File, target_len: u64) -> Result<()> {
+        if let File::Redo { lane, turn } = file {
+            let (mu, local) = self.lane_ring(lane, turn)?;
+            let mut guard = mu.lock();
+            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
+            let final_len = ch.preallocate_materialized(local, target_len, file.stream_hint())?;
+            if let Some(slot) = allocated.get_mut(turn) {
+                *slot = (*slot).max(final_len);
+            }
+            return Ok(());
+        }
+        self.with_active_ring(file, |ch, local_idx| {
+            let _ = ch.preallocate_materialized(local_idx, target_len, file.stream_hint())?;
+            Ok(())
+        })
+    }
+
+    fn write_sync_in_place(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+        self.write_sync(file, offset, data)
     }
 
     fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
@@ -1429,7 +2066,10 @@ impl Disk for Files {
                 return Ok(());
             }
             let ch = guard.ensure_active(&self.dir, "spill")?;
-            return ch.file(0)?.set_len(len).map_err(|e| io("a cut", e));
+            ch.file_state(0)?.mark_metadata_dirty();
+            ch.file(0)?.set_len(len).map_err(|e| io("a cut", e))?;
+            ch.file_state(0)?.record_truncate(len);
+            return Ok(());
         }
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
@@ -1441,14 +2081,21 @@ impl Disk for Files {
                 return Ok(());
             }
             let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
+            ch.file_state(local)?.mark_metadata_dirty();
             ch.file(local)?.set_len(len).map_err(|e| io("a cut", e))?;
+            ch.file_state(local)?.record_truncate(len);
             if let Some(slot) = allocated.get_mut(turn) {
                 *slot = len;
             }
             return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {
-            ch.file(local_idx)?.set_len(len).map_err(|e| io("a cut", e))
+            ch.file_state(local_idx)?.mark_metadata_dirty();
+            ch.file(local_idx)?
+                .set_len(len)
+                .map_err(|e| io("a cut", e))?;
+            ch.file_state(local_idx)?.record_truncate(len);
+            Ok(())
         })
     }
 }
@@ -1460,11 +2107,20 @@ const SECTOR: usize = io_ring::LOGICAL_SECTOR_BYTES;
 struct SimState {
     ring: SimulatedIoRing,
     slot: RingSlot,
+    file_states: Box<[FileSyncState]>,
     /// Operations left before the simulated crash (None: never).
     budget: Option<u64>,
     crashed: bool,
     /// Operations done, crashed or not.
     done: u64,
+}
+
+impl SimState {
+    fn file_state(&self, idx: u16) -> Result<&FileSyncState> {
+        self.file_states
+            .get(usize::from(idx))
+            .ok_or_else(|| LimboError::InternalError("versioned storage: missing sim state".into()))
+    }
 }
 
 /// The files in memory, for tests: durable once flushed, crashing on demand, backed by
@@ -1487,15 +2143,27 @@ impl Simulated {
         check_lanes(lanes)?;
         let file_count =
             u16::try_from(File::count(lanes)?).map_err(|_| LimboError::IntegerOverflow)?;
-        let config = IoRingConfig::for_host(RING_QUEUE_DEPTH, 1, file_count)?.with_fdp_hints(true);
-        let bank_len = config.alignment_bytes.max(PAGE_SIZE);
+        let base_cfg = IoRingConfig::for_host(RING_QUEUE_DEPTH, 1, file_count)?;
+        let initial_bank = base_cfg.alignment_bytes.max(PAGE_SIZE);
+        let max_bank = io_chunk_bytes(base_cfg.alignment_bytes);
+        let max_banks = geometric_bank_slots(initial_bank, max_bank);
+        let config =
+            IoRingConfig::for_host(RING_QUEUE_DEPTH, max_banks, file_count)?.with_fdp_hints(true);
         let mut ring = SimulatedIoRing::open_with_probe(file_count, config, seed, None, probe)?;
-        let bank_idx = ring.register_slab_bank(bank_len)?;
+        let bank_idx = ring.register_slab_bank(initial_bank)?;
         let caps = ring.capabilities();
+        let mut file_states = Vec::new();
+        file_states
+            .try_reserve_exact(usize::from(file_count))
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for _ in 0..file_count {
+            file_states.push(FileSyncState::new_opened(0));
+        }
         Ok(Self {
             state: Mutex::new(SimState {
                 ring,
-                slot: RingSlot::new(bank_idx, bank_len, bank_len, config.alignment_bytes),
+                slot: RingSlot::new(bank_idx, initial_bank, max_bank, config.alignment_bytes),
+                file_states: file_states.into_boxed_slice(),
                 budget: None,
                 crashed: false,
                 done: 0,
@@ -1509,6 +2177,19 @@ impl Simulated {
     #[must_use]
     pub const fn capabilities(&self) -> BackendCapabilities {
         self.caps
+    }
+
+    /// Snapshot of `file`'s current durability tracking state (`metadata_dirty`,
+    /// `has_prior_unflushed_writes`, `durable_len`).
+    pub fn file_sync_state(&self, file: File) -> Result<FileSyncSnapshot> {
+        let idx = Self::file_idx(self.lanes, file)?;
+        let s = self.state.lock();
+        Ok(s.file_state(idx)?.snapshot())
+    }
+
+    /// Breakdown of executed durability barriers by [`BarrierKind`].
+    pub fn barrier_counts(&self) -> BarrierCounts {
+        self.state.lock().ring.barrier_counts()
     }
 
     /// The operations asked of it so far: a workload's count, to crash it at each.
@@ -1562,6 +2243,14 @@ impl Simulated {
         s.ring.power_cut()?;
         s.budget = None;
         s.crashed = false;
+        // Re-opening after a power cut starts every file with `metadata_dirty = true` until a
+        // fresh full metadata barrier succeeds.
+        let state = &mut *s;
+        for (i, fs) in state.file_states.iter_mut().enumerate() {
+            let idx = u16::try_from(i).map_err(|_| LimboError::IntegerOverflow)?;
+            let len = state.ring.file_len(idx)?;
+            *fs = FileSyncState::new_opened(len);
+        }
         Ok(())
     }
 
@@ -1631,14 +2320,20 @@ impl Disk for Simulated {
         Self::spend(&mut s)?;
         let idx = Self::file_idx(self.lanes, file)?;
         let state = &mut *s;
-        state.slot.write_at(
+        let end = state
+            .file_state(idx)?
+            .begin_unflushed_write(offset, data.len())
+            .map_err(LimboError::from)?;
+        state.slot.write_at_with_barrier(
             &mut state.ring,
             idx,
             offset,
             data,
             file.stream_hint(),
-            false,
-        )
+            None,
+        )?;
+        state.file_state(idx)?.finish_written_range(end);
+        Ok(())
     }
 
     fn sync(&self, file: File) -> Result<()> {
@@ -1646,9 +2341,17 @@ impl Disk for Simulated {
         Self::spend(&mut s)?;
         let idx = Self::file_idx(self.lanes, file)?;
         let state = &mut *s;
-        state
-            .slot
-            .write_at(&mut state.ring, idx, 0, &[], file.stream_hint(), true)
+        let (barrier, token) = state.file_state(idx)?.plan_sync();
+        state.slot.write_at_with_barrier(
+            &mut state.ring,
+            idx,
+            0,
+            &[],
+            file.stream_hint(),
+            Some(barrier),
+        )?;
+        state.file_state(idx)?.on_barrier_succeeded(barrier, token);
+        Ok(())
     }
 
     fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
@@ -1659,14 +2362,27 @@ impl Disk for Simulated {
             // Preserve the exact write-vs-sync crash boundary when an operation budget is armed.
             Self::spend(&mut s)?;
             let state = &mut *s;
+            let end = state
+                .file_state(idx)?
+                .begin_unflushed_write(offset, data.len())
+                .map_err(LimboError::from)?;
             state
                 .slot
-                .write_at(&mut state.ring, idx, offset, data, hint, false)?;
+                .write_at_with_barrier(&mut state.ring, idx, offset, data, hint, None)?;
+            state.file_state(idx)?.finish_written_range(end);
             Self::spend(&mut s)?;
             let state = &mut *s;
-            return state
-                .slot
-                .write_at(&mut state.ring, idx, offset, &[], hint, true);
+            let (barrier, token) = state.file_state(idx)?.plan_sync();
+            state.slot.write_at_with_barrier(
+                &mut state.ring,
+                idx,
+                offset,
+                &[],
+                hint,
+                Some(barrier),
+            )?;
+            state.file_state(idx)?.on_barrier_succeeded(barrier, token);
+            return Ok(());
         }
         s.done = s.done.saturating_add(2);
         if s.crashed {
@@ -1675,9 +2391,29 @@ impl Disk for Simulated {
             ));
         }
         let state = &mut *s;
-        state
-            .slot
-            .write_at(&mut state.ring, idx, offset, data, hint, true)
+        let (barrier, token, end) = state
+            .file_state(idx)?
+            .plan_write_sync(offset, data.len())
+            .map_err(LimboError::from)?;
+        if let Err(err) = state.slot.write_at_with_barrier(
+            &mut state.ring,
+            idx,
+            offset,
+            data,
+            hint,
+            Some(barrier),
+        ) {
+            state.file_state(idx)?.record_write_sync_failed();
+            return Err(err);
+        }
+        let fs = state.file_state(idx)?;
+        fs.finish_written_range(end);
+        fs.on_barrier_succeeded(barrier, token);
+        Ok(())
+    }
+
+    fn write_sync_in_place(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+        self.write_sync(file, offset, data)
     }
 
     fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
@@ -1692,17 +2428,24 @@ impl Disk for Simulated {
                 if slice.is_empty() {
                     continue;
                 }
+                let end = state
+                    .file_state(idx)?
+                    .begin_unflushed_write(at, slice.len())
+                    .map_err(LimboError::from)?;
                 state
                     .slot
-                    .write_at(&mut state.ring, idx, at, slice, hint, false)?;
-                let len = u64::try_from(slice.len()).map_err(|_| LimboError::IntegerOverflow)?;
-                at = at.checked_add(len).ok_or(LimboError::IntegerOverflow)?;
+                    .write_at_with_barrier(&mut state.ring, idx, at, slice, hint, None)?;
+                state.file_state(idx)?.finish_written_range(end);
+                at = end;
             }
             Self::spend(&mut s)?;
             let state = &mut *s;
-            return state
+            let (barrier, token) = state.file_state(idx)?.plan_sync();
+            state
                 .slot
-                .write_at(&mut state.ring, idx, at, &[], hint, true);
+                .write_at_with_barrier(&mut state.ring, idx, at, &[], hint, Some(barrier))?;
+            state.file_state(idx)?.on_barrier_succeeded(barrier, token);
+            return Ok(());
         }
         s.done = s.done.saturating_add(2);
         if s.crashed {
@@ -1711,24 +2454,152 @@ impl Disk for Simulated {
             ));
         }
         let state = &mut *s;
-        let last_non_empty = slices.iter().rposition(|slice| !slice.is_empty());
-        let Some(last_idx) = last_non_empty else {
-            return state
-                .slot
-                .write_at(&mut state.ring, idx, offset, &[], hint, true);
+        let mut total = 0usize;
+        let mut non_empty = 0usize;
+        let mut last_idx = None;
+        for (i, slice) in slices.iter().enumerate() {
+            if !slice.is_empty() {
+                total = total
+                    .checked_add(slice.len())
+                    .ok_or(LimboError::IntegerOverflow)?;
+                non_empty = non_empty.saturating_add(1);
+                last_idx = Some(i);
+            }
+        }
+        let Some(last_idx) = last_idx else {
+            let (barrier, token) = state.file_state(idx)?.plan_sync();
+            state.slot.write_at_with_barrier(
+                &mut state.ring,
+                idx,
+                offset,
+                &[],
+                hint,
+                Some(barrier),
+            )?;
+            state.file_state(idx)?.on_barrier_succeeded(barrier, token);
+            return Ok(());
+        };
+        let (planned, token, end) = state
+            .file_state(idx)?
+            .plan_write_sync(offset, total)
+            .map_err(LimboError::from)?;
+        // Multi-slice submissions write earlier slices unsynced; promote range-only sync to
+        // whole-file so every slice in the batch becomes durable together.
+        let barrier = if non_empty > 1 && planned == BarrierKind::InPlaceDataSync {
+            BarrierKind::WholeFileData
+        } else {
+            planned
         };
         let mut at = offset;
         for (i, slice) in slices.iter().enumerate() {
             if slice.is_empty() {
                 continue;
             }
-            let sync = i == last_idx;
-            state
-                .slot
-                .write_at(&mut state.ring, idx, at, slice, hint, sync)?;
+            let step_barrier = (i == last_idx).then_some(barrier);
+            if let Err(err) = state.slot.write_at_with_barrier(
+                &mut state.ring,
+                idx,
+                at,
+                slice,
+                hint,
+                step_barrier,
+            ) {
+                state.file_state(idx)?.record_write_sync_failed();
+                return Err(err);
+            }
             let len = u64::try_from(slice.len()).map_err(|_| LimboError::IntegerOverflow)?;
             at = at.checked_add(len).ok_or(LimboError::IntegerOverflow)?;
         }
+        let fs = state.file_state(idx)?;
+        fs.finish_written_range(end);
+        fs.on_barrier_succeeded(barrier, token);
+        Ok(())
+    }
+
+    fn preallocate(&self, file: File, min_end: u64) -> Result<()> {
+        let s = self.state.lock();
+        let idx = Self::file_idx(self.lanes, file)?;
+        let cur = s.ring.file_len(idx)?;
+        if min_end > cur {
+            // Preserve exact volatile file length semantics for existing simulator callers while
+            // marking metadata dirty so the next sync forces a full metadata barrier.
+            s.file_state(idx)?.mark_metadata_dirty();
+        }
+        Ok(())
+    }
+
+    fn preallocate_materialized(&self, file: File, target_len: u64) -> Result<()> {
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        let idx = Self::file_idx(self.lanes, file)?;
+        let align = s.slot.alignment.max(PAGE_SIZE);
+        let aligned_target = align_up_u64(target_len, align)?;
+        if aligned_target == 0 {
+            return Ok(());
+        }
+        let state = &mut *s;
+        let cur_len = state.ring.file_len(idx)?;
+        let fs = state.file_state(idx)?;
+        let high_water = fs.high_water_data_len().min(cur_len);
+        if cur_len >= aligned_target
+            && high_water >= aligned_target
+            && !fs.is_metadata_dirty()
+            && !fs.has_prior_unflushed_writes()
+            && fs.durable_len() >= aligned_target
+        {
+            return Ok(());
+        }
+        if cur_len < aligned_target || high_water < aligned_target {
+            state.file_state(idx)?.mark_metadata_dirty();
+            let chunk_cap = state.slot.max_bank_len.max(align);
+            let delta = aligned_target.saturating_sub(high_water);
+            let buf_len = usize::try_from(delta)
+                .unwrap_or(chunk_cap)
+                .min(chunk_cap)
+                .max(1);
+            let mut zeros = Vec::new();
+            zeros
+                .try_reserve_exact(buf_len)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            zeros.resize(buf_len, 0u8);
+            let mut at = high_water;
+            while at < aligned_target {
+                let left = aligned_target.saturating_sub(at);
+                let step = usize::try_from(left).unwrap_or(buf_len).min(buf_len);
+                let slice = zeros.get(..step).ok_or(LimboError::IntegerOverflow)?;
+                state.slot.write_at_with_barrier(
+                    &mut state.ring,
+                    idx,
+                    at,
+                    slice,
+                    file.stream_hint(),
+                    None,
+                )?;
+                let step_u64 = u64::try_from(step).map_err(|_| LimboError::IntegerOverflow)?;
+                at = at
+                    .checked_add(step_u64)
+                    .ok_or(LimboError::IntegerOverflow)?;
+            }
+            state
+                .file_state(idx)?
+                .record_materialized_range(aligned_target);
+        }
+        let final_len = cur_len.max(aligned_target);
+        let token = state.file_state(idx)?.plan_full_metadata_barrier(final_len);
+        if let Err(err) = state.slot.write_at_with_barrier(
+            &mut state.ring,
+            idx,
+            0,
+            &[],
+            file.stream_hint(),
+            Some(BarrierKind::FullMetadata),
+        ) {
+            state.file_state(idx)?.record_write_sync_failed();
+            return Err(err);
+        }
+        state
+            .file_state(idx)?
+            .on_barrier_succeeded(BarrierKind::FullMetadata, token);
         Ok(())
     }
 
@@ -1743,7 +2614,10 @@ impl Disk for Simulated {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
         let idx = Self::file_idx(self.lanes, file)?;
-        s.ring.truncate_file(idx, len)
+        s.file_state(idx)?.mark_metadata_dirty();
+        s.ring.truncate_file(idx, len)?;
+        s.file_state(idx)?.record_truncate(len);
+        Ok(())
     }
 }
 

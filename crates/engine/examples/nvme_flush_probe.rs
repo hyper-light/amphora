@@ -12,6 +12,7 @@
 //! round reads back each block it wrote and checks its CRC32C. M7 is a reference only: its barrier
 //! does not survive a power cut.
 
+use amphora_engine::storage::versioned::disk::{Disk, File as DiskFile, Files};
 use amphora_engine::storage::versioned::io_ring::{
     self, IoCompletion, IoRingBackend, IoRingConfig, NativeProbeFailure, ProbeOverride,
     RegisteredSlice, SyncMode, WriteStreamHint,
@@ -379,6 +380,8 @@ enum Unit {
     /// `pwrite` on the calling thread, then a barrier.
     Direct(Barrier),
     Ring(Ring, Trips),
+    /// `Disk::preallocate_materialized` + `Disk::write_sync_in_place` end-to-end on `Files`.
+    DiskInPlace(Box<Files>),
     /// Linux: one `pwritev2(.., RWF_DSYNC)` on an `O_DIRECT` fd.
     #[cfg(target_os = "linux")]
     DirectDsync,
@@ -468,6 +471,13 @@ impl Slots {
                 barrier.run(f)?;
             }
             Unit::Ring(ring, trips) => ring.write(self.buf.bytes(), off, *trips)?,
+            Unit::DiskInPlace(files) => {
+                files.write_sync_in_place(
+                    DiskFile::Redo { lane: 0, turn: 0 },
+                    off,
+                    self.buf.bytes(),
+                )?;
+            }
             #[cfg(target_os = "linux")]
             Unit::DirectDsync => {
                 let f = self.file.as_ref().ok_or("slot file missing")?;
@@ -1030,6 +1040,38 @@ fn ring_slots(
     ))
 }
 
+fn disk_in_place_slots(dir: &Path, block: usize) -> Res<(Body, String)> {
+    let sub = dir.join("m1d_disk");
+    std::fs::create_dir_all(&sub)?;
+    let files = Files::open(&sub, 1)?;
+    let redo = DiskFile::Redo { lane: 0, turn: 0 };
+    let len = u64::try_from(block)?
+        .checked_mul(u64::try_from(UNITS)?)
+        .ok_or("size overflow")?;
+    files.preallocate_materialized(redo, len)?;
+    if files.file_sync_state(redo)?.metadata_dirty {
+        return Err("metadata_dirty must clear after preallocate_materialized".into());
+    }
+    let caps = files.capabilities();
+    let described = match caps.fallback_reason {
+        Some(why) => format!("portable backend ({why})"),
+        None if caps.native_ring => "native ring".into(),
+        None => "portable backend".into(),
+    };
+    Ok((
+        Body::Slots(Slots {
+            file: None,
+            path: sub.join("redo-0-0"),
+            payload: block,
+            prep: Prep::Materialized,
+            unit: Unit::DiskInPlace(Box::new(files)),
+            buf: Aligned::new(block, block)?,
+            readback: Readback::Cached,
+        }),
+        described,
+    ))
+}
+
 fn direct_slots(dir: &Path, block: usize) -> Res<(Body, &'static str)> {
     let path = dir.join("m4.direct");
     drop(materialized(&path, block)?);
@@ -1224,6 +1266,18 @@ fn modes(dir: &Path, geo: &Geometry, want: &dyn Fn(&str) -> bool) -> Vec<Mode> {
             ProbeOverride::Auto,
         ));
         push(id, format!("production ring ({how}): {what}, aligned {block} B in-place overwrite, {FULL_BARRIER}"), true, 1, block, body);
+    }
+
+    if want("M1d") {
+        let (body, how) = split(disk_in_place_slots(dir, block));
+        push(
+            "M1d",
+            format!("Disk::preallocate_materialized + Disk::write_sync_in_place ({how}): aligned {block} B in-place overwrite, {FULL_BARRIER}"),
+            true,
+            1,
+            block,
+            body,
+        );
     }
 
     for (id, second_pass, which) in [("M2a", false, "first"), ("M2b", true, "second")] {
