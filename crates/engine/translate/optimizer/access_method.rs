@@ -986,26 +986,6 @@ fn consider_in_seek_access_method(
     .transpose()
 }
 
-/// Computes `floor((1 - selectivity) * total)` clamped to `total - 1` without float-to-int casts.
-fn scale_granules_skipped(total_granules: u64, selectivity: f64) -> u64 {
-    if total_granules <= 1 || !selectivity.is_finite() || selectivity >= 1.0 {
-        return 0;
-    }
-    let skip_fraction = (1.0 - selectivity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    let target = (total_granules as f64) * skip_fraction;
-    let mut lo = 0u64;
-    let mut hi = total_granules.saturating_sub(1);
-    while lo < hi {
-        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) >> 1);
-        if (mid as f64) <= target {
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
-        }
-    }
-    lo
-}
-
 struct ColumnarScanInputs<'a> {
     rhs_table: &'a JoinedTable,
     rhs_constraints: &'a TableConstraints,
@@ -1018,9 +998,10 @@ struct ColumnarScanInputs<'a> {
     columnar_catalog: ColumnarCatalog<'a>,
 }
 
-/// Evaluates an `AccessMethodParams::ColumnarScan` candidate for a table declared `COLUMNAR`
-/// on versioned storage, costing zone-map granule skipping (`skipped_granules / total_granules`),
-/// column projection width, queued deltas, and measured copy-vs-row scan rates via `column_path`.
+/// Evaluates an `AccessMethodParams::ColumnarScan` candidate for a single-table `COLUMNAR`
+/// aggregate when an exact column copy actually exists, costing real zone-map granule skipping
+/// (`skipped_granules / total_granules`), column projection width, queued deltas, and measured
+/// copy-vs-row scan rates via `column_path`.
 fn consider_columnar_scan(inputs: ColumnarScanInputs<'_>) -> Result<Option<AccessMethod>> {
     let ColumnarScanInputs {
         rhs_table,
@@ -1085,21 +1066,44 @@ fn consider_columnar_scan(inputs: ColumnarScanInputs<'_>) -> Result<Option<Acces
         }
     }
 
+    let is_rowid_point = local_filters.iter().any(|c| {
+        c.is_rowid
+            && matches!(
+                c.operator,
+                ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
+            )
+    });
+
     let local_selectivity = if local_filters.is_empty() {
         1.0
     } else {
         constraints_selectivity(local_filters.iter().copied(), &[], params).clamp(0.0, 1.0)
     };
 
-    let hint = columnar_catalog.plan_hint(btree.root_page);
-    if let Some(h) = hint {
-        if !h.exact {
-            return Ok(None);
-        }
+    let zone_filters = crate::translate::parallel::columnar_zone_filters(
+        &btree,
+        rhs_table.internal_id,
+        where_clause,
+    );
+    let rowid_alias = btree.get_rowid_alias_column().map(|(at, _)| at);
+    let reals: Vec<usize> = btree
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.affinity() == Affinity::Real)
+        .map(|(at, _)| at)
+        .collect();
+    let Some(hint) =
+        columnar_catalog.plan_hint(btree.root_page, rowid_alias, &reals, &zone_filters)
+    else {
+        return Ok(None);
+    };
+    if !hint.exact {
+        return Ok(None);
     }
 
-    let total_granules = hint.map_or(0, |h| h.total_granules);
-    let skipped_granules = scale_granules_skipped(total_granules, local_selectivity);
+    let total_granules = hint.total_granules;
+    let skipped_granules = hint.skipped_granules.min(total_granules);
     let granule_keep_ratio = if total_granules > 0 {
         let kept = total_granules.saturating_sub(skipped_granules);
         (kept as f64 / total_granules as f64).clamp(0.0, 1.0)
@@ -1107,55 +1111,63 @@ fn consider_columnar_scan(inputs: ColumnarScanInputs<'_>) -> Result<Option<Acces
         1.0
     };
 
-    let copy_to_row_ratio = if let Some(h) = hint {
-        match (h.copy_nanos_per_row, h.rows_nanos_per_row) {
-            (Some(copy_ns), Some(row_ns)) if row_ns > 0.0 && copy_ns.is_finite() => {
-                let seek_ns = if params.cpu_cost_per_row > 0.0 {
-                    row_ns * (params.cpu_cost_per_rowid_seek / params.cpu_cost_per_row)
-                } else {
-                    row_ns
-                };
-                let table_rows = h.rows.saturating_add(h.queued) as f64;
-                let is_point = local_filters.iter().any(|c| {
-                    c.is_rowid
-                        && matches!(
-                            c.operator,
-                            ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
-                        )
-                });
-                let shape = if is_point {
-                    column_path::Shape::Point
-                } else if local_selectivity < 1.0 {
-                    column_path::Shape::Range {
-                        rows: (table_rows * local_selectivity).max(1.0),
-                    }
-                } else {
-                    column_path::Shape::Whole
-                };
-                let choice = column_path::choose(
-                    true,
-                    shape,
-                    table_rows,
-                    column_path::RowRates {
-                        row: row_ns,
-                        seek: seek_ns,
-                    },
-                    column_path::CopyView {
-                        exact: h.exact,
-                        reads: (h.rows as f64) * granule_keep_ratio,
-                        queued: h.queued as f64,
-                        nanos_per_row: Some(copy_ns),
-                    },
-                );
-                if choice.path != column_path::Path::Copy {
-                    return Ok(None);
-                }
-                Some(copy_ns / row_ns)
-            }
-            _ => None,
+    let table_rows = hint.rows.saturating_add(hint.queued) as f64;
+    let shape = if is_rowid_point {
+        column_path::Shape::Point
+    } else if !constraint_refs.is_empty() {
+        let range_sel = constraints_selectivity(
+            constraint_refs
+                .iter()
+                .flat_map(|r| {
+                    [
+                        r.eq.as_ref().map(|e| e.constraint_pos),
+                        r.lower_bound,
+                        r.upper_bound,
+                    ]
+                    .into_iter()
+                    .flatten()
+                })
+                .filter_map(|idx| rhs_constraints.constraints.get(idx)),
+            &[],
+            params,
+        )
+        .clamp(0.0, 1.0);
+        column_path::Shape::Range {
+            rows: (table_rows * range_sel).max(1.0),
         }
     } else {
-        None
+        column_path::Shape::Whole
+    };
+
+    let copy_to_row_ratio = match (hint.copy_nanos_per_row, hint.rows_nanos_per_row) {
+        (Some(copy_ns), Some(row_ns)) if row_ns > 0.0 && copy_ns.is_finite() => {
+            let seek_ns = if params.cpu_cost_per_row > 0.0 {
+                row_ns * (params.cpu_cost_per_rowid_seek / params.cpu_cost_per_row)
+            } else {
+                row_ns
+            };
+            let choice = column_path::choose(
+                true,
+                shape,
+                table_rows,
+                column_path::RowRates {
+                    row: row_ns,
+                    seek: seek_ns,
+                },
+                column_path::CopyView {
+                    exact: hint.exact,
+                    reads: (hint.rows as f64) * granule_keep_ratio,
+                    queued: hint.queued as f64,
+                    nanos_per_row: Some(copy_ns),
+                },
+            );
+            if choice.path != column_path::Path::Copy {
+                return Ok(None);
+            }
+            Some(copy_ns / row_ns)
+        }
+        _ if shape == column_path::Shape::Point => return Ok(None),
+        _ => None,
     };
 
     let total_columns = btree.columns().len().max(1);
@@ -1164,7 +1176,7 @@ fn consider_columnar_scan(inputs: ColumnarScanInputs<'_>) -> Result<Option<Acces
         .iter()
         .count()
         .clamp(1, total_columns);
-    let queued_rows = hint.map_or(0, |h| h.queued);
+    let queued_rows = hint.queued;
 
     let cost = estimate_columnar_scan_cost(
         *base_row_count,
@@ -1226,22 +1238,9 @@ fn cost_with_where_work(
     input_cardinality: f64,
     params: &CostModelParams,
 ) -> Cost {
-    let effective_rows = match &method.params {
-        AccessMethodParams::ColumnarScan {
-            skipped_granules,
-            total_granules,
-            ..
-        } if *total_granules > 0 => {
-            let keep = (total_granules.saturating_sub(*skipped_granules) as f64
-                / *total_granules as f64)
-                .clamp(0.0, 1.0);
-            method.estimated_rows_per_outer_row * keep
-        }
-        _ => method.estimated_rows_per_outer_row,
-    };
     method.cost
         + where_work_cost(
-            effective_rows,
+            method.estimated_rows_per_outer_row,
             &method.consumed_where_terms,
             ready_where,
             input_cardinality,

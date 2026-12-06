@@ -112,9 +112,14 @@ impl ColumnarCatalog<'_> {
     pub(crate) fn plan_hint(
         self,
         root_page: i64,
+        rowid_alias: Option<usize>,
+        reals: &[usize],
+        filters: &[crate::storage::versioned::columns::scan::Filter],
     ) -> Option<crate::storage::versioned::columns_sql::ColumnarPlanHint> {
         let storage = self.0?;
-        storage.copies.plan_hint(root_page, storage.db())
+        storage
+            .copies
+            .plan_hint(root_page, storage.db(), rowid_alias, reals, filters)
     }
 }
 

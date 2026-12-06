@@ -119,6 +119,17 @@ fn query_exact(
     Ok(rows)
 }
 
+fn query_rows_read(conn: &Arc<Connection>, sql: &str) -> u64 {
+    let mut stmt = conn.prepare(sql).unwrap();
+    stmt.run_with_row_callback(|_| Ok(())).unwrap();
+    stmt.metrics().rows_read
+}
+
+fn explain_plan_text(conn: &Arc<Connection>, sql: &str) -> String {
+    let rows = query_exact(conn, &format!("EXPLAIN QUERY PLAN {sql}"), &[]).unwrap();
+    format!("{rows:?}")
+}
+
 fn has_morsel_aggregate(conn: &Arc<Connection>, sql: &str) -> bool {
     let mut stmt = conn.prepare(format!("EXPLAIN {sql}")).unwrap();
     let mut found = false;
@@ -339,11 +350,66 @@ fn versioned_row_table_morsel_parallel_sqlite_and_postgres_oracle_parity() {
     }
 }
 
+/// Parallel `SUM` on both SQLite and PostgreSQL dialects reads each row exactly once (never
+/// scanning the table twice via fused-pipeline fallback) on both versioned and pager-backed
+/// storage.
+#[test]
+fn parallel_sum_single_pass_rows_read_sqlite_and_postgres_versioned_and_pager() {
+    for dialect in [EngineDialect::Sqlite, EngineDialect::Postgres] {
+        let int_ty = dialect.int_type();
+        for use_versioned in [true, false] {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = Database::open_file(io, ":memory:", dialect.make()).unwrap();
+            let opts = if use_versioned {
+                ConnectOpts::new().with_versioned_storage()
+            } else {
+                ConnectOpts::new()
+            };
+            let conn = db.connect(opts).unwrap();
+            conn.execute(format!(
+                "CREATE TABLE t (id {int_ty} PRIMARY KEY, v {int_ty})"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO t SELECT value, (value % 100) - 25 FROM generate_series(1, 5000)",
+            )
+            .unwrap();
+            conn.set_parallel_mode(ParallelMode::On);
+
+            for sql in [
+                "SELECT SUM(v) FROM t",
+                "SELECT SUM(v), COUNT(*) FROM t",
+                "SELECT SUM(v), MIN(v), MAX(v), COUNT(*) FROM t",
+            ] {
+                assert!(
+                    has_morsel_aggregate(&conn, sql),
+                    "{dialect:?} versioned={use_versioned} must emit MorselAggregate for {sql}"
+                );
+                let before = conn.morsel_body_rows();
+                let got = query_exact(&conn, sql, &[]).unwrap();
+                let delta = conn.morsel_body_rows() - before;
+                assert_eq!(
+                    delta, 5000,
+                    "{dialect:?} versioned={use_versioned} {sql} must read 5,000 rows in one pass (got {delta})"
+                );
+                // Independent arithmetic oracle: sum_{i=0..99} (i - 25) = 2450, * 50 = 122500.
+                assert_eq!(
+                    got[0][0],
+                    ExactCell::Int(122_500),
+                    "{dialect:?} versioned={use_versioned} {sql} unexpected sum"
+                );
+            }
+        }
+    }
+}
+
 /// PostgreSQL dialect `SELECT SUM(v), COUNT(*), MIN(v), MAX(v) FROM col_tbl WHERE k BETWEEN ? AND ?`
 /// takes the columnar granule zone-map skipping path (`copy_counts().copy > 0` and
-/// `copy_counts().skipped_granules > 0`) with exact PG `22003` overflow and NULL parity.
+/// `copy_counts().skipped_granules > 0`), with NULL parity and consistent SQLSTATE `22003`
+/// integer-sum overflow refusal across serial, morsel, and columnar paths (noting PostgreSQL 19
+/// widens `sum(bigint)` to `numeric`).
 #[test]
-fn postgres_columnar_zone_map_skipping_overflow_22003_and_null_parity() {
+fn postgres_columnar_zone_map_skipping_consistent_22003_overflow_and_null_parity() {
     let (_db_col, col) = open_versioned(EngineDialect::Postgres);
     let (_db_row, row) = open_versioned(EngineDialect::Postgres);
 
@@ -426,19 +492,27 @@ fn postgres_columnar_zone_map_skipping_overflow_22003_and_null_parity() {
         ]])
     );
 
-    // Exact PG SQLSTATE 22003 overflow parity on BOTH columnar copy AND serial VDBE oracle.
+    // Consistent PG SQLSTATE 22003 overflow refusal across serial, morsel, and columnar paths
+    // (PostgreSQL 19 widens `sum(bigint)` to `numeric`; Amphora refuses past `i64::MAX` consistently).
     let ovf_params = [Value::from_i64(7001), Value::from_i64(7002)];
     let col_ovf = query_exact(&col, sql, &ovf_params);
     let row_ovf = query_exact(&row, sql, &ovf_params);
+    row.set_parallel_mode(ParallelMode::On);
+    let morsel_ovf = query_exact(&row, sql, &ovf_params);
     assert_eq!(
         row_ovf,
         Err(ExactErr::Pg22003),
         "PG serial VDBE SUM overflow must return SQLSTATE 22003"
     );
     assert_eq!(
+        morsel_ovf,
+        Err(ExactErr::Pg22003),
+        "PG morsel parallel SUM overflow must consistently return SQLSTATE 22003"
+    );
+    assert_eq!(
         col_ovf,
         Err(ExactErr::Pg22003),
-        "PG columnar copy SUM overflow must return SQLSTATE 22003"
+        "PG columnar copy SUM overflow must consistently return SQLSTATE 22003"
     );
 }
 
@@ -530,9 +604,97 @@ fn multi_table_join_involving_columnar_table_sqlite_and_postgres() {
     }
 }
 
+/// On an unclustered indexed `COLUMNAR` table (`k = id % 50`, where every granule holds `k = 37`),
+/// non-aggregate lookups MUST stay on `SEARCH w USING INDEX idx_w_k` reading 100 rows (never 5,000)
+/// both BEFORE and AFTER the column copy is built and hot, and selective aggregates with no copy
+/// built MUST also use the index instead of an unbuilt-copy discount.
+#[test]
+fn unclustered_columnar_index_seeks_and_absent_copy_never_full_scan() {
+    for dialect in [EngineDialect::Sqlite, EngineDialect::Postgres] {
+        let int_ty = dialect.int_type();
+        let (_db_col, col) = open_versioned(dialect);
+        let (_db_row, row) = open_versioned(dialect);
+
+        let ddl = format!(
+            "CREATE TABLE w (id {int_ty} PRIMARY KEY, k {int_ty}, v {int_ty}, \
+             c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, c5 TEXT, c6 TEXT, c7 TEXT, c8 TEXT, c9 TEXT)"
+        );
+        col.execute(format!("{ddl} COLUMNAR")).unwrap();
+        row.execute(&ddl).unwrap();
+
+        let fill = "INSERT INTO w SELECT value, value % 50, value * 3, \
+                    'aaaaaaaaaa', 'bbbbbbbbbb', 'cccccccccc', 'dddddddddd', 'eeeeeeeeee', \
+                    'ffffffffff', 'gggggggggg', 'hhhhhhhhhh', 'iiiiiiiiii' \
+                    FROM generate_series(1, 5000)";
+        for c in [&col, &row] {
+            c.execute(fill).unwrap();
+            c.execute("CREATE INDEX idx_w_k ON w (k)").unwrap();
+            c.execute("ANALYZE").unwrap();
+        }
+
+        let lookup_sql = "SELECT id, v FROM w WHERE k = 37";
+        let agg_sql = "SELECT SUM(v), COUNT(*) FROM w WHERE k = 37";
+
+        // 1. Before any column copy exists: BOTH non-aggregate lookup and selective aggregate
+        //    must pick `idx_w_k` (zero unbuilt-copy discount).
+        assert!(
+            explain_plan_text(&col, lookup_sql).contains("idx_w_k"),
+            "{dialect:?} non-aggregate on unclustered COLUMNAR table (no copy) lost idx_w_k: {}",
+            explain_plan_text(&col, lookup_sql)
+        );
+        assert!(
+            explain_plan_text(&col, agg_sql).contains("idx_w_k"),
+            "{dialect:?} selective aggregate with no copy built must pick idx_w_k: {}",
+            explain_plan_text(&col, agg_sql)
+        );
+        assert_eq!(
+            query_rows_read(&col, lookup_sql),
+            100,
+            "{dialect:?} non-aggregate (no copy) must read 100 indexed rows, not 5,000"
+        );
+        assert_eq!(
+            query_rows_read(&col, lookup_sql),
+            query_rows_read(&row, lookup_sql)
+        );
+        assert_eq!(
+            query_exact(&col, lookup_sql, &[]),
+            query_exact(&row, lookup_sql, &[])
+        );
+
+        // 2. Build and heat the column copy via whole-table aggregates.
+        for _ in 0..8 {
+            let _ =
+                query_exact(&col, "SELECT SUM(v), COUNT(*), MIN(v), MAX(v) FROM w", &[]).unwrap();
+        }
+        let counts = col.versioned_storage().unwrap().copy_counts();
+        assert!(
+            counts.kept >= 1 && counts.copy > 0,
+            "{dialect:?} column copy must be built and hot: {counts:?}"
+        );
+
+        // 3. Steady state (copy built & hot): non-aggregate lookup MUST STILL pick `idx_w_k` and
+        //    read exactly 100 rows (never 5,000).
+        let hot_plan = explain_plan_text(&col, lookup_sql);
+        assert!(
+            hot_plan.contains("idx_w_k"),
+            "{dialect:?} non-aggregate with hot copy lost idx_w_k: {hot_plan}"
+        );
+        assert_eq!(
+            query_rows_read(&col, lookup_sql),
+            100,
+            "{dialect:?} non-aggregate with hot copy must read 100 rows, not 5,000"
+        );
+        assert_eq!(
+            query_exact(&col, lookup_sql, &[]),
+            query_exact(&row, lookup_sql, &[])
+        );
+    }
+}
+
 /// Cost-based `AccessMethodParams::ColumnarScan` lets BOTH SQLite and PostgreSQL pick columnar
-/// granule scans for wide filtered range aggregates (even when a non-covering secondary index
-/// exists on `k`), while keeping point lookups on row B-tree seeks.
+/// granule scans for filtered range aggregates on a clustered `COLUMNAR` table once an exact copy
+/// with real multi-granule zone maps exists, while keeping unbuilt-copy queries, point lookups,
+/// and non-aggregate lookups on row/index seeks.
 #[test]
 fn columnar_scan_access_method_chosen_by_cost_on_pg_and_sqlite() {
     for dialect in [EngineDialect::Sqlite, EngineDialect::Postgres] {
@@ -549,8 +711,9 @@ fn columnar_scan_access_method_chosen_by_cost_on_pg_and_sqlite() {
 
         // 50 contiguous zones of 100 rows each (k in 0..=49, 2% selectivity):
         // - Non-COLUMNAR `row` prefers `idx_wide_k` (100 seeks << 5,000 full 12-column row scan).
-        // - `COLUMNAR` `col` prefers `ColumnarScan` (reads 2 of 12 columns + zone-map skips
-        //   non-matching granules, beating non-covering `idx_wide_k` on BOTH SQLite and PG).
+        // - `COLUMNAR` `col` starts on `idx_wide_k` before any copy exists; once the copy is built
+        //   and refined to multiple granules, real zone-map summaries prove non-matching granules
+        //   are skipped, so `ColumnarScan` beats non-covering `idx_wide_k` on BOTH SQLite and PG.
         let fill = "INSERT INTO wide_col SELECT value, (value - 1) / 100, value * 3, \
                     'aaaaaaaaaa', 'bbbbbbbbbb', 'cccccccccc', 'dddddddddd', 'eeeeeeeeee', \
                     'ffffffffff', 'gggggggggg', 'hhhhhhhhhh', 'iiiiiiiiii' \
@@ -573,33 +736,64 @@ fn columnar_scan_access_method_chosen_by_cost_on_pg_and_sqlite() {
             query_exact(&row, point_sql, &[])
         );
 
-        // Selective aggregate on indexed non-covering column `k`:
         let wide_sql = "SELECT SUM(v), COUNT(*), MIN(v), MAX(v) FROM wide_col WHERE k = 37";
-        let row_eqp = query_exact(&row, &format!("EXPLAIN QUERY PLAN {wide_sql}"), &[]).unwrap();
+        let row_eqp = explain_plan_text(&row, wide_sql);
         assert!(
-            format!("{row_eqp:?}").contains("idx_wide_k"),
-            "{dialect:?} row-table control should pick idx_wide_k: {row_eqp:?}"
+            row_eqp.contains("idx_wide_k"),
+            "{dialect:?} row-table control should pick idx_wide_k: {row_eqp}"
         );
+        // Before copy is built, selective aggregate uses `idx_wide_k` (no unbuilt-copy discount).
+        assert!(
+            explain_plan_text(&col, wide_sql).contains("idx_wide_k"),
+            "{dialect:?} before copy exists, selective aggregate must pick idx_wide_k"
+        );
+
+        // Warm and refine the copy via whole-table & wide-range (50%) aggregates so real
+        // multi-granule zone-map summaries exist on `k`.
+        for _ in 0..3 {
+            let _ = query_exact(&col, "SELECT SUM(v), COUNT(*) FROM wide_col", &[]).unwrap();
+        }
+        for _ in 0..3 {
+            let _ = query_exact(
+                &col,
+                "SELECT SUM(v), COUNT(*) FROM wide_col WHERE k >= 25",
+                &[],
+            )
+            .unwrap();
+        }
+
+        // Now with an exact copy & real zone maps, selective aggregate picks ColumnarScan cleanly.
         assert!(
             has_morsel_aggregate(&col, wide_sql),
-            "{dialect:?} COLUMNAR table must pick ColumnarScan (MorselAggregate) over non-covering idx_wide_k"
+            "{dialect:?} clustered COLUMNAR table with hot copy must pick ColumnarScan (MorselAggregate) over non-covering idx_wide_k"
         );
         let want = query_exact(&row, wide_sql, &[]);
-        for _ in 0..6 {
+        let before_counts = col.versioned_storage().unwrap().copy_counts();
+        for _ in 0..4 {
             assert_eq!(
                 query_exact(&col, wide_sql, &[]),
                 want,
                 "{dialect:?} wide range columnar cost-selected query mismatch"
             );
         }
-        let counts = col.versioned_storage().unwrap().copy_counts();
+        let after_counts = col.versioned_storage().unwrap().copy_counts();
         assert!(
-            counts.copy > 0,
-            "{dialect:?} optimizer must choose ColumnarScan over non-covering secondary index: {counts:?}"
+            after_counts.copy > before_counts.copy,
+            "{dialect:?} optimizer must execute wide_sql on columnar copy: before={before_counts:?}, after={after_counts:?}"
         );
         assert!(
-            counts.skipped_granules > 0,
-            "{dialect:?} ColumnarScan must skip granules via zone maps: {counts:?}"
+            after_counts.skipped_granules > before_counts.skipped_granules,
+            "{dialect:?} ColumnarScan must skip granules via real zone maps: before={before_counts:?}, after={after_counts:?}"
         );
+
+        // Even with hot clustered copy, non-aggregate lookup and PK point lookup stay on seeks.
+        let non_agg_sql = "SELECT id, v FROM wide_col WHERE k = 37";
+        assert!(
+            explain_plan_text(&col, non_agg_sql).contains("idx_wide_k"),
+            "{dialect:?} non-aggregate lookup on clustered COLUMNAR must stay on idx_wide_k"
+        );
+        assert_eq!(query_rows_read(&col, non_agg_sql), 100);
+        assert!(!has_morsel_aggregate(&col, point_sql));
+        assert_eq!(query_rows_read(&col, point_sql), 1);
     }
 }

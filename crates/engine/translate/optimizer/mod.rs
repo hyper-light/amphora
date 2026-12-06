@@ -1268,6 +1268,8 @@ fn find_select_plan_form(
             .and_then(|limit| limit_row_goal(limit, plan.offset.as_deref()))
     })
     .flatten();
+    let allow_columnar_scan = resolver.versioned_storage().is_some()
+        && crate::translate::parallel::column_copy_eligible(plan);
     let table_plan = find_table_access_plan(
         schema,
         resolver,
@@ -1285,6 +1287,7 @@ fn find_select_plan_form(
         cost_limit,
         hashed_aggregates,
         row_goal,
+        allow_columnar_scan,
     )?;
 
     if matches!(plan.simple_aggregate, Some(SimpleAggregate::MinMax(_)))
@@ -3199,6 +3202,7 @@ fn optimize_table_access(
         None,
         None,
         None,
+        false,
     )?
     else {
         return Ok(None);
@@ -3242,6 +3246,8 @@ fn find_table_access_plan(
     // Amphora: the rows a one-table read may stop after (decisions 16 and 17), None to read to the
     // end.
     row_goal: Option<cost::RowGoal>,
+    // Whether the statement is a single-table COLUMNAR aggregate eligible to execute on a column copy.
+    allow_columnar_scan: bool,
 ) -> Result<Option<TableAccessPlan>> {
     // When optimizer_params feature is enabled, use lazily-loaded params (cached process-wide).
     // Otherwise, use the compile-time static for zero overhead.
@@ -3482,7 +3488,11 @@ fn find_table_access_plan(
         carried_order: carried_order.as_deref(),
         carried_margin: resolver.join_margin(),
         left_join_probes: resolver.bushy_left_join_probes(),
-        columnar_catalog: ColumnarCatalog(resolver.versioned_storage()),
+        columnar_catalog: ColumnarCatalog(if allow_columnar_scan {
+            resolver.versioned_storage()
+        } else {
+            None
+        }),
     };
 
     let Some(best_join_order_result) = compute_best_join_order_with_context(
@@ -3735,7 +3745,7 @@ fn plan_unmatched_right_rows(
                 carried_margin: 0.0,
                 // A RIGHT or FULL JOIN plans no bushy plan (`join::bushy_core`).
                 left_join_probes: false,
-                columnar_catalog: ColumnarCatalog(resolver.versioned_storage()),
+                columnar_catalog: ColumnarCatalog(None),
             },
             &where_clause_for_unmatched_rows,
             // The result subroutine evaluates all WHERE terms after matching.

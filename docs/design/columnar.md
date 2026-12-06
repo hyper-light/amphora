@@ -184,16 +184,21 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    versioned storage's redo records [c1]; a replica can run the same core once the entries it
    applies carry rows, which today they don't [c6]. Whether copies live on replicas that don't vote,
    as TiFlash's do [c55][c56], is placement's choice (CP-T1.9).
-8. **Dialect-exact answers, bit for bit, or the rows answer** (lane C3, AC-T1.8). The translator
-   hands the copies a one-table statement's filter, GROUP BY and aggregates on both SQLite and
-   PostgreSQL dialects for tables declared `COLUMNAR` (`translate/parallel.rs`), with dialect-exact
-   integer overflow (`LimboError::IntegerOverflow` on SQLite and SQLSTATE `22003` on PostgreSQL).
-   The optimizer models `AccessMethodParams::ColumnarScan` in `translate/optimizer/cost.rs` using
-   granule zone-map skipping, column projection width, queued deltas, and measured copy-vs-row scan
-   rates so both dialects pick columnar scans over non-covering indexes when cheaper while keeping
-   point lookups on row B-tree seeks. When `ParallelMode::On` is enabled on versioned storage, row
-   tables, multi-table joins, and declined columnar queries execute via lock-free B-link key-range
-   morsels pinned to the query's MVCC snapshot. Beyond COUNT, MIN, MAX, SUM
+8. **Dialect-consistent answers, bit for bit, or the rows answer** (lane C3, AC-T1.8). The
+   translator hands the copies a one-table statement's filter, GROUP BY and aggregates on both
+   SQLite and PostgreSQL dialects for tables declared `COLUMNAR` (`translate/parallel.rs`), with
+   consistent integer-sum overflow refusal across serial, morsel, and columnar paths
+   (`LimboError::IntegerOverflow` on SQLite and SQLSTATE `22003` on PostgreSQL, noting that
+   PostgreSQL `19` widens `sum(bigint)` to `numeric`). The optimizer models
+   `AccessMethodParams::ColumnarScan` in `translate/optimizer/cost.rs` only when an exact column
+   copy exists and the query executes on the copy, using the copy's real per-granule zone-map
+   min/max summaries (falling back to keeping all granules when predicates cannot be proven to
+   skip), column projection width, queued deltas, and measured copy-vs-row scan rates so both
+   dialects pick columnar scans over non-covering indexes when cheaper while keeping point lookups
+   and non-aggregate queries on row B-tree or secondary-index seeks. When `ParallelMode::On` is
+   enabled on versioned storage, row tables, multi-table joins, and declined columnar queries
+   execute via optimistic, latch-fallback B-link key-range morsels pinned to the query's MVCC
+   snapshot. Beyond COUNT, MIN, MAX, SUM
    and AVG of a column, it hands over:
    - a whole table's `COUNT(*)` (whether the planner scans the table B-tree or a non-partial
      covering secondary index), which the serial loop answers with `Insn::Count`. Only the copies

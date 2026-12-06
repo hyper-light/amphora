@@ -164,7 +164,7 @@ impl TableSource {
         })
     }
 
-    /// Partitions a versioned B-link table into lock-free rowid-range morsels pinned to `snap`.
+    /// Partitions a versioned B-link table into optimistic, latch-fallback rowid-range morsels pinned to `snap`.
     pub(crate) fn open_versioned(
         db: Arc<VDatabase>,
         snap: Snapshot,

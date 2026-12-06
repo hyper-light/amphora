@@ -374,8 +374,7 @@ pub(crate) fn aggregate<B: Block>(
 }
 
 /// Collects strictly ascending inclusive upper rowid dividers for level-1 B-link leaf runs
-/// using optimistic seqlock reads (with shared-latch fallback), ending with `None` for the
-/// rightmost unbounded leaf.
+/// using optimistic, latch-fallback reads, ending with `None` for the rightmost unbounded leaf.
 pub(crate) fn versioned_rowid_dividers(
     db: &VDatabase,
     snap: &Snapshot,
