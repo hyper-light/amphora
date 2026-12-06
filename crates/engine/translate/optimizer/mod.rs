@@ -100,6 +100,7 @@ pub(crate) mod lip;
 pub(crate) mod multi_index;
 pub(crate) mod order;
 pub mod plan_hints;
+pub(crate) mod predicate_transfer;
 mod row_value;
 mod sample_filter;
 pub(crate) mod search_budget;
@@ -984,6 +985,7 @@ struct TableAccessPlan {
     /// filters chosen once the plan is applied.
     params: cost_params::CostModelParams,
     base_rows: Vec<f64>,
+    filtered_rows: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -1472,7 +1474,11 @@ fn apply_select_table_plan(
     let Some(table_plan) = table_plan else {
         return Ok(());
     };
-    let (lip_params, lip_base_rows) = (table_plan.params.clone(), table_plan.base_rows.clone());
+    let (lip_params, lip_base_rows, lip_filtered_rows) = (
+        table_plan.params.clone(),
+        table_plan.base_rows.clone(),
+        table_plan.filtered_rows.clone(),
+    );
     let (join_order, loop_order) = apply_table_access_plan(
         resolver,
         &mut plan.table_references,
@@ -1483,16 +1489,38 @@ fn apply_select_table_plan(
     )?;
     plan.join_order = join_order;
     plan.loop_order = loop_order;
-    // Amphora (QT.5, T-QT.5.3): the star joins' filters, by cost, once the plan is fixed.
-    let filters = lip::choose(
-        resolver.star_filters(),
-        &plan.table_references,
-        &plan.where_clause,
-        &plan.join_order,
-        &lip_base_rows,
-        &lip_params,
-    );
-    plan.table_references.set_lip_filters(filters);
+    // Amphora (QT.5, PL.5, W3-5): unified RPT+ multi-hop & cyclic cascade predicate transfer.
+    let allow_build_materialization = plan.table_references.outer_query_refs().is_empty()
+        && !plan
+            .non_from_clause_subqueries
+            .iter()
+            .any(|sq| sq.correlated);
+    let transfer_plan =
+        predicate_transfer::plan_transfer_graph(&predicate_transfer::TransferPlanInput {
+            rule: resolver.star_filters(),
+            tables: &plan.table_references,
+            where_clause: &plan.where_clause,
+            join_order: &plan.join_order,
+            base_rows: &lip_base_rows,
+            filtered_rows: &lip_filtered_rows,
+            allow_build_materialization,
+            params: &lip_params,
+        });
+    // When an inner hash-join build table receives an RPT+ lookahead filter, materialize its
+    // filtered rowids so `star::emit_builds`/`star::emit_probes` prune rows BEFORE `HashBuild`.
+    if allow_build_materialization && !transfer_plan.is_empty() {
+        for joined_table in plan.table_references.joined_tables_mut().iter_mut() {
+            if let Operation::HashJoin(ref mut hj) = joined_table.op {
+                if hj.join_type == HashJoinType::Inner
+                    && !hj.materialize_build_input
+                    && transfer_plan.probes_for(hj.build_table_idx).is_some()
+                {
+                    hj.materialize_build_input = true;
+                }
+            }
+        }
+    }
+    plan.table_references.set_predicate_transfer(transfer_plan);
     Ok(())
 }
 
@@ -3479,6 +3507,7 @@ fn find_table_access_plan(
     let BestJoinOrderResult {
         best_plan,
         best_ordered_plan,
+        filtered_table_rows,
     } = best_join_order_result;
 
     // See if best_ordered_plan is better than the overall best_plan if we add a sorting penalty
@@ -3557,6 +3586,7 @@ fn find_table_access_plan(
         initial_input_rows: initial_input_cardinality,
         params: params.clone(),
         base_rows: base_table_rows.iter().map(|rows| **rows).collect(),
+        filtered_rows: filtered_table_rows,
     }))
 }
 
@@ -5818,6 +5848,7 @@ fn apply_table_access_plan(
         initial_input_rows,
         params: _,
         base_rows: _,
+        filtered_rows: _,
     } = plan;
 
     if sort_eliminated {

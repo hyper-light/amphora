@@ -1929,8 +1929,8 @@ pub struct TableReferences {
     joined_tables: Vec<JoinedTable>,
     /// Tables from outer scopes that are referenced in this query scope.
     outer_query_refs: Vec<OuterQueryReference>,
-    /// Amphora (QT.5, T-QT.5.3): the star joins' Bloom filters the planner chose.
-    lip_filters: Vec<LipFilter>,
+    /// Amphora (QT.5, PL.5, W3-5): unified RPT+ cascade predicate transfer plan.
+    predicate_transfer: PredicateTransferPlan,
 }
 
 impl Default for TableReferences {
@@ -1947,7 +1947,7 @@ impl TableReferences {
         Self {
             joined_tables,
             outer_query_refs,
-            lip_filters: Vec::new(),
+            predicate_transfer: PredicateTransferPlan::empty(),
         }
     }
 
@@ -1955,18 +1955,18 @@ impl TableReferences {
         Self {
             joined_tables: Vec::new(),
             outer_query_refs: Vec::new(),
-            lip_filters: Vec::new(),
+            predicate_transfer: PredicateTransferPlan::empty(),
         }
     }
 
-    /// Amphora (QT.5, T-QT.5.3): the star joins' Bloom filters, each checked at its fact table's
-    /// scan, in the order the scan checks them.
-    pub fn lip_filters(&self) -> &[LipFilter] {
-        &self.lip_filters
+    /// Amphora (QT.5, PL.5, W3-5): the unified RPT+ cascade predicate transfer plan attached to
+    /// this query scope.
+    pub fn predicate_transfer(&self) -> &PredicateTransferPlan {
+        &self.predicate_transfer
     }
 
-    pub fn set_lip_filters(&mut self, filters: Vec<LipFilter>) {
-        self.lip_filters = filters;
+    pub fn set_predicate_transfer(&mut self, plan: PredicateTransferPlan) {
+        self.predicate_transfer = plan;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2852,24 +2852,75 @@ pub struct ExpressionIndexUsage {
 /// Represents one key pair in a hash join equality condition.
 /// For `expr1 = expr2`, this tracks which WHERE term contains the equality
 /// and which side of the equality belongs to the build table.
-/// Amphora (QT.5, T-QT.5.3): a star join's dimension, read once into a Bloom filter of its join
-/// keys that the fact table's scan checks before any later loop (`optimizer/lip.rs`).
+/// Amphora (QT.5, PL.5, W3-5): a single cascade filter edge (inline min/max range + sized
+/// blocked Bloom filter) in a generalized RPT+ predicate transfer plan
+/// (`optimizer/predicate_transfer.rs`).
 #[derive(Debug, Clone)]
-pub struct LipFilter {
-    /// The fact table, whose scan checks the filter.
-    pub fact_idx: usize,
-    /// The dimension, read into the filter.
-    pub dim_idx: usize,
-    /// The equalities between them; each key's build side is the dimension's.
+pub struct TransferFilter {
+    /// Dense filter index within `PredicateTransferPlan::filters`.
+    pub id: usize,
+    /// Source table whose surviving rows populate this filter (`joined_tables` index).
+    pub source_idx: usize,
+    /// Target table whose join keys probe this filter (`joined_tables` index).
+    pub target_idx: usize,
+    /// Join equality keys between `source_idx` (build side) and `target_idx` (probe side).
     pub keys: Vec<HashJoinKey>,
-    /// The dimension's own `WHERE` terms the build applies.
-    pub dim_terms: Vec<usize>,
-    /// The filter's false-positive rate per distinct key (`bloom_filter_rate_saving`).
+    /// False-positive rate per distinct key derived from `bloom_filter_costs`.
     pub fp_per_key: f64,
-    /// The filter's share of the statement's memory.
+    /// Share of `CostModelParams::statement_memory` in bytes.
     pub max_bytes: usize,
-    /// The planner's estimate of the share of fact rows it passes.
+    /// Estimated share of target rows passing this filter.
     pub pass: f64,
+}
+
+/// One topological build stage in a [`PredicateTransferPlan`]: scans `source_idx` once, filters
+/// rows by `local_terms` and upstream `incoming_filter_ids`, and inserts surviving keys into all
+/// `output_filter_ids`.
+#[derive(Debug, Clone)]
+pub struct TransferStage {
+    /// Table scanned by this build stage (`joined_tables` index).
+    pub source_idx: usize,
+    /// Local `WHERE` / `Implied` / inner-`ON` term indices evaluated on `source_idx`.
+    pub local_terms: Vec<usize>,
+    /// Upstream filter IDs (outputs of strictly earlier stages) checked on `source_idx`, ordered
+    /// by lowest estimated `pass` first.
+    pub incoming_filter_ids: Vec<usize>,
+    /// Output filter IDs populated in one scan of `source_idx`.
+    pub output_filter_ids: Vec<usize>,
+}
+
+/// Unified RPT+ cascade predicate transfer plan (1-hop stars, multi-hop chains/trees/snowflakes,
+/// and cyclic join graphs oriented into a cycle-free spanning DAG).
+#[derive(Debug, Clone, Default)]
+pub struct PredicateTransferPlan {
+    /// Cascade filters indexed by [`TransferFilter::id`].
+    pub filters: Vec<TransferFilter>,
+    /// Build stages in strict topological order.
+    pub stages: Vec<TransferStage>,
+    /// Main-plan target probes `(target_idx, filter_ids)` ordered by lowest estimated `pass` first.
+    pub target_probes: Vec<(usize, Vec<usize>)>,
+}
+
+impl PredicateTransferPlan {
+    pub const fn empty() -> Self {
+        Self {
+            filters: Vec::new(),
+            stages: Vec::new(),
+            target_probes: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.filters.is_empty()
+    }
+
+    /// Filter IDs probed by main-plan reads of `target_idx`, in planned check order.
+    pub fn probes_for(&self, target_idx: usize) -> Option<&[usize]> {
+        self.target_probes
+            .iter()
+            .find(|(idx, _)| *idx == target_idx)
+            .map(|(_, ids)| ids.as_slice())
+    }
 }
 
 /// Amphora (QT.5, T-QT.5.3; lane T19): the star filter a dimension's read was priced with in the
