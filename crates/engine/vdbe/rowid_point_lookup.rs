@@ -45,6 +45,25 @@ pub(crate) enum RowidOutputOp {
     RealAffinity { dest: usize },
 }
 
+/// Where a result column's value comes from: the last `RowId` or `Column` op writing its
+/// register.
+#[derive(Debug, Clone)]
+pub(crate) enum RowidOutputSource {
+    RowId,
+    Column {
+        column: usize,
+        default: Option<Value>,
+    },
+}
+
+/// A result column as its register ends: its source, and whether a REAL affinity follows the op
+/// that wrote it.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedOutput {
+    source: RowidOutputSource,
+    real_affinity: bool,
+}
+
 /// Verified bytecode plan for a single-table read-only `SeekRowid` point lookup.
 #[derive(Debug, Clone)]
 pub(crate) struct RowidPointLookupPlan {
@@ -54,6 +73,8 @@ pub(crate) struct RowidPointLookupPlan {
     pub(crate) start_reg: usize,
     pub(crate) count: usize,
     pub(crate) outputs: Box<[RowidOutputOp]>,
+    /// Each result column resolved from `outputs` once, in result order (`count` of them).
+    results: Box<[ResolvedOutput]>,
 }
 
 fn branch_pc(offset: BranchOffset, len: usize) -> Option<usize> {
@@ -336,21 +357,38 @@ impl RowidPointLookupPlan {
             return None;
         }
         // Step 7: Every output op must target `[start_reg .. start_reg + count)` and every slot in
-        // `[start_reg .. start_reg + count)` must be written so stale registers are never exposed.
-        let mut written = vec![false; count];
+        // `[start_reg .. start_reg + count)` must be written by a `RowId` or `Column` so stale
+        // registers are never exposed; each slot ends as the last such op leaves it, converted
+        // by a REAL affinity that follows that op.
+        let mut results: Vec<Option<ResolvedOutput>> = vec![None; count];
         for op in &outputs {
-            let dest = match op {
-                RowidOutputOp::RowId { dest }
-                | RowidOutputOp::Column { dest, .. }
-                | RowidOutputOp::RealAffinity { dest } => *dest,
+            let (dest, source) = match op {
+                RowidOutputOp::RowId { dest } => (*dest, Some(RowidOutputSource::RowId)),
+                RowidOutputOp::Column {
+                    column,
+                    dest,
+                    default,
+                } => (
+                    *dest,
+                    Some(RowidOutputSource::Column {
+                        column: *column,
+                        default: default.clone(),
+                    }),
+                ),
+                RowidOutputOp::RealAffinity { dest } => (*dest, None),
             };
-            let rel = dest.checked_sub(start_reg)?;
-            let slot = written.get_mut(rel)?;
-            *slot = true;
+            let slot = results.get_mut(dest.checked_sub(start_reg)?)?;
+            match source {
+                Some(source) => {
+                    *slot = Some(ResolvedOutput {
+                        source,
+                        real_affinity: false,
+                    })
+                }
+                None => slot.as_mut()?.real_affinity = true,
+            }
         }
-        if written.iter().any(|&w| !w) {
-            return None;
-        }
+        let results = results.into_iter().collect::<Option<Box<[_]>>>()?;
 
         Some(Self {
             root_page,
@@ -359,6 +397,7 @@ impl RowidPointLookupPlan {
             start_reg,
             count,
             outputs: outputs.into_boxed_slice(),
+            results,
         })
     }
 
@@ -474,35 +513,10 @@ impl RowidPointLookupPlan {
         mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
     ) -> Result<()> {
         let mut iter: Option<(ValueIterator<'_>, usize)> = None;
-        for index in 0..self.count {
-            let dest = self
-                .start_reg
-                .checked_add(index)
-                .ok_or(LimboError::IntegerOverflow)?;
-            // The register ends as the last op writing it leaves it, converted by a REAL
-            // affinity that follows that op.
-            let mut source = None;
-            let mut real = false;
-            for op in self.outputs.iter() {
-                match op {
-                    RowidOutputOp::RowId { dest: written }
-                    | RowidOutputOp::Column { dest: written, .. }
-                        if *written == dest =>
-                    {
-                        source = Some(op);
-                        real = false;
-                    }
-                    RowidOutputOp::RealAffinity { dest: written } if *written == dest => {
-                        real = true;
-                    }
-                    _ => {}
-                }
-            }
-            let value = match source {
-                Some(RowidOutputOp::RowId { .. }) => ValueRef::Numeric(Numeric::Integer(rowid)),
-                Some(RowidOutputOp::Column {
-                    column, default, ..
-                }) => {
+        for (index, result) in self.results.iter().enumerate() {
+            let value = match &result.source {
+                RowidOutputSource::RowId => ValueRef::Numeric(Numeric::Integer(rowid)),
+                RowidOutputSource::Column { column, default } => {
                     let needs_fresh = match &iter {
                         Some((_, next_col)) => *column < *next_col,
                         None => true,
@@ -526,14 +540,9 @@ impl RowidPointLookupPlan {
                         }
                     }
                 }
-                Some(RowidOutputOp::RealAffinity { .. }) | None => {
-                    return Err(LimboError::InternalError(
-                        "rowid point lookup: a result column no output op writes".into(),
-                    ))
-                }
             };
             let value = match value {
-                ValueRef::Numeric(Numeric::Integer(i)) if real => {
+                ValueRef::Numeric(Numeric::Integer(i)) if result.real_affinity => {
                     ValueRef::Numeric(Numeric::Float(NonNan::new(i as f64).ok_or_else(|| {
                         LimboError::InternalError(
                             "rowid point lookup: an integer's REAL affinity is not a number".into(),

@@ -5124,10 +5124,14 @@ impl Clock {
         }
     }
 
-    /// The newest commit published now (lane g7s2-19, `AC-NS.2.1`). A commit's work under the
-    /// publish lock (the pager's header among it, `durable::Database::commit_with`) happens
-    /// before its timestamp is published, so whatever begins after this read sees the work of
-    /// every commit up to it.
+    /// The newest commit published now (lane g7s2-19, `AC-NS.2.1`), read without the publish
+    /// gate: `visible`, which a commit passes only once its rows are readable and a seal only once
+    /// it has folded its epoch in. A commit's work under the publish lock (the pager's header
+    /// among it, `durable::Database::commit_with`) happens before its timestamp is published, so
+    /// whatever begins after this read sees the work of every commit up to it. It never goes
+    /// back, and is behind [`Clock::at_publish`] only by parallel-epoch commits no seal has
+    /// folded in yet.
+    #[inline]
     pub fn published(&self) -> Ts {
         self.visible.load(Ordering::Acquire)
     }
@@ -5994,15 +5998,6 @@ impl Clock {
             .unwrap_or(0);
         std::sync::atomic::fence(Ordering::SeqCst);
         unsealed.max(self.visible.load(Ordering::SeqCst))
-    }
-
-    /// The newest commit published, read without the publish gate: `visible`, which a commit
-    /// passes only once its rows are readable and a seal only once it has folded its epoch in.
-    /// It never goes back, and is behind [`Clock::at_publish`] only by parallel-epoch commits no
-    /// seal has folded in yet.
-    #[inline]
-    pub(crate) fn latest_published(&self) -> Ts {
-        self.visible.load(Ordering::Acquire)
     }
 
     /// Highest commit timestamp published on the parallel path (valid under
@@ -19236,17 +19231,17 @@ mod tests {
     /// read from another thread. Expect: the read returns what was published before; once a seal
     /// folds the epoch in, it meets `at_publish`.
     #[test]
-    fn latest_published_reads_beside_a_publisher_holding_the_gate() {
+    fn published_reads_beside_a_publisher_holding_the_gate() {
         let clock = Clock::new(1 << 20);
         let before = clock.at_publish(|ts| ts);
-        assert_eq!(clock.latest_published(), before);
+        assert_eq!(clock.published(), before);
         let publishing = clock.publish_gate.read();
         let ts = clock.allocate_parallel_ts().unwrap();
         clock.epoch_dirty.store(true, Ordering::Release);
         let reader = &clock;
         let (tx, rx) = std::sync::mpsc::channel();
         let seen = std::thread::scope(|s| {
-            s.spawn(move || tx.send(reader.latest_published()));
+            s.spawn(move || tx.send(reader.published()));
             // A hang guard, not a timing assertion: a read that took the gate would wait on
             // `publishing` until it is dropped below.
             let seen = rx.recv_timeout(std::time::Duration::from_secs(60));
@@ -19259,7 +19254,7 @@ mod tests {
             "a commit still publishing is not published"
         );
         assert_eq!(clock.at_publish(|last| last), ts, "the seal folds it in");
-        assert_eq!(clock.latest_published(), ts);
+        assert_eq!(clock.published(), ts);
     }
 
     /// T-T1.3.1: a reserved `Op::EpochSeal` stays unsettled, holding `durable_visible` below its

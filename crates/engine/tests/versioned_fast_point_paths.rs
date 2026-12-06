@@ -356,6 +356,79 @@ fn deferred_point_lookups_see_whole_commits_beside_a_writer() {
     assert_eq!(executed, 0, "that read ran no VDBE instruction");
 }
 
+/// Do: a deferred writer updates row 1 and deletes row 5, both undurable; a connection at
+/// `synchronous = OFF` looks them up on the fast path (stepped, then streamed), with no VDBE
+/// instruction, and sees both changes; then a `FULL` connection looks them up. Expect: the `FULL`
+/// read sees what the `OFF` read showed (the new value, the deletion), never the older durable
+/// rows: an answer at `OFF` is externally visible, so a later `FULL` read on any connection
+/// waits for what it showed (`AC-NS.2.1`, linearizability across connections).
+#[test]
+fn off_point_lookups_mark_what_they_show_so_a_later_full_read_sees_it() {
+    for streamed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = open(&dir);
+        let storage = conn.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        let r_off = connect(&db);
+        r_off.set_sync_mode(SyncMode::Off);
+        let mut off = warm(&r_off);
+        let r_full = connect(&db);
+        let mut full = warm(&r_full);
+
+        let w = connect(&db);
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET s = 'new' WHERE id = 1").unwrap();
+        w.execute("DELETE FROM t WHERE id = 5").unwrap();
+        let ts = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < ts,
+            "streamed {streamed}: non-vacuity: the deferred commits start undurable"
+        );
+
+        let (one, five) = if streamed {
+            off.reset().unwrap();
+            let one = stream_point(&mut off, 1).expect("row 1 streamed");
+            off.reset().unwrap();
+            let five = stream_point(&mut off, 5).expect("row 5 streamed");
+            (one, five)
+        } else {
+            let (one, one_executed) = run_point(&mut off, 1);
+            let (five, five_executed) = run_point(&mut off, 5);
+            assert_eq!(
+                (one_executed, five_executed),
+                (0, 0),
+                "the OFF reads ran no VDBE instruction"
+            );
+            (one, five)
+        };
+        assert_eq!(
+            one[0][3],
+            format!("{:?}", Value::from_text("new")),
+            "streamed {streamed}: the OFF read sees the update"
+        );
+        assert!(
+            five.is_empty(),
+            "streamed {streamed}: the OFF read sees the deletion"
+        );
+        assert!(
+            storage.durable_published() < ts,
+            "streamed {streamed}: non-vacuity: the OFF reads made nothing durable"
+        );
+
+        let (one, _) = run_point(&mut full, 1);
+        assert_eq!(
+            one[0][3],
+            format!("{:?}", Value::from_text("new")),
+            "streamed {streamed}: the FULL read after the OFF one sees the update"
+        );
+        let (five, _) = run_point(&mut full, 5);
+        assert!(
+            five.is_empty(),
+            "streamed {streamed}: the FULL read after the OFF one sees the deletion: {five:?}"
+        );
+    }
+}
+
 /// Do: point lookups with a connection query timeout, with a run's timeout override, and with a
 /// run whose deadline is already reached. Expect: a deadline not yet reached lets the fast path
 /// answer with the VDBE's rows and no VDBE instruction; a reached one ends the lookup exactly as
