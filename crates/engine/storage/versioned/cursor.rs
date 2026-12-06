@@ -34,7 +34,9 @@ use super::blink::{Comparator, Descender, Leaf};
 use super::durable::Database;
 use super::durable::RowLock;
 use super::overflow;
-use super::version::{GetIntoCtx, GetIntoState, LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree};
+use super::version::{
+    no_tree, GetIntoCtx, GetIntoState, HeldTree, LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree,
+};
 use crate::error::LimboError;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::cursor::CursorYieldPoint;
@@ -539,12 +541,10 @@ fn numeric_encoding_bounds(v: ValueRef<'_>) -> Option<(ValueRef<'_>, ValueRef<'_
 pub struct VersionedCursor {
     db: Arc<Database>,
     tree: u64,
-    /// Long-lived handle to this tree's [`VTree`], validated against `catalog_epoch` to avoid
-    /// repeated `enter_reclaim_epoch` + `ArcSwap::load` per seek/insert.
-    vtree: Arc<VTree>,
+    /// Long-lived handle to this tree's [`VTree`], checked against the catalog to avoid repeated
+    /// `enter_reclaim_epoch` + `ArcSwap::load` per seek/insert; recycled cursors never cross DDL.
+    vtree: HeldTree,
     root_page: i64,
-    /// `Versioned::catalog_epoch` captured at open so recycled cursors never cross DDL.
-    catalog_epoch: u64,
     order: KeyOrder,
     snap: Snapshot,
     txn: Option<SharedTxn>,
@@ -638,7 +638,6 @@ impl VersionedCursor {
         access: Access,
         pager: Arc<Pager>,
     ) -> Result<Self> {
-        let catalog_epoch = db.v.catalog_epoch();
         let root_page = i64::try_from(tree).map_err(|_| LimboError::IntegerOverflow)?;
         let (snap, txn) = match access {
             Access::Read(snap) => (snap, None),
@@ -653,7 +652,6 @@ impl VersionedCursor {
             tree,
             vtree,
             root_page,
-            catalog_epoch,
             order,
             snap,
             txn,
@@ -674,10 +672,12 @@ impl VersionedCursor {
         })
     }
 
-    /// Whether this recycled cursor targets the exact same `(db, tree)` at the same catalog epoch.
+    /// Whether this recycled cursor targets the exact same `(db, tree)` at the same catalog epoch,
+    /// on a tree not dropped when it opened: one dropped is opened again, for the snapshot it
+    /// then serves (`AC-NS.2.5`).
     #[inline]
     pub(crate) fn can_reuse_for(&self, db: &Arc<Database>, tree: u64, catalog_epoch: u64) -> bool {
-        Arc::ptr_eq(&self.db, db) && self.tree == tree && self.catalog_epoch == catalog_epoch
+        Arc::ptr_eq(&self.db, db) && self.tree == tree && self.vtree.reusable_at(catalog_epoch)
     }
 
     #[inline]
@@ -715,6 +715,9 @@ impl VersionedCursor {
                 (snap, Some(txn))
             }
         };
+        if !self.vtree.serves(Some(snap.start)) {
+            return Err(no_tree(self.tree));
+        }
         self.snap = snap;
         self.txn = txn;
         self.at = At::Nowhere;
@@ -1232,9 +1235,8 @@ impl VersionedCursor {
                 snap: &self.snap,
                 check_unsealed,
             };
-            let outcome = if self.db.v.catalog_epoch() == self.catalog_epoch {
-                self.vtree
-                    .get_into_checked(ctx, &mut self.d, &key, &mut self.rows.bytes)?
+            let outcome = if let Some(vt) = self.vtree.current(&self.db.v, Some(self.snap.start)) {
+                vt.get_into_checked(ctx, &mut self.d, &key, &mut self.rows.bytes)?
             } else {
                 self.db.v.with_tree_at(self.tree, &self.snap, |vt| {
                     vt.get_into_checked(ctx, &mut self.d, &key, &mut self.rows.bytes)
@@ -1899,12 +1901,12 @@ impl VersionedCursor {
         let txn = self.txn()?;
         let mut txn = txn.lock();
         let txn = txn.as_mut().ok_or_else(ended)?;
-        if self.db.v.catalog_epoch() == self.catalog_epoch {
+        if let Some(vt) = self.vtree.current(&self.db.v, None) {
             if let Some(rowid) = table_rowid {
-                self.db.v.observe_rowid_on_vtree(txn, &self.vtree, rowid)?;
+                self.db.v.observe_rowid_on_vtree(txn, vt, rowid)?;
             }
             self.db
-                .put_on_vtree(&self.vtree, &mut self.d, txn, self.tree, key, value)?;
+                .put_on_vtree(vt, &mut self.d, txn, self.tree, key, value)?;
         } else {
             if let Some(rowid) = table_rowid {
                 self.db.v.observe_rowid_for_txn(txn, self.tree, rowid)?;
@@ -1967,9 +1969,12 @@ impl VersionedCursor {
     /// if written (cursor positioned at `At::Put(key)`), or `Ok(false)` with zero mutations so the
     /// caller falls back cleanly to standard `exists()` + conflict handling.
     pub(crate) fn insert_rowid_if_absent(&mut self, rowid: i64, value: &[u8]) -> Result<bool> {
-        if self.order.index.is_some() || self.db.v.catalog_epoch() != self.catalog_epoch {
+        if self.order.index.is_some() {
             return Ok(false);
         }
+        let Some(vt) = self.vtree.current(&self.db.v, None).cloned() else {
+            return Ok(false);
+        };
         let key = rowid_key(rowid);
         let shared = self.txn()?;
         let mut guard = shared.lock();
@@ -1977,16 +1982,11 @@ impl VersionedCursor {
         if txn.has_buffered_writes() || self.snap.start != txn.snapshot().start {
             return Ok(false);
         }
-        let inserted = self.db.put_if_absent_on_vtree(
-            &self.vtree,
-            &mut self.d,
-            txn,
-            self.tree,
-            &key,
-            value,
-        )?;
+        let inserted =
+            self.db
+                .put_if_absent_on_vtree(&vt, &mut self.d, txn, self.tree, &key, value)?;
         if inserted {
-            self.db.v.observe_rowid_on_vtree(txn, &self.vtree, rowid)?;
+            self.db.v.observe_rowid_on_vtree(txn, &vt, rowid)?;
             drop(guard);
             self.order.check()?;
             self.leave();
@@ -2608,6 +2608,74 @@ mod tests {
     /// Row `rowid`'s record.
     fn long(rowid: i64) -> ImmutableRecord {
         record_of(&blob(rowid))
+    }
+
+    /// Do: commit row 1 of table tree `a`, open transaction `t` and snapshot `old`, drop `a`,
+    /// open a writing cursor for `t` and a reading one on `old` (both older than the drop),
+    /// insert row 2 through the first, seek row 1 through the second, then rebind it, recycled,
+    /// to a snapshot opened after the drop and seek row 1 again. Expect: the insert refused `no
+    /// tree`, `old` finds row 1, the recycled cursor refused `no tree`: a cursor's kept tree
+    /// serves only the snapshots and writes the tree is there for (AC-NS.2.5).
+    #[test]
+    fn a_cursor_never_writes_a_dropped_tree_nor_reads_it_past_the_drop() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let engine = crate::Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = engine.connect(ConnectOpts::new()).unwrap();
+        let pager = conn.pager.load().clone();
+        let order = KeyOrder::rowid();
+        let db = Arc::new(
+            Database::open(Arc::new(Simulated::new(7, 1).unwrap()), 4_000, 1, || {
+                order.comparator()
+            })
+            .unwrap(),
+        );
+        let no_tree = |got: &Result<()>, tree: u64| {
+            matches!(got, Err(LimboError::InternalError(m))
+                if *m == format!("versioned storage: no tree {tree}"))
+        };
+        let mut d = Descender::new();
+        let a = db.make_tree(&mut d, order.comparator()).unwrap();
+        let first = Arc::new(Mutex::new(Some(db.begin().unwrap())));
+        {
+            let mut w = VersionedCursor::new(
+                db.clone(),
+                a,
+                order.clone(),
+                Access::Write(first.clone()),
+                pager.clone(),
+            )
+            .unwrap();
+            now(w.insert(&BTreeKey::new_table_rowid(1, Some(&long(1)))));
+        }
+        let txn = first.lock().take().unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        let t = Arc::new(Mutex::new(Some(db.begin().unwrap())));
+        let old = db.snapshot().unwrap();
+        db.drop_tree(&mut d, a).unwrap();
+        let mut w = VersionedCursor::new(
+            db.clone(),
+            a,
+            order.clone(),
+            Access::Write(t),
+            pager.clone(),
+        )
+        .unwrap();
+        let inserted = w
+            .insert(&BTreeKey::new_table_rowid(2, Some(&long(2))))
+            .map(|_| ())
+            .map_err(|e| *e);
+        assert!(no_tree(&inserted, a), "{inserted:?}");
+        let mut r = VersionedCursor::new(db.clone(), a, order, Access::Read(old), pager).unwrap();
+        assert!(matches!(
+            r.seek_rowid_exact(rowid_key(1)).unwrap(),
+            SeekResult::Found
+        ));
+        r.rebind_idle();
+        let new = db.snapshot().unwrap();
+        let recycled = r
+            .rebind(Access::Read(new))
+            .and_then(|()| r.seek_rowid_exact(rowid_key(1)).map(|_| ()));
+        assert!(no_tree(&recycled, a), "{recycled:?}");
     }
 
     /// Rows 1 to 8, each [`long`], and two cursors on their table in one transaction: `w`, which

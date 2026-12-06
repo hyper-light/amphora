@@ -1822,7 +1822,7 @@ impl Database {
             return Err(LimboError::TooBig);
         }
         let id = self.v.make_tree(cmp)?;
-        let logged = self.log_alone(d, Op::Made { tree: id });
+        let logged = self.log_alone(d, Op::Made { tree: id }, |_| Ok(()));
         if logged.is_err() {
             self.v.drop_tree(id)?;
         }
@@ -1830,10 +1830,11 @@ impl Database {
     }
 
     /// Drops tree `tree` (`AC-NS.2.5`), logged as a record of its own, durable before it returns;
-    /// refused (`Busy`) while a transaction still open has changed one of its rows. A snapshot
-    /// started before the record's timestamp still reads the tree
-    /// ([`Versioned::drop_tree_at`]). Its pages stay in the file, unreferenced: the pool keeps no
-    /// free list yet. Row changes and checkpoints wait for it.
+    /// refused (`Busy`) while a transaction still open has changed one of its rows. The tree is
+    /// marked dropped as the record's timestamp publishes (`DropReady::mark`), so a snapshot
+    /// started before it still reads the tree and none started at or past it does. Its pages
+    /// stay in the file, unreferenced: the pool keeps no free list yet. Row changes and
+    /// checkpoints wait for it.
     pub fn drop_tree(&self, d: &mut Descender, tree: u64) -> Result<()> {
         let tree = self.user_tree(tree)?;
         let _alone = self.gate.write();
@@ -1841,9 +1842,21 @@ impl Database {
         if self.v.open_changes(tree)? {
             return Err(LimboError::Busy);
         }
-        let at = self.log_alone(d, Op::Dropped { tree })?;
+        let ready = self.v.ready_drop(tree)?;
+        self.log_alone(d, Op::Dropped { tree }, |at| ready.mark(at))?;
         self.orders.lock().remove(&tree);
-        self.v.drop_tree_at(tree, at)
+        // The drop is durable: a dropped slot left unretired here is retired by the next
+        // collection or drop, which retry it.
+        if let Err(error) = self.v.dropped(tree) {
+            tracing::warn!(
+                target: "amphora.versioned",
+                event = "drop_retire_deferred",
+                tree,
+                %error,
+                "a durable drop's slot was left for the next collection to retire"
+            );
+        }
+        Ok(())
     }
 
     /// Records tree `tree`'s order, `order` as the opener encodes it (G7 step 2, `AC-NS.2.1`),
@@ -1855,7 +1868,7 @@ impl Database {
         let _alone = self.gate.write();
         self.redo.usable()?;
         let op = Op::Ordered { tree, order };
-        self.log_alone(d, op.clone())?;
+        self.log_alone(d, op.clone(), |_| Ok(()))?;
         if let Op::Ordered { tree, order } = op {
             self.orders.lock().insert(tree, order);
         }
@@ -1863,8 +1876,15 @@ impl Database {
     }
 
     /// Logs `op` alone at the next timestamp, durable, under the gate held exclusive: that
-    /// timestamp.
-    fn log_alone(&self, d: &mut Descender, op: Op) -> Result<Ts> {
+    /// timestamp. `logged` runs with it once the record is in the log, under the publish lock
+    /// before the timestamp is published, so what it changes in memory is in every snapshot
+    /// that has the record.
+    fn log_alone(
+        &self,
+        d: &mut Descender,
+        op: Op,
+        logged: impl FnOnce(Ts) -> Result<()>,
+    ) -> Result<Ts> {
         let mut ops_stream = Vec::new();
         let op_len = redo::op_encoded_len(&op)?;
         ops_stream
@@ -1888,7 +1908,8 @@ impl Database {
                 let routed = self.redo.route_lane(ts);
                 lane = routed;
                 let ready = self.redo.ready_framed(routed, ts, &frame, payload)?;
-                self.redo.push_framed(ready)
+                self.redo.push_framed(ready)?;
+                logged(ts)
             },
         )?;
         drop(compressed);
@@ -6095,6 +6116,111 @@ mod tests {
         assert!(refused(db.get(&mut d, &snap, a, b"k"), a));
         assert_eq!(db.get(&mut d, &snap, b, b"k").unwrap(), Some(b"v".to_vec()));
         db.close_snapshot(snap);
+    }
+
+    /// Whether `got` is tree `tree`'s refusal: `no tree`.
+    fn no_tree_refusal<T>(got: &Result<T>, tree: u64) -> bool {
+        matches!(got, Err(LimboError::InternalError(m))
+            if *m == format!("versioned storage: no tree {tree}"))
+    }
+
+    /// Do: write a row of tree `a` in a transaction dropped unended (its version left in `a`),
+    /// open snapshot `old`, drop `a`, checkpoint, close `old`, reopen. Expect: the reopen
+    /// whole, `a` refused and `b`'s row there: the checkpoint wrote nothing of the dropped tree
+    /// its roots leave out (AC-NS.2.5).
+    #[test]
+    fn ns2_5_a_checkpoint_beside_a_tree_older_snapshots_read_leaves_recovery_whole() {
+        let disk = Arc::new(Simulated::new(43, 1).unwrap());
+        let (a, b);
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            a = db.make_tree(&mut d, cmp()).unwrap();
+            b = db.make_tree(&mut d, cmp()).unwrap();
+            let mut txn = db.begin().unwrap();
+            db.put(&mut d, &mut txn, b, b"k", b"v").unwrap();
+            db.commit(txn, &mut d, db.lane(), true).unwrap();
+            let mut unended = db.begin().unwrap();
+            db.put(&mut d, &mut unended, a, b"k", b"v").unwrap();
+            drop(unended);
+            let old = db.snapshot().unwrap();
+            db.drop_tree(&mut d, a).unwrap();
+            db.checkpoint().unwrap();
+            db.close_snapshot(old);
+        }
+        let db = Database::open(disk, 2_000, 1, cmp).expect(
+            "a checkpoint beside a dropped tree older snapshots read leaves recovery whole",
+        );
+        let mut d = Descender::new();
+        let snap = db.snapshot().unwrap();
+        assert!(no_tree_refusal(&db.get(&mut d, &snap, a, b"k"), a));
+        assert_eq!(db.get(&mut d, &snap, b, b"k").unwrap(), Some(b"v".to_vec()));
+        db.close_snapshot(snap);
+    }
+
+    /// Do: buffer a row of tree `a` in transaction `t`, drop `a`, commit `t`, reopen. Expect: the
+    /// commit refused `no tree`, the reopen whole and `a` refused there: no change reaches a tree
+    /// dropped before its commit (AC-NS.2.5).
+    #[test]
+    fn ns2_5_a_buffered_write_never_reaches_a_tree_dropped_before_its_commit() {
+        let disk = Arc::new(Simulated::new(53, 1).unwrap());
+        let a;
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            a = db.make_tree(&mut d, cmp()).unwrap();
+            let mut t = db.begin().unwrap();
+            t.put_buffered(a, b"k", b"v").unwrap();
+            db.drop_tree(&mut d, a).unwrap();
+            let committed = db.commit(t, &mut d, db.lane(), true);
+            assert!(no_tree_refusal(&committed, a), "{committed:?}");
+        }
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let snap = db.snapshot().unwrap();
+        assert!(no_tree_refusal(&db.get(&mut d, &snap, a, b"k"), a));
+        db.close_snapshot(snap);
+    }
+
+    /// Do: for each count of disk operations a drop takes, drop tree `a` on a disk that fails
+    /// every operation past that count, then open a snapshot. Expect: a snapshot started at or
+    /// past the drop's timestamp never reads `a`, and some drop failed after publishing its
+    /// timestamp (non-vacuity): a drop's timestamp is published with the drop (AC-NS.2.5).
+    #[test]
+    fn ns2_5_no_snapshot_at_or_past_a_drops_timestamp_reads_the_dropped_tree() {
+        let ready = |disk: &Arc<Simulated>| {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            let a = db.make_tree(&mut d, cmp()).unwrap();
+            let mut txn = db.begin().unwrap();
+            db.put(&mut d, &mut txn, a, b"k", b"v").unwrap();
+            let before = db.commit(txn, &mut d, db.lane(), true).unwrap();
+            (db, d, a, before)
+        };
+        let probe = Arc::new(Simulated::new(47, 1).unwrap());
+        let (db, mut d, a, _) = ready(&probe);
+        let start = probe.operations();
+        db.drop_tree(&mut d, a).unwrap();
+        let steps = probe.operations() - start;
+        drop(db);
+        let mut failed_after_publish = 0u64;
+        for ops in 0..steps {
+            let disk = Arc::new(Simulated::new(47, 1).unwrap());
+            let (db, mut d, a, before) = ready(&disk);
+            disk.crash_after(ops);
+            let dropped = db.drop_tree(&mut d, a);
+            let snap = db.snapshot().unwrap();
+            if snap.start > before {
+                let got = db.get(&mut d, &snap, a, b"k");
+                assert!(
+                    no_tree_refusal(&got, a),
+                    "crash after {ops} of {steps}: {got:?}"
+                );
+                failed_after_publish += u64::from(dropped.is_err());
+            }
+            db.close_snapshot(snap);
+        }
+        assert!(failed_after_publish > 0, "no drop failed past its publish");
     }
 
     /// Do: for many crash points, a workload that makes trees, writes long and short rows to them

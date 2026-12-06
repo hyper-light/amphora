@@ -5408,6 +5408,120 @@ mod tests {
         assert_eq!(run(&mut a, "SELECT a FROM u"), undefined);
     }
 
+    /// AC-PG.1.4 (REV-PG-W1B-R4A P1): Do: in A, read `t` once, BEGIN (READ COMMITTED), and run a
+    /// first statement that opens no table of the versioned storage: the catalog's
+    /// `pg_namespace`, or `SELECT a FROM t LIMIT 0` planned from A's warm relation cache; in B,
+    /// make table `u` and add row 2; in A, read `u`, add a row of `t`, COMMIT. Expect: A reads
+    /// row 2, and its row and COMMIT hold (no `XX000`, no `40001`): each READ COMMITTED statement
+    /// takes the schema committed before it, whatever the first one opened.
+    #[test]
+    fn a_read_committed_statement_after_one_that_opened_no_table_sees_ddl_committed_beside_it() {
+        use super::super::session::Statements;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renewed.db");
+        let database = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = SessionRole {
+            name: "ada",
+            superuser: true,
+        };
+        let run = |executor: &mut Executor, sql: &str| {
+            let mut out = Vec::new();
+            executor.simple_query(sql, &mut out).unwrap();
+            (first_columns(&out), sqlstates(&out))
+        };
+        let none = Vec::<String>::new();
+        let mut b = database.session(role, "UTC", 1).unwrap();
+        assert_eq!(run(&mut b, "CREATE TABLE t (a int4)").1, none);
+        let firsts = [
+            "SELECT nspname FROM pg_catalog.pg_namespace",
+            "SELECT a FROM t LIMIT 0",
+        ];
+        for (i, first) in (2..).zip(firsts) {
+            let u = format!("u{i}");
+            let mut a = database.session(role, "UTC", i).unwrap();
+            assert_eq!(run(&mut a, "SELECT a FROM t LIMIT 0").1, none, "{first}");
+            assert_eq!(run(&mut a, "BEGIN").1, none, "{first}");
+            assert_eq!(run(&mut a, first).1, none, "{first}");
+            for sql in [
+                format!("CREATE TABLE {u} (a int4)"),
+                format!("INSERT INTO {u} (a) VALUES (2)"),
+            ] {
+                assert_eq!(run(&mut b, &sql).1, none, "{first}: {sql}");
+            }
+            assert_eq!(
+                run(&mut a, &format!("SELECT a FROM {u}")),
+                (vec![Some("2".to_owned())], none.clone()),
+                "{first}"
+            );
+            assert_eq!(
+                run(&mut a, "INSERT INTO t (a) VALUES (4)").1,
+                none,
+                "{first}"
+            );
+            assert_eq!(run(&mut a, "COMMIT").1, none, "{first}");
+        }
+    }
+
+    /// AC-PG.1.4 (REV-PG-W1B-R4B P1 #3): Do: in A, BEGIN SERIALIZABLE, read `u` and add a row of
+    /// `t`; in B, add a row of `u`, then drop `u`; in A, read `u` again and COMMIT; read `t`.
+    /// Expect: A's reads are its snapshot's row 1; its COMMIT holds, with its row there, or is
+    /// refused `40001` (B's READ COMMITTED insert keeps no reads, so SSI counts it a reader of
+    /// A's row), with its row gone; never `XX000`: a commit's validation finds the order of a
+    /// table it read that was dropped since.
+    #[test]
+    fn a_serializable_reader_of_a_table_dropped_beside_it_commits() {
+        use super::super::session::Statements;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validated.db");
+        let database = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = SessionRole {
+            name: "ada",
+            superuser: true,
+        };
+        let run = |executor: &mut Executor, sql: &str| {
+            let mut out = Vec::new();
+            executor.simple_query(sql, &mut out).unwrap();
+            (first_columns(&out), sqlstates(&out))
+        };
+        let none = Vec::<String>::new();
+        let one = (vec![Some("1".to_owned())], none.clone());
+        let mut a = database.session(role, "UTC", 1).unwrap();
+        let mut b = database.session(role, "UTC", 2).unwrap();
+        for sql in [
+            "CREATE TABLE u (a int4)",
+            "INSERT INTO u (a) VALUES (1)",
+            "CREATE TABLE t (a int4)",
+        ] {
+            assert_eq!(run(&mut b, sql).1, none, "{sql}");
+        }
+        assert_eq!(run(&mut a, "BEGIN ISOLATION LEVEL SERIALIZABLE").1, none);
+        assert_eq!(run(&mut a, "SELECT a FROM u"), one);
+        assert_eq!(run(&mut a, "INSERT INTO t (a) VALUES (1)").1, none);
+        for sql in ["INSERT INTO u (a) VALUES (2)", "DROP TABLE IF EXISTS u"] {
+            assert_eq!(run(&mut b, sql).1, none, "{sql}");
+        }
+        assert_eq!(run(&mut a, "SELECT a FROM u"), one);
+        let committed = run(&mut a, "COMMIT").1;
+        assert!(
+            committed.is_empty() || committed == ["40001"],
+            "{committed:?}"
+        );
+        let rows = if committed.is_empty() {
+            one
+        } else {
+            (Vec::new(), none)
+        };
+        assert_eq!(run(&mut b, "SELECT a FROM t"), rows);
+    }
+
     /// AC-PG.9.3 (PG-W3A integration): a session's foreign keys are enforced from its start, as 19's
     /// always are (`RI_FKey_check`, src/backend/utils/adt/ri_triggers.c), each refusal
     /// `foreign_key_violation` (`23503`, src/backend/utils/errcodes.txt). The keys are made on the

@@ -25,7 +25,7 @@ use super::overflow;
 use super::pool::Room;
 use super::txn_arena::HeaderMetadata;
 use super::version::{
-    Clock, Rules, Savepoint, Snapshot, Ts, TxnScratch, UnwrittenRefusal, VTree, Validation,
+    Clock, HeldTree, Rules, Savepoint, Snapshot, Ts, TxnScratch, UnwrittenRefusal, Validation,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -626,9 +626,8 @@ pub enum Renewal {
 /// `Statement::reset()`.
 #[derive(Default)]
 pub(crate) struct FastRowidCache {
-    epoch: u64,
     tree_id: u64,
-    vtree: Option<Arc<VTree>>,
+    vtree: Option<HeldTree>,
     descender: Descender,
     scratch: Vec<u8>,
     leased_slot: Option<(Arc<WorkerTable>, usize)>,
@@ -1151,10 +1150,12 @@ impl Switch {
     }
 
     /// Whether the connection's open transaction takes a snapshot per statement: a READ
-    /// COMMITTED one's ([`Switch::renew`]).
-    pub(crate) fn renews(&self) -> bool {
+    /// COMMITTED one's ([`Switch::renew`]), open here or, with `pager_read`, only in the
+    /// connection's pager read, which a statement that opened no table here began.
+    pub(crate) fn renews(&self, pager_read: bool) -> bool {
         let state = self.state.lock();
-        state.level.is_some_and(Level::statement_snapshots) && state.shared_txn().is_some()
+        state.level.is_some_and(Level::statement_snapshots)
+            && (pager_read || state.shared_txn().is_some())
     }
 
     /// Whether a commit changed the catalog after the connection's pager read began
@@ -1995,17 +1996,24 @@ impl Switch {
             return Ok(FastRowidOutcome::Fallback);
         }
 
-        let epoch = self.db.v.catalog_epoch();
-        if cache.vtree.is_none() || cache.epoch != epoch || cache.tree_id != tree {
+        let held = cache.tree_id == tree
+            && cache
+                .vtree
+                .as_ref()
+                .is_some_and(|held| held.current(&self.db.v, Some(snap.start)).is_some());
+        if !held {
             let Ok(vt) = self.db.v.tree_arc(tree, &snap) else {
                 return Ok(FastRowidOutcome::Fallback);
             };
-            cache.epoch = epoch;
             cache.tree_id = tree;
             cache.vtree = Some(vt);
             cache.descender = Descender::new();
         }
-        let Some(vt) = cache.vtree.as_ref() else {
+        let Some(vt) = cache
+            .vtree
+            .as_ref()
+            .and_then(|held| held.current(&self.db.v, Some(snap.start)))
+        else {
             return Ok(FastRowidOutcome::Fallback);
         };
 
@@ -2143,10 +2151,15 @@ impl Switch {
         }
         for tree in trees {
             self.db.drop_tree(&mut self.d.lock(), tree)?;
-            self.storage.orders.write().remove(&tree);
             self.state.lock().local_orders.remove(&tree);
             self.storage.copies.forget(&self.db, tree);
         }
+        // A dropped index's order stays while a snapshot older than its drop may read it
+        // ([`Switch::check`]), and goes once its tree is retired (`AC-NS.2.5`).
+        self.storage
+            .orders
+            .write()
+            .retain(|&tree, _| !self.db.v.tree_retired(tree));
         Ok(())
     }
 

@@ -491,9 +491,17 @@ checkpoint lists a dropped tree's root as 0. A drop takes effect at its record's
 current state (writes, `open_changes`, checkpoints' roots) and every snapshot that began at or after
 it are refused the tree, while a snapshot that began before still reads it, as it reads every row
 (`Versioned::drop_tree_at`; `TreeSlotEntry::dropped_at`, one atomic load beside the slot's tree
-handle). The slot is retired (`TreeTable::drop_tree_advancing`, then epoch reclamation) once the low
-watermark (`Clock::low_watermark`) reaches the drop, at the next collection or drop; until then it
-waits in `Versioned::pending_drops`, at most one entry per tree id. `Versioned::drop_tree`, for a
+handle). The drop is marked while its record publishes, under the publish lock before `visible`
+reaches its timestamp (`Versioned::ready_drop` checks the tree and reserves its `pending_drops` entry
+before the record is logged, `DropReady::mark` stores it), so no snapshot that has the record reads
+the tree. A handle kept past one operation (a cursor's, the rowid point fast path's: `HeldTree`)
+carries the catalog epoch and drop timestamp it was taken with, and serves only the snapshots and
+writes the tree is there for; a commit's buffered writes, checkpoints' corrections and recovery's
+version clearing see the current state, and commit validation, which needs only a tree's order,
+finds it while the slot is there. The slot is retired (`TreeTable::drop_tree_advancing`, then epoch
+reclamation) once the low watermark (`Clock::low_watermark`) reaches the drop, at the next collection
+or drop; until then it waits in `Versioned::pending_drops`, at most one entry per tree id, and a
+versioned index's key order stays with the switch (`Switch::check` reads by it). `Versioned::drop_tree`, for a
 tree no reader can have seen (recovery's replay, a making whose record failed), drops it for every
 snapshot at once.
 

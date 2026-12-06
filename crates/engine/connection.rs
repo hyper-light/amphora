@@ -8234,7 +8234,7 @@ impl Connection {
             }
         }
         let pager = self.pager.load();
-        if !switch.renews()
+        if !switch.renews(pager.holds_read_lock())
             || self.schema_reparse_in_progress()
             || matches!(
                 self.get_tx_state(),

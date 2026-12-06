@@ -668,7 +668,9 @@ isolation level (`Level::rules` in `crates/engine/storage/versioned/switch.rs`, 
   transaction with `Validation::Snapshot` (`waits: true`, `follows: true` in `Level::rules`). Each
   statement renews its snapshot (`Clock::renew`), and takes its schema again only when a commit changed the catalog
   after its pager read began (`Switch::catalog_moved`, `catalog_changed_at` against `header_at`, read again after the
-  snapshot is taken); the schema's snapshot is then taken under the schema hold, so it has no table the schema lacks,
+  snapshot is taken), whether the transaction is open in the storage or only in a pager read begun by a statement
+  that opened no table there (a catalog table such as `pg_namespace`, or a plan from the relation cache;
+  `Switch::renews`); the schema's snapshot is then taken under the schema hold, so it has no table the schema lacks,
   and a transaction that has written nothing is checked from that read on (`Connection::renew_snapshot`); a writer or
   `SELECT ... FOR UPDATE` hitting a row held by an open transaction waits on the holder's end event, and when the holder commits re-reads
   the newest version and re-tests `WHERE` (EvalPlanQual via `Clock::follow` and `Insn::LockRow`),
