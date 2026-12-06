@@ -821,11 +821,12 @@ impl hyper_tls::time_provider::TimeProvider for SetClock {
     }
 }
 
-/// A TLS 1.3 server requiring client certificates and a client presenting one valid from a day
-/// before `start` to `not_after`, both issued by one authority, each side on its own clock.
-fn lapsing_client_pair(
+/// A TLS 1.3 server requiring client certificates and a client presenting one, each certificate
+/// valid from a day before `start` to its `not_after` (the server's, then the client's), both
+/// issued by one authority, each side on its own clock.
+fn lapsing_pair(
     start: u64,
-    not_after: u64,
+    (server_not_after, client_not_after): (u64, u64),
     (server_clock, client_clock): (&SetClock, &SetClock),
 ) -> (Shared<ServerConfig>, Shared<ClientConfig>) {
     let at = |secs: u64| {
@@ -857,9 +858,13 @@ fn lapsing_client_pair(
     let (server_chain, server_key) = leaf(
         "localhost",
         ExtendedKeyUsagePurpose::ServerAuth,
-        start + 365 * 86_400,
+        server_not_after,
     );
-    let (client_chain, client_key) = leaf("client", ExtendedKeyUsagePurpose::ClientAuth, not_after);
+    let (client_chain, client_key) = leaf(
+        "client",
+        ExtendedKeyUsagePurpose::ClientAuth,
+        client_not_after,
+    );
     let mut roots = RootCertStore::empty();
     roots.add(issuer.der().clone()).unwrap();
     let verifier = webpki_client_verifier_builder(roots.clone(), provider)
@@ -900,7 +905,8 @@ fn a_session_is_not_resumed_past_its_client_certificate_or_its_ticket_lifetime()
     let (server_clock, client_clock) = (SetClock::default(), SetClock::default());
     server_clock.set(start);
     client_clock.set(start);
-    let lapsing = lapsing_client_pair(start, start + 600, (&server_clock, &client_clock));
+    let year = start + 365 * 86_400;
+    let lapsing = lapsing_pair(start, (year, start + 600), (&server_clock, &client_clock));
     assert!(matches!(handshake(&lapsing), (Ok(()), Some(HandshakeKind::Full))));
     server_clock.set(start + 1);
     client_clock.set(start + 1);
@@ -923,12 +929,125 @@ fn a_session_is_not_resumed_past_its_client_certificate_or_its_ticket_lifetime()
 
     server_clock.set(start);
     client_clock.set(start);
-    let lasting = lapsing_client_pair(start, start + 30 * 86_400, (&server_clock, &client_clock));
+    let lasting = lapsing_pair(
+        start,
+        (year, start + 30 * 86_400),
+        (&server_clock, &client_clock),
+    );
     assert!(matches!(handshake(&lasting), (Ok(()), Some(HandshakeKind::Full))));
     server_clock.set(start + 1 + 86_400 + 1);
     let (result, kind) = handshake(&lasting);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(kind, Some(HandshakeKind::Full));
+}
+
+/// RFC 8446 §4.6.1 and Amphora's lane P14-5-fix-r4, do: a client connects to a server whose
+/// certificate lapses ten minutes after `start`, reconnects with the ticket it was given, then,
+/// both clocks past the server certificate's `not_after` and the ticket well within its lifetime,
+/// reconnects again. Expect: full, then resumed, then not resumed: the client verifies the
+/// session's server certificate again before it offers the session, finds it expired, and the full
+/// handshake refuses the certificate the server presents, expired. And, do: a session issued while
+/// the server's clock read `start + 1000` is offered after that clock stepped back to `start`.
+/// Expect: not resumed, its age unknown; the full handshake succeeds.
+#[test]
+fn a_session_is_not_resumed_past_its_server_certificate_or_before_it_was_issued() {
+    let start = 1_800_000_000;
+    let handshake = |pair: &(Shared<ServerConfig>, Shared<ClientConfig>)| {
+        let (mut client, mut server) = make_pair_for_configs(pair.1.clone(), pair.0.clone());
+        let result = do_handshake_until_error(&mut client, &mut server);
+        (result, server.handshake_kind())
+    };
+    let (server_clock, client_clock) = (SetClock::default(), SetClock::default());
+    let set = |secs: u64| {
+        server_clock.set(secs);
+        client_clock.set(secs);
+    };
+    set(start);
+    let year = start + 365 * 86_400;
+    let lapsing = lapsing_pair(start, (start + 600, year), (&server_clock, &client_clock));
+    assert!(matches!(handshake(&lapsing), (Ok(()), Some(HandshakeKind::Full))));
+    set(start + 1);
+    assert!(matches!(
+        handshake(&lapsing),
+        (Ok(()), Some(HandshakeKind::Resumed))
+    ));
+    set(start + 601);
+    let (result, kind) = handshake(&lapsing);
+    assert_eq!(kind, Some(HandshakeKind::Full));
+    assert!(
+        matches!(
+            result,
+            Err(ErrorFromPeer::Client(Error::InvalidCertificate(
+                CertificateError::Expired | CertificateError::ExpiredContext { .. }
+            )))
+        ),
+        "{result:?}"
+    );
+
+    set(start + 1000);
+    let lasting = lapsing_pair(start, (year, year), (&server_clock, &client_clock));
+    assert!(matches!(handshake(&lasting), (Ok(()), Some(HandshakeKind::Full))));
+    server_clock.set(start);
+    let (result, kind) = handshake(&lasting);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(kind, Some(HandshakeKind::Full));
+}
+
+/// RFC 8446 §4.6.1 and Amphora's lane P14-5-fix-r4, do: a client with no certificate connects
+/// twice to a server that lets a client connect without one, the second time resuming; the
+/// server's tickets and sessions then move to a server requiring client certificates, which the
+/// client reconnects to with the ticket it was given. Expect: not resumed, as a session with no
+/// client certificate resumes only where the verifier lets a client connect without one; the full
+/// handshake asks the client for a certificate, and it has none.
+#[test]
+fn a_session_without_a_client_certificate_is_not_resumed_where_one_is_required() {
+    let provider = provider::default_provider();
+    let kt = KeyType::Rsa2048;
+    let roots = get_client_root_store(kt);
+    let server_with = |verifier| {
+        Shared::new(
+            server_config_builder(&provider)
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(kt.get_chain(), kt.get_key())
+                .unwrap(),
+        )
+    };
+    let optional = server_with(
+        webpki_client_verifier_builder(roots.clone(), &provider)
+            .allow_unauthenticated()
+            .build()
+            .unwrap(),
+    );
+    let required = server_with(
+        webpki_client_verifier_builder(roots, &provider)
+            .build()
+            .unwrap(),
+    );
+    let client = Shared::new(make_client_config_with_versions(
+        kt,
+        &[&hyper_tls::version::TLS13],
+        &provider,
+    ));
+    for expected in [HandshakeKind::Full, HandshakeKind::Resumed] {
+        let (mut client, mut server) = make_pair_for_configs(client.clone(), optional.clone());
+        do_handshake(&mut client, &mut server);
+        assert_eq!(server.handshake_kind(), Some(expected));
+    }
+    {
+        let (mut from, mut to) = (optional.borrow_mut(), required.borrow_mut());
+        mem::swap(&mut from.ticketer, &mut to.ticketer);
+        mem::swap(&mut from.session_storage, &mut to.session_storage);
+    }
+    let (mut client, mut server) = make_pair_for_configs(client, required);
+    let result = do_handshake_until_error(&mut client, &mut server);
+    assert_eq!(server.handshake_kind(), Some(HandshakeKind::Full));
+    assert!(
+        matches!(
+            result,
+            Err(ErrorFromPeer::Server(Error::NoCertificatesPresented))
+        ),
+        "{result:?}"
+    );
 }
 
 #[test]

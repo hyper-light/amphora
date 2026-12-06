@@ -1341,13 +1341,15 @@ impl State<ServerConnectionData> for ExpectEarlyData {
 /// seconds (7 days)."
 const STATEFUL_TICKET_LIFETIME: u32 = 86_400;
 
-/// Whether a session a client offers is one to resume at `now`: no older than the lifetime its
-/// ticket was issued with, and its client's certificate chain, where it had one, verified by the
+/// Whether a session a client offers is one to resume at `now`: issued no later than `now` (a
+/// clock stepped back past its issue leaves its age unknown) and no earlier than the lifetime its
+/// ticket was issued with; its client's certificate chain, where it had one, verified by the
 /// server's client verifier at `now` as a full handshake's would be, so a session whose client
-/// certificate expired or is no longer trusted is never resumed, nor a ticket minted from it (RFC
-/// 8446 §4.6.1: "A server MAY treat a ticket as valid for a shorter period of time than what is
-/// stated in the ticket_lifetime"). A session that fails either is not resumed: the handshake goes
-/// on in full, checking the certificate the client presents then.
+/// certificate expired or is no longer trusted is never resumed, nor a ticket minted from it; and,
+/// where it had none, a verifier that lets a client connect without one (RFC 8446 §4.6.1: "A
+/// server MAY treat a ticket as valid for a shorter period of time than what is stated in the
+/// ticket_lifetime"). A session that fails any is not resumed: the handshake goes on in full,
+/// checking the certificate the client presents then.
 fn still_valid(
     cx: &ServerContext<'_>,
     resume: &persist::ServerSessionValue,
@@ -1358,7 +1360,10 @@ fn still_valid(
     } else {
         STATEFUL_TICKET_LIFETIME
     };
-    if now.as_secs().saturating_sub(resume.creation_time_sec) > u64::from(lifetime) {
+    let Some(age) = now.as_secs().checked_sub(resume.creation_time_sec) else {
+        return false;
+    };
+    if age > u64::from(lifetime) {
         return false;
     }
     let Some((end_entity, intermediates)) = resume
@@ -1366,7 +1371,7 @@ fn still_valid(
         .as_ref()
         .and_then(|chain| chain.split_first())
     else {
-        return true;
+        return !cx.config.verifier.client_auth_mandatory();
     };
     cx.config
         .verifier

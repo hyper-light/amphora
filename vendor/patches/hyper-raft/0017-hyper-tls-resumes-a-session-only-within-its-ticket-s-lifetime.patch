@@ -1,8 +1,33 @@
-Subject: hyper-tls resumes a session only within its ticket's lifetime and its client certificate's
-Why: A stateful ticket's lifetime was stated and never held to, and each resumption minted a ticket carrying the first handshake's client certificate, so a session chained past its client certificate's not_after (Amphora lane P14-5-fix-r2, REV-P14-5-QUIC P2 #7; RFC 8446 section 4.6.1 lets a server hold a ticket valid for less than its lifetime)
+Subject: hyper-tls resumes a session only within its ticket's lifetime and its certificates'
+Why: A stateful ticket's lifetime was stated and never held to, and each resumption minted a ticket carrying the first handshake's client certificate, so a session chained past its client certificate's not_after (lane P14-5-fix-r2, REV-P14-5-QUIC P2 #7); a client offered a session past its server certificate's not_after, a server resumed a session without a client certificate where it requires one, and a ticket issued after the server's clock stepped back was taken as new (lane P14-5-fix-r4, REV-P14-5-R2 P2 #7). RFC 8446 section 4.6.1: a server MAY treat a ticket as valid for a shorter period than its ticket_lifetime
 
+diff --git a/crates/hyper-tls/src/client/hs.rs b/crates/hyper-tls/src/client/hs.rs
+index 7842f60c63ee7c66d46cfd423ad9d46ef40293a8..e749c0537cf47bed4ce178d9196c615ea32ac504 100644
+--- a/crates/hyper-tls/src/client/hs.rs
++++ b/crates/hyper-tls/src/client/hs.rs
+@@ -1198,7 +1198,19 @@ impl ClientSessionValue {
+                 .current_time()
+                 .map_err(|_err| debug!("Could not get current time: {_err}"))
+                 .ok()?;
+-            (!common.has_expired(now)).then_some(now)
++            if common.has_expired(now) {
++                return None;
++            }
++            // The server's certificate chain verified again at `now`, as a full handshake's
++            // would be: a session whose server certificate has expired or is no longer trusted
++            // is not offered, and the full handshake checks the chain the server presents then.
++            let (end_entity, intermediates) = common.server_cert_chain().split_first()?;
++            config
++                .verifier
++                .verify_server_cert(end_entity, intermediates, server_name, &[], now)
++                .map_err(|_err| debug!("Not resuming: {_err}"))
++                .ok()?;
++            Some(now)
+         };
+         let store = &mut cx.stores.resumption.store;
+ 
 diff --git a/crates/hyper-tls/src/server/tls13.rs b/crates/hyper-tls/src/server/tls13.rs
-index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a2e599751235b18a6b013ec489268d52935ff499 100644
+index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a4b7369d235d34d5d43da55df61102350e433af4 100644
 --- a/crates/hyper-tls/src/server/tls13.rs
 +++ b/crates/hyper-tls/src/server/tls13.rs
 @@ -435,7 +435,8 @@ mod client_hello {
@@ -15,7 +40,7 @@ index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a2e599751235b18a6b013ec489268d52
  
                  let Some(resume) = maybe_resume_data else {
                      continue;
-@@ -1335,6 +1336,44 @@ impl State<ServerConnectionData> for ExpectEarlyData {
+@@ -1335,6 +1336,49 @@ impl State<ServerConnectionData> for ExpectEarlyData {
      }
  }
  
@@ -24,13 +49,15 @@ index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a2e599751235b18a6b013ec489268d52
 +/// seconds (7 days)."
 +const STATEFUL_TICKET_LIFETIME: u32 = 86_400;
 +
-+/// Whether a session a client offers is one to resume at `now`: no older than the lifetime its
-+/// ticket was issued with, and its client's certificate chain, where it had one, verified by the
++/// Whether a session a client offers is one to resume at `now`: issued no later than `now` (a
++/// clock stepped back past its issue leaves its age unknown) and no earlier than the lifetime its
++/// ticket was issued with; its client's certificate chain, where it had one, verified by the
 +/// server's client verifier at `now` as a full handshake's would be, so a session whose client
-+/// certificate expired or is no longer trusted is never resumed, nor a ticket minted from it (RFC
-+/// 8446 §4.6.1: "A server MAY treat a ticket as valid for a shorter period of time than what is
-+/// stated in the ticket_lifetime"). A session that fails either is not resumed: the handshake goes
-+/// on in full, checking the certificate the client presents then.
++/// certificate expired or is no longer trusted is never resumed, nor a ticket minted from it; and,
++/// where it had none, a verifier that lets a client connect without one (RFC 8446 §4.6.1: "A
++/// server MAY treat a ticket as valid for a shorter period of time than what is stated in the
++/// ticket_lifetime"). A session that fails any is not resumed: the handshake goes on in full,
++/// checking the certificate the client presents then.
 +fn still_valid(
 +    cx: &ServerContext<'_>,
 +    resume: &persist::ServerSessionValue,
@@ -41,7 +68,10 @@ index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a2e599751235b18a6b013ec489268d52
 +    } else {
 +        STATEFUL_TICKET_LIFETIME
 +    };
-+    if now.as_secs().saturating_sub(resume.creation_time_sec) > u64::from(lifetime) {
++    let Some(age) = now.as_secs().checked_sub(resume.creation_time_sec) else {
++        return false;
++    };
++    if age > u64::from(lifetime) {
 +        return false;
 +    }
 +    let Some((end_entity, intermediates)) = resume
@@ -49,7 +79,7 @@ index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a2e599751235b18a6b013ec489268d52
 +        .as_ref()
 +        .and_then(|chain| chain.split_first())
 +    else {
-+        return true;
++        return !cx.config.verifier.client_auth_mandatory();
 +    };
 +    cx.config
 +        .verifier
@@ -60,7 +90,7 @@ index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a2e599751235b18a6b013ec489268d52
  // --- Process client's Finished ---
  fn get_server_session_value(
      suite: &'static Tls13CipherSuite,
-@@ -1398,8 +1437,7 @@ impl ExpectFinished {
+@@ -1398,8 +1442,7 @@ impl ExpectFinished {
                  trace!("resumption not available; not issuing ticket");
                  return Ok(());
              }
@@ -71,10 +101,10 @@ index ef5cd72903d84c5aae453ebe58557c0bf12d6778..a2e599751235b18a6b013ec489268d52
  
          let mut payload = NewSessionTicketPayloadTls13::new(lifetime, age_add, nonce, ticket);
 diff --git a/crates/hyper-tls/tests/api.rs b/crates/hyper-tls/tests/api.rs
-index e2c1b0f36256ac6b344656e5e68728160bb5bc7f..e906b799f1dbe2d683c6101ae6f54dcbd6a56414 100644
+index e2c1b0f36256ac6b344656e5e68728160bb5bc7f..17f8516a31ecb65fc6884dec82ed3456386fb716 100644
 --- a/crates/hyper-tls/tests/api.rs
 +++ b/crates/hyper-tls/tests/api.rs
-@@ -803,6 +803,134 @@ fn server_can_get_client_cert_after_resumption() {
+@@ -803,6 +803,253 @@ fn server_can_get_client_cert_after_resumption() {
      }
  }
  
@@ -96,11 +126,12 @@ index e2c1b0f36256ac6b344656e5e68728160bb5bc7f..e906b799f1dbe2d683c6101ae6f54dcb
 +    }
 +}
 +
-+/// A TLS 1.3 server requiring client certificates and a client presenting one valid from a day
-+/// before `start` to `not_after`, both issued by one authority, each side on its own clock.
-+fn lapsing_client_pair(
++/// A TLS 1.3 server requiring client certificates and a client presenting one, each certificate
++/// valid from a day before `start` to its `not_after` (the server's, then the client's), both
++/// issued by one authority, each side on its own clock.
++fn lapsing_pair(
 +    start: u64,
-+    not_after: u64,
++    (server_not_after, client_not_after): (u64, u64),
 +    (server_clock, client_clock): (&SetClock, &SetClock),
 +) -> (Shared<ServerConfig>, Shared<ClientConfig>) {
 +    let at = |secs: u64| {
@@ -132,9 +163,13 @@ index e2c1b0f36256ac6b344656e5e68728160bb5bc7f..e906b799f1dbe2d683c6101ae6f54dcb
 +    let (server_chain, server_key) = leaf(
 +        "localhost",
 +        ExtendedKeyUsagePurpose::ServerAuth,
-+        start + 365 * 86_400,
++        server_not_after,
 +    );
-+    let (client_chain, client_key) = leaf("client", ExtendedKeyUsagePurpose::ClientAuth, not_after);
++    let (client_chain, client_key) = leaf(
++        "client",
++        ExtendedKeyUsagePurpose::ClientAuth,
++        client_not_after,
++    );
 +    let mut roots = RootCertStore::empty();
 +    roots.add(issuer.der().clone()).unwrap();
 +    let verifier = webpki_client_verifier_builder(roots.clone(), provider)
@@ -175,7 +210,8 @@ index e2c1b0f36256ac6b344656e5e68728160bb5bc7f..e906b799f1dbe2d683c6101ae6f54dcb
 +    let (server_clock, client_clock) = (SetClock::default(), SetClock::default());
 +    server_clock.set(start);
 +    client_clock.set(start);
-+    let lapsing = lapsing_client_pair(start, start + 600, (&server_clock, &client_clock));
++    let year = start + 365 * 86_400;
++    let lapsing = lapsing_pair(start, (year, start + 600), (&server_clock, &client_clock));
 +    assert!(matches!(handshake(&lapsing), (Ok(()), Some(HandshakeKind::Full))));
 +    server_clock.set(start + 1);
 +    client_clock.set(start + 1);
@@ -198,12 +234,125 @@ index e2c1b0f36256ac6b344656e5e68728160bb5bc7f..e906b799f1dbe2d683c6101ae6f54dcb
 +
 +    server_clock.set(start);
 +    client_clock.set(start);
-+    let lasting = lapsing_client_pair(start, start + 30 * 86_400, (&server_clock, &client_clock));
++    let lasting = lapsing_pair(
++        start,
++        (year, start + 30 * 86_400),
++        (&server_clock, &client_clock),
++    );
 +    assert!(matches!(handshake(&lasting), (Ok(()), Some(HandshakeKind::Full))));
 +    server_clock.set(start + 1 + 86_400 + 1);
 +    let (result, kind) = handshake(&lasting);
 +    assert!(result.is_ok(), "{result:?}");
 +    assert_eq!(kind, Some(HandshakeKind::Full));
++}
++
++/// RFC 8446 §4.6.1 and Amphora's lane P14-5-fix-r4, do: a client connects to a server whose
++/// certificate lapses ten minutes after `start`, reconnects with the ticket it was given, then,
++/// both clocks past the server certificate's `not_after` and the ticket well within its lifetime,
++/// reconnects again. Expect: full, then resumed, then not resumed: the client verifies the
++/// session's server certificate again before it offers the session, finds it expired, and the full
++/// handshake refuses the certificate the server presents, expired. And, do: a session issued while
++/// the server's clock read `start + 1000` is offered after that clock stepped back to `start`.
++/// Expect: not resumed, its age unknown; the full handshake succeeds.
++#[test]
++fn a_session_is_not_resumed_past_its_server_certificate_or_before_it_was_issued() {
++    let start = 1_800_000_000;
++    let handshake = |pair: &(Shared<ServerConfig>, Shared<ClientConfig>)| {
++        let (mut client, mut server) = make_pair_for_configs(pair.1.clone(), pair.0.clone());
++        let result = do_handshake_until_error(&mut client, &mut server);
++        (result, server.handshake_kind())
++    };
++    let (server_clock, client_clock) = (SetClock::default(), SetClock::default());
++    let set = |secs: u64| {
++        server_clock.set(secs);
++        client_clock.set(secs);
++    };
++    set(start);
++    let year = start + 365 * 86_400;
++    let lapsing = lapsing_pair(start, (start + 600, year), (&server_clock, &client_clock));
++    assert!(matches!(handshake(&lapsing), (Ok(()), Some(HandshakeKind::Full))));
++    set(start + 1);
++    assert!(matches!(
++        handshake(&lapsing),
++        (Ok(()), Some(HandshakeKind::Resumed))
++    ));
++    set(start + 601);
++    let (result, kind) = handshake(&lapsing);
++    assert_eq!(kind, Some(HandshakeKind::Full));
++    assert!(
++        matches!(
++            result,
++            Err(ErrorFromPeer::Client(Error::InvalidCertificate(
++                CertificateError::Expired | CertificateError::ExpiredContext { .. }
++            )))
++        ),
++        "{result:?}"
++    );
++
++    set(start + 1000);
++    let lasting = lapsing_pair(start, (year, year), (&server_clock, &client_clock));
++    assert!(matches!(handshake(&lasting), (Ok(()), Some(HandshakeKind::Full))));
++    server_clock.set(start);
++    let (result, kind) = handshake(&lasting);
++    assert!(result.is_ok(), "{result:?}");
++    assert_eq!(kind, Some(HandshakeKind::Full));
++}
++
++/// RFC 8446 §4.6.1 and Amphora's lane P14-5-fix-r4, do: a client with no certificate connects
++/// twice to a server that lets a client connect without one, the second time resuming; the
++/// server's tickets and sessions then move to a server requiring client certificates, which the
++/// client reconnects to with the ticket it was given. Expect: not resumed, as a session with no
++/// client certificate resumes only where the verifier lets a client connect without one; the full
++/// handshake asks the client for a certificate, and it has none.
++#[test]
++fn a_session_without_a_client_certificate_is_not_resumed_where_one_is_required() {
++    let provider = provider::default_provider();
++    let kt = KeyType::Rsa2048;
++    let roots = get_client_root_store(kt);
++    let server_with = |verifier| {
++        Shared::new(
++            server_config_builder(&provider)
++                .with_client_cert_verifier(verifier)
++                .with_single_cert(kt.get_chain(), kt.get_key())
++                .unwrap(),
++        )
++    };
++    let optional = server_with(
++        webpki_client_verifier_builder(roots.clone(), &provider)
++            .allow_unauthenticated()
++            .build()
++            .unwrap(),
++    );
++    let required = server_with(
++        webpki_client_verifier_builder(roots, &provider)
++            .build()
++            .unwrap(),
++    );
++    let client = Shared::new(make_client_config_with_versions(
++        kt,
++        &[&hyper_tls::version::TLS13],
++        &provider,
++    ));
++    for expected in [HandshakeKind::Full, HandshakeKind::Resumed] {
++        let (mut client, mut server) = make_pair_for_configs(client.clone(), optional.clone());
++        do_handshake(&mut client, &mut server);
++        assert_eq!(server.handshake_kind(), Some(expected));
++    }
++    {
++        let (mut from, mut to) = (optional.borrow_mut(), required.borrow_mut());
++        mem::swap(&mut from.ticketer, &mut to.ticketer);
++        mem::swap(&mut from.session_storage, &mut to.session_storage);
++    }
++    let (mut client, mut server) = make_pair_for_configs(client, required);
++    let result = do_handshake_until_error(&mut client, &mut server);
++    assert_eq!(server.handshake_kind(), Some(HandshakeKind::Full));
++    assert!(
++        matches!(
++            result,
++            Err(ErrorFromPeer::Server(Error::NoCertificatesPresented))
++        ),
++        "{result:?}"
++    );
 +}
 +
  #[test]
