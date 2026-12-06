@@ -138,6 +138,14 @@ impl EscrowSlot {
     /// [`EscrowSlot::try_reserve`] tests them.
     pub fn reserve(&self, d: EscrowDelta) -> Result<EscrowReservation<'_>, LimboError> {
         let delta = d.delta;
+        // A `WHERE` bound is tested on the edge the delta moves, so a minimum holds only for a
+        // withdrawal and a maximum only for a deposit: one against the delta, or on a zero
+        // delta, lets opposite predicates both pass (G2 write skew).
+        if (d.where_min.is_some() && delta >= 0) || (d.where_max.is_some() && delta <= 0) {
+            return Err(LimboError::InvalidArgument(format!(
+                "escrow delta {delta} has a WHERE bound against its direction"
+            )));
+        }
         let min = d.min_bound.into_iter().chain(d.where_min).max();
         let max = d.max_bound.into_iter().chain(d.where_max).min();
         if let (Some(min), Some(max)) = (min, max) {

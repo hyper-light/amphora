@@ -1327,7 +1327,7 @@ impl DurableFlusher {
                 let target = db.v.clock.published();
                 let t0 = Instant::now();
                 let records_before = db.redo.counters().records;
-                let res = db.flush_durable_through(target);
+                let res = db.flush_durable_through_waking(target, false);
                 let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let records = db.redo.counters().records.saturating_sub(records_before);
                 self.flushes.fetch_add(1, Ordering::Relaxed);
@@ -1368,8 +1368,14 @@ impl DurableFlusher {
                     if more_work {
                         self.sleeping.store(false, Ordering::Release);
                         false
+                    } else if let Some(last) = Arc::into_inner(db) {
+                        // The last handle: the database's teardown stops this flusher, which
+                        // takes `work`, so it runs once `work` is let go, and the loop ends.
+                        self.sleeping.store(false, Ordering::Release);
+                        drop(work);
+                        drop(last);
+                        true
                     } else {
-                        drop(db);
                         self.work_cv.wait(&mut work);
                         self.sleeping.store(false, Ordering::Release);
                         work.stop
@@ -3158,7 +3164,6 @@ impl Database {
         Ok((ts, chosen_lane, committed_header))
     }
 
-    /// Lazily starts and returns the built-in event-driven group-commit `F_FULLFSYNC` flusher.
     /// Advances `durable_visible` to `ts` (clamped as `Clock::advance_durable` clamps it) and
     /// wakes the flusher's waiters it satisfies. Every advance outside the flusher's loop goes
     /// through here: one that did not would leave a waiter registered after the flusher's last
@@ -3170,6 +3175,7 @@ impl Database {
         }
     }
 
+    /// Lazily starts and returns the built-in event-driven group-commit `F_FULLFSYNC` flusher.
     fn durable_flusher(self: &Arc<Self>) -> &Arc<DurableFlusher> {
         self.durable_flusher
             .get_or_init(|| DurableFlusher::start(self))
@@ -3828,12 +3834,19 @@ impl Database {
 
     /// Flushes all pending redo records through at least `requested_ts`, atomically sealing any
     /// active or pending parallel commit epoch with an [`Op::EpochSeal`] fence (`T-T1.3.1`), and
-    /// advances `Clock::durable_visible`.
+    /// advances `Clock::durable_visible`, waking the flusher's waiters it satisfies.
     fn flush_durable_through(&self, requested_ts: Ts) -> Result<Ts> {
+        self.flush_durable_through_waking(requested_ts, true)
+    }
+
+    /// [`Database::flush_durable_through`]; with `wake_waiters` false it leaves the waiters it
+    /// satisfies to the flusher's loop, whose one wake a batch then sees whether any waker
+    /// waited (and so whether to wake the background collector).
+    fn flush_durable_through_waking(&self, requested_ts: Ts, wake_waiters: bool) -> Result<Ts> {
         if !self.v.clock.has_unsettled_seal() {
             if requested_ts > self.v.clock.durable_published() {
                 self.redo.sync_all_arc(&self.disk, requested_ts)?;
-                self.advance_durable_and_wake(requested_ts);
+                self.advance_durable(requested_ts, wake_waiters);
             }
             // A seal another flush reserved after the check clamps `advance_durable`; that seal
             // is settled below rather than the commit acknowledged ahead of it.
@@ -3875,7 +3888,7 @@ impl Database {
                 break;
             }
         }
-        self.sync_after_seals(target)
+        self.sync_after_seals(target, wake_waiters)
     }
 
     /// Makes every pending or reserved `Op::EpochSeal` durable for a caller already holding
@@ -3897,7 +3910,7 @@ impl Database {
             };
             self.write_seal(from_ts, seal_ts)?;
         }
-        self.sync_after_seals(target).map(drop)
+        self.sync_after_seals(target, true).map(drop)
     }
 
     /// [`Clock::seal_for_durable_flush`], flipping the redo epoch parity with each fresh
@@ -3920,13 +3933,23 @@ impl Database {
     }
 
     /// Syncs every lane through `target` once its seals are durable and advances
-    /// `durable_visible` to it.
-    fn sync_after_seals(&self, target: Ts) -> Result<Ts> {
+    /// `durable_visible` to it ([`Database::advance_durable`]).
+    fn sync_after_seals(&self, target: Ts, wake_waiters: bool) -> Result<Ts> {
         if target > self.v.clock.durable_published() {
             self.redo.sync_all_arc(&self.disk, target)?;
-            self.advance_durable_and_wake(target);
+            self.advance_durable(target, wake_waiters);
         }
         Ok(target)
+    }
+
+    /// [`Database::advance_durable_and_wake`], or with `wake_waiters` false the advance alone,
+    /// for the flusher's loop, which wakes the waiters after it.
+    fn advance_durable(&self, ts: Ts, wake_waiters: bool) {
+        if wake_waiters {
+            self.advance_durable_and_wake(ts);
+        } else {
+            self.v.clock.advance_durable(ts);
+        }
     }
 
     /// Makes every commit through `ts` durable across all dirty lanes and advances the durable
@@ -8251,6 +8274,68 @@ mod tests {
         go.send(()).unwrap();
         signal.wait_for(1);
         assert_eq!(registered_wakers(&flusher), 0);
+    }
+
+    /// T-T1.3.1: pause the flusher between its idle wake and its sleep, while it holds a handle
+    /// on the database, and drop every other handle, so the flusher's is the last. Expect the
+    /// flusher, let go, to tear the database down and end, not deadlock in that teardown's stop.
+    #[test]
+    fn a_flusher_holding_the_last_database_handle_ends_when_let_go() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let (flusher, go) = flusher_paused_after_idle_wake(&db);
+        let thread = flusher.handle.lock().take().unwrap();
+        drop(db);
+
+        go.send(()).unwrap();
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || ended_tx.send(thread.join().is_ok()));
+        // A bound on a hang only: a deadlocked flusher never ends.
+        assert_eq!(
+            ended_rx.recv_timeout(std::time::Duration::from_secs(60)),
+            Ok(true),
+            "the flusher did not end"
+        );
+    }
+
+    /// T-T1.3.1: a group-flusher commit, which collects nothing inline, awaited by a registered
+    /// waker. Expect the flusher's flush to wake the waker and the background collector, whose
+    /// next cycle collects.
+    #[test]
+    fn a_flush_that_wakes_a_waker_wakes_the_background_collector() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        db.enable_background_checkpoint();
+        let bg = Arc::clone(&db.bg_checkpoint.get().unwrap().state);
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        db.put(&mut d, &mut t, 0, b"k", b"v").unwrap();
+        let (ts, _, _) = db
+            .commit_opt_with_routed_returning_scratch(
+                t,
+                &mut d,
+                CommitDurability::GroupFlusher,
+                None::<fn() -> Result<()>>,
+            )
+            .unwrap();
+        let generation = bg.inner.lock().generation;
+        let runs = db.collections().runs;
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(Arc::clone(&signal));
+
+        assert!(!db.register_durable_waker(ts, &waker).unwrap());
+        signal.wait_for(1);
+        let mut inner = bg.inner.lock();
+        // A bound on a hang only: a collector nothing woke never runs.
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        while inner.generation == generation {
+            assert!(
+                !bg.done_cv.wait_until(&mut inner, deadline).timed_out(),
+                "the flush left the background collector asleep"
+            );
+        }
+        drop(inner);
+        assert!(db.collections().runs > runs);
     }
 
     /// T-T1.3.1: the commit becomes durable between the registration's first check and its push

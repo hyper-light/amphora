@@ -331,6 +331,37 @@ fn a_where_bound_against_the_deltas_direction_is_not_an_escrow_delta() {
     );
 }
 
+/// `AC-NS.2.1`: [`EscrowSlot::reserve`] called directly, past the classifier, with a `WHERE` bound
+/// against its delta's direction, or on a zero delta, would let two opposite predicates both
+/// pass (G2 write skew). Expect `InvalidArgument` and the slot unchanged; a bound along the
+/// delta's direction still reserves.
+#[test]
+fn a_reservation_with_a_where_bound_against_its_direction_is_refused() {
+    let slot = EscrowSlot::seeded(Some(50), IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let delta = |delta: i64, where_min: Option<i64>, where_max: Option<i64>| EscrowDelta {
+        delta,
+        min_bound: None,
+        max_bound: None,
+        where_min,
+        where_max,
+    };
+    for against in [
+        delta(10, Some(60), None),
+        delta(-10, None, Some(40)),
+        delta(0, Some(5), None),
+        delta(0, None, Some(5)),
+    ] {
+        assert!(
+            matches!(slot.reserve(against), Err(LimboError::InvalidArgument(_))),
+            "{against:?}"
+        );
+    }
+    let along = classify_b("UPDATE t SET b = b - 10 WHERE id = 1 AND b >= 50", None).unwrap();
+    assert_eq!(slot.reserve(along).unwrap().commit().unwrap(), 40);
+}
+
 /// `qualified.b` may name another table's `b`. Expect a guard naming the column qualified not
 /// read as a bound on it, so the update is not classified.
 #[test]
