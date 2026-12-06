@@ -52,6 +52,14 @@ pub enum LockWait {
     Error = 2,
 }
 
+/// parsenodes.h's ReturningOptionKind, printed as its number: which row `RETURNING WITH (... AS
+/// name)` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturningOptionKind {
+    Old = 0,
+    New = 1,
+}
+
 /// value.h's ValUnion as an A_Const holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Val {
@@ -91,6 +99,27 @@ pub enum Node {
         from_clause: Vec<NodeId>,
         returning_clause: Option<NodeId>,
         with_clause: Option<NodeId>,
+    },
+    DeleteStmt {
+        relation: Option<NodeId>,
+        using_clause: Vec<NodeId>,
+        where_clause: Option<NodeId>,
+        returning_clause: Option<NodeId>,
+        with_clause: Option<NodeId>,
+    },
+    ReturningClause {
+        options: Vec<NodeId>,
+        exprs: Vec<NodeId>,
+    },
+    ReturningOption {
+        option: ReturningOptionKind,
+        value: String,
+        location: i32,
+    },
+    /// primnodes.h's CurrentOfExpr as gram.y makes it: `cvarno` and `cursor_param` are 0 until
+    /// analysis.
+    CurrentOfExpr {
+        cursor_name: String,
     },
     InsertStmt {
         relation: Option<NodeId>,
@@ -606,6 +635,51 @@ impl Tree {
                 Text(" :withClause "),
                 N(*with_clause),
                 Text("}"),
+            ]),
+            Node::DeleteStmt {
+                relation,
+                using_clause,
+                where_clause,
+                returning_clause,
+                with_clause,
+            } => p.extend([
+                Text("{DELETESTMT :relation "),
+                N(*relation),
+                Text(" :usingClause "),
+                List(using_clause),
+                Text(" :whereClause "),
+                N(*where_clause),
+                Text(" :returningClause "),
+                N(*returning_clause),
+                Text(" :withClause "),
+                N(*with_clause),
+                Text("}"),
+            ]),
+            Node::ReturningClause { options, exprs } => p.extend([
+                Text("{RETURNINGCLAUSE :options "),
+                List(options),
+                Text(" :exprs "),
+                List(exprs),
+                Text("}"),
+            ]),
+            Node::ReturningOption {
+                option,
+                value,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{RETURNINGOPTION :option "),
+                    Int(*option as i64),
+                    Text(" :value "),
+                    Token(Some(value)),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::CurrentOfExpr { cursor_name } => p.extend([
+                Text("{CURRENTOFEXPR :cvarno 0 :cursor_name "),
+                Token(Some(cursor_name)),
+                Text(" :cursor_param 0}"),
             ]),
             Node::InsertStmt {
                 relation,

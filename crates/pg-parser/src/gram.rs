@@ -15,7 +15,7 @@ use crate::gram_tables::{
 use crate::lex::{self, Lexer, ScanError, cursor};
 use crate::tree::{
     BoolOp, ColumnDef, Constraint, CreateStmt, FuncCall, LockStrength, LockWait, Node, NodeId,
-    SelectStmt, TransactionStmtKind, Tree, TreeFault, Val,
+    ReturningOptionKind, SelectStmt, TransactionStmtKind, Tree, TreeFault, Val,
 };
 
 /// yacc.c's YYMAXDEPTH, 10000 when the grammar doesn't define it (gram.y doesn't): a parse whose
@@ -139,6 +139,8 @@ pub enum Value {
     Strength(LockStrength),
     /// opt_nowait_or_skip's LockWaitPolicy.
     Wait(LockWait),
+    /// returning_option_kind's ReturningOptionKind.
+    ReturningKind(ReturningOptionKind),
     /// gram.y's SelectLimit, as far as insertSelectOptions stores it.
     Limit {
         offset: Option<NodeId>,
@@ -750,8 +752,34 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1654 => (0x35fc_0e09_2286_8396, column_target),
         // opt_on_conflict: /* EMPTY */
         1658 => (0x0f49_8f67_e462_b676, null),
+        // returning_clause: RETURNING returning_with_clause target_list
+        1662 => (0x1139_bc17_b965_1b60, returning_clause),
         // returning_clause: /* EMPTY */
         1663 => (0x90e3_6cac_3351_2d39, null),
+        // returning_with_clause: WITH '(' returning_options ')'
+        1664 => (0xe3de_9162_4ac5_0277, |r| Ok(r.take(3))),
+        // returning_with_clause: /* EMPTY */
+        1665 => (0x86b3_9e15_ebb4_d128, nil),
+        // returning_options: returning_option
+        1666 => (0x41fd_9d1b_bdab_ed5c, list1),
+        // returning_options: returning_options ',' returning_option
+        1667 => (0xa7c8_56c2_e93e_24e1, append),
+        // returning_option: returning_option_kind AS ColId
+        1668 => (0x8e34_191a_3d45_d5b7, returning_option),
+        // returning_option_kind: OLD
+        1669 => (0x5921_ee82_6668_2e7d, |_| {
+            Ok(Value::ReturningKind(ReturningOptionKind::Old))
+        }),
+        // returning_option_kind: NEW
+        1670 => (0x2afe_d3fd_c69a_b5b4, |_| {
+            Ok(Value::ReturningKind(ReturningOptionKind::New))
+        }),
+        // DeleteStmt: opt_with_clause DELETE_P FROM relation_expr_opt_alias
+        1671 => (0x5004_508c_fa55_6eb3, delete_stmt),
+        // using_clause: USING from_list
+        1672 => (0x1509_2582_214f_28d3, top),
+        // using_clause: /*EMPTY*/
+        1673 => (0x1e2a_fd0a_a524_9ce8, nil),
         // UpdateStmt: opt_with_clause UPDATE relation_expr_opt_alias
         1690 => (0x3f00_fe1f_c4fc_070d, update_stmt),
         // set_clause_list: set_clause
@@ -760,6 +788,8 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1693 => (0x4bef_6d70_91a3_86ad, set_clause),
         // set_target: ColId opt_indirection
         1695 => (0x5914_3a79_afda_e407, column_target),
+        // cursor_name: name
+        1721 => (0xe3c0_a232_de15_353b, top),
         // select_with_parens: '(' select_no_parens ')'
         1733 => (0x35f8_c5c0_6c96_56bb, |r| Ok(r.take(2))),
         // select_no_parens: simple_select
@@ -862,6 +892,8 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1857 => (0x1e2a_fd0a_a524_9ce8, nil),
         // from_list: table_ref
         1858 => (0x41fd_9d1b_bdab_ed5c, list1),
+        // from_list: from_list ',' table_ref
+        1859 => (0x6976_767c_5e07_8201, append),
         // table_ref: relation_expr opt_alias_clause
         1860 => (0x35dd_dca3_624f_7135, aliased_relation),
         // table_ref: func_table func_alias_clause
@@ -892,12 +924,24 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1898 => (0x0daa_dfab_dabf_50ca, top),
         // relation_expr: qualified_name
         1899 => (0x0f6f_0ebf_dca7_954d, relation_expr),
+        // relation_expr: extended_relation_expr
+        1900 => (0x85ed_2683_fbb2_8bba, top),
+        // extended_relation_expr: qualified_name '*'
+        1901 => (0x26d2_afb7_97b0_b31a, |r| inherited(r, 1, true)),
+        // extended_relation_expr: ONLY qualified_name
+        1902 => (0x34c3_1b39_8084_38b7, |r| inherited(r, 2, false)),
+        // extended_relation_expr: ONLY '(' qualified_name ')'
+        1903 => (0x8a12_3667_9da8_c012, |r| inherited(r, 3, false)),
         // relation_expr_list: relation_expr
         1904 => (0x90a5_ec2d_34a9_259b, list1),
         // relation_expr_list: relation_expr_list ',' relation_expr
         1905 => (0xfa14_5ca9_09c6_40c8, append),
         // relation_expr_opt_alias: relation_expr
         1906 => (0x85ed_2683_fbb2_8bba, top),
+        // relation_expr_opt_alias: relation_expr ColId
+        1907 => (0xf8f3_3031_66db_d61c, |r| relation_alias(r, 2)),
+        // relation_expr_opt_alias: relation_expr AS ColId
+        1908 => (0xbc80_dca6_7913_6132, |r| relation_alias(r, 3)),
         // func_table: func_expr_windowless opt_ordinality
         1912 => (0x4eed_841e_01ab_f3fb, func_table),
         // opt_ordinality: /* EMPTY */
@@ -908,6 +952,10 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1922 => (0x2ef6_8e2d_5a42_4abc, null),
         // where_or_current_clause: WHERE a_expr
         1923 => (0x9113_5026_c13a_e4a7, top),
+        // where_or_current_clause: WHERE CURRENT_P OF cursor_name
+        1924 => (0xdc38_ce0a_9533_f945, current_of),
+        // where_or_current_clause: /*EMPTY*/
+        1925 => (0x2ef6_8e2d_5a42_4abc, null),
         // Typename: SimpleTypename opt_array_bounds
         1964 => (0xc58b_b6eb_3ec8_28bf, typename),
         // opt_array_bounds: opt_array_bounds '[' ']'
@@ -1285,6 +1333,72 @@ fn update_stmt(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
         returning_clause,
         with_clause,
     })
+}
+
+fn delete_stmt(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let with_clause = r.node(1)?;
+    let relation = r.node(4)?;
+    let using_clause = r.list(5)?;
+    let where_clause = r.node(6)?;
+    let returning_clause = r.node(7)?;
+    r.make(Node::DeleteStmt {
+        relation,
+        using_clause,
+        where_clause,
+        returning_clause,
+        with_clause,
+    })
+}
+
+fn returning_clause(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let options = r.list(2)?;
+    let exprs = r.list(3)?;
+    r.make(Node::ReturningClause { options, exprs })
+}
+
+fn returning_option(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let Value::ReturningKind(option) = r.take(1) else {
+        return Err(fault());
+    };
+    let value = r.string(3)?;
+    let location = r.at(1)?;
+    r.make(Node::ReturningOption {
+        option,
+        value,
+        location,
+    })
+}
+
+/// `where_or_current_clause: WHERE CURRENT_P OF cursor_name`.
+fn current_of(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let cursor_name = r.string(4)?;
+    r.make(Node::CurrentOfExpr { cursor_name })
+}
+
+/// extended_relation_expr: the qualified_name at `n`, inheritance as written, no alias.
+fn inherited(r: &mut Reduce<'_>, n: usize, with_children: bool) -> Result<Value, Refusal> {
+    let relation = r.node(n)?.ok_or_else(fault)?;
+    let Node::RangeVar { inh, alias, .. } = r.tree.get_mut(relation)? else {
+        return Err(fault());
+    };
+    *inh = with_children;
+    *alias = None;
+    Ok(Value::Node(Some(relation)))
+}
+
+/// relation_expr_opt_alias with an alias: the ColId at `n` names the relation_expr.
+fn relation_alias(r: &mut Reduce<'_>, n: usize) -> Result<Value, Refusal> {
+    let relation = r.node(1)?.ok_or_else(fault)?;
+    let aliasname = r.string(n)?;
+    let to = r.push(Node::Alias {
+        aliasname,
+        colnames: Vec::new(),
+    })?;
+    let Node::RangeVar { alias, .. } = r.tree.get_mut(relation)? else {
+        return Err(fault());
+    };
+    *alias = Some(to);
+    Ok(Value::Node(Some(relation)))
 }
 
 fn set_clause(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
@@ -2845,7 +2959,7 @@ mod tests {
         for sql in [
             "SELECT 1 UNION SELECT 2",
             "select a, b from t where a not in (1, 2) order by 1 nulls first",
-            "BEGIN; DELETE FROM pgbench_accounts WHERE aid = $1; END;",
+            "BEGIN; MERGE INTO pgbench_accounts a USING t ON a.aid = t.aid WHEN MATCHED THEN DELETE; END;",
             "WITH x AS (SELECT 1) SELECT * FROM x",
         ] {
             assert_eq!(accepts(sql.as_bytes()), Ok(()), "{sql}");
@@ -2900,7 +3014,68 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 355);
+        assert_eq!(n, 376);
+    }
+
+    /// T-PG.6.3: DELETE parses to 19's DeleteStmt (parsenodes.h field order, outfuncs' text, byte
+    /// locations worked by hand from the query string): TPC-B's keyed delete, and a delete of
+    /// every row, which has no WHERE.
+    #[test]
+    fn t_pg_6_3_delete_parses_to_19s_delete_stmt() {
+        assert_eq!(
+            text("DELETE FROM pgbench_accounts WHERE aid = $1"),
+            "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname pgbench_accounts :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause {A_EXPR :name (\"=\") :lexpr {COLUMNREF :fields (\"aid\") :location 35} :rexpr {PARAMREF :number 1 :location 41} :rexpr_list_start 0 :rexpr_list_end 0 :location 39} :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
+        );
+        assert_eq!(
+            text("delete from s.t;"),
+            "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname s :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause <> :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 15})"
+        );
+    }
+
+    /// T-PG.6.3: DELETE's ONLY, its alias (with and without AS) and USING with several FROM items.
+    #[test]
+    fn t_pg_6_3_delete_only_alias_and_using_parse_to_19s_tree() {
+        assert_eq!(
+            text("DELETE FROM ONLY t x USING u, v WHERE x.a = u.a"),
+            "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh false :relpersistence p :alias {ALIAS :aliasname x :colnames <>} :location 17} :usingClause ({RANGEVAR :catalogname <> :schemaname <> :relname u :inh true :relpersistence p :alias <> :location 27} {RANGEVAR :catalogname <> :schemaname <> :relname v :inh true :relpersistence p :alias <> :location 30}) :whereClause {A_EXPR :name (\"=\") :lexpr {COLUMNREF :fields (\"x\" \"a\") :location 38} :rexpr {COLUMNREF :fields (\"u\" \"a\") :location 44} :rexpr_list_start 0 :rexpr_list_end 0 :location 42} :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
+        );
+        assert_eq!(
+            text("DELETE FROM ONLY (t) AS x"),
+            "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh false :relpersistence p :alias {ALIAS :aliasname x :colnames <>} :location 18} :usingClause <> :whereClause <> :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
+        );
+        assert_eq!(
+            text("DELETE FROM t *"),
+            "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause <> :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
+        );
+    }
+
+    /// T-PG.6.3: DELETE's RETURNING: its target list, its `WITH (OLD AS o, NEW AS n)` options
+    /// (RETURNING_OPTION_OLD 0, RETURNING_OPTION_NEW 1), and WHERE CURRENT OF a cursor.
+    #[test]
+    fn t_pg_6_3_delete_returning_and_current_of_parse_to_19s_tree() {
+        assert_eq!(
+            text("DELETE FROM t RETURNING a, t.b"),
+            "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause <> :returningClause {RETURNINGCLAUSE :options <> :exprs ({RESTARGET :name <> :indirection <> :val {COLUMNREF :fields (\"a\") :location 24} :location 24} {RESTARGET :name <> :indirection <> :val {COLUMNREF :fields (\"t\" \"b\") :location 27} :location 27})} :withClause <>} :stmt_location 0 :stmt_len 0})"
+        );
+        assert_eq!(
+            text("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a"),
+            "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause <> :returningClause {RETURNINGCLAUSE :options ({RETURNINGOPTION :option 0 :value o :location 30} {RETURNINGOPTION :option 1 :value n :location 40}) :exprs ({RESTARGET :name <> :indirection <> :val {COLUMNREF :fields (\"o\" \"a\") :location 50} :location 50})} :withClause <>} :stmt_location 0 :stmt_len 0})"
+        );
+        assert_eq!(
+            text("DELETE FROM t WHERE CURRENT OF c"),
+            "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause {CURRENTOFEXPR :cvarno 0 :cursor_name c :cursor_param 0} :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
+        );
+    }
+
+    /// T-PG.5.1: a DELETE 19's grammar refuses is 42601 at 19's cursor: no table, no FROM, an empty
+    /// USING or RETURNING list, and an alias list (`relation_expr_opt_alias` takes no columns).
+    #[test]
+    fn t_pg_5_1_malformed_deletes_are_refused_where_19_refuses_them() {
+        assert_eq!(refused("DELETE FROM"), ("42601", 12));
+        assert_eq!(refused("DELETE t"), ("42601", 8));
+        assert_eq!(refused("DELETE FROM t USING"), ("42601", 20));
+        assert_eq!(refused("DELETE FROM t RETURNING"), ("42601", 24));
+        assert_eq!(refused("DELETE FROM t AS x (a)"), ("42601", 20));
     }
 
     /// T-PG.5.1: a syntax error is 42601 at the token 19 names (1-based characters), the end of
