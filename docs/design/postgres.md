@@ -1122,7 +1122,11 @@ transaction block, and the last reports the block the session is in once the ref
 statement as any refusal does (`Statements::refuse`: an implicit block ended, an explicit one
 failed), so ReadyForQuery and the executor agree; answers after the last ReadyForQuery, of extended
 messages whose Sync is still to come (a Flush sent them), are refused once and the messages up to
-that Sync skipped, so a client waiting on its Flush reads the ErrorResponse. The session goes on,
+that Sync skipped, so a client waiting on its Flush reads the ErrorResponse. That Sync is answered
+ReadyForQuery alone, as 19 answers the Sync that ends `ignore_till_sync` (REL_19_0 `postgres.c:440-443`,
+`:4839`, `:5054-5065`): a step begun while the session skips to Sync (a skipped message, the input
+running out, the Sync that ends the skip) runs nothing, and unless it commits it waits on no commit
+(`Session::fence`), so the refusal its cycle already had is not sent again. The session goes on,
 and every later commit on the storage is refused `58030` too, where the SQLite wire closes its
 connection after `FrameWriter::refuse_held`.
 

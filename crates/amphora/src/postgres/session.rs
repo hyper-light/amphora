@@ -291,6 +291,10 @@ pub struct Session {
     open: Option<Open>,
     /// What runs its statements: none refuses each with `0A000`.
     statements: Option<Box<dyn Statements>>,
+    /// The last step began while the session skipped to Sync: it ran nothing, and the
+    /// ErrorResponse that began the skip answered its cycle, so what it wrote (the ReadyForQuery of
+    /// the Sync that ends the skip) waits on no commit ([`Session::fence`]).
+    skipped: bool,
 }
 
 fn fatal(out: &mut Vec<u8>, consumed: usize, error: &PgError) -> Result<Step, PgError> {
@@ -547,6 +551,7 @@ impl Session {
             refused: None,
             open: None,
             statements: None,
+            skipped: false,
         }
     }
 
@@ -591,6 +596,7 @@ impl Session {
         roles: &impl Roles,
         out: &mut Vec<u8>,
     ) -> Result<Step, PgError> {
+        self.skipped = false;
         let phase = std::mem::replace(&mut self.phase, Phase::Closed);
         // Each arm puts the phase back when the connection goes on; one that ends it leaves Closed.
         match phase {
@@ -1044,6 +1050,7 @@ impl Session {
         input: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<Step, PgError> {
+        self.skipped = skip_to_sync;
         match activity {
             Activity::Waiting(_) => {
                 self.phase = Phase::Ready {
@@ -1412,6 +1419,7 @@ impl Session {
 
     /// Goes on with the Query or the Execute a row-lock wait stopped.
     pub fn resume(&mut self, out: &mut Vec<u8>) -> Result<Step, PgError> {
+        self.skipped = false;
         let phase = std::mem::replace(&mut self.phase, Phase::Closed);
         let Phase::Ready {
             startup,
@@ -1447,10 +1455,18 @@ impl Session {
         self.statements.as_ref().map_or(0, |s| s.mark())
     }
 
-    /// The commit the answers written since `mark` wait on ([`Statements::fence`]).
+    /// The commit the answers written since `mark` wait on ([`Statements::fence`]). None for a step
+    /// begun while skipping to Sync that committed nothing: it ran nothing, and 19 answers the Sync
+    /// ending the skip with ReadyForQuery alone (REL_19_0 `postgres.c:440-443`, `:4839`,
+    /// `:5054-5065`), so a refusal of what the session's earlier answers waited on, already
+    /// answered by the skip's ErrorResponse, is not answered again.
     #[must_use]
     pub fn fence(&self, mark: u64) -> Option<u64> {
-        self.statements.as_ref().and_then(|s| s.fence(mark))
+        let statements = self.statements.as_ref()?;
+        if self.skipped && statements.mark() <= mark {
+            return None;
+        }
+        statements.fence(mark)
     }
 
     /// The newest commit durable on disk ([`Statements::durable`]).
@@ -1557,6 +1573,7 @@ impl Session {
     /// `ErrorResponse` and `ReadyForQuery` (for Simple Query / `Sync`) or resuming remaining
     /// statements in a multi-statement Query.
     pub fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Step, PgError> {
+        self.skipped = false;
         let phase = std::mem::replace(&mut self.phase, Phase::Closed);
         let Phase::Ready {
             startup,
@@ -1651,6 +1668,8 @@ mod tests {
         extended_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         deadlock_calls: usize,
         lock_timeout_calls: usize,
+        /// The commit not yet durable its answers wait on ([`Statements::fence`]).
+        pending: Option<u64>,
     }
 
     impl Default for StubStatements {
@@ -1669,6 +1688,7 @@ mod tests {
                 extended_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 deadlock_calls: 0,
                 lock_timeout_calls: 0,
+                pending: None,
             }
         }
     }
@@ -1769,7 +1789,7 @@ mod tests {
         }
 
         fn fence(&self, _mark: u64) -> Option<u64> {
-            None
+            self.pending
         }
 
         fn durable(&self) -> u64 {
@@ -1986,6 +2006,42 @@ mod tests {
         assert_eq!(noop.next, Next::Continue);
         assert!(session.startup().is_some());
         assert!(session.wait_limits().is_some());
+    }
+
+    /// AC-T1.1.1 (19 answers the Sync that ends a skip to Sync with ReadyForQuery alone,
+    /// `postgres.c:420-443`, `:4839`; REV-W2-4C-GEMINI P1). Do: in a session whose answers wait on
+    /// a commit not yet durable, refuse a Flush so the session skips to Sync, step a Sync, then
+    /// another Sync. Expect: the first ReadyForQuery waits on no commit, so a refusal of that
+    /// commit already answered is not answered again; the second, not ending a skip, waits on it.
+    #[test]
+    fn a_sync_ending_a_skip_to_sync_waits_on_no_commit() {
+        let mut session = ready_session(StubStatements {
+            next_flush: Flow::Refused,
+            pending: Some(7),
+            ..StubStatements::default()
+        });
+        let mut out = Vec::new();
+        let step = session
+            .step(&frame(b'H', b""), &StubRoles, &mut out)
+            .unwrap();
+        assert_eq!(step.next, Next::Flush);
+        assert_eq!(
+            session.fence(0),
+            Some(7),
+            "the refused Flush's answers wait"
+        );
+        let sync = frame(b'S', b"");
+        out.clear();
+        assert_eq!(
+            session.step(&sync, &StubRoles, &mut out).unwrap().next,
+            Next::Continue
+        );
+        assert_eq!(out, b"Z\x00\x00\x00\x05I");
+        assert_eq!(session.fence(0), None, "the skip's ErrorResponse answered");
+        out.clear();
+        session.step(&sync, &StubRoles, &mut out).unwrap();
+        assert_eq!(out, b"Z\x00\x00\x00\x05I");
+        assert_eq!(session.fence(0), Some(7), "a Sync ending no skip waits");
     }
 
     #[test]
