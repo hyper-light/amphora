@@ -984,6 +984,92 @@ fn a_commit_whose_flush_fails_with_an_io_error_is_refused_58030_and_never_acknow
     server.stop();
 }
 
+/// The environment variable naming the directory a re-run of this test binary opens its database
+/// in, for [`a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged`].
+#[cfg(unix)]
+const REFUSING_DISK: &str = "AMPHORA_TEST_REFUSING_DISK";
+
+/// A commit whose redo write the device refuses is refused 58030 (`io_error`) and never
+/// acknowledged, and so is a commit after it on the log it poisoned; reopened, the database holds
+/// the rows committed before and none of theirs. The
+/// refusal is the real versioned storage's own, nothing mocked: the file size limit
+/// (`RLIMIT_FSIZE`) lowered to nothing, so every write to a file fails `EFBIG` (POSIX `setrlimit`;
+/// with `SIGXFSZ` ignored the write returns the error). The limit is the process's, so the
+/// scenario runs in a re-run of this test binary alone. Requirement citation: `AC-T1.1.1` (no
+/// update dropped, none acknowledged that is not durable).
+#[cfg(unix)]
+#[test]
+fn a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged() {
+    const NAME: &str = "a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged";
+    if let Some(dir) = std::env::var_os(REFUSING_DISK) {
+        refused_by_the_disk(std::path::Path::new(&dir));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ran = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; exec \"$0\" \"$@\"")
+        .arg(std::env::current_exe().unwrap())
+        .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+        .env(REFUSING_DISK, dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
+/// The scenario of [`a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged`], in the
+/// process whose file size limit it lowers.
+#[cfg(unix)]
+fn refused_by_the_disk(dir: &std::path::Path) {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let db_path = dir.join("refused.db").to_str().unwrap().to_owned();
+    let server = ServerHandle::start(db_path.clone(), u64::MAX, 8, None);
+    let mut client = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    client.log_in();
+    client.query("CREATE TABLE items(id int NOT NULL, v int)");
+    assert_eq!(
+        client.query("INSERT INTO items(id, v) VALUES (1, 10)")[0],
+        (b'C', b"INSERT 0 1\0".to_vec())
+    );
+    let open = getrlimit(Resource::Fsize);
+    setrlimit(
+        Resource::Fsize,
+        Rlimit {
+            current: Some(0),
+            maximum: open.maximum,
+        },
+    )
+    .unwrap();
+    assert_eq!(client.query("BEGIN")[0], (b'C', b"BEGIN\0".to_vec()));
+    assert_eq!(
+        client.query("INSERT INTO items(id, v) VALUES (2, 20)")[0],
+        (b'C', b"INSERT 0 1\0".to_vec())
+    );
+    let ans = client.query("COMMIT");
+    assert_eq!(ans[0].0, b'E', "{ans:?}");
+    assert_eq!(sqlstate(&ans[0].1), "58030", "{ans:?}");
+    let ans = client.query("INSERT INTO items(id, v) VALUES (3, 30)");
+    assert_eq!(ans[0].0, b'E', "a commit after it is refused too: {ans:?}");
+    setrlimit(Resource::Fsize, open).unwrap();
+    drop(client);
+    server.stop();
+
+    let server = ServerHandle::start(db_path, u64::MAX, 8, None);
+    let mut client = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    client.log_in();
+    let check = client.query("SELECT id FROM items");
+    let ids: Vec<String> = check
+        .iter()
+        .filter(|(tag, _)| *tag == b'D')
+        .map(|(_, body)| data_row_single_text(body))
+        .collect();
+    assert_eq!(ids, vec!["1".to_owned()], "{check:?}");
+    server.stop();
+}
+
 /// Audit: `CancelRequest` arriving on a separate TCP connection targeting a session in `WaitCommit`,
 /// and a pipelined query arriving on the same socket during `WaitCommit`, preserve wire framing and
 /// never drop `ReadyForQuery`.
