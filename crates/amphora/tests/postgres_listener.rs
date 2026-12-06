@@ -440,6 +440,79 @@ fn t_pg_2_3_an_idle_sessions_input_room_is_its_frames_and_stays_charged() {
     });
 }
 
+/// The SQLSTATE an answer was refused with, if it was.
+fn refused_with(answer: &[(u8, Vec<u8>)]) -> Option<String> {
+    let (tag, body) = answer.first()?;
+    (*tag == b'E').then(|| {
+        fields(body)
+            .into_iter()
+            .find_map(|(field, value)| if field == b'C' { Some(value) } else { None })
+            .unwrap_or_default()
+    })
+}
+
+/// T-PG.9.3 (PG-W1B item 5, PG-W3A): a foreign key added by ALTER TABLE holds over the wire as
+/// PostgreSQL 19's does (`RI_FKey_check`, `RI_FKey_noaction_upd`, `RI_FKey_cascade_upd`,
+/// src/backend/utils/adt/ri_triggers.c). Do: add `child_pid_fkey`, insert an orphan child, change
+/// and truncate its referenced parent key, then add an `ON UPDATE CASCADE` key and change its
+/// parent's key. Expect: ALTER TABLE; 23503 for the orphan and the change; TRUNCATE refused with
+/// the parent kept; the referencing row following its parent's new key.
+#[test]
+fn t_pg_9_3_a_foreign_key_added_by_alter_table_is_enforced_over_the_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    run(listener(&dir, u64::MAX, 4), |addr| async move {
+        let mut client = Client::connect(addr).await;
+        client.log_in().await;
+        for sql in [
+            "CREATE TABLE parent (id int4 NOT NULL)",
+            "ALTER TABLE parent ADD PRIMARY KEY (id)",
+            "CREATE TABLE child (pid int4)",
+            "CREATE TABLE items (pid int4)",
+            "INSERT INTO parent (id) VALUES (1)",
+            "INSERT INTO parent (id) VALUES (2)",
+            "INSERT INTO child (pid) VALUES (1)",
+            "INSERT INTO items (pid) VALUES (2)",
+        ] {
+            let answer = client.query(sql).await;
+            assert_eq!(refused_with(&answer), None, "{sql}: {answer:?}");
+        }
+        let answer = client
+            .query(
+                "ALTER TABLE child ADD CONSTRAINT child_pid_fkey FOREIGN KEY (pid) \
+                 REFERENCES parent (id)",
+            )
+            .await;
+        assert_eq!(answer[0], (b'C', b"ALTER TABLE\0".to_vec()), "{answer:?}");
+        let answer = client.query("INSERT INTO child (pid) VALUES (99)").await;
+        assert_eq!(
+            refused_with(&answer).as_deref(),
+            Some("23503"),
+            "{answer:?}"
+        );
+        let answer = client.query("UPDATE parent SET id = 3 WHERE id = 1").await;
+        assert_eq!(
+            refused_with(&answer).as_deref(),
+            Some("23503"),
+            "{answer:?}"
+        );
+        let answer = client.query("TRUNCATE parent").await;
+        assert!(refused_with(&answer).is_some(), "{answer:?}");
+        let answer = client.query("SELECT count(*) FROM parent").await;
+        assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x012".to_vec()));
+        let answer = client
+            .query(
+                "ALTER TABLE items ADD CONSTRAINT items_pid_fkey FOREIGN KEY (pid) \
+                 REFERENCES parent (id) ON UPDATE CASCADE",
+            )
+            .await;
+        assert_eq!(answer[0], (b'C', b"ALTER TABLE\0".to_vec()), "{answer:?}");
+        let answer = client.query("UPDATE parent SET id = 4 WHERE id = 2").await;
+        assert_eq!(answer[0], (b'C', b"UPDATE 1\0".to_vec()), "{answer:?}");
+        let answer = client.query("SELECT pid FROM items").await;
+        assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x014".to_vec()));
+    });
+}
+
 #[test]
 fn t_pg_2_4_an_invalid_startup_length_closes_with_nothing_sent() {
     let dir = tempfile::tempdir().unwrap();
