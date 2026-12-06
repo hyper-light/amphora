@@ -1049,14 +1049,16 @@ fn answers_until_closed(raw: &mut std::os::unix::net::UnixStream) -> Vec<SqlAnsw
 }
 
 /// R2 P2 #3 (T-T1.3.1, CLAUDE.md §2): a daemon whose request deadline is 500 ms; a local
-/// client agrees its version, then sends a `Read` frame one byte at a time, 200 ms apart: each
-/// byte well inside the deadline, the frame whole only seconds later. Expect the connection
-/// ended with only the `Hello` answered: the deadline bounds the whole frame, not each read, so a
-/// client can't hold a frame's buffer by trickling it. The 500 ms and 200 ms are inputs; the 30 s
-/// read only guards the test against a server that never ends the connection.
+/// client agrees its version, then sends a `Read` frame one byte at a time, each after waiting up
+/// to 200 ms on the server's answers or its end of the connection: each byte well inside the
+/// deadline, the frame whole only seconds later. Expect the connection ended with only the
+/// `Hello` answered: the deadline bounds the whole frame, not each read, so a client can't hold a
+/// frame's buffer by trickling it. The 500 ms and 200 ms are inputs; every read waits at most
+/// 200 ms, so a server that never ends the connection fails the test rather than hangs it.
 #[cfg(unix)]
 #[test]
 fn a_frame_trickled_past_the_request_deadline_ends_its_connection() {
+    use std::io::Read as _;
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::start_versioned(ServerSpec {
         deadline: Duration::from_millis(500),
@@ -1064,24 +1066,51 @@ fn a_frame_trickled_past_the_request_deadline_ends_its_connection() {
     })
     .unwrap();
     let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
-    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     raw.write_all(&local_frames(&[SqlRequest::Hello {
         oldest: 1,
         newest: 4,
     }]))
     .unwrap();
+    raw.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
     let frame = local_frames(&[SqlRequest::Read(st("SELECT 7", vec![]))]);
+    let mut received = Vec::new();
+    let mut buf = [0u8; 256];
     for byte in &frame[1..] {
         if raw.write_all(std::slice::from_ref(byte)).is_err() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        match raw.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => received.extend_from_slice(&buf[..read]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
     }
-    let answers = answers_until_closed(&mut raw);
+    let _ = raw.read_to_end(&mut received);
+    let answers = decode_answers(&received);
     assert!(
         matches!(answers.as_slice(), [SqlAnswer::Agreed(4)]),
         "{answers:?}"
     );
+}
+
+/// The whole answer frames in `bytes`, in order.
+fn decode_answers(mut bytes: &[u8]) -> Vec<SqlAnswer> {
+    let mut answers = Vec::new();
+    while bytes.len() >= 4 {
+        let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let Some(payload) = bytes.get(4..4 + len) else {
+            break;
+        };
+        answers.push(postcard::from_bytes::<SqlAnswer>(payload).unwrap());
+        bytes = &bytes[4 + len..];
+    }
+    answers
 }
 
 /// V1 P2 #9 / V2 P1 #6 (T-T1.3.1): with the daemon's one session taken, a second local
