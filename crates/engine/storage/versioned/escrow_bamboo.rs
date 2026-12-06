@@ -513,6 +513,225 @@ fn budget_full<T>(what: &'static str, held: usize, limit: usize) -> LimboError {
     }))
 }
 
+/// The SQLite record `record` with its integer column `col_idx` holding `f` of the value it
+/// holds now: an escrow delta replayed ([`super::redo::Op::EscrowAdd`]) or a slot's value
+/// written into its row. The record format is SQLite's
+/// (<https://www.sqlite.org/fileformat2.html#record_format>). The column takes the smallest
+/// serial type holding its new value, as SQLite and the engine's record writer choose
+/// (8 and 9 for 0 and 1). Every other column's serial type and bytes are kept as they are,
+/// and the header size is re-encoded for the header's new length. Refused with
+/// [`LimboError::Corrupt`] when the header or body is cut short, when there is no column
+/// `col_idx`, or when the column is not an integer (`NULL`, a float, text or a blob). `f`'s
+/// own refusal is returned as it is.
+pub fn patch_record_int_column(
+    record: &[u8],
+    col_idx: u16,
+    f: impl FnOnce(i64) -> Result<i64, LimboError>,
+) -> Result<Vec<u8>, LimboError> {
+    let (header_len, size_len) = read_varint(record, 0)?;
+    let header_end = usize::try_from(header_len)
+        .ok()
+        .filter(|&end| end >= size_len && end <= record.len())
+        .ok_or_else(|| record_corrupt("header size outside the record"))?;
+    // Every serial type is read, so a record whose body is not the length its header declares
+    // is refused whichever column is patched.
+    let mut target = None;
+    let mut next_type = size_len;
+    let mut next_body = header_end;
+    let mut column = Some(0u16);
+    while next_type < header_end {
+        let (serial, len) = read_varint(record, next_type)?;
+        let width = serial_width(serial)?;
+        let this = column.ok_or_else(|| record_corrupt("past 65,536 columns"))?;
+        if this == col_idx {
+            target = Some((next_type, len, serial, next_body, width));
+        }
+        next_type = next_type
+            .checked_add(len)
+            .ok_or(LimboError::IntegerOverflow)?;
+        next_body = next_body
+            .checked_add(width)
+            .ok_or(LimboError::IntegerOverflow)?;
+        column = this.checked_add(1);
+    }
+    if next_type != header_end {
+        return Err(record_corrupt("serial type past its header"));
+    }
+    if next_body != record.len() {
+        return Err(record_corrupt("body not the length its header declares"));
+    }
+    let (type_at, type_len, serial, body_at, width) =
+        target.ok_or_else(|| record_corrupt("column past its last"))?;
+    let type_end = type_at
+        .checked_add(type_len)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let body_end = body_at
+        .checked_add(width)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let held = record
+        .get(body_at..body_end)
+        .ok_or_else(|| record_corrupt("body cut short"))?;
+    let now = int_of(serial, held).ok_or_else(|| record_corrupt("column not an integer"))?;
+    let value = f(now)?;
+    let (new_serial, new_width) = int_serial(value);
+    let cut = |range: std::ops::Range<usize>| {
+        record.get(range).ok_or_else(|| record_corrupt("cut short"))
+    };
+    let types_before = cut(size_len..type_at)?;
+    let types_after = cut(type_end..header_end)?;
+    let body_before = cut(header_end..body_at)?;
+    let body_after = record
+        .get(body_end..)
+        .ok_or_else(|| record_corrupt("body cut short"))?;
+    let new_bytes = value
+        .to_be_bytes()
+        .get(8usize.saturating_sub(new_width)..)
+        .map(<[u8]>::to_vec)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let types_len = types_before
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(types_after.len()))
+        .ok_or(LimboError::IntegerOverflow)?;
+    // The header size counts its own varint, whose length depends on the size.
+    let header_new = (1..=9usize)
+        .filter_map(|len| Some((len, types_len.checked_add(len)?)))
+        .find(|&(len, size)| u64::try_from(size).is_ok_and(|s| varint_len(s) == len))
+        .map(|(_, size)| size)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let total = [body_before.len(), new_bytes.len(), body_after.len()]
+        .into_iter()
+        .try_fold(header_new, usize::checked_add)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    push_varint(
+        &mut out,
+        u64::try_from(header_new).map_err(|_| LimboError::IntegerOverflow)?,
+    );
+    out.extend_from_slice(types_before);
+    out.push(new_serial);
+    out.extend_from_slice(types_after);
+    out.extend_from_slice(body_before);
+    out.extend_from_slice(&new_bytes);
+    out.extend_from_slice(body_after);
+    Ok(out)
+}
+
+fn record_corrupt(what: &str) -> LimboError {
+    LimboError::Corrupt(format!("escrow: SQLite record {what}"))
+}
+
+/// The SQLite varint at `at` in `bytes`, and its length
+/// (<https://www.sqlite.org/fileformat2.html#varint>).
+fn read_varint(bytes: &[u8], at: usize) -> Result<(u64, usize), LimboError> {
+    let tail = bytes
+        .get(at..)
+        .ok_or_else(|| record_corrupt("varint past its end"))?;
+    let shifted = |value: u64, by: u32| {
+        value
+            .checked_shl(by)
+            .ok_or_else(|| record_corrupt("varint too long"))
+    };
+    let mut value = 0u64;
+    for (len, &byte) in (1usize..=9).zip(tail) {
+        if len == 9 {
+            return Ok((shifted(value, 8)? | u64::from(byte), len));
+        }
+        value = shifted(value, 7)? | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return Ok((value, len));
+        }
+    }
+    Err(record_corrupt("varint cut short"))
+}
+
+/// The length of `value` as a SQLite varint: 7 bits a byte, the ninth byte all 8.
+fn varint_len(value: u64) -> usize {
+    if value > 0x00ff_ffff_ffff_ffff {
+        return 9;
+    }
+    let bits = u64::BITS.saturating_sub(value.leading_zeros());
+    usize::try_from(bits.div_ceil(7).max(1)).unwrap_or(9)
+}
+
+fn push_varint(out: &mut Vec<u8>, value: u64) {
+    let len = varint_len(value);
+    let mut buf = [0u8; 9];
+    let mut rest = value;
+    let mut bytes = buf.iter_mut().take(len).rev();
+    let mut continues = false;
+    if len == 9 {
+        if let Some(last) = bytes.next() {
+            *last = u8::try_from(rest & 0xff).unwrap_or(0);
+            rest = rest.checked_shr(8).unwrap_or(0);
+            continues = true;
+        }
+    }
+    for byte in bytes {
+        let low = u8::try_from(rest & 0x7f).unwrap_or(0);
+        *byte = if continues { low | 0x80 } else { low };
+        continues = true;
+        rest = rest.checked_shr(7).unwrap_or(0);
+    }
+    out.extend_from_slice(buf.get(..len).unwrap_or_default());
+}
+
+/// The bytes a value of SQLite serial type `serial` takes in the record's body.
+fn serial_width(serial: u64) -> Result<usize, LimboError> {
+    let width = match serial {
+        0 | 8 | 9 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 6,
+        6 | 7 => 8,
+        10 | 11 => return Err(record_corrupt("reserved serial type")),
+        n => n
+            .checked_sub(12)
+            .and_then(|m| m.checked_div(2))
+            .ok_or(LimboError::IntegerOverflow)?,
+    };
+    usize::try_from(width).map_err(|_| record_corrupt("value larger than the address space"))
+}
+
+/// The integer a value of serial type `serial` holds in `bytes`: big-endian two's complement
+/// for 1 through 6, the constants of 8 and 9, `None` for any other type.
+fn int_of(serial: u64, bytes: &[u8]) -> Option<i64> {
+    match serial {
+        8 => Some(0),
+        9 => Some(1),
+        1..=6 => {
+            let fill = if bytes.first().is_some_and(|b| b & 0x80 != 0) {
+                0xff
+            } else {
+                0
+            };
+            let mut be = [fill; 8];
+            be.get_mut(8usize.checked_sub(bytes.len())?..)?
+                .copy_from_slice(bytes);
+            Some(i64::from_be_bytes(be))
+        }
+        _ => None,
+    }
+}
+
+/// The smallest SQLite serial type holding `value`, and its width in bytes.
+fn int_serial(value: i64) -> (u8, usize) {
+    match value {
+        0 => (8, 0),
+        1 => (9, 0),
+        -0x80..=0x7f => (1, 1),
+        -0x8000..=0x7fff => (2, 2),
+        -0x80_0000..=0x7f_ffff => (3, 3),
+        -0x8000_0000..=0x7fff_ffff => (4, 4),
+        -0x8000_0000_0000..=0x7fff_ffff_ffff => (5, 6),
+        _ => (6, 8),
+    }
+}
+
 /// The redo descriptor of a commutative delta, carried instead of a read-modify-write
 /// overwrite of the row's column.
 #[derive(Debug, Clone, PartialEq, Eq)]

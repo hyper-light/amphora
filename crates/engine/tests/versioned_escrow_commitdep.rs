@@ -14,10 +14,12 @@ use amphora_engine::storage::versioned::{
     disk::Simulated,
     durable::Database,
     escrow_bamboo::{
-        classify_escrow_update, EscrowDelta, EscrowSlot, EscrowTable, Guard, IntDomain,
+        classify_escrow_update, patch_record_int_column, EscrowDelta, EscrowSlot, EscrowTable,
+        Guard, IntDomain,
     },
     version::Versioned,
 };
+use amphora_engine::types::{ImmutableRecord, Value};
 use amphora_engine::LimboError;
 use amphora_engine_parser::ast::{Cmd, Expr, Stmt};
 use amphora_engine_parser::parser::Parser;
@@ -772,25 +774,340 @@ fn snapshots_read_the_exact_escrowed_value_at_their_start() {
     assert_eq!(read_branch(&v), 6050);
 }
 
-/// `AC-NS.2.1`, CLAUDE.md §3: the logged path cannot yet recover an escrow delta (its replay and
-/// checkpoint materialization are not built): expect a durable commit holding one refused with
-/// `InvalidArgument`, its reservation given back, and the row's value unchanged.
+/// The record the engine's own writer makes of `values` (the patch's independent oracle).
+fn record_of(values: &[Value]) -> Vec<u8> {
+    ImmutableRecord::from_values(values.iter(), values.len())
+        .unwrap()
+        .get_payload()
+        .to_vec()
+}
+
+/// `pgbench_branches`' row: `(bid, bbalance, filler)`, `bbalance` holding `balance`.
+fn branch_row(balance: i64) -> Vec<u8> {
+    record_of(&[
+        Value::from_i64(1),
+        Value::from_i64(balance),
+        Value::from_text("branch-1"),
+    ])
+}
+
+/// Every edge of SQLite's integer serial types (fileformat2 §2.1): the constants 0 and 1, and
+/// each width's two ends and one past them.
+const EDGES: [i64; 25] = [
+    0,
+    1,
+    -1,
+    127,
+    128,
+    -128,
+    -129,
+    32_767,
+    32_768,
+    -32_768,
+    -32_769,
+    8_388_607,
+    8_388_608,
+    -8_388_608,
+    -8_388_609,
+    2_147_483_647,
+    2_147_483_648,
+    -2_147_483_648,
+    -2_147_483_649,
+    140_737_488_355_327,
+    140_737_488_355_328,
+    -140_737_488_355_328,
+    -140_737_488_355_329,
+    i64::MAX,
+    i64::MIN,
+];
+
+/// `AC-NS.2.1`: set the integer column of a record, from and to every edge of SQLite's integer
+/// serial types, between an integer column and a text one. Expect the very bytes the engine's
+/// record writer makes of the new values (its serial type and width changing as the value's
+/// does, the other columns kept), and adding a delta the same as setting the sum.
 #[test]
-fn a_logged_commit_refuses_an_escrow_delta_it_could_not_recover() {
-    let disk = Arc::new(Simulated::new(72, 1).unwrap());
-    let db = Database::open(disk, 64, 1, cmp).unwrap();
-    db.v.enable_escrow(1).unwrap();
-    db.v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(5))
-        .unwrap();
+fn an_integer_column_patch_is_the_record_the_engine_writes() {
+    for &from in &EDGES {
+        for &to in &EDGES {
+            let before = branch_row(from);
+            let set = patch_record_int_column(&before, BBALANCE, |now| {
+                assert_eq!(now, from, "the patch reads the column's value");
+                Ok(to)
+            })
+            .unwrap();
+            assert_eq!(set, branch_row(to), "{from} -> {to}");
+            if let Some(delta) = to.checked_sub(from) {
+                let added = patch_record_int_column(&before, BBALANCE, |now| {
+                    now.checked_add(delta).ok_or(LimboError::IntegerOverflow)
+                })
+                .unwrap();
+                assert_eq!(added, branch_row(to), "{from} + {delta}");
+            }
+        }
+    }
+    // A header past 127 bytes, its size a two-byte varint: the last of 200 columns patched.
+    let mut wide: Vec<Value> = (0..200).map(Value::from_i64).collect();
+    let before = record_of(&wide);
+    *wide.last_mut().unwrap() = Value::from_i64(i64::MIN);
+    let patched = patch_record_int_column(&before, 199, |_| Ok(i64::MIN)).unwrap();
+    assert_eq!(patched, record_of(&wide));
+}
+
+/// `AC-NS.2.1`, CLAUDE.md §3: patch a column that is `NULL`, a float, text or a blob, a column
+/// past the record's last, every strict prefix of a record, and a delta that overflows. Expect
+/// `Corrupt` for each record or column (the recovery that replays a delta fails closed rather
+/// than writing a wrong row), and the delta's own `IntegerOverflow` returned as it is.
+#[test]
+fn a_patch_refuses_what_is_not_an_integer_column() {
+    let mixed = record_of(&[
+        Value::Null,
+        Value::from_f64(1.5),
+        Value::from_text("t"),
+        Value::from_blob(vec![1, 2]),
+        Value::from_i64(9),
+    ]);
+    for col in 0..4u16 {
+        assert!(
+            matches!(
+                patch_record_int_column(&mixed, col, Ok),
+                Err(LimboError::Corrupt(_))
+            ),
+            "column {col}"
+        );
+    }
+    assert!(matches!(
+        patch_record_int_column(&mixed, 5, Ok),
+        Err(LimboError::Corrupt(_))
+    ));
+    assert_eq!(
+        patch_record_int_column(&mixed, 4, |v| Ok(v + 1)).unwrap(),
+        record_of(&[
+            Value::Null,
+            Value::from_f64(1.5),
+            Value::from_text("t"),
+            Value::from_blob(vec![1, 2]),
+            Value::from_i64(10),
+        ])
+    );
+    let row = branch_row(1 << 40);
+    for len in 0..row.len() {
+        for col in 0..3u16 {
+            let patched = patch_record_int_column(&row[..len], col, Ok);
+            assert!(
+                matches!(patched, Err(LimboError::Corrupt(_))),
+                "column {col} of a record cut to {len} of {} bytes: {patched:?}",
+                row.len()
+            );
+        }
+    }
+    let mut longer = row;
+    longer.push(0);
+    assert!(matches!(
+        patch_record_int_column(&longer, BBALANCE, Ok),
+        Err(LimboError::Corrupt(_))
+    ));
+    assert!(matches!(
+        patch_record_int_column(&branch_row(i64::MAX), BBALANCE, |v| v
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)),
+        Err(LimboError::IntegerOverflow)
+    ));
+}
+
+/// The balances the deltas `T1..=T20` leave, from `0`: every integer serial type's width, both
+/// signs, the constants 0 and 1, and `i64::MAX - 10` last.
+const BALANCES: [i64; 21] = [
+    0,
+    1,
+    127,
+    128,
+    32_768,
+    8_388_608,
+    2_147_483_648,
+    140_737_488_355_328,
+    -5,
+    -129,
+    0,
+    1,
+    -1,
+    255,
+    -32_769,
+    70_000,
+    -9_000_000_000,
+    1 << 50,
+    -(1 << 50),
+    0,
+    i64::MAX - 10,
+];
+
+fn durable_branch(db: &Database) -> Option<Vec<u8>> {
+    let mut d = Descender::new();
+    let snap = db.v.clock.snapshot().unwrap();
+    db.get(&mut d, &snap, 0, BRANCH).unwrap()
+}
+
+/// One transaction of `db` adding `delta` to the branch's balance by escrow, durable.
+fn commit_delta(db: &Database, delta: i64) -> u64 {
     let mut d = Descender::new();
     let mut txn = db.begin().unwrap();
-    db.v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(3))
+    db.v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(delta))
         .unwrap();
-    assert!(matches!(
-        db.commit(txn, &mut d, db.lane(), true),
-        Err(LimboError::InvalidArgument(_))
-    ));
-    let slot_id = db.v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
-    let slot = db.v.escrow_table().unwrap().slot(slot_id).unwrap();
-    assert_eq!((slot.floor(), slot.committed(), slot.ceil()), (5, 5, 5));
+    db.commit(txn, &mut d, db.lane(), true).unwrap()
+}
+
+/// `AC-NS.2.1`, `T-T1.3.1`, §16.6: on a durable database, register the branch's `bbalance` (a
+/// SQLite record holding 0) and commit the deltas `T1..=T20` by escrow, each durable, the row's
+/// integer changing width at each; checkpoint at `T10`, run checkpoints while `T11..=T15`
+/// commit, and commit `T16..=T20` after the last; cut the power and reopen. Expect the row to be
+/// exactly the record of `i64::MAX - 10` (no delta lost, none applied twice: the checkpoint holds
+/// each slot's value at its timestamp, and the replay adds only those after it), and a second
+/// power cut and reopen to find the very same bytes.
+#[test]
+fn durable_escrow_deltas_recover_exactly_across_checkpoints_and_power_cuts() {
+    let disk = Arc::new(Simulated::new(73, 1).unwrap());
+    {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, BRANCH, &branch_row(BALANCES[0]))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        db.v.enable_escrow(1).unwrap();
+        db.v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(BALANCES[0]))
+            .unwrap()
+            .unwrap();
+        let delta = |t: usize| BALANCES[t] - BALANCES[t - 1];
+        let mut t10 = 0;
+        for t in 1..=10 {
+            t10 = commit_delta(&db, delta(t));
+        }
+        assert_eq!(
+            db.checkpoint().unwrap(),
+            t10,
+            "the checkpoint is taken at T10"
+        );
+        std::thread::scope(|s| {
+            let checkpoints =
+                s.spawn(|| (0..3).map(|_| db.checkpoint().unwrap()).collect::<Vec<_>>());
+            for t in 11..=15 {
+                commit_delta(&db, delta(t));
+            }
+            let taken = checkpoints.join().unwrap();
+            assert!(taken.iter().all(|&ts| ts >= t10), "{taken:?}");
+        });
+        db.checkpoint().unwrap();
+        for t in 16..=20 {
+            commit_delta(&db, delta(t));
+        }
+    }
+    disk.power_cut().unwrap();
+    let after_first = {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        durable_branch(&db).expect("the branch row is recovered")
+    };
+    assert_eq!(after_first, branch_row(i64::MAX - 10));
+    disk.power_cut().unwrap();
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    assert_eq!(durable_branch(&db).unwrap(), after_first);
+}
+
+/// `AC-NS.2.1`, §16.6, CLAUDE.md §3: on a durable database, commit an escrow delta on the
+/// branch, then put the row and remove it in general writes. Expect both refused with
+/// `InvalidArgument` while the row has escrow columns (a put would carry the registered value
+/// back over the delta, and a delta after a removal would name no row to replay on), the delta
+/// still recovered exactly after a power cut, and a general put of the recovered row, which has
+/// no escrow columns after a reopen, taken and recovered.
+#[test]
+fn a_general_write_of_an_escrowed_row_is_refused_and_recovery_stays_exact() {
+    let disk = Arc::new(Simulated::new(74, 1).unwrap());
+    {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, BRANCH, &branch_row(100))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        db.v.enable_escrow(1).unwrap();
+        db.v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        commit_delta(&db, 23);
+        let mut txn = db.begin().unwrap();
+        assert!(matches!(
+            db.put(&mut d, &mut txn, 0, BRANCH, &branch_row(5)),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            db.remove(&mut d, &mut txn, 0, BRANCH),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        commit_delta(&db, -3);
+    }
+    disk.power_cut().unwrap();
+    {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        assert_eq!(durable_branch(&db).unwrap(), branch_row(120));
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, BRANCH, &branch_row(7)).unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+    }
+    disk.power_cut().unwrap();
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    assert_eq!(durable_branch(&db).unwrap(), branch_row(7));
+}
+
+/// `AC-NS.2.1`, CLAUDE.md §2: hold more escrow reservations than a transaction keeps inline (one
+/// on each of 7 rows), then end it by abort, by a rollback to a savepoint taken after the first
+/// (then an abort), and by commit (then a collection with no snapshot open). Expect the store's
+/// budget back at exactly what it held before each transaction: the reservations' heap buffer,
+/// their history and their redo records all given back.
+#[test]
+fn reservations_past_the_inline_room_give_their_charge_back() {
+    let v = Versioned::new(64, 1, |_| cmp()).unwrap();
+    v.enable_escrow(7).unwrap();
+    let rows: Vec<Vec<u8>> = (0..7).map(|i| format!("bid={i}").into_bytes()).collect();
+    for row in &rows {
+        v.register_escrow_column(0, row, BBALANCE, IntDomain::Int8, Some(0))
+            .unwrap()
+            .unwrap();
+    }
+    let mut d = Descender::new();
+    let hold_all = |txn: &mut amphora_engine::storage::versioned::version::Txn| {
+        for row in &rows {
+            v.escrow_add(txn, 0, row, BBALANCE, plain(1)).unwrap();
+        }
+    };
+    v.collect(&mut d).unwrap();
+    let before = v.budget_held();
+
+    let mut txn = v.clock.begin().unwrap();
+    hold_all(&mut txn);
+    v.abort(txn, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.budget_held(), before, "after an abort");
+
+    let mut txn = v.clock.begin().unwrap();
+    v.escrow_add(&mut txn, 0, &rows[0], BBALANCE, plain(1))
+        .unwrap();
+    let sp = txn.savepoint();
+    for row in &rows[1..] {
+        v.escrow_add(&mut txn, 0, row, BBALANCE, plain(1)).unwrap();
+    }
+    v.rollback_to(&mut txn, sp, &mut d).unwrap();
+    v.abort(txn, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.budget_held(), before, "after a rollback to a savepoint");
+
+    let mut txn = v.clock.begin().unwrap();
+    hold_all(&mut txn);
+    v.commit(txn, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.budget_held(), before, "after a commit and a collection");
+    let reader = v.clock.begin().unwrap();
+    for row in &rows {
+        assert_eq!(v.escrow_value(&reader, 0, row, BBALANCE).unwrap(), 1);
+    }
+    v.abort(reader, &mut d).unwrap();
 }

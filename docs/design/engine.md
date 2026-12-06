@@ -1274,20 +1274,45 @@ it is kept in the slot's history then, so a commit never allocates. Collection f
 entry at or below the low watermark and gives its charge back; a `start` older than what was
 forgotten is refused, never answered stale.
 
-**Recovery (not yet built).** Replaying `Op::EscrowAdd` into the row's record bytes, and
-materializing each slot's value into its row at a checkpoint's timestamp so a checkpoint holds
-the state at `checkpoint_ts` and replay applies only `ts > checkpoint_ts`, are not built. Until
-they are, the logged path (`durable::Database::commit`) refuses a transaction holding a
-reservation (`InvalidArgument`, its reservations given back) and recovery refuses an
-`Op::EscrowAdd` it meets, so no delta is ever acknowledged that a crash could lose or apply
-twice. General `UPDATE`/`DELETE` of an escrowed row and column-copy readers (`columns.rs`) are
-not yet wired to the slot either.
+**Recovery.** A row's cell keeps the value its escrow column held when registered; the slot holds
+every delta since. A checkpoint at `T` (§7) therefore lists each escrowed row whole in its
+corrections (`Versioned::escrow_corrections`, asked under the checkpoint's exclusive gate, so no
+commit publishes while it runs): the row's version as of `T` (its listed correction, or its cell),
+each escrow column set to `EscrowSlot::value_at(T)`, every delta committed at or before `T`. Recovery
+(§8) applies the list over the pages and replays only the records after `T`, each `Op::EscrowAdd`
+adding its delta to the row's integer column (`VTree::apply_plain`). Each delta is applied once:
+the ones at or before `T` are in the list's row, the ones after are in the records replayed. The
+patch (`escrow_bamboo::patch_record_int_column`) reads and rewrites one integer column of a SQLite
+record (<https://www.sqlite.org/fileformat2.html#record_format>). The column takes the smallest
+serial type that holds the new value (8 and 9 for 0 and 1, then 1 to 6), as the engine's record
+writer would choose. The header size is re-encoded for the header's new length, and every other
+column's bytes are kept. A row that is missing or removed, a column past the record's last, a
+column that is not an integer, and a delta that overflows are refused with `Corrupt`, so recovery
+fails closed and never writes a wrong row. Escrow commits take the logged path's `Custom` publish,
+never its parallel fast path.
+
+**General writes.** A row's cell holds its registered value, not the value the slot holds. A
+general put of an escrowed row would write that stale value back over every committed delta. A
+delta committed after a general removal would leave recovery no row to replay it on. So
+`durable::Database::put` and `remove` refuse a row with escrow columns
+(`Versioned::refuse_escrowed_write`, `InvalidArgument`). After a reopen no column is registered,
+and the recovered row takes general writes again. These pieces are not built yet:
+
+- An `UPDATE`/`DELETE` that reads and writes an escrowed row by quiescing its slot (materializing
+  the slot's value into a new version of the row, then retiring the registration).
+- A read path that patches a row's escrow columns to a snapshot's value. Rows are read through
+  `Versioned::escrow_value` today.
+- Column copies (`columns.rs`): `Database::whole_from_redo` refuses an `Op::EscrowAdd` while column
+  copies are kept, so a copy never holds a stale balance.
 
 **Falsified by.** A run of concurrent escrow transactions with savepoint rollbacks whose final
 value differs from the sum of the deltas its threads committed, or that leaves `floor`, `ceil`
 and `committed` apart once every transaction ends (`versioned_escrow_commitdep.rs`); a snapshot
-reading a value other than the one at its start while later escrow commits land; or a logged
-commit acknowledging an escrow delta.
+reading a value other than the one at its start while later escrow commits land; a record patch
+whose bytes differ from the engine's own record of the same values; or a durable run of escrowed
+deltas across checkpoints and power cuts whose recovered row is not the record of the initial
+value plus every committed delta, once per delta
+(`durable_escrow_deltas_recover_exactly_across_checkpoints_and_power_cuts`).
 
 ## Stages, each measured
 

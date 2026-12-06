@@ -191,11 +191,11 @@ fn page_offset(page: u64) -> Result<u64> {
     page.checked_mul(size).ok_or(LimboError::IntegerOverflow)
 }
 
-/// The refusal of an escrow delta on the logged path: its redo replay and its materialization
-/// into a checkpoint's rows are not built, so a logged one could not be recovered.
-fn escrow_not_durable() -> LimboError {
+/// The refusal of an escrow delta while column copies are kept: a copy is fed each commit's
+/// whole rows, and a delta's row is not whole until its commit settles.
+fn escrow_not_columnar() -> LimboError {
     LimboError::InvalidArgument(
-        "versioned storage: escrow deltas are not yet recoverable from the redo log".into(),
+        "versioned storage: escrow deltas do not reach column copies".into(),
     )
 }
 
@@ -1804,8 +1804,7 @@ impl Database {
                     Self::apply_rows(v, std::mem::take(&mut rows))?;
                     v.drop_tree(*tree)?;
                 }
-                Op::Put { .. } | Op::Remove { .. } => rows.push(op),
-                Op::EscrowAdd { .. } => return Err(escrow_not_durable()),
+                Op::Put { .. } | Op::Remove { .. } | Op::EscrowAdd { .. } => rows.push(op),
                 Op::Ordered { .. } | Op::Header(_) | Op::EpochSeal { .. } => {}
             }
         }
@@ -1934,15 +1933,16 @@ impl Database {
     /// The tree of a row change (a checkpoint's correction or a replayed one).
     fn tree_of(op: &Op) -> Result<u64> {
         match op {
-            Op::Put { tree, .. } | Op::Remove { tree, .. } => Ok(*tree),
+            Op::Put { tree, .. } | Op::Remove { tree, .. } | Op::EscrowAdd { tree, .. } => {
+                Ok(*tree)
+            }
             Op::Made { .. }
             | Op::Dropped { .. }
             | Op::Ordered { .. }
             | Op::Header(_)
-            | Op::EpochSeal { .. }
-            | Op::EscrowAdd { .. } => Err(corrupt(
-                "a row change naming a tree DDL, header metadata or escrow record",
-            )),
+            | Op::EpochSeal { .. } => {
+                Err(corrupt("a row change naming a tree DDL or header metadata"))
+            }
         }
     }
 
@@ -2505,6 +2505,7 @@ impl Database {
         value: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         let tree = self.user_tree(tree)?;
+        self.v.refuse_escrowed_write(tree, key)?;
         let (head, chunks) = overflow::split(key, value)?;
         let _changing = self.gate.read();
         let before = self.v.with_tree(tree, |t| {
@@ -2670,6 +2671,7 @@ impl Database {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         let tree = self.user_tree(tree)?;
+        self.v.refuse_escrowed_write(tree, key)?;
         let _changing = self.gate.read();
         let mut before = self
             .v
@@ -2984,13 +2986,11 @@ impl Database {
         let mut chosen_lane = opts.fixed_lane.unwrap_or_else(LaneId::zero);
         let mut committed_header: Option<HeaderMetadata> = None;
 
-        if txn.holds_escrow() {
-            self.v.abort_in_place(txn, d, ScratchRecycle::Drop)?;
-            return Err(escrow_not_durable());
-        }
         let ts = {
             let _changing = self.gate.read();
+            // Escrow deltas settle under the publish lock ([`Versioned::escrow_add`]).
             let fast_eligible = with.is_none()
+                && !txn.holds_escrow()
                 && !txn_has_header
                 && oid_floor <= self.committed_pg_next_oid.load(Ordering::Acquire)
                 && !self.has_columns.load(Ordering::Acquire)
@@ -3675,7 +3675,7 @@ impl Database {
                     tree,
                     order: order.to_vec(),
                 }),
-                OpRef::EscrowAdd { .. } => return Err(escrow_not_durable()),
+                OpRef::EscrowAdd { .. } => return Err(escrow_not_columnar()),
                 OpRef::Header(_) | OpRef::EpochSeal { .. } => {}
             }
         }
