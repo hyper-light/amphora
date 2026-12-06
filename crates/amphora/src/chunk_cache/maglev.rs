@@ -1,5 +1,6 @@
 //! Deterministic O(1) Bounded-Load Maglev consistent hashing (Eisenbud et al., USENIX NSDI 2016;
-//! Mirrokni, Thorup & Zadimoghaddam, SODA 2018) with atomic membership view swaps.
+//! Mirrokni, Thorup & Zadimoghaddam, SODA 2018) with atomic membership view swaps
+//! (`docs/design/DISTRIBUTED.md`, Phase 15 Item 15.2: `S15.2.2`, `S15.2.3`).
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -550,13 +551,17 @@ impl MaglevRing {
     }
 
     /// Deterministic O(1) lookup returning `(primary_node_id, secondary_node_id)` over all ring
-    /// members regardless of liveness (returns `(p1, p1)` for a 1-node ring).
+    /// members regardless of liveness (returns `(p1, p1)` in O(1) for a 1-node ring).
     #[inline]
     #[must_use]
     pub fn route_pair(&self, key: CacheBlockKey) -> Option<(NodeId, NodeId)> {
         let len = self.table.len();
         if len == 0 || self.nodes.is_empty() {
             return None;
+        }
+        if self.nodes.len() == 1 {
+            let only = self.nodes.first()?.node_id;
+            return Some((only, only));
         }
         let idx1 = self.slot_index(key)?;
         let n1 = usize::from(*self.table.get(idx1)?);
@@ -575,12 +580,28 @@ impl MaglevRing {
     }
 
     /// Deterministic lookup returning `(primary_alive, secondary_alive)` skipping dead nodes.
-    /// Returns `None` if zero nodes are alive, or `(p1, p1)` if only one node is alive.
+    /// Returns `None` if zero nodes are alive, or `(p1, p1)` without scanning the Maglev table
+    /// when only one node exists or is alive.
     #[must_use]
     pub fn route_live_pair(&self, key: CacheBlockKey) -> Option<(NodeId, NodeId)> {
         let len = self.table.len();
-        if len == 0 || self.nodes.is_empty() || self.healthy_count() == 0 {
+        let healthy = self.healthy_count();
+        if len == 0 || self.nodes.is_empty() || healthy == 0 {
             return None;
+        }
+        if self.nodes.len() == 1 {
+            let slot = self.nodes.first()?;
+            if slot.alive.load(Ordering::Acquire) {
+                return Some((slot.node_id, slot.node_id));
+            }
+            return None;
+        }
+        if healthy == 1 {
+            let alive = self
+                .nodes
+                .iter()
+                .find(|slot| slot.alive.load(Ordering::Acquire))?;
+            return Some((alive.node_id, alive.node_id));
         }
         let idx0 = self.slot_index(key)?;
         let mut first: Option<(usize, NodeId)> = None;
@@ -591,7 +612,12 @@ impl MaglevRing {
             let slot = self.nodes.get(n)?;
             if slot.alive.load(Ordering::Acquire) {
                 match first {
-                    None => first = Some((n, slot.node_id)),
+                    None => {
+                        first = Some((n, slot.node_id));
+                        if self.healthy_count() <= 1 {
+                            return Some((slot.node_id, slot.node_id));
+                        }
+                    }
                     Some((n1, p1)) if n != n1 => return Some((p1, slot.node_id)),
                     Some(_) => {}
                 }

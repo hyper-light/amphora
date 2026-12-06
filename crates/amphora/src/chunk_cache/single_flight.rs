@@ -1,5 +1,5 @@
 //! Sharded event-driven single-flight request coalescing for thundering-herd miss suppression
-//! (`docs/design/DISTRIBUTED.md`, Phase 15 Item 15.2).
+//! (`docs/design/DISTRIBUTED.md`, Phase 15 Item 15.2: `S15.2.1`, `S15.2.2`).
 //!
 //! When `N` concurrent callers miss on the same cold `(CacheBlockKey, BlockDigest)`, one leader
 //! executes the upstream chunk-mesh fetch while `N - 1` waiters suspend on a [`Condvar`] (zero

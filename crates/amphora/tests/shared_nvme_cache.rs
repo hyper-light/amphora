@@ -1,5 +1,6 @@
 //! Behavioral integration tests for Phase 15 Item 15.2 (`docs/design/DISTRIBUTED.md` lines
-//! 716–779): Consistent-Hashed Shared Distributed NVMe Cache over immutable chunk-mesh segments.
+//! 716–779: `S15.2.1`–`S15.2.3`) and `AC-MB.1.2` (`docs/requirements.toml`): Consistent-Hashed
+//! Shared Distributed NVMe Cache over immutable chunk-mesh segments.
 //!
 //! Scenarios verified:
 //! - **S15.2.1:** 500-caller AND 1,000-caller concurrent cold-stripe thundering-herd storms
@@ -76,6 +77,11 @@ impl TestReadings {
     fn set_limit(&self, limit: u64) {
         let mut guard = self.inner.lock().unwrap();
         guard.limit = Some(limit);
+    }
+
+    fn set_resident(&self, resident: u64) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.resident = Some(resident);
     }
 }
 
@@ -1152,17 +1158,17 @@ fn maglev_minimal_disruption_100_hosts_50000_keys_and_boundary_validation() {
             denominator: 0
         })
     ));
-    assert!(matches!(
+    assert_eq!(
         CacheBlockKey::from_u128(1, 0, 0),
         Err(CacheError::InvalidBlockRange { offset: 0, len: 0 })
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
         CacheBlockKey::from_u128(1, u32::MAX, 1),
         Err(CacheError::InvalidBlockRange {
-            offset: u32::MAX,
+            offset: u64::from(u32::MAX),
             len: 1
         })
-    ));
+    );
 }
 
 /// Cryptographic tamper detection: flipping 1 bit in cached backing bytes causes typed
@@ -1467,5 +1473,441 @@ fn sieve_scan_resistance_memory_budget_and_two_tier_disk_promotion() {
         budget.held(Use::Caches),
         0,
         "SieveCache::drop must leak zero bytes in crate::memory::Budget"
+    );
+}
+
+/// S15.2.2: A local NVMe disk-tier read I/O fault evicts the poisoned disk entry, increments
+/// fault telemetry, and heals cleanly via single-flight upstream fetch; host-local bulkhead
+/// refusals (`InFlightLimitExceeded`) transparently fail over to the Maglev secondary without
+/// marking the busy primary dead.
+#[test]
+fn s15_2_2_disk_read_fault_evicts_heals_and_host_local_errors_failover() {
+    // Part A: Disk-tier I/O fault (truncated backing file -> UnexpectedEof) evicts, counts, and heals.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let backing_path = dir.path().join("fault_disk_cache.bin");
+        let one_entry = SieveCache::entry_footprint(FOUR_KIB).unwrap();
+        let (budget, _readings) = test_budget(64 << 20);
+        let node = make_node(
+            1,
+            Arc::clone(&budget),
+            MemoryCap::Fixed(NonZeroU64::new(one_entry).unwrap()),
+            Some(DiskTierConfig {
+                path: backing_path.clone(),
+                capacity_bytes: NonZeroU64::new(1 << 20).unwrap(),
+            }),
+            NonZeroUsize::new(1),
+        );
+        let cluster = CacheCluster::new(
+            vec![Arc::clone(&node)],
+            CacheClusterConfig {
+                table_size: MAGLEV_COMPACT_TABLE_SIZE,
+                bounded_load: BoundedLoadFactor::default(),
+            },
+        )
+        .unwrap();
+
+        let key_a = make_key(0xF001, 0, FOUR_KIB);
+        let key_b = make_key(0xF001, FOUR_KIB, FOUR_KIB);
+        let bytes_a = oracle_payload(key_a);
+        let bytes_b = oracle_payload(key_b);
+        let dig_a = oracle_digest(&bytes_a);
+        let dig_b = oracle_digest(&bytes_b);
+
+        // Warm A then B so A spills to the local disk file.
+        node.warm(key_a, bytes_a.clone(), dig_a).unwrap();
+        node.warm(key_b, bytes_b.clone(), dig_b).unwrap();
+        assert!(node.disk_block_span(key_a).unwrap().is_some());
+
+        // Truncate backing file to 0 so reading A hits UnexpectedEof.
+        OpenOptions::new()
+            .write(true)
+            .open(&backing_path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+
+        // Direct local read returns typed Io, removes the poisoned disk index entry, and counts it.
+        let local_err = node.read_local(key_a, dig_a).unwrap_err();
+        assert!(matches!(local_err, CacheError::Io { .. }));
+        assert_eq!(node.disk_block_span(key_a).unwrap(), None);
+        assert_eq!(node.cache().stats().disk_read_errors, 1);
+        assert_eq!(node.metrics().disk_read_faults, 1);
+
+        // Re-spill A to disk, truncate again, and verify gateway `read_block` heals with 0 errors.
+        node.warm(key_a, bytes_a.clone(), dig_a).unwrap();
+        node.warm(key_b, bytes_b, dig_b).unwrap();
+        assert!(node.disk_block_span(key_a).unwrap().is_some());
+        OpenOptions::new()
+            .write(true)
+            .open(&backing_path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+
+        let fetcher = CountingFetcher::new();
+        for attempt in 0..3 {
+            let res = cluster
+                .read_block(key_a, dig_a, &fetcher, None, None)
+                .expect("disk read fault must heal transparently via upstream");
+            assert_eq!(res.bytes.as_ref(), bytes_a.as_slice());
+            assert_eq!(res.served_by, Some(NodeId(1)));
+            if attempt == 0 {
+                assert_eq!(res.source, FetchSource::UpstreamLeader);
+            } else {
+                assert_eq!(res.source, FetchSource::MemoryHit);
+            }
+        }
+        assert_eq!(fetcher.key_fetches(key_a), 1);
+        assert!(node.is_alive());
+        assert_eq!(node.disk_block_span(key_a).unwrap(), None);
+        assert_eq!(node.cache().stats().disk_read_errors, 2);
+        assert_eq!(node.metrics().disk_read_faults, 2);
+    }
+
+    // Part B: Host-local `InFlightLimitExceeded` on primary fails over cleanly to secondary
+    // without marking the busy primary dead.
+    {
+        let (budget, _readings) = test_budget(64 << 20);
+        let capped_node = |id: u64| {
+            Arc::new(
+                CacheNode::new(CacheNodeConfig {
+                    node_id: NodeId(id),
+                    cache: SieveCacheConfig {
+                        budget: Arc::clone(&budget),
+                        memory_cap: MemoryCap::BudgetOnly,
+                        disk: None,
+                        shards: NonZeroUsize::new(1),
+                    },
+                    single_flight: SingleFlightConfig {
+                        shards: NonZeroUsize::new(1),
+                        max_in_flight: NonZeroUsize::new(1),
+                    },
+                })
+                .unwrap(),
+            )
+        };
+        let n1 = capped_node(1);
+        let n2 = capped_node(2);
+        let cluster = Arc::new(
+            CacheCluster::new(
+                vec![Arc::clone(&n1), Arc::clone(&n2)],
+                CacheClusterConfig {
+                    table_size: MAGLEV_COMPACT_TABLE_SIZE,
+                    // Generous factor so bounded-load routes both keys to the same primary,
+                    // isolating the single-flight `InFlightLimitExceeded` failover path.
+                    bounded_load: BoundedLoadFactor::new(10, 1).unwrap(),
+                },
+            )
+            .unwrap(),
+        );
+
+        // Pick two keys that share the same primary host.
+        let key_busy = make_key(0xB057_0001, 0, FOUR_KIB);
+        let (primary_id, secondary_id) = cluster.route_pair(key_busy).unwrap().unwrap();
+        assert_ne!(primary_id, secondary_id);
+        let key_other = (2..1000u128)
+            .map(|i| make_key(0xB057_0000 + i, 0, FOUR_KIB))
+            .find(|&k| cluster.route_pair(k).unwrap().unwrap().0 == primary_id)
+            .expect("must find second key mapping to same primary");
+
+        let dig_busy = oracle_digest(&oracle_payload(key_busy));
+        let bytes_other = oracle_payload(key_other);
+        let dig_other = oracle_digest(&bytes_other);
+
+        let gated = Arc::new(GatedFetcher::new());
+        let holder = {
+            let cluster = Arc::clone(&cluster);
+            let gated = Arc::clone(&gated);
+            thread::spawn(move || {
+                cluster.read_block(key_busy, dig_busy, gated.as_ref(), None, None)
+            })
+        };
+        gated.wait_until_entered(1);
+
+        // Primary's single-flight bulkhead (max_in_flight=1) is saturated -> must fail over to secondary.
+        let counting = CountingFetcher::new();
+        let res = cluster
+            .read_block(key_other, dig_other, &counting, None, None)
+            .expect("InFlightLimitExceeded on primary must fail over to secondary");
+        assert_eq!(res.bytes.as_ref(), bytes_other.as_slice());
+        assert_eq!(res.served_by, Some(secondary_id));
+        assert_eq!(res.failovers, 1);
+        assert!(
+            cluster.node(primary_id).unwrap().unwrap().is_alive(),
+            "busy primary must remain alive after transient bulkhead failover"
+        );
+
+        gated.release();
+        assert!(holder.join().unwrap().is_ok());
+    }
+}
+
+/// AC-MB.1.2: Under external process RSS pressure (`resident > counted charges`), a refused
+/// `SieveCache::insert` must abort eviction instead of self-wiping the RAM tier, preserving
+/// exact `Use::Caches` accounting and recovering cleanly once external RSS subsides.
+#[test]
+fn ac_mb_1_2_sieve_external_resident_pressure_refuses_without_self_wipe() {
+    let limit: u64 = 64 << 20;
+    let one_entry = SieveCache::entry_footprint(FOUR_KIB).unwrap();
+    let (budget, readings) = test_budget(limit);
+    {
+        let cache = SieveCache::new(SieveCacheConfig {
+            budget: Arc::clone(&budget),
+            memory_cap: MemoryCap::Fixed(NonZeroU64::new(16 << 20).unwrap()),
+            disk: None,
+            shards: NonZeroUsize::new(4),
+        })
+        .unwrap();
+
+        for i in 0..100u32 {
+            let key = make_key(0x51E0, i * FOUR_KIB, FOUR_KIB);
+            let bytes = oracle_payload(key);
+            let dig = oracle_digest(&bytes);
+            cache
+                .insert(key, CachedBlock::from_vec(bytes), dig)
+                .unwrap();
+        }
+        assert_eq!(cache.ram_len().unwrap(), 100);
+        assert_eq!(cache.ram_bytes_used(), 100 * one_entry);
+        assert_eq!(budget.held(Use::Caches), 100 * one_entry);
+
+        // Case A: Process RSS sits 1 KiB below limit (`resident > counted charges`).
+        // Evicting `Use::Caches` shrinks `room` in lockstep without increasing headroom, so
+        // insertion must abort immediately after detecting zero progress instead of wiping RAM.
+        readings.set_resident(limit - 1_024);
+        let key_over = make_key(0x51E0, 1_000 * FOUR_KIB, FOUR_KIB);
+        let bytes_over = oracle_payload(key_over);
+        let dig_over = oracle_digest(&bytes_over);
+        let err = cache
+            .insert(key_over, CachedBlock::from_vec(bytes_over), dig_over)
+            .unwrap_err();
+        assert!(matches!(err, CacheError::MemoryBudgetExceeded { .. }));
+        let len_after_a = cache.ram_len().unwrap();
+        assert!(
+            len_after_a >= 99,
+            "external resident pressure must not self-wipe RAM tier (left {len_after_a}/100)"
+        );
+        assert!(cache.stats().evictions <= 1);
+        assert_eq!(cache.ram_bytes_used(), (len_after_a as u64) * one_entry);
+        assert_eq!(budget.held(Use::Caches), cache.ram_bytes_used());
+
+        // Case B: Process RSS exceeds limit (`room == 0`, shortfall > self_held) -> 0 evictions.
+        let evictions_before_b = cache.stats().evictions;
+        readings.set_resident(limit + (10 << 20));
+        let key_over2 = make_key(0x51E0, 1_001 * FOUR_KIB, FOUR_KIB);
+        let bytes_over2 = oracle_payload(key_over2);
+        let dig_over2 = oracle_digest(&bytes_over2);
+        let err2 = cache
+            .insert(key_over2, CachedBlock::from_vec(bytes_over2), dig_over2)
+            .unwrap_err();
+        assert!(matches!(err2, CacheError::MemoryBudgetExceeded { .. }));
+        assert_eq!(cache.ram_len().unwrap(), len_after_a);
+        assert_eq!(cache.stats().evictions, evictions_before_b);
+        assert_eq!(budget.held(Use::Caches), cache.ram_bytes_used());
+
+        // Case C: Once external RSS subsides, new inserts succeed cleanly.
+        readings.set_resident(0);
+        let key_ok = make_key(0x51E0, 1_002 * FOUR_KIB, FOUR_KIB);
+        let bytes_ok = oracle_payload(key_ok);
+        let dig_ok = oracle_digest(&bytes_ok);
+        cache
+            .insert(key_ok, CachedBlock::from_vec(bytes_ok), dig_ok)
+            .unwrap();
+        assert_eq!(cache.ram_len().unwrap(), len_after_a + 1);
+        assert_eq!(budget.held(Use::Caches), cache.ram_bytes_used());
+    }
+    assert_eq!(budget.held(Use::Caches), 0);
+}
+
+/// S15.2.1 & S15.2.2: During a total cache-tier outage (all cache hosts dead), 64 concurrent
+/// gateway readers (across both `CacheCluster` and `ClusterHandle`) coalesce onto exact count = 1
+/// upstream chunk-mesh fetch.
+#[test]
+fn s15_2_1_s15_2_2_total_cache_outage_fallback_coalesces_64_callers_to_one_fetch() {
+    struct OutageCoalesceFetcher {
+        fetches: AtomicUsize,
+        cluster: Arc<CacheCluster>,
+        expected_waiters: u64,
+        deadline: Instant,
+    }
+
+    impl ChunkFetcher for OutageCoalesceFetcher {
+        fn fetch(&self, key: CacheBlockKey) -> Result<Vec<u8>, CacheError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            while self
+                .cluster
+                .fallback_single_flight()
+                .stats()
+                .waiters_coalesced
+                < self.expected_waiters
+                && Instant::now() < self.deadline
+            {
+                thread::yield_now();
+            }
+            Ok(oracle_payload(key))
+        }
+    }
+
+    let callers: usize = 64;
+    let (budget, _readings) = test_budget(64 << 20);
+    let hosts: Vec<Arc<CacheNode>> = (1..=3u64)
+        .map(|id| {
+            make_node(
+                id,
+                Arc::clone(&budget),
+                MemoryCap::Fixed(NonZeroU64::new(1 << 20).unwrap()),
+                None,
+                NonZeroUsize::new(1),
+            )
+        })
+        .collect();
+    let cluster = Arc::new(
+        CacheCluster::new(
+            hosts,
+            CacheClusterConfig {
+                table_size: MAGLEV_COMPACT_TABLE_SIZE,
+                bounded_load: BoundedLoadFactor::default(),
+            },
+        )
+        .unwrap(),
+    );
+    for id in 1..=3u64 {
+        assert!(cluster.kill_node(NodeId(id)).unwrap());
+    }
+
+    let key = make_key(0x0007_A6E0, 0, FOUR_KIB);
+    let expected_bytes = oracle_payload(key);
+    let expected_digest = oracle_digest(&expected_bytes);
+    let fetcher = Arc::new(OutageCoalesceFetcher {
+        fetches: AtomicUsize::new(0),
+        cluster: Arc::clone(&cluster),
+        expected_waiters: (callers - 1) as u64,
+        deadline: Instant::now() + HANG_GUARD,
+    });
+
+    let barrier = Arc::new(Barrier::new(callers));
+    let leaders = Arc::new(AtomicUsize::new(0));
+    let coalesced = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::with_capacity(callers);
+    for idx in 0..callers {
+        let cluster = Arc::clone(&cluster);
+        let fetcher = Arc::clone(&fetcher);
+        let barrier = Arc::clone(&barrier);
+        let leaders = Arc::clone(&leaders);
+        let coalesced = Arc::clone(&coalesced);
+        let expected_bytes = expected_bytes.clone();
+        handles.push(thread::spawn(move || {
+            let mut handle = cluster.handle().unwrap();
+            barrier.wait();
+            let res = if idx % 2 == 0 {
+                cluster
+                    .read_block(key, expected_digest, fetcher.as_ref(), None, None)
+                    .unwrap()
+            } else {
+                handle
+                    .read_block(key, expected_digest, fetcher.as_ref(), None, None)
+                    .unwrap()
+            };
+            assert_eq!(res.bytes.as_ref(), expected_bytes.as_slice());
+            assert_eq!(res.served_by, None);
+            assert_eq!(res.role, RouteRole::UpstreamFallback);
+            match res.source {
+                FetchSource::UpstreamLeader => {
+                    leaders.fetch_add(1, Ordering::SeqCst);
+                }
+                FetchSource::UpstreamCoalesced => {
+                    coalesced.fetch_add(1, Ordering::SeqCst);
+                }
+                other => panic!("unexpected outage fallback source: {other:?}"),
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert_eq!(
+        fetcher.fetches.load(Ordering::SeqCst),
+        1,
+        "64 concurrent outage fallback readers must trigger exact count = 1 upstream fetch"
+    );
+    assert_eq!(leaders.load(Ordering::SeqCst), 1);
+    assert_eq!(coalesced.load(Ordering::SeqCst), callers - 1);
+    assert_eq!(cluster.fallback_single_flight().active_flights(), 0);
+}
+
+/// S15.2.2 & S15.2.3: 1-node and 1-alive Maglev rings return `(only, only)` in O(1) without
+/// scanning the 655,373-slot table, and `CacheBlockKey::for_manifest_shard` reports actual
+/// out-of-range `offset` and `len` values.
+#[test]
+fn s15_2_2_s15_2_3_one_node_maglev_short_circuit_and_manifest_range_errors() {
+    let key = make_key(0x0001_0001, 0, FOUR_KIB);
+
+    let one = MaglevRing::new(&[NodeId(7)]).unwrap();
+    assert_eq!(one.table_size(), MAGLEV_TABLE_SIZE);
+    for i in 0..1_000u32 {
+        let k = make_key(0x0001_0001, i * FOUR_KIB, FOUR_KIB);
+        assert_eq!(one.route_pair(k), Some((NodeId(7), NodeId(7))));
+        assert_eq!(one.route_live_pair(k), Some((NodeId(7), NodeId(7))));
+    }
+    assert!(one.mark_dead(NodeId(7)));
+    assert_eq!(one.route_live_pair(key), None);
+    assert!(one.mark_alive(NodeId(7)));
+    assert_eq!(one.route_live_pair(key), Some((NodeId(7), NodeId(7))));
+
+    let two = MaglevRing::new(&[NodeId(1), NodeId(2)]).unwrap();
+    let (p1, p2) = two.route_pair(key).unwrap();
+    assert_ne!(p1, p2);
+    assert!(two.mark_dead(NodeId(2)));
+    for i in 0..1_000u32 {
+        let k = make_key(0x0002_0002, i * FOUR_KIB, FOUR_KIB);
+        assert_eq!(two.route_live_pair(k), Some((NodeId(1), NodeId(1))));
+    }
+    assert!(two.mark_alive(NodeId(2)));
+    let (lp1, lp2) = two.route_live_pair(key).unwrap();
+    assert_ne!(lp1, lp2);
+
+    // `for_manifest_shard` reports exact actual `offset` and `len` when exceeding u32 range.
+    let seg = SegmentId(0xBEEF_0001u128.to_be_bytes());
+    let oversized_len = u64::from(u32::MAX) + 7;
+    let mut manifest = SegmentManifest {
+        stripe: StripeId {
+            segment: seg,
+            generation: 1,
+            attempt: [1u8; 16],
+        },
+        codec: CodecKind::Lrc4_2_1,
+        payload_len: oversized_len * 4,
+        shard_len: oversized_len,
+        digests: vec![0u32; 7],
+        shard_hashes: vec![[0u8; 32]; 7],
+        placement: Placement::spread(
+            CodecKind::Lrc4_2_1,
+            &(1..=7).map(NodeId).collect::<Vec<_>>(),
+        )
+        .unwrap(),
+        key: SealedKey {
+            record: vec![0u8; 40],
+            tag: [0u8; 16],
+            commitment: [0u8; 32],
+        },
+    };
+    assert_eq!(
+        CacheBlockKey::for_manifest_shard(&manifest, 2),
+        Err(CacheError::InvalidBlockRange {
+            offset: oversized_len * 2,
+            len: oversized_len,
+        })
+    );
+
+    let one_gib = 1u64 << 30;
+    manifest.shard_len = one_gib;
+    assert_eq!(
+        CacheBlockKey::for_manifest_shard(&manifest, 4),
+        Err(CacheError::InvalidBlockRange {
+            offset: one_gib * 4,
+            len: one_gib,
+        })
     );
 }

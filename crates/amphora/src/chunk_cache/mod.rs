@@ -1,5 +1,6 @@
 //! Consistent-hashed shared distributed NVMe cache over immutable chunk-mesh segments
-//! (`docs/design/DISTRIBUTED.md`, Phase 15 Item 15.2).
+//! (`docs/design/DISTRIBUTED.md`, Phase 15 Item 15.2: `S15.2.1`–`S15.2.3`; memory accounting
+//! contract `AC-MB.1.2` in `docs/requirements.toml`).
 //!
 //! Three cooperating layers eliminate the disaggregated cold-start cliff without trading
 //! cryptographic integrity or memory bounds:
@@ -81,8 +82,8 @@ impl CacheBlockKey {
     ) -> Result<Self, CacheError> {
         if block_len == 0 || block_offset.checked_add(block_len).is_none() {
             return Err(CacheError::InvalidBlockRange {
-                offset: block_offset,
-                len: block_len,
+                offset: u64::from(block_offset),
+                len: u64::from(block_len),
             });
         }
         Ok(Self {
@@ -116,19 +117,25 @@ impl CacheBlockKey {
         shard: usize,
     ) -> Result<(Self, BlockDigest), CacheError> {
         let digest = BlockDigest::for_manifest_shard(manifest, shard)?;
-        let shard_len = u32::try_from(manifest.shard_len)
-            .map_err(|_| CacheError::InvalidBlockRange { offset: 0, len: 0 })?;
-        let shard_u32 = u32::try_from(shard).map_err(|_| CacheError::InvalidManifestShard {
+        let shard_u64 = u64::try_from(shard).map_err(|_| CacheError::InvalidManifestShard {
             shard,
             total: manifest.shard_hashes.len(),
         })?;
+        let shard_len =
+            u32::try_from(manifest.shard_len).map_err(|_| CacheError::InvalidBlockRange {
+                offset: shard_u64.saturating_mul(manifest.shard_len),
+                len: manifest.shard_len,
+            })?;
+        let raw_offset = shard_u64
+            .checked_mul(manifest.shard_len)
+            .ok_or(CacheError::Overflow {
+                what: "manifest shard offset",
+            })?;
         let block_offset =
-            shard_u32
-                .checked_mul(shard_len)
-                .ok_or(CacheError::InvalidBlockRange {
-                    offset: u32::MAX,
-                    len: shard_len,
-                })?;
+            u32::try_from(raw_offset).map_err(|_| CacheError::InvalidBlockRange {
+                offset: raw_offset,
+                len: manifest.shard_len,
+            })?;
         let key = Self::new(manifest.stripe.segment, block_offset, shard_len)?;
         Ok((key, digest))
     }
@@ -274,7 +281,7 @@ impl AsRef<[u8]> for CachedBlock {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CacheError {
     #[error("invalid cache block range offset={offset} len={len}")]
-    InvalidBlockRange { offset: u32, len: u32 },
+    InvalidBlockRange { offset: u64, len: u64 },
     #[error("manifest shard {shard} out of bounds for {total} shards")]
     InvalidManifestShard { shard: usize, total: usize },
     #[error("invalid Maglev table size {size}: must be prime and >= {min_nodes}")]

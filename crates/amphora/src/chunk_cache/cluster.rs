@@ -1,6 +1,7 @@
 //! Gateway-side shared cache cluster integrating bounded-load [`MaglevRing`] routing, atomic
 //! membership view swaps, [`SieveCache`] two-tier local storage, [`SingleFlight`] thundering-herd
-//! coalescing, and deterministic failover across cache hosts and the upstream [`ChunkFetcher`].
+//! coalescing, and deterministic failover across cache hosts and the upstream [`ChunkFetcher`]
+//! (`docs/design/DISTRIBUTED.md`, Phase 15 Item 15.2: `S15.2.1`–`S15.2.3`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -52,6 +53,7 @@ pub struct CacheNodeMetricsSnapshot {
     pub upstream_fetches: u64,
     pub coalesced_waiters: u64,
     pub tamper_evictions: u64,
+    pub disk_read_faults: u64,
     pub unavailable_refusals: u64,
 }
 
@@ -65,6 +67,7 @@ pub struct CacheNodeMetrics {
     upstream_fetches: AtomicU64,
     coalesced_waiters: AtomicU64,
     tamper_evictions: AtomicU64,
+    disk_read_faults: AtomicU64,
     unavailable_refusals: AtomicU64,
 }
 
@@ -78,6 +81,7 @@ impl CacheNodeMetrics {
             upstream_fetches: self.upstream_fetches.load(Ordering::Relaxed),
             coalesced_waiters: self.coalesced_waiters.load(Ordering::Relaxed),
             tamper_evictions: self.tamper_evictions.load(Ordering::Relaxed),
+            disk_read_faults: self.disk_read_faults.load(Ordering::Relaxed),
             unavailable_refusals: self.unavailable_refusals.load(Ordering::Relaxed),
         }
     }
@@ -193,6 +197,12 @@ impl CacheNode {
                     .fetch_add(1, Ordering::Relaxed);
                 Err(err)
             }
+            Err(err @ CacheError::Io { .. }) => {
+                self.metrics
+                    .disk_read_faults
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
             Err(other) => Err(other),
         }
     }
@@ -272,6 +282,18 @@ impl CacheNode {
                 );
                 true
             }
+            Err(err @ CacheError::Io { .. }) => {
+                self.metrics
+                    .disk_read_faults
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    target: "amphora.chunk_cache.disk",
+                    event = "disk_read_fault_healing",
+                    node_id = self.node_id.0,
+                    %err,
+                );
+                false
+            }
             Err(other) => return Err(other),
         };
 
@@ -283,8 +305,31 @@ impl CacheNode {
                 }
                 // Re-check local cache under leader election to avoid redundant upstream fetches
                 // when another leader completed between `cache.get` and `single_flight.acquire`.
-                if let Ok(Some(hit)) = self.cache.get(key, expected) {
-                    return Ok(hit.bytes);
+                match self.cache.get(key, expected) {
+                    Ok(Some(hit)) => return Ok(hit.bytes),
+                    Ok(None) => {}
+                    Err(CacheError::DigestMismatch { .. }) => {
+                        self.metrics
+                            .tamper_evictions
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            target: "amphora.chunk_cache.verify",
+                            event = "corrupt_block_evicted",
+                            node_id = self.node_id.0,
+                        );
+                    }
+                    Err(err @ CacheError::Io { .. }) => {
+                        self.metrics
+                            .disk_read_faults
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            target: "amphora.chunk_cache.disk",
+                            event = "disk_read_fault_healing",
+                            node_id = self.node_id.0,
+                            %err,
+                        );
+                    }
+                    Err(other) => return Err(other),
                 }
                 let raw = fetcher.fetch(key)?;
                 let expected_len =
@@ -399,6 +444,7 @@ impl ClusterSnapshot {
         key: CacheBlockKey,
         expected: BlockDigest,
         fetcher: &dyn ChunkFetcher,
+        fallback_sf: &SingleFlight,
         cancel: Option<&CancelToken>,
         deadline: Option<Instant>,
     ) -> Result<ClusterReadResult, CacheError> {
@@ -436,37 +482,53 @@ impl ClusterSnapshot {
                     excluded.push(node_id);
                     failovers = failovers.saturating_add(1);
                 }
+                Err(
+                    err @ (CacheError::Io { .. }
+                    | CacheError::InFlightLimitExceeded { .. }
+                    | CacheError::LockPoisoned { .. }),
+                ) => {
+                    tracing::warn!(
+                        target: "amphora.chunk_cache.failover",
+                        event = "host_local_error_failover",
+                        node_id = node_id.0,
+                        %err,
+                    );
+                    excluded.push(node_id);
+                    failovers = failovers.saturating_add(1);
+                }
                 Err(other) => return Err(other),
             }
         }
 
-        // All cache hosts dead or unreachable: fall back directly to the upstream chunk fetcher
-        // so gateways observe zero user-visible errors as long as chunk storage is healthy.
-        if cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(CacheError::Cancelled);
-        }
-        if let Some(until) = deadline
-            && Instant::now() >= until
-        {
-            return Err(CacheError::TimedOut);
-        }
-        let raw = fetcher.fetch(key)?;
-        let expected_len = usize::try_from(key.block_len()).map_err(|_| CacheError::Overflow {
-            what: "upstream fallback len",
+        // All cache hosts dead or failed locally (`S15.2.2`): fall back to the upstream chunk
+        // fetcher through cluster-level single-flight coalescing (`S15.2.1`) so concurrent outage
+        // readers trigger one upstream fetch and observe zero cache-tier errors.
+        let outcome = fallback_sf.execute(key, expected, cancel, deadline, || {
+            let raw = fetcher.fetch(key)?;
+            let expected_len =
+                usize::try_from(key.block_len()).map_err(|_| CacheError::Overflow {
+                    what: "upstream fallback len",
+                })?;
+            if raw.len() != expected_len {
+                return Err(CacheError::BlockLengthMismatch {
+                    key,
+                    expected: key.block_len(),
+                    actual: raw.len(),
+                });
+            }
+            expected.verify_block(key, &raw)?;
+            Ok(CachedBlock::from_vec(raw))
         })?;
-        if raw.len() != expected_len {
-            return Err(CacheError::BlockLengthMismatch {
-                key,
-                expected: key.block_len(),
-                actual: raw.len(),
-            });
-        }
-        expected.verify_block(key, &raw)?;
+        let source = if outcome.coalesced {
+            FetchSource::UpstreamCoalesced
+        } else {
+            FetchSource::UpstreamLeader
+        };
         Ok(ClusterReadResult {
-            bytes: CachedBlock::from_vec(raw),
+            bytes: outcome.bytes,
             served_by: None,
             role: RouteRole::UpstreamFallback,
-            source: FetchSource::UpstreamLeader,
+            source,
             failovers,
         })
     }
@@ -478,6 +540,7 @@ pub struct CacheCluster {
     epoch: AtomicU64,
     config: CacheClusterConfig,
     current: RwLock<Arc<ClusterSnapshot>>,
+    fallback_single_flight: SingleFlight,
 }
 
 impl CacheCluster {
@@ -491,12 +554,18 @@ impl CacheCluster {
             epoch: AtomicU64::new(1),
             config,
             current: RwLock::new(Arc::new(snapshot)),
+            fallback_single_flight: SingleFlight::new(SingleFlightConfig::default()),
         })
     }
 
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn fallback_single_flight(&self) -> &SingleFlight {
+        &self.fallback_single_flight
     }
 
     fn snapshot(&self) -> Result<Arc<ClusterSnapshot>, CacheError> {
@@ -613,7 +682,14 @@ impl CacheCluster {
         deadline: Option<Instant>,
     ) -> Result<ClusterReadResult, CacheError> {
         let snap = self.snapshot()?;
-        snap.read_block(key, expected, fetcher, cancel, deadline)
+        snap.read_block(
+            key,
+            expected,
+            fetcher,
+            &self.fallback_single_flight,
+            cancel,
+            deadline,
+        )
     }
 
     /// Creates a per-gateway [`ClusterHandle`] that caches the active cluster snapshot and avoids
@@ -663,8 +739,14 @@ impl ClusterHandle {
         deadline: Option<Instant>,
     ) -> Result<ClusterReadResult, CacheError> {
         self.refresh_if_needed()?;
-        self.cached_snapshot
-            .read_block(key, expected, fetcher, cancel, deadline)
+        self.cached_snapshot.read_block(
+            key,
+            expected,
+            fetcher,
+            &self.cluster.fallback_single_flight,
+            cancel,
+            deadline,
+        )
     }
 
     #[must_use]

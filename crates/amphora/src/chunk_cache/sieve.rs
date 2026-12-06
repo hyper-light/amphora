@@ -1,5 +1,7 @@
 //! Sharded two-tier `SIEVE` cache (Zhang et al., NSDI 2024) bounded by [`crate::memory::Budget`]
-//! with optional immutable local NVMe circular-file backing and constant-time SHA-256 verification.
+//! (`AC-MB.1.2` in `docs/requirements.toml`) with optional immutable local NVMe circular-file
+//! backing and constant-time SHA-256 verification (`docs/design/DISTRIBUTED.md`, Phase 15 Item
+//! 15.2).
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -75,6 +77,7 @@ pub struct SieveStatsSnapshot {
     pub evictions: u64,
     pub disk_spills: u64,
     pub tamper_refusals: u64,
+    pub disk_read_errors: u64,
 }
 
 /// Atomic telemetry counters for [`SieveCache`].
@@ -87,6 +90,7 @@ pub struct SieveStats {
     evictions: AtomicU64,
     disk_spills: AtomicU64,
     tamper_refusals: AtomicU64,
+    disk_read_errors: AtomicU64,
 }
 
 impl SieveStats {
@@ -100,6 +104,7 @@ impl SieveStats {
             evictions: self.evictions.load(Ordering::Relaxed),
             disk_spills: self.disk_spills.load(Ordering::Relaxed),
             tamper_refusals: self.tamper_refusals.load(Ordering::Relaxed),
+            disk_read_errors: self.disk_read_errors.load(Ordering::Relaxed),
         }
     }
 }
@@ -525,12 +530,14 @@ impl DiskTierState {
                 limit: 0,
             })?;
         buf.resize(len_usize, 0);
-        self.file
-            .seek(SeekFrom::Start(entry.physical_offset))
-            .map_err(|err| CacheError::io("seek disk cache read", &err))?;
-        self.file
-            .read_exact(&mut buf)
-            .map_err(|err| CacheError::io("read disk cache block", &err))?;
+        if let Err(err) = self.file.seek(SeekFrom::Start(entry.physical_offset)) {
+            self.remove_if_pos(key, entry.log_pos);
+            return Err(CacheError::io("seek disk cache read", &err));
+        }
+        if let Err(err) = self.file.read_exact(&mut buf) {
+            self.remove_if_pos(key, entry.log_pos);
+            return Err(CacheError::io("read disk cache block", &err));
+        }
         Ok(Some((entry.log_pos, buf)))
     }
 
@@ -589,9 +596,10 @@ impl DiskTier {
         match expected.verify_block(key, &buf) {
             Ok(()) => Ok(Some(CachedBlock::from_vec(buf))),
             Err(mismatch) => {
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.remove_if_pos(key, log_pos);
-                }
+                let mut guard = self.state.lock().map_err(|_| CacheError::LockPoisoned {
+                    what: "disk tier tamper remove",
+                })?;
+                guard.remove_if_pos(key, log_pos);
                 Err(mismatch)
             }
         }
@@ -649,9 +657,14 @@ impl Drop for RamReservation<'_> {
     }
 }
 
+enum EvictionReason {
+    FixedCap { cap: u64 },
+    ProcessBudget { room: u64 },
+}
+
 enum ReserveOutcome<'a> {
     Reserved(RamReservation<'a>),
-    NeedsEviction { limit: u64 },
+    NeedsEviction { limit: u64, reason: EvictionReason },
 }
 
 /// Two-tier `SIEVE` cache bounded by [`crate::memory::Budget`] with optional circular NVMe disk
@@ -806,13 +819,25 @@ impl SieveCache {
         })
     }
 
-    fn release_ram_charge(&self, bytes: u64) {
-        let _ = self
+    fn sub_ram_bytes(&self, bytes: u64) {
+        let _prev = self
             .ram_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_sub(bytes))
             });
+    }
+
+    fn release_ram_charge(&self, bytes: u64) {
+        self.sub_ram_bytes(bytes);
         self.budget.give(Use::Caches, bytes);
+    }
+
+    fn budget_shortfall(&self, room: u64, cost: u64) -> (u128, u128) {
+        let held = self.budget.held(Use::Caches);
+        let self_held = self.ram_bytes_used();
+        let needed = u128::from(held).saturating_add(u128::from(cost));
+        let shortfall = needed.saturating_sub(u128::from(room));
+        (shortfall, u128::from(self_held))
     }
 
     fn try_reserve_ram(&self, cost: u64) -> Result<ReserveOutcome<'_>, CacheError> {
@@ -824,7 +849,10 @@ impl SieveCache {
                     cur.checked_add(cost).filter(|after| *after <= cap)
                 });
             if updated.is_err() {
-                return Ok(ReserveOutcome::NeedsEviction { limit: cap });
+                return Ok(ReserveOutcome::NeedsEviction {
+                    limit: cap,
+                    reason: EvictionReason::FixedCap { cap },
+                });
             }
             match self.budget.hold(Use::Caches, cost) {
                 Ok(()) => {
@@ -835,22 +863,15 @@ impl SieveCache {
                     }));
                 }
                 Err(Refusal::TooLarge { limit, .. }) => {
-                    let _ = self
-                        .ram_bytes
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            Some(cur.saturating_sub(cost))
-                        });
-                    let lim_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+                    self.sub_ram_bytes(cost);
+                    let room = u64::try_from(limit).unwrap_or(u64::MAX);
                     return Ok(ReserveOutcome::NeedsEviction {
-                        limit: lim_u64.min(cap),
+                        limit: room.min(cap),
+                        reason: EvictionReason::ProcessBudget { room },
                     });
                 }
                 Err(other) => {
-                    let _ = self
-                        .ram_bytes
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            Some(cur.saturating_sub(cost))
-                        });
+                    self.sub_ram_bytes(cost);
                     return Err(CacheError::BudgetRefused(other));
                 }
             }
@@ -865,9 +886,13 @@ impl SieveCache {
                     armed: true,
                 }))
             }
-            Err(Refusal::TooLarge { limit, .. }) => Ok(ReserveOutcome::NeedsEviction {
-                limit: u64::try_from(limit).unwrap_or(u64::MAX),
-            }),
+            Err(Refusal::TooLarge { limit, .. }) => {
+                let room = u64::try_from(limit).unwrap_or(u64::MAX);
+                Ok(ReserveOutcome::NeedsEviction {
+                    limit: room,
+                    reason: EvictionReason::ProcessBudget { room },
+                })
+            }
             Err(other) => Err(CacheError::BudgetRefused(other)),
         }
     }
@@ -940,7 +965,10 @@ impl SieveCache {
                     // Promote verified disk hit back into RAM when it fits the memory cap;
                     // a memory-budget refusal still serves the verified disk hit cleanly.
                     match self.insert_verified_block(key, expected, bytes.clone()) {
-                        Ok(()) | Err(CacheError::MemoryBudgetExceeded { .. }) => {}
+                        Ok(())
+                        | Err(
+                            CacheError::MemoryBudgetExceeded { .. } | CacheError::BudgetRefused(_),
+                        ) => {}
                         Err(err) => return Err(err),
                     }
                     return Ok(Some(LocalHit {
@@ -951,6 +979,15 @@ impl SieveCache {
                 Ok(None) => {}
                 Err(err @ CacheError::DigestMismatch { .. }) => {
                     self.stats.tamper_refusals.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
+                Err(err @ CacheError::Io { .. }) => {
+                    self.stats.disk_read_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        target: "amphora.chunk_cache.disk",
+                        event = "disk_read_fault_evicted",
+                        %err,
+                    );
                     return Err(err);
                 }
                 Err(other) => return Err(other),
@@ -1088,9 +1125,33 @@ impl SieveCache {
     ) -> Result<RamReservation<'_>, CacheError> {
         let shard_count = self.shards.len();
         let mut last_limit: u64;
+        let mut prev_budget: Option<(u64, u128)> = None;
+
         match self.try_reserve_ram(cost)? {
             ReserveOutcome::Reserved(res) => return Ok(res),
-            ReserveOutcome::NeedsEviction { limit } => last_limit = limit,
+            ReserveOutcome::NeedsEviction { limit, reason } => {
+                last_limit = limit;
+                match reason {
+                    EvictionReason::FixedCap { cap } => {
+                        if cost > cap {
+                            return Err(CacheError::MemoryBudgetExceeded {
+                                asked: cost,
+                                limit: last_limit,
+                            });
+                        }
+                    }
+                    EvictionReason::ProcessBudget { room } => {
+                        let (shortfall, self_held) = self.budget_shortfall(room, cost);
+                        if shortfall > self_held {
+                            return Err(CacheError::MemoryBudgetExceeded {
+                                asked: cost,
+                                limit: last_limit,
+                            });
+                        }
+                        prev_budget = Some((room, shortfall));
+                    }
+                }
+            }
         }
 
         // Bounded eviction loop: bound sweeps by live resident count plus shard count so
@@ -1139,7 +1200,47 @@ impl SieveCache {
                     }
                     match self.try_reserve_ram(cost)? {
                         ReserveOutcome::Reserved(res) => return Ok(res),
-                        ReserveOutcome::NeedsEviction { limit } => last_limit = limit,
+                        ReserveOutcome::NeedsEviction { limit, reason } => {
+                            last_limit = limit;
+                            match reason {
+                                EvictionReason::FixedCap { cap } => {
+                                    if cost > cap {
+                                        return Err(CacheError::MemoryBudgetExceeded {
+                                            asked: cost,
+                                            limit: last_limit,
+                                        });
+                                    }
+                                }
+                                EvictionReason::ProcessBudget { room } => {
+                                    let (shortfall, self_held) = self.budget_shortfall(room, cost);
+                                    if shortfall > self_held {
+                                        return Err(CacheError::MemoryBudgetExceeded {
+                                            asked: cost,
+                                            limit: last_limit,
+                                        });
+                                    }
+                                    // Per AC-MB.1.2, when process resident RSS exceeds counted
+                                    // charges, releasing `Use::Caches` shrinks `room` in lockstep
+                                    // without lowering `shortfall`; abort instead of wiping RAM.
+                                    if let Some((prev_room, prev_shortfall)) = prev_budget
+                                        && room < prev_room
+                                        && shortfall >= prev_shortfall
+                                    {
+                                        tracing::warn!(
+                                            target: "amphora.chunk_cache.admit",
+                                            event = "sieve_eviction_aborted_external_pressure",
+                                            asked = cost,
+                                            room,
+                                        );
+                                        return Err(CacheError::MemoryBudgetExceeded {
+                                            asked: cost,
+                                            limit: last_limit,
+                                        });
+                                    }
+                                    prev_budget = Some((room, shortfall));
+                                }
+                            }
+                        }
                     }
                 }
             }
