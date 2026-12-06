@@ -1407,31 +1407,37 @@ the new batched API `Statement::try_stream_point_batch_fast(&mut self, keys: &[i
   A batch of parameterized `i64` keys executes under a single `start_root_statement` and a single
   pinned snapshot (leased durable/latest slot in autocommit, or active `Txn` snapshot in explicit
   transactions) in fixed-stack waves bounded by `blink::batch_wave_width()` — hardware-derived from
-  `MachineProfile::current().l1d_bytes / (2 * page::PAGE_SIZE)` clamped to `4..=MAX_BATCH_WAVE`
-  (32; 16 on 128 KiB Apple Silicon L1D, 4–6 on 32–48 KiB x86_64 L1D; `CLAUDE.md §5`). Each wave
-  validates `root()` / `inner_epoch` once, prefetches cached `FastInnerPage::{sep_keys,
-  sep_children}` level-by-level via safe `prefetch::prefetch_read`, probes hinted seqlock leaves
-  (handling both unversioned and committed inline-stamped cells directly, propagating `FrameId`
-  hints across same-leaf keys, and dropping latches before invoking visitors), and falls back per
-  key to `VTree::read_value_fast` / `Database::join` for MVCC chains, own writes, or overflow rows
-  with zero steady-state heap allocations on non-overflow batches and zero new `unsafe`. For
-  `UniqueIntIndex`, each wave stages Hop 1 (`index_tree` sweep) -> single `shared.lock()` batch
-  `keep_point` when `tracks_reads` -> Hop 2 (`table_tree` sweep) while streaming columns in strict
-  `(key_idx, col_idx)` order.
-
-**Measured (`versioned_fast_point_paths --release`, 8,192 rows / 64 random keys/batch, 400 rounds,
-0 VDBE instructions, 0 steady-state heap allocations, Apple Silicon arm64):**
-- `rowid`: autocommit `91.3 -> 52.4 ns/q` (**1.74x**); explicit `BEGIN` (`RepeatableRead`)
-  `94.7 -> 52.7 ns/q` (**1.80x**).
-- `UniqueIntBe8`: autocommit `89.4 -> 51.9 ns/q` (**1.72x**); explicit `BEGIN` (`RepeatableRead`)
-  `90.8 -> 56.1 ns/q` (**1.62x**).
+  `MachineProfile::current().l1d_bytes / (2 * page::PAGE_SIZE)` (falling back to
+  `os_page_bytes / page::PAGE_SIZE` when L1D is unreported, clamped to `1..=MAX_BATCH_WAVE` where
+  `MAX_BATCH_WAVE = page::PAGE_SIZE / size_of::<WaveRoute>()`; `CLAUDE.md §5`). Each wave
+  validates `root()` / `inner_epoch` once, checks both `is_interrupted()` and any armed
+  `query_deadline` before executing, prefetches cached `FastInnerPage::{sep_keys, sep_children}`
+  level-by-level via safe `prefetch::prefetch_read`, probes hinted seqlock leaves (handling both
+  unversioned and committed inline-stamped cells directly, propagating `FrameId` hints across
+  same-leaf keys, and dropping latches before invoking visitors), and falls back per key to
+  `VTree::read_value_fast` / `Database::join` for MVCC chains, own writes, or overflow rows with
+  zero steady-state heap allocations on non-overflow batches and zero new `unsafe`. On every
+  `RoutedProbeOutcome::Absent` (for rowid, index hop-1, and table hop-2), `VTree::needs_graveyard(
+  snap.start)` is loaded strictly AFTER the leaf observation (matching `VTree::read_value_fast`,
+  zero extra work on hits), so concurrent `DELETE` + GC tombstone evacuations landing mid-batch are
+  always served from the graveyard under the batch's single pinned snapshot. Durability bookkeeping
+  (`Switch::read_at` and, at `SyncMode::Off`, `Database::record_unflushed_external`) is recorded for
+  the batch snapshot right before the first `on_row` callback (and on completion for all-miss
+  batches), so a mid-batch visitor refusal, interrupt, timeout, or SSI abort never omits durability
+  dependencies for rows already handed to the caller (`T-T1.3.1`). For `UniqueIntIndex`, each wave
+  stages Hop 1 (`index_tree` sweep) -> single `shared.lock()` batch `keep_point` when
+  `tracks_reads` -> Hop 2 (`table_tree` sweep) while streaming columns in strict `(key_idx,
+  col_idx)` order. Quiet-host release timings are recorded under `bench/` per `CLAUDE.md §7`.
 
 **Falsified by.** Any explicit-transaction point lookup (`rowid` or `UniqueIntBe8`) across SQLite
 or Postgres dialects and `{ReadCommitted, RepeatableRead, Serializable}` that diverges from VDBE
-results, misses an SSI/Precision write-skew conflict, leaks an open pager/storage transaction on
-fallback or interrupt, fails to advance `last_dependency_ts` on deferred commits, allocates heap
-bytes in steady state, or executes `> 0` VDBE instructions across warm explicit-txn / batch runs
-(`versioned_fast_point_paths.rs`).
+results (including mid-batch `DELETE` + GC graveyard evacuation), misses an SSI/Precision
+write-skew conflict, leaks an open pager/storage transaction or silently drops a rollback error on
+fallback or interrupt, fails to advance `last_dependency_ts` / `unflushed_external` on deferred or
+`SyncMode::Off` commits (including mid-batch visitor refusal), ignores an armed query timeout
+across multi-wave batches, allocates heap bytes in steady state, or executes `> 0` VDBE
+instructions across warm explicit-txn / batch runs (`versioned_fast_point_paths.rs`,
+`switch.rs`).
 
 ## Stages, each measured
 

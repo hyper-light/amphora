@@ -2889,3 +2889,250 @@ fn batch_point_lookup_release_microbench_and_zero_alloc() {
         );
     }
 }
+
+/// W3-1 (`REV-W3-1-CLAUDE` P4, `T-T1.3.1`): when a batch visitor refuses mid-batch after seeing at
+/// least one row from an undurable commit (in both autocommit `SyncMode::Off` and explicit `BEGIN`
+/// deferred/OFF), durability bookkeeping (`last_dependency_ts` and `unflushed_external` so a later
+/// `FULL` read waits for what was revealed) must already be recorded before the error unwinds.
+#[test]
+fn batch_visitor_refusal_mid_batch_preserves_durability_bookkeeping() {
+    for in_txn in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = open(&dir);
+        let storage = conn.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+
+        let r_off = connect(&db);
+        r_off.set_sync_mode(SyncMode::Off);
+        let mut off_stmt = warm(&r_off);
+        off_stmt.reset().unwrap();
+        let r_full = connect(&db);
+        let mut full_stmt = warm(&r_full);
+
+        let w = connect(&db);
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET s = 'partial-off' WHERE id = 1")
+            .unwrap();
+        let ts = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < ts,
+            "in_txn={in_txn}: non-vacuity: deferred commit starts undurable"
+        );
+        assert!(
+            r_off.last_dependency_ts() < ts,
+            "in_txn={in_txn}: non-vacuity: reader starts below ts"
+        );
+
+        if in_txn {
+            r_off.execute("BEGIN").unwrap();
+        }
+        let mut saw_updated = false;
+        let err = off_stmt.try_stream_point_batch_fast(&[1, 2, 3], |k_idx, c_idx, val| {
+            if k_idx == 0 && c_idx == 3 {
+                if let ValueRef::Text(t) = val {
+                    saw_updated = t.as_str() == "partial-off";
+                }
+            }
+            if k_idx == 1 && c_idx == 0 {
+                return Err(LimboError::InternalError("refuse mid-batch".into()));
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(err, Err(LimboError::InternalError(_))),
+            "in_txn={in_txn}: visitor refusal must propagate, got {err:?}"
+        );
+        assert!(
+            saw_updated,
+            "in_txn={in_txn}: non-vacuity: visitor saw the undurable update on row 1"
+        );
+        assert!(
+            r_off.last_dependency_ts() >= ts,
+            "in_txn={in_txn}: partial batch must advance last_dependency_ts ({}) >= ts ({ts})",
+            r_off.last_dependency_ts()
+        );
+        if in_txn {
+            r_off.execute("ROLLBACK").unwrap();
+        }
+
+        // At SyncMode::Off, revealing row 1 to a refusing visitor must also record
+        // unflushed_external so a subsequent FULL reader sees 'partial-off' (T-T1.3.1).
+        let (full_rows, _) = run_point(&mut full_stmt, 1);
+        assert_eq!(
+            full_rows[0][3],
+            format!("{:?}", Value::from_text("partial-off")),
+            "in_txn={in_txn}: FULL reader after refusing OFF batch must see revealed undurable row"
+        );
+    }
+}
+
+/// Deterministic `MemoryIO` wrapper with a test-controlled monotonic clock for timeout tests
+/// (`CLAUDE.md §4`, `tests-assert-behaviour`: zero wall-clock sleeps).
+struct SteppableClockIO {
+    inner: amphora_engine::MemoryIO,
+    now_nanos: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl amphora_engine::Clock for SteppableClockIO {
+    fn current_time_monotonic(&self) -> amphora_engine::MonotonicInstant {
+        amphora_engine::MonotonicInstant::from_nanos(u128::from(
+            self.now_nanos.load(Ordering::Acquire),
+        ))
+    }
+
+    fn current_time_wall_clock(&self) -> amphora_engine::WallClockInstant {
+        self.inner.current_time_wall_clock()
+    }
+}
+
+impl amphora_engine::IO for SteppableClockIO {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: amphora_engine::OpenFlags,
+        direct: bool,
+    ) -> amphora_engine::Result<Arc<dyn amphora_engine::File>> {
+        self.inner.open_file(path, flags, direct)
+    }
+
+    fn remove_file(&self, path: &str) -> amphora_engine::Result<()> {
+        self.inner.remove_file(path)
+    }
+
+    fn step(&self) -> amphora_engine::Result<()> {
+        self.inner.step()
+    }
+
+    fn file_id(&self, path: &str) -> amphora_engine::Result<amphora_engine::io::FileId> {
+        self.inner.file_id(path)
+    }
+}
+
+/// W3-1 (`REV-W3-1-CLAUDE` P4, `AC-NS.2.1`): an armed query timeout (connection timeout or
+/// per-statement override) is checked per wave across multi-wave batches for both `rowid` and
+/// `UniqueIntBe8` routes, in autocommit and explicit `BEGIN`, aborting with `LimboError::Interrupt`
+/// as soon as the monotonic deadline passes.
+#[test]
+fn batch_point_lookup_enforces_query_timeout_per_wave() {
+    let now_nanos = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000_000));
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(SteppableClockIO {
+        inner: amphora_engine::MemoryIO::new(),
+        now_nanos: Arc::clone(&now_nanos),
+    });
+    let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, aid INTEGER NOT NULL, bal INTEGER) STRICT",
+    )
+    .unwrap();
+    conn.execute("CREATE UNIQUE INDEX a_aid ON a(aid)").unwrap();
+    for i in 1..=200 {
+        conn.execute(format!(
+            "INSERT INTO a VALUES ({i}, {}, {})",
+            i + 1000,
+            i * 5
+        ))
+        .unwrap();
+    }
+
+    let rowid_keys: Vec<i64> = (1..=200).collect();
+    let idx_keys: Vec<i64> = (1001..=1200).collect();
+
+    for (label, sql, keys) in [
+        ("rowid", "SELECT bal FROM a WHERE id = ?", &rowid_keys),
+        (
+            "unique_int_be8",
+            "SELECT bal FROM a WHERE aid = ?",
+            &idx_keys,
+        ),
+    ] {
+        for in_txn in [false, true] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(keys[0]))
+                .unwrap();
+            let _ = stmt.run_collect_rows().unwrap();
+            stmt.reset().unwrap();
+
+            // 1. Positive timeout not yet reached -> full 200-key batch completes fast.
+            conn.set_query_timeout(Duration::from_millis(5));
+            if in_txn {
+                conn.execute("BEGIN").unwrap();
+            }
+            let ok = stmt
+                .try_stream_point_batch_fast(keys, |_, _, _| Ok(()))
+                .unwrap();
+            assert_eq!(
+                ok,
+                Some(200),
+                "{label} in_txn={in_txn}: unexpired timeout must serve all 200 keys"
+            );
+
+            // 2. Clock advances past 5 ms deadline during wave 0 -> wave 1 aborts with Interrupt.
+            let mut keys_seen = 0usize;
+            let mut jumped = false;
+            let err = stmt.try_stream_point_batch_fast(keys, |k_idx, c_idx, _| {
+                if c_idx == 0 {
+                    keys_seen += 1;
+                }
+                if k_idx == 0 && c_idx == 0 && !jumped {
+                    jumped = true;
+                    now_nanos.fetch_add(10_000_000, Ordering::Release);
+                }
+                Ok(())
+            });
+            assert!(
+                matches!(err, Err(LimboError::Interrupt)),
+                "{label} in_txn={in_txn}: expired per-wave timeout must abort with Interrupt, got {err:?}"
+            );
+            assert!(
+                keys_seen > 0 && keys_seen < keys.len(),
+                "{label} in_txn={in_txn}: timeout must stop mid-batch after wave 0, saw {keys_seen}/{}",
+                keys.len()
+            );
+            stmt.reset().unwrap();
+
+            // 3. Per-statement override also aborts mid-batch when deadline passes.
+            conn.set_query_timeout(Duration::ZERO);
+            stmt.set_query_timeout_override(Some(Some(Duration::from_millis(2))));
+            let mut override_seen = 0usize;
+            let mut jumped2 = false;
+            let err2 = stmt.try_stream_point_batch_fast(keys, |k_idx, c_idx, _| {
+                if c_idx == 0 {
+                    override_seen += 1;
+                }
+                if k_idx == 0 && c_idx == 0 && !jumped2 {
+                    jumped2 = true;
+                    now_nanos.fetch_add(5_000_000, Ordering::Release);
+                }
+                Ok(())
+            });
+            assert!(
+                matches!(err2, Err(LimboError::Interrupt)),
+                "{label} in_txn={in_txn}: expired timeout override must abort with Interrupt, got {err2:?}"
+            );
+            assert!(
+                override_seen > 0 && override_seen < keys.len(),
+                "{label} in_txn={in_txn}: override timeout must stop mid-batch, saw {override_seen}/{}",
+                keys.len()
+            );
+            stmt.reset().unwrap();
+
+            // 4. Zero timeout override declines fast path so VDBE interrupts immediately.
+            stmt.set_query_timeout_override(Some(Some(Duration::ZERO)));
+            assert_eq!(
+                stmt.try_stream_point_batch_fast(keys, |_, _, _| Ok(()))
+                    .unwrap(),
+                None,
+                "{label} in_txn={in_txn}: zero timeout override must decline fast path"
+            );
+            stmt.reset().unwrap();
+
+            if in_txn {
+                conn.execute("ROLLBACK").unwrap();
+            }
+        }
+    }
+    conn.set_query_timeout(Duration::ZERO);
+}

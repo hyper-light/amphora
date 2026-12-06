@@ -56,27 +56,46 @@ const COPIES: usize = 1024;
 /// Most slots a [`CoreCoroScheduler`] holds: one bit each in its `u64` masks.
 const MAX_SCHED_SLOTS: usize = u64::BITS as usize;
 
-/// Upper stack bound on keys routed together in one staged B-link wave ([`Tree::route_batch_u64`]):
-/// bounds stack usage (~1.5 KiB) with zero heap allocations.
-pub(crate) const MAX_BATCH_WAVE: usize = 32;
+/// Stack-array capacity for one staged B-link wave ([`Tree::route_batch_u64`]): the number of
+/// [`WaveRoute`] descriptors fitting in one [`page::PAGE_SIZE`]
+/// (`page::PAGE_SIZE / size_of::<WaveRoute>()`), bounding each route array to one database page on
+/// the stack with zero heap allocations.
+pub(crate) const MAX_BATCH_WAVE: usize =
+    match page::PAGE_SIZE.checked_div(std::mem::size_of::<WaveRoute>()) {
+        Some(n) if n > 0 => n,
+        _ => 1,
+    };
 
-/// Hardware-derived active wave width for staged B-link batch lookups (`CLAUDE.md §5`,
-/// `no-picked-constants`): `l1d_bytes / (2 * page::PAGE_SIZE)` keeps prefetched leaf lines within
-/// half of L1D so `FastInnerCache` routing arrays stay L1-resident (e.g., 16 on 128 KiB Apple
-/// Silicon L1D, 4–6 on 32–48 KiB x86_64 L1D), falling back to `os_page_bytes / 512` when L1D is
-/// unreported, clamped to `4..=MAX_BATCH_WAVE`.
+/// Derives the staged B-link wave width from the core's L1D cache size (when reported) or OS
+/// virtual-memory page size, bounded to `1..=MAX_BATCH_WAVE` (`CLAUDE.md §5`,
+/// `no-picked-constants`):
+/// - With `l1d_bytes`: `l1d_bytes / (2 * page::PAGE_SIZE)` keeps one prefetched leaf page plus one
+///   inner routing page per active key inside L1D (e.g., 16 on 128 KiB Apple Silicon L1D, 8 on
+///   64 KiB ARM Neoverse L1D, 4–6 on 32–48 KiB x86_64 L1D).
+/// - Without `l1d_bytes`: falls back to `os_page_bytes / page::PAGE_SIZE` (from `sysconf` /
+///   `GetSystemInfo`), or `1` (minimum forward progress) if neither OS query is available.
+#[inline]
+fn derive_batch_wave_width(l1d_bytes: Option<usize>, os_page_bytes: Option<usize>) -> usize {
+    let divisor = page::PAGE_SIZE.saturating_mul(2).max(1);
+    let derived = match l1d_bytes {
+        Some(l1d) => l1d.checked_div(divisor).unwrap_or(1),
+        None => os_page_bytes
+            .and_then(|os_page| os_page.checked_div(page::PAGE_SIZE))
+            .unwrap_or(1),
+    };
+    derived.clamp(1, MAX_BATCH_WAVE)
+}
+
+/// Hardware-derived active wave width for staged B-link batch lookups, cached once per process.
 #[inline]
 pub(crate) fn batch_wave_width() -> usize {
     static WIDTH: OnceLock<usize> = OnceLock::new();
-    *WIDTH.get_or_init(|| {
-        let derived = MachineProfile::current().ok().map_or(8, |profile| {
-            let divisor = page::PAGE_SIZE.saturating_mul(2).max(1);
-            match profile.l1d_bytes {
-                Some(l1d) => l1d.get().checked_div(divisor).unwrap_or(8),
-                None => profile.os_page_bytes.checked_div(512).unwrap_or(8),
-            }
-        });
-        derived.clamp(4, MAX_BATCH_WAVE)
+    *WIDTH.get_or_init(|| match MachineProfile::current() {
+        Ok(profile) => derive_batch_wave_width(
+            profile.l1d_bytes.map(std::num::NonZeroUsize::get),
+            Some(profile.os_page_bytes),
+        ),
+        Err(_) => derive_batch_wave_width(None, super::memory::os_page_size()),
     })
 }
 
@@ -5977,5 +5996,33 @@ mod tests {
             fresh,
             "a reused descender lost an existing row"
         );
+    }
+
+    /// W3-1 (`CLAUDE.md §5`, `no-picked-constants`): `derive_batch_wave_width` derives wave width
+    /// strictly from `l1d_bytes / (2 * PAGE_SIZE)` when reported, or `os_page_bytes / PAGE_SIZE`
+    /// when L1D is unavailable, bounded to `1..=MAX_BATCH_WAVE`.
+    #[test]
+    fn batch_wave_width_derives_from_l1d_and_os_page_without_magic_constants() {
+        let page_bytes = page::PAGE_SIZE;
+        assert_eq!(
+            MAX_BATCH_WAVE,
+            page_bytes / std::mem::size_of::<WaveRoute>()
+        );
+        const { assert!(MAX_BATCH_WAVE >= 16) };
+        assert_eq!(derive_batch_wave_width(Some(32 * 1024), Some(4096)), 4);
+        assert_eq!(derive_batch_wave_width(Some(48 * 1024), Some(4096)), 6);
+        assert_eq!(derive_batch_wave_width(Some(64 * 1024), Some(4096)), 8);
+        assert_eq!(derive_batch_wave_width(Some(128 * 1024), Some(16384)), 16);
+        assert_eq!(
+            derive_batch_wave_width(Some(1024 * 1024), Some(4096)),
+            MAX_BATCH_WAVE
+        );
+        assert_eq!(derive_batch_wave_width(Some(page_bytes), Some(4096)), 1);
+        assert_eq!(derive_batch_wave_width(None, Some(4096)), 1);
+        assert_eq!(derive_batch_wave_width(None, Some(16384)), 4);
+        assert_eq!(derive_batch_wave_width(None, Some(65536)), 16);
+        assert_eq!(derive_batch_wave_width(None, None), 1);
+        let live = batch_wave_width();
+        assert!((1..=MAX_BATCH_WAVE).contains(&live));
     }
 }

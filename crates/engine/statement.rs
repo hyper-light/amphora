@@ -1057,11 +1057,11 @@ impl Statement {
             _ => return None,
         };
         // The VDBE checks its deadline at its run's first instruction, right as it arms it, then
-        // once per `MAX_CHECK_INTERVAL` instructions (no progress handler here); a lookup runs
-        // each of its instructions at most once, so one no longer than that is checked only as
-        // it starts. Here a positive timeout is taken as not yet reached at that start, without
-        // the clock reads the VDBE makes to arm and check it; a zero timeout, already reached,
-        // leaves the run to the VDBE to interrupt.
+        // once per `MAX_CHECK_INTERVAL` instructions (no progress handler here); a single-key
+        // lookup runs each of its instructions at most once, so one no longer than that is checked
+        // only as it starts (a zero timeout leaves the run to the VDBE to interrupt). Multi-wave
+        // batches (`try_stream_point_batch_fast`) additionally arm and enforce `query_deadline` at
+        // every wave boundary alongside `is_interrupted()`.
         if let Some(timeout) = self.query_timeout() {
             let checked_only_at_start = u64::try_from(self.program.insns.len())
                 .is_ok_and(|insns| insns <= crate::vdbe::MAX_CHECK_INTERVAL);
@@ -1215,6 +1215,9 @@ impl Statement {
         if keys.is_empty() {
             return Ok(Some(0));
         }
+        let query_deadline = self
+            .query_timeout()
+            .and_then(|timeout| self.pager.io.current_time_monotonic().checked_add(timeout));
         let conn = &self.program.connection;
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
@@ -1248,7 +1251,11 @@ impl Statement {
             .fast_rowid_cache
             .get_or_insert_with(|| Box::new(FastRowidCache::default()));
         let row_buf = &mut self.fast_point_row;
-        let is_interrupted = || conn.is_interrupted();
+        let io = &self.pager.io;
+        let is_interrupted = || {
+            conn.is_interrupted()
+                || query_deadline.is_some_and(|deadline| io.current_time_monotonic() >= deadline)
+        };
         let read = switch.read_rowid_point_batch_fast(
             FastBatchSpec {
                 in_txn,
@@ -1283,19 +1290,12 @@ impl Statement {
             Ok(BatchPointOutcome::Served { found }) => {
                 self.count_fast_point_batch(route, keys.len(), found);
                 self.query_timeout_override = None;
-                let misses = keys.len().saturating_sub(found);
-                for _ in 0..found {
-                    self.program
-                        .connection
-                        .metrics
-                        .record_fast_rowid_point(true);
-                }
-                for _ in 0..misses {
-                    self.program
-                        .connection
-                        .metrics
-                        .record_fast_rowid_point(false);
-                }
+                let runs_u64 = u64::try_from(keys.len()).unwrap_or(u64::MAX);
+                let found_u64 = u64::try_from(found).unwrap_or(u64::MAX);
+                self.program
+                    .connection
+                    .metrics
+                    .record_fast_rowid_points(runs_u64, found_u64);
                 Ok(Some(found))
             }
             Ok(BatchPointOutcome::Fallback) => {
@@ -1403,9 +1403,7 @@ impl Statement {
         // An interrupt taken while this statement was the connection's running root ends the
         // run: going idle below would clear it, and a fallback's step would never see it.
         if self.program.connection.is_interrupted() {
-            if opened_txn {
-                let _ = switch.finish(true);
-            }
+            switch.rollback_opened_after_error(opened_txn, "stream_point_fast_interrupt");
             if began_pager_read {
                 self.pager.end_read_tx();
             }
@@ -1525,9 +1523,7 @@ impl Statement {
         // An interrupt taken during the read ends the run, as it ends the VDBE's: answering the
         // row, or going idle on a miss (which clears it), would drop it.
         if self.program.connection.is_interrupted() {
-            if opened_txn {
-                let _ = switch.finish(true);
-            }
+            switch.rollback_opened_after_error(opened_txn, "try_step_rowid_point_fast_interrupt");
             if began_pager_read {
                 self.pager.end_read_tx();
             }
@@ -1550,14 +1546,22 @@ impl Statement {
         match outcome {
             FastRowidOutcome::Found => {
                 if !self.state.set_result_row(start_reg, count) {
-                    if opened_txn {
-                        let _ = switch.finish(true);
-                    }
+                    let rb_res = if opened_txn {
+                        switch.finish(true)
+                    } else {
+                        Ok(())
+                    };
                     if began_pager_read {
                         self.pager.end_read_tx();
                     }
                     self.fast_rowid_state = FastRowidState::Inactive;
                     self.clear_fast_rowid_registers();
+                    if let Err(err) = rb_res {
+                        self.state.execution_state = ProgramExecutionState::Failed;
+                        self.busy = false;
+                        self.release_active_root_if_counted();
+                        return Err(err);
+                    }
                     return Ok(None);
                 }
                 if needs_begin_read {

@@ -2506,6 +2506,44 @@ impl Switch {
             && state.undone.is_empty()
     }
 
+    /// Rolls back a newly opened transaction on a non-error fallback unwind, propagating any
+    /// rollback failure directly to the caller (`CLAUDE.md §3`).
+    #[inline]
+    fn rollback_opened_for_fallback(&self, opened: bool) -> Result<()> {
+        if opened {
+            self.finish(true)?;
+        }
+        Ok(())
+    }
+
+    /// Rolls back a newly opened transaction while unwinding an already-failed operation, logging
+    /// any secondary rollback failure via structured tracing without masking the primary error
+    /// (`CLAUDE.md §3`).
+    #[cold]
+    pub(crate) fn rollback_opened_after_error(&self, opened: bool, context: &'static str) {
+        if opened {
+            if let Err(error) = self.finish(true) {
+                tracing::warn!(
+                    target: "amphora.versioned",
+                    event = "rollback_failed",
+                    context,
+                    %error,
+                    "failed to roll back newly opened fast-read transaction while unwinding error"
+                );
+            }
+        }
+    }
+
+    /// Records snapshot durability dependencies for a batch once any row is about to be emitted
+    /// (or when an all-miss batch completes), enforcing `T-T1.3.1` even on mid-batch errors.
+    #[inline]
+    fn record_batch_durability(&self, mode: SyncMode, ts: Ts) {
+        if mode == SyncMode::Off {
+            self.db.record_unflushed_external(ts);
+        }
+        self.read_at(ts);
+    }
+
     /// Resolves (or lazily opens for statement #1 of an explicit `BEGIN`) the active
     /// [`SharedTxn`] snapshot, settling any unsettled `FULL` snapshot and re-validating
     /// `schema_cookie` after snapshot pinning. Rolls back any newly opened transaction on decline
@@ -2534,21 +2572,16 @@ impl Switch {
                 ActiveTx::ReadOnlySnap { .. } => return Ok(None),
             }
         };
-        let rollback_if_opened = |opened: bool| {
-            if opened {
-                let _ = self.finish(true);
-            }
-        };
         let (txn_id, snap, seen, tracks_reads) = {
             let guard = shared.lock();
             let Some(txn) = guard.as_ref() else {
                 drop(guard);
-                rollback_if_opened(opened_txn);
+                self.rollback_opened_for_fallback(opened_txn)?;
                 return Ok(None);
             };
             if txn.has_buffered_writes() || txn.holds_escrow() || txn.takes_unsealed_renewal() {
                 drop(guard);
-                rollback_if_opened(opened_txn);
+                self.rollback_opened_for_fallback(opened_txn)?;
                 return Ok(None);
             }
             (
@@ -2560,7 +2593,7 @@ impl Switch {
         };
         if self.read_waits(seen) {
             if let Err(e) = self.settle_durable(seen) {
-                rollback_if_opened(opened_txn);
+                self.rollback_opened_after_error(opened_txn, "prepare_txn_fast_read_settle");
                 return Err(e);
             }
             let still_open = {
@@ -2569,14 +2602,14 @@ impl Switch {
                     && shared.lock().as_ref().is_some_and(|txn| txn.id == txn_id)
             };
             if !still_open {
-                rollback_if_opened(opened_txn);
+                self.rollback_opened_after_error(opened_txn, "prepare_txn_fast_read_ended");
                 return Err(LimboError::TxError(
                     "versioned storage: the connection's transaction ended while a read waited for its snapshot to be durable".into(),
                 ));
             }
         }
         if !self.storage.schema_cookie_matches(schema_cookie) {
-            rollback_if_opened(opened_txn);
+            self.rollback_opened_for_fallback(opened_txn)?;
             return Ok(None);
         }
         Ok(Some(PreparedTxnRead {
@@ -2641,16 +2674,12 @@ impl Switch {
         let res = self.read_point_on_route_with_rowid(route, key, &prep.snap, cache, decode);
         let (outcome, found_rowid) = match res {
             Ok((FastRowidOutcome::Fallback, _)) => {
-                if prep.opened_txn {
-                    let _ = self.finish(true);
-                }
+                self.rollback_opened_for_fallback(prep.opened_txn)?;
                 return Ok((FastRowidOutcome::Fallback, false));
             }
             Ok(pair) => pair,
             Err(err) => {
-                if prep.opened_txn {
-                    let _ = self.finish(true);
-                }
+                self.rollback_opened_after_error(prep.opened_txn, "read_rowid_point_in_txn");
                 return Err(err);
             }
         };
@@ -2667,9 +2696,7 @@ impl Switch {
                 }
             };
             if let Err(err) = tracked {
-                if prep.opened_txn {
-                    let _ = self.finish(true);
-                }
+                self.rollback_opened_after_error(prep.opened_txn, "read_rowid_point_in_txn_track");
                 return Err(err);
             }
         }
@@ -2700,20 +2727,20 @@ impl Switch {
             schema_cookie,
             keys,
         } = spec;
+        let mut on_row = on_row;
         if in_txn {
             let Some(prep) = self.prepare_txn_fast_read(schema_cookie)? else {
                 return Ok(BatchPointOutcome::Fallback);
             };
             if !self.ensure_route_trees(route, &prep.snap, cache) {
-                if prep.opened_txn {
-                    let _ = self.finish(true);
-                }
+                self.rollback_opened_for_fallback(prep.opened_txn)?;
                 return Ok(BatchPointOutcome::Fallback);
             }
             if is_interrupted() {
-                if prep.opened_txn {
-                    let _ = self.finish(true);
-                }
+                self.rollback_opened_after_error(
+                    prep.opened_txn,
+                    "read_rowid_point_batch_fast_interrupt",
+                );
                 return Err(LimboError::Interrupt);
             }
             on_txn_ready(prep.opened_txn);
@@ -2722,6 +2749,8 @@ impl Switch {
             } else {
                 None
             };
+            let mode = self.sync_mode();
+            let mut recorded_durability = false;
             let found = self.read_point_batch_on_route(
                 BatchExecCtx {
                     route,
@@ -2733,12 +2762,17 @@ impl Switch {
                 },
                 cache,
                 row_buf,
-                on_row,
+                |key_idx, key, rowid, record_bytes| {
+                    if !recorded_durability {
+                        recorded_durability = true;
+                        self.record_batch_durability(mode, prep.seen);
+                    }
+                    on_row(key_idx, key, rowid, record_bytes)
+                },
             )?;
-            if self.sync_mode() == SyncMode::Off {
-                self.db.record_unflushed_external(prep.seen);
+            if !recorded_durability {
+                self.record_batch_durability(mode, prep.seen);
             }
-            self.read_at(prep.seen);
             return Ok(BatchPointOutcome::Served { found });
         }
 
@@ -2788,6 +2822,7 @@ impl Switch {
             return Ok(BatchPointOutcome::Fallback);
         }
 
+        let mut recorded_durability = false;
         let found = self.read_point_batch_on_route(
             BatchExecCtx {
                 route,
@@ -2799,7 +2834,13 @@ impl Switch {
             },
             cache,
             row_buf,
-            on_row,
+            |key_idx, key, rowid, record_bytes| {
+                if !recorded_durability {
+                    recorded_durability = true;
+                    self.record_batch_durability(mode, snap.start);
+                }
+                on_row(key_idx, key, rowid, record_bytes)
+            },
         )?;
         drop(guard);
         if let Some(before) = seq_before {
@@ -2808,10 +2849,9 @@ impl Switch {
                 return Err(LimboError::SerializationFailure);
             }
         }
-        if mode == SyncMode::Off {
-            self.db.record_unflushed_external(snap.start);
+        if !recorded_durability {
+            self.record_batch_durability(mode, snap.start);
         }
-        self.read_at(snap.start);
         Ok(BatchPointOutcome::Served { found })
     }
 
@@ -2960,7 +3000,6 @@ impl Switch {
                         "versioned storage: batch table tree missing after check".into(),
                     ));
                 };
-                let needs_gy = tbl_vt.needs_graveyard(snap.start);
                 let mut keys_be = [0u64; MAX_BATCH_WAVE];
                 let mut routes = [WaveRoute::default(); MAX_BATCH_WAVE];
                 let mut refreshed = [None; MAX_BATCH_WAVE];
@@ -2977,9 +3016,11 @@ impl Switch {
                         }
                     }
                     let end = base.saturating_add(wave_width).min(keys.len());
-                    let Some(wave_keys) = keys.get(base..end) else {
-                        break;
-                    };
+                    let wave_keys = keys.get(base..end).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "versioned storage: batch wave slice out of bounds".into(),
+                        )
+                    })?;
                     let w = wave_keys.len();
                     for (slot, &k) in keys_be.iter_mut().take(w).zip(wave_keys.iter()) {
                         *slot = u64::from_be_bytes(rowid_key(k));
@@ -2996,12 +3037,16 @@ impl Switch {
                             self.db.v.keep_point(txn, table_tree, &key8)?;
                         }
                     }
-                    let Some(keys_be_slice) = keys_be.get(..w) else {
-                        break;
-                    };
-                    let Some(routes_slice) = routes.get_mut(..w) else {
-                        break;
-                    };
+                    let keys_be_slice = keys_be.get(..w).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "versioned storage: batch key buffer shorter than wave".into(),
+                        )
+                    })?;
+                    let routes_slice = routes.get_mut(..w).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "versioned storage: batch route buffer shorter than wave".into(),
+                        )
+                    })?;
                     tbl_vt.tree().route_batch_u64(
                         &self.db.v.pool,
                         &mut cache.descender,
@@ -3011,12 +3056,16 @@ impl Switch {
                     let mut prev_leaf: u64 = 0;
                     let mut prev_fid: Option<super::seqlock_pool::FrameId> = None;
                     for i in 0..w {
-                        let Some(&key) = wave_keys.get(i) else {
-                            break;
-                        };
-                        let Some(mut route_i) = routes.get(i).copied() else {
-                            break;
-                        };
+                        let &key = wave_keys.get(i).ok_or_else(|| {
+                            LimboError::InternalError(
+                                "versioned storage: batch wave key index out of bounds".into(),
+                            )
+                        })?;
+                        let mut route_i = routes.get(i).copied().ok_or_else(|| {
+                            LimboError::InternalError(
+                                "versioned storage: batch wave route index out of bounds".into(),
+                            )
+                        })?;
                         if route_i.leaf_hint.is_none()
                             && route_i.leaf_page != 0
                             && route_i.leaf_page == prev_leaf
@@ -3042,9 +3091,12 @@ impl Switch {
                                 }
                             },
                         )?;
-                        if let Some(ref_slot) = refreshed.get_mut(i) {
-                            *ref_slot = fid;
-                        }
+                        let ref_slot = refreshed.get_mut(i).ok_or_else(|| {
+                            LimboError::InternalError(
+                                "versioned storage: batch hint buffer index out of bounds".into(),
+                            )
+                        })?;
+                        *ref_slot = fid;
                         if route_i.leaf_page != 0 {
                             prev_leaf = route_i.leaf_page;
                             prev_fid = fid.or(route_i.leaf_hint);
@@ -3068,7 +3120,7 @@ impl Switch {
                                 }
                                 found_total = found_total.saturating_add(1);
                             }
-                            RoutedProbeOutcome::Absent if !needs_gy => {}
+                            RoutedProbeOutcome::Absent if !tbl_vt.needs_graveyard(snap.start) => {}
                             RoutedProbeOutcome::NeedsMvcc | RoutedProbeOutcome::Absent => {
                                 let mut got_mvcc = false;
                                 let mut mvcc_overflow = false;
@@ -3112,10 +3164,8 @@ impl Switch {
                             }
                         }
                     }
-                    for i in 0..w {
-                        if let (Some(Some(fid)), Some(route_i)) =
-                            (refreshed.get(i).copied(), routes.get(i))
-                        {
+                    for (fid, route_i) in refreshed.iter().take(w).zip(routes.iter().take(w)) {
+                        if let Some(fid) = *fid {
                             cache.descender.apply_wave_hint(route_i, fid);
                         }
                     }
@@ -3152,8 +3202,6 @@ impl Switch {
                         "versioned storage: batch index tree missing after check".into(),
                     ));
                 };
-                let idx_needs_gy = idx_vt.needs_graveyard(snap.start);
-                let tbl_needs_gy = tbl_vt.needs_graveyard(snap.start);
                 let mut idx_keys_be = [0u64; MAX_BATCH_WAVE];
                 let mut idx_routes = [WaveRoute::default(); MAX_BATCH_WAVE];
                 let mut idx_refreshed = [None; MAX_BATCH_WAVE];
@@ -3175,9 +3223,11 @@ impl Switch {
                         }
                     }
                     let end = base.saturating_add(wave_width).min(keys.len());
-                    let Some(wave_keys) = keys.get(base..end) else {
-                        break;
-                    };
+                    let wave_keys = keys.get(base..end).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "versioned storage: batch wave slice out of bounds".into(),
+                        )
+                    })?;
                     let w = wave_keys.len();
 
                     // Wave Hop 1: sweep `index_tree` for all `w` keys together (keeps
@@ -3185,12 +3235,16 @@ impl Switch {
                     for (slot, &k) in idx_keys_be.iter_mut().take(w).zip(wave_keys.iter()) {
                         *slot = u64::from_be_bytes(rowid_key(k));
                     }
-                    let Some(idx_keys_slice) = idx_keys_be.get(..w) else {
-                        break;
-                    };
-                    let Some(idx_routes_slice) = idx_routes.get_mut(..w) else {
-                        break;
-                    };
+                    let idx_keys_slice = idx_keys_be.get(..w).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "versioned storage: batch index key buffer shorter than wave".into(),
+                        )
+                    })?;
+                    let idx_routes_slice = idx_routes.get_mut(..w).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "versioned storage: batch index route buffer shorter than wave".into(),
+                        )
+                    })?;
                     idx_vt.tree().route_batch_u64(
                         &self.db.v.pool,
                         &mut idx_cache.descender,
@@ -3201,12 +3255,16 @@ impl Switch {
                     let mut prev_fid: Option<super::seqlock_pool::FrameId> = None;
                     let mut tbl_n = 0usize;
                     for i in 0..w {
-                        let Some(&key) = wave_keys.get(i) else {
-                            break;
-                        };
-                        let Some(mut route_i) = idx_routes.get(i).copied() else {
-                            break;
-                        };
+                        let &key = wave_keys.get(i).ok_or_else(|| {
+                            LimboError::InternalError(
+                                "versioned storage: batch hop-1 key index out of bounds".into(),
+                            )
+                        })?;
+                        let mut route_i = idx_routes.get(i).copied().ok_or_else(|| {
+                            LimboError::InternalError(
+                                "versioned storage: batch hop-1 route index out of bounds".into(),
+                            )
+                        })?;
                         if route_i.leaf_hint.is_none()
                             && route_i.leaf_page != 0
                             && route_i.leaf_page == prev_leaf
@@ -3230,16 +3288,22 @@ impl Switch {
                                 Ok(())
                             },
                         )?;
-                        if let Some(ref_slot) = idx_refreshed.get_mut(i) {
-                            *ref_slot = fid;
-                        }
+                        let ref_slot = idx_refreshed.get_mut(i).ok_or_else(|| {
+                            LimboError::InternalError(
+                                "versioned storage: batch hop-1 hint buffer index out of bounds"
+                                    .into(),
+                            )
+                        })?;
+                        *ref_slot = fid;
                         if route_i.leaf_page != 0 {
                             prev_leaf = route_i.leaf_page;
                             prev_fid = fid.or(route_i.leaf_hint);
                         }
                         let resolved = match probe {
                             RoutedProbeOutcome::FoundInline => parsed_rowid,
-                            RoutedProbeOutcome::Absent if !idx_needs_gy => None,
+                            RoutedProbeOutcome::Absent if !idx_vt.needs_graveyard(snap.start) => {
+                                None
+                            }
                             RoutedProbeOutcome::NeedsMvcc | RoutedProbeOutcome::Absent => {
                                 let key8 = rowid_key(key);
                                 let mut mvcc_rowid: Option<i64> = None;
@@ -3266,23 +3330,31 @@ impl Switch {
                                 hit.and(mvcc_rowid)
                             }
                         };
-                        if let Some(slot) = hop1_rowids.get_mut(i) {
-                            *slot = resolved;
-                        }
+                        let slot = hop1_rowids.get_mut(i).ok_or_else(|| {
+                            LimboError::InternalError(
+                                "versioned storage: batch hop-1 rowid buffer index out of bounds"
+                                    .into(),
+                            )
+                        })?;
+                        *slot = resolved;
                         if let Some(rowid) = resolved {
-                            if let (Some(tk), Some(tm)) =
-                                (tbl_keys_be.get_mut(tbl_n), tbl_map.get_mut(tbl_n))
-                            {
-                                *tk = u64::from_be_bytes(rowid_key(rowid));
-                                *tm = i;
-                                tbl_n = tbl_n.saturating_add(1);
-                            }
+                            let (tk, tm) = tbl_keys_be
+                                .get_mut(tbl_n)
+                                .zip(tbl_map.get_mut(tbl_n))
+                                .ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "versioned storage: batch hop-2 table buffer overflow".into(),
+                                )
+                            })?;
+                            *tk = u64::from_be_bytes(rowid_key(rowid));
+                            *tm = i;
+                            tbl_n = tbl_n.saturating_add(1);
                         }
                     }
-                    for i in 0..w {
-                        if let (Some(Some(fid)), Some(route_i)) =
-                            (idx_refreshed.get(i).copied(), idx_routes.get(i))
-                        {
+                    for (fid, route_i) in
+                        idx_refreshed.iter().take(w).zip(idx_routes.iter().take(w))
+                    {
+                        if let Some(fid) = *fid {
                             idx_cache.descender.apply_wave_hint(route_i, fid);
                         }
                     }
@@ -3295,12 +3367,10 @@ impl Switch {
                                 "versioned storage: transaction ended during batch read".into(),
                             )
                         })?;
-                        for i in 0..w {
-                            if let Some(&k) = wave_keys.get(i) {
-                                let key8 = rowid_key(k);
-                                self.db.v.keep_point(txn, index_tree, &key8)?;
-                            }
-                            if let Some(Some(rowid)) = hop1_rowids.get(i).copied() {
+                        for (&k, &resolved) in wave_keys.iter().zip(hop1_rowids.iter().take(w)) {
+                            let key8 = rowid_key(k);
+                            self.db.v.keep_point(txn, index_tree, &key8)?;
+                            if let Some(rowid) = resolved {
                                 let rowid8 = rowid_key(rowid);
                                 self.db.v.keep_point(txn, table_tree, &rowid8)?;
                             }
@@ -3309,12 +3379,18 @@ impl Switch {
 
                     // Wave Hop 2: sweep `table_tree` for all `tbl_n` resolved rowids together.
                     if tbl_n > 0 {
-                        let Some(tbl_keys_slice) = tbl_keys_be.get(..tbl_n) else {
-                            break;
-                        };
-                        let Some(tbl_routes_slice) = tbl_routes.get_mut(..tbl_n) else {
-                            break;
-                        };
+                        let tbl_keys_slice = tbl_keys_be.get(..tbl_n).ok_or_else(|| {
+                            LimboError::InternalError(
+                                "versioned storage: batch hop-2 key buffer shorter than hits"
+                                    .into(),
+                            )
+                        })?;
+                        let tbl_routes_slice = tbl_routes.get_mut(..tbl_n).ok_or_else(|| {
+                            LimboError::InternalError(
+                                "versioned storage: batch hop-2 route buffer shorter than hits"
+                                    .into(),
+                            )
+                        })?;
                         tbl_vt.tree().route_batch_u64(
                             &self.db.v.pool,
                             &mut cache.descender,
@@ -3324,18 +3400,27 @@ impl Switch {
                         let mut prev_tbl_leaf: u64 = 0;
                         let mut prev_tbl_fid: Option<super::seqlock_pool::FrameId> = None;
                         for j in 0..tbl_n {
-                            let Some(&i) = tbl_map.get(j) else {
-                                break;
-                            };
-                            let Some(&key) = wave_keys.get(i) else {
-                                break;
-                            };
-                            let Some(Some(rowid)) = hop1_rowids.get(i).copied() else {
-                                continue;
-                            };
-                            let Some(mut route_j) = tbl_routes.get(j).copied() else {
-                                break;
-                            };
+                            let &i = tbl_map.get(j).ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "versioned storage: batch hop-2 map index out of bounds".into(),
+                                )
+                            })?;
+                            let &key = wave_keys.get(i).ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "versioned storage: batch hop-2 key index out of bounds".into(),
+                                )
+                            })?;
+                            let rowid = hop1_rowids.get(i).copied().flatten().ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "versioned storage: batch hop-2 missing resolved rowid".into(),
+                                )
+                            })?;
+                            let mut route_j = tbl_routes.get(j).copied().ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "versioned storage: batch hop-2 route index out of bounds"
+                                        .into(),
+                                )
+                            })?;
                             if route_j.leaf_hint.is_none()
                                 && route_j.leaf_page != 0
                                 && route_j.leaf_page == prev_tbl_leaf
@@ -3361,9 +3446,13 @@ impl Switch {
                                     }
                                 },
                             )?;
-                            if let Some(ref_slot) = tbl_refreshed.get_mut(j) {
-                                *ref_slot = fid;
-                            }
+                            let ref_slot = tbl_refreshed.get_mut(j).ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "versioned storage: batch hop-2 hint buffer index out of bounds"
+                                        .into(),
+                                )
+                            })?;
+                            *ref_slot = fid;
                             if route_j.leaf_page != 0 {
                                 prev_tbl_leaf = route_j.leaf_page;
                                 prev_tbl_fid = fid.or(route_j.leaf_hint);
@@ -3387,7 +3476,8 @@ impl Switch {
                                     }
                                     found_total = found_total.saturating_add(1);
                                 }
-                                RoutedProbeOutcome::Absent if !tbl_needs_gy => {}
+                                RoutedProbeOutcome::Absent
+                                    if !tbl_vt.needs_graveyard(snap.start) => {}
                                 RoutedProbeOutcome::NeedsMvcc | RoutedProbeOutcome::Absent => {
                                     let mut got_mvcc = false;
                                     let mut mvcc_overflow = false;
@@ -3431,10 +3521,12 @@ impl Switch {
                                 }
                             }
                         }
-                        for j in 0..tbl_n {
-                            if let (Some(Some(fid)), Some(route_j)) =
-                                (tbl_refreshed.get(j).copied(), tbl_routes.get(j))
-                            {
+                        for (fid, route_j) in tbl_refreshed
+                            .iter()
+                            .take(tbl_n)
+                            .zip(tbl_routes.iter().take(tbl_n))
+                        {
+                            if let Some(fid) = *fid {
                                 cache.descender.apply_wave_hint(route_j, fid);
                             }
                         }
@@ -7391,6 +7483,212 @@ mod tests {
             switch.last_dependency_ts(),
             published,
             "refused must record the published watermark {published}, never phantom {phantom2}"
+        );
+    }
+
+    /// W3-1 (`REV-W3-1-CLAUDE` P1, `AC-NS.2.1`, `T-NS.2.6`): a concurrent `DELETE` + GC tombstone
+    /// evacuation into the graveyard landing mid-batch must never cause
+    /// `Statement::try_stream_point_batch_fast` (rowid route) to drop a row visible to its pinned
+    /// snapshot; batch output matches the VDBE oracle in an explicit snapshot transaction.
+    #[test]
+    fn w3_1_batch_rowid_mid_batch_delete_gc_evacuation_matches_vdbe_oracle() {
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
+        let db =
+            crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+        let w = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let oracle_conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        for i in 1..=200 {
+            w.execute(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+                .unwrap();
+        }
+
+        // Pin VDBE oracle snapshot BEFORE the delete+GC.
+        oracle_conn.execute("BEGIN").unwrap();
+        let mut oracle_stmt = oracle_conn
+            .prepare("SELECT id, v FROM t WHERE id = ?")
+            .unwrap();
+        oracle_stmt
+            .bind_at(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                crate::Value::from_i64(1),
+            )
+            .unwrap();
+        let _ = oracle_stmt.run_collect_rows().unwrap();
+
+        let mut stmt = r.prepare("SELECT id, v FROM t WHERE id = ?").unwrap();
+        stmt.bind_at(
+            std::num::NonZeroUsize::new(1).unwrap(),
+            crate::Value::from_i64(1),
+        )
+        .unwrap();
+        let _ = stmt.run_collect_rows().unwrap();
+        stmt.reset().unwrap();
+
+        let keys: Vec<i64> = (1..=200).collect();
+        let mut seen = vec![None::<String>; 200];
+        let mut fired = false;
+        let mut collected = 0usize;
+        let res = stmt
+            .try_stream_point_batch_fast(&keys, |key_idx, col_idx, v| {
+                if key_idx == 0 && col_idx == 0 && !fired {
+                    fired = true;
+                    w.execute("DELETE FROM t WHERE id = 150").unwrap();
+                    let sw = w.main_versioned().unwrap();
+                    let mut d = super::Descender::new();
+                    collected = sw.db.collect(&mut d).unwrap();
+                }
+                if col_idx == 1 {
+                    if let crate::ValueRef::Text(t) = v {
+                        seen[key_idx] = Some(t.as_str().to_owned());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            res,
+            Some(200),
+            "batch must see all 200 rows from its pinned snapshot (collected {collected})"
+        );
+        assert!(
+            collected >= 1,
+            "non-vacuity: GC must have evacuated the deleted tombstone"
+        );
+
+        // Compare key 150 against VDBE oracle under its pre-delete snapshot.
+        oracle_conn.set_progress_handler(100_000, Some(Box::new(|| false)));
+        oracle_stmt.reset().unwrap();
+        oracle_stmt
+            .bind_at(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                crate::Value::from_i64(150),
+            )
+            .unwrap();
+        let oracle_rows = oracle_stmt.run_collect_rows().unwrap();
+        oracle_conn.set_progress_handler(0, None);
+        oracle_conn.execute("COMMIT").unwrap();
+        assert_eq!(oracle_rows.len(), 1, "VDBE oracle sees evacuated row 150");
+        assert_eq!(
+            seen[149].as_deref(),
+            Some("v150"),
+            "batch rowid lookup must see evacuated row 150 identically to VDBE oracle"
+        );
+    }
+
+    /// W3-1 (`REV-W3-1-CLAUDE` P1, `AC-NS.2.1`, `T-NS.2.6`): a concurrent `DELETE` + GC tombstone
+    /// evacuation into both index and table graveyards landing mid-batch must never cause
+    /// `Statement::try_stream_point_batch_fast` (`UniqueIntBe8` 2-hop route) to drop a row visible
+    /// to its pinned snapshot; batch output matches the VDBE oracle.
+    #[test]
+    fn w3_1_batch_unique_int_be8_mid_batch_delete_gc_evacuation_matches_vdbe_oracle() {
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
+        let db =
+            crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+        let w = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let oracle_conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute(
+            "CREATE TABLE a(id INTEGER PRIMARY KEY, aid INTEGER NOT NULL, abalance INTEGER) STRICT",
+        )
+        .unwrap();
+        w.execute("CREATE UNIQUE INDEX a_aid ON a(aid)").unwrap();
+        for i in 1..=200 {
+            w.execute(format!(
+                "INSERT INTO a VALUES ({}, {i}, {})",
+                i + 1000,
+                i * 10
+            ))
+            .unwrap();
+        }
+
+        // Pin VDBE oracle snapshot BEFORE the delete+GC.
+        oracle_conn.execute("BEGIN").unwrap();
+        let mut oracle_stmt = oracle_conn
+            .prepare("SELECT abalance FROM a WHERE aid = ?")
+            .unwrap();
+        oracle_stmt
+            .bind_at(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                crate::Value::from_i64(1),
+            )
+            .unwrap();
+        let _ = oracle_stmt.run_collect_rows().unwrap();
+
+        let mut stmt = r.prepare("SELECT abalance FROM a WHERE aid = ?").unwrap();
+        stmt.bind_at(
+            std::num::NonZeroUsize::new(1).unwrap(),
+            crate::Value::from_i64(1),
+        )
+        .unwrap();
+        let _ = stmt.run_collect_rows().unwrap();
+        stmt.reset().unwrap();
+
+        let keys: Vec<i64> = (1..=200).collect();
+        let mut balances = vec![None::<i64>; 200];
+        let mut fired = false;
+        let mut collected = 0usize;
+        let res = stmt
+            .try_stream_point_batch_fast(&keys, |key_idx, col_idx, v| {
+                if key_idx == 0 && col_idx == 0 && !fired {
+                    fired = true;
+                    w.execute("DELETE FROM a WHERE aid = 150").unwrap();
+                    let sw = w.main_versioned().unwrap();
+                    let mut d = super::Descender::new();
+                    collected = sw.db.collect(&mut d).unwrap();
+                }
+                if col_idx == 0 {
+                    if let crate::ValueRef::Numeric(crate::Numeric::Integer(n)) = v {
+                        balances[key_idx] = Some(n);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            res,
+            Some(200),
+            "2-hop batch must see all 200 rows from its pinned snapshot (collected {collected})"
+        );
+        assert!(
+            collected >= 1,
+            "non-vacuity: GC must have evacuated the deleted index+table tombstones"
+        );
+
+        oracle_conn.set_progress_handler(100_000, Some(Box::new(|| false)));
+        oracle_stmt.reset().unwrap();
+        oracle_stmt
+            .bind_at(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                crate::Value::from_i64(150),
+            )
+            .unwrap();
+        let oracle_rows = oracle_stmt.run_collect_rows().unwrap();
+        oracle_conn.set_progress_handler(0, None);
+        oracle_conn.execute("COMMIT").unwrap();
+        assert_eq!(
+            oracle_rows,
+            vec![vec![crate::Value::from_i64(1500)]],
+            "VDBE oracle sees evacuated aid 150"
+        );
+        assert_eq!(
+            balances[149],
+            Some(1500),
+            "2-hop batch lookup must see evacuated aid 150 identically to VDBE oracle"
         );
     }
 }
