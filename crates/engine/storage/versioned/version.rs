@@ -3715,6 +3715,16 @@ impl Txn {
         self.schema_seen = self.schema_seen.min(ts);
     }
 
+    /// A READ COMMITTED statement took the schema again in a pager read begun when `ts` was the
+    /// newest commit published: if it has written nothing, every write it makes is checked against
+    /// that schema, so its limit is `ts` (or its snapshot, if older). One that wrote keeps its
+    /// older limit: what it wrote was checked against the older schema (lane g7s2-17).
+    pub fn schema_renewed(&mut self, ts: Ts) {
+        if !self.wrote() {
+            self.schema_seen = ts.min(self.start);
+        }
+    }
+
     /// Highest snapshot timestamp observed by this transaction across `begin`, `renew`, and
     /// `follow`.
     #[inline]

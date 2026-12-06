@@ -77,6 +77,11 @@ pub struct Storage {
     schema_cookie_gen: AtomicU64,
     /// Packed `((gen >> 1) + 1) << 32 | schema_cookie` validated against `schema_cookie_gen`.
     schema_cookie_cached: AtomicU64,
+    /// Held written across a pager header commit and the shared schema it publishes after
+    /// (`SchemaHeaderWriteGuard`), and read by a READ COMMITTED statement taking the schema
+    /// again ([`Storage::hold_schema`]): the header it reads then never holds a cookie whose
+    /// schema is not yet the database's.
+    header_writes: RwLock<()>,
     /// A test's pause of a skipping build ([`Switch::pause_next_build`]): the table's root page,
     /// told when the build paused, and what lets it go on.
     #[cfg(test)]
@@ -99,6 +104,7 @@ pub struct Storage {
 /// pager header check during DDL and never cache a stale cookie across a DDL commit.
 pub(crate) struct SchemaHeaderWriteGuard<'a> {
     storage: &'a Storage,
+    _writing: crate::sync::RwLockWriteGuard<'a, ()>,
 }
 
 impl Drop for SchemaHeaderWriteGuard<'_> {
@@ -184,6 +190,7 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         copies: super::columns_sql::Copies::new(source),
         schema_cookie_gen: AtomicU64::new(0),
         schema_cookie_cached: AtomicU64::new(0),
+        header_writes: RwLock::new(()),
         #[cfg(test)]
         build_pause: Mutex::new(None),
         #[cfg(test)]
@@ -199,8 +206,19 @@ impl Storage {
     /// Marks a pager header write in progress until the returned guard drops, invalidating any
     /// cached schema cookie for the lock-free read-only autocommit path.
     pub(crate) fn begin_schema_header_write(&self) -> SchemaHeaderWriteGuard<'_> {
+        let writing = self.header_writes.write();
         self.schema_cookie_gen.fetch_add(1, Ordering::SeqCst);
-        SchemaHeaderWriteGuard { storage: self }
+        SchemaHeaderWriteGuard {
+            storage: self,
+            _writing: writing,
+        }
+    }
+
+    /// Waits out a pager header commit under way and keeps the next from starting until the
+    /// guard drops: a pager read begun under it sees only headers whose schema the database
+    /// has published (`Program::commit_versioned_with_header`, lane g7s2-18).
+    pub(crate) fn hold_schema(&self) -> crate::sync::RwLockReadGuard<'_, ()> {
+        self.header_writes.read()
     }
 
     /// Invalidates any cached schema cookie without leaving an odd in-flight mark.
@@ -591,6 +609,15 @@ impl Level {
     pub fn statement_snapshots(self) -> bool {
         matches!(self, Self::ReadUncommitted | Self::ReadCommitted)
     }
+}
+
+/// What a READ COMMITTED statement took again before its snapshot ([`Switch::renew`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Renewal {
+    /// The snapshot alone: the schema and the pager read it is checked in are kept.
+    Snapshot,
+    /// The pager read and the schema, after a catalog change ([`Switch::catalog_moved`]).
+    Schema,
 }
 
 /// Per-statement cached tree handle, [`Descender`], leased read snapshot slot, and scratch buffer
@@ -1123,31 +1150,48 @@ impl Switch {
         self.state.lock().level = Some(level);
     }
 
+    /// Whether the connection's open transaction takes a snapshot per statement: a READ
+    /// COMMITTED one's ([`Switch::renew`]).
+    pub(crate) fn renews(&self) -> bool {
+        let state = self.state.lock();
+        state.level.is_some_and(Level::statement_snapshots) && state.shared_txn().is_some()
+    }
+
+    /// Whether a commit changed the catalog after the connection's pager read began
+    /// ([`Switch::pager_read_begins`]): the header that read sees, and the schema checked
+    /// against it, may lack it. Lock-free, so a statement with no schema change beside it
+    /// keeps its pager read and schema (lane g7s2-19, `AC-NS.2.1`).
+    pub(crate) fn catalog_moved(&self) -> bool {
+        self.db.v.catalog_changed_at() > self.header_at.load(Ordering::Acquire)
+    }
+
     /// A READ COMMITTED transaction's next statement's snapshot: every durable commit published
     /// now (or latest `visible` when `synchronous = OFF` or this connection must read past
     /// `durable_published`, settled durable first at `FULL` via [`Switch::settle_read_ts`]);
-    /// any other level keeps its own (docs/design/postgres.md section 8). `true` when it took a new
-    /// snapshot.
-    pub(crate) fn renew(&self) -> Result<bool> {
-        let shared = {
+    /// any other level keeps its own (docs/design/postgres.md section 8). Taken after the
+    /// statement's schema, so the snapshot holds every catalog change that schema has. With
+    /// [`Renewal::Schema`], a transaction that has written nothing has its schema checks from
+    /// the pager read begun last ([`super::version::Txn::schema_renewed`]).
+    pub(crate) fn renew(&self, renewal: Renewal) -> Result<()> {
+        let Some(shared) = ({
             let state = self.state.lock();
             if !state.level.is_some_and(Level::statement_snapshots) {
-                return Ok(false);
+                return Ok(());
             }
-            match state.shared_txn() {
-                Some(t) => t.clone(),
-                None => return Ok(false),
-            }
+            state.shared_txn().cloned()
+        }) else {
+            return Ok(());
         };
         let mode = self.sync_mode();
         let durable_ts = self.db.durable_published();
         let start = {
             let mut guard = shared.lock();
             let Some(txn) = guard.as_mut() else {
-                return Ok(false);
+                return Ok(());
             };
-            let needs_latest =
-                self.needs_latest_snapshot(durable_ts, false) || txn.max_seen_ts() > durable_ts;
+            let needs_latest = renewal == Renewal::Schema
+                || self.needs_latest_snapshot(durable_ts, false)
+                || txn.max_seen_ts() > durable_ts;
             if needs_latest {
                 self.db.v.clock.renew(txn)?;
             } else {
@@ -1156,10 +1200,12 @@ impl Switch {
             if mode == SyncMode::Off {
                 self.db.record_unflushed_external(txn.start);
             }
+            if renewal == Renewal::Schema {
+                txn.schema_renewed(self.header_at.load(Ordering::Acquire));
+            }
             txn.start
         };
-        self.settle_read_ts(start)?;
-        Ok(true)
+        self.settle_read_ts(start)
     }
 
     /// The connection's open transaction is validated by the database's validation from here on
@@ -3603,6 +3649,57 @@ mod tests {
             second, first,
             "READ COMMITTED renew_snapshot moved backwards from {first:?} to {second:?}"
         );
+    }
+
+    /// AC-NS.2.1 (lane g7s2-19; REV-PG-W1B-R2 #2, #3, #4): a READ COMMITTED statement begins its
+    /// pager read and takes its schema again only once a commit changed the catalog. Do: r, READ
+    /// COMMITTED, counts t in one transaction while w commits a row before each statement. Expect:
+    /// each count sees the new row, and r's pager read is the one it began with (the limit read
+    /// before it began is unmoved). Do: w makes u with a row. Expect: r's next statement begins its
+    /// pager read again and reads u; r adds a row to u and commits, kept.
+    #[test]
+    fn a_read_committed_statement_keeps_its_pager_read_until_the_catalog_moves() {
+        use crate::sync::atomic::Ordering;
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)").unwrap();
+        w.execute("INSERT INTO t VALUES (1)").unwrap();
+        let rows = |conn: &Arc<crate::Connection>, sql: &str| {
+            conn.prepare(sql).unwrap().run_collect_rows().unwrap()
+        };
+        let one = |n: i64| vec![vec![crate::Value::from_i64(n)]];
+        r.set_isolation(super::Level::ReadCommitted);
+        r.execute("BEGIN").unwrap();
+        assert_eq!(rows(&r, "SELECT count(*) FROM t"), one(1));
+        let switch = r.versioned.as_ref().unwrap();
+        let began = switch.header_at.load(Ordering::Acquire);
+        for n in 2..=4 {
+            w.execute(format!("INSERT INTO t VALUES ({n})")).unwrap();
+            r.renew_snapshot().unwrap();
+            assert_eq!(rows(&r, "SELECT count(*) FROM t"), one(n));
+            assert_eq!(
+                switch.header_at.load(Ordering::Acquire),
+                began,
+                "no catalog change, so the statement keeps the pager read"
+            );
+        }
+        w.execute("CREATE TABLE u (y INTEGER PRIMARY KEY)").unwrap();
+        w.execute("INSERT INTO u VALUES (7)").unwrap();
+        r.renew_snapshot().unwrap();
+        assert!(
+            switch.header_at.load(Ordering::Acquire) > began,
+            "a catalog change begins the pager read again"
+        );
+        assert_eq!(rows(&r, "SELECT y FROM u"), one(7));
+        r.execute("INSERT INTO u VALUES (8)").unwrap();
+        r.execute("COMMIT").unwrap();
+        assert_eq!(rows(&w, "SELECT count(*) FROM u"), one(2));
     }
 
     /// AC-NS.2.1 (`p0-fast-rw-rev` S5): a `FULL` writer must cleanly update a row last modified by

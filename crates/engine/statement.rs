@@ -1798,6 +1798,12 @@ impl Statement {
         if conn.get_auto_commit() && !conn.schema_reparse_in_progress() {
             conn.maybe_reparse_schema()?;
         }
+        // Amphora (lane g7s2-18, `AC-NS.2.1`): a header the statement's read saw may be a schema
+        // change's whose commit has yet to publish its schema to the database's; it does before
+        // it lets go of the header, so the shared schema is the header's once that is waited out.
+        if let Some(switch) = conn.main_versioned() {
+            drop(switch.storage().hold_schema());
+        }
 
         // Refresh from shared schema only when shared is newer; this preserves a
         // connection-local schema that is ahead of shared. An MVCC checkpoint can

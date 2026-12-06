@@ -8212,35 +8212,46 @@ impl Connection {
     /// Amphora (docs/design/postgres.md section 8): the snapshot of a READ COMMITTED transaction's
     /// next statement, every commit published now, and the schema those commits made, as 19 takes
     /// its catalog snapshot again for each statement (`GetCatalogSnapshot`,
-    /// src/backend/utils/time/snapmgr.c). The header the statement's schema is checked against is
-    /// the pager's read, so that read begins again too (`Switch::pager_read_begins`). A transaction
-    /// that changed the schema, or writes the header, keeps its own.
+    /// src/backend/utils/time/snapmgr.c). Only when a commit changed the catalog since the
+    /// pager's read began (`Switch::catalog_moved`, one atomic load) is the schema taken again, in
+    /// lane g7s2-19's order: the pager's read begins again (`Switch::pager_read_begins` first), the
+    /// commits its header may have seen are awaited, the schema is adopted, and the snapshot is
+    /// taken last, so it holds every catalog change the schema has. A transaction that changed the
+    /// schema, or writes the header, keeps its own. If the pager's read cannot begin again, the
+    /// transaction is rolled back: none is left open without the read its statements run in.
     pub fn renew_snapshot(&self) -> Result<()> {
         let Some(switch) = &self.versioned else {
             return Ok(());
         };
-        if !switch.renew()?
-            || self.schema_reparse_in_progress()
-            || matches!(
+        use crate::storage::versioned::switch::Renewal;
+        let mut renewal = Renewal::Snapshot;
+        if switch.catalog_moved()
+            && switch.renews()
+            && !self.schema_reparse_in_progress()
+            && !matches!(
                 self.get_tx_state(),
                 TransactionState::Write {
                     schema_did_change: true
                 }
             )
         {
-            return Ok(());
+            let pager = self.pager.load();
+            if !pager.holds_write_lock() {
+                let _schema = switch.storage().hold_schema();
+                if pager.holds_read_lock() {
+                    pager.end_read_tx();
+                    switch.pager_read_begins();
+                    if let Err(e) = pager.begin_read_tx() {
+                        self.rollback_current_txn_state(&pager, true);
+                        return Err(e);
+                    }
+                    renewal = Renewal::Schema;
+                }
+                switch.await_published();
+                self.adopt_database_schema();
+            }
         }
-        let pager = self.pager.load();
-        if pager.holds_write_lock() {
-            return Ok(());
-        }
-        if pager.holds_read_lock() {
-            pager.end_read_tx();
-            switch.pager_read_begins();
-            pager.begin_read_tx()?;
-        }
-        self.adopt_database_schema();
-        Ok(())
+        switch.renew(renewal)
     }
 
     /// Amphora (docs/design/postgres.md section 8): the connection's open transaction is validated by

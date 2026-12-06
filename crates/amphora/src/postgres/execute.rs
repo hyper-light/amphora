@@ -5156,8 +5156,11 @@ mod tests {
     /// yet (`42P01`), reads `v` and `w`, then BEGINs and reads `t`; B makes `u`, replaces `w` with a
     /// table of two columns and drops `v` (none of them locked by A's transaction, so none waits in
     /// 19). Expect: A's next statements see `u`, `w`'s second column, `t` still, and `v` gone
-    /// (`42P01`). Do: A BEGINs, makes `x` and fills it while B commits a row. Expect: A reads its
-    /// own `x`, then, rolled back, `x` is gone (`42P01`).
+    /// (`42P01`). Do: A BEGINs and reads `t`; B makes `y`; A adds a row to `u` and commits
+    /// (REV-PG-W1B-R2 #2: a transaction that had written nothing writes against the schema it
+    /// took again). Expect: both succeed and B reads A's row. Do: A BEGINs, makes `x` and fills it
+    /// while B commits a row. Expect: A reads its own `x`, then, rolled back, `x` is gone
+    /// (`42P01`).
     #[test]
     fn a_read_committed_transaction_sees_ddl_committed_beside_it() {
         use super::super::session::Statements;
@@ -5226,6 +5229,21 @@ mod tests {
         ok("ROLLBACK", run(&mut a, "ROLLBACK"));
 
         ok("BEGIN", run(&mut a, "BEGIN"));
+        assert_eq!(run(&mut a, "SELECT a FROM t"), one);
+        ok(
+            "CREATE TABLE y (a int4)",
+            run(&mut b, "CREATE TABLE y (a int4)"),
+        );
+        for sql in ["INSERT INTO u (a) VALUES (4)", "COMMIT"] {
+            ok(sql, run(&mut a, sql));
+        }
+        assert_eq!(
+            run(&mut b, "SELECT a FROM u ORDER BY a"),
+            (vec![Some("2".to_owned()), Some("4".to_owned())], Vec::new()),
+            "a row written after DDL beside its transaction, committed"
+        );
+
+        ok("BEGIN", run(&mut a, "BEGIN"));
         for sql in ["CREATE TABLE x (a int4)", "INSERT INTO x (a) VALUES (5)"] {
             ok(sql, run(&mut a, sql));
         }
@@ -5241,6 +5259,97 @@ mod tests {
             run(&mut a, "SELECT a FROM x").1,
             vec!["42P01".to_owned()],
             "a table its rolled-back transaction made"
+        );
+    }
+
+    /// AC-PG.1.4 (REV-PG-W1B-R2 #3): READ COMMITTED transactions beside a session that makes and
+    /// drops a table over and over never fail `XX000` and never keep the table's absence once it is
+    /// made. Do: C makes `u`, fills it and drops it, round after round, while A runs transactions
+    /// that read `t` and then `u` twice. Expect: every read of `u` answers its row, no row (made, not
+    /// yet filled) or `42P01` (dropped), nothing else, and `t` answers its row. Do: A BEGINs and
+    /// reads `t`; B makes `u` and fills it once more. Expect: A's next statement reads `u`'s row, and
+    /// A's own row in `u` commits.
+    #[test]
+    fn read_committed_transactions_beside_ddl_never_fail_or_keep_a_stale_absence() {
+        use super::super::session::Statements;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("churn.db");
+        let database = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = SessionRole {
+            name: "ada",
+            superuser: true,
+        };
+        let run = |executor: &mut Executor, sql: &str| {
+            let mut out = Vec::new();
+            executor.simple_query(sql, &mut out).unwrap();
+            (first_columns(&out), sqlstates(&out))
+        };
+        let none = Vec::<String>::new();
+        let one = (vec![Some("1".to_owned())], none.clone());
+        let mut a = database.session(role, "UTC", 1).unwrap();
+        let mut b = database.session(role, "UTC", 2).unwrap();
+        for sql in ["CREATE TABLE t (a int4)", "INSERT INTO t (a) VALUES (1)"] {
+            assert_eq!(run(&mut b, sql).1, none, "{sql}");
+        }
+        let rounds = 64;
+        let started = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let churn = scope.spawn(|| {
+                let mut c = database.session(role, "UTC", 3).unwrap();
+                started.wait();
+                for _ in 0..rounds {
+                    for sql in [
+                        "CREATE TABLE u (a int4)",
+                        "INSERT INTO u (a) VALUES (1)",
+                        "DROP TABLE IF EXISTS u",
+                    ] {
+                        assert_eq!(run(&mut c, sql).1, Vec::<String>::new(), "{sql}");
+                    }
+                }
+            });
+            let mut first = true;
+            while first || !churn.is_finished() {
+                assert_eq!(run(&mut a, "BEGIN").1, none);
+                assert_eq!(run(&mut a, "SELECT a FROM t"), one);
+                if first {
+                    started.wait();
+                    first = false;
+                }
+                for _ in 0..2 {
+                    let (rows, states) = run(&mut a, "SELECT a FROM u");
+                    match states.as_slice() {
+                        [] => assert!(
+                            rows.is_empty() || rows == one.0,
+                            "a read of u beside its DDL answered {rows:?}"
+                        ),
+                        [state] if state == "42P01" => break,
+                        _ => panic!("a read of u beside its DDL failed {states:?}"),
+                    }
+                }
+                assert_eq!(run(&mut a, "ROLLBACK").1, none);
+            }
+            churn.join().unwrap();
+        });
+        assert_eq!(run(&mut a, "BEGIN").1, none);
+        assert_eq!(run(&mut a, "SELECT a FROM t"), one);
+        for sql in ["CREATE TABLE u (a int4)", "INSERT INTO u (a) VALUES (1)"] {
+            assert_eq!(run(&mut b, sql).1, none, "{sql}");
+        }
+        assert_eq!(
+            run(&mut a, "SELECT a FROM u"),
+            one,
+            "u made beside the transaction once more"
+        );
+        for sql in ["INSERT INTO u (a) VALUES (2)", "COMMIT"] {
+            assert_eq!(run(&mut a, sql).1, none, "{sql}");
+        }
+        assert_eq!(
+            run(&mut b, "SELECT a FROM u ORDER BY a").0,
+            vec![Some("1".to_owned()), Some("2".to_owned())]
         );
     }
 
