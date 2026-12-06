@@ -132,7 +132,7 @@ pub(super) struct Prepared {
     /// `$n`'s types, `$1` first.
     params: Vec<u32>,
     /// Its result's columns: none where it gives no rows.
-    fields: Option<Vec<Field>>,
+    fields: Option<Columns>,
     /// Eligible plain single-row `INSERT` plan for pipeline fusion, if any.
     pub(super) fused: Option<Rc<FusedInsertPlan>>,
     /// Its analysis, which each Bind reuses while the schema it was made against stands
@@ -150,7 +150,7 @@ struct Analyzed {
     generation: u64,
     query: Rc<Query>,
     /// Its result's columns as that schema has them, which a portal's RowDescription sends.
-    fields: Option<Vec<Field>>,
+    fields: Option<Columns>,
     /// Declared last so `query` and `fields` drop before their charge refunds to the budget.
     _held: Option<Charge>,
 }
@@ -265,9 +265,12 @@ enum What {
     Utility,
 }
 
+/// A result's columns, one allocation a statement, its kept analysis and its portals share.
+type Columns = Rc<[Field]>;
+
 /// A portal (src/include/utils/portal.h).
 pub(super) struct Portal {
-    fields: Option<Vec<Field>>,
+    fields: Option<Columns>,
     formats: Formats,
     run: Run,
     _held: Vec<Charge>,
@@ -658,8 +661,8 @@ fn query_held_bytes(query: &Query) -> usize {
     bytes
 }
 
-/// Heap bytes retained by an owned `Vec<Field>`.
-fn fields_held_bytes(fields: &Vec<Field>) -> usize {
+/// Heap bytes retained by a result's [`Columns`]: its two counts, its slots and each name's buffer.
+fn fields_held_bytes(fields: &[Field]) -> usize {
     fields
         .iter()
         .map(|field| {
@@ -673,16 +676,17 @@ fn fields_held_bytes(fields: &Vec<Field>) -> usize {
             name.capacity()
         })
         .fold(
-            fields
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Field>()),
+            std::mem::size_of::<usize>()
+                .saturating_mul(2)
+                .saturating_add(std::mem::size_of_val(fields)),
             usize::saturating_add,
         )
 }
 
-/// Exact heap bytes retained by a kept [`Analyzed`]: its `Rc<Query>` allocation (two refcounts +
-/// `Query` and every heap buffer inside it) plus its revalidated result columns.
-fn analyzed_bytes(query: &Query, fields: Option<&Vec<Field>>) -> usize {
+/// Heap bytes a kept [`Analyzed`] is charged: its `Rc<Query>` allocation (two refcounts + `Query`
+/// and every heap buffer inside it) plus its result [`Columns`], which it shares with its statement
+/// or a portal and is charged for again, so the charges never fall short of the heap.
+fn analyzed_bytes(query: &Query, fields: Option<&[Field]>) -> usize {
     std::mem::size_of::<usize>()
         .saturating_mul(2)
         .saturating_add(query_held_bytes(query))
@@ -927,7 +931,7 @@ impl Executor {
                     let query = analyze(&tree, id, &self.analysis(None), types)
                         .map_err(|e| refusal(e, sql))?;
                     if query.command == Command::Select {
-                        columns = Some(fields(&query).map_err(|e| refusal(e, sql))?);
+                        columns = Some(Rc::from(fields(&query).map_err(|e| refusal(e, sql))?));
                     } else if query.command == Command::Insert {
                         fused = self.analyze_fused_insert(node, &query).map(Rc::new);
                     }
@@ -947,7 +951,7 @@ impl Executor {
                     },
                 ) => {
                     let (name, _) = self.shown(setting)?;
-                    columns = Some(vec![setting_field(name)]);
+                    columns = Some(Rc::from([setting_field(name)]));
                 }
                 _ => {}
             }
@@ -978,7 +982,7 @@ impl Executor {
         let analyzed = match pending_analyzed {
             Some((generation, query)) => {
                 let kept_fields = columns.clone();
-                let analyzed_held = self.charge(analyzed_bytes(&query, kept_fields.as_ref()))?;
+                let analyzed_held = self.charge(analyzed_bytes(&query, kept_fields.as_deref()))?;
                 Some(Analyzed {
                     generation,
                     query: Rc::new(query),
@@ -1531,7 +1535,7 @@ impl Executor {
         prepared: &Prepared,
         id: NodeId,
         session: &amphora_pg_analysis::Session<'_>,
-    ) -> Result<(Rc<Query>, Option<Vec<Field>>), PgError> {
+    ) -> Result<(Rc<Query>, Option<Columns>), PgError> {
         let generation = self.schema_generation_now()?;
         if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
             if let Some(current) = kept.as_ref().filter(|kept| kept.generation == generation) {
@@ -1552,8 +1556,8 @@ impl Executor {
         let query =
             analyze(&prepared.tree, id, session, &prepared.params).map_err(|e| refusal(e, sql))?;
         let columns = match query.command {
-            Command::Select => Some(fields(&query).map_err(|e| refusal(e, sql))?),
-            Command::Insert | Command::Update => None,
+            Command::Select => Some(Rc::from(fields(&query).map_err(|e| refusal(e, sql))?)),
+            Command::Insert | Command::Update | Command::Delete => None,
         };
         if !same_row_type(columns.as_deref(), prepared.fields.as_deref()) {
             return Err(PgError::error(
@@ -1563,7 +1567,7 @@ impl Executor {
         }
         if self.schema_generation_now()? == generation {
             let kept_fields = columns.clone();
-            let held = self.charge(analyzed_bytes(&query, kept_fields.as_ref()))?;
+            let held = self.charge(analyzed_bytes(&query, kept_fields.as_deref()))?;
             let query = Rc::new(query);
             if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
                 *kept = Some(Analyzed {
@@ -1621,7 +1625,7 @@ impl Executor {
         prepared: &Rc<Prepared>,
         id: NodeId,
         params: &[Option<Value>],
-    ) -> Result<(Planned, Option<Vec<Field>>), PgError> {
+    ) -> Result<(Planned, Option<Columns>), PgError> {
         let sql = prepared.sql.as_str();
         let session = self.analysis(Some(self.began));
         let (query, fields) = self.analysis_of(prepared, id, &session)?;
@@ -1979,13 +1983,14 @@ mod tests {
         (dir, executor)
     }
 
-    /// T-PG.10.1, T-PG.6.3: DELETE is a statement analysis types (`stmt_requires_parse_analysis`,
-    /// analyze.c), so Parse takes it to analysis, which has no DELETE yet. Do: Parse TPC-B's keyed
-    /// delete with its parameter's type not given, then given as 0 (unspecified), then a delete of
-    /// every row. Expect: each refused 0A000 at Parse, never 42P18 for its parameter nor left for
-    /// Bind to refuse, and no ParseComplete.
+    /// T-PG.10.1, T-PG.6.3, T-PG.9.2: DELETE is a statement analysis types
+    /// (`stmt_requires_parse_analysis`, analyze.c), so Parse takes it to analysis, which types its
+    /// `$1` from the column it is compared with. Do: Parse TPC-B's keyed delete with its
+    /// parameter's type not given, then given as 0 (unspecified), then a delete of every row, then
+    /// one with RETURNING. Expect: ParseComplete for each DELETE analysis has (never 42P18 for its
+    /// parameter), and RETURNING refused 0A000 at Parse with nothing sent.
     #[test]
-    fn parse_takes_a_delete_to_analysis_which_refuses_it_0a000() {
+    fn parse_takes_a_delete_to_analysis_which_types_its_parameter() {
         for (sql, types) in [
             ("DELETE FROM pgbench_accounts WHERE aid = $1", &[][..]),
             ("DELETE FROM pgbench_accounts WHERE aid = $1", &[0][..]),
@@ -1996,8 +2001,20 @@ mod tests {
             let parsed = executor
                 .parse("s", sql, types, &mut out)
                 .map_err(|e| e.code.code());
-            assert_eq!(parsed, Err("0A000"), "{sql} {types:?}");
-            assert!(out.is_empty(), "{sql} {types:?}");
+            assert_eq!(parsed, Ok(()), "{sql} {types:?}");
+            assert_eq!(out, [b'1', 0, 0, 0, 4], "{sql} {types:?}");
         }
+        let (_dir, mut executor) = executor();
+        let mut out = Vec::new();
+        let parsed = executor
+            .parse(
+                "s",
+                "DELETE FROM pgbench_accounts RETURNING aid",
+                &[],
+                &mut out,
+            )
+            .map_err(|e| e.code.code());
+        assert_eq!(parsed, Err("0A000"));
+        assert!(out.is_empty());
     }
 }

@@ -1,6 +1,7 @@
 //! COPY FROM STDIN on an engine connection (REL_19_0 src/backend/commands/copyfrom.c and copyfromparse.c):
-//! rows arrive in CopyData messages across text, CSV, or binary formats, buffer into Memory::Budget-bounded
-//! streaming waves, flush through a single wave seam, and finish on CopyDone or CopyFail.
+//! rows arrive in CopyData messages across text, CSV, or binary formats, buffer into waves that span
+//! messages (bounded by the Memory::Budget's room and [`wave_cap`]), flush through a single wave seam,
+//! and finish on CopyDone or CopyFail.
 
 use std::borrow::Cow;
 use std::num::NonZero;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 
 use amphora_engine::dialect::postgres::to_engine;
 use amphora_engine::schema::allow_user_dml;
+use amphora_engine::storage::machine_profile::MachineProfile;
 use amphora_engine::storage::sqlite3_ondisk::varint_len;
 use amphora_engine::storage::versioned::page::PAGE_SIZE;
 use amphora_engine::types::{AsValueRef, Record, SerialType};
@@ -261,6 +263,8 @@ pub(super) struct CopyIn {
     /// Schema-derived transient staging layout for `Connection::bulk_insert_rows`, or `None` when
     /// this COPY streams row-by-row through `copy.insert`.
     bulk_layout: Option<BulkStagingLayout>,
+    /// The most bytes the rows of a wave of several stage, beside its per-wave staging ([`wave_cap`]).
+    wave_cap: usize,
     wave_fixed_bytes: usize,
     wave_var_bytes: usize,
     wave_peak_scratch: usize,
@@ -278,6 +282,19 @@ pub(super) enum Then {
     Query(super::execute::Query),
     /// An Execute, whose answer no ReadyForQuery ends.
     Execute,
+}
+
+/// The most bytes the rows of a wave stage before it is flushed: one core's L2 cache as the machine
+/// reports it ([`MachineProfile`]), else its L1d, else the engine's page. Rows are decoded into the
+/// wave's staging and read back by the sorted bulk insert, so staging that fits the core's L2 is
+/// read back from it; the wave's per-table staging (its cursors' pages, column names) is apart. Waves span CopyData messages, since pgbench sends one row per message
+/// (`pgbench.c:5068-5075`, `fe-exec.c:2750`): this cap and the budget's room bound a wave, never the
+/// client's framing (docs/design/postgres.md, "COPY waves span CopyData messages").
+fn wave_cap() -> usize {
+    MachineProfile::current()
+        .ok()
+        .and_then(|machine| machine.l2_bytes.or(machine.l1d_bytes))
+        .map_or(PAGE_SIZE, NonZero::get)
 }
 
 /// Heap bytes currently owned by one [`EngineValue`] beyond its enum slot.
@@ -1063,6 +1080,7 @@ impl Executor {
             single_layout,
             rows: Vec::new(),
             bulk_layout,
+            wave_cap: wave_cap(),
             wave_fixed_bytes: 0,
             wave_var_bytes: 0,
             wave_peak_scratch: 0,
@@ -1259,44 +1277,47 @@ impl Executor {
             let needed = next_fixed
                 .checked_add(next_var)
                 .ok_or_else(Self::oom_overflow)?;
-            if needed <= copy.wave_charged {
+            if next_var > copy.wave_cap {
+                self.flush_wave(copy)?;
+            } else if needed <= copy.wave_charged {
                 Self::reserve_rows_slots(&mut copy.rows, growth_slots)?;
                 copy.wave_fixed_bytes = next_fixed;
                 copy.wave_var_bytes = next_var;
                 copy.wave_peak_scratch = next_peak_scratch;
                 copy.rows.push(row);
                 return Ok(());
-            }
-            let deficit = needed
-                .checked_sub(copy.wave_charged)
-                .ok_or_else(Self::oom_overflow)?;
-            // Double only the per-row variable budget so O(1) per-wave fixed overhead is never
-            // amplified geometrically and `wave_held` stays O(log(budget)).
-            let var_charged = copy
-                .wave_charged
-                .checked_sub(copy.wave_fixed_bytes)
-                .ok_or_else(Self::oom_overflow)?;
-            let grant = deficit.max(var_charged);
-            match self.charge(grant) {
-                Ok(charge) => {
-                    Self::reserve_rows_slots(&mut copy.rows, growth_slots)?;
-                    if let Some(charge) = charge {
-                        copy.wave_held.push(charge);
+            } else {
+                let deficit = needed
+                    .checked_sub(copy.wave_charged)
+                    .ok_or_else(Self::oom_overflow)?;
+                // Double only the per-row variable budget so O(1) per-wave fixed overhead is never
+                // amplified geometrically and `wave_held` stays O(log(budget)).
+                let var_charged = copy
+                    .wave_charged
+                    .checked_sub(copy.wave_fixed_bytes)
+                    .ok_or_else(Self::oom_overflow)?;
+                let grant = deficit.max(var_charged);
+                match self.charge(grant) {
+                    Ok(charge) => {
+                        Self::reserve_rows_slots(&mut copy.rows, growth_slots)?;
+                        if let Some(charge) = charge {
+                            copy.wave_held.push(charge);
+                        }
+                        copy.wave_charged = copy
+                            .wave_charged
+                            .checked_add(grant)
+                            .ok_or_else(Self::oom_overflow)?;
+                        copy.wave_fixed_bytes = next_fixed;
+                        copy.wave_var_bytes = next_var;
+                        copy.wave_peak_scratch = next_peak_scratch;
+                        copy.rows.push(row);
+                        return Ok(());
                     }
-                    copy.wave_charged = copy
-                        .wave_charged
-                        .checked_add(grant)
-                        .ok_or_else(Self::oom_overflow)?;
-                    copy.wave_fixed_bytes = next_fixed;
-                    copy.wave_var_bytes = next_var;
-                    copy.wave_peak_scratch = next_peak_scratch;
-                    copy.rows.push(row);
-                    return Ok(());
+                    Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
+                        self.flush_wave(copy)?;
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
-                    self.flush_wave(copy)?;
-                }
-                Err(err) => return Err(err),
             }
         }
 
@@ -1409,8 +1430,10 @@ impl Executor {
         }
     }
 
-    /// CopyData: charge input, decode rows into budget-bounded waves or single-row streaming,
-    /// compacting drained input buffers at row boundaries, and flush completed waves.
+    /// CopyData: charge input and decode rows into the wave under way (or single-row streaming),
+    /// compacting drained input buffers at row boundaries. The wave outlives the message: it is
+    /// flushed when full ([`Self::reserve_wave`], [`Self::reserve_input`]), before a refused row's
+    /// error ([`Self::copy_drain`]), and at CopyDone; a CopyFail drops it unflushed.
     fn copy_data(&mut self, copy: &mut CopyIn, data: &[u8]) -> Result<(), PgError> {
         let mut remaining = data;
         let line_oriented = matches!(
@@ -1444,9 +1467,6 @@ impl Executor {
             self.copy_drain(copy, false)?;
             Self::release_drained_input(copy);
             remaining = rest;
-        }
-        if !copy.rows.is_empty() || copy.wave_charged > 0 {
-            self.flush_wave(copy)?;
         }
         Ok(())
     }

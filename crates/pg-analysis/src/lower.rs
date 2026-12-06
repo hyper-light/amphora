@@ -129,6 +129,12 @@ pub fn lower(
             })?;
             writer.filter()?;
         }
+        Command::Delete => {
+            let table = writer.assigned()?;
+            writer.sql.push_str("DELETE FROM ");
+            writer.sql.push_str(&table);
+            writer.filter()?;
+        }
         Command::Insert => {
             let table = writer.assigned()?;
             writer.sql.push_str("INSERT INTO ");
@@ -306,7 +312,7 @@ impl Writer<'_> {
         Ok(quoted(&name))
     }
 
-    /// The quoted name of the table an INSERT or UPDATE assigns to.
+    /// The quoted name of the table an INSERT, UPDATE or DELETE changes.
     fn assigned(&self) -> Result<String, Error> {
         match self.query.tables.first() {
             Some(table) => self.name(table),
@@ -926,5 +932,56 @@ mod tests {
             lowered("UPDATE pgbench_accounts a SET abalance = 0 WHERE pgbench_accounts.aid = 3")
                 .unwrap_err();
         assert_eq!(hidden.sqlstate, crate::sqlstate::UNDEFINED_TABLE);
+    }
+
+    /// T-PG.9.2: DELETE lowers to the engine's DELETE of the same table: every row with no WHERE;
+    /// ONLY, an alias and a qualified name name the same table; a `$1` compares as the type
+    /// analysis gave it; once aliased the table's own name no longer reaches it (42P01); and
+    /// a column that isn't there is 42703.
+    #[test]
+    fn t_pg_9_2_a_delete_lowers_with_or_without_where_alias_qualified_name_and_parameter() {
+        let every = lowered("DELETE FROM pgbench_accounts").unwrap();
+        assert_eq!(every.sql, "DELETE FROM \"pgbench_accounts\"");
+        assert!(every.binds.is_empty());
+        assert!(every.fields.is_empty());
+        for sql in [
+            "DELETE FROM ONLY pgbench_accounts AS a WHERE a.aid = 3",
+            "DELETE FROM public.pgbench_accounts WHERE aid = 3",
+        ] {
+            let one = lowered(sql).unwrap();
+            assert_eq!(
+                one.sql, "DELETE FROM \"pgbench_accounts\" WHERE (\"aid\" = ?1)",
+                "{sql}"
+            );
+            assert_eq!(one.binds, [(type_oid::INT4, Some(Value::Int4(3)))], "{sql}");
+        }
+
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |name| {
+            Accounts.namespace(name)
+        });
+        let session = Session {
+            path: &path,
+            relations: &Accounts,
+            time_zone: &zone,
+            now: Some(7),
+        };
+        let (tree, statements) =
+            gram::parse(b"DELETE FROM pgbench_accounts WHERE aid = $1").unwrap();
+        let query = analyze(&tree, statements[0], &session, &[]).unwrap();
+        assert_eq!(query.command, Command::Delete);
+        assert_eq!(query.params, [type_oid::INT4]);
+        let bound = lower(&query, &session, &[Some(Value::Int4(5))]).unwrap();
+        assert_eq!(
+            bound.sql,
+            "DELETE FROM \"pgbench_accounts\" WHERE (\"aid\" = ?1)"
+        );
+        assert_eq!(bound.binds, [(type_oid::INT4, Some(Value::Int4(5)))]);
+
+        let hidden =
+            lowered("DELETE FROM pgbench_accounts a WHERE pgbench_accounts.aid = 3").unwrap_err();
+        assert_eq!(hidden.sqlstate, crate::sqlstate::UNDEFINED_TABLE);
+        let missing = lowered("DELETE FROM pgbench_accounts WHERE nope = 3").unwrap_err();
+        assert_eq!(missing.sqlstate, crate::sqlstate::UNDEFINED_COLUMN);
     }
 }

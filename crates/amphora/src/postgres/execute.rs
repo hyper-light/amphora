@@ -2027,7 +2027,7 @@ impl Executor {
                 }
                 complete(out, &format!("SELECT {}", rows.len()))?;
             }
-            Command::Update | Command::Insert => {
+            Command::Update | Command::Insert | Command::Delete => {
                 let conn = self.conn()?;
                 if self.block == Block::None && self.committer.is_some() && conn.get_auto_commit() {
                     conn.execute("BEGIN").map_err(engine)?;
@@ -2321,6 +2321,7 @@ impl Executor {
                     }
                     let tag = match running.command {
                         Command::Insert => format!("INSERT 0 {changed}"),
+                        Command::Delete => format!("DELETE {changed}"),
                         Command::Select | Command::Update => format!("UPDATE {changed}"),
                     };
                     let Running {
@@ -2482,6 +2483,7 @@ impl Executor {
             }),
             (Command::Insert, _) => self.writable("INSERT"),
             (Command::Update, _) => self.writable("UPDATE"),
+            (Command::Delete, _) => self.writable("DELETE"),
         }
     }
 

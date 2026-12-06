@@ -4362,3 +4362,180 @@ fn copy_streaming_wide_row_stays_within_budget_and_rejects_oversized_rows() {
         );
     }
 }
+
+/// One CopyData message per row, as pgbench's `PQputline` sends `COPY ... FROM STDIN` data
+/// (REL_19_0 `pgbench.c:5068-5075`, `fe-exec.c:2750`).
+fn one_row_per_message(sql: &str, lines: impl Iterator<Item = String>) -> Vec<u8> {
+    let mut stream = query_msg(sql);
+    for line in lines {
+        stream.extend(copy_data_msg(line.as_bytes()));
+    }
+    stream.extend(copy_done_msg());
+    stream
+}
+
+/// AC-T1.1.1, T-PG.10.1, AC-MB.1.2 (RES-SCALE10-AND-PG19-GAPS §1.5 L2): a COPY of 2,000 one-row
+/// CopyData messages runs no more bulk-insert waves than the same rows sent in one message (a wave
+/// spans messages, never one program per row), inserts every row, names the line of a row refused
+/// mid-stream exactly as 19 does, drops the buffered rows on CopyFail, and holds no budget after.
+#[test]
+fn copy_one_row_per_copydata_message_runs_waves_spanning_messages() {
+    const ROWS: u64 = 2_000;
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one_row_messages.db");
+    let engine = amphora_engine::Database::open_file(
+        Arc::new(PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        Arc::new(PostgresDialect::new()),
+    )
+    .unwrap();
+    let conn = engine
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    let budget = Budget::new(Box::new(FixedLimit(64 << 20)));
+    let executor = Executor::new(
+        Arc::clone(&conn),
+        "ada",
+        amphora_pg_analysis::tz::time_zone("UTC").unwrap(),
+        Box::new(system_clock),
+    )
+    .charged_to(Arc::clone(&budget));
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: 303,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(executor))));
+    scram_login(&mut session);
+    for ddl in [
+        "CREATE TABLE framed_whole (id int, note text)",
+        "CREATE TABLE framed (id int, note text)",
+        "CREATE TABLE framed_pk (id int NOT NULL, note text)",
+    ] {
+        let msgs = drive(&mut session, &query_msg(ddl));
+        assert_eq!(
+            command_tags(&msgs),
+            vec!["CREATE TABLE".to_owned()],
+            "{ddl}"
+        );
+    }
+    let msgs = drive(
+        &mut session,
+        &query_msg("ALTER TABLE framed_pk ADD PRIMARY KEY (id)"),
+    );
+    assert_eq!(command_tags(&msgs), vec!["ALTER TABLE".to_owned()]);
+    let line = |i: u64| format!("{i}\tnote {i}\n");
+
+    // The same rows in one CopyData message: the waves the rows themselves need.
+    let before = conn.bulk_insert_fast_path_runs();
+    let mut whole = query_msg("COPY framed_whole FROM STDIN");
+    whole.extend(copy_data_msg(
+        (1..=ROWS).map(line).collect::<String>().as_bytes(),
+    ));
+    whole.extend(copy_done_msg());
+    let msgs = drive(&mut session, &whole);
+    assert_eq!(command_tags(&msgs), vec![format!("COPY {ROWS}")]);
+    let whole_runs = conn.bulk_insert_fast_path_runs() - before;
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // One row per CopyData message.
+    let before = conn.bulk_insert_fast_path_runs();
+    let msgs = drive(
+        &mut session,
+        &one_row_per_message("COPY framed FROM STDIN", (1..=ROWS).map(line)),
+    );
+    assert_eq!(command_tags(&msgs), vec![format!("COPY {ROWS}")]);
+    let framed_runs = conn.bulk_insert_fast_path_runs() - before;
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert!(whole_runs >= 1, "the bulk path ran for one message");
+    assert!(
+        (1..ROWS).contains(&framed_runs) && framed_runs <= whole_runs + 1,
+        "{ROWS} one-row messages ran {framed_runs} bulk waves; the same rows in one message ran \
+         {whole_runs}"
+    );
+    let every: Vec<Vec<Option<String>>> = (1..=ROWS)
+        .map(|i| vec![Some(i.to_string()), Some(format!("note {i}"))])
+        .collect();
+    for table in ["framed", "framed_whole"] {
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg(&format!("SELECT id, note FROM {table} ORDER BY id"))
+            )),
+            every,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT note FROM framed WHERE id = 1234")
+        )),
+        vec![vec![Some("note 1234".into())]]
+    );
+
+    // A duplicate key at line 1500 behind 1,499 buffered one-row messages: 23505 at its own line.
+    let dup = |i: u64| if i == 1_500 { line(7) } else { line(i) };
+    let msgs = drive(
+        &mut session,
+        &one_row_per_message("COPY framed_pk FROM STDIN", (1..=ROWS).map(dup)),
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23505"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY framed_pk, line 1500")
+    );
+    assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // A row that does not parse at line 1234: 22P02 at its own line and column.
+    let bad = |i: u64| {
+        if i == 1_234 {
+            "word\tx\n".to_owned()
+        } else {
+            line(i)
+        }
+    };
+    let msgs = drive(
+        &mut session,
+        &one_row_per_message("COPY framed_pk FROM STDIN", (1..=ROWS).map(bad)),
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("22P02"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY framed_pk, line 1234, column id: \"word\"")
+    );
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // CopyFail after 1,000 buffered one-row messages drops them all.
+    let mut failed = query_msg("COPY framed_pk FROM STDIN");
+    for i in 1..=1_000 {
+        failed.extend(copy_data_msg(line(i).as_bytes()));
+    }
+    failed.extend(copy_fail_msg("client gave up"));
+    let msgs = drive(&mut session, &failed);
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("57014"));
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM framed_pk")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+}
