@@ -3713,8 +3713,8 @@ impl Database {
     /// sealed epoch's records stay in the parity the flusher drains and post-seal records go to
     /// the other one (`no-shared-writes`, `T-T1.3.1`).
     fn reserve_seal(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
-        self.v.clock.seal_for_durable_flush(|| {
-            let _ = self.redo.flip_epoch_parity();
+        self.v.clock.seal_for_durable_flush(|seal_ts| {
+            let _ = self.redo.flip_epoch_parity(seal_ts);
         })
     }
 
@@ -3835,7 +3835,8 @@ impl Database {
             };
             let epoch = self.v.pool.begin_copy().map_err(Unfinished::Refused)?;
             // Every commit publishes under the gate held shared, so none published since `ts`.
-            let (now, from) = self.v.clock.at_publish(|now| (now, self.redo.switch()));
+            let (now, from) = self.v.clock.at_publish(|now| (now, self.redo.switch(now)));
+            let from = from.map_err(Unfinished::Failed)?;
             if now != ts {
                 return Err(Unfinished::Failed(LimboError::InternalError(format!(
                     "versioned storage: commit {now} published during checkpoint {seq}'s pause at \
@@ -3858,6 +3859,9 @@ impl Database {
         })?;
         let finish = || -> Result<Checkpointed> {
             Journal::apply(&*self.disk, &stamp, &pages)?;
+            self.v
+                .clock
+                .at_publish(|_| self.redo.held_by_checkpoint(stamp.ts));
             self.v.pool.settle(epoch, stamp.allocated)?;
             // Commits up to T are in the file now; the redo file switched from holds no others.
             self.redo.cut(&*self.disk, from, stamp.ts)?;

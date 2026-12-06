@@ -74,60 +74,83 @@ const KIND_EPOCH_SEAL: u8 = 7;
 
 /// System tree ID reserved exclusively for [`Op::EpochSeal`] prefix-fence records (`T-T1.3.1`).
 pub const EPOCH_SEAL_TREE: u64 = u64::MAX;
-/// Byte width of an [`Op::EpochSeal`]'s key: `from_ts`, then [`EpochMembers`]'s
-/// `counted_after`, `count` and `digest`, each a `u64` LE.
-const EPOCH_SEAL_KEY_LEN: usize = 4 * size_of::<u64>();
-/// Exact encoded byte width of one [`Op::EpochSeal`] inside `ops_stream` (`13 + 32 = 45` bytes).
+/// Byte width of an [`Op::EpochSeal`]'s key: `from_ts`, then [`EpochMembers`]'s `floor`,
+/// `split_ts`, `below` (`count`, `digest`) and `above` (`count`, `digest`), each a `u64` LE.
+const EPOCH_SEAL_KEY_LEN: usize = 7 * size_of::<u64>();
+/// Exact encoded byte width of one [`Op::EpochSeal`] inside `ops_stream` (`13 + 56 = 69` bytes).
 const EPOCH_SEAL_OP_LEN: usize = MIN_OP_BYTES + EPOCH_SEAL_KEY_LEN;
-/// Exact wire byte width of a complete `MAGIC_V2` [`Op::EpochSeal`] frame (`41 + 45 = 86` bytes).
+/// Exact wire byte width of a complete `MAGIC_V2` [`Op::EpochSeal`] frame (`41 + 69 = 110` bytes).
 const EPOCH_SEAL_RECORD_LEN: usize = HEAD_V2 + EPOCH_SEAL_OP_LEN;
 
-/// The epoch members an [`Op::EpochSeal`] vouches for: every `FLAG_EPOCH_MEMBER` record with
-/// `ts` in `(max(from_ts, counted_after), seal_ts)`, across all lanes. Recovery admits the seal
-/// only if the members it read in that range have the same `count` and `digest`, so a seal never
-/// bridges a member a power cut lost (`T-T1.3.1`).
+/// The commits an [`Op::EpochSeal`] vouches for: every record but a seal, serial or
+/// `FLAG_EPOCH_MEMBER`, with `ts` in `(floor, seal_ts)` across all lanes, tallied in two halves
+/// around the last checkpoint taken inside that range (`split_ts`; `floor` when none was):
+/// `below` holds `(floor, split_ts]` and `above` holds `(split_ts, seal_ts)`.
+///
+/// Recovery from checkpoint `t` admits the seal only if the records it read match: those in
+/// `(t, seal_ts)` match `above` when `t >= split_ts` (that checkpoint is durable and holds
+/// `below`), and those in `(max(floor, t), seal_ts)` match `below` and `above` together when
+/// `t < split_ts` (it never became durable). A seal never bridges a commit a power cut lost
+/// (`T-T1.3.1`, `docs/design/engine.md` §16.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct EpochMembers {
-    /// Members at or below it were appended before a checkpoint inside the seal's range
-    /// ([`Redo::switch`]); that checkpoint holds them, so the tally leaves them out.
-    pub counted_after: u64,
-    /// How many members the tally holds. Each member has its own commit timestamp, so the count
-    /// is below `2^64` and never wraps.
+    /// Records at or below it are older than the seal's parity or held by a checkpoint durable
+    /// before the seal was written ([`Redo::held_by_checkpoint`]).
+    pub floor: u64,
+    /// The timestamp of the last checkpoint switched to inside the range ([`Redo::switch`]).
+    pub split_ts: u64,
+    /// The records in `(floor, split_ts]`.
+    pub below: Tally,
+    /// The records in `(split_ts, seal_ts)`.
+    pub above: Tally,
+}
+
+/// A count and order-independent digest of commit records.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Tally {
+    /// How many records. Each has its own commit timestamp, so it is below `2^64` and never wraps.
     pub count: u64,
-    /// XOR of [`member_digest`] over the members: independent of the order lanes appended them,
-    /// and changed by any member missing, added or altered.
+    /// XOR of [`record_digest`] over the records: independent of the order lanes appended them,
+    /// and changed by any record missing, added or altered.
     pub digest: u64,
 }
 
-/// One epoch member's share of [`EpochMembers::digest`]: XXH3 over its whole 41-byte header,
-/// which holds its `ts`, lengths, `body_hash` and `header_hash`.
+impl Tally {
+    fn add(&mut self, digest: u64) -> Result<()> {
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.digest ^= digest;
+        Ok(())
+    }
+
+    fn join(self, other: Tally) -> Option<Tally> {
+        Some(Tally {
+            count: self.count.checked_add(other.count)?,
+            digest: self.digest ^ other.digest,
+        })
+    }
+}
+
+/// One record's share of a [`Tally`]: XXH3 over its whole 41-byte header, which holds its `ts`,
+/// lengths, `body_hash` and `header_hash`.
 #[must_use]
-pub fn member_digest(header: &[u8; HEAD_V2]) -> u64 {
+pub fn record_digest(header: &[u8; HEAD_V2]) -> u64 {
     twox_hash::XxHash3_64::oneshot(header)
 }
 
-/// The [`EpochMembers`] tally of encoded member records `records` (each starting with its
-/// header), the members a seal must vouch for past `counted_after`.
-pub fn epoch_members<'a>(
-    counted_after: u64,
-    records: impl IntoIterator<Item = &'a [u8]>,
-) -> Result<EpochMembers> {
-    let mut members = EpochMembers {
-        counted_after,
-        ..EpochMembers::default()
-    };
+/// The [`Tally`] of encoded records `records`, each starting with its header.
+pub fn tally<'a>(records: impl IntoIterator<Item = &'a [u8]>) -> Result<Tally> {
+    let mut tally = Tally::default();
     for bytes in records {
         let header: &[u8; HEAD_V2] = bytes
             .get(..HEAD_V2)
             .and_then(|h| h.try_into().ok())
-            .ok_or_else(|| corrupt("epoch member record shorter than its header"))?;
-        members.count = members
-            .count
-            .checked_add(1)
-            .ok_or(LimboError::IntegerOverflow)?;
-        members.digest ^= member_digest(header);
+            .ok_or_else(|| corrupt("redo record shorter than its header"))?;
+        tally.add(record_digest(header))?;
     }
-    Ok(members)
+    Ok(tally)
 }
 
 /// A row change, as a commit's record carries it and recovery replays it.
@@ -364,10 +387,17 @@ fn epoch_seal_op(from_ts: u64, members: EpochMembers) -> [u8; EPOCH_SEAL_OP_LEN]
     write_fixed(&mut op, &mut at, &EPOCH_SEAL_TREE.to_le_bytes());
     write_fixed(&mut op, &mut at, &[KIND_EPOCH_SEAL]);
     write_fixed(&mut op, &mut at, &key_len.to_le_bytes());
-    write_fixed(&mut op, &mut at, &from_ts.to_le_bytes());
-    write_fixed(&mut op, &mut at, &members.counted_after.to_le_bytes());
-    write_fixed(&mut op, &mut at, &members.count.to_le_bytes());
-    write_fixed(&mut op, &mut at, &members.digest.to_le_bytes());
+    for field in [
+        from_ts,
+        members.floor,
+        members.split_ts,
+        members.below.count,
+        members.below.digest,
+        members.above.count,
+        members.above.digest,
+    ] {
+        write_fixed(&mut op, &mut at, &field.to_le_bytes());
+    }
     op
 }
 
@@ -506,9 +536,16 @@ fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
             let mut field = || fields.u64().ok_or_else(bad);
             let from_ts = field()?;
             let members = EpochMembers {
-                counted_after: field()?,
-                count: field()?,
-                digest: field()?,
+                floor: field()?,
+                split_ts: field()?,
+                below: Tally {
+                    count: field()?,
+                    digest: field()?,
+                },
+                above: Tally {
+                    count: field()?,
+                    digest: field()?,
+                },
             };
             Ok(OpRef::EpochSeal { from_ts, members })
         }
@@ -834,7 +871,16 @@ fn is_authenticated_retired_v1(rest: &[u8]) -> bool {
         .is_some_and(|body| twox_hash::XxHash3_64::oneshot(body) == body_hash)
 }
 
-fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, Option<u64>)>> {
+/// How a record recovery read counts toward a seal's [`EpochMembers`].
+#[derive(Clone, Copy)]
+struct Tallied {
+    /// It carries [`FLAG_EPOCH_MEMBER`].
+    member: bool,
+    /// Its [`record_digest`].
+    digest: u64,
+}
+
+fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, Tallied)>> {
     let mut out = Vec::new();
     let mut lz4_scratch = Vec::new();
     let mut offset = 0usize;
@@ -907,16 +953,15 @@ fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, Option<u64>)
             break;
         }
         let record = decode_verified_payload(&hdr, payload, &mut lz4_scratch)?;
-        let member = if (hdr.flags & FLAG_EPOCH_MEMBER) == 0 {
-            None
-        } else {
-            let header: &[u8; HEAD_V2] = rest
-                .get(..HEAD_V2)
-                .and_then(|h| h.try_into().ok())
-                .ok_or_else(|| corrupt("redo header out of range"))?;
-            Some(member_digest(header))
+        let header: &[u8; HEAD_V2] = rest
+            .get(..HEAD_V2)
+            .and_then(|h| h.try_into().ok())
+            .ok_or_else(|| corrupt("redo header out of range"))?;
+        let tallied = Tallied {
+            member: (hdr.flags & FLAG_EPOCH_MEMBER) != 0,
+            digest: record_digest(header),
         };
-        out.push((record, end, member));
+        out.push((record, end, tallied));
         offset = end;
     }
 
@@ -1288,12 +1333,11 @@ struct ParityBucket {
     dirty_since_ts: AtomicU64,
     unreported_logged: [AtomicU64; 2],
     has_pending: [AtomicBool; 2],
-    /// This bucket's share of its parity's [`EpochMembers`] tally: written by the appender
-    /// holding `pending` under `Clock::publish_gate.read()`, read and reset only under
-    /// `publish_gate.write()` or once the parity is closed.
+    /// This bucket's share of its parity's [`EpochMembers::above`]: added to by the appender
+    /// holding `pending`, moved into `below` by [`Redo::switch`] once no append at or below its
+    /// checkpoint is in flight, and read once the parity is closed.
     member_count: AtomicU64,
     member_digest: AtomicU64,
-    member_max_ts: AtomicU64,
 }
 
 impl ParityBucket {
@@ -1305,14 +1349,58 @@ impl ParityBucket {
             has_pending: [AtomicBool::new(false), AtomicBool::new(false)],
             member_count: AtomicU64::new(0),
             member_digest: AtomicU64::new(0),
-            member_max_ts: AtomicU64::new(0),
         }
     }
 
-    fn reset_members(&self) {
-        self.member_count.store(0, Ordering::Release);
-        self.member_digest.store(0, Ordering::Release);
-        self.member_max_ts.store(0, Ordering::Release);
+    fn take_members(&self) -> Tally {
+        Tally {
+            count: self.member_count.swap(0, Ordering::AcqRel),
+            digest: self.member_digest.swap(0, Ordering::AcqRel),
+        }
+    }
+}
+
+/// One parity's [`EpochMembers`] bounds and `below` half. Written only while no commit publishes
+/// (`Clock::publish_gate.write()`): [`Redo::flip_epoch_parity`], [`Redo::switch`] and
+/// [`Redo::held_by_checkpoint`].
+struct ParityHalves {
+    /// The seal timestamp reserved when this parity opened: it holds the records with `ts` past it.
+    opened_at: AtomicU64,
+    floor: AtomicU64,
+    split_ts: AtomicU64,
+    below_count: AtomicU64,
+    below_digest: AtomicU64,
+}
+
+impl ParityHalves {
+    fn new(opened_at: u64) -> Self {
+        Self {
+            opened_at: AtomicU64::new(opened_at),
+            floor: AtomicU64::new(opened_at),
+            split_ts: AtomicU64::new(opened_at),
+            below_count: AtomicU64::new(0),
+            below_digest: AtomicU64::new(0),
+        }
+    }
+
+    fn open_at(&self, opened_at: u64) {
+        self.opened_at.store(opened_at, Ordering::Release);
+        self.floor.store(opened_at, Ordering::Release);
+        self.split_ts.store(opened_at, Ordering::Release);
+        self.below_count.store(0, Ordering::Release);
+        self.below_digest.store(0, Ordering::Release);
+    }
+
+    fn below(&self) -> Tally {
+        Tally {
+            count: self.below_count.load(Ordering::Acquire),
+            digest: self.below_digest.load(Ordering::Acquire),
+        }
+    }
+
+    fn set_below(&self, below: Tally) {
+        self.below_count.store(below.count, Ordering::Release);
+        self.below_digest.store(below.digest, Ordering::Release);
     }
 }
 
@@ -2558,8 +2646,8 @@ pub struct Redo {
     /// when sealing an epoch for durable flush so new-epoch writers never contend on closing-epoch
     /// stripe buffers (`no-shared-writes`, `T-T1.3.1`).
     epoch_parity: CachePadded<AtomicUsize>,
-    /// Per parity: [`EpochMembers::counted_after`] of the seal that closes it.
-    counted_after: [AtomicU64; 2],
+    /// Per parity: the bounds and `below` half of the [`EpochMembers`] of the seal that closes it.
+    halves: [ParityHalves; 2],
     /// Commit timestamp durably covered by `File::Data` checkpoints (`<= redo_durable`).
     checkpoint_durable: AtomicU64,
     /// The newest commit appended to any lane: set after its record is in its lane's pending bytes,
@@ -2677,7 +2765,10 @@ impl Redo {
                 .collect(),
             turn: CachePadded(AtomicUsize::new(turn)),
             epoch_parity: CachePadded(AtomicUsize::new(0)),
-            counted_after: [AtomicU64::new(0), AtomicU64::new(0)],
+            halves: [
+                ParityHalves::new(redo_durable),
+                ParityHalves::new(redo_durable),
+            ],
             checkpoint_durable: AtomicU64::new(checkpoint_durable),
             appended: CachePadded(AtomicU64::new(redo_durable)),
             routing_lanes: CachePadded(AtomicUsize::new(lane_count)),
@@ -3004,16 +3095,34 @@ impl Redo {
     /// `seal_for_durable_flush` so all closing-epoch writers have exited before the flip and all
     /// subsequent writers target the opposite parity (`T-T1.3.1`, `no-shared-writes`).
     ///
-    /// The parity it opens starts an empty [`EpochMembers`] tally: the seal that closed it last is
+    /// The parity it opens holds the records stamped past `opened_at`, the seal timestamp just
+    /// reserved, and starts an empty [`EpochMembers`] tally: the seal that closed it last is
     /// durable, as no seal is reserved while an earlier one is unsettled.
-    pub(crate) fn flip_epoch_parity(&self) -> usize {
+    pub(crate) fn flip_epoch_parity(&self, opened_at: u64) -> usize {
         let opened = self.current_parity() ^ 1;
-        self.parity_buckets(opened)
-            .for_each(ParityBucket::reset_members);
-        if let Some(after) = self.counted_after.get(opened) {
-            after.store(0, Ordering::Release);
+        self.parity_buckets(opened).for_each(|b| {
+            b.take_members();
+        });
+        if let Some(halves) = self.halves.get(opened) {
+            halves.open_at(opened_at);
         }
         self.epoch_parity.fetch_xor(1, Ordering::AcqRel) & 1
+    }
+
+    /// The parity holding commit `ts`, stamped while no flip ran: the open one, unless a flip
+    /// since opened it past `ts`. At most one flip runs while a commit's append is in flight, as
+    /// the seal it reserves is written only once no append at or below it is.
+    fn parity_of(&self, ts: u64) -> usize {
+        let open = self.current_parity();
+        let opened_at = self
+            .halves
+            .get(open)
+            .map_or(0, |h| h.opened_at.load(Ordering::Acquire));
+        if ts > opened_at {
+            open
+        } else {
+            open ^ 1
+        }
     }
 
     fn parity_buckets(&self, parity: usize) -> impl Iterator<Item = &ParityBucket> {
@@ -3026,21 +3135,22 @@ impl Redo {
     /// The [`EpochMembers`] of the closed parity, which the reserved seal in flight seals.
     fn sealed_members(&self) -> Result<EpochMembers> {
         let closed = self.current_parity() ^ 1;
-        let mut members = EpochMembers {
-            counted_after: self
-                .counted_after
-                .get(closed)
-                .map_or(0, |a| a.load(Ordering::Acquire)),
-            ..EpochMembers::default()
-        };
+        let halves = self.halves.get(closed).ok_or_else(missing)?;
+        let mut above = Tally::default();
         for bucket in self.parity_buckets(closed) {
-            members.count = members
-                .count
-                .checked_add(bucket.member_count.load(Ordering::Acquire))
+            above = above
+                .join(Tally {
+                    count: bucket.member_count.load(Ordering::Acquire),
+                    digest: bucket.member_digest.load(Ordering::Acquire),
+                })
                 .ok_or(LimboError::IntegerOverflow)?;
-            members.digest ^= bucket.member_digest.load(Ordering::Acquire);
         }
-        Ok(members)
+        Ok(EpochMembers {
+            floor: halves.floor.load(Ordering::Acquire),
+            split_ts: halves.split_ts.load(Ordering::Acquire),
+            below: halves.below(),
+            above,
+        })
     }
 
     /// Appends a framed `MAGIC_V2` record into the caller's thread-local stripe on `lane`
@@ -3054,7 +3164,7 @@ impl Redo {
     /// Parallel off-`Clock::publish` append for commits whose `ts` and `turn` were stamped under
     /// `Clock::publish` + `begin_in_flight` while holding `gate.read()` (`T-T1.3.1`).
     pub(crate) fn push_framed_parallel(&self, ready: ReadyFrame<'_>, turn: usize) -> Result<()> {
-        let parity = self.current_parity();
+        let parity = self.parity_of(ready.ts);
         self.push_framed_inner(ready, turn, parity, false)
     }
 
@@ -3153,13 +3263,10 @@ impl Redo {
                 }
             }
             turn_buf.index.push((ts, off_u32, total_u32));
-            if rec_epoch_member {
-                bucket.member_count.fetch_add(1, Ordering::Relaxed);
-                bucket
-                    .member_digest
-                    .fetch_xor(member_digest(&header), Ordering::Relaxed);
-                bucket.member_max_ts.fetch_max(ts, Ordering::Relaxed);
-            }
+            bucket.member_count.fetch_add(1, Ordering::Relaxed);
+            bucket
+                .member_digest
+                .fetch_xor(record_digest(&header), Ordering::Relaxed);
             if let Some(flag) = bucket.has_pending.get(turn) {
                 if !flag.load(Ordering::Relaxed) {
                     flag.store(true, Ordering::Release);
@@ -3196,30 +3303,43 @@ impl Redo {
     /// a checkpoint refused after its switch: they are all older than now, so that turn is the one
     /// cut and appends stay where they go.
     ///
-    /// The checkpoint holds every epoch member appended so far, so the open parity's
-    /// [`EpochMembers`] tally restarts past them: a seal reserved later vouches only for members
-    /// the redo log alone holds.
-    pub fn switch(&self) -> usize {
+    /// Once no append at or below `checkpoint_ts` is in flight, the open parity's
+    /// [`EpochMembers::above`] moves into its `below` and `split_ts` becomes `checkpoint_ts`: until
+    /// the checkpoint is durable ([`Redo::held_by_checkpoint`]) only the redo log holds those
+    /// commits, so a seal reserved later still vouches for them.
+    pub fn switch(&self, checkpoint_ts: u64) -> Result<usize> {
+        self.wait_in_flight_through(checkpoint_ts)?;
         let open = self.current_parity();
-        let appended = self
-            .parity_buckets(open)
-            .map(|b| b.member_max_ts.load(Ordering::Acquire))
-            .max()
-            .unwrap_or(0);
-        if let Some(after) = self.counted_after.get(open) {
-            after.fetch_max(appended, Ordering::AcqRel);
+        let halves = self.halves.get(open).ok_or_else(missing)?;
+        let mut below = halves.below();
+        for bucket in self.parity_buckets(open) {
+            below = below
+                .join(bucket.take_members())
+                .ok_or(LimboError::IntegerOverflow)?;
         }
-        self.parity_buckets(open).for_each(|b| {
-            b.member_count.store(0, Ordering::Release);
-            b.member_digest.store(0, Ordering::Release);
-        });
+        halves.set_below(below);
+        halves.split_ts.store(checkpoint_ts, Ordering::Release);
         let from = self.turn.load(Ordering::Acquire);
         let other = 1usize.saturating_sub(from);
         if self.held(other) > 0 {
-            return other;
+            return Ok(other);
         }
         self.turn.store(other, Ordering::Release);
-        from
+        Ok(from)
+    }
+
+    /// Checkpoint `checkpoint_ts` is durable (call while no commit publishes, before its cut): it
+    /// holds the open parity's `below` if it was taken at or after that parity's `split_ts`, and a
+    /// recovery starts at or after it, so a seal reserved later vouches only for what is above it.
+    pub fn held_by_checkpoint(&self, checkpoint_ts: u64) {
+        let Some(halves) = self.halves.get(self.current_parity()) else {
+            return;
+        };
+        let split_ts = halves.split_ts.load(Ordering::Acquire);
+        if split_ts <= checkpoint_ts {
+            halves.set_below(Tally::default());
+            halves.floor.store(split_ts, Ordering::Release);
+        }
     }
 
     /// The bytes turn `turn`'s files hold, flushed or pending (exact across all stripes).
@@ -3636,14 +3756,15 @@ impl Redo {
             let mut drained_last = 0u64;
             let mut total_bytes = 0usize;
             let mut folded_logged = 0u64;
-            // Probe the frozen opposite parity first, then the active parity; any bucket whose
+            // Every stripe's frozen opposite parity before any stripe's active one, so the closed
+            // epoch's records precede the open one's on disk; any bucket whose
             // `dirty_since_ts > safe_ceiling` holds exclusively post-seal records and is skipped
             // lock-free without ever contending with concurrent new-epoch writers.
             let closed_parity = self.current_parity() ^ 1;
             let parity_order = [closed_parity, closed_parity ^ 1];
 
-            for stripe in &lane.stripes {
-                for parity in parity_order {
+            for parity in parity_order {
+                for stripe in &lane.stripes {
                     let Some(bucket) = stripe.buckets.get(parity) else {
                         continue;
                     };
@@ -4138,12 +4259,12 @@ impl Redo {
     }
 }
 
-/// A redo file's records as recovery read them, each with the offset its bytes end at and, for a
-/// record carrying [`FLAG_EPOCH_MEMBER`], its [`member_digest`].
+/// A redo file's records as recovery read them, each with the offset its bytes end at and how it
+/// counts toward a seal's [`EpochMembers`].
 pub struct Found {
     pub lane: usize,
     pub turn: usize,
-    records: Vec<(Record, u64, Option<u64>)>,
+    records: Vec<(Record, u64, Tallied)>,
 }
 
 impl Found {
@@ -4166,11 +4287,11 @@ pub fn read(disk: &dyn Disk) -> Result<Vec<Found>> {
         let n = disk.read_at(file, 0, &mut bytes)?;
         bytes.truncate(n);
         let mut records = Vec::new();
-        for (record, end, member) in decode_spans_flagged(&bytes)? {
+        for (record, end, tallied) in decode_spans_flagged(&bytes)? {
             records.push((
                 record,
                 u64::try_from(end).map_err(|_| LimboError::IntegerOverflow)?,
-                member,
+                tallied,
             ));
         }
         Ok(Found {
@@ -4233,28 +4354,33 @@ fn extract_epoch_seal(record: &Record) -> Result<Option<(u64, EpochMembers)>> {
     Ok(found_seal)
 }
 
-/// Whether the members recovery read vouch for `seal`: those in
-/// `(max(from_ts, counted_after, t), seal_ts)` match its count and digest. `members` is sorted by
-/// timestamp.
-fn seal_holds(members: &[(u64, u64)], seal: (u64, u64, EpochMembers), t: u64) -> bool {
-    let (from_ts, seal_ts, vouched) = seal;
-    let floor = from_ts.max(vouched.counted_after).max(t);
-    let first = members.partition_point(|&(ts, _)| ts <= floor);
-    let mut count = 0u64;
-    let mut digest = 0u64;
-    for &(_, d) in members
+/// Whether the records recovery read after checkpoint `t` vouch for `seal` ([`EpochMembers`]):
+/// those in `(t, seal_ts)` match `above` when `t >= split_ts`, and those in
+/// `(max(floor, t), seal_ts)` match `below` and `above` together when `t < split_ts`. `read` is
+/// every non-seal record's `(ts, digest)`, sorted by timestamp.
+fn seal_holds(read: &[(u64, u64)], seal: (u64, u64, EpochMembers), t: u64) -> bool {
+    let (_, seal_ts, vouched) = seal;
+    let (floor, want) = if t >= vouched.split_ts {
+        (t, Some(vouched.above))
+    } else {
+        (vouched.floor.max(t), vouched.below.join(vouched.above))
+    };
+    let Some(want) = want else {
+        return false;
+    };
+    let first = read.partition_point(|&(ts, _)| ts <= floor);
+    let mut got = Tally::default();
+    for &(_, digest) in read
         .get(first..)
         .unwrap_or_default()
         .iter()
         .take_while(|&&(ts, _)| ts < seal_ts)
     {
-        let Some(next) = count.checked_add(1) else {
+        if got.add(digest).is_err() {
             return false;
-        };
-        count = next;
-        digest ^= d;
+        }
     }
-    count == vouched.count && digest == vouched.digest
+    got == want
 }
 
 /// Recovery classification of a decoded redo record in [`merge`].
@@ -4290,7 +4416,7 @@ enum MergeRecordKind {
 pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
     let mut after: Vec<(u64, MergeRecordKind)> = Vec::new();
     let mut seals: Vec<(u64, u64, EpochMembers)> = Vec::new();
-    let mut members: Vec<(u64, u64)> = Vec::new();
+    let mut read: Vec<(u64, u64)> = Vec::new();
     for f in &found {
         let mut floor = 0u64;
         let mut pending_epoch: Vec<u64> = Vec::new();
@@ -4301,13 +4427,16 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
             .iter()
             .skip_while(|(r, _, _)| r.ts <= t)
             .take_while(|(r, _, _)| r.ts > t);
-        for (record, _, member) in fresh {
+        for (record, _, tallied) in fresh {
             let seal_from = extract_epoch_seal(record)?;
-            match (*member, seal_from) {
-                (Some(_), Some(_)) => {
+            if seal_from.is_none() {
+                read.push((record.ts, tallied.digest));
+            }
+            match (tallied.member, seal_from) {
+                (true, Some(_)) => {
                     return Err(corrupt("epoch seal must not carry FLAG_EPOCH_MEMBER"));
                 }
-                (Some(digest), None) => {
+                (true, None) => {
                     if record.ts <= floor {
                         return Err(LimboError::Corrupt(format!(
                             "versioned storage: redo lane {} turn {} holds epoch commit {} at or \
@@ -4323,9 +4452,8 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
                     }
                     pending_epoch_max = pending_epoch_max.max(record.ts);
                     pending_epoch.push(record.ts);
-                    members.push((record.ts, digest));
                 }
-                (None, Some((from_ts, vouched))) => {
+                (false, Some((from_ts, vouched))) => {
                     if record.ts <= floor {
                         return Err(LimboError::Corrupt(format!(
                             "versioned storage: redo lane {} turn {} holds epoch seal {} after \
@@ -4356,7 +4484,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
                     after.push((record.ts, MergeRecordKind::Seal));
                     floor = record.ts;
                 }
-                (None, None) => {
+                (false, None) => {
                     if record.ts <= floor {
                         return Err(LimboError::Corrupt(format!(
                             "versioned storage: redo lane {} turn {} holds commit {} after {floor}",
@@ -4391,8 +4519,8 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
     after.sort_unstable_by_key(|&(ts, _)| ts);
     // A seal whose members recovery did not read in full (a power cut dropped the sector one
     // went to) bridges nothing: `newest` stops before the members it lost.
-    members.sort_unstable_by_key(|&(ts, _)| ts);
-    seals.retain(|&seal| seal_holds(&members, seal, t));
+    read.sort_unstable_by_key(|&(ts, _)| ts);
+    seals.retain(|&seal| seal_holds(&read, seal, t));
     seals.sort_unstable_by_key(|&(from_ts, seal_ts, _)| (from_ts, seal_ts));
 
     let mut newest = t;
@@ -4726,7 +4854,7 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(redo.durable(), 400);
-        assert_eq!(redo.switch(), 0);
+        assert_eq!(redo.switch(400).unwrap(), 0);
         let lane = redo.lane();
         redo.append(lane, 401, &ops(2)).unwrap();
         redo.sync(&*disk, lane, 401).unwrap();
@@ -5003,7 +5131,7 @@ mod tests {
             .unwrap();
         // `seal_for_durable_flush` reserves `EpochSeal(0, 4)` and flips the parity under
         // `publish_gate.write()`, before any commit past 4 is stamped.
-        let _ = redo.flip_epoch_parity();
+        let _ = redo.flip_epoch_parity(4);
         // Commit 5 is already buffered on lane 0 past `seal_ts = 4` (and advertised in `appended`).
         redo.push_framed_parallel(redo.ready_framed(LaneId(0), 5, &f5, &r5).unwrap(), 0)
             .unwrap();
@@ -5044,7 +5172,7 @@ mod tests {
             .unwrap();
 
         // Simulate `seal_for_durable_flush` flipping parity before releasing `publish_gate.write()`.
-        let closed = redo.flip_epoch_parity();
+        let closed = redo.flip_epoch_parity(4);
         assert_eq!(closed, p0);
         let p1 = redo.current_parity();
         assert_ne!(p0, p1);
@@ -5082,7 +5210,7 @@ mod tests {
         );
 
         // Subsequent flush drains `p1` cleanly and seals at `ts = 7`.
-        let _ = redo.flip_epoch_parity();
+        let _ = redo.flip_epoch_parity(7);
         redo.sync_all_arc_with_seal(&disk, 7, Some((4, 7))).unwrap();
         assert_eq!(held(&*disk, 0, 0), vec![2, 3, 4, 6, 7]);
         let replay2 = merge(read(&*disk).unwrap(), 1, 0).unwrap();
@@ -5189,7 +5317,10 @@ mod tests {
         assert_eq!(member8.len(), 512);
         let member9 = encode_epoch_member(9, &ops(9)).unwrap();
         let (stale3, _) = record_of_len(3, 512);
-        let members = epoch_members(0, [member8.as_slice(), member9.as_slice()]).unwrap();
+        let members = EpochMembers {
+            above: tally([member8.as_slice(), member9.as_slice()]).unwrap(),
+            ..EpochMembers::default()
+        };
         let seal = encode(
             11,
             &[Op::EpochSeal {
@@ -5211,8 +5342,13 @@ mod tests {
         encode_epoch_member(ts, &ops(u8::try_from(ts).unwrap())).unwrap()
     }
 
-    fn seal(from_ts: u64, seal_ts: u64, counted_after: u64, members: &[&Vec<u8>]) -> Vec<u8> {
-        let members = epoch_members(counted_after, members.iter().map(|m| m.as_slice())).unwrap();
+    fn seal(from_ts: u64, seal_ts: u64, floor: u64, records: &[&Vec<u8>]) -> Vec<u8> {
+        let members = EpochMembers {
+            floor,
+            split_ts: floor,
+            below: Tally::default(),
+            above: tally(records.iter().map(|m| m.as_slice())).unwrap(),
+        };
         encode(seal_ts, &[Op::EpochSeal { from_ts, members }]).unwrap()
     }
 
@@ -5264,9 +5400,10 @@ mod tests {
     /// Do: members 9 (lane 0) and 12 (lane 1) appended, a checkpoint at 12 switches turns, member
     /// 15 appended (lane 0), then the seal flushes as `EpochSeal(7, 16)`; merge after 12 and,
     /// as if that checkpoint never became durable, after 7. Expect: both admit the seal
-    /// (`newest` 16): it vouches for member 15 alone, past the checkpoint holding 9 and 12. With
-    /// a stale checkpointed record where member 15 went, merge after 12 refuses it (`newest` 12)
-    /// (`T-T1.3.1`).
+    /// (`newest` 16). With member 12 or member 9 dropped by a power cut, merge after 7 refuses it
+    /// (`newest` 7), as nothing durable holds them, while merge after 12 admits it: the checkpoint
+    /// holds them. With a stale checkpointed record where member 15 went, merge after 12 refuses
+    /// it (`newest` 12) (`T-T1.3.1`).
     #[test]
     fn p1_a_seal_vouches_only_for_members_past_a_checkpoint_inside_it() {
         let disk: Arc<dyn Disk> = Arc::new(Simulated::new(71, 2).unwrap());
@@ -5286,14 +5423,27 @@ mod tests {
         push(0, 9, 0);
         push(1, 12, 0);
         redo.sync_all(&*disk, 12).unwrap();
-        assert_eq!(redo.switch(), 0);
+        assert_eq!(redo.switch(12).unwrap(), 0);
         push(0, 15, 1);
-        let _ = redo.flip_epoch_parity();
+        let _ = redo.flip_epoch_parity(16);
         redo.sync_all_arc_with_seal(&disk, 16, Some((7, 16)))
             .unwrap();
         assert_eq!(held(&*disk, 0, 1), vec![15, 16]);
         assert_eq!(merge(read(&*disk).unwrap(), 2, 12).unwrap().newest, 16);
         assert_eq!(merge(read(&*disk).unwrap(), 2, 7).unwrap().newest, 16);
+
+        let lane1 = File::Redo { lane: 1, turn: 0 };
+        let mut m12 = vec![0u8; usize::try_from(disk.len(lane1).unwrap()).unwrap()];
+        disk.read_at(lane1, 0, &mut m12).unwrap();
+        drop_first_record(&*disk, lane1, m12.len());
+        assert_eq!(merge(read(&*disk).unwrap(), 2, 7).unwrap().newest, 7);
+        assert_eq!(merge(read(&*disk).unwrap(), 2, 12).unwrap().newest, 16);
+        disk.write_sync(lane1, 0, &m12).unwrap();
+        let lane0 = File::Redo { lane: 0, turn: 0 };
+        let m9_len = usize::try_from(disk.len(lane0).unwrap()).unwrap();
+        drop_first_record(&*disk, lane0, m9_len);
+        assert_eq!(merge(read(&*disk).unwrap(), 2, 7).unwrap().newest, 7);
+        assert_eq!(merge(read(&*disk).unwrap(), 2, 12).unwrap().newest, 16);
 
         let turn1 = File::Redo { lane: 0, turn: 1 };
         let m15_len = usize::try_from(disk.len(turn1).unwrap()).unwrap() - EPOCH_SEAL_RECORD_LEN;
@@ -5301,5 +5451,129 @@ mod tests {
         disk.write_sync(turn1, 0, &stale3).unwrap();
         assert_eq!(held(&*disk, 0, 1), vec![3, 16]);
         assert_eq!(merge(read(&*disk).unwrap(), 2, 12).unwrap().newest, 12);
+    }
+
+    /// Do: a valid `MAGIC_V2` record, then a genuine retired v1 record (`b"ARDO"`, its body length
+    /// and the XXH3 of its body, then the body) at offset > 0. Expect: decoding fails closed with
+    /// `Corrupt`, as the file mixes formats rather than ending in a torn tail
+    /// (`docs/design/engine.md` §16.1).
+    #[test]
+    fn p1_an_authenticated_retired_v1_record_past_a_record_is_corrupt() {
+        let body = b"a retired v1 body".as_slice();
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&0x4f44_5241u32.to_le_bytes());
+        v1.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+        v1.extend_from_slice(&twox_hash::XxHash3_64::oneshot(body).to_le_bytes());
+        v1.extend_from_slice(body);
+        let bytes = [encode(5, &ops(5)).unwrap(), v1].concat();
+        assert!(matches!(decode_spans(&bytes), Err(LimboError::Corrupt(_))));
+    }
+
+    fn parallel(redo: &Redo, lane: usize, ts: u64, turn: usize) {
+        let o = ops(u8::try_from(ts).unwrap());
+        let mut raw = Vec::new();
+        for op in &o {
+            encode_op_into(&mut raw, op).unwrap();
+        }
+        let frame = PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap())
+            .unwrap()
+            .with_epoch_member();
+        let ready = redo.ready_framed(LaneId(lane), ts, &frame, &raw).unwrap();
+        redo.push_framed_parallel(ready, turn).unwrap();
+    }
+
+    /// Overwrites the record at offset 0 of `file` with a stale checkpointed commit 1 of the same
+    /// length: the sector the record went to was dropped by a power cut that reordered sectors.
+    fn drop_first_record(disk: &dyn Disk, file: File, len: usize) {
+        let (stale, _) = record_of_len(1, len);
+        disk.write_sync(file, 0, &stale).unwrap();
+    }
+
+    /// Do: members 8 and 9 (lane 1), then serial commit 10 (lane 0, no `FLAG_EPOCH_MEMBER`)
+    /// appended while the epoch from 7 is unsealed, then the seal flushes as `EpochSeal(7, 11)`;
+    /// a power cut drops serial commit 10's sector (offset 0 of lane 0's file); merge after 7.
+    /// Expect: the seal vouches for serial commit 10 too, so it is refused: `newest` stays 7 and
+    /// nothing is replayed. Intact, the seal holds and 8, 9 and 10 replay (`T-T1.3.1`).
+    #[test]
+    fn p1_a_seal_refuses_a_lost_serial_commit_inside_it() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(73, 2).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0], [0, 0]], 0, 0, 0).unwrap());
+        parallel(&redo, 1, 8, 0);
+        parallel(&redo, 1, 9, 0);
+        redo.append(LaneId(0), 10, &ops(10)).unwrap();
+        let _ = redo.flip_epoch_parity(11);
+        redo.sync_all_arc_with_seal(&disk, 11, Some((7, 11)))
+            .unwrap();
+        assert_eq!(held(&*disk, 0, 0), vec![10, 11]);
+        let intact = merge(read(&*disk).unwrap(), 2, 7).unwrap();
+        assert_eq!(intact.newest, 11);
+        let got: Vec<u64> = intact.records.iter().map(|r| r.ts).collect();
+        assert_eq!(got, vec![8, 9, 10]);
+
+        let lane0 = File::Redo { lane: 0, turn: 0 };
+        let s10_len = usize::try_from(disk.len(lane0).unwrap()).unwrap() - EPOCH_SEAL_RECORD_LEN;
+        drop_first_record(&*disk, lane0, s10_len);
+        assert_eq!(held(&*disk, 0, 0), vec![1, 11]);
+        let replay = merge(read(&*disk).unwrap(), 2, 7).unwrap();
+        assert_eq!(replay.newest, 7);
+        assert!(replay.records.is_empty());
+    }
+
+    /// Do: after checkpoint 1, serial commit 2 and member 3 (lane 1), member 4 (lane 0), then a
+    /// checkpoint at 4 switches turns and is refused (never durable), then the seal flushes as
+    /// `EpochSeal(2, 5)`; a power cut drops member 4's sector; merge after 1. Expect: the seal
+    /// still vouches for member 4, as no checkpoint holds it: it is refused and `newest` is 2.
+    /// Intact, it holds and `newest` is 5 (`T-T1.3.1`).
+    #[test]
+    fn p1_a_refused_checkpoint_leaves_its_members_vouched_for() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(79, 2).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0], [0, 0]], 0, 0, 0).unwrap());
+        redo.append(LaneId(1), 2, &ops(2)).unwrap();
+        parallel(&redo, 1, 3, 0);
+        parallel(&redo, 0, 4, 0);
+        assert_eq!(redo.switch(4).unwrap(), 0);
+        let _ = redo.flip_epoch_parity(5);
+        redo.sync_all_arc_with_seal(&disk, 5, Some((2, 5))).unwrap();
+        assert_eq!(held(&*disk, 0, 0), vec![4]);
+        assert_eq!(held(&*disk, 0, 1), vec![5]);
+        assert_eq!(merge(read(&*disk).unwrap(), 2, 1).unwrap().newest, 5);
+
+        let lane0 = File::Redo { lane: 0, turn: 0 };
+        let m4_len = usize::try_from(disk.len(lane0).unwrap()).unwrap();
+        drop_first_record(&*disk, lane0, m4_len);
+        let replay = merge(read(&*disk).unwrap(), 2, 1).unwrap();
+        assert_eq!(replay.newest, 2);
+        let got: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
+        assert_eq!(got, vec![2]);
+    }
+
+    /// Do: members 8 and 9 (lane 1), a checkpoint at 9 switches turns and becomes durable, member
+    /// 10 (lane 0), a checkpoint at 11 switches back and is refused, member 12 (lane 1), then the
+    /// seal flushes as `EpochSeal(7, 13)`; merge after 9 (the durable checkpoint). Expect: intact,
+    /// the seal holds (`newest` 13); with member 10's sector dropped it is refused and `newest`
+    /// stays 9 (`T-T1.3.1`).
+    #[test]
+    fn p1_a_refused_checkpoint_after_a_durable_one_leaves_its_members_vouched_for() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(83, 2).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0], [0, 0]], 0, 0, 0).unwrap());
+        parallel(&redo, 1, 8, 0);
+        parallel(&redo, 1, 9, 0);
+        assert_eq!(redo.switch(9).unwrap(), 0);
+        redo.held_by_checkpoint(9);
+        parallel(&redo, 0, 10, 1);
+        assert_eq!(redo.switch(11).unwrap(), 0);
+        parallel(&redo, 1, 12, 1);
+        let _ = redo.flip_epoch_parity(13);
+        redo.sync_all_arc_with_seal(&disk, 13, Some((7, 13)))
+            .unwrap();
+        assert_eq!(held(&*disk, 0, 1), vec![10, 13]);
+        assert_eq!(merge(read(&*disk).unwrap(), 2, 9).unwrap().newest, 13);
+
+        let lane0 = File::Redo { lane: 0, turn: 1 };
+        let m10_len = usize::try_from(disk.len(lane0).unwrap()).unwrap() - EPOCH_SEAL_RECORD_LEN;
+        drop_first_record(&*disk, lane0, m10_len);
+        let replay = merge(read(&*disk).unwrap(), 2, 9).unwrap();
+        assert_eq!(replay.newest, 9);
+        assert!(replay.records.is_empty());
     }
 }

@@ -422,14 +422,14 @@ fn w4_c2a_refused_retried_checkpoint_and_mixed_turn_earliest_undurable() {
         assert_eq!(disk.lane_syncs(0), 1);
 
         // Checkpoint 1 switches 0 -> 1 and is refused before cut.
-        assert_eq!(redo.switch(), 0);
+        assert_eq!(redo.switch(1).unwrap(), 0);
         // Commit 2 lands in turn 1 without being flushed yet (`pending = [[], [2]]`).
         push_ops(&redo, l0, 2, &[put_op(b"b", b"2")]).unwrap();
         assert_eq!(redo.durable(), 1);
 
         // Retry checkpoint 2 sees held(0) > 0, returns 0 without switching turn, and cuts turn 0
         // covering ts = 2.
-        assert_eq!(redo.switch(), 0);
+        assert_eq!(redo.switch(2).unwrap(), 0);
         let syncs_before_cut = disk.total_syncs();
         redo.cut(&disk, 0, 2).unwrap();
         assert_eq!(redo.checkpoint_durable(), 2);
@@ -466,7 +466,7 @@ fn w4_c2a_refused_retried_checkpoint_and_mixed_turn_earliest_undurable() {
         let l1 = redo.lane();
 
         push_ops(&redo, l0, 1, &[put_op(b"k1", b"1")]).unwrap();
-        assert_eq!(redo.switch(), 0);
+        assert_eq!(redo.switch(1).unwrap(), 0);
         push_ops(&redo, l0, 2, &[put_op(b"k2", &[b'x'; 17])]).unwrap();
         push_ops(&redo, l0, 3, &[put_op(b"k3", &[b'y'; 129])]).unwrap();
         push_ops(&redo, l0, 4, &[put_op(b"k4", &[b'z'; 5])]).unwrap();

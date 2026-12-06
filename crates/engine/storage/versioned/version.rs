@@ -6079,7 +6079,7 @@ impl Clock {
     /// `T-T1.3.1`).
     pub(crate) fn seal_for_durable_flush(
         &self,
-        on_reserve: impl FnOnce(),
+        on_reserve: impl FnOnce(Ts),
     ) -> Result<(Ts, Option<(Ts, Ts)>)> {
         self.seal_for_flush(true, on_reserve)
     }
@@ -6088,13 +6088,13 @@ impl Clock {
     /// not yet durable, else `(published_ts, None)`. Checked under `publish_gate.write()`, so a
     /// reservation settling after the caller saw it never makes this reserve one.
     pub(crate) fn reserved_seal_for_durable_flush(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
-        self.seal_for_flush(false, || {})
+        self.seal_for_flush(false, |_| {})
     }
 
     fn seal_for_flush(
         &self,
         may_reserve: bool,
-        on_reserve: impl FnOnce(),
+        on_reserve: impl FnOnce(Ts),
     ) -> Result<(Ts, Option<(Ts, Ts)>)> {
         if !self.has_unsettled_seal() {
             return Ok((self.visible.load(Ordering::Acquire), None));
@@ -6122,7 +6122,7 @@ impl Clock {
             self.parallel_max_ts.store(seal_ts, Ordering::Release);
         }
         self.pending_seal_from.store(u64::MAX, Ordering::Release);
-        on_reserve();
+        on_reserve(seal_ts);
         Ok((seal_ts, Some((from_ts, seal_ts))))
     }
 
@@ -19223,7 +19223,7 @@ mod tests {
         assert!(clock.has_unsettled_seal());
         // Reserve the `Op::EpochSeal` timestamp (before disk write/fsync finishes).
         let mut flipped = 0;
-        let (seal_ts, seal) = clock.seal_for_durable_flush(|| flipped += 1).unwrap();
+        let (seal_ts, seal) = clock.seal_for_durable_flush(|_| flipped += 1).unwrap();
         assert_eq!(seal, Some((0, seal_ts)));
         assert_eq!(flipped, 1, "a fresh reservation runs its callback once");
         assert!(
@@ -19237,7 +19237,7 @@ mod tests {
         );
         // Asking again returns the same reservation without running the callback.
         assert_eq!(
-            clock.seal_for_durable_flush(|| flipped += 1).unwrap(),
+            clock.seal_for_durable_flush(|_| flipped += 1).unwrap(),
             (seal_ts, Some((0, seal_ts)))
         );
         assert_eq!(flipped, 1);
