@@ -89,6 +89,10 @@ pub struct Storage {
     /// ([`Switch::tell_next_publish_wait`]).
     #[cfg(test)]
     publish_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// A test's pause of the next fast rowid point read ([`Switch::pause_next_fast_read`]): told
+    /// when it paused, and what lets it go on.
+    #[cfg(test)]
+    fast_read_pause: Mutex<Option<CommitPause>>,
     /// Backing [`Simulated`] disk for deterministic fault-injection tests on in-memory storage.
     #[cfg(test)]
     sim: Option<Arc<Simulated>>,
@@ -190,6 +194,8 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         commit_pause: Mutex::new(None),
         #[cfg(test)]
         publish_wait: Mutex::new(None),
+        #[cfg(test)]
+        fast_read_pause: Mutex::new(None),
         #[cfg(test)]
         sim: sim_handle,
     }))
@@ -300,6 +306,14 @@ impl Storage {
     /// Newest published commit timestamp.
     pub fn newest(&self) -> Ts {
         self.db.newest()
+    }
+
+    /// [`Storage::newest`] without the publish gate, so a read fence never waits on a writer:
+    /// never past a commit still publishing, never back, and behind `newest` only by
+    /// parallel-epoch commits no seal has folded in yet (`newest` folds them in).
+    #[inline]
+    pub fn latest_published(&self) -> Ts {
+        self.db.v.clock.published()
     }
 
     /// Highest commit timestamp guaranteed durable on disk (`F_FULLFSYNC`).
@@ -1488,6 +1502,30 @@ impl Switch {
         (entered_rx, release_tx)
     }
 
+    /// A test's pause of the next fast rowid point read ([`Switch::read_rowid_point_fast`]), once
+    /// its first schema cookie check passed and before it pins its snapshot (`AC-NS.2.1`): a
+    /// receiver told when it has paused, and a sender that lets it go on (or is dropped).
+    #[cfg(test)]
+    pub(crate) fn pause_next_fast_read(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.storage.fast_read_pause.lock() = Some((entered, release));
+        (entered_rx, release_tx)
+    }
+
+    /// A fast rowid point read is about to pin its snapshot: paused here if a test asked
+    /// ([`Switch::pause_next_fast_read`]).
+    #[cfg(test)]
+    fn fast_read_paused(&self) {
+        let pause = self.storage.fast_read_pause.lock().take();
+        if let Some((entered, release)) = pause {
+            entered.send(()).ok();
+            release.recv().ok();
+        }
+    }
+
     /// Drops a pause no build took: its test hears the build ended without pausing.
     #[cfg(test)]
     pub(crate) fn clear_build_pause(&self) {
@@ -1862,12 +1900,17 @@ impl Switch {
         Ok(true)
     }
 
-    /// Executes a single-table autocommit `FULL`-durability `SeekRowid` point lookup directly on
-    /// the versioned B-link tree under a pinned safe durable snapshot (`AC-NS.2.1`), invoking
-    /// `decode` on the validated record bytes when found and non-overflowing. Returns
-    /// [`FastRowidOutcome::Fallback`] whenever any precondition does not hold (active explicit
-    /// transaction, schema cookie mismatch, `synchronous != FULL`, unsafe SSI snapshot, overflow
-    /// row, or missing tree) so the caller runs standard VDBE with zero semantic divergence.
+    /// Executes a single-table autocommit `SeekRowid` point lookup directly on the versioned
+    /// B-link tree (`AC-NS.2.1`), invoking `decode` on the validated record bytes when found and
+    /// non-overflowing. It reads the snapshot the standard path's read would ([`Switch::cursor`]):
+    /// at `FULL`, a pinned safe durable snapshot; in the other modes, which never wait on
+    /// durability to read, every commit published now, an answer at `OFF` marked externally
+    /// visible as [`Switch::own_snapshot`] marks it, so a later `FULL` read on any connection
+    /// waits for what it showed. Returns [`FastRowidOutcome::Fallback`] whenever any
+    /// precondition does not hold (active explicit transaction, a schema cookie that does not
+    /// match before and after the snapshot is pinned, a `FULL` read that must wait on durability,
+    /// unsafe SSI snapshot, overflow row, or missing tree) so the caller runs standard VDBE with
+    /// zero semantic divergence.
     #[inline]
     pub(crate) fn read_rowid_point_fast(
         &self,
@@ -1877,8 +1920,12 @@ impl Switch {
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
-        if self.sync_mode() != SyncMode::Full
-            || self.owes.load(Ordering::Acquire) != 0
+        let mode = self.sync_mode();
+        let durable_read = match mode {
+            SyncMode::Full => true,
+            SyncMode::Off | SyncMode::Deferred => false,
+        };
+        if (durable_read && self.owes.load(Ordering::Acquire) != 0)
             || !self.storage.schema_cookie_matches(schema_cookie)
         {
             return Ok(FastRowidOutcome::Fallback);
@@ -1916,7 +1963,14 @@ impl Switch {
                 acquired
             }
         };
-        let Some(snap) = self.db.v.clock.pin_leased_durable_read_snapshot(slot)? else {
+        #[cfg(test)]
+        self.fast_read_paused();
+        let pinned = if durable_read {
+            self.db.v.clock.pin_leased_durable_read_snapshot(slot)?
+        } else {
+            self.db.v.clock.pin_leased_latest_read_snapshot(slot)?
+        };
+        let Some(snap) = pinned else {
             return Ok(FastRowidOutcome::Fallback);
         };
 
@@ -1929,7 +1983,11 @@ impl Switch {
         }
         let guard = LeasedUnpinGuard(&self.db.v.clock, slot);
 
-        let safe = !self.needs_latest_snapshot(snap.start, false)
+        // A DDL committing between the first cookie check and the pin is in `snap`; the cookie
+        // read again after the pin catches it, so the plan never decodes a record it was not
+        // compiled for.
+        let safe = self.storage.schema_cookie_matches(schema_cookie)
+            && !(durable_read && self.needs_latest_snapshot(snap.start, false))
             && (!is_ssi
                 || (self.db.v.clock.max_out_first_commit_ts() <= snap.start
                     && self.db.v.clock.has_no_older_open_txn(snap.start)));
@@ -1977,11 +2035,15 @@ impl Switch {
             }
         }
 
-        Ok(match read_res {
+        let outcome = match read_res {
             Some(true) => FastRowidOutcome::Found,
-            Some(false) => FastRowidOutcome::Fallback,
+            Some(false) => return Ok(FastRowidOutcome::Fallback),
             None => FastRowidOutcome::NotFound,
-        })
+        };
+        if mode == SyncMode::Off {
+            self.db.record_unflushed_external(snap.start);
+        }
+        Ok(outcome)
     }
 
     /// A cursor on the tree at `root_page`, in the connection's transaction: keyed by rowid, or by

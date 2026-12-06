@@ -2578,7 +2578,7 @@ const ROWID_INLINE_TREES: usize = 4;
 /// Allocator baseline observed when a transaction first registered on a table tree.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RowidBaseline {
-    /// The allocator was not yet seeded (`initialized == false`) when this transaction entered.
+    /// The allocator was not yet [`RowidSeeding::Ready`] when this transaction entered.
     Uninitialized,
     /// The allocator was seeded with `max_rowid == max` when this transaction entered.
     Initialized(i64),
@@ -2608,7 +2608,9 @@ impl RowidTreeTrack {
     fn has_bump_at(baseline: RowidBaseline, saved_max: Option<i64>) -> bool {
         match (baseline, saved_max) {
             (RowidBaseline::Initialized(init), Some(saved)) => saved > init,
-            (RowidBaseline::Uninitialized, Some(saved)) => saved > 0,
+            // Found unseeded, any rowid it touched seeded the allocator or sits in a shard's
+            // observed rowids, either of which its rollback must undo.
+            (RowidBaseline::Uninitialized, Some(_)) => true,
             (_, None) => false,
         }
     }
@@ -5124,10 +5126,14 @@ impl Clock {
         }
     }
 
-    /// The newest commit published now (lane g7s2-19, `AC-NS.2.1`). A commit's work under the
-    /// publish lock (the pager's header among it, `durable::Database::commit_with`) happens
-    /// before its timestamp is published, so whatever begins after this read sees the work of
-    /// every commit up to it.
+    /// The newest commit published now (lane g7s2-19, `AC-NS.2.1`), read without the publish
+    /// gate: `visible`, which a commit passes only once its rows are readable and a seal only once
+    /// it has folded its epoch in. A commit's work under the publish lock (the pager's header
+    /// among it, `durable::Database::commit_with`) happens before its timestamp is published, so
+    /// whatever begins after this read sees the work of every commit up to it. It never goes
+    /// back, and is behind [`Clock::at_publish`] only by parallel-epoch commits no seal has
+    /// folded in yet.
+    #[inline]
     pub fn published(&self) -> Ts {
         self.visible.load(Ordering::Acquire)
     }
@@ -5318,9 +5324,24 @@ impl Clock {
     /// pinned durable watermark (caller falls back to a standard `visible` transaction).
     #[inline]
     pub(crate) fn pin_leased_durable_read_snapshot(&self, slot: usize) -> Result<Option<Snapshot>> {
-        let start = self
-            .snap_workers
-            .pin_leased_read_snapshot(slot, self.snapshot_floor())?;
+        self.pin_leased_read_snapshot_on(slot, self.snapshot_floor())
+    }
+
+    /// [`Clock::pin_leased_durable_read_snapshot`] at every commit published now, any parallel
+    /// epoch sealed in first: the snapshot a transaction begun now reads ([`Clock::begin`]).
+    #[inline]
+    pub(crate) fn pin_leased_latest_read_snapshot(&self, slot: usize) -> Result<Option<Snapshot>> {
+        let _ = self.seal_if_dirty();
+        self.pin_leased_read_snapshot_on(slot, &self.visible)
+    }
+
+    #[inline]
+    fn pin_leased_read_snapshot_on(
+        &self,
+        slot: usize,
+        floor: &AtomicU64,
+    ) -> Result<Option<Snapshot>> {
+        let start = self.snap_workers.pin_leased_read_snapshot(slot, floor)?;
         // `publish_snapshot` already executed `fence(SeqCst)` after publishing `slot.snap_ts`, so
         // `Acquire` orders this load strictly after the Dekker fence.
         if start < self.gc_floor.load(Ordering::Acquire) {
@@ -6858,23 +6879,68 @@ pub(crate) enum RowidTryAlloc<T> {
 /// `active_users == 1`.
 const ROWID_REWINDING: u64 = 1u64 << 63;
 
+/// The largest rowid recorded in one place, or none. Whether one was recorded is kept apart from
+/// the value because every `i64` is a rowid SQLite can hold, `i64::MIN` included
+/// (https://sqlite.org/lang_createtable.html#rowid).
+struct RowidMax {
+    recorded: AtomicBool,
+    max: AtomicI64,
+}
+
+impl RowidMax {
+    fn new() -> Self {
+        Self {
+            recorded: AtomicBool::new(false),
+            max: AtomicI64::new(i64::MIN),
+        }
+    }
+
+    /// Its loads are `SeqCst`, as is every access in [`Self::raise`]: the seeding's sweep and a
+    /// recorder's check of [`RowidAllocator::state`] are the two sides of a Dekker exchange.
+    fn get(&self) -> Option<i64> {
+        self.recorded
+            .load(Ordering::SeqCst)
+            .then(|| self.max.load(Ordering::SeqCst))
+    }
+
+    /// Records `rowid`, returning whether it is larger than every rowid recorded before it.
+    #[inline]
+    fn raise(&self, rowid: i64) -> bool {
+        let recorded = self.recorded.load(Ordering::SeqCst);
+        if recorded && rowid <= self.max.load(Ordering::SeqCst) {
+            return false;
+        }
+        let prev = self.max.fetch_max(rowid, Ordering::SeqCst);
+        if recorded {
+            return rowid > prev;
+        }
+        !self.recorded.swap(true, Ordering::SeqCst) || rowid > prev
+    }
+
+    /// Replaces what is recorded; only under an exclusive rewind, when nothing records here.
+    fn reset_to(&self, rowid: Option<i64>) {
+        self.max.store(rowid.unwrap_or(i64::MIN), Ordering::Release);
+        self.recorded.store(rowid.is_some(), Ordering::Release);
+    }
+}
+
 /// Cache-line-isolated per-thread shard for [`RowidAllocator`] (`no-shared-writes`).
 #[repr(align(128))]
 struct RowidShard {
     /// Packed `ROWID_REWINDING | active_users`.
     state: AtomicU64,
     /// Monotonic floor of committed explicit/allocated rowids recorded on this shard.
-    committed_max: AtomicI64,
-    /// Monotonic floor of observed explicit rowids recorded on this shard before `initialized`.
-    observed_max: AtomicI64,
+    committed_max: RowidMax,
+    /// Explicit rowids live transactions on this shard inserted, kept until a sole-user rewind.
+    observed_max: RowidMax,
 }
 
 impl RowidShard {
     fn new() -> Self {
         Self {
             state: AtomicU64::new(0),
-            committed_max: AtomicI64::new(i64::MIN),
-            observed_max: AtomicI64::new(i64::MIN),
+            committed_max: RowidMax::new(),
+            observed_max: RowidMax::new(),
         }
     }
 }
@@ -6922,10 +6988,47 @@ impl Drop for RewindGuard<'_> {
     }
 }
 
+/// Where a [`RowidAllocator`] is in its seeding, kept as a `u8` in [`RowidAllocator::state`].
+/// `Unseeded -> Seeding -> Ready` runs under `init_lock`; `Ready -> Unseeded` only under an
+/// exclusive rewind, which no seeding can overlap: both need a registered user, and an exclusive
+/// rewind's is the only one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RowidSeeding {
+    /// Nothing allocates; a recorded rowid stays in its shard for the next seeding's sweep.
+    Unseeded = 0,
+    /// The sweep is under way: nothing allocates, and a rowid recorded now raises `max_rowid`
+    /// once it ends.
+    Seeding = 1,
+    /// `max_rowid` is past every rowid recorded so far, and allocations take from it.
+    Ready = 2,
+}
+
+impl RowidSeeding {
+    /// `state` holds only the values [`RowidAllocator::set_state`] stores.
+    fn from_u8(state: u8) -> Self {
+        match state {
+            1 => Self::Seeding,
+            2 => Self::Ready,
+            _ => Self::Unseeded,
+        }
+    }
+}
+
 /// Cache-line-sharded lock-free per-tree monotonic rowid allocator (lazily seeded once from
 /// committed rows without recording an SSI tail span), eliminating both multi-writer `OP_NewRowid`
 /// retry storms and cross-core `active_users` / `committed_max` cache-line bouncing (`AC-NS.2.1`,
 /// `no-shared-writes`).
+///
+/// Seeding protocol (a Dekker exchange, every access below `SeqCst`):
+/// - A rowid recorded (explicit, or committed) raises its shard's [`RowidMax`] first, then reads
+///   `state`: `Unseeded`, it stops, for the next seeding's sweep starts after the read and finds
+///   it; `Seeding`, it waits out `init_lock` and raises `max_rowid` once `Ready`; `Ready`, it
+///   raises `max_rowid`.
+/// - The seeding stores `Seeding` before it sweeps the shards, and `Ready` only after
+///   `max_rowid` holds the sweep. A rowid recorded before the store is in the sweep; one recorded
+///   after it reads `Seeding` or `Ready`. Nothing allocates before `Ready`, so no allocation
+///   precedes a rowid recorded before it.
 ///
 /// Exclusive sole-user rewind protocol:
 /// - Each transaction registers once per touched tree (`enter_user`) on its thread's cache-line
@@ -6939,13 +7042,13 @@ impl Drop for RewindGuard<'_> {
 struct RowidAllocator {
     init_lock: Mutex<()>,
     rewind_lock: Mutex<()>,
-    initialized: AtomicBool,
-    has_observed: AtomicBool,
+    /// A [`RowidSeeding`].
+    state: AtomicU8,
     /// Per-thread cache-line-isolated `(state, committed_max, observed_max)` shards.
     shards: Box<[RowidShard]>,
     max_rowid: CachePadded<AtomicI64>,
     /// Seed/rewind monotonic floor of committed rowids on this tree.
-    committed_max: CachePadded<AtomicI64>,
+    committed_max: CachePadded<RowidMax>,
 }
 
 impl RowidAllocator {
@@ -6956,17 +7059,27 @@ impl RowidAllocator {
         Self {
             init_lock: Mutex::new(()),
             rewind_lock: Mutex::new(()),
-            initialized: AtomicBool::new(false),
-            has_observed: AtomicBool::new(false),
+            state: AtomicU8::new(RowidSeeding::Unseeded as u8),
             shards,
             max_rowid: CachePadded(AtomicI64::new(0)),
-            committed_max: CachePadded(AtomicI64::new(i64::MIN)),
+            committed_max: CachePadded(RowidMax::new()),
         }
     }
 
     #[inline]
+    fn seeding(&self, order: Ordering) -> RowidSeeding {
+        RowidSeeding::from_u8(self.state.load(order))
+    }
+
+    #[inline]
+    fn set_state(&self, state: RowidSeeding, order: Ordering) {
+        self.state.store(state as u8, order);
+    }
+
+    /// Whether allocations may take from `max_rowid`: only once seeding has ended.
+    #[inline]
     fn is_initialized(&self) -> bool {
-        self.initialized.load(Ordering::Acquire)
+        self.seeding(Ordering::Acquire) == RowidSeeding::Ready
     }
 
     /// Registers one live transaction on its thread's cache-line shard, returning the shard index
@@ -7037,7 +7150,7 @@ impl RowidAllocator {
     /// Captures the allocator's baseline while the caller holds an active-user registration.
     #[inline]
     fn capture_baseline(&self) -> RowidBaseline {
-        if self.initialized.load(Ordering::Acquire) {
+        if self.is_initialized() {
             RowidBaseline::Initialized(self.max_rowid.load(Ordering::Acquire))
         } else {
             RowidBaseline::Uninitialized
@@ -7062,76 +7175,50 @@ impl RowidAllocator {
         false
     }
 
-    /// Computes the maximum committed floor across the seed floor and every shard.
+    /// The largest committed rowid recorded: the seed floor's and every shard's.
     #[inline]
-    fn folded_committed_max(&self) -> i64 {
-        let mut floor = self.committed_max.load(Ordering::Acquire);
-        for s in &self.shards {
-            floor = floor.max(s.committed_max.load(Ordering::Acquire));
-        }
-        floor
+    fn folded_committed_max(&self) -> Option<i64> {
+        self.shards
+            .iter()
+            .map(|s| s.committed_max.get())
+            .fold(self.committed_max.get(), Option::max)
+    }
+
+    /// The largest rowid recorded, committed or observed in a live transaction.
+    fn folded_recorded_max(&self) -> Option<i64> {
+        self.shards
+            .iter()
+            .map(|s| s.observed_max.get())
+            .fold(self.folded_committed_max(), Option::max)
     }
 
     /// One-time lazy initialization from committed `seed`. Must be called ONLY while the caller
     /// holds an active-user registration (`active_users >= 1`) so no concurrent exclusive rewind
     /// can race initialization.
+    ///
+    /// The next rowid is one past the largest rowid the table holds, committed (`seed`, committed
+    /// floors) or observed in a live transaction, negative ones included, and `1` when it holds
+    /// none (SQLite 3.54.1 `OP_NewRowid`, https://sqlite.org/autoinc.html).
     fn ensure_initialized(&self, seed: Option<i64>) {
-        if !self.initialized.load(Ordering::Acquire) {
+        if !self.is_initialized() {
             let _guard = self.init_lock.lock();
-            if !self.initialized.load(Ordering::Acquire) {
-                let mut obs_floor = i64::MIN;
-                let mut comm_floor = self.committed_max.load(Ordering::Acquire);
-                for s in &self.shards {
-                    obs_floor = obs_floor.max(s.observed_max.load(Ordering::Acquire));
-                    comm_floor = comm_floor.max(s.committed_max.load(Ordering::Acquire));
+            if !self.is_initialized() {
+                if let Some(seed) = seed {
+                    self.committed_max.raise(seed);
                 }
-                let mut target = if let Some(seed) = seed {
-                    self.committed_max.fetch_max(seed, Ordering::AcqRel);
-                    comm_floor = comm_floor.max(seed);
-                    if !self.has_observed.load(Ordering::Acquire) && obs_floor == i64::MIN {
-                        seed
-                    } else {
-                        seed.max(obs_floor).max(comm_floor).max(0)
-                    }
-                } else {
-                    obs_floor.max(comm_floor).max(0)
-                };
-                if !self.has_observed.load(Ordering::Acquire) && seed.is_none() {
-                    target = target.max(0);
-                }
-                loop {
-                    let cur = self.max_rowid.load(Ordering::Acquire);
-                    let next = if !self.has_observed.load(Ordering::Acquire) && cur == 0 {
-                        target
-                    } else {
-                        cur.max(target)
-                    };
-                    if next == cur {
-                        break;
-                    }
-                    if self
-                        .max_rowid
-                        .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        break;
-                    }
-                }
-                // Dekker barrier: publish `initialized = true` with `SeqCst` BEFORE sweeping
-                // shards a second time so any concurrent `observe_rowid_registered` either saw
-                // `initialized == true` and updated `max_rowid` directly or had its `observed_max`
-                // store visible to this post-barrier sweep.
-                self.initialized.store(true, Ordering::SeqCst);
-                let mut post_obs = i64::MIN;
-                for s in &self.shards {
-                    post_obs = post_obs
-                        .max(s.observed_max.load(Ordering::Acquire))
-                        .max(s.committed_max.load(Ordering::Acquire));
-                }
-                if post_obs > i64::MIN {
-                    let _ = self.raise_global_max_rowid(post_obs);
-                }
+                self.set_state(RowidSeeding::Seeding, Ordering::SeqCst);
+                // Before `Ready`, nothing allocates and a recorder waits on `init_lock`, so
+                // nothing else writes `max_rowid`.
+                self.max_rowid
+                    .store(self.folded_recorded_max().unwrap_or(0), Ordering::Release);
+                self.set_state(RowidSeeding::Ready, Ordering::Release);
+                return;
             }
+        }
+        // Seeded already: `seed` is a rowid the table holds, which allocations stay above.
+        if let Some(seed) = seed {
+            self.committed_max.raise(seed);
+            self.raise_global_max_rowid(seed);
         }
     }
 
@@ -7169,43 +7256,42 @@ impl RowidAllocator {
         }
     }
 
-    /// Observes an explicitly inserted table rowid while the caller holds an active-user
-    /// registration on `shard`. Touches zero shared cache lines while `initialized == false`.
+    /// The recorder's side of the seeding protocol, once `rowid` is in its shard: raises
+    /// `max_rowid` to `rowid` when seeded, waiting out a seeding under way. Its caller holds an
+    /// active-user registration, so no rewind unseeds the allocator meanwhile, and never holds
+    /// `init_lock`.
     #[inline]
-    fn observe_rowid_registered(&self, shard: usize, rowid: i64) -> bool {
-        if !self.has_observed.load(Ordering::Relaxed) {
-            self.has_observed.store(true, Ordering::Release);
-        }
-        let mut advanced_local = false;
-        if let Some(slot) = self.shards.get(shard) {
-            if rowid > slot.observed_max.load(Ordering::Relaxed) {
-                let prev = slot.observed_max.fetch_max(rowid, Ordering::SeqCst);
-                advanced_local = rowid > prev;
+    fn raise_seeded_max_rowid(&self, rowid: i64) -> bool {
+        match self.seeding(Ordering::SeqCst) {
+            RowidSeeding::Unseeded => false,
+            RowidSeeding::Seeding => {
+                drop(self.init_lock.lock());
+                self.is_initialized() && self.raise_global_max_rowid(rowid)
             }
-        }
-        if self.initialized.load(Ordering::Acquire) {
-            self.raise_global_max_rowid(rowid) || advanced_local
-        } else {
-            advanced_local
+            RowidSeeding::Ready => self.raise_global_max_rowid(rowid),
         }
     }
 
+    /// Observes an explicitly inserted table rowid while the caller holds an active-user
+    /// registration on `shard`. Touches zero shared cache lines while unseeded.
+    #[inline]
+    fn observe_rowid_registered(&self, shard: usize, rowid: i64) -> bool {
+        let advanced_local = self
+            .shards
+            .get(shard)
+            .is_some_and(|slot| slot.observed_max.raise(rowid));
+        self.raise_seeded_max_rowid(rowid) || advanced_local
+    }
+
     /// Permanently raises the committed rowid floor on `shard` before releasing `active_users`.
-    /// Touches zero shared cache lines while `initialized == false`.
+    /// Touches zero shared cache lines while unseeded.
     #[inline]
     fn note_committed_rowid_on_shard(&self, shard: usize, rowid: i64) {
-        if let Some(slot) = self.shards.get(shard) {
-            if rowid > slot.committed_max.load(Ordering::Relaxed) {
-                slot.committed_max.fetch_max(rowid, Ordering::SeqCst);
-            }
-        } else if self.committed_max.load(Ordering::Acquire) < rowid {
-            self.committed_max.fetch_max(rowid, Ordering::AcqRel);
-        }
-        if self.initialized.load(Ordering::Acquire)
-            && self.max_rowid.load(Ordering::Relaxed) < rowid
-        {
-            self.max_rowid.fetch_max(rowid, Ordering::AcqRel);
-        }
+        match self.shards.get(shard) {
+            Some(slot) => slot.committed_max.raise(rowid),
+            None => self.committed_max.raise(rowid),
+        };
+        self.raise_seeded_max_rowid(rowid);
     }
 
     /// Permanently raises the committed rowid floor on this thread's shard.
@@ -7278,33 +7364,44 @@ impl RowidAllocator {
             drop(_rewind_lock);
             return self.leave_user(shard);
         };
-        let committed = self.folded_committed_max();
         match baseline {
             RowidBaseline::Initialized(init_max) => {
-                let target = init_max.max(committed);
+                let target = self
+                    .folded_committed_max()
+                    .map_or(init_max, |committed| init_max.max(committed));
                 let cur = self.max_rowid.load(Ordering::Acquire);
                 if target < cur {
                     self.max_rowid.store(target, Ordering::Release);
                 }
-                for s in &self.shards {
-                    s.observed_max.store(i64::MIN, Ordering::Release);
-                }
+                self.forget_observed();
             }
-            RowidBaseline::Uninitialized => {
-                let target = if committed != i64::MIN { committed } else { 0 };
-                let cur = self.max_rowid.load(Ordering::Acquire);
-                if target < cur {
-                    self.max_rowid.store(target, Ordering::Release);
-                }
-                for s in &self.shards {
-                    s.observed_max.store(i64::MIN, Ordering::Release);
-                }
-                if committed == i64::MIN && !self.initialized.load(Ordering::Acquire) {
-                    self.has_observed.store(false, Ordering::Release);
-                }
-            }
+            // Back to the largest committed rowid: this transaction's negative rowids may have
+            // left `max_rowid` below it.
+            RowidBaseline::Uninitialized => self.rewind_to(self.folded_committed_max()),
         }
         Ok(())
+    }
+
+    /// Clears every shard's observed rowids; only under an exclusive rewind.
+    fn forget_observed(&self) {
+        for s in &self.shards {
+            s.observed_max.reset_to(None);
+        }
+    }
+
+    /// Sets the largest rowid to `largest` with no rowid observed; only under an exclusive rewind.
+    /// With none, the allocator goes back unseeded, so the next allocation seeds it from what the
+    /// table then holds: seeded at `0`, an emptied table would number a later
+    /// `INSERT (-10), (NULL)` `1`, where SQLite 3.54.1 numbers it `-9`.
+    fn rewind_to(&self, largest: Option<i64>) {
+        match largest {
+            Some(largest) => self.max_rowid.store(largest, Ordering::Release),
+            None => {
+                self.set_state(RowidSeeding::Unseeded, Ordering::Release);
+                self.max_rowid.store(0, Ordering::Release);
+            }
+        }
+        self.forget_observed();
     }
 
     /// Attempts an exclusive sole-user rewind for `ROLLBACK TO` while keeping this transaction
@@ -7322,45 +7419,20 @@ impl RowidAllocator {
         let Some(_guard) = self.try_acquire_exclusive_rewind(shard, false) else {
             return false;
         };
-        let committed = self.folded_committed_max();
-        let target = match (baseline, saved_max_touched) {
-            (RowidBaseline::Initialized(init_max), Some(saved)) => {
-                init_max.max(saved).max(committed)
-            }
-            (RowidBaseline::Initialized(init_max), None) => init_max.max(committed),
-            (RowidBaseline::Uninitialized, Some(saved)) => {
-                if committed != i64::MIN {
-                    saved.max(committed)
-                } else {
-                    saved.max(0)
-                }
-            }
-            (RowidBaseline::Uninitialized, None) => {
-                if committed != i64::MIN {
-                    committed
-                } else {
-                    0
-                }
-            }
+        let entered_at = match baseline {
+            RowidBaseline::Initialized(init_max) => Some(init_max),
+            RowidBaseline::Uninitialized => None,
         };
-        let cur = self.max_rowid.load(Ordering::Acquire);
-        if target < cur {
-            self.max_rowid.store(target, Ordering::Release);
-        }
-        for s in &self.shards {
-            s.observed_max.store(i64::MIN, Ordering::Release);
-        }
-        if let Some(saved) = saved_max_touched {
-            if let Some(slot) = self.shards.get(shard) {
-                slot.observed_max.store(saved, Ordering::Release);
-            }
-        }
-        if matches!(baseline, RowidBaseline::Uninitialized)
-            && committed == i64::MIN
-            && saved_max_touched.is_none()
-            && !self.initialized.load(Ordering::Acquire)
-        {
-            self.has_observed.store(false, Ordering::Release);
+        // Exclusive here, so the savepoint's largest rowid is restored exactly, also when rowids
+        // below it (negative ones) were taken after the savepoint.
+        self.rewind_to(
+            [entered_at, saved_max_touched, self.folded_committed_max()]
+                .into_iter()
+                .flatten()
+                .max(),
+        );
+        if let Some(slot) = self.shards.get(shard) {
+            slot.observed_max.reset_to(saved_max_touched);
         }
         true
     }
@@ -11126,18 +11198,14 @@ impl Versioned {
         txn.attach_rowid_table(&self.trees);
     }
 
-    /// Registers `txn` as an active user of `vt`'s `RowidAllocator` at most once per `(txn, tree)`,
-    /// optionally initializing the allocator from `seed` strictly while `active_users >= 1`.
+    /// Registers `txn` as an active user of `vt`'s `RowidAllocator` at most once per `(txn, tree)`.
+    /// Registered, no other transaction's rewind can unseed the allocator under it.
     fn ensure_txn_rowid_tree<'a>(
         txn: &'a mut Txn,
         trees: &Arc<TreeTable<TreeSlotEntry>>,
         vt: &VTree,
-        seed: Option<Option<i64>>,
     ) -> Result<&'a mut RowidTreeTrack> {
         if let Some(idx) = txn.rowid_tree_index(vt.id) {
-            if let Some(seed) = seed {
-                vt.rowid_ensure_initialized(seed);
-            }
             return txn.rowid_trees.get_mut(idx).ok_or_else(|| {
                 LimboError::InternalError(
                     "versioned storage: rowid tree track index invalid".into(),
@@ -11145,9 +11213,6 @@ impl Versioned {
             });
         }
         let shard = vt.rowid_enter_user()?;
-        if let Some(seed) = seed {
-            vt.rowid_ensure_initialized(seed);
-        }
         let baseline = vt.rowid_capture_baseline();
         txn.attach_rowid_table(trees);
         txn.rowid_trees.push(RowidTreeTrack {
@@ -11173,10 +11238,10 @@ impl Versioned {
         after: Option<i64>,
     ) -> Result<RowidTryAlloc<(i64, Option<i64>)>> {
         self.with_tree(tree_id, |vt| {
+            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             if !vt.rowid_is_initialized() {
                 return Ok(RowidTryAlloc::Uninitialized);
             }
-            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
             if let Some(seen) = after {
                 let bumped = vt.rowid_observe_registered(track.shard, seen);
                 track.record(seen, bumped);
@@ -11189,7 +11254,7 @@ impl Versioned {
         })
     }
 
-    /// Lazily seeds `tree_id`'s `RowidAllocator` from committed `seed`, optionally observes
+    /// Observes `after`, lazily seeds `tree_id`'s `RowidAllocator` from committed `seed` and
     /// `after`, and allocates the next rowid for `txn`.
     pub(crate) fn init_and_next_rowid_after_for_txn(
         &self,
@@ -11199,11 +11264,12 @@ impl Versioned {
         after: Option<i64>,
     ) -> Result<Option<(i64, Option<i64>)>> {
         self.with_tree(tree_id, |vt| {
-            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, Some(seed))?;
+            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             if let Some(seen) = after {
                 let bumped = vt.rowid_observe_registered(track.shard, seen);
                 track.record(seen, bumped);
             }
+            vt.rowid_ensure_initialized(seed);
             let allocated = vt.rowid_allocate_cas();
             if let Some((next, _)) = allocated {
                 track.record(next, true);
@@ -11221,10 +11287,10 @@ impl Versioned {
         count: i64,
     ) -> Result<RowidTryAlloc<i64>> {
         self.with_tree(tree_id, |vt| {
+            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             if !vt.rowid_is_initialized() {
                 return Ok(RowidTryAlloc::Uninitialized);
             }
-            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
             let base_max = vt.rowid_allocate_block_cas(count);
             if count > 0 {
                 if let Some(end) = base_max.and_then(|base| base.checked_add(count)) {
@@ -11245,7 +11311,14 @@ impl Versioned {
         count: i64,
     ) -> Result<Option<i64>> {
         self.with_tree(tree_id, |vt| {
-            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, Some(seed))?;
+            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
+            vt.rowid_ensure_initialized(seed);
+            // Found unseeded, this call seeded the allocator, which a rollback must undo even
+            // when it reserves no rowid (`count <= 0`): else an emptied table stays seeded at
+            // `0` and numbers `INSERT (-10), (NULL)`'s second row `1`, not SQLite's `-9`.
+            if track.baseline == RowidBaseline::Uninitialized {
+                track.has_bump = true;
+            }
             let base_max = vt.rowid_allocate_block_cas(count);
             if count > 0 {
                 if let Some(end) = base_max.and_then(|base| base.checked_add(count)) {
@@ -11276,7 +11349,7 @@ impl Versioned {
         vt: &VTree,
         rowid: i64,
     ) -> Result<()> {
-        let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
+        let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
         let bumped = vt.rowid_observe_registered(track.shard, rowid);
         track.record(rowid, bumped);
         Ok(())
@@ -19140,6 +19213,129 @@ mod tests {
         assert_eq!(alloc.shards[1].state.load(Ordering::Acquire), 0);
     }
 
+    /// `AC-T1.8.6`, `T-T1.7.1`, `AC-NS.2.1`: no allocation hands out a rowid recorded before it
+    /// began, while seeding, allocations, explicit rowids and committed rowids race, before and
+    /// after a sole-user rewind back to unseeded.
+    /// Do: per trial, on a fresh allocator, race a seeding allocator, an allocator taking rowids
+    /// once seeded, an observer of explicit rowids and a committer of rowids (`i64::MIN`,
+    /// negatives and `1..`), each registered as a user; then rewind the last user back to the
+    /// largest committed rowid (unseeded where none was committed) and race once more.
+    /// Expect: each allocated rowid is above every rowid whose recording ended before the
+    /// allocation began, and above the seed; with nothing committed, the rewind unseeds.
+    #[test]
+    fn rowid_allocator_never_allocates_a_rowid_recorded_before_it_across_seeding_and_rewind() {
+        // Enough trials for the recorders to land inside a seeding's sweep many times over.
+        let trials = 400_usize;
+        let explicit: Vec<i64> = [i64::MIN, -7, -1].into_iter().chain(1..=48).collect();
+        let floor_of = |hi: &AtomicI64| hi.load(Ordering::SeqCst);
+        for trial in 0..trials {
+            let alloc = RowidAllocator::new();
+            let commits = trial % 2 == 0;
+            let seed = (trial % 3 == 0).then_some(-3_i64);
+            let committed_hi = AtomicI64::new(i64::MIN);
+            for round in 0..2 {
+                let observed_hi = AtomicI64::new(i64::MIN);
+                let start = std::sync::Barrier::new(4);
+                let floor = || floor_of(&observed_hi).max(floor_of(&committed_hi));
+                let shards: Vec<usize> = std::thread::scope(|s| {
+                    let seeder = s.spawn(|| {
+                        let shard = alloc.enter_user().unwrap();
+                        start.wait();
+                        let before = floor();
+                        alloc.ensure_initialized(seed);
+                        let base = alloc.allocate_block_cas(4).unwrap();
+                        assert!(
+                            base >= before && seed.is_none_or(|s| base >= s),
+                            "trial {trial} round {round}: block after {base} reuses a recorded \
+                             rowid (floor {before}, seed {seed:?})"
+                        );
+                        shard
+                    });
+                    let taker = s.spawn(|| {
+                        let shard = alloc.enter_user().unwrap();
+                        start.wait();
+                        while !alloc.is_initialized() {
+                            std::hint::spin_loop();
+                        }
+                        for _ in 0..explicit.len() {
+                            let before = floor();
+                            let (next, _) = alloc.allocate_cas().unwrap();
+                            assert!(
+                                next > before,
+                                "trial {trial} round {round}: allocated {next}, recorded {before}"
+                            );
+                        }
+                        shard
+                    });
+                    let observer = s.spawn(|| {
+                        let shard = alloc.enter_user().unwrap();
+                        start.wait();
+                        for &rowid in &explicit {
+                            alloc.observe_rowid_registered(shard, rowid);
+                            observed_hi.fetch_max(rowid, Ordering::SeqCst);
+                        }
+                        shard
+                    });
+                    let committer = s.spawn(|| {
+                        let shard = alloc.enter_user().unwrap();
+                        start.wait();
+                        if commits {
+                            for &rowid in &explicit {
+                                alloc.note_committed_rowid_on_shard(shard, rowid);
+                                committed_hi.fetch_max(rowid, Ordering::SeqCst);
+                            }
+                        }
+                        shard
+                    });
+                    [seeder, taker, observer, committer]
+                        .into_iter()
+                        .map(|h| h.join().unwrap())
+                        .collect()
+                });
+                let (&last, rest) = shards.split_last().unwrap();
+                for &shard in rest {
+                    alloc.leave_user(shard).unwrap();
+                }
+                alloc
+                    .try_exclusive_rewind_and_leave(last, RowidBaseline::Uninitialized, true)
+                    .unwrap();
+                assert_eq!(
+                    alloc.is_initialized(),
+                    commits || seed.is_some(),
+                    "trial {trial} round {round}: a rewind with nothing committed unseeds"
+                );
+            }
+        }
+    }
+
+    /// `AC-T1.8.6`, `T-T1.7.1`: a transaction that seeds the allocator reserving no rowid and
+    /// rolls back leaves it unseeded.
+    /// Do: on an empty table, reserve a block of `0` rowids, roll back; then insert `-10` and
+    /// reserve one rowid.
+    /// Expect: the reserved rowid is `-9`, one past `-10` (SQLite 3.54.1 `OP_NewRowid`).
+    #[test]
+    fn rowid_block_of_none_rolled_back_leaves_the_allocator_unseeded() {
+        let v = db();
+        let mut d = Descender::new();
+        let mut empty = v.clock.begin().unwrap();
+        v.init_and_next_rowid_block_for_txn(&mut empty, 0, None, 0)
+            .unwrap();
+        v.abort(empty, &mut d).unwrap();
+
+        let mut txn = v.clock.begin().unwrap();
+        v.observe_rowid_for_txn(&mut txn, 0, -10).unwrap();
+        assert_eq!(
+            v.try_next_rowid_block_for_txn(&mut txn, 0, 1).unwrap(),
+            RowidTryAlloc::Uninitialized,
+            "the rolled-back reservation of no rowid must leave the allocator unseeded"
+        );
+        let base = v
+            .init_and_next_rowid_block_for_txn(&mut txn, 0, None, 1)
+            .unwrap();
+        assert_eq!(base.and_then(|b| b.checked_add(1)), Some(-9));
+        v.abort(txn, &mut d).unwrap();
+    }
+
     /// Wave-3 P4 (`AC-NS.2.1`): dropping an unfinalized `Txn` marks its transaction status aborted
     /// BEFORE releasing its `RowidAllocator` active-user registration, leaving zero leaked shard
     /// users so a subsequent sole-user rewind succeeds.
@@ -19205,6 +19401,37 @@ mod tests {
             101,
             "sole-user abort after dropped Txn must rewind back to pre-txn baseline"
         );
+    }
+
+    /// AC-NS.2.1: the newest published commit reads without the publish gate. Do: hold the gate
+    /// shared, as a parallel publisher does, with its commit allocated and not yet sealed in, and
+    /// read from another thread. Expect: the read returns what was published before; once a seal
+    /// folds the epoch in, it meets `at_publish`.
+    #[test]
+    fn published_reads_beside_a_publisher_holding_the_gate() {
+        let clock = Clock::new(1 << 20);
+        let before = clock.at_publish(|ts| ts);
+        assert_eq!(clock.published(), before);
+        let publishing = clock.publish_gate.read();
+        let ts = clock.allocate_parallel_ts().unwrap();
+        clock.epoch_dirty.store(true, Ordering::Release);
+        let reader = &clock;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let seen = std::thread::scope(|s| {
+            s.spawn(move || tx.send(reader.published()));
+            // A hang guard, not a timing assertion: a read that took the gate would wait on
+            // `publishing` until it is dropped below.
+            let seen = rx.recv_timeout(std::time::Duration::from_secs(60));
+            drop(publishing);
+            seen
+        });
+        assert_eq!(
+            seen,
+            Ok(before),
+            "a commit still publishing is not published"
+        );
+        assert_eq!(clock.at_publish(|last| last), ts, "the seal folds it in");
+        assert_eq!(clock.published(), ts);
     }
 
     /// T-T1.3.1: a reserved `Op::EpochSeal` stays unsettled, holding `durable_visible` below its
