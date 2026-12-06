@@ -25,10 +25,10 @@ use super::overflow;
 use super::pool::Room;
 use super::txn_arena::HeaderMetadata;
 use super::version::{
-    Clock, HeldTree, Rules, Savepoint, Snapshot, Ts, TxnScratch, UnwrittenRefusal, Validation,
+    Clock, HeldTree, Rules, Savepoint, Snapshot, Ts, Txn, TxnScratch, UnwrittenRefusal, Validation,
 };
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use crate::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::types::{IndexInfo, KeyInfo};
@@ -82,6 +82,12 @@ pub struct Storage {
     /// again ([`Storage::hold_schema`]): the header it reads then never holds a cookie whose
     /// schema is not yet the database's.
     header_writes: RwLock<()>,
+    /// The newest snapshot an SSI read served without a transaction past `durable_published`
+    /// (Ports & Grittner PVLDB 2012 §4.3 safe snapshot, [`Switch::ssi_safe_read_snapshot`]):
+    /// an explicit SERIALIZABLE transaction never begins below it while `durable_published` is
+    /// behind it ([`Switch::txn_locked`]), so no transaction that can still write reads older
+    /// than a served safe snapshot. Monotonic; written only past `durable_published`.
+    ssi_fast_read_floor: AtomicU64,
     /// A test's pause of a skipping build ([`Switch::pause_next_build`]): the table's root page,
     /// told when the build paused, and what lets it go on.
     #[cfg(test)]
@@ -195,6 +201,7 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         schema_cookie_gen: AtomicU64::new(0),
         schema_cookie_cached: AtomicU64::new(0),
         header_writes: RwLock::new(()),
+        ssi_fast_read_floor: AtomicU64::new(0),
         #[cfg(test)]
         build_pause: Mutex::new(None),
         #[cfg(test)]
@@ -369,9 +376,12 @@ impl Storage {
         self.db.wait_durable(ts)
     }
 
-    /// Registers `waker` to be woken once `durable_published() >= target_ts` or a flush fails,
-    /// waking the built-in group-commit flusher if it sleeps: `Ok(true)` when `target_ts` is
-    /// already durable (nothing registered), `Ok(false)` when registered, `Err` on a failed flush.
+    /// Registers `waker` with the built-in group-commit flusher
+    /// ([`VDatabase::register_durable_waker`]) to be woken once `durable_published() >= target_ts`
+    /// or a flush fails, waking the flusher if it sleeps: `Ok(true)` when `target_ts` is durable
+    /// by the time it returns, `Ok(false)` when registered, `Err` on a failed flush. A caller polls
+    /// again on every wake and re-registers while `Ok(false)`; an `Ok(true)` or `Err` that raced
+    /// the flusher may leave the clone it registered until the next flush wakes it.
     pub fn register_durable_waker(&self, target_ts: Ts, waker: &std::task::Waker) -> Result<bool> {
         self.db.register_durable_waker(target_ts, waker)
     }
@@ -691,8 +701,10 @@ impl Drop for SlotLease {
 }
 
 /// One read snapshot pinned for a burst of autocommit rowid point reads on one connection
-/// ([`Switch::begin_read_burst`]); unpinned when dropped. Under SSI, [`ReadBurstGuard::finish`]
-/// says whether every read the burst served still stands.
+/// ([`Switch::begin_read_burst`]); unpinned when dropped. [`ReadBurstGuard::finish`] is the only
+/// way to learn whether the burst's answers may be sent: under SSI it says whether every read the
+/// burst served still stands, and it alone hands out the commit they wait on to be durable.
+#[must_use = "call finish() to validate SSI and obtain the durable dependency before sending burst answers"]
 pub struct ReadBurstGuard<'a> {
     switch: &'a Switch,
     lease: SlotLease,
@@ -700,6 +712,13 @@ pub struct ReadBurstGuard<'a> {
     schema_cookie_at_pin: u32,
     ssi_seq_before: Option<u64>,
     durable_dependency: Option<Ts>,
+    /// The connection's sync mode, SSI and last commit as the burst began: a read after any of
+    /// them changed reads statement by statement ([`Switch::read_rowid_point_in_burst`]).
+    pinned_mode: SyncMode,
+    pinned_ssi: bool,
+    pinned_commit_ts: Ts,
+    served: AtomicBool,
+    finished: bool,
 }
 
 impl ReadBurstGuard<'_> {
@@ -716,23 +735,18 @@ impl ReadBurstGuard<'_> {
         self.schema_cookie_at_pin
     }
 
-    /// The commit that must be durable before any answer read on this burst is sent, or `None`
-    /// when the snapshot shows nothing undurable that its sync mode waits on (T-T1.3.1).
-    #[must_use]
-    pub fn durable_dependency(&self) -> Option<Ts> {
-        self.durable_dependency
-    }
-
-    /// Ends the burst: under SSI, [`LimboError::SerializationFailure`] when a read-write
-    /// antidependency reached a read the burst served after it began, so its answers must not be
-    /// sent.
-    pub fn finish(self) -> Result<()> {
+    /// Ends the burst: the commit that must be durable before any answer it read is sent, or
+    /// `None` when its snapshot was already durable (T-T1.3.1); under SSI,
+    /// [`LimboError::SerializationFailure`] when a read-write antidependency reached a read the
+    /// burst served after it began, so its answers must not be sent.
+    pub fn finish(mut self) -> Result<Option<Ts>> {
+        self.finished = true;
         match self.ssi_seq_before {
             Some(before) if self.switch.db.v.clock.out_first_seq() != before => {
                 self.switch.refused();
                 Err(LimboError::SerializationFailure)
             }
-            Some(_) | None => Ok(()),
+            Some(_) | None => Ok(self.durable_dependency),
         }
     }
 }
@@ -744,6 +758,14 @@ impl Drop for ReadBurstGuard<'_> {
             .v
             .clock
             .unpin_leased_read_snapshot(self.lease.slot);
+        if !self.finished && self.served.load(Ordering::Relaxed) && !std::thread::panicking() {
+            tracing::error!(
+                target: "amphora.versioned",
+                event = "read_burst_unfinished",
+                snap_ts = self.snap.start,
+                "a read burst that served rows was dropped without finish(): its answers were never validated"
+            );
+        }
     }
 }
 
@@ -965,6 +987,15 @@ impl SwitchStateGuard<'_> {
         parking_lot::MutexGuard::unlocked(&mut self.guard, f)
     }
 
+    /// Whether the connection's transactions run under SSI: its isolation level, or the
+    /// database's default when none was set.
+    #[inline]
+    fn is_ssi(&self) -> bool {
+        self.guard
+            .level
+            .map_or(self.default_ssi, |lvl| lvl == Level::Serializable)
+    }
+
     #[inline]
     fn publish_fast_flags(&self) {
         let state = &*self.guard;
@@ -975,11 +1006,8 @@ impl SwitchStateGuard<'_> {
             && state.made.is_empty()
             && state.dropped.is_empty()
             && state.undone.is_empty();
-        let is_ssi = state
-            .level
-            .map_or(self.default_ssi, |lvl| lvl == Level::Serializable);
         let bits = (if idle_clean { FAST_FLAG_IDLE_CLEAN } else { 0 })
-            | (if is_ssi { FAST_FLAG_IS_SSI } else { 0 });
+            | (if self.is_ssi() { FAST_FLAG_IS_SSI } else { 0 });
         self.fast_flags.store(bits, Ordering::Release);
     }
 }
@@ -1210,13 +1238,56 @@ impl Switch {
 
     #[inline]
     fn needs_latest_snapshot(&self, durable_ts: Ts, for_write: bool) -> bool {
-        for_write
-            || self.sync_mode() != SyncMode::Full
-            || self.owes.load(Ordering::Acquire) > durable_ts
+        for_write || self.sync_mode() != SyncMode::Full || self.has_undurable_read_floor(durable_ts)
+    }
+
+    /// Whether a read at `durable_ts` would miss what this connection or the database must show:
+    /// this connection's owed commits, another's at `OFF`, a reparse, catalog or header change
+    /// newer than it.
+    #[inline]
+    fn has_undurable_read_floor(&self, durable_ts: Ts) -> bool {
+        self.owes.load(Ordering::Acquire) > durable_ts
             || self.reparse_at.load(Ordering::Acquire) > durable_ts
             || self.db.unflushed_external_ts() > durable_ts
             || self.db.v.catalog_changed_at() > durable_ts
             || self.db.header_content_ts() > durable_ts
+    }
+
+    /// Whether an SSI read-only snapshot at `start` may serve reads without a transaction (Ports &
+    /// Grittner PVLDB 2012 §4.3): no commit with an outgoing rw-antidependency is newer and no open
+    /// transaction is older. A snapshot past `durable_published` first raises
+    /// [`Storage::ssi_fast_read_floor`], and `SeqCst` on both sides makes this a Dekker pair with
+    /// [`Switch::txn_locked`]'s pin-then-check: either this check sees an explicit transaction
+    /// pinned below `start`, or that transaction sees the floor and begins at `visible` instead.
+    #[inline]
+    fn ssi_safe_read_snapshot(&self, start: Ts) -> bool {
+        if start > self.db.durable_published() {
+            self.storage
+                .ssi_fast_read_floor
+                .fetch_max(start, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+        }
+        let clock = &self.db.v.clock;
+        clock.max_out_first_commit_ts() <= start && clock.has_no_older_open_txn(start)
+    }
+
+    /// Whether an explicit SERIALIZABLE transaction pinned at `start` is older than a snapshot an
+    /// SSI read served without a transaction ([`Switch::ssi_safe_read_snapshot`]), so it must
+    /// begin again at `visible`: the fence orders its pin before the floor's load.
+    #[inline]
+    fn below_ssi_fast_read_floor(&self, start: Ts) -> bool {
+        fence(Ordering::SeqCst);
+        self.storage.ssi_fast_read_floor.load(Ordering::SeqCst) > start
+    }
+
+    /// Moves `txn`, an explicit SERIALIZABLE transaction just pinned at the durable snapshot with
+    /// nothing read yet (`checked`), to `visible` when an SSI read raced it past that snapshot.
+    #[inline]
+    fn lift_above_ssi_fast_reads(&self, txn: &mut Txn, checked: bool) -> Result<()> {
+        if checked && self.below_ssi_fast_read_floor(txn.start) {
+            self.db.v.clock.renew(txn)?;
+        }
+        Ok(())
     }
 
     /// The commit a `FULL` snapshot begun at `start` must wait to be durable before it is read,
@@ -1823,7 +1894,13 @@ impl Switch {
         }
         let mode = self.sync_mode();
         let durable_ts = self.db.durable_published();
-        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write);
+        // An explicit SERIALIZABLE transaction can write after it reads, so it never reads older
+        // than a snapshot an SSI read served without a transaction ([`Storage::ssi_fast_read_floor`]).
+        let serializable_txn = opening == Opening::InTransaction && state.is_ssi();
+        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write)
+            || (serializable_txn
+                && self.storage.ssi_fast_read_floor.load(Ordering::Acquire) > durable_ts);
+        let lift_checked = serializable_txn && !needs_latest;
         let header_at = self.header_at.load(Ordering::Acquire);
 
         let spare_empty = match state.spare_txn.take() {
@@ -1833,11 +1910,15 @@ impl Switch {
                 if let Some(slot_opt) = Arc::get_mut(&mut warm).map(Mutex::get_mut) {
                     if let Some(txn) = slot_opt.as_mut() {
                         if txn.can_rebegin_in_place() {
-                            match self.db.rebegin_in_place(
-                                txn,
-                                needs_latest,
-                                for_write && opening == Opening::AutocommitBlindWrite,
-                            ) {
+                            match self
+                                .db
+                                .rebegin_in_place(
+                                    txn,
+                                    needs_latest,
+                                    for_write && opening == Opening::AutocommitBlindWrite,
+                                )
+                                .and_then(|()| self.lift_above_ssi_fast_reads(txn, lift_checked))
+                            {
                                 Ok(()) => {
                                     if mode == SyncMode::Off && !for_write {
                                         self.db.record_unflushed_external(txn.start);
@@ -1893,6 +1974,7 @@ impl Switch {
         } else {
             self.db.begin_durable_with_scratch(scratch)?
         };
+        self.lift_above_ssi_fast_reads(&mut began, lift_checked)?;
         if mode == SyncMode::Off && !for_write {
             self.db.record_unflushed_external(began.start);
         }
@@ -2206,9 +2288,7 @@ impl Switch {
         // compiled for.
         let safe = self.storage.schema_cookie_matches(schema_cookie)
             && !(durable_read && self.needs_latest_snapshot(snap.start, false))
-            && (!is_ssi
-                || (self.db.v.clock.max_out_first_commit_ts() <= snap.start
-                    && self.db.v.clock.has_no_older_open_txn(snap.start)));
+            && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
         if !safe {
             return Ok(FastRowidOutcome::Fallback);
         }
@@ -2290,14 +2370,13 @@ impl Switch {
     }
 
     /// Pins one read snapshot for a burst of autocommit rowid point reads on this connection
-    /// ([`Switch::read_rowid_point_in_burst`]), the engine choosing it as the standard path's read
-    /// would: at `FULL`, the durable snapshot unless [`Switch::needs_latest_snapshot`] says it
-    /// would miss what this connection or the database must show (its own owed commits, another
-    /// connection's at `OFF`, a reparse, catalog or header change), then every commit published
-    /// now, whose durability the burst's answers wait on ([`ReadBurstGuard::durable_dependency`]);
-    /// in the other modes, every commit published now. `Ok(None)` when the connection is in a
-    /// transaction, a schema change is under way or the snapshot can't be pinned or isn't safe
-    /// under SSI: the caller reads statement by statement.
+    /// ([`Switch::read_rowid_point_in_burst`]). At `FULL` and deferred sync, the durable snapshot
+    /// unless [`Switch::has_undurable_read_floor`] says it would miss what this connection or the
+    /// database must show (its own owed commits, another connection's at `OFF`, a reparse, catalog
+    /// or header change), then every commit published now, whose durability the burst's answers
+    /// wait on ([`ReadBurstGuard::finish`] returns it); at `OFF`, every commit published now.
+    /// `Ok(None)` when the connection is in a transaction, a schema change is under way or the
+    /// snapshot can't be pinned or isn't safe under SSI: the caller reads statement by statement.
     pub fn begin_read_burst(&self) -> Result<Option<ReadBurstGuard<'_>>> {
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
@@ -2306,6 +2385,7 @@ impl Switch {
         let Some(schema_cookie_at_pin) = self.storage.cached_schema_cookie() else {
             return Ok(None);
         };
+        let pinned_commit_ts = self.last_commit_ts();
         let ssi_seq_before = is_ssi.then(|| self.db.v.clock.out_first_seq());
         let workers = Arc::clone(self.db.v.clock.snap_workers());
         let Ok(slot) = self.db.v.clock.acquire_leased_read_slot(None) else {
@@ -2314,18 +2394,21 @@ impl Switch {
         let lease = SlotLease { workers, slot };
         let mode = self.sync_mode();
         let clock = &self.db.v.clock;
-        let mut pinned = match mode {
-            SyncMode::Full if !self.needs_latest_snapshot(self.db.durable_published(), false) => {
-                clock.pin_leased_durable_read_snapshot(slot)?
+        let durable_read = match mode {
+            SyncMode::Full | SyncMode::Deferred => {
+                !self.has_undurable_read_floor(self.db.durable_published())
             }
-            SyncMode::Full | SyncMode::Off | SyncMode::Deferred => {
-                clock.pin_leased_latest_read_snapshot(slot)?
-            }
+            SyncMode::Off => false,
         };
-        if mode == SyncMode::Full
+        let mut pinned = if durable_read {
+            clock.pin_leased_durable_read_snapshot(slot)?
+        } else {
+            clock.pin_leased_latest_read_snapshot(slot)?
+        };
+        if durable_read
             && pinned
                 .as_ref()
-                .is_some_and(|snap| self.needs_latest_snapshot(snap.start, false))
+                .is_some_and(|snap| self.has_undurable_read_floor(snap.start))
         {
             clock.unpin_leased_read_snapshot(slot);
             pinned = clock.pin_leased_latest_read_snapshot(slot)?;
@@ -2333,28 +2416,38 @@ impl Switch {
         let Some(snap) = pinned else {
             return Ok(None);
         };
+        let durable_dependency = match mode {
+            SyncMode::Full | SyncMode::Deferred => {
+                (snap.start > self.db.durable_published()).then_some(snap.start)
+            }
+            SyncMode::Off => None,
+        };
         let burst = ReadBurstGuard {
             switch: self,
             lease,
             snap,
             schema_cookie_at_pin,
             ssi_seq_before,
-            durable_dependency: self.owed_by_snapshot(snap.start),
+            durable_dependency,
+            pinned_mode: mode,
+            pinned_ssi: is_ssi,
+            pinned_commit_ts,
+            served: AtomicBool::new(false),
+            finished: false,
         };
         let safe = self.storage.cached_schema_cookie() == Some(schema_cookie_at_pin)
-            && (!is_ssi
-                || (clock.max_out_first_commit_ts() <= snap.start
-                    && clock.has_no_older_open_txn(snap.start)));
-        if safe {
-            self.read_at(snap.start);
+            && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
+        if !safe {
+            return Ok(None);
         }
-        Ok(safe.then_some(burst))
+        self.read_at(snap.start);
+        Ok(Some(burst))
     }
 
     /// [`Switch::read_rowid_point_fast`] on `burst`'s pinned snapshot, no pin of its own:
     /// [`FastRowidOutcome::Fallback`] when `burst` is another connection's, the statement was
-    /// compiled for another schema than the one pinned, or the connection has begun a transaction
-    /// since the burst began.
+    /// compiled for another schema than the one pinned, or since the burst began the connection
+    /// has begun a transaction, committed, or changed its sync mode or isolation.
     #[inline]
     pub(crate) fn read_rowid_point_in_burst(
         &self,
@@ -2367,7 +2460,11 @@ impl Switch {
     ) -> Result<FastRowidOutcome> {
         if !std::ptr::eq(burst.switch, self)
             || schema_cookie != burst.schema_cookie_at_pin
-            || !self.state.fast_flags().0
+            || self.state.fast_flags() != (true, burst.pinned_ssi)
+            || self.sync_mode() != burst.pinned_mode
+            || self.last_commit_ts() != burst.pinned_commit_ts
+            || (burst.pinned_mode != SyncMode::Off
+                && self.owes.load(Ordering::Acquire) > burst.snap.start)
         {
             return Ok(FastRowidOutcome::Fallback);
         }
@@ -2375,8 +2472,11 @@ impl Switch {
             return Ok(FastRowidOutcome::Fallback);
         };
         let outcome = self.read_point_on(tree, rowid, &burst.snap, cache, decode)?;
-        if self.sync_mode() == SyncMode::Off && outcome != FastRowidOutcome::Fallback {
-            self.db.record_unflushed_external(burst.snap.start);
+        if outcome != FastRowidOutcome::Fallback {
+            burst.served.store(true, Ordering::Relaxed);
+            if burst.pinned_mode == SyncMode::Off {
+                self.db.record_unflushed_external(burst.snap.start);
+            }
         }
         Ok(outcome)
     }
@@ -4958,9 +5058,11 @@ mod tests {
         );
     }
 
-    /// T-T1.3.1: begin a read burst, change the schema, then prepare a statement. Expect the
-    /// statement compiled for the new schema refused by the burst pinned under the old one, while
-    /// one compiled before the change still reads in it.
+    /// T-T1.3.1: begin a read burst, change the schema on its connection, then prepare a
+    /// statement. Expect the statement compiled for the new schema refused by the burst pinned
+    /// under the old one, and, the connection having committed since the burst began, one
+    /// compiled before the change refused too (REV-W2-0-PREP-P1 P1 #2); a burst begun after
+    /// serves the new statement.
     #[test]
     fn a_statement_compiled_after_a_schema_change_falls_back_from_the_burst() {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -4977,14 +5079,16 @@ mod tests {
 
         let burst = conn.begin_read_burst().unwrap().expect("a burst begins");
         let pinned = burst.schema_cookie_at_pin();
+        assert_eq!(
+            stream_in_burst(&mut before, &burst),
+            Some((true, vec![format!("{:?}", crate::Value::build_text("b"))])),
+            "non-vacuity: the burst serves before the change"
+        );
         conn.execute("CREATE TABLE u (k INTEGER PRIMARY KEY)")
             .unwrap();
         let mut after = conn.prepare("SELECT y FROM t WHERE x = 2").unwrap();
         assert_eq!(stream_in_burst(&mut after, &burst), None);
-        assert_eq!(
-            stream_in_burst(&mut before, &burst),
-            Some((true, vec![format!("{:?}", crate::Value::build_text("b"))]))
-        );
+        assert_eq!(stream_in_burst(&mut before, &burst), None);
         burst.finish().unwrap();
 
         assert_eq!(after.run_collect_rows().unwrap().len(), 1);
@@ -4995,6 +5099,7 @@ mod tests {
             stream_in_burst(&mut after, &next),
             Some((true, vec![format!("{:?}", crate::Value::build_text("b"))]))
         );
+        next.finish().unwrap();
     }
 
     /// T-T1.3.1, AC-NS.2.1: commit a row at `synchronous = OFF` on one connection, then begin a
@@ -5030,12 +5135,306 @@ mod tests {
             stream_in_burst(&mut two, &burst),
             Some((true, vec![format!("{:?}", crate::Value::from_i64(2))]))
         );
+        let durable = st.durable_published();
+        let dependency = burst.finish().unwrap();
         assert!(
-            st.durable_published() >= written
-                || burst.durable_dependency().is_some_and(|ts| ts >= written),
+            durable >= written || dependency.is_some_and(|ts| ts >= written),
             "an undurable OFF write was read with nothing for the answer to wait on"
         );
+    }
+
+    /// One fresh database holding `t (id, v)` with rows `(1, 'a')`, `(2, 'b')`, `(3, 'c')`, all
+    /// durable, `n` versioned connections on it, and its storage.
+    fn connections_on_three_durable_rows(
+        n: usize,
+    ) -> (Vec<Arc<crate::Connection>>, Arc<super::Storage>) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conns: Vec<_> = (0..n)
+            .map(|_| {
+                db.connect(ConnectOpts::new().with_versioned_storage())
+                    .unwrap()
+            })
+            .collect();
+        conns[0]
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conns[0]
+            .execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        let storage = conns[0].versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        (conns, storage)
+    }
+
+    fn text(s: &str) -> String {
+        format!("{:?}", crate::Value::build_text(s.to_owned()))
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P0 #1): commit at `OFF`, then at deferred sync, then begin a
+    /// `FULL` read burst on another connection. Expect the burst to read the deferred commit and
+    /// `finish` to return that newest commit, never the older `OFF` one, as what its answers wait on.
+    #[test]
+    fn w2_0_a_full_burst_depends_on_its_whole_snapshot_not_the_oldest_undurable_commit() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        let mut three = r.prepare("SELECT v FROM t WHERE id = 3").unwrap();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("UPDATE t SET v = 'off' WHERE id = 1").unwrap();
+        let off = w.last_versioned_commit_ts();
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'deferred' WHERE id = 3")
+            .unwrap();
+        let deferred = w.last_versioned_commit_ts();
+        assert!(off < deferred);
+
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        assert_eq!(burst.snap_ts(), deferred);
+        assert_eq!(
+            stream_in_burst(&mut three, &burst),
+            Some((true, vec![text("deferred")]))
+        );
+        assert!(
+            storage.durable_published() < off,
+            "non-vacuity: neither commit is durable"
+        );
+        assert_eq!(burst.finish().unwrap(), Some(deferred));
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P0 #1): at deferred sync, begin a read burst while another
+    /// deferred connection's commit is unsynced, then after this connection's own deferred commit.
+    /// Expect the first burst to read the durable snapshot (the other's commit unseen) and depend
+    /// on nothing; the second to read its own commit and depend on its snapshot.
+    #[test]
+    fn w2_0_a_deferred_burst_reads_durable_until_its_own_commit_is_owed() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        w.set_versioned_deferred_sync(true);
+        r.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let other = w.last_versioned_commit_ts();
+        let mut two = r.prepare("SELECT v FROM t WHERE id = 2").unwrap();
+        let mut three = r.prepare("SELECT v FROM t WHERE id = 3").unwrap();
+
+        let clean = r.begin_read_burst().unwrap().expect("a burst begins");
+        assert!(clean.snap_ts() < other);
+        assert_eq!(
+            stream_in_burst(&mut two, &clean),
+            Some((true, vec![text("b")]))
+        );
+        assert!(
+            storage.durable_published() < other,
+            "non-vacuity: the other connection's commit is unsynced"
+        );
+        assert_eq!(clean.finish().unwrap(), None);
+
+        r.execute("UPDATE t SET v = 'r' WHERE id = 3").unwrap();
+        let own = r.last_versioned_commit_ts();
+        let owed = r.begin_read_burst().unwrap().expect("a burst begins");
+        let snap = owed.snap_ts();
+        assert!(snap >= own);
+        assert_eq!(
+            stream_in_burst(&mut three, &owed),
+            Some((true, vec![text("r")]))
+        );
+        assert!(
+            storage.durable_published() < own,
+            "non-vacuity: the connection's own commit is unsynced"
+        );
+        assert_eq!(owed.finish().unwrap(), Some(snap));
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P0 #2, Fekete et al. read-only anomaly): T3 sets x = 1 at
+    /// deferred sync; R, owing a deferred commit of its own, reads x and y in an SSI read burst past
+    /// `durable_published`; then T2 at `FULL` runs `BEGIN; SELECT x; UPDATE y; COMMIT`. Expect
+    /// no non-serializable outcome: R never sees (x = 1, y = 0) while T2 reads x = 0 and commits.
+    #[test]
+    fn w2_0_a_safe_snapshot_read_past_durable_never_closes_a_fekete_cycle() {
+        let (c, storage) = connections_on_three_durable_rows(3);
+        let (t3, r, t2) = (&c[0], &c[1], &c[2]);
+        r.set_isolation(super::Level::Serializable);
+        t2.set_isolation(super::Level::Serializable);
+        let mut x = r.prepare("SELECT v FROM t WHERE id = 1").unwrap();
+        let mut y = r.prepare("SELECT v FROM t WHERE id = 2").unwrap();
+        t3.set_versioned_deferred_sync(true);
+        r.set_versioned_deferred_sync(true);
+        t3.execute("UPDATE t SET v = 'x1' WHERE id = 1").unwrap();
+        r.execute("UPDATE t SET v = 'r' WHERE id = 3").unwrap();
+
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        let r_saw = (
+            stream_in_burst(&mut x, &burst),
+            stream_in_burst(&mut y, &burst),
+        );
+        assert!(
+            burst.snap_ts() > storage.durable_published(),
+            "non-vacuity: R's snapshot is past durable_published"
+        );
         burst.finish().unwrap();
+        assert_eq!(
+            r_saw,
+            (
+                Some((true, vec![text("x1")])),
+                Some((true, vec![text("b")]))
+            ),
+            "non-vacuity: R served (x = 1, y = 0) without a transaction"
+        );
+
+        t2.execute("BEGIN").unwrap();
+        let t2_x = t2
+            .prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let committed = t2
+            .execute("UPDATE t SET v = 'y1' WHERE id = 2")
+            .and_then(|()| t2.execute("COMMIT"));
+        let t2_saw_old_x = t2_x == vec![vec![crate::Value::build_text("a")]];
+        assert!(
+            !(t2_saw_old_x && committed.is_ok()),
+            "T2 read x = 0 below R's snapshot and committed: {t2_x:?} {committed:?}"
+        );
+        assert_eq!(t2_x, vec![vec![crate::Value::build_text("x1")]]);
+        committed.unwrap();
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P3): begin an SSI read burst and read in it, then commit a
+    /// transaction with an outgoing rw-antidependency at deferred sync. Expect `finish` to refuse
+    /// with a serialization failure and the refusal to depend on that undurable commit.
+    #[test]
+    fn w2_0_a_burst_finish_refuses_after_a_mid_burst_antidependency() {
+        let (c, storage) = connections_on_three_durable_rows(3);
+        let (r, a, b) = (&c[0], &c[1], &c[2]);
+        r.set_isolation(super::Level::Serializable);
+        a.set_isolation(super::Level::Serializable);
+        let mut one = r.prepare("SELECT v FROM t WHERE id = 1").unwrap();
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        assert_eq!(
+            stream_in_burst(&mut one, &burst),
+            Some((true, vec![text("a")]))
+        );
+
+        a.set_versioned_deferred_sync(true);
+        a.execute("BEGIN").unwrap();
+        a.prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        b.execute("UPDATE t SET v = 'b1' WHERE id = 1").unwrap();
+        a.execute("UPDATE t SET v = 'a2' WHERE id = 2").unwrap();
+        a.execute("COMMIT").unwrap();
+        let pivot = a.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < pivot,
+            "non-vacuity: the antidependent commit is unsynced"
+        );
+
+        assert!(matches!(
+            burst.finish(),
+            Err(LimboError::SerializationFailure)
+        ));
+        assert!(r.last_dependency_ts() >= pivot);
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P1 #2): begin a read burst, then change the connection's
+    /// isolation, its sync mode, or commit on it. Expect the burst to serve no further read (the
+    /// statement reads statement by statement), never a stale row or one past its SSI or
+    /// durability checks.
+    #[test]
+    fn w2_0_a_burst_serves_nothing_after_its_connection_changes() {
+        for change in ["isolation", "sync", "commit"] {
+            let (c, _storage) = connections_on_three_durable_rows(1);
+            let r = &c[0];
+            r.set_isolation(super::Level::Serializable);
+            if change == "sync" {
+                r.execute("PRAGMA synchronous = OFF").unwrap();
+            }
+            let mut one = r.prepare("SELECT v FROM t WHERE id = 1").unwrap();
+            let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+            assert_eq!(
+                stream_in_burst(&mut one, &burst),
+                Some((true, vec![text("a")])),
+                "{change}: non-vacuity: the burst serves before the change"
+            );
+            match change {
+                "isolation" => r.set_isolation(super::Level::ReadCommitted),
+                "sync" => r.execute("PRAGMA synchronous = FULL").unwrap(),
+                _ => r.execute("UPDATE t SET v = 'new' WHERE id = 1").unwrap(),
+            }
+            assert_eq!(stream_in_burst(&mut one, &burst), None, "{change}");
+            let _ = burst.finish();
+        }
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P3): register a waker for an unsynced deferred commit. Expect it
+    /// woken until the flusher has made the commit durable, the flush epoch past where it was;
+    /// then, with the next sync failing, a registration for a later commit refused with an error.
+    #[test]
+    fn w2_0_a_durable_waker_wakes_on_its_flush_and_reports_a_failed_one() {
+        struct Wakes(std::sync::mpsc::Sender<()>);
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+        let safety = std::time::Duration::from_secs(60);
+        let (c, storage) = connections_on_three_durable_rows(1);
+        let w = &c[0];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(Wakes(tx)));
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+        let first = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < first,
+            "non-vacuity: the deferred commit is unsynced"
+        );
+        let epoch_before = storage.durable_flush_epoch();
+        while !storage.register_durable_waker(first, &waker).unwrap() {
+            rx.recv_timeout(safety)
+                .expect("the flusher wakes its waiter");
+        }
+        assert!(storage.durable_published() >= first);
+        assert!(storage.durable_flush_epoch() > epoch_before);
+
+        storage
+            .sim
+            .as_ref()
+            .expect("in-memory simulated disk")
+            .inject_fault_after(0, super::super::io_ring::FaultStage::SyncBarrier);
+        w.execute("UPDATE t SET v = 'x' WHERE id = 1").unwrap();
+        let second = w.last_versioned_commit_ts();
+        let refused = loop {
+            match storage.register_durable_waker(second, &waker) {
+                Ok(true) => break Ok(()),
+                Ok(false) => rx
+                    .recv_timeout(safety)
+                    .expect("the flusher wakes its waiter"),
+                Err(e) => break Err(e),
+            }
+        };
+        assert!(
+            refused.is_err(),
+            "a failed flush reaches its waiter: {refused:?}"
+        );
+        assert!(storage.durable_published() < second);
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P1 #2): `BEGIN`, then ask for a read burst before any statement
+    /// opens the transaction. Expect none.
+    #[test]
+    fn w2_0_no_read_burst_begins_inside_a_transaction() {
+        let (c, _storage) = connections_on_three_durable_rows(1);
+        let r = &c[0];
+        r.execute("BEGIN").unwrap();
+        assert!(r.begin_read_burst().unwrap().is_none());
+        r.execute("COMMIT").unwrap();
+        let burst = r.begin_read_burst().unwrap();
+        assert!(burst.is_some(), "non-vacuity: a burst begins after COMMIT");
+        burst
+            .map(super::ReadBurstGuard::finish)
+            .transpose()
+            .unwrap();
     }
 
     /// T-T1.3.1: register a waker for a commit already durable. Expect `Ok(true)` (nothing

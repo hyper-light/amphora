@@ -16,7 +16,8 @@
 //!   or the folder's `state.db` is already on the versioned storage.
 //! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs single-node
 //!   PostgreSQL 19 wire sessions through the real [`crate::postgres::execute::Executor`] +
-//!   [`Committer`] + [`Coalescer`] stack (the exact same code path as `amphora postgres`), and is
+//!   [`Committer`] + [`Coalescer`] stack ([`crate::postgres::runtime::PgRuntime::open`]; `amphora
+//!   postgres` builds the same stack in [`crate::postgres::listener`]), and is
 //!   backed up and restored atomically via `amphora backup` / `amphora restore`.
 //! - Because `<data_dir>/postgres.db` is node-local and not yet Raft-replicated, [`Daemon::start`]
 //!   fails closed with [`DaemonStartError::ReplicatedPostgresUnsupported`] whenever `pg_listen` is
@@ -61,14 +62,18 @@ use crate::lifecycle::{
     InFlightGuard, Lifecycle, Refused, ShutdownReport, graceful_shutdown, run_signal_loop,
     subscribe_signals,
 };
-use crate::memory::{Budget, Charge, StorageMemory, Use};
+#[cfg(feature = "cli")]
+use crate::memory::StorageMemory;
+use crate::memory::{Budget, Charge, Use};
 use crate::metrics_http::{
     DaemonMetrics, MAX_HTTP_HEADER_BYTES, MetricsContext, Protocol, RefusalReason,
     serve_http_connection,
 };
 #[cfg(feature = "cli")]
+use crate::postgres::execute::Database as PgDatabase;
+use crate::postgres::execute::Executor;
+#[cfg(feature = "cli")]
 use crate::postgres::execute::SessionRole;
-use crate::postgres::execute::{Database as PgDatabase, Executor};
 use crate::postgres::extended::Message as ExtMessage;
 use crate::postgres::listener::{
     PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, StoredRoles, drive_pg_session,

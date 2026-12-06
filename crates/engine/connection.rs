@@ -3523,15 +3523,24 @@ impl Connection {
 
     /// Pins one engine-chosen read snapshot for a burst of autocommit rowid point reads
     /// ([`crate::Statement::try_stream_point_fast_in_burst`]); `Ok(None)` when the main database
-    /// isn't on versioned storage or no burst can begin now
+    /// isn't on versioned storage, the connection is in a transaction, closed, interrupted or on
+    /// MVCC, or no burst can begin now
     /// ([`crate::storage::versioned::switch::Switch::begin_read_burst`]).
     pub fn begin_read_burst(
         &self,
     ) -> Result<Option<crate::storage::versioned::switch::ReadBurstGuard<'_>>> {
-        match self.main_versioned() {
-            Some(switch) => switch.begin_read_burst(),
-            None => Ok(None),
+        let Some(switch) = self.main_versioned() else {
+            return Ok(None);
+        };
+        if !self.get_auto_commit()
+            || !matches!(self.get_tx_state(), TransactionState::None)
+            || self.is_closed()
+            || self.is_interrupted()
+            || self.mv_store().is_some()
+        {
+            return Ok(None);
         }
+        switch.begin_read_burst()
     }
 
     pub(crate) fn versioned_for(

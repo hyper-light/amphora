@@ -1054,9 +1054,8 @@ impl Statement {
     /// ([`crate::Connection::begin_read_burst`]), with no pin of its own: `Ok(None)` too when
     /// `burst` is another connection's or the statement was compiled for another schema than the
     /// one `burst` pinned. The answers it streams are the burst's to send only once
-    /// [`crate::storage::versioned::switch::ReadBurstGuard::finish`] succeeds and its
-    /// [`crate::storage::versioned::switch::ReadBurstGuard::durable_dependency`] is
-    /// durable.
+    /// [`crate::storage::versioned::switch::ReadBurstGuard::finish`] succeeds and the commit it
+    /// returns, if any, is durable.
     pub fn try_stream_point_fast_in_burst(
         &mut self,
         burst: &crate::storage::versioned::switch::ReadBurstGuard<'_>,

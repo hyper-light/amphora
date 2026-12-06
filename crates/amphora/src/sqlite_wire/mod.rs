@@ -3,9 +3,10 @@
 //! shard that accepted it. A session keeps its connection and its compiled statements for the
 //! connection's life, reads in autocommit on that connection, and sends no answer that may show a
 //! commit before the engine's flusher has made it durable (`Session::fence`; commits themselves
-//! return once made). Its reads don't take the engine's rowid point-lookup fast path today: that
-//! path refuses a connection whose sync is deferred and a statement with its own timeout, and a
-//! session's are both; they take it once the engine allows both (`1000X-W1A`).
+//! return once made). Its reads run through the VDBE today. The engine's rowid point-lookup fast
+//! path and read bursts (`Statement::try_stream_point_fast`, `Connection::begin_read_burst`)
+//! accept a session's deferred sync and statement timeouts; a session takes them once it fences
+//! their answers on what they read (`ReadBurstGuard::finish`, `Connection::last_dependency_ts`).
 //!
 //! Research and walls: `~/.astack/amphora/research/sqlite_wire_100x_roofline.md` (R1, R2, W1,
 //! W2, B1).

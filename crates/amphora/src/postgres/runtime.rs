@@ -1,6 +1,6 @@
-//! The PostgreSQL 19 runtime a server runs its sessions on (docs/design/postgres.md): the
-//! database, and the commit stack every session shares, [`Committer`] behind [`Coalescer`], the
-//! same stack `amphora postgres` runs.
+//! The PostgreSQL 19 runtime the daemon runs its sessions on (docs/design/postgres.md): the
+//! database, and the commit stack every session shares, [`Committer`] behind [`Coalescer`].
+//! `amphora postgres` builds the same stack itself in [`crate::postgres::listener`].
 
 use std::path::Path;
 use std::sync::Arc;
