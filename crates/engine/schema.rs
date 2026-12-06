@@ -1636,6 +1636,14 @@ impl Schema {
         }
     }
 
+    /// Whether `index` qualifies for compact 8-byte integer keys (`KeyOrder::UniqueIntBe8`) on
+    /// versioned storage: a single-column ascending non-partial, non-expression unique index over
+    /// a non-NULL `BINARY` integer column of a rowid table whose dialect enforces integer storage.
+    pub fn index_is_unique_int_be8(&self, index: &Index) -> bool {
+        self.get_btree_table(&index.table_name)
+            .is_some_and(|table| table.index_is_unique_int_be8(index))
+    }
+
     pub fn add_index(&mut self, index: Arc<Index>) -> Result<()> {
         self.check_object_name_conflict(&index.name, SchemaObjectType::Index)?;
         let index = self.staged(index)?;
@@ -3795,6 +3803,60 @@ impl Drop for ColumnsMut<'_> {
 }
 
 impl BTreeTable {
+    /// Whether `index` on this table qualifies for `KeyOrder::UniqueIntBe8`: strictly unique,
+    /// non-partial, single ascending non-expression column on a rowid table, guaranteed non-NULL
+    /// integer with `BINARY` collation under the table's dialect (`PrimaryKeyLayout::Postgres*`
+    /// signed integer types, or SQLite `STRICT` `INT`/`INTEGER`).
+    pub fn index_is_unique_int_be8(&self, index: &Index) -> bool {
+        if !self.has_rowid
+            || !index.unique
+            || index.ephemeral
+            || !index.has_rowid
+            || index.is_backing_btree_index()
+            || index.where_clause.is_some()
+        {
+            return false;
+        }
+        let [idx_col] = index.columns.as_slice() else {
+            return false;
+        };
+        if idx_col.expr.is_some() || idx_col.order != SortOrder::Asc {
+            return false;
+        }
+        if !matches!(
+            idx_col.collation.unwrap_or_default(),
+            CollationSeq::Unset | CollationSeq::Binary
+        ) {
+            return false;
+        }
+        let Some(col) = self.columns.get(idx_col.pos_in_table) else {
+            return false;
+        };
+        if !col.notnull()
+            || col.is_generated()
+            || col.array_dimensions() != 0
+            || !col.ty_params.is_empty()
+            || !matches!(col.collation(), CollationSeq::Unset | CollationSeq::Binary)
+        {
+            return false;
+        }
+        match self.pk_layout {
+            PrimaryKeyLayout::Postgres | PrimaryKeyLayout::PostgresLegacy => matches!(
+                amphora_pg_catalog::column_type(&col.ty_str, &[]),
+                Ok(ct)
+                    if matches!(
+                        ct.oid,
+                        amphora_pg_catalog::data::type_oid::INT2
+                            | amphora_pg_catalog::data::type_oid::INT4
+                            | amphora_pg_catalog::data::type_oid::INT8
+                    )
+            ),
+            PrimaryKeyLayout::Sqlite => {
+                self.is_strict && col.strict_value_type() == Some(crate::types::ValueType::Integer)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         root_page: i64,

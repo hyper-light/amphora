@@ -38,6 +38,7 @@
 pub mod audit;
 pub mod backup;
 pub mod chunk;
+pub mod chunk_cache;
 #[cfg(feature = "server")]
 pub mod daemon;
 pub mod database;
@@ -47,6 +48,7 @@ pub mod groups;
 pub mod identity;
 #[cfg(feature = "server")]
 pub mod lifecycle;
+pub mod membership;
 pub mod memory;
 pub mod meta;
 pub mod meter;
@@ -55,6 +57,7 @@ pub mod metrics_http;
 pub mod placement;
 pub mod postgres;
 pub mod regions;
+pub mod repair;
 pub mod replication;
 pub mod reshard;
 pub mod schema_f1;

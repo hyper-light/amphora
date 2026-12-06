@@ -42,7 +42,10 @@ use super::coalesce::{
 };
 use super::copy::{CopyIn, Then};
 use super::extended::{Formats, Message, Object, Values};
-use super::portal::{FusedInsertPlan, Portal, Prepared, collect, setting_field, stored_row_bytes};
+use super::portal::{
+    Compiled, FusedInsertPlan, Keep, Portal, Portals, Prepared, bind_lowered, collect,
+    setting_field, stored_row_bytes,
+};
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
 use super::wire::{self, PgError, Severity, SqlState};
@@ -130,9 +133,7 @@ impl Database {
     }
 
     /// A session of `role`, `process_id` its backend's: an executor on a connection of its own. A
-    /// refusal ends the session, as PostgreSQL's does one it can't open a database for. Its
-    /// foreign keys are enforced, as 19 enforces every one (`RI_FKey_check`,
-    /// src/backend/utils/adt/ri_triggers.c), refused `23503`.
+    /// refusal ends the session, as PostgreSQL's does one it can't open a database for.
     pub fn session(
         &self,
         role: SessionRole<'_>,
@@ -146,7 +147,6 @@ impl Database {
         let zone = amphora_pg_analysis::tz::time_zone(time_zone)
             .map_err(|error| fatal(refusal(error, "")))?;
         let conn = self.connect().map_err(|error| fatal(engine(error)))?;
-        conn.set_foreign_keys_enabled(true);
         let mut executor = Executor::new(conn, role.name, zone, Box::new(system_clock));
         executor.process_id = process_id;
         executor.waiting = Arc::clone(&self.waiting);
@@ -568,8 +568,9 @@ enum SlotState {
     Pending { waker: Option<Waker> },
     /// Terminal outcome published by a worker or pool failure handler.
     Ready(CommitOutcome),
-    /// Executor dropped before consuming the result; worker drops `conn` without waking.
-    Abandoned,
+    /// Executor dropped before consuming the result; worker drops `conn` without waking, and
+    /// the programs the session's prepared statements kept once the commit has ended.
+    Abandoned { _held: Vec<Compiled> },
 }
 
 struct CommitJob {
@@ -709,7 +710,10 @@ impl Committer {
             .shared
             .spawn_worker_if_needed(SpawnCaller::CommitSlot(&slot))?;
         self.0.shared.condvar.notify_one();
-        Ok(PendingCommit { slot })
+        Ok(PendingCommit {
+            slot,
+            held: Vec::new(),
+        })
     }
 }
 
@@ -950,7 +954,7 @@ fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
         slot: Some(job.slot),
     };
     let abandoned_before_start = active.slot.as_ref().is_none_or(|slot| match slot.lock() {
-        Ok(guard) => matches!(*guard, SlotState::Abandoned),
+        Ok(guard) => matches!(*guard, SlotState::Abandoned { .. }),
         Err(_) => true,
     });
     if abandoned_before_start {
@@ -995,12 +999,12 @@ fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
 fn publish_outcome(slot: &Arc<Mutex<SlotState>>, outcome: CommitOutcome) {
     let waker = {
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        match std::mem::replace(&mut *guard, SlotState::Abandoned) {
+        match std::mem::replace(&mut *guard, SlotState::Abandoned { _held: Vec::new() }) {
             SlotState::Pending { waker } => {
                 *guard = SlotState::Ready(outcome);
                 waker
             }
-            SlotState::Abandoned => None,
+            SlotState::Abandoned { .. } => None,
             SlotState::Ready(prev) => {
                 *guard = SlotState::Ready(prev);
                 None
@@ -1014,6 +1018,8 @@ fn publish_outcome(slot: &Arc<Mutex<SlotState>>, outcome: CommitOutcome) {
 
 struct PendingCommit {
     slot: Arc<Mutex<SlotState>>,
+    /// What goes with the commit if it is abandoned, let go once it has ended.
+    held: Vec<Compiled>,
 }
 
 impl PendingCommit {
@@ -1022,7 +1028,7 @@ impl PendingCommit {
             return Poll::Ready(());
         };
         match &mut *guard {
-            SlotState::Ready(_) | SlotState::Abandoned => Poll::Ready(()),
+            SlotState::Ready(_) | SlotState::Abandoned { .. } => Poll::Ready(()),
             SlotState::Pending { waker } => {
                 match waker {
                     Some(existing) if existing.will_wake(cx.waker()) => {}
@@ -1039,10 +1045,10 @@ impl PendingCommit {
         };
         match &*guard {
             SlotState::Pending { .. } => Poll::Pending,
-            SlotState::Ready(_) | SlotState::Abandoned => {
-                match std::mem::replace(&mut *guard, SlotState::Abandoned) {
+            SlotState::Ready(_) | SlotState::Abandoned { .. } => {
+                match std::mem::replace(&mut *guard, SlotState::Abandoned { _held: Vec::new() }) {
                     SlotState::Ready(outcome) => Poll::Ready(Ok(outcome)),
-                    SlotState::Pending { .. } | SlotState::Abandoned => {
+                    SlotState::Pending { .. } | SlotState::Abandoned { .. } => {
                         Poll::Ready(Err(internal("commit finished without a result")))
                     }
                 }
@@ -1054,7 +1060,9 @@ impl PendingCommit {
 impl Drop for PendingCommit {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.slot.lock() {
-            *guard = SlotState::Abandoned;
+            *guard = SlotState::Abandoned {
+                _held: std::mem::take(&mut self.held),
+            };
         }
     }
 }
@@ -1265,8 +1273,8 @@ pub struct Executor {
     /// The prepared statements, and the unnamed one.
     pub(super) named: BTreeMap<String, Rc<Prepared>>,
     pub(super) unnamed: Option<Rc<Prepared>>,
-    /// The transaction's portals, the unnamed one under no name.
-    pub(super) portals: BTreeMap<String, Portal>,
+    /// The transaction's portals.
+    pub(super) portals: Portals,
     /// Whether an Execute has run since the last Sync (`XACT_FLAGS_PIPELINING`).
     pub(super) pipelining: bool,
     /// Buffered consecutive homogeneous `Bind+Execute` `INSERT`s awaiting bulk flush.
@@ -1286,6 +1294,10 @@ pub struct Executor {
     /// The tables the open transaction made or emptied, by OID (`rd_createSubid` and
     /// `rd_newRelfilelocatorSubid`, src/include/utils/rel.h): what COPY FREEZE asks for.
     fresh: BTreeSet<u32>,
+    /// The analyses of extended-protocol statements made, for [`Executor::analyses`].
+    pub(super) analyses: Cell<u64>,
+    /// The engine programs compiled for prepared statements, for [`Executor::compiles`].
+    pub(super) compiles: Cell<u64>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -1328,6 +1340,17 @@ pub(super) struct Running {
     source: ChangeSource,
     /// Whether it has a savepoint of its own in the block's transaction, to be undone to.
     in_block: bool,
+    /// The prepared statement its program goes back to once it ran to its end: none for a
+    /// program compiled for this run alone.
+    keep: Option<Keep>,
+}
+
+/// A statement that changes rows, ended partway to run again: what it runs, and the prepared
+/// statement its program is kept in.
+struct Undone {
+    command: Command,
+    source: ChangeSource,
+    home: Option<Rc<Prepared>>,
 }
 
 /// Why a statement didn't complete: a refusal, a row another session's open transaction changed,
@@ -1374,6 +1397,8 @@ pub fn system_clock() -> i64 {
 }
 
 impl Executor {
+    /// An executor over `conn`, whose foreign keys it enforces from here on, as 19 enforces every
+    /// one (`RI_FKey_check`, src/backend/utils/adt/ri_triggers.c), refused `23503`.
     #[must_use]
     pub fn new(
         conn: Arc<Connection>,
@@ -1381,6 +1406,7 @@ impl Executor {
         time_zone: TimeZone,
         clock: Box<dyn Fn() -> i64>,
     ) -> Self {
+        conn.set_foreign_keys_enabled(true);
         let catalog = Catalog {
             conn: Some(Arc::clone(&conn)),
             budget: None,
@@ -1412,7 +1438,7 @@ impl Executor {
             settings: Transactional::default(),
             named: BTreeMap::new(),
             unnamed: None,
-            portals: BTreeMap::new(),
+            portals: Portals::default(),
             pipelining: false,
             fused: None,
             budget: None,
@@ -1422,11 +1448,13 @@ impl Executor {
             committing: None,
             copying: None,
             fresh: BTreeSet::new(),
+            analyses: Cell::new(0),
+            compiles: Cell::new(0),
         }
         .at_level(Level::ReadCommitted)
     }
 
-    fn conn(&self) -> Result<&Arc<Connection>, PgError> {
+    pub(super) fn conn(&self) -> Result<&Arc<Connection>, PgError> {
         self.conn.as_ref().ok_or_else(retired_connection_error)
     }
 
@@ -1468,6 +1496,9 @@ impl Executor {
         self.coalesce_cache = CoalesceSessionCache::default();
         self.catalog.answers = RefCell::default();
         self.catalog.conn = None;
+        for prepared in self.unnamed.iter().chain(self.named.values()) {
+            drop(prepared.take_kept());
+        }
         self.conn = None;
     }
 
@@ -1486,6 +1517,19 @@ impl Executor {
     #[must_use]
     pub fn catalog_reads(&self) -> u64 {
         self.catalog.reads.get()
+    }
+
+    /// The analyses this session's Parse and Bind messages have made of their statements.
+    #[must_use]
+    pub fn analyses(&self) -> u64 {
+        self.analyses.get()
+    }
+
+    /// The engine programs this session's Binds and Executes have compiled for their prepared
+    /// statements.
+    #[must_use]
+    pub fn compiles(&self) -> u64 {
+        self.compiles.get()
     }
 
     /// Attaches a bounded off-thread commit pool so durable commits do not block the event loop.
@@ -1724,6 +1768,88 @@ impl Executor {
         self.run(command, lowered, out)
     }
 
+    /// The tables a TRUNCATE empties or a DROP TABLE drops, as the engine names them: none for
+    /// another utility.
+    fn tables_of(&self, utility: &Utility) -> Result<Vec<String>, PgError> {
+        match &utility.effect {
+            Effect::Emptied(oids) => oids
+                .iter()
+                .map(|oid| {
+                    self.catalog
+                        .name(*oid)
+                        .map(|(_, name)| name)
+                        .ok_or_else(|| {
+                            PgError::error(
+                                SqlState::new("42P01"),
+                                format!("relation with OID {oid} does not exist"),
+                            )
+                        })
+                })
+                .collect(),
+            Effect::None if utility.tag == "DROP TABLE" => utility
+                .sql
+                .iter()
+                .map(|sql| {
+                    sql.strip_prefix("DROP TABLE ")
+                        .and_then(unquoted)
+                        .ok_or_else(|| {
+                            PgError::error(
+                                SqlState::INTERNAL_ERROR,
+                                format!("a DROP TABLE names no table: {sql}"),
+                            )
+                        })
+                })
+                .collect(),
+            Effect::None | Effect::Created(_) | Effect::Keyed(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// `heap_truncate_check_FKs` (src/backend/catalog/heap.c) for a TRUNCATE, and
+    /// `reportDependentObjects` (src/backend/catalog/dependency.c) for a DROP TABLE: a key of a
+    /// table outside `tables` that references one of them refuses the statement (0A000, 2BP01).
+    /// A key of a table of the list, one referencing its own table included, goes with its rows.
+    fn refuse_outside_keys(&self, utility: &Utility, tables: &[String]) -> Result<(), PgError> {
+        let conn = self.conn()?;
+        conn.maybe_update_schema();
+        let schema = conn.current_schema();
+        let listed = |name: &str| tables.iter().find(|table| table.eq_ignore_ascii_case(name));
+        for table in schema.tables.values() {
+            let Some(child) = table.btree() else {
+                continue;
+            };
+            if listed(&child.name).is_some() {
+                continue;
+            }
+            let Some(parent) = child
+                .foreign_keys
+                .iter()
+                .find_map(|key| listed(&key.parent_table))
+            else {
+                continue;
+            };
+            let child = &child.name;
+            return Err(match utility.effect {
+                Effect::Emptied(_) => PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "cannot truncate a table referenced in a foreign key constraint",
+                )
+                .with_detail(format!("Table \"{child}\" references \"{parent}\"."))
+                .with_hint(format!(
+                    "Truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE."
+                )),
+                Effect::None | Effect::Created(_) | Effect::Keyed(_) => PgError::error(
+                    SqlState::new("2BP01"),
+                    format!("cannot drop table {parent} because other objects depend on it"),
+                )
+                .with_detail(format!(
+                    "a foreign key of table {child} depends on table {parent}"
+                ))
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."),
+            });
+        }
+        Ok(())
+    }
+
     /// Runs a utility statement's parts, all or none, and its notices and tag.
     fn run_utility(&mut self, utility: &Utility, out: &mut Vec<u8>) -> Result<(), Stop> {
         for text in &utility.notices {
@@ -1733,15 +1859,35 @@ impl Executor {
         // wrap their work in one transaction.
         let own = self.block == Block::None
             && (utility.sql.len() > 1 || (self.committer.is_some() && !utility.sql.is_empty()));
-        if own {
+        let tables = self.tables_of(utility)?;
+        // Checked before BEGIN: `maybe_update_schema` takes up other sessions' DDL only outside
+        // a transaction, and a refusal then opens none to roll back.
+        let mut ran = if tables.is_empty() {
+            Ok(())
+        } else {
+            self.refuse_outside_keys(utility, &tables)
+        };
+        if own && ran.is_ok() {
             self.conn()?.execute("BEGIN").map_err(engine)?;
         }
-        let mut ran = Ok(());
-        for sql in &utility.sql {
-            ran = self.change_schema(sql);
-            if ran.is_err() {
-                break;
+        // Every key referencing a table of the list is then the list's own, so the rows go as 19's
+        // TRUNCATE and DROP TABLE take them: no key of theirs is checked or acted on
+        // (`ExecuteTruncate` fires no RI trigger), whatever the list's order or its keys' graph.
+        let keys = self.conn()?.foreign_keys_enabled();
+        let unkeyed = ran.is_ok() && !tables.is_empty();
+        if unkeyed {
+            self.conn()?.set_foreign_keys_enabled(false);
+        }
+        if ran.is_ok() {
+            for sql in &utility.sql {
+                ran = self.change_schema(sql);
+                if ran.is_err() {
+                    break;
+                }
             }
+        }
+        if unkeyed {
+            self.conn()?.set_foreign_keys_enabled(keys);
         }
         let keyed_index = match &utility.effect {
             Effect::Keyed(index) => Some(index.clone()),
@@ -1844,7 +1990,7 @@ impl Executor {
                 if self.block == Block::None && self.committer.is_some() && conn.get_auto_commit() {
                     conn.execute("BEGIN").map_err(engine)?;
                 }
-                let running = self.begin_change(command, lowered)?;
+                let running = self.begin_change(command, lowered, None)?;
                 self.change(running, out)?;
             }
         }
@@ -2039,12 +2185,15 @@ impl Executor {
     }
 
     /// A statement that changes rows, ready to run: in a block, undone alone when it has to be.
+    /// It runs `home`'s kept program where that serves it, and gives its program back to `home`
+    /// once it ran to its end.
     pub(super) fn begin_change(
         &self,
         command: Command,
         lowered: Lowered,
+        home: Option<&Rc<Prepared>>,
     ) -> Result<Box<Running>, PgError> {
-        self.begin_change_source(command, ChangeSource::Lowered(lowered))
+        self.begin_change_source(command, ChangeSource::Lowered(lowered), home)
     }
 
     /// A pre-decoded single-row fused `INSERT`, ready to run through [`Self::change`].
@@ -2053,35 +2202,46 @@ impl Executor {
         plan: Rc<FusedInsertPlan>,
         values: Vec<Value>,
     ) -> Result<Box<Running>, PgError> {
-        self.begin_change_source(Command::Insert, ChangeSource::Fused { plan, values })
+        self.begin_change_source(Command::Insert, ChangeSource::Fused { plan, values }, None)
     }
 
     fn begin_change_source(
         &self,
         command: Command,
         source: ChangeSource,
+        home: Option<&Rc<Prepared>>,
     ) -> Result<Box<Running>, PgError> {
         let conn = self.conn()?;
         let in_block = !conn.get_auto_commit();
         if in_block {
             conn.open_statement().map_err(engine)?;
         }
-        let prepared = match &source {
-            ChangeSource::Lowered(lowered) => self.prepared(lowered),
-            ChangeSource::Fused { plan, values } => self.prepared_values(&plan.insert_sql, values),
+        let prepared = match (&source, home) {
+            (ChangeSource::Lowered(lowered), Some(home)) => self
+                .compiled(home, lowered)
+                .map(|(statement, keep)| (statement, Some(keep))),
+            (ChangeSource::Lowered(lowered), None) => self
+                .prepared(lowered)
+                .map(|statement| (statement, None))
+                .map_err(engine),
+            (ChangeSource::Fused { plan, values }, _) => self
+                .prepared_values(&plan.insert_sql, values)
+                .map(|statement| (statement, None))
+                .map_err(engine),
         };
         match prepared {
-            Ok(statement) => Ok(Box::new(Running {
+            Ok((statement, keep)) => Ok(Box::new(Running {
                 statement,
                 command,
                 source,
                 in_block,
+                keep,
             })),
             Err(error) => {
                 if in_block {
                     conn.close_statement(true).map_err(engine)?;
                 }
-                Err(engine(error))
+                Err(error)
             }
         }
     }
@@ -2121,7 +2281,15 @@ impl Executor {
                         Command::Insert => format!("INSERT 0 {changed}"),
                         Command::Select | Command::Update => format!("UPDATE {changed}"),
                     };
-                    drop(running);
+                    let Running {
+                        statement,
+                        source,
+                        keep,
+                        ..
+                    } = *running;
+                    if let (Some(keep), ChangeSource::Lowered(lowered)) = (keep, source) {
+                        keep.give_back(statement, lowered.sql);
+                    }
                     if self.block == Block::None
                         && self.committer.is_some()
                         && !conn.get_auto_commit()
@@ -2141,7 +2309,11 @@ impl Executor {
                 }
                 Err(error) => error,
             };
-            let (command, source) = self.undo(running)?;
+            let Undone {
+                command,
+                source,
+                home,
+            } = self.undo(running)?;
             match error {
                 LimboError::RowTaken(Some(holder)) => {
                     return Err(Stop::Wait {
@@ -2151,26 +2323,32 @@ impl Executor {
                 }
                 LimboError::RowTaken(None) if policy(self.level).needs_epq() => {
                     conn.renew_snapshot().map_err(engine)?;
-                    running = self.begin_change_source(command, source)?;
+                    running = self.begin_change_source(command, source, home.as_ref())?;
                 }
                 error => return Err(engine(error).into()),
             }
         }
     }
 
-    /// Ends a statement partway, what it changed undone.
-    fn undo(&self, running: Box<Running>) -> Result<(Command, ChangeSource), PgError> {
+    /// Ends a statement partway, what it changed undone, and lets go of its program: what it ran
+    /// from, and the prepared statement its run is to keep its program in, if any.
+    fn undo(&self, running: Box<Running>) -> Result<Undone, PgError> {
         let Running {
             statement,
             command,
             source,
             in_block,
+            keep,
         } = *running;
         drop(statement);
         if in_block {
             self.conn()?.close_statement(true).map_err(engine)?;
         }
-        Ok((command, source))
+        Ok(Undone {
+            command,
+            source,
+            home: keep.map(Keep::into_home),
+        })
     }
 
     pub(super) fn step(&self, statement: &mut Statement) -> Result<Ran, LimboError> {
@@ -2190,6 +2368,7 @@ impl Executor {
         }
     }
 
+    /// `lowered`'s engine statement, compiled for this run alone, its parameters bound.
     pub(super) fn prepared(&self, lowered: &Lowered) -> Result<Statement, LimboError> {
         let conn = self.conn.as_ref().ok_or_else(|| {
             LimboError::InternalError(
@@ -2197,16 +2376,7 @@ impl Executor {
             )
         })?;
         let mut statement = conn.prepare(&lowered.sql)?;
-        for (at, (type_oid, value)) in lowered.binds.iter().enumerate() {
-            let value = match value {
-                None => Value::Null,
-                Some(value) => to_engine(*type_oid, value)?,
-            };
-            let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
-                LimboError::InternalError("a statement has too many parameters".to_owned())
-            })?;
-            statement.bind_at(index, value)?;
-        }
+        bind_lowered(&mut statement, lowered)?;
         Ok(statement)
     }
 
@@ -2878,10 +3048,10 @@ impl Executor {
         }
         match portal {
             None => {
-                self.portals.insert(String::new(), Portal::undefined());
+                self.portals.insert("", Portal::undefined());
             }
             Some((name, charge)) => {
-                self.portals.insert(name, Portal::done_with_charge(charge));
+                self.portals.insert(&name, Portal::done_with_charge(charge));
             }
         }
     }
@@ -2917,7 +3087,7 @@ impl Executor {
                 carried_held.push(charge);
             }
             self.portals
-                .insert(portal, Portal::fused_insert(plan, values, carried_held));
+                .insert(&portal, Portal::fused_insert(plan, values, carried_held));
         } else {
             drop(values);
             drop(portal);
@@ -4002,8 +4172,18 @@ impl Drop for Executor {
             // commit (and rollback on error) completes; dropping `committing` marks the slot
             // `Abandoned` so the worker drops its `Arc<Connection>` cleanly without waking.
             match committing.state {
-                CommitState::InFlight(_) => {
-                    drop(committing);
+                CommitState::InFlight(mut pending) => {
+                    // The programs kept on `conn` go with the commit, let go by the worker
+                    // once it has ended, never beside it on this thread: those of its prepared
+                    // statements, and of those only an open portal still holds.
+                    pending.held = self
+                        .unnamed
+                        .iter()
+                        .chain(self.named.values())
+                        .filter_map(|prepared| prepared.take_kept())
+                        .chain(self.portals.values().filter_map(Portal::take_kept))
+                        .collect();
+                    drop(pending);
                     self.block = Block::None;
                     self.queried = false;
                     self.portals.clear();
@@ -4326,6 +4506,9 @@ impl Statements for Executor {
             return Ok(Flow::Done);
         };
         if let Some(error) = self.wait_refused.take() {
+            if let Some(conn) = &self.conn {
+                conn.record_versioned_refusal();
+            }
             if let Some(running) = running {
                 self.undo(running)?;
             }
@@ -4476,6 +4659,13 @@ fn retired_connection_error() -> PgError {
         SqlState::INTERNAL_ERROR,
         "commit worker terminated unexpectedly; connection retired with unknown commit outcome",
     )
+}
+
+/// `name` as pg-analysis's `quoted` wrote it: in double quotes, each one inside it doubled.
+fn unquoted(text: &str) -> Option<String> {
+    text.strip_prefix('"')?
+        .strip_suffix('"')
+        .map(|name| name.replace("\"\"", "\""))
 }
 
 fn map_utility_error(error: PgError, keyed_index: Option<&str>) -> PgError {
@@ -4849,6 +5039,219 @@ mod tests {
         drop(committer);
     }
 
+    /// AC-MB.1.2 (what a session holds is let go when it ends) and `launch_commit`'s contract (a
+    /// commit worker owns the session's connection until its commit ends): a session dropped while
+    /// its commit runs on a worker lets go of the programs its prepared statements keep only once
+    /// that commit has ended, on the worker, never beside it. Do: run a prepared UPDATE to its
+    /// commit, so its program is kept; run it again and Sync with the worker holding its commit, and
+    /// drop the session. Expect: the kept program still charged. Do: let the commit end. Expect:
+    /// nothing charged, and the second UPDATE committed.
+    #[test]
+    fn a_session_dropped_mid_commit_lets_go_of_its_programs_once_the_commit_ends() {
+        use super::super::session::Statements;
+        use crate::memory::Use;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        let (_dir, conn) = test_conn();
+        conn.execute("CREATE TABLE t (k int4 primary key, v int4)")
+            .unwrap();
+        conn.execute("INSERT INTO t (k, v) VALUES (1, 10)").unwrap();
+        let hold = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        let holding = Arc::clone(&hold);
+        let committer = Committer::with_runner(1, move |c| {
+            if holding.swap(false, SeqCst) {
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30));
+            }
+            c.execute("COMMIT")
+        });
+        let budget = Budget::new(Box::new(Limit(Arc::new(AtomicU64::new(1 << 30)))));
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let mut executor = Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock))
+            .charged_to(Arc::clone(&budget))
+            .with_committer(committer.clone());
+        let mut out = Vec::new();
+        executor
+            .extended(
+                Message::read(
+                    b'P',
+                    b"u\0UPDATE t SET v = $1 WHERE k = 1\0\0\x01\0\0\0\x17",
+                )
+                .unwrap(),
+                &mut out,
+            )
+            .unwrap();
+        let run = |executor: &mut Executor, value: &[u8], out: &mut Vec<u8>| {
+            let mut bind = b"\0u\0\0\0\0\x01".to_vec();
+            bind.extend_from_slice(&i32::try_from(value.len()).unwrap().to_be_bytes());
+            bind.extend_from_slice(value);
+            bind.extend_from_slice(b"\0\0");
+            executor
+                .extended(Message::read(b'B', &bind).unwrap(), out)
+                .unwrap();
+            executor
+                .extended(Message::read(b'E', b"\0\0\0\0\0").unwrap(), out)
+                .unwrap();
+            executor.sync(out).unwrap()
+        };
+        assert_eq!(run(&mut executor, b"20", &mut out), Flow::Committing);
+        let (woken_tx, woken_rx) = mpsc::channel();
+        let waker: std::task::Waker = Arc::new(NotifyWaker(woken_tx)).into();
+        let mut cx = Context::from_waker(&waker);
+        while executor.poll_commit(&mut cx).is_pending() {
+            woken_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        executor.finish_commit(&mut out).unwrap();
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+
+        hold.store(true, SeqCst);
+        assert_eq!(run(&mut executor, b"30", &mut out), Flow::Committing);
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        drop(executor);
+        assert!(
+            budget.held(Use::Sessions) > 0,
+            "the kept program goes with the commit the worker still runs"
+        );
+        release_tx.send(()).unwrap();
+        drop(committer);
+        assert_eq!(
+            budget.held(Use::Sessions),
+            0,
+            "let go once the commit ended"
+        );
+        assert_eq!(
+            conn.prepare("SELECT v FROM t WHERE k = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![Value::from_i64(30)]]
+        );
+    }
+
+    /// T-PG.10.1, AC-MB.1.2: a program kept on a prepared statement only an open portal still
+    /// holds goes with the commit a dropped session leaves in flight, as its statements' own do.
+    /// Do: keep an UPDATE's program, bind the statement into portal p2, and let go of the
+    /// statement, by a Close (A) or by an unnamed Parse of the COMMIT in place of it (B); drop the
+    /// session with the worker holding the commit. Expect: the kept program still charged. Do: let
+    /// the commit end. Expect: nothing charged.
+    #[test]
+    fn a_session_dropped_mid_commit_lets_go_of_what_its_portals_hold_once_the_commit_ends() {
+        use super::super::session::Statements;
+        use crate::memory::Use;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        fn send(executor: &mut Executor, tag: u8, body: &[u8], out: &mut Vec<u8>) -> Flow {
+            executor
+                .extended(Message::read(tag, body).unwrap(), out)
+                .unwrap()
+        }
+        fn bind(portal: &str, statement: &str, value: Option<&[u8]>) -> Vec<u8> {
+            let mut body = [portal.as_bytes(), b"\0", statement.as_bytes(), b"\0\0\0"].concat();
+            match value {
+                Some(value) => {
+                    body.extend_from_slice(b"\0\x01");
+                    body.extend_from_slice(&i32::try_from(value.len()).unwrap().to_be_bytes());
+                    body.extend_from_slice(value);
+                }
+                None => body.extend_from_slice(b"\0\0"),
+            }
+            body.extend_from_slice(b"\0\0");
+            body
+        }
+        let variant = |overwritten: bool| {
+            let (_dir, conn) = test_conn();
+            conn.execute("CREATE TABLE t (k int4 primary key, v int4)")
+                .unwrap();
+            conn.execute("INSERT INTO t (k, v) VALUES (1, 10)").unwrap();
+            let hold = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let entered_tx = Mutex::new(entered_tx);
+            let release_rx = Mutex::new(release_rx);
+            let holding = Arc::clone(&hold);
+            let committer = Committer::with_runner(1, move |c| {
+                if holding.swap(false, SeqCst) {
+                    let _ = entered_tx.lock().unwrap().send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(30));
+                }
+                c.execute("COMMIT")
+            });
+            let budget = Budget::new(Box::new(Limit(Arc::new(AtomicU64::new(1 << 30)))));
+            let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+            let mut executor =
+                Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock))
+                    .charged_to(Arc::clone(&budget))
+                    .with_committer(committer.clone());
+            let mut out = Vec::new();
+            let update = b"UPDATE t SET v = $1 WHERE k = 1\0\0\x01\0\0\0\x17";
+            let flow = if overwritten {
+                executor.simple_query("BEGIN", &mut out).unwrap();
+                send(
+                    &mut executor,
+                    b'P',
+                    &[b"\0", &update[..]].concat(),
+                    &mut out,
+                );
+                send(&mut executor, b'B', &bind("", "", Some(b"20")), &mut out);
+                send(&mut executor, b'E', b"\0\0\0\0\0", &mut out);
+                send(&mut executor, b'B', &bind("p2", "", Some(b"30")), &mut out);
+                send(&mut executor, b'P', b"\0COMMIT\0\0\0", &mut out);
+                send(&mut executor, b'B', &bind("", "", None), &mut out);
+                hold.store(true, SeqCst);
+                send(&mut executor, b'E', b"\0\0\0\0\0", &mut out)
+            } else {
+                send(
+                    &mut executor,
+                    b'P',
+                    &[b"u\0", &update[..]].concat(),
+                    &mut out,
+                );
+                send(&mut executor, b'B', &bind("", "u", Some(b"20")), &mut out);
+                send(&mut executor, b'E', b"\0\0\0\0\0", &mut out);
+                assert_eq!(executor.sync(&mut out).unwrap(), Flow::Committing);
+                let (woken_tx, woken_rx) = mpsc::channel();
+                let waker: std::task::Waker = Arc::new(NotifyWaker(woken_tx)).into();
+                let mut cx = Context::from_waker(&waker);
+                while executor.poll_commit(&mut cx).is_pending() {
+                    woken_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
+                executor.finish_commit(&mut out).unwrap();
+                send(&mut executor, b'B', &bind("p1", "u", Some(b"30")), &mut out);
+                send(&mut executor, b'E', b"p1\0\0\0\0\0", &mut out);
+                send(&mut executor, b'B', &bind("p2", "u", Some(b"40")), &mut out);
+                send(&mut executor, b'C', b"Su\0", &mut out);
+                hold.store(true, SeqCst);
+                executor.sync(&mut out).unwrap()
+            };
+            assert_eq!(flow, Flow::Committing);
+            assert_eq!(sqlstates(&out), Vec::<String>::new());
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            drop(executor);
+            assert!(
+                budget.held(Use::Sessions) > 0,
+                "the program only portal p2 holds goes with the commit the worker still runs \
+                 (overwritten: {overwritten})"
+            );
+            release_tx.send(()).unwrap();
+            drop(committer);
+            assert_eq!(
+                budget.held(Use::Sessions),
+                0,
+                "let go once the commit ended (overwritten: {overwritten})"
+            );
+        };
+        variant(false);
+        variant(true);
+    }
+
     struct NotifyWaker(mpsc::Sender<()>);
 
     impl std::task::Wake for NotifyWaker {
@@ -5066,6 +5469,16 @@ mod tests {
         assert_eq!(sqlstates(&out), Vec::<String>::new());
         out.clear();
         let bind = b"\0s\0\0\0\0\0\0\0";
+        // The statement's first run compiles the program it keeps, charged while it is kept.
+        for message in [&b"B\0s\0\0\0\0\0\0\0"[..], &b"E\0\0\0\0\0"[..]] {
+            let (tag, body) = message.split_first().unwrap();
+            executor
+                .extended(Message::read(*tag, body).unwrap(), &mut out)
+                .unwrap();
+        }
+        executor.sync(&mut out).unwrap();
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+        out.clear();
         let before = budget.held(Use::Sessions);
         executor
             .extended(Message::read(b'B', bind).unwrap(), &mut out)
@@ -5520,9 +5933,8 @@ mod tests {
     /// AC-PG.9.3 (PG-W3A integration): a session's foreign keys are enforced from its start, as 19's
     /// always are (`RI_FKey_check`, src/backend/utils/adt/ri_triggers.c), each refusal
     /// `foreign_key_violation` (`23503`, src/backend/utils/errcodes.txt). The keys are made on the
-    /// engine's own connection: the PG layer of this tree refuses a key `0A000` until PG-W3A's
-    /// `ALTER TABLE ADD FOREIGN KEY` lands (and a DELETE of a referenced table `0A000` until its
-    /// actions do). Do: make `p` and `c` referencing it; in a session, add a row of `c` naming no
+    /// engine's own connection, before the session starts. Do: make `p` and `c` referencing it; in
+    /// a session, add a row of `c` naming no
     /// row of `p`. Expect: `23503`, nothing added. Do: add the row of `p`, then the row of `c`.
     /// Expect: both added.
     #[test]
@@ -5580,5 +5992,69 @@ mod tests {
             code(LockError::Poisoned.postgres_error()),
             SqlState::INTERNAL_ERROR.code()
         );
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R4 P2 #3): at deferred sync, an autocommit UPDATE waits for a row
+    /// another session's block holds; a third session then commits at deferred sync, unsynced.
+    /// Do: time the wait out. Expect: `55P03`, and the refused session's dependency at least that
+    /// commit, so its refusal is sent only once the commit is durable.
+    #[test]
+    fn a_lock_timeout_refusal_depends_on_the_newest_commit() {
+        use super::super::session::Statements;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock_timeout.db");
+        let db = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let session = |conn: &Arc<Connection>| {
+            conn.set_versioned_deferred_sync(true);
+            let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+            Executor::new(Arc::clone(conn), "ada", zone, Box::new(system_clock))
+        };
+        let (h, w, c) = (
+            db.connect().unwrap(),
+            db.connect().unwrap(),
+            db.connect().unwrap(),
+        );
+        let (mut holder, mut waiter, mut other) = (session(&h), session(&w), session(&c));
+        let mut out = Vec::new();
+        for sql in [
+            "CREATE TABLE t (a int4, b int4)",
+            "INSERT INTO t (a, b) VALUES (1, 10)",
+            "BEGIN",
+            "UPDATE t SET b = 11 WHERE a = 1",
+        ] {
+            holder.simple_query(sql, &mut out).unwrap();
+        }
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+        out.clear();
+        let waits = waiter
+            .simple_query("UPDATE t SET b = 12 WHERE a = 1", &mut out)
+            .unwrap();
+        assert_eq!(waits, Flow::Waiting);
+        other
+            .simple_query("INSERT INTO t (a, b) VALUES (2, 20)", &mut out)
+            .unwrap();
+        let commit = c.last_versioned_commit_ts();
+        assert!(
+            w.last_dependency_ts() < commit,
+            "non-vacuity: the waiting statement's snapshot is older than the commit"
+        );
+        waiter.lock_timed_out();
+        out.clear();
+        waiter.resume(&mut out).unwrap();
+        assert_eq!(sqlstates(&out), vec!["55P03".to_owned()]);
+        assert!(
+            w.versioned_storage().unwrap().durable_published() < commit,
+            "non-vacuity: the commit is unsynced when the refusal is made"
+        );
+        assert!(
+            w.last_dependency_ts() >= commit,
+            "dependency {} below the newest commit {commit}",
+            w.last_dependency_ts()
+        );
+        holder.simple_query("ROLLBACK", &mut out).unwrap();
     }
 }

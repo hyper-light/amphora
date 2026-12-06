@@ -25,10 +25,10 @@ use super::overflow;
 use super::pool::Room;
 use super::txn_arena::HeaderMetadata;
 use super::version::{
-    Clock, HeldTree, Rules, Savepoint, Snapshot, Ts, TxnScratch, UnwrittenRefusal, Validation,
+    Clock, HeldTree, Rules, Savepoint, Snapshot, Ts, Txn, TxnScratch, UnwrittenRefusal, Validation,
 };
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use crate::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::types::{IndexInfo, KeyInfo};
@@ -82,6 +82,12 @@ pub struct Storage {
     /// again ([`Storage::hold_schema`]): the header it reads then never holds a cookie whose
     /// schema is not yet the database's.
     header_writes: RwLock<()>,
+    /// The newest snapshot an SSI read served without a transaction past `durable_published`
+    /// (Ports & Grittner PVLDB 2012 §4.3 safe snapshot, [`Switch::ssi_safe_read_snapshot`]):
+    /// an explicit SERIALIZABLE transaction never begins below it while `durable_published` is
+    /// behind it ([`Switch::txn_locked`]), so no transaction that can still write reads older
+    /// than a served safe snapshot. Monotonic; written only past `durable_published`.
+    ssi_fast_read_floor: AtomicU64,
     /// A test's pause of a skipping build ([`Switch::pause_next_build`]): the table's root page,
     /// told when the build paused, and what lets it go on.
     #[cfg(test)]
@@ -171,13 +177,20 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         |tree, bytes| {
             // The tree's comparison and its cursors share the order (its mark of a record it
             // can't read).
-            let order = KeyOrder::index(Arc::new(decode_order(bytes)?));
+            let order = decode_order(bytes)?;
             let slot = Arc::new(OnceLock::new());
             let _ = slot.set(order.clone());
             recovered.lock().insert(tree, slot);
             Ok(order.comparator())
         },
     )?);
+    let recovered = recovered.into_inner();
+    // A tree whose keys order as their bytes reads by them from its first read on.
+    for (tree, slot) in &recovered {
+        if slot.get().is_some_and(KeyOrder::is_byte_order) {
+            db.v.mark_tree_byte_order(*tree);
+        }
+    }
     // Tree 1 is `sqlite_schema`: a writer begun before its newest change is refused at commit
     // (lane g7s2-17, `AC-NS.2.1`).
     db.v.keep_catalog(1);
@@ -188,13 +201,14 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
     db.enable_background_checkpoint();
     Ok(Arc::new(Storage {
         db,
-        orders: RwLock::new(recovered.into_inner()),
+        orders: RwLock::new(recovered),
         // The copies' queues, decoded blocks and blocks take from the same source as they grow,
         // as the pages and row versions do: no share is set aside for them.
         copies: super::columns_sql::Copies::new(source),
         schema_cookie_gen: AtomicU64::new(0),
         schema_cookie_cached: AtomicU64::new(0),
         header_writes: RwLock::new(()),
+        ssi_fast_read_floor: AtomicU64::new(0),
         #[cfg(test)]
         build_pause: Mutex::new(None),
         #[cfg(test)]
@@ -243,13 +257,23 @@ impl Storage {
     /// current generation equals `expected`.
     #[inline]
     pub(crate) fn schema_cookie_matches(&self, expected: u32) -> bool {
+        self.cached_schema_cookie() == Some(expected)
+    }
+
+    /// The verified cached schema cookie for the current generation, or `None` while a pager
+    /// header write is in flight or before a reader has cached the generation's cookie.
+    #[inline]
+    pub(crate) fn cached_schema_cookie(&self) -> Option<u32> {
         let g = self.schema_cookie_gen.load(Ordering::Acquire);
         if (g & 1) != 0 {
-            return false;
+            return None;
         }
         let c = self.schema_cookie_cached.load(Ordering::Acquire);
         let want_tag = (g >> 1).wrapping_add(1);
-        (c >> 32) == want_tag && (c & 0xffff_ffff) == u64::from(expected)
+        if (c >> 32) != want_tag {
+            return None;
+        }
+        u32::try_from(c & 0xffff_ffff).ok()
     }
 
     /// Publishes a slow-path pager schema cookie read iff `schema_cookie_gen` remained at the even
@@ -359,6 +383,22 @@ impl Storage {
         self.db.wait_durable(ts)
     }
 
+    /// Registers `waker` with the built-in group-commit flusher
+    /// ([`VDatabase::register_durable_waker`]) to be woken once `durable_published() >= target_ts`
+    /// or a flush fails, waking the flusher if it sleeps: `Ok(true)` when `target_ts` is durable
+    /// by the time it returns, `Ok(false)` when registered, `Err` on a failed flush. A caller polls
+    /// again on every wake and re-registers while `Ok(false)`; an `Ok(true)` or `Err` that raced
+    /// the flusher may leave the clone it registered until the next flush wakes it.
+    pub fn register_durable_waker(&self, target_ts: Ts, waker: &std::task::Waker) -> Result<bool> {
+        self.db.register_durable_waker(target_ts, waker)
+    }
+
+    /// The built-in group-commit flusher's monotonic flush-completion epoch (0 before it starts).
+    #[must_use]
+    pub fn durable_flush_epoch(&self) -> u64 {
+        self.db.durable_flush_epoch()
+    }
+
     /// The built-in group-commit flusher's counters ([`Database::durable_flusher_stats`]).
     pub fn durable_flusher_stats(&self) -> super::durable::DurableFlusherStats {
         self.db.durable_flusher_stats()
@@ -436,15 +476,31 @@ pub struct Meter {
     pub copies: u64,
 }
 
+/// The version of a recorded order whose keys are records ([`KeyOrder::Record`]).
+const ORDER_V1_RECORD: u8 = 1;
+/// The version of a recorded order whose keys are a unique integer column's
+/// ([`KeyOrder::UniqueIntBe8`]).
+const ORDER_V2_UNIQUE_INT_BE8: u8 = 2;
+
 /// The encoding of an index's order the storage records (G7 step 2, `AC-NS.2.1`; a format of
-/// this storage's own): a version (`u8`, 1), whether the key ends in a rowid (`u8`), whether it is
-/// unique (`u8`), the column count (`u64`), the key column count (`u32`), and each key column's
-/// sort order (`u8`: 0 ascending, 1 descending), nulls order (`u8`: 0 none, 1 first, 2 last) and
-/// collation (`u8`: 0 unset, 1 binary, 2 nocase, 3 rtrim, 4 a locale's, 5 a connection's own,
-/// those two then their name's length (`u32`) and name). A collation goes by name, not by the
-/// process's id for it.
-pub fn encode_order(info: &IndexInfo) -> Result<Vec<u8>> {
-    let mut out = vec![1u8, u8::from(info.has_rowid), u8::from(info.is_unique)];
+/// this storage's own): a version (`u8`: [`ORDER_V1_RECORD`] or [`ORDER_V2_UNIQUE_INT_BE8`]),
+/// whether the key ends in a rowid (`u8`), whether it is unique (`u8`), the column count (`u64`),
+/// the key column count (`u32`), and each key column's sort order (`u8`: 0 ascending, 1
+/// descending), nulls order (`u8`: 0 none, 1 first, 2 last) and collation (`u8`: 0 unset, 1
+/// binary, 2 nocase, 3 rtrim, 4 a locale's, 5 a connection's own, those two then their name's
+/// length (`u32`) and name). A collation goes by name, not by the process's id for it. A table's
+/// tree records none (`InternalError`).
+pub fn encode_order(order: &KeyOrder) -> Result<Vec<u8>> {
+    let (version, info) = match order {
+        KeyOrder::Record { info, .. } => (ORDER_V1_RECORD, info),
+        KeyOrder::UniqueIntBe8(info) => (ORDER_V2_UNIQUE_INT_BE8, info),
+        KeyOrder::Rowid => {
+            return Err(LimboError::InternalError(
+                "versioned storage: a table's tree records no order".into(),
+            ))
+        }
+    };
+    let mut out = vec![version, u8::from(info.has_rowid), u8::from(info.is_unique)];
     out.extend_from_slice(
         &u64::try_from(info.num_cols)
             .map_err(|_| LimboError::IntegerOverflow)?
@@ -505,15 +561,17 @@ fn take_u32(bytes: &[u8], at: &mut usize) -> Result<usize> {
     usize::try_from(u32::from_le_bytes(b)).map_err(|_| LimboError::IntegerOverflow)
 }
 
-/// The index order [`encode_order`] encoded; damage refused (`Corrupt`).
-pub fn decode_order(bytes: &[u8]) -> Result<IndexInfo> {
+/// The index order [`encode_order`] encoded; damage refused (`Corrupt`), as is a unique integer
+/// order on any index but a unique one of one ascending column and the rowid.
+pub fn decode_order(bytes: &[u8]) -> Result<KeyOrder> {
     let bad = |what: &str| {
         LimboError::Corrupt(format!(
             "versioned storage: a tree's recorded order: {what}"
         ))
     };
     let mut at = 0;
-    if take_u8(bytes, &mut at)? != 1 {
+    let version = take_u8(bytes, &mut at)?;
+    if version != ORDER_V1_RECORD && version != ORDER_V2_UNIQUE_INT_BE8 {
         return Err(bad("an encoding this build doesn't read"));
     }
     let has_rowid = take_u8(bytes, &mut at)? != 0;
@@ -568,8 +626,28 @@ pub fn decode_order(bytes: &[u8]) -> Result<IndexInfo> {
     if at != bytes.len() {
         return Err(bad("bytes past its end"));
     }
-    IndexInfo::new(keys, has_rowid, num_cols, is_unique).map_err(|_| {
-        LimboError::InternalError("versioned storage: no memory for an index's order".into())
+    let one_ascending_column = matches!(
+        keys.as_slice(),
+        [column, rowid] if column.sort_order == SortOrder::Asc && rowid.sort_order == SortOrder::Asc
+    );
+    if version == ORDER_V2_UNIQUE_INT_BE8
+        && !(has_rowid && is_unique && num_cols == 2 && one_ascending_column)
+    {
+        return Err(bad("a unique integer order on an index of another shape"));
+    }
+    let info = Arc::new(
+        IndexInfo::new(keys, has_rowid, num_cols, is_unique)
+            .map_err(|_| {
+                LimboError::InternalError(
+                    "versioned storage: no memory for an index's order".into(),
+                )
+            })?
+            .with_unique_int_be8(version == ORDER_V2_UNIQUE_INT_BE8),
+    );
+    Ok(if version == ORDER_V2_UNIQUE_INT_BE8 {
+        KeyOrder::unique_int_be8(info)
+    } else {
+        KeyOrder::index(info)
     })
 }
 
@@ -639,18 +717,126 @@ pub enum Renewal {
 /// `WorkerSlot::in_use` CAS churn, and `Descender` inner-page cache rebuilds across
 /// `Statement::reset()`.
 #[derive(Default)]
+struct FastIndexCache {
+    tree_id: u64,
+    vtree: Option<HeldTree>,
+    descender: Descender,
+}
+
+impl FastIndexCache {
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.descender.heap_bytes())
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct FastRowidCache {
     tree_id: u64,
     vtree: Option<HeldTree>,
     descender: Descender,
+    /// Lazily allocated only for 2-hop [`KeyOrder::UniqueIntBe8`] lookups so 1-hop statements
+    /// pay only one pointer when idle.
+    index: Option<Box<FastIndexCache>>,
     scratch: Vec<u8>,
     leased_slot: Option<(Arc<WorkerTable>, usize)>,
+}
+
+impl FastRowidCache {
+    /// Bytes owned by this cached fast-path state (the boxed cache itself, its scratch buffer,
+    /// and its cached table/index descender routing tables).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.scratch.capacity())
+            .saturating_add(self.descender.heap_bytes())
+            .saturating_add(self.index.as_ref().map_or(0, |idx| idx.heap_bytes()))
+    }
 }
 
 impl Drop for FastRowidCache {
     fn drop(&mut self) {
         if let Some((workers, slot)) = self.leased_slot.take() {
             workers.release_read_snapshot_slot(slot);
+        }
+    }
+}
+
+/// A read-only snapshot slot leased from a clock's worker table, released when dropped.
+struct SlotLease {
+    workers: Arc<WorkerTable>,
+    slot: usize,
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        self.workers.release_read_snapshot_slot(self.slot);
+    }
+}
+
+/// One read snapshot pinned for a burst of autocommit rowid point reads on one connection
+/// ([`Switch::begin_read_burst`]); unpinned when dropped. [`ReadBurstGuard::finish`] is the only
+/// way to learn whether the burst's answers may be sent: under SSI it says whether every read the
+/// burst served still stands, and it alone hands out the commit they wait on to be durable.
+#[must_use = "call finish() to validate SSI and obtain the durable dependency before sending burst answers"]
+pub struct ReadBurstGuard<'a> {
+    switch: &'a Switch,
+    lease: SlotLease,
+    snap: Snapshot,
+    schema_cookie_at_pin: u32,
+    ssi_seq_before: Option<u64>,
+    durable_dependency: Option<Ts>,
+    /// The connection's sync mode, SSI and last commit as the burst began: a read after any of
+    /// them changed reads statement by statement ([`Switch::read_rowid_point_in_burst`]).
+    pinned_mode: SyncMode,
+    pinned_ssi: bool,
+    pinned_commit_ts: Ts,
+    served: AtomicBool,
+    finished: bool,
+}
+
+impl ReadBurstGuard<'_> {
+    /// The commit timestamp the pinned snapshot reads at.
+    #[must_use]
+    pub fn snap_ts(&self) -> Ts {
+        self.snap.start
+    }
+
+    /// The schema cookie the snapshot was pinned under: a statement compiled for another reads
+    /// statement by statement.
+    #[must_use]
+    pub fn schema_cookie_at_pin(&self) -> u32 {
+        self.schema_cookie_at_pin
+    }
+
+    /// Ends the burst: the commit that must be durable before any answer it read is sent, or
+    /// `None` when its snapshot was already durable (T-T1.3.1); under SSI,
+    /// [`LimboError::SerializationFailure`] when a read-write antidependency reached a read the
+    /// burst served after it began, so its answers must not be sent.
+    pub fn finish(mut self) -> Result<Option<Ts>> {
+        self.finished = true;
+        match self.ssi_seq_before {
+            Some(before) if self.switch.db.v.clock.out_first_seq() != before => {
+                self.switch.refused();
+                Err(LimboError::SerializationFailure)
+            }
+            Some(_) | None => Ok(self.durable_dependency),
+        }
+    }
+}
+
+impl Drop for ReadBurstGuard<'_> {
+    fn drop(&mut self) {
+        self.switch
+            .db
+            .v
+            .clock
+            .unpin_leased_read_snapshot(self.lease.slot);
+        if !self.finished && self.served.load(Ordering::Relaxed) && !std::thread::panicking() {
+            tracing::error!(
+                target: "amphora.versioned",
+                event = "read_burst_unfinished",
+                snap_ts = self.snap.start,
+                "a read burst that served rows was dropped without finish(): its answers were never validated"
+            );
         }
     }
 }
@@ -873,6 +1059,15 @@ impl SwitchStateGuard<'_> {
         parking_lot::MutexGuard::unlocked(&mut self.guard, f)
     }
 
+    /// Whether the connection's transactions run under SSI: its isolation level, or the
+    /// database's default when none was set.
+    #[inline]
+    fn is_ssi(&self) -> bool {
+        self.guard
+            .level
+            .map_or(self.default_ssi, |lvl| lvl == Level::Serializable)
+    }
+
     #[inline]
     fn publish_fast_flags(&self) {
         let state = &*self.guard;
@@ -883,11 +1078,8 @@ impl SwitchStateGuard<'_> {
             && state.made.is_empty()
             && state.dropped.is_empty()
             && state.undone.is_empty();
-        let is_ssi = state
-            .level
-            .map_or(self.default_ssi, |lvl| lvl == Level::Serializable);
         let bits = (if idle_clean { FAST_FLAG_IDLE_CLEAN } else { 0 })
-            | (if is_ssi { FAST_FLAG_IS_SSI } else { 0 });
+            | (if self.is_ssi() { FAST_FLAG_IS_SSI } else { 0 });
         self.fast_flags.store(bits, Ordering::Release);
     }
 }
@@ -929,6 +1121,11 @@ pub struct Switch {
     header_at: AtomicU64,
     /// Commit timestamp of this connection's most recent committed versioned transaction (`0` if none).
     last_commit_ts: AtomicU64,
+    /// Snapshot of this connection's most recent read (`0` if none): [`Switch::last_read_snapshot_ts`].
+    last_read_snapshot_ts: AtomicU64,
+    /// Newest commit a reply or error frame from this connection depends on, monotonic (`0` if
+    /// none): [`Switch::last_dependency_ts`].
+    last_dependency_ts: AtomicU64,
 }
 
 impl Drop for Switch {
@@ -985,6 +1182,8 @@ impl Switch {
             last_pager_cookie_gen: AtomicU64::new(u64::MAX),
             header_at: AtomicU64::new(u64::MAX),
             last_commit_ts: AtomicU64::new(0),
+            last_read_snapshot_ts: AtomicU64::new(0),
+            last_dependency_ts: AtomicU64::new(0),
         }
     }
 
@@ -992,6 +1191,98 @@ impl Switch {
     #[inline]
     pub fn last_commit_ts(&self) -> Ts {
         self.last_commit_ts.load(Ordering::Acquire)
+    }
+
+    /// The snapshot this connection's most recent read read at: a statement's or transaction's,
+    /// a column copy's, a fast point read's or a read burst's (`0` if none).
+    #[inline]
+    pub fn last_read_snapshot_ts(&self) -> Ts {
+        self.last_read_snapshot_ts.load(Ordering::Acquire)
+    }
+
+    /// The newest commit any reply or error frame this connection has produced depends on
+    /// (T-T1.3.1): a wire layer sends nothing read, acknowledged or refused here until
+    /// `durable_published` reaches it, so no answer or refusal ever names a commit a crash could
+    /// undo. Monotonic, so a caller compares it against `durable_published` in O(1) with no lock;
+    /// `0` when nothing has depended on a commit.
+    #[inline]
+    pub fn last_dependency_ts(&self) -> Ts {
+        self.last_dependency_ts.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn depend_on(&self, ts: Ts) {
+        self.last_dependency_ts.fetch_max(ts, Ordering::AcqRel);
+    }
+
+    /// A commit at `ts` made here: its acknowledgement depends on it.
+    #[inline]
+    fn committed(&self, ts: Ts) {
+        self.last_commit_ts.store(ts, Ordering::Release);
+        self.depend_on(ts);
+    }
+
+    /// A read at snapshot `start`: what it answers may show any commit up to `start`, so it
+    /// depends on `start` while that is past `durable_published`.
+    #[inline]
+    pub(crate) fn read_at(&self, start: Ts) {
+        self.last_read_snapshot_ts
+            .fetch_max(start, Ordering::AcqRel);
+        if start > self.db.durable_published() {
+            self.depend_on(start);
+        }
+    }
+
+    /// A read at snapshot `start` outside the connection's transaction (a blob handle whose
+    /// transaction ended, `PRAGMA integrity_check`), held to what a statement's own read is: at
+    /// `FULL` it returns once `start` is durable, and at `OFF` the commits it may show are owed
+    /// to the next `FULL` reader (T-T1.3.1).
+    pub(crate) fn settle_external_read(&self, start: Ts) -> Result<()> {
+        if self.sync_mode() == SyncMode::Off {
+            self.db.record_unflushed_external(start);
+        }
+        self.settle_read_ts(start)?;
+        self.read_at(start);
+        Ok(())
+    }
+
+    /// A refusal returned outside the connection's transaction (a blob handle expired by another
+    /// connection's write), bounded by the newest commit made, as [`Switch::refused`] bounds one,
+    /// and settled as [`Switch::settle_external_read`] settles a read.
+    pub(crate) fn settle_external_refusal(&self) -> Result<()> {
+        let newest = self.db.newest();
+        if self.sync_mode() == SyncMode::Off {
+            self.db.record_unflushed_external(newest);
+        }
+        self.settle_read_ts(newest)?;
+        if newest > self.db.durable_published() {
+            self.depend_on(newest);
+        }
+        Ok(())
+    }
+
+    /// A refusal returned here (a serialization failure, a failed commit, a statement or
+    /// transaction rolled back after a write conflict or a constraint's refusal) may name a commit
+    /// newer than the transaction's snapshot, which the switch is not told: it depends on the
+    /// newest published commit, which bounds it, while that is past `durable_published`. When
+    /// `newest_committed` is already published (`<= published()`), the lock-free fast path records
+    /// it directly; only in the brief in-flight publish window (or after a failed status write
+    /// where `committed_floor` moved ahead of `visible`) does it fall back to `db.newest()`.
+    #[inline]
+    pub(crate) fn refused(&self) {
+        let nc = self.db.v.clock.newest_committed();
+        let durable = self.db.durable_published();
+        if nc <= durable {
+            return;
+        }
+        if nc <= self.db.v.clock.published() {
+            self.depend_on(nc);
+            return;
+        }
+        let newest = self.db.newest();
+        if newest > self.db.durable_published() {
+            self.depend_on(newest);
+        }
     }
 
     /// Underlying versioned durable database shared by this connection.
@@ -1059,13 +1350,57 @@ impl Switch {
 
     #[inline]
     fn needs_latest_snapshot(&self, durable_ts: Ts, for_write: bool) -> bool {
-        for_write
-            || self.sync_mode() != SyncMode::Full
-            || self.owes.load(Ordering::Acquire) > durable_ts
+        for_write || self.sync_mode() != SyncMode::Full || self.has_undurable_read_floor(durable_ts)
+    }
+
+    /// Whether a read at `durable_ts` would miss what this connection or the database must show:
+    /// this connection's owed commits, a commit an answer of its already depends on (reads never
+    /// go back in time), another's at `OFF`, a reparse, catalog or header change newer than it.
+    #[inline]
+    fn has_undurable_read_floor(&self, durable_ts: Ts) -> bool {
+        self.owes.load(Ordering::Acquire) > durable_ts
+            || self.last_dependency_ts() > durable_ts
             || self.reparse_at.load(Ordering::Acquire) > durable_ts
             || self.db.unflushed_external_ts() > durable_ts
             || self.db.v.catalog_changed_at() > durable_ts
             || self.db.header_content_ts() > durable_ts
+    }
+
+    /// Whether an SSI read-only snapshot at `start` may serve reads without a transaction (Ports &
+    /// Grittner PVLDB 2012 §4.3): no commit with an outgoing rw-antidependency is newer and no open
+    /// transaction is older. A snapshot past `durable_published` first raises
+    /// [`Storage::ssi_fast_read_floor`], and `SeqCst` on both sides makes this a Dekker pair with
+    /// [`Switch::txn_locked`]'s pin-then-check: either this check sees an explicit transaction
+    /// pinned below `start`, or that transaction sees the floor and begins at `visible` instead.
+    #[inline]
+    fn ssi_safe_read_snapshot(&self, start: Ts) -> bool {
+        if start > self.db.durable_published() {
+            self.storage
+                .ssi_fast_read_floor
+                .fetch_max(start, Ordering::SeqCst);
+        }
+        fence(Ordering::SeqCst);
+        let clock = &self.db.v.clock;
+        clock.max_out_first_commit_ts() <= start && clock.has_no_older_open_txn(start)
+    }
+
+    /// Whether an explicit SERIALIZABLE transaction pinned at `start` is older than a snapshot an
+    /// SSI read served without a transaction ([`Switch::ssi_safe_read_snapshot`]), so it must
+    /// begin again at `visible`: the fence orders its pin before the floor's load.
+    #[inline]
+    fn below_ssi_fast_read_floor(&self, start: Ts) -> bool {
+        fence(Ordering::SeqCst);
+        self.storage.ssi_fast_read_floor.load(Ordering::SeqCst) > start
+    }
+
+    /// Moves `txn`, an explicit SERIALIZABLE transaction just pinned at the durable snapshot with
+    /// nothing read yet (`checked`), to `visible` when an SSI read raced it past that snapshot.
+    #[inline]
+    fn lift_above_ssi_fast_reads(&self, txn: &mut Txn, checked: bool) -> Result<()> {
+        if checked && self.below_ssi_fast_read_floor(txn.start) {
+            self.db.v.clock.renew(txn)?;
+        }
+        Ok(())
     }
 
     /// The commit a `FULL` snapshot begun at `start` must wait to be durable before it is read,
@@ -1220,7 +1555,9 @@ impl Switch {
             }
             txn.start
         };
-        self.settle_read_ts(start)
+        self.settle_read_ts(start)?;
+        self.read_at(start);
+        Ok(())
     }
 
     /// The connection's open transaction is validated by the database's validation from here on
@@ -1395,9 +1732,12 @@ impl Switch {
         };
         match open {
             Some(txn) => {
-                let start = txn.lock().as_ref().map(|txn| txn.start);
-                if let Some(start) = start {
-                    self.settle_read_ts(start)?;
+                let seen = txn
+                    .lock()
+                    .as_ref()
+                    .map(|txn| txn.start.max(txn.max_seen_ts()));
+                if let Some(seen) = seen {
+                    self.settle_external_read(seen)?;
                 }
                 Ok(Reading::Txn(txn))
             }
@@ -1418,6 +1758,7 @@ impl Switch {
         let mode = self.sync_mode();
         if mode == SyncMode::Full {
             if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable(is_ssi)? {
+                self.read_at(snap.start);
                 return Ok(OwnSnapshot {
                     snap,
                     pin: OwnPin::Slot {
@@ -1435,6 +1776,7 @@ impl Switch {
             self.db.close_snapshot(snap);
             return Err(e);
         }
+        self.read_at(snap.start);
         Ok(OwnSnapshot {
             snap,
             pin: OwnPin::Visible,
@@ -1453,6 +1795,7 @@ impl Switch {
                 self.db.v.clock.close_snapshot_slot(slot);
                 match ssi_seq_before {
                     Some(seq) if self.db.v.clock.out_first_seq() != seq => {
+                        self.refused();
                         Err(LimboError::SerializationFailure)
                     }
                     _ => Ok(()),
@@ -1638,10 +1981,15 @@ impl Switch {
             ActiveTx::Txn(txn) => {
                 let txn = txn.clone();
                 if !for_write {
-                    let begun = txn.lock().as_ref().map(|txn| (txn.id, txn.start));
-                    if let Some((id, start)) = begun {
-                        if self.read_waits(start) {
-                            state.unlocked(|| self.settle_durable(start))?;
+                    // A statement after `Clock::follow` reads at the newest snapshot the
+                    // transaction has seen, which may be past its `start`.
+                    let begun = txn
+                        .lock()
+                        .as_ref()
+                        .map(|txn| (txn.id, txn.start.max(txn.max_seen_ts())));
+                    if let Some((id, seen)) = begun {
+                        if self.read_waits(seen) {
+                            state.unlocked(|| self.settle_durable(seen))?;
                             let still_open = matches!(&state.tx, ActiveTx::Txn(cur) if Arc::ptr_eq(cur, &txn))
                                 && txn.lock().as_ref().is_some_and(|txn| txn.id == id);
                             if !still_open {
@@ -1650,6 +1998,10 @@ impl Switch {
                                 ));
                             }
                         }
+                        if self.sync_mode() == SyncMode::Off {
+                            self.db.record_unflushed_external(seen);
+                        }
+                        self.read_at(seen);
                     }
                 }
                 return Ok(txn);
@@ -1666,7 +2018,13 @@ impl Switch {
         }
         let mode = self.sync_mode();
         let durable_ts = self.db.durable_published();
-        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write);
+        // An explicit SERIALIZABLE transaction can write after it reads, so it never reads older
+        // than a snapshot an SSI read served without a transaction ([`Storage::ssi_fast_read_floor`]).
+        let serializable_txn = opening == Opening::InTransaction && state.is_ssi();
+        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write)
+            || (serializable_txn
+                && self.storage.ssi_fast_read_floor.load(Ordering::Acquire) > durable_ts);
+        let lift_checked = serializable_txn && !needs_latest;
         let header_at = self.header_at.load(Ordering::Acquire);
 
         let spare_empty = match state.spare_txn.take() {
@@ -1676,11 +2034,15 @@ impl Switch {
                 if let Some(slot_opt) = Arc::get_mut(&mut warm).map(Mutex::get_mut) {
                     if let Some(txn) = slot_opt.as_mut() {
                         if txn.can_rebegin_in_place() {
-                            match self.db.rebegin_in_place(
-                                txn,
-                                needs_latest,
-                                for_write && opening == Opening::AutocommitBlindWrite,
-                            ) {
+                            match self
+                                .db
+                                .rebegin_in_place(
+                                    txn,
+                                    needs_latest,
+                                    for_write && opening == Opening::AutocommitBlindWrite,
+                                )
+                                .and_then(|()| self.lift_above_ssi_fast_reads(txn, lift_checked))
+                            {
                                 Ok(()) => {
                                     if mode == SyncMode::Off && !for_write {
                                         self.db.record_unflushed_external(txn.start);
@@ -1701,7 +2063,11 @@ impl Switch {
                     }
                 }
                 if let Some(err) = rebegin_err {
-                    state.spare_txn = Some(SpareTxn::Warm(warm));
+                    // A renewal that failed may leave the transaction pinning its worker slot:
+                    // dropping it now releases the slot (`Drop for Txn`), so no low watermark
+                    // waits on a connection that holds no transaction.
+                    *warm.lock() = None;
+                    state.spare_txn = Some(SpareTxn::Empty(warm));
                     return Err(err);
                 }
                 if let Some(start) = rebegun_at {
@@ -1736,6 +2102,7 @@ impl Switch {
         } else {
             self.db.begin_durable_with_scratch(scratch)?
         };
+        self.lift_above_ssi_fast_reads(&mut began, lift_checked)?;
         if mode == SyncMode::Off && !for_write {
             self.db.record_unflushed_external(began.start);
         }
@@ -1783,6 +2150,7 @@ impl Switch {
             self.settle_read_unlocked(state, start)?;
         }
         if matches!(state.tx, ActiveTx::None) {
+            self.read_at(start);
             Ok(())
         } else {
             Err(LimboError::TxError(
@@ -1801,21 +2169,20 @@ impl Switch {
         }
     }
 
-    /// Makes durable, at `FULL`, every commit the open transaction's snapshot holds (T-T1.3.1):
-    /// a write's snapshot begins at `visible` unsettled, so what the write shows before its own
-    /// commit is durable (a `RETURNING` row, the rows `changes()` counts in an explicit
-    /// transaction, a constraint's refusal) waits here first. A snapshot at or below
-    /// `durable_published` costs the state lock and one `Acquire` load.
+    /// Settles every commit the open transaction's snapshot holds, as
+    /// [`Switch::settle_external_read`] settles a read (T-T1.3.1): a write's snapshot begins at
+    /// `visible` unsettled, so what the write shows before its own commit is durable (a
+    /// `RETURNING` row, the rows `changes()` counts in an explicit transaction, a constraint's
+    /// refusal) waits here at `FULL` until that snapshot is durable, is owed to the next `FULL`
+    /// reader at `OFF`, and at every mode is a dependency of the connection's next answer. A
+    /// snapshot at or below `durable_published` costs the state lock and one `Acquire` load.
     pub(crate) fn settle_open_snapshot(&self) -> Result<()> {
-        if self.sync_mode() != SyncMode::Full {
-            return Ok(());
-        }
-        let start = self
-            .state
-            .lock()
-            .shared_txn()
-            .and_then(|txn| txn.lock().as_ref().map(|txn| txn.start));
-        start.map_or(Ok(()), |start| self.settle_read_ts(start))
+        let seen = self.state.lock().shared_txn().and_then(|txn| {
+            txn.lock()
+                .as_ref()
+                .map(|txn| txn.start.max(txn.max_seen_ts()))
+        });
+        seen.map_or(Ok(()), |seen| self.settle_external_read(seen))
     }
 
     /// Ensures a `FULL` read at `start` exposes no commit until it is durable on disk
@@ -1923,6 +2290,7 @@ impl Switch {
                     snap,
                     ssi_seq_before,
                 };
+                self.read_at(snap.start);
                 return Ok(Access::Read(snap));
             }
         }
@@ -1973,11 +2341,11 @@ impl Switch {
     #[inline]
     pub(crate) fn read_rowid_point_fast(
         &self,
-        root_page: i64,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
         schema_cookie: u32,
-        rowid: i64,
+        key: i64,
         cache: &mut FastRowidCache,
-        mut decode: impl FnMut(&[u8]) -> Result<()>,
+        decode: impl FnMut(i64, &[u8]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
         let mode = self.sync_mode();
         let durable_read = match mode {
@@ -1989,9 +2357,6 @@ impl Switch {
         {
             return Ok(FastRowidOutcome::Fallback);
         }
-        let Ok(tree) = tree_of(root_page) else {
-            return Ok(FastRowidOutcome::Fallback);
-        };
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(FastRowidOutcome::Fallback);
@@ -2047,20 +2412,153 @@ impl Switch {
         // compiled for.
         let safe = self.storage.schema_cookie_matches(schema_cookie)
             && !(durable_read && self.needs_latest_snapshot(snap.start, false))
-            && (!is_ssi
-                || (self.db.v.clock.max_out_first_commit_ts() <= snap.start
-                    && self.db.v.clock.has_no_older_open_txn(snap.start)));
+            && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
         if !safe {
             return Ok(FastRowidOutcome::Fallback);
         }
 
+        let outcome = self.read_point_on_route(route, key, &snap, cache, decode)?;
+        drop(guard);
+        if outcome == FastRowidOutcome::Fallback {
+            return Ok(outcome);
+        }
+        if let Some(before) = seq_before {
+            if self.db.v.clock.out_first_seq() != before {
+                self.refused();
+                return Err(LimboError::SerializationFailure);
+            }
+        }
+        if mode == SyncMode::Off {
+            self.db.record_unflushed_external(snap.start);
+        }
+        self.read_at(snap.start);
+        Ok(outcome)
+    }
+
+    /// Reads one point lookup along `route` at `snap`: either directly on the table tree or in
+    /// two hops through a verified [`KeyOrder::UniqueIntBe8`] index tree.
+    #[inline]
+    fn read_point_on_route(
+        &self,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        key: i64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+        mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
+    ) -> Result<FastRowidOutcome> {
+        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
+        match route {
+            PointLookupRoute::Rowid { table_root } => {
+                let Ok(tree) = tree_of(table_root) else {
+                    return Ok(FastRowidOutcome::Fallback);
+                };
+                self.read_point_on(tree, key, snap, cache, |val_bytes| decode(key, val_bytes))
+            }
+            PointLookupRoute::UniqueIntIndex {
+                index_root,
+                table_root,
+            } => {
+                let (Ok(index_tree), Ok(table_tree)) = (tree_of(index_root), tree_of(table_root))
+                else {
+                    return Ok(FastRowidOutcome::Fallback);
+                };
+                let idx_cache = cache
+                    .index
+                    .get_or_insert_with(|| Box::new(FastIndexCache::default()));
+                let held = idx_cache.tree_id == index_tree
+                    && idx_cache
+                        .vtree
+                        .as_ref()
+                        .is_some_and(|h| h.current(&self.db.v, Some(snap.start)).is_some());
+                if !held {
+                    let is_unique_int = self
+                        .storage
+                        .orders
+                        .read()
+                        .get(&index_tree)
+                        .and_then(|slot| slot.get())
+                        .is_some_and(|order| matches!(order, KeyOrder::UniqueIntBe8(_)));
+                    if !is_unique_int {
+                        return Ok(FastRowidOutcome::Fallback);
+                    }
+                    let Ok(vt) = self.db.v.tree_arc(index_tree, snap) else {
+                        return Ok(FastRowidOutcome::Fallback);
+                    };
+                    idx_cache.tree_id = index_tree;
+                    idx_cache.vtree = Some(vt);
+                    idx_cache.descender = Descender::new();
+                }
+                let Some(idx_vt) = idx_cache
+                    .vtree
+                    .as_ref()
+                    .and_then(|h| h.current(&self.db.v, Some(snap.start)))
+                else {
+                    return Ok(FastRowidOutcome::Fallback);
+                };
+                let key8 = rowid_key(key);
+                let mut found_rowid: Option<i64> = None;
+                let hop1 = idx_vt.read_value_fast(
+                    super::version::FastReadCtx {
+                        pool: &self.db.v.pool,
+                        descender: &mut idx_cache.descender,
+                        clock: &self.db.v.clock,
+                        snap,
+                        scratch: &mut cache.scratch,
+                    },
+                    &key8,
+                    |val_bytes| {
+                        if overflow::continues(&key8, val_bytes) {
+                            return Ok(false);
+                        }
+                        let bytes: [u8; 8] = val_bytes.try_into().map_err(|_| {
+                            LimboError::Corrupt(
+                                "versioned cursor: a unique integer index row's rowid not 8 bytes"
+                                    .into(),
+                            )
+                        })?;
+                        found_rowid = Some(i64::from_be_bytes(bytes));
+                        Ok(true)
+                    },
+                )?;
+                let rowid = match hop1 {
+                    Some(true) => match found_rowid {
+                        Some(rowid) => rowid,
+                        None => return Ok(FastRowidOutcome::Fallback),
+                    },
+                    Some(false) => return Ok(FastRowidOutcome::Fallback),
+                    None => return Ok(FastRowidOutcome::NotFound),
+                };
+                match self.read_point_on(table_tree, rowid, snap, cache, |val_bytes| {
+                    decode(rowid, val_bytes)
+                })? {
+                    FastRowidOutcome::Found => Ok(FastRowidOutcome::Found),
+                    FastRowidOutcome::NotFound | FastRowidOutcome::Fallback => {
+                        Ok(FastRowidOutcome::Fallback)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The row at `rowid` in `tree` as `snap` shows it, through the statement's held tree and
+    /// descender: [`FastRowidOutcome::Fallback`] when the tree is missing at `snap` or the row
+    /// overflows its cell.
+    #[inline]
+    fn read_point_on(
+        &self,
+        tree: u64,
+        rowid: i64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+        mut decode: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<FastRowidOutcome> {
         let held = cache.tree_id == tree
             && cache
                 .vtree
                 .as_ref()
                 .is_some_and(|held| held.current(&self.db.v, Some(snap.start)).is_some());
         if !held {
-            let Ok(vt) = self.db.v.tree_arc(tree, &snap) else {
+            let Ok(vt) = self.db.v.tree_arc(tree, snap) else {
                 return Ok(FastRowidOutcome::Fallback);
             };
             cache.tree_id = tree;
@@ -2081,7 +2579,7 @@ impl Switch {
                 pool: &self.db.v.pool,
                 descender: &mut cache.descender,
                 clock: &self.db.v.clock,
-                snap: &snap,
+                snap,
                 scratch: &mut cache.scratch,
             },
             &key8,
@@ -2093,21 +2591,122 @@ impl Switch {
                 Ok(true)
             },
         )?;
-        drop(guard);
-
-        if let Some(before) = seq_before {
-            if self.db.v.clock.out_first_seq() != before {
-                return Err(LimboError::SerializationFailure);
-            }
-        }
-
-        let outcome = match read_res {
+        Ok(match read_res {
             Some(true) => FastRowidOutcome::Found,
-            Some(false) => return Ok(FastRowidOutcome::Fallback),
+            Some(false) => FastRowidOutcome::Fallback,
             None => FastRowidOutcome::NotFound,
+        })
+    }
+
+    /// Pins one read snapshot for a burst of autocommit rowid point reads on this connection
+    /// ([`Switch::read_rowid_point_in_burst`]). At `FULL` and deferred sync, the durable snapshot
+    /// unless [`Switch::has_undurable_read_floor`] says it would miss what this connection or the
+    /// database must show (its own owed commits, a commit it already depends on, another
+    /// connection's at `OFF`, a reparse, catalog or header change), then every commit published
+    /// now, whose durability the burst's answers wait on ([`ReadBurstGuard::finish`] returns it);
+    /// at `OFF`, every commit published now.
+    /// `Ok(None)` when the connection is in a transaction, a schema change is under way or the
+    /// snapshot can't be pinned or isn't safe under SSI: the caller reads statement by statement.
+    pub fn begin_read_burst(&self) -> Result<Option<ReadBurstGuard<'_>>> {
+        let (idle_clean, is_ssi) = self.state.fast_flags();
+        if !idle_clean {
+            return Ok(None);
+        }
+        let Some(schema_cookie_at_pin) = self.storage.cached_schema_cookie() else {
+            return Ok(None);
         };
-        if mode == SyncMode::Off {
-            self.db.record_unflushed_external(snap.start);
+        let pinned_commit_ts = self.last_commit_ts();
+        let ssi_seq_before = is_ssi.then(|| self.db.v.clock.out_first_seq());
+        let workers = Arc::clone(self.db.v.clock.snap_workers());
+        let Ok(slot) = self.db.v.clock.acquire_leased_read_slot(None) else {
+            return Ok(None);
+        };
+        let lease = SlotLease { workers, slot };
+        let mode = self.sync_mode();
+        let clock = &self.db.v.clock;
+        let durable_read = match mode {
+            SyncMode::Full | SyncMode::Deferred => {
+                !self.has_undurable_read_floor(self.db.durable_published())
+            }
+            SyncMode::Off => false,
+        };
+        let mut pinned = if durable_read {
+            clock.pin_leased_durable_read_snapshot(slot)?
+        } else {
+            clock.pin_leased_latest_read_snapshot(slot)?
+        };
+        if durable_read
+            && pinned
+                .as_ref()
+                .is_some_and(|snap| self.has_undurable_read_floor(snap.start))
+        {
+            clock.unpin_leased_read_snapshot(slot);
+            pinned = clock.pin_leased_latest_read_snapshot(slot)?;
+        }
+        let Some(snap) = pinned else {
+            return Ok(None);
+        };
+        let durable_dependency = match mode {
+            SyncMode::Full | SyncMode::Deferred => {
+                (snap.start > self.db.durable_published()).then_some(snap.start)
+            }
+            SyncMode::Off => None,
+        };
+        let burst = ReadBurstGuard {
+            switch: self,
+            lease,
+            snap,
+            schema_cookie_at_pin,
+            ssi_seq_before,
+            durable_dependency,
+            pinned_mode: mode,
+            pinned_ssi: is_ssi,
+            pinned_commit_ts,
+            served: AtomicBool::new(false),
+            finished: false,
+        };
+        let safe = self.storage.cached_schema_cookie() == Some(schema_cookie_at_pin)
+            && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
+        if !safe {
+            return Ok(None);
+        }
+        self.read_at(snap.start);
+        Ok(Some(burst))
+    }
+
+    /// [`Switch::read_rowid_point_fast`] on `burst`'s pinned snapshot, no pin of its own:
+    /// [`FastRowidOutcome::Fallback`] when `burst` is another connection's, the statement was
+    /// compiled for another schema than the one pinned, or since the burst began the connection
+    /// has begun a transaction, committed, changed its sync mode or isolation, or read or
+    /// depended on a commit newer than the burst's snapshot (reads never go back in time).
+    #[inline]
+    pub(crate) fn read_rowid_point_in_burst(
+        &self,
+        burst: &ReadBurstGuard<'_>,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        schema_cookie: u32,
+        key: i64,
+        cache: &mut FastRowidCache,
+        decode: impl FnMut(i64, &[u8]) -> Result<()>,
+    ) -> Result<FastRowidOutcome> {
+        if !std::ptr::eq(burst.switch, self)
+            || schema_cookie != burst.schema_cookie_at_pin
+            || self.state.fast_flags() != (true, burst.pinned_ssi)
+            || self.sync_mode() != burst.pinned_mode
+            || self.last_commit_ts() != burst.pinned_commit_ts
+            || (burst.pinned_mode != SyncMode::Off
+                && self.owes.load(Ordering::Acquire) > burst.snap.start)
+            || self.last_read_snapshot_ts() > burst.snap.start
+            || self.last_dependency_ts() > burst.snap.start
+        {
+            return Ok(FastRowidOutcome::Fallback);
+        }
+        let outcome = self.read_point_on_route(route, key, &burst.snap, cache, decode)?;
+        if outcome != FastRowidOutcome::Fallback {
+            burst.served.store(true, Ordering::Relaxed);
+            if burst.pinned_mode == SyncMode::Off {
+                self.db.record_unflushed_external(burst.snap.start);
+            }
         }
         Ok(outcome)
     }
@@ -2135,6 +2734,27 @@ impl Switch {
         for_write: bool,
         opening: Opening,
     ) -> Result<VersionedCursor> {
+        self.cursor_with_access_lazy(
+            root_page,
+            index.map(|info| move || Ok(Some(info))),
+            pager,
+            for_write,
+            opening,
+        )
+    }
+
+    /// [`Switch::cursor_with_access`], deferring `make_index` until an index tree's order is not
+    /// already cached on this connection or recorded in `storage.orders`. An index tree opened
+    /// after reopen with no saved order slot yet allocates and persists its `KeyOrder` on first
+    /// open so later schema changes cannot silently reinterpret a non-empty tree.
+    pub fn cursor_with_access_lazy(
+        &self,
+        root_page: i64,
+        make_index: Option<impl FnOnce() -> Result<Option<Arc<IndexInfo>>>>,
+        pager: Arc<Pager>,
+        for_write: bool,
+        opening: Opening,
+    ) -> Result<VersionedCursor> {
         let tree = tree_of(root_page)?;
         let (order, access) = {
             let mut state = self.state.lock();
@@ -2143,28 +2763,77 @@ impl Switch {
                 state.local_orders.clear();
                 state.local_orders_epoch = catalog_epoch;
             }
-            let order = match index {
-                Some(info) => {
+            let order = match make_index {
+                Some(make_info) => {
                     if let Some(cached) = state.local_orders.get(&tree) {
                         cached.clone()
                     } else {
-                        let slot = self.storage.orders.read().get(&tree).cloned();
-                        let resolved = match slot {
-                            Some(slot) => match slot.get() {
-                                Some(order) => order.clone(),
-                                None => {
-                                    // The tree's first cursor: its order recorded, durable, before
-                                    // a row of it is written, then kept.
-                                    self.db.order_tree(
-                                        &mut self.d.lock(),
-                                        tree,
-                                        encode_order(&info)?,
-                                    )?;
-                                    slot.get_or_init(|| KeyOrder::index(info)).clone()
+                        let existing_slot = self.storage.orders.read().get(&tree).cloned();
+                        let resolved = if let Some(order) =
+                            existing_slot.as_ref().and_then(|slot| slot.get())
+                        {
+                            order.clone()
+                        } else {
+                            // Cold path (first cursor on a newly created or reopened unrecorded
+                            // index tree): release `self.state` before reading the connection's
+                            // schema or logging `order_tree`.
+                            drop(state);
+                            let resolved = match make_info()? {
+                                Some(info) => {
+                                    let slot = match existing_slot {
+                                        Some(slot) => slot,
+                                        None => self
+                                            .storage
+                                            .orders
+                                            .write()
+                                            .entry(tree)
+                                            .or_insert_with(|| Arc::new(OnceLock::new()))
+                                            .clone(),
+                                    };
+                                    match slot.get() {
+                                        Some(order) => order.clone(),
+                                        None => {
+                                            let order = if info.unique_int_be8 {
+                                                KeyOrder::unique_int_be8(info)
+                                            } else {
+                                                KeyOrder::index(info)
+                                            };
+                                            self.db.order_tree(
+                                                &mut self.d.lock(),
+                                                tree,
+                                                encode_order(&order)?,
+                                            )?;
+                                            slot.get_or_init(|| order).clone()
+                                        }
+                                    }
                                 }
-                            },
-                            None => KeyOrder::index(info),
+                                None => {
+                                    self.db.v.mark_tree_byte_order(tree);
+                                    KeyOrder::rowid()
+                                }
+                            };
+                            if resolved.is_byte_order() {
+                                self.db.v.mark_tree_byte_order(tree);
+                            }
+                            let mut state = self.state.lock();
+                            let latest_epoch = self.db.v.catalog_epoch();
+                            if state.local_orders_epoch != latest_epoch {
+                                state.local_orders.clear();
+                                state.local_orders_epoch = latest_epoch;
+                            }
+                            state.local_orders.insert(tree, resolved.clone());
+                            let access = self.access_for_open(&mut state, for_write, opening)?;
+                            return VersionedCursor::new(
+                                self.db.clone(),
+                                tree,
+                                resolved,
+                                access,
+                                pager,
+                            );
                         };
+                        if resolved.is_byte_order() {
+                            self.db.v.mark_tree_byte_order(tree);
+                        }
                         state.local_orders.insert(tree, resolved.clone());
                         resolved
                     }
@@ -2230,13 +2899,18 @@ impl Switch {
     /// tree's order. What it found wrong, at most `most`, as the pragma's lines. It reads a batch
     /// of rows at a time, as many as the pool has frames, so what it holds is bounded by the pool.
     pub fn check(&self, roots: &[i64], most: usize) -> Result<Vec<String>> {
+        let trees = roots
+            .iter()
+            .map(|&root| Ok((root, tree_of(root)?)))
+            .collect::<Result<Vec<_>>>()?;
         let batch = self.db.v.pool.capacity().max(2);
         let snap = self.db.snapshot()?;
+        let start = snap.start;
         let mut d = Descender::new();
         let mut found = Vec::new();
         let checked = (|| -> Result<()> {
-            for &root in roots {
-                let tree = tree_of(root)?;
+            self.settle_external_read(start)?;
+            for &(root, tree) in &trees {
                 let slot = self.storage.orders.read().get(&tree).cloned();
                 let order = match slot.as_ref().and_then(|s| s.get()) {
                     Some(order) => order.clone(),
@@ -2370,8 +3044,19 @@ impl Switch {
     /// Ends the newest statement's savepoint: kept, or rolled back to (its changes undone, the
     /// transaction's earlier ones kept).
     pub fn end_statement(&self, rollback: bool) -> Result<()> {
+        if rollback {
+            self.refused();
+        }
         let (sp, shared) = {
             let mut state = self.state.lock();
+            // What the statement answers (its rows, its count, a `FAIL` refusal that keeps the
+            // transaction open) may show any commit its transaction has seen.
+            let seen = state
+                .shared_txn()
+                .and_then(|txn| txn.lock().as_ref().map(Txn::max_seen_ts));
+            if let Some(seen) = seen {
+                self.read_at(seen);
+            }
             let Some((sp, mark)) = state.statements.pop() else {
                 return Ok(());
             };
@@ -2465,9 +3150,12 @@ impl Switch {
                     state.tx = ActiveTx::None;
                     drop(state);
                     self.db.v.clock.close_snapshot_slot(slot);
+                    // A durable snapshot closed by a rollback answers nothing: the refusal that
+                    // rolled it back, if any, is recorded where it is returned (`Program::abort`).
                     if !rollback {
                         if let Some(seq_before) = ssi_seq_before {
                             if self.db.v.clock.out_first_seq() != seq_before {
+                                self.refused();
                                 return Err(LimboError::SerializationFailure);
                             }
                         }
@@ -2506,7 +3194,7 @@ impl Switch {
                                         };
                                         match res {
                                             Ok((ts, _)) => {
-                                                self.last_commit_ts.store(ts, Ordering::Release);
+                                                self.committed(ts);
                                                 match durability {
                                                 super::durable::CommitDurability::GroupFlusher => {
                                                     self.owes.fetch_max(ts, Ordering::Release);
@@ -2604,7 +3292,7 @@ impl Switch {
                             };
                             match res {
                                 Ok((ts, _)) => {
-                                    self.last_commit_ts.store(ts, Ordering::Release);
+                                    self.committed(ts);
                                     match durability {
                                         super::durable::CommitDurability::GroupFlusher => {
                                             self.owes.fetch_max(ts, Ordering::Release);
@@ -2700,7 +3388,7 @@ impl Switch {
                                     )
                                     .map(|(ts, _, scratch)| {
                                         returned_scratch = scratch;
-                                        self.last_commit_ts.store(ts, Ordering::Release);
+                                        self.committed(ts);
                                         match durability {
                                             super::durable::CommitDurability::GroupFlusher => {
                                                 self.owes.fetch_max(ts, Ordering::Release);
@@ -2718,6 +3406,7 @@ impl Switch {
                             }
                             Ok((None, scratch)) => {
                                 returned_scratch = scratch;
+                                self.read_at(seen_ts);
                                 if mode == SyncMode::Off {
                                     self.db.record_unflushed_external(seen_ts);
                                 } else if durable && self.owes.load(Ordering::Acquire) != 0 {
@@ -2749,6 +3438,12 @@ impl Switch {
         // A transaction that didn't commit leaves the trees it made named by no schema row: they
         // are dropped, a failed commit's too. A commit whose flush failed may be durable, but its
         // log is then refused (the redo log is poisoned), so its trees stay for recovery to judge.
+        // A failed commit's refusal is returned here; a rollback's, if an error caused it, where
+        // that error is returned (`Program::abort`, `Connection::renew_snapshot`,
+        // `Connection::record_versioned_refusal`), so a clean reset or drop depends on nothing.
+        if ended.is_err() {
+            self.refused();
+        }
         if rollback || ended.is_err() {
             gone.extend(made);
         } else {
@@ -2781,6 +3476,141 @@ mod tests {
     use crate::io::{MemoryIO, IO};
     use crate::sync::Arc;
     use crate::{ConnectOpts, Database, LimboError, SqliteDialect};
+
+    /// W2-1 (AC-NS.2.1): do: record a unique integer order for an index tree, put entries for
+    /// `i64::MAX`, 0, `i64::MIN`, 1 and -1 through a cursor, commit durably, drop the storage and
+    /// open it again; then decode a recorded order of an unknown version, unique integer orders
+    /// on a descending column and on two columns, and encode a table's. Expect: the reopened
+    /// storage holds the tree's order as a unique integer one, a cursor on it walks the entries
+    /// in integer order with their rowids, a record order still decodes as one, each damaged or
+    /// misshapen order is refused `Corrupt`, and a table's tree records no order.
+    #[test]
+    fn a_unique_int_order_survives_reopen_and_a_misshapen_one_is_refused() {
+        use super::{decode_order, encode_order, Access, KeyOrder, VersionedCursor};
+        use crate::storage::btree::{BTreeKey, CursorTrait};
+        use crate::translate::collate::CollationSeq;
+        use crate::types::{IOResult, ImmutableRecord, ImmutableRecordRef, IndexInfo, KeyInfo};
+        use crate::vdbe::Register;
+        use amphora_engine_parser::ast::SortOrder;
+
+        let key = |sort_order| KeyInfo {
+            sort_order,
+            collation: CollationSeq::Binary,
+            nulls_order: None,
+        };
+        let info = |sort_order, num_cols| {
+            Arc::new(
+                IndexInfo::new([key(sort_order), key(SortOrder::Asc)], true, num_cols, true)
+                    .unwrap(),
+            )
+        };
+        let order = KeyOrder::unique_int_be8(info(SortOrder::Asc, 2));
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let engine = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = engine.connect(ConnectOpts::new()).unwrap();
+        let pager = conn.pager.load().clone();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unique-int-order.db");
+        let path = path.to_str().unwrap();
+        let tree = {
+            let storage = super::open(path, false, None).unwrap();
+            let db = storage.db.clone();
+            let mut d = crate::storage::versioned::blink::Descender::new();
+            let tree = db.make_tree(&mut d, order.comparator()).unwrap();
+            db.order_tree(&mut d, tree, encode_order(&order).unwrap())
+                .unwrap();
+            let txn = Arc::new(crate::sync::Mutex::new(Some(db.begin().unwrap())));
+            {
+                let mut w = VersionedCursor::new(
+                    db.clone(),
+                    tree,
+                    order.clone(),
+                    Access::Write(txn.clone()),
+                    pager.clone(),
+                )
+                .unwrap();
+                for (int, rowid) in [(i64::MAX, 5), (0, 3), (i64::MIN, 1), (1, 4), (-1, 2)] {
+                    let regs = [
+                        Register::Value(crate::Value::from_i64(int)),
+                        Register::Value(crate::Value::from_i64(rowid)),
+                    ];
+                    let entry = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
+                    let put = w
+                        .insert(&BTreeKey::new_index_key(
+                            ImmutableRecordRef::from_bin_record(entry.get_payload()),
+                        ))
+                        .unwrap();
+                    assert!(matches!(put, IOResult::Done(())));
+                }
+            }
+            let txn = txn.lock().take().unwrap();
+            db.commit(txn, &mut d, db.lane(), true).unwrap();
+            tree
+        };
+        let storage = super::open(path, false, None).unwrap();
+        let recovered = storage
+            .orders
+            .read()
+            .get(&tree)
+            .and_then(|slot| slot.get().cloned())
+            .expect("the tree's order recovered");
+        assert!(matches!(recovered, KeyOrder::UniqueIntBe8(_)));
+        let mut r = VersionedCursor::new(
+            storage.db.clone(),
+            tree,
+            recovered,
+            Access::Read(storage.db.snapshot().unwrap()),
+            pager,
+        )
+        .unwrap();
+        assert!(matches!(r.rewind().unwrap(), IOResult::Done(())));
+        let mut walked = Vec::new();
+        while r.has_record() {
+            let IOResult::Done(Some(record)) = r.record().unwrap() else {
+                panic!("a row with no record");
+            };
+            walked.push(format!("{:?}", record.get_values().unwrap()));
+            assert!(matches!(r.next().unwrap(), IOResult::Done(())));
+        }
+        let want: Vec<String> = [(i64::MIN, 1), (-1, 2), (0, 3), (1, 4), (i64::MAX, 5)]
+            .into_iter()
+            .map(|(int, rowid)| {
+                format!(
+                    "{:?}",
+                    [
+                        crate::ValueRef::Numeric(crate::Numeric::Integer(int)),
+                        crate::ValueRef::Numeric(crate::Numeric::Integer(rowid)),
+                    ]
+                )
+            })
+            .collect();
+        assert_eq!(walked, want);
+
+        let record_order = KeyOrder::index(info(SortOrder::Asc, 2));
+        assert!(matches!(
+            decode_order(&encode_order(&record_order).unwrap()).unwrap(),
+            KeyOrder::Record { .. }
+        ));
+        let mut unknown = encode_order(&order).unwrap();
+        if let Some(version) = unknown.first_mut() {
+            *version = 3;
+        }
+        for misshapen in [
+            unknown,
+            encode_order(&KeyOrder::unique_int_be8(info(SortOrder::Desc, 2))).unwrap(),
+            encode_order(&KeyOrder::unique_int_be8(info(SortOrder::Asc, 3))).unwrap(),
+        ] {
+            let refused = decode_order(&misshapen).map(|_| ());
+            assert!(
+                matches!(refused, Err(LimboError::Corrupt(_))),
+                "{refused:?}"
+            );
+        }
+        assert!(matches!(
+            encode_order(&KeyOrder::rowid()),
+            Err(LimboError::InternalError(_))
+        ));
+    }
 
     /// AC-G8.2.1, decision 10: do a SQL load of 1,000 rows and an index over them, no reader
     /// open, then count them through the index. Expect: no row keeps versions once the index's
@@ -4611,5 +5441,953 @@ mod tests {
                 "warm={warm}: the refused read keeps no live transaction as the spare"
             );
         }
+    }
+
+    /// What `stmt` streams in `burst`: `None` when it doesn't serve the read, else whether the row
+    /// was found and its values as `Debug` text.
+    fn stream_in_burst(
+        stmt: &mut crate::Statement,
+        burst: &super::ReadBurstGuard<'_>,
+    ) -> Option<(bool, Vec<String>)> {
+        let mut row = Vec::new();
+        let found = stmt
+            .try_stream_point_fast_in_burst(burst, |_, value| {
+                row.push(format!("{:?}", value.to_owned().unwrap()));
+                Ok(())
+            })
+            .unwrap()?;
+        stmt.reset().unwrap();
+        Some((found, row))
+    }
+
+    /// T-T1.3.1: begin a read burst, commit a change on another connection, then read three keys
+    /// in the burst. Expect every read served from the one snapshot pinned at the burst's start
+    /// (the change unseen, a missing key a miss), the burst to finish clean, and a read after it
+    /// to see the change.
+    #[test]
+    fn a_read_burst_serves_many_point_reads_from_one_pinned_snapshot() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let other = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a'), (3, 'c')")
+            .unwrap();
+        let mut one = conn.prepare("SELECT y FROM t WHERE x = 1").unwrap();
+        let mut three = conn.prepare("SELECT y FROM t WHERE x = 3").unwrap();
+        let mut nine = conn.prepare("SELECT y FROM t WHERE x = 9").unwrap();
+        assert_eq!(one.run_collect_rows().unwrap().len(), 1);
+        one.reset().unwrap();
+
+        let burst = conn
+            .begin_read_burst()
+            .unwrap()
+            .expect("a clean autocommit connection begins a burst");
+        other.execute("UPDATE t SET y = 'z' WHERE x = 1").unwrap();
+        let text = |s: &str| format!("{:?}", crate::Value::build_text(s.to_owned()));
+        assert_eq!(
+            stream_in_burst(&mut one, &burst),
+            Some((true, vec![text("a")]))
+        );
+        assert_eq!(
+            stream_in_burst(&mut three, &burst),
+            Some((true, vec![text("c")]))
+        );
+        assert_eq!(
+            stream_in_burst(&mut nine, &burst),
+            Some((false, Vec::new()))
+        );
+        assert_eq!(
+            stream_in_burst(&mut one, &burst),
+            Some((true, vec![text("a")]))
+        );
+        burst.finish().unwrap();
+
+        assert_eq!(
+            one.run_collect_rows().unwrap(),
+            vec![vec![crate::Value::build_text("z")]]
+        );
+    }
+
+    /// T-T1.3.1: begin a read burst, change the schema on its connection, then prepare a
+    /// statement. Expect the statement compiled for the new schema refused by the burst pinned
+    /// under the old one, and, the connection having committed since the burst began, one
+    /// compiled before the change refused too (REV-W2-0-PREP-P1 P1 #2); a burst begun after
+    /// serves the new statement.
+    #[test]
+    fn a_statement_compiled_after_a_schema_change_falls_back_from_the_burst() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
+        let mut before = conn.prepare("SELECT y FROM t WHERE x = 2").unwrap();
+        assert_eq!(before.run_collect_rows().unwrap().len(), 1);
+        before.reset().unwrap();
+
+        let burst = conn.begin_read_burst().unwrap().expect("a burst begins");
+        let pinned = burst.schema_cookie_at_pin();
+        assert_eq!(
+            stream_in_burst(&mut before, &burst),
+            Some((true, vec![format!("{:?}", crate::Value::build_text("b"))])),
+            "non-vacuity: the burst serves before the change"
+        );
+        conn.execute("CREATE TABLE u (k INTEGER PRIMARY KEY)")
+            .unwrap();
+        let mut after = conn.prepare("SELECT y FROM t WHERE x = 2").unwrap();
+        assert_eq!(stream_in_burst(&mut after, &burst), None);
+        assert_eq!(stream_in_burst(&mut before, &burst), None);
+        burst.finish().unwrap();
+
+        assert_eq!(after.run_collect_rows().unwrap().len(), 1);
+        after.reset().unwrap();
+        let next = conn.begin_read_burst().unwrap().expect("a burst begins");
+        assert_ne!(next.schema_cookie_at_pin(), pinned);
+        assert_eq!(
+            stream_in_burst(&mut after, &next),
+            Some((true, vec![format!("{:?}", crate::Value::build_text("b"))]))
+        );
+        next.finish().unwrap();
+    }
+
+    /// T-T1.3.1, AC-NS.2.1: commit a row at `synchronous = OFF` on one connection, then begin a
+    /// read burst at `FULL` on another. Expect the burst to read the row (never the durable
+    /// snapshot that lacks it) and, while the row isn't durable, to name a commit at or past it
+    /// that its answers wait on.
+    #[test]
+    fn an_off_write_makes_a_full_burst_read_the_latest_snapshot() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)").unwrap();
+        w.execute("INSERT INTO t VALUES (1)").unwrap();
+        let mut two = r.prepare("SELECT x FROM t WHERE x = 2").unwrap();
+        assert!(two.run_collect_rows().unwrap().is_empty());
+        two.reset().unwrap();
+        let st = w.versioned_storage().unwrap();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("INSERT INTO t VALUES (2)").unwrap();
+        let written = st.newest();
+
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        assert!(
+            burst.snap_ts() >= written,
+            "the burst pinned a snapshot without the OFF write"
+        );
+        assert_eq!(
+            stream_in_burst(&mut two, &burst),
+            Some((true, vec![format!("{:?}", crate::Value::from_i64(2))]))
+        );
+        let durable = st.durable_published();
+        let dependency = burst.finish().unwrap();
+        assert!(
+            durable >= written || dependency.is_some_and(|ts| ts >= written),
+            "an undurable OFF write was read with nothing for the answer to wait on"
+        );
+    }
+
+    /// One fresh database holding `t (id, v)` with rows `(1, 'a')`, `(2, 'b')`, `(3, 'c')`, all
+    /// durable, `n` versioned connections on it, and its storage.
+    fn connections_on_three_durable_rows(
+        n: usize,
+    ) -> (Vec<Arc<crate::Connection>>, Arc<super::Storage>) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conns: Vec<_> = (0..n)
+            .map(|_| {
+                db.connect(ConnectOpts::new().with_versioned_storage())
+                    .unwrap()
+            })
+            .collect();
+        conns[0]
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conns[0]
+            .execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        let storage = conns[0].versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        (conns, storage)
+    }
+
+    fn text(s: &str) -> String {
+        format!("{:?}", crate::Value::build_text(s.to_owned()))
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P0 #1): commit at `OFF`, then at deferred sync, then begin a
+    /// `FULL` read burst on another connection. Expect the burst to read the deferred commit and
+    /// `finish` to return that newest commit, never the older `OFF` one, as what its answers wait on.
+    #[test]
+    fn w2_0_a_full_burst_depends_on_its_whole_snapshot_not_the_oldest_undurable_commit() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        let mut three = r.prepare("SELECT v FROM t WHERE id = 3").unwrap();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("UPDATE t SET v = 'off' WHERE id = 1").unwrap();
+        let off = w.last_versioned_commit_ts();
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'deferred' WHERE id = 3")
+            .unwrap();
+        let deferred = w.last_versioned_commit_ts();
+        assert!(off < deferred);
+
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        assert_eq!(burst.snap_ts(), deferred);
+        assert_eq!(
+            stream_in_burst(&mut three, &burst),
+            Some((true, vec![text("deferred")]))
+        );
+        assert!(
+            storage.durable_published() < off,
+            "non-vacuity: neither commit is durable"
+        );
+        assert_eq!(burst.finish().unwrap(), Some(deferred));
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P0 #1): at deferred sync, begin a read burst while another
+    /// deferred connection's commit is unsynced, then after this connection's own deferred commit.
+    /// Expect the first burst to read the durable snapshot (the other's commit unseen) and depend
+    /// on nothing; the second to read its own commit and depend on its snapshot.
+    #[test]
+    fn w2_0_a_deferred_burst_reads_durable_until_its_own_commit_is_owed() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        w.set_versioned_deferred_sync(true);
+        r.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let other = w.last_versioned_commit_ts();
+        let mut two = r.prepare("SELECT v FROM t WHERE id = 2").unwrap();
+        let mut three = r.prepare("SELECT v FROM t WHERE id = 3").unwrap();
+
+        let clean = r.begin_read_burst().unwrap().expect("a burst begins");
+        assert!(clean.snap_ts() < other);
+        assert_eq!(
+            stream_in_burst(&mut two, &clean),
+            Some((true, vec![text("b")]))
+        );
+        assert!(
+            storage.durable_published() < other,
+            "non-vacuity: the other connection's commit is unsynced"
+        );
+        assert_eq!(clean.finish().unwrap(), None);
+
+        r.execute("UPDATE t SET v = 'r' WHERE id = 3").unwrap();
+        let own = r.last_versioned_commit_ts();
+        let owed = r.begin_read_burst().unwrap().expect("a burst begins");
+        let snap = owed.snap_ts();
+        assert!(snap >= own);
+        assert_eq!(
+            stream_in_burst(&mut three, &owed),
+            Some((true, vec![text("r")]))
+        );
+        assert!(
+            storage.durable_published() < own,
+            "non-vacuity: the connection's own commit is unsynced"
+        );
+        assert_eq!(owed.finish().unwrap(), Some(snap));
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P0 #2, Fekete et al. read-only anomaly): T3 sets x = 1 at
+    /// deferred sync; R, owing a deferred commit of its own, reads x and y in an SSI read burst past
+    /// `durable_published`; then T2 at `FULL` runs `BEGIN; SELECT x; UPDATE y; COMMIT`. Expect
+    /// no non-serializable outcome: R never sees (x = 1, y = 0) while T2 reads x = 0 and commits.
+    #[test]
+    fn w2_0_a_safe_snapshot_read_past_durable_never_closes_a_fekete_cycle() {
+        let (c, storage) = connections_on_three_durable_rows(3);
+        let (t3, r, t2) = (&c[0], &c[1], &c[2]);
+        r.set_isolation(super::Level::Serializable);
+        t2.set_isolation(super::Level::Serializable);
+        let mut x = r.prepare("SELECT v FROM t WHERE id = 1").unwrap();
+        let mut y = r.prepare("SELECT v FROM t WHERE id = 2").unwrap();
+        t3.set_versioned_deferred_sync(true);
+        r.set_versioned_deferred_sync(true);
+        t3.execute("UPDATE t SET v = 'x1' WHERE id = 1").unwrap();
+        r.execute("UPDATE t SET v = 'r' WHERE id = 3").unwrap();
+
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        let r_saw = (
+            stream_in_burst(&mut x, &burst),
+            stream_in_burst(&mut y, &burst),
+        );
+        assert!(
+            burst.snap_ts() > storage.durable_published(),
+            "non-vacuity: R's snapshot is past durable_published"
+        );
+        burst.finish().unwrap();
+        assert_eq!(
+            r_saw,
+            (
+                Some((true, vec![text("x1")])),
+                Some((true, vec![text("b")]))
+            ),
+            "non-vacuity: R served (x = 1, y = 0) without a transaction"
+        );
+
+        t2.execute("BEGIN").unwrap();
+        let t2_x = t2
+            .prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let committed = t2
+            .execute("UPDATE t SET v = 'y1' WHERE id = 2")
+            .and_then(|()| t2.execute("COMMIT"));
+        let t2_saw_old_x = t2_x == vec![vec![crate::Value::build_text("a")]];
+        assert!(
+            !(t2_saw_old_x && committed.is_ok()),
+            "T2 read x = 0 below R's snapshot and committed: {t2_x:?} {committed:?}"
+        );
+        assert_eq!(t2_x, vec![vec![crate::Value::build_text("x1")]]);
+        committed.unwrap();
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P3): begin an SSI read burst and read in it, then commit a
+    /// transaction with an outgoing rw-antidependency at deferred sync. Expect `finish` to refuse
+    /// with a serialization failure and the refusal to depend on that undurable commit.
+    #[test]
+    fn w2_0_a_burst_finish_refuses_after_a_mid_burst_antidependency() {
+        let (c, storage) = connections_on_three_durable_rows(3);
+        let (r, a, b) = (&c[0], &c[1], &c[2]);
+        r.set_isolation(super::Level::Serializable);
+        a.set_isolation(super::Level::Serializable);
+        let mut one = r.prepare("SELECT v FROM t WHERE id = 1").unwrap();
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        assert_eq!(
+            stream_in_burst(&mut one, &burst),
+            Some((true, vec![text("a")]))
+        );
+
+        a.set_versioned_deferred_sync(true);
+        a.execute("BEGIN").unwrap();
+        a.prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        b.execute("UPDATE t SET v = 'b1' WHERE id = 1").unwrap();
+        a.execute("UPDATE t SET v = 'a2' WHERE id = 2").unwrap();
+        a.execute("COMMIT").unwrap();
+        let pivot = a.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < pivot,
+            "non-vacuity: the antidependent commit is unsynced"
+        );
+
+        assert!(matches!(
+            burst.finish(),
+            Err(LimboError::SerializationFailure)
+        ));
+        assert!(r.last_dependency_ts() >= pivot);
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R2 P1 #4): at deferred sync, read another connection's undurable
+    /// deferred commit statement by statement, then begin a read burst. Expect the burst to read
+    /// that commit again, never the older durable snapshot.
+    #[test]
+    fn w2_0_r4_a_deferred_burst_never_reads_older_than_a_read_before_it() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        w.set_versioned_deferred_sync(true);
+        r.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let other = w.last_versioned_commit_ts();
+        let mut two = r.prepare("SELECT v FROM t WHERE id = 2").unwrap();
+        assert_eq!(
+            two.run_collect_rows().unwrap(),
+            vec![vec![crate::Value::build_text("w")]],
+            "non-vacuity: the read statement by statement sees the deferred commit"
+        );
+        two.reset().unwrap();
+        assert!(
+            storage.durable_published() < other,
+            "non-vacuity: the commit is unsynced"
+        );
+
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        assert!(burst.snap_ts() >= other);
+        assert_eq!(
+            stream_in_burst(&mut two, &burst),
+            Some((true, vec![text("w")]))
+        );
+        burst.finish().unwrap();
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R2 P2 #5): begin a read burst, commit a change on another
+    /// connection, read it statement by statement on the burst's connection, then read the same
+    /// row in the burst. Expect the burst not to serve it (the read falls back), never the older
+    /// value its snapshot holds.
+    #[test]
+    fn w2_0_r4_a_burst_never_serves_older_than_a_read_beside_it() {
+        let (c, _storage) = connections_on_three_durable_rows(2);
+        let (r, w) = (&c[0], &c[1]);
+        let mut fast = r.prepare("SELECT v FROM t WHERE id = 1").unwrap();
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        w.execute("UPDATE t SET v = 'z' WHERE id = 1").unwrap();
+        assert_eq!(
+            r.prepare("SELECT v FROM t WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![crate::Value::build_text("z")]],
+            "non-vacuity: the read beside the burst sees the newer commit"
+        );
+        assert_eq!(stream_in_burst(&mut fast, &burst), None);
+        burst.finish().unwrap();
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P1 #2): begin a read burst, then change the connection's
+    /// isolation, its sync mode, or commit on it. Expect the burst to serve no further read (the
+    /// statement reads statement by statement), never a stale row or one past its SSI or
+    /// durability checks.
+    #[test]
+    fn w2_0_a_burst_serves_nothing_after_its_connection_changes() {
+        for change in ["isolation", "sync", "commit"] {
+            let (c, _storage) = connections_on_three_durable_rows(1);
+            let r = &c[0];
+            r.set_isolation(super::Level::Serializable);
+            if change == "sync" {
+                r.execute("PRAGMA synchronous = OFF").unwrap();
+            }
+            let mut one = r.prepare("SELECT v FROM t WHERE id = 1").unwrap();
+            let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+            assert_eq!(
+                stream_in_burst(&mut one, &burst),
+                Some((true, vec![text("a")])),
+                "{change}: non-vacuity: the burst serves before the change"
+            );
+            match change {
+                "isolation" => r.set_isolation(super::Level::ReadCommitted),
+                "sync" => r.execute("PRAGMA synchronous = FULL").unwrap(),
+                _ => r.execute("UPDATE t SET v = 'new' WHERE id = 1").unwrap(),
+            }
+            assert_eq!(stream_in_burst(&mut one, &burst), None, "{change}");
+            let _ = burst.finish();
+        }
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P3): register a waker for an unsynced deferred commit. Expect it
+    /// woken until the flusher has made the commit durable, the flush epoch past where it was;
+    /// then, with the next sync failing, a registration for a later commit refused with an error.
+    #[test]
+    fn w2_0_a_durable_waker_wakes_on_its_flush_and_reports_a_failed_one() {
+        struct Wakes(std::sync::mpsc::Sender<()>);
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+        let safety = std::time::Duration::from_secs(60);
+        let (c, storage) = connections_on_three_durable_rows(1);
+        let w = &c[0];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(Wakes(tx)));
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+        let first = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < first,
+            "non-vacuity: the deferred commit is unsynced"
+        );
+        let epoch_before = storage.durable_flush_epoch();
+        while !storage.register_durable_waker(first, &waker).unwrap() {
+            rx.recv_timeout(safety)
+                .expect("the flusher wakes its waiter");
+        }
+        assert!(storage.durable_published() >= first);
+        assert!(storage.durable_flush_epoch() > epoch_before);
+
+        storage
+            .sim
+            .as_ref()
+            .expect("in-memory simulated disk")
+            .inject_fault_after(0, super::super::io_ring::FaultStage::SyncBarrier);
+        w.execute("UPDATE t SET v = 'x' WHERE id = 1").unwrap();
+        let second = w.last_versioned_commit_ts();
+        let refused = loop {
+            match storage.register_durable_waker(second, &waker) {
+                Ok(true) => break Ok(()),
+                Ok(false) => rx
+                    .recv_timeout(safety)
+                    .expect("the flusher wakes its waiter"),
+                Err(e) => break Err(e),
+            }
+        };
+        assert!(
+            refused.is_err(),
+            "a failed flush reaches its waiter: {refused:?}"
+        );
+        assert!(storage.durable_published() < second);
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-P1 P1 #2): `BEGIN`, then ask for a read burst before any statement
+    /// opens the transaction. Expect none.
+    #[test]
+    fn w2_0_no_read_burst_begins_inside_a_transaction() {
+        let (c, _storage) = connections_on_three_durable_rows(1);
+        let r = &c[0];
+        r.execute("BEGIN").unwrap();
+        assert!(r.begin_read_burst().unwrap().is_none());
+        r.execute("COMMIT").unwrap();
+        let burst = r.begin_read_burst().unwrap();
+        assert!(burst.is_some(), "non-vacuity: a burst begins after COMMIT");
+        burst
+            .map(super::ReadBurstGuard::finish)
+            .transpose()
+            .unwrap();
+    }
+
+    /// T-T1.3.1: register a waker for a commit already durable. Expect `Ok(true)` (nothing
+    /// registered, the caller goes on at once), for the durable watermark and for timestamp 0.
+    #[test]
+    fn a_durable_waker_for_a_durable_commit_answers_at_once() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        let st = conn.versioned_storage().unwrap();
+        st.sync_through(st.newest()).unwrap();
+        let durable = st.durable_published();
+        assert!(durable >= st.newest());
+        let waker = std::task::Waker::noop();
+        assert!(st.register_durable_waker(durable, waker).unwrap());
+        assert!(st.register_durable_waker(0, waker).unwrap());
+    }
+
+    /// Two versioned connections on one fresh database holding `t (id, v)` with row `(1, 'a')`,
+    /// everything durable, and its storage.
+    fn two_on_one_durable_row() -> (
+        Arc<crate::Connection>,
+        Arc<crate::Connection>,
+        Arc<super::Storage>,
+    ) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let open = || {
+            db.connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap()
+        };
+        let (w, r) = (open(), open());
+        w.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        w.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+        let storage = w.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        (w, r, storage)
+    }
+
+    /// T-T1.3.1 (W2-0): commit at `OFF`, expect the connection's dependency to be exactly that
+    /// commit, so a wire layer holds its acknowledgement until the commit is durable.
+    #[test]
+    fn w2_0_an_undurable_commit_is_what_its_acknowledgement_depends_on() {
+        let (w, _, storage) = two_on_one_durable_row();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
+        let commit = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < commit,
+            "non-vacuity: the OFF commit is still unflushed"
+        );
+        assert_eq!(w.last_dependency_ts(), commit);
+    }
+
+    /// T-T1.3.1 (W2-0): read, at `DEFERRED` and at `OFF`, a row another connection changed at
+    /// `OFF`, expect the read's snapshot to hold that undurable commit and to be both the
+    /// reader's last read snapshot and its dependency.
+    #[test]
+    fn w2_0_a_non_full_read_of_an_undurable_commit_depends_on_its_snapshot() {
+        for deferred in [true, false] {
+            let (w, r, storage) = two_on_one_durable_row();
+            w.execute("PRAGMA synchronous = OFF").unwrap();
+            w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+            let undurable = w.last_versioned_commit_ts();
+            if deferred {
+                r.set_versioned_deferred_sync(true);
+            } else {
+                r.execute("PRAGMA synchronous = OFF").unwrap();
+            }
+            let rows = r
+                .prepare("SELECT v FROM t WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![vec![crate::Value::build_text("w".to_string())]],
+                "deferred={deferred}: the read shows the OFF commit"
+            );
+            assert!(
+                storage.durable_published() < undurable,
+                "deferred={deferred}: non-vacuity: the OFF commit is still unflushed"
+            );
+            let snap = r.last_read_snapshot_ts();
+            assert!(snap >= undurable, "deferred={deferred}: snapshot {snap}");
+            assert_eq!(r.last_dependency_ts(), snap, "deferred={deferred}");
+        }
+    }
+
+    /// T-T1.3.1 (W2-0): update, in a transaction begun before it, a row another connection then
+    /// changed at `OFF`, expect the refusal (a write conflict or a serialization failure) to depend
+    /// on that undurable commit though the transaction's own snapshot is older.
+    #[test]
+    fn w2_0_a_refusal_by_an_undurable_commit_depends_on_it() {
+        let (w, x, storage) = two_on_one_durable_row();
+        x.execute("BEGIN").unwrap();
+        x.prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+        let undurable = w.last_versioned_commit_ts();
+        assert!(
+            x.last_dependency_ts() < undurable,
+            "non-vacuity: the transaction's snapshot is older than the commit it conflicts with"
+        );
+        let refused = match x.execute("UPDATE t SET v = 'x' WHERE id = 1") {
+            Ok(()) => x.execute("COMMIT"),
+            Err(e) => Err(e),
+        };
+        assert!(
+            matches!(
+                refused,
+                Err(LimboError::SerializationFailure | LimboError::WriteWriteConflict)
+            ),
+            "got {refused:?}"
+        );
+        assert!(
+            storage.durable_published() < undurable,
+            "non-vacuity: the commit conflicted with is still unflushed"
+        );
+        assert!(
+            x.last_dependency_ts() >= undurable,
+            "dependency {} below the conflicting commit {undurable}",
+            x.last_dependency_ts()
+        );
+        let _ = x.execute("ROLLBACK");
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R3 P2 #2): check the table at `OFF` through [`Switch::check`]
+    /// after another connection's deferred commit, then read at `FULL` on a third. Expect the check
+    /// to owe what it read to `FULL` readers, so the `FULL` read shows the deferred row.
+    #[test]
+    fn w2_0_an_off_integrity_check_owes_what_it_read_to_full_readers() {
+        let (c, storage) = connections_on_three_durable_rows(3);
+        let (w, x, r) = (&c[0], &c[1], &c[2]);
+        x.prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let root = x
+            .with_schema_mut(|schema| schema.get_btree_table("t").map(|t| t.root_page))
+            .unwrap()
+            .unwrap();
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let deferred = w.last_versioned_commit_ts();
+        x.execute("PRAGMA synchronous = OFF").unwrap();
+        let switch = x.versioned_for(crate::MAIN_DB_ID).unwrap();
+        assert_eq!(switch.check(&[root], 10).unwrap(), Vec::<String>::new());
+        assert!(
+            storage.durable_published() < deferred,
+            "non-vacuity: the deferred commit is unsynced when the FULL read begins"
+        );
+        let rows = r
+            .prepare("SELECT v FROM t WHERE id = 2")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, vec![vec![crate::Value::build_text("w")]]);
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R3 P1 #1): open a blob handle at `FULL`, end its transaction with
+    /// another statement, change its row on another connection at deferred sync, then read the
+    /// handle. Expect `BlobHandleExpired` only once the commit that expired it is durable.
+    #[test]
+    fn w2_0_a_full_blob_handle_refused_by_an_undurable_commit_waits_for_it() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        r.prepare("SELECT v FROM t WHERE id = 2")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let mut blob = r.blob_open("t", "v", 2, true).unwrap();
+        let mut buf = [0u8; 1];
+        blob.read(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"b");
+        r.prepare("SELECT v FROM t WHERE id = 3")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let deferred = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < deferred,
+            "non-vacuity: the commit that expires the handle is unsynced"
+        );
+        let expired = blob.read(0, &mut buf);
+        assert!(
+            matches!(expired, Err(LimboError::BlobHandleExpired)),
+            "got {expired:?}"
+        );
+        assert!(
+            storage.durable_published() >= deferred,
+            "the refusal returned before the commit that expired the handle was durable"
+        );
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R3 P3 #1): at `FULL`, step a read to its first row and reset it
+    /// while another connection's deferred commit is unsynced, then read again. Expect the clean
+    /// reset to depend on nothing and the next read to take no flush.
+    #[test]
+    fn w2_0_a_clean_reset_of_a_full_read_depends_on_nothing() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        w.set_versioned_deferred_sync(true);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let deferred = w.last_versioned_commit_ts();
+        let mut all = r.prepare("SELECT v FROM t ORDER BY id").unwrap();
+        loop {
+            match all.step().unwrap() {
+                crate::StepResult::Row => break,
+                crate::StepResult::IO => all.get_pager().io.step().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        }
+        all.reset().unwrap();
+        let durable = storage.durable_published();
+        assert!(
+            durable < deferred,
+            "non-vacuity: the deferred commit is unsynced"
+        );
+        assert!(
+            r.last_dependency_ts() <= durable,
+            "a clean reset depends on {} past durable {durable}",
+            r.last_dependency_ts()
+        );
+        let rows = r
+            .prepare("SELECT v FROM t WHERE id = 2")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, vec![vec![crate::Value::build_text("b")]]);
+        assert_eq!(
+            storage.durable_published(),
+            durable,
+            "the next FULL read flushed"
+        );
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R3 P2 #4): in an explicit transaction on an attached database,
+    /// insert a key another connection's unsynced commit holds under `UNIQUE`. Expect the
+    /// statement's refusal (an ABORT, which keeps the transaction) to depend on that commit.
+    #[test]
+    fn w2_0_an_attached_abort_in_an_explicit_transaction_depends_on_the_commit_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("refusal_main.db");
+        let aux = dir.path().join("refusal_aux.db");
+        let io: Arc<dyn IO> = Arc::new(crate::PlatformIO::new().unwrap());
+        let opts = crate::OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(crate::DatabaseOpts::new().with_attach(true));
+        let db = Database::open(io, main.to_str().unwrap(), opts).unwrap();
+        let open = || {
+            let conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            conn.execute(format!("ATTACH '{}' AS aux", aux.to_str().unwrap()))
+                .unwrap();
+            conn
+        };
+        let (w, x) = (open(), open());
+        w.execute("CREATE TABLE aux.u (id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
+            .unwrap();
+        w.execute("INSERT INTO aux.u VALUES (1, 'a')").unwrap();
+        let attached = |conn: &Arc<crate::Connection>| {
+            conn.versioned_attached
+                .read()
+                .values()
+                .next()
+                .cloned()
+                .unwrap()
+        };
+        w.execute("PRAGMA aux.synchronous = OFF").unwrap();
+        w.execute("INSERT INTO aux.u VALUES (2, 'dup')").unwrap();
+        let undurable = attached(&w).last_commit_ts();
+        x.execute("PRAGMA aux.synchronous = OFF").unwrap();
+        x.execute("BEGIN").unwrap();
+        let refused = x.execute("INSERT INTO aux.u VALUES (3, 'dup')");
+        assert!(
+            matches!(refused, Err(LimboError::Constraint(_))),
+            "got {refused:?}"
+        );
+        let switch = attached(&x);
+        assert!(
+            switch.db().durable_published() < undurable,
+            "non-vacuity: the commit the refusal names is unsynced"
+        );
+        assert!(
+            switch.last_dependency_ts() >= undurable,
+            "dependency {} below the commit the refusal names {undurable}",
+            switch.last_dependency_ts()
+        );
+        x.execute("ROLLBACK").unwrap();
+    }
+
+    /// Opens, on the second of three connections at `OFF` (`off`) or deferred sync, a write
+    /// transaction over the first's unsynced deferred commit, settles it with `settle`, and checks
+    /// what the settle owes: at `OFF`, a `FULL` read on the third shows the deferred row; at
+    /// deferred sync, the second's dependency is at least the snapshot its transaction has seen.
+    /// At deferred sync the write opens before the deferred commit and its snapshot is then moved
+    /// past it on the clock alone (as a READ COMMITTED renewal or an EvalPlanQual follow moves it),
+    /// so nothing but `settle` can raise the dependency to what it has seen (REV-W2-0-PREP-R5 P3).
+    fn settles_an_open_write_over_a_deferred_commit(
+        settle: impl Fn(&super::Switch) -> crate::Result<()>,
+    ) {
+        for off in [true, false] {
+            let (c, storage) = connections_on_three_durable_rows(3);
+            let (w, x, r) = (&c[0], &c[1], &c[2]);
+            w.set_versioned_deferred_sync(true);
+            let commit_deferred = || {
+                w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+                w.last_versioned_commit_ts()
+            };
+            let seen_by = |switch: &super::Switch| {
+                switch
+                    .state
+                    .lock()
+                    .shared_txn()
+                    .and_then(|txn| {
+                        txn.lock()
+                            .as_ref()
+                            .map(|txn| txn.start.max(txn.max_seen_ts()))
+                    })
+                    .unwrap()
+            };
+            if off {
+                x.execute("PRAGMA synchronous = OFF").unwrap();
+            } else {
+                x.set_versioned_deferred_sync(true);
+            }
+            x.execute("BEGIN").unwrap();
+            x.execute("INSERT INTO t VALUES (4, 'x')").unwrap();
+            let switch = x.versioned_for(crate::MAIN_DB_ID).unwrap();
+            let opened = seen_by(&switch);
+            let deferred = commit_deferred();
+            assert!(
+                opened < deferred,
+                "off={off}: non-vacuity: the write opened at {opened}, before the deferred commit {deferred}"
+            );
+            let shared = switch.state.lock().shared_txn().cloned().unwrap();
+            let mut guard = shared.lock();
+            switch.db.v.clock.renew(guard.as_mut().unwrap()).unwrap();
+            drop(guard);
+            let seen = seen_by(&switch);
+            assert!(seen >= deferred, "off={off}: the write's snapshot {seen}");
+            if off {
+                assert!(
+                    switch.db.unflushed_external_ts() < deferred,
+                    "non-vacuity: unflushed_external_ts {} already covers deferred commit {deferred}",
+                    switch.db.unflushed_external_ts()
+                );
+            } else {
+                assert!(
+                    x.last_dependency_ts() < seen,
+                    "non-vacuity: dependency {} already covers the snapshot shown {seen}",
+                    x.last_dependency_ts()
+                );
+            }
+            settle(&switch).unwrap();
+            assert!(
+                storage.durable_published() < deferred,
+                "off={off}: non-vacuity: the deferred commit is unsynced"
+            );
+            if off {
+                let rows = r
+                    .prepare("SELECT v FROM t WHERE id = 2")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                assert_eq!(rows, vec![vec![crate::Value::build_text("w")]]);
+            } else {
+                assert!(
+                    x.last_dependency_ts() >= seen,
+                    "dependency {} below the snapshot shown {seen}",
+                    x.last_dependency_ts()
+                );
+            }
+            x.execute("ROLLBACK").unwrap();
+        }
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R4 P2 #1): settle what an open write shows
+    /// ([`Switch::settle_open_snapshot`]) at `OFF` and at deferred sync. Expect: at `OFF` the
+    /// snapshot shown owed to `FULL` readers, at deferred sync a dependency of the connection.
+    #[test]
+    fn settle_open_snapshot_off_records_unflushed_external_and_deferred_records_seen() {
+        settles_an_open_write_over_a_deferred_commit(super::Switch::settle_open_snapshot);
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R4 P2 #2): answer an analytic read in an open write
+    /// ([`Switch::reading`]) at `OFF` and at deferred sync. Expect: at `OFF` the snapshot read owed
+    /// to `FULL` readers, at deferred sync a dependency of the connection.
+    #[test]
+    fn reading_open_txn_off_records_unflushed_external_and_deferred_tracks_seen() {
+        settles_an_open_write_over_a_deferred_commit(|switch| switch.reading(false).map(drop));
+    }
+
+    /// T-T1.3.1 (REV-W2-1A P1 #1): simulate `committed_floor > visible` (an unpublished combiner
+    /// commit or a failed status write leaving a phantom floor) and call [`Switch::refused`].
+    /// Expect: the connection's dependency never exceeds `visible`, while an already-published
+    /// undurable commit is still recorded.
+    #[test]
+    fn w2_1_refused_never_depends_on_an_unpublished_committed_floor() {
+        let (w, r, storage) = two_on_one_durable_row();
+        let switch = r.versioned_for(crate::MAIN_DB_ID).unwrap();
+        let visible = switch.db.v.clock.published();
+        let phantom = visible + 10;
+        switch.db.v.clock.raise_committed_floor_for_test(phantom);
+        assert_eq!(switch.db.v.clock.newest_committed(), phantom);
+        assert_eq!(switch.db.v.clock.published(), visible);
+        switch.refused();
+        assert!(
+            switch.last_dependency_ts() <= visible,
+            "refused depended on unpublished committed_floor {}: visible is {visible}",
+            switch.last_dependency_ts()
+        );
+
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+        let undurable = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < undurable,
+            "non-vacuity: the OFF commit is still unflushed"
+        );
+        let published = switch.db.v.clock.published();
+        assert!(published >= undurable);
+        let phantom2 = published + 10;
+        switch.db.v.clock.raise_committed_floor_for_test(phantom2);
+        assert_eq!(switch.db.v.clock.newest_committed(), phantom2);
+        switch.refused();
+        assert_eq!(
+            switch.last_dependency_ts(),
+            published,
+            "refused must record the published watermark {published}, never phantom {phantom2}"
+        );
     }
 }

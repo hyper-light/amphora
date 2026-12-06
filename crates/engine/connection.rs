@@ -2878,6 +2878,26 @@ impl Connection {
             .map_or(0, |switch| switch.last_commit_ts())
     }
 
+    /// The snapshot this connection's most recent versioned read read at (`0` if none or
+    /// versioned storage is disabled).
+    #[inline]
+    pub fn last_read_snapshot_ts(&self) -> u64 {
+        self.versioned
+            .as_ref()
+            .map_or(0, |switch| switch.last_read_snapshot_ts())
+    }
+
+    /// The newest commit this connection's replies and error frames depend on: nothing read,
+    /// acknowledged or refused here may leave a socket before `durable_published` reaches it
+    /// ([`Switch::last_dependency_ts`](crate::storage::versioned::switch::Switch::last_dependency_ts));
+    /// monotonic, `0` if none or versioned storage is disabled.
+    #[inline]
+    pub fn last_dependency_ts(&self) -> u64 {
+        self.versioned
+            .as_ref()
+            .map_or(0, |switch| switch.last_dependency_ts())
+    }
+
     pub(crate) fn sorted_fetches(&self) -> bool {
         self.sorted_fetches.load(Ordering::Acquire)
     }
@@ -3501,6 +3521,28 @@ impl Connection {
         self.versioned.as_deref()
     }
 
+    /// Pins one engine-chosen read snapshot for a burst of autocommit rowid point reads
+    /// ([`crate::Statement::try_stream_point_fast_in_burst`]); `Ok(None)` when the main database
+    /// isn't on versioned storage, the connection is in a transaction, closed, interrupted or on
+    /// MVCC, or no burst can begin now
+    /// ([`crate::storage::versioned::switch::Switch::begin_read_burst`]).
+    pub fn begin_read_burst(
+        &self,
+    ) -> Result<Option<crate::storage::versioned::switch::ReadBurstGuard<'_>>> {
+        let Some(switch) = self.main_versioned() else {
+            return Ok(None);
+        };
+        if !self.get_auto_commit()
+            || !matches!(self.get_tx_state(), TransactionState::None)
+            || self.is_closed()
+            || self.is_interrupted()
+            || self.mv_store().is_some()
+        {
+            return Ok(None);
+        }
+        switch.begin_read_burst()
+    }
+
     pub(crate) fn versioned_for(
         &self,
         db: usize,
@@ -3511,6 +3553,27 @@ impl Connection {
             TEMP_DB_ID => None,
             _ => self.versioned_attached.read().get(&db).cloned(),
         }
+    }
+
+    /// Amphora (T-T1.3.1): the connection's switch over the versioned storage `db`, the main
+    /// database's or an attached one's. The attached map's lock is let go before it returns, so a
+    /// caller may wait on durability through the switch without holding it.
+    pub(crate) fn versioned_switch_for(
+        &self,
+        db: &Arc<crate::storage::versioned::durable::Database>,
+    ) -> Option<Arc<crate::storage::versioned::switch::Switch>> {
+        let main = self.versioned.as_ref()?;
+        if Arc::ptr_eq(main.db(), db) {
+            return Some(main.clone());
+        }
+        if !self.has_non_main_pagers.load(Ordering::Acquire) {
+            return None;
+        }
+        let attached = self.versioned_attached.read();
+        attached
+            .values()
+            .find(|switch| Arc::ptr_eq(switch.db(), db))
+            .cloned()
     }
 
     /// Amphora (G7 step 2, `AC-NS.2.1`): runs `f` on every versioned storage the connection's
@@ -3532,6 +3595,17 @@ impl Connection {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Amphora (T-T1.3.1): a refusal this connection returns for a statement it rolled back
+    /// outside `Program::abort` (a wait for a row's holder refused by deadlock, lock timeout or
+    /// the wait itself) depends, on every versioned storage it may span, on the newest commit
+    /// made ([`Switch::refused`](crate::storage::versioned::switch::Switch::refused)).
+    pub fn record_versioned_refusal(&self) {
+        let _ = self.each_versioned(|switch| {
+            switch.refused();
+            Ok(())
+        });
     }
 
     /// Amphora (G7 step 2, `AC-NS.2.1`): reads the schema from the versioned storage's
@@ -8251,6 +8325,7 @@ impl Connection {
             pager.end_read_tx();
             switch.pager_read_begins();
             if let Err(e) = pager.begin_read_tx() {
+                self.record_versioned_refusal();
                 self.rollback_current_txn_state(&pager, true);
                 return Err(e);
             }

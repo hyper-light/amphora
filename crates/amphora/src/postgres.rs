@@ -12,6 +12,7 @@
 //! - [`settings`]: the settings a wait for a row obeys, and how a transaction's end keeps or undoes them.
 //! - [`listener`]: the shell that drives sessions over hyper-rt's sockets (unit 2), each charged to
 //!   the process's memory budget.
+//! - [`runtime`]: a server's database and the commit stack its sessions share.
 //!
 //! PostgreSQL's source is cited as `path:line` at tag `REL_19_0`.
 
@@ -21,6 +22,7 @@ pub mod execute;
 pub mod extended;
 pub mod listener;
 mod portal;
+pub mod runtime;
 pub mod scram;
 pub mod session;
 pub mod settings;

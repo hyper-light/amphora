@@ -6331,6 +6331,11 @@ impl Clock {
             .max(self.committed_floor.load(Ordering::Acquire))
     }
 
+    #[cfg(test)]
+    pub(super) fn raise_committed_floor_for_test(&self, ts: Ts) {
+        self.committed_floor.fetch_max(ts, Ordering::Release);
+    }
+
     /// Highest commit timestamp published on the parallel path (valid under
     /// `publish_gate.write()` after sealing).
     #[inline]

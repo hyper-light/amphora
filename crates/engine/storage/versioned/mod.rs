@@ -52,6 +52,7 @@ pub mod page;
 pub mod pool;
 pub mod prefetch;
 pub mod redo;
+pub mod redo_ring;
 pub mod resolver;
 pub mod row_locks;
 pub mod seqlock_pool;

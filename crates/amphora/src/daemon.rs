@@ -16,7 +16,8 @@
 //!   or the folder's `state.db` is already on the versioned storage.
 //! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs single-node
 //!   PostgreSQL 19 wire sessions through the real [`crate::postgres::execute::Executor`] +
-//!   [`Committer`] + [`Coalescer`] stack (the exact same code path as `amphora postgres`), and is
+//!   committer + coalescer stack ([`crate::postgres::runtime::PgRuntime::open`]; `amphora
+//!   postgres` builds the same stack in [`crate::postgres::listener`]), and is
 //!   backed up and restored atomically via `amphora backup` / `amphora restore`.
 //! - Because `<data_dir>/postgres.db` is node-local and not yet Raft-replicated, [`Daemon::start`]
 //!   fails closed with [`DaemonStartError::ReplicatedPostgresUnsupported`] whenever `pg_listen` is
@@ -44,7 +45,7 @@ use amphora_api::{Refusal, Statement, Value};
 use anyhow::{Context as _, anyhow, bail, ensure};
 use hmac::{Hmac, Mac};
 use hyper_rt::futures::sleep;
-use hyper_rt::local::{LocalListener, LocalStream};
+use hyper_rt::local::LocalStream;
 use hyper_rt::machine::calibration::{Calibration, Policy};
 use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
 use hyper_rt::sync::{OneshotReceiver, OneshotSender, oneshot};
@@ -58,23 +59,27 @@ use sha2::Sha256;
 use crate::database::{AnswerMax, Database};
 use crate::descriptors::Held as HeldDescriptor;
 use crate::lifecycle::{
-    InFlightGuard, Lifecycle, Refused, ShutdownReport, graceful_shutdown, race_shutdown,
-    run_signal_loop, subscribe_signals,
+    InFlightGuard, Lifecycle, Refused, ShutdownReport, graceful_shutdown, run_signal_loop,
+    subscribe_signals,
 };
-use crate::memory::{Budget, Charge, StorageMemory, Use};
+#[cfg(feature = "cli")]
+use crate::memory::StorageMemory;
+use crate::memory::{Budget, Charge, Use};
 use crate::metrics_http::{
     DaemonMetrics, MAX_HTTP_HEADER_BYTES, MetricsContext, Protocol, RefusalReason,
     serve_http_connection,
 };
-use crate::postgres::coalesce::Coalescer;
+#[cfg(feature = "cli")]
+use crate::postgres::execute::Database as PgDatabase;
+use crate::postgres::execute::Executor;
 #[cfg(feature = "cli")]
 use crate::postgres::execute::SessionRole;
-use crate::postgres::execute::{Committer, Database as PgDatabase, Executor};
 use crate::postgres::extended::Message as ExtMessage;
 use crate::postgres::listener::{
     PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, StoredRoles, drive_pg_session,
     log_ended, open_pg_executor, pg_seed, session_bytes,
 };
+use crate::postgres::runtime::PgRuntime;
 use crate::postgres::session::{
     Config as PgSessionConfig, Copy as PgCopy, Flow, Session as PgSession, Statements, TxStatus,
     WaitLimits,
@@ -88,11 +93,10 @@ use crate::serve::{
     RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer,
     SqlPipe, SqlRequest, TAG, Table, TlsFiles, per_peer_bound, to_peer,
 };
-use crate::sqlite_wire::{
-    FrameReader, FrameWriter, Next, Op, ROWS_MAX, Session, SqliteVersionedDb,
-};
+use crate::sqlite_wire::server::{run_native_q_loop, spawn_local_listener};
+use crate::sqlite_wire::{FrameWriter, Op, ROWS_MAX, Session, SqliteVersionedDb};
 
-const TARGET: &str = "amphora.daemon";
+pub(crate) const TARGET: &str = "amphora.daemon";
 
 /// Hardware probe budget matching `hyper-rt`'s documented calibration window
 /// (`vendor/hyper-raft/crates/hyper-rt/benches/calibration_drift.rs:7`).
@@ -752,7 +756,7 @@ impl NativeMtls {
     }
 }
 
-struct AsyncMtlsStream {
+pub(crate) struct AsyncMtlsStream {
     stream: TcpStream,
     conn: ServerConnection,
     config: ServerConfig,
@@ -859,14 +863,14 @@ impl AsyncMtlsStream {
     }
 }
 
-enum AsyncStream {
+pub(crate) enum AsyncStream {
     Tcp(TcpStream),
     Mtls(Box<AsyncMtlsStream>),
     Local(LocalStream),
 }
 
 impl AsyncStream {
-    async fn read(&mut self, dst: &mut [u8]) -> anyhow::Result<usize> {
+    pub(crate) async fn read(&mut self, dst: &mut [u8]) -> anyhow::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(dst).await.map_err(|e| anyhow!("tcp read: {e}")),
             Self::Mtls(s) => s.read(dst).await,
@@ -874,11 +878,11 @@ impl AsyncStream {
         }
     }
 
-    async fn read_exact(&mut self, dst: &mut [u8]) -> anyhow::Result<bool> {
+    pub(crate) async fn read_exact(&mut self, dst: &mut [u8]) -> anyhow::Result<bool> {
         fill(self, dst).await
     }
 
-    async fn write_all(&mut self, data: &[u8]) -> anyhow::Result<()> {
+    pub(crate) async fn write_all(&mut self, data: &[u8]) -> anyhow::Result<()> {
         match self {
             Self::Tcp(s) => s
                 .write_all(data)
@@ -896,13 +900,6 @@ impl AsyncStream {
 // -----------------------------------------------------------------------------
 // Real PostgreSQL 19 executor runtime (`postgres::execute::Executor`)
 // -----------------------------------------------------------------------------
-
-struct PgRuntime {
-    db: Arc<PgDatabase>,
-    commits: Committer,
-    coalescer: Coalescer,
-    require_tls: bool,
-}
 
 /// Checks whether any PostgreSQL wire frame in `slice` is an `ErrorResponse` (`b'E'`).
 fn pg_frames_have_error(slice: &[u8]) -> bool {
@@ -1070,7 +1067,7 @@ impl Statements for ObservedStatements {
 }
 
 /// Event-driven future timeout backed by `hyper_rt::futures::sleep` (zero polling).
-async fn with_deadline<F, T>(span: Duration, fut: F) -> Option<T>
+pub(crate) async fn with_deadline<F, T>(span: Duration, fut: F) -> Option<T>
 where
     F: Future<Output = T>,
 {
@@ -1154,14 +1151,14 @@ impl DaemonStorage {
     }
 }
 
-struct DaemonContext {
+pub(crate) struct DaemonContext {
     storage: DaemonStorage,
     pg_runtime: Option<PgRuntime>,
     pool: Arc<DbExecutorPool>,
     gate: Arc<SessionGate>,
-    lifecycle: Arc<Lifecycle>,
-    metrics: Arc<DaemonMetrics>,
-    budget: Arc<Budget>,
+    pub(crate) lifecycle: Arc<Lifecycle>,
+    pub(crate) metrics: Arc<DaemonMetrics>,
+    pub(crate) budget: Arc<Budget>,
     pg_roles: Arc<StoredRoles>,
     pg_tls: Option<PgTls>,
     native_mtls: Option<Arc<NativeMtls>>,
@@ -1169,7 +1166,7 @@ struct DaemonContext {
     node_id: u64,
     peer_ids: Vec<u64>,
     peer_addrs: BTreeMap<u64, String>,
-    deadline: Duration,
+    pub(crate) deadline: Duration,
     mock_nonce: [u8; 32],
     time_zone: String,
 }
@@ -1440,7 +1437,7 @@ fn run_native_sql_tables(
 }
 
 /// The engine a `Q` connection's requests run on.
-enum SqlEngine {
+pub(crate) enum SqlEngine {
     /// The store's: each request compiled from its SQL, the connection's prepared statements kept
     /// as their SQL.
     Records(PreparedSql),
@@ -1449,7 +1446,7 @@ enum SqlEngine {
 }
 
 impl SqlEngine {
-    fn for_connection(ctx: &DaemonContext) -> Self {
+    pub(crate) fn for_connection(ctx: &DaemonContext) -> Self {
         match &ctx.storage {
             DaemonStorage::Records(_) => Self::Records(PreparedSql::default()),
             DaemonStorage::Sqlite(db) => Self::Sqlite(Session::new(db, Arc::clone(&ctx.budget))),
@@ -1457,7 +1454,7 @@ impl SqlEngine {
     }
 
     /// Taken before a request: what [`Self::fence`] compares against.
-    fn mark(&self) -> u64 {
+    pub(crate) fn mark(&self) -> u64 {
         match self {
             Self::Sqlite(Ok(session)) => session.mark(),
             Self::Records(_) | Self::Sqlite(Err(_)) => 0,
@@ -1466,7 +1463,7 @@ impl SqlEngine {
 
     /// The commit a request's answer waits on before it may be sent. The store answers a write
     /// once it is durable, so none of its answers waits.
-    fn fence(&self, mark: u64) -> Option<u64> {
+    pub(crate) fn fence(&self, mark: u64) -> Option<u64> {
         match self {
             Self::Sqlite(Ok(session)) => session.fence(mark),
             Self::Records(_) | Self::Sqlite(Err(_)) => None,
@@ -1475,14 +1472,14 @@ impl SqlEngine {
 
     /// The first answer held on a commit's durability: the flush starts now, while the requests
     /// behind it run, rather than once the connection waits on it.
-    fn first_held(&self) {
+    pub(crate) fn first_held(&self) {
         if let Self::Sqlite(Ok(session)) = self {
             session.kick_flusher();
         }
     }
 
     /// The newest commit durable: every answer fenced on one at or below it may be sent.
-    fn durable(&self) -> u64 {
+    pub(crate) fn durable(&self) -> u64 {
         match self {
             Self::Sqlite(Ok(session)) => session.durable(),
             Self::Records(_) | Self::Sqlite(Err(_)) => u64::MAX,
@@ -1490,7 +1487,7 @@ impl SqlEngine {
     }
 
     /// Ready once commit `ts` is durable, or with the refusal its answers get instead.
-    async fn durable_through(&self, ts: u64) -> Result<(), Refusal> {
+    pub(crate) async fn durable_through(&self, ts: u64) -> Result<(), Refusal> {
         match self {
             Self::Sqlite(Ok(session)) => session.durable_through(ts).await,
             Self::Records(_) | Self::Sqlite(Err(_)) => Ok(()),
@@ -1498,7 +1495,7 @@ impl SqlEngine {
     }
 
     /// `sql` prepared for this connection: its id and columns.
-    async fn prepare(
+    pub(crate) async fn prepare(
         &mut self,
         ctx: &Arc<DaemonContext>,
         sql: String,
@@ -1520,7 +1517,7 @@ impl SqlEngine {
         }
     }
 
-    fn close(&mut self, id: u32) -> Result<(), Refusal> {
+    pub(crate) fn close(&mut self, id: u32) -> Result<(), Refusal> {
         match self {
             Self::Records(prepared) => prepared.close(id),
             Self::Sqlite(Err(refusal)) => Err(refusal.clone()),
@@ -1531,7 +1528,7 @@ impl SqlEngine {
     /// Prepared read `id`'s answer encoded into `writer` as its rows are stepped: `false`,
     /// nothing encoded, when this engine answers it as a table instead ([`Self::answer`]). The
     /// session stops it at the request deadline itself: its future is never dropped part way.
-    async fn read_into(
+    pub(crate) async fn read_into(
         &mut self,
         ctx: &Arc<DaemonContext>,
         id: u32,
@@ -1551,7 +1548,7 @@ impl SqlEngine {
     /// A request of statements' tables: `Read`, `Write` and the prepared `Exec*`. A session
     /// stops each at the request deadline itself ([`Session::write`]): its future is never
     /// dropped part way.
-    async fn answer(
+    pub(crate) async fn answer(
         &mut self,
         ctx: &Arc<DaemonContext>,
         request: SqlRequest,
@@ -1626,350 +1623,6 @@ async fn native_columns(ctx: &Arc<DaemonContext>, sql: String) -> Result<Vec<Str
     }
 }
 
-/// Serves one `Q` connection, its requests pipelined: every whole request buffered is run and
-/// answered into one buffer before the connection writes, and those answers leave in one write.
-/// A request runs behind a write whose commit is not yet durable, but its answer waits behind the
-/// write's ([`FrameWriter`]'s fences), so no answer is sent before a commit it may show is durable
-/// nor before an answer asked earlier. While answers wait and no request is buffered, the
-/// connection waits on the commit's durability, then sends what it made sendable in one write;
-/// past the request deadline, or once a flush fails, every held answer is refused (`Timeout`,
-/// `UnknownOutcome`: its write may have committed) and the connection ends.
-async fn run_native_q_loop(
-    stream: &mut AsyncStream,
-    ctx: &Arc<DaemonContext>,
-    protocol: Protocol,
-    refused_admission: Option<Refused>,
-) -> anyhow::Result<()> {
-    if let Some(refused) = refused_admission {
-        return refuse_admission(stream, ctx, refused).await;
-    }
-    let mut agreed: Option<u32> = None;
-    let mut reader = FrameReader::new(amphora_api::REQUEST_MAX, Arc::clone(&ctx.budget));
-    let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
-    let mut engine = SqlEngine::for_connection(ctx);
-    let mut ended = false;
-    // Held from a batch's first request until its last answer has left, so a graceful shutdown
-    // waits for answers held on their commit's durability. Taken where it can be: once the
-    // daemon stops admitting work, each request's own guard refuses it.
-    let mut batch: Option<InFlightGuard> = None;
-    // When the frame being read must be whole: the request deadline from the read that left it
-    // part read, so a client can't hold a frame's buffer by sending it slowly.
-    let mut frame_deadline: Option<Instant> = None;
-    loop {
-        let mut drained = false;
-        while !writer.full() {
-            if ended {
-                drained = true;
-                break;
-            }
-            let range = match reader.next() {
-                Ok(Next::Frame(range)) => {
-                    frame_deadline = None;
-                    range
-                }
-                Ok(Next::More) => {
-                    drained = true;
-                    break;
-                }
-                Err(refusal) => {
-                    // Nothing past a frame refused can be read: it is answered behind every
-                    // answer before it, and the connection ends once they have all left.
-                    let at = writer.len();
-                    writer.push_refusal(refusal)?;
-                    writer.answered(at, None);
-                    ended = true;
-                    drained = true;
-                    break;
-                }
-            };
-            if batch.is_none() {
-                batch = ctx.lifecycle.enter_in_flight().ok();
-            }
-            let at = writer.len();
-            let mark = engine.mark();
-            answer_frame(
-                &mut engine,
-                ctx,
-                protocol,
-                &mut agreed,
-                &mut writer,
-                reader.payload(range),
-            )
-            .await?;
-            let fence = engine.fence(mark);
-            if fence.is_some() && writer.waiting_on().is_none() {
-                engine.first_held();
-            }
-            writer.answered(at, fence);
-        }
-        let ready = writer.ready(engine.durable());
-        if ready > 0 {
-            send(stream, ctx, writer.bytes().get(..ready).unwrap_or_default()).await?;
-            writer.sent(ready);
-        }
-        if let Some(ts) = writer.waiting_on() {
-            let durable = with_deadline(ctx.deadline, engine.durable_through(ts))
-                .await
-                .unwrap_or(Err(Refusal::Timeout));
-            if let Err(refusal) = durable {
-                writer.refuse_held(&refusal)?;
-                send(stream, ctx, writer.bytes()).await?;
-                return Ok(());
-            }
-            continue;
-        }
-        if !drained {
-            // The writer filled before every buffered request ran: run the rest before reading.
-            continue;
-        }
-        batch = None;
-        if ended {
-            return Ok(());
-        }
-        // Between frames a connection may idle.
-        if reader.holds_partial() {
-            frame_deadline.get_or_insert_with(|| {
-                Instant::now()
-                    .checked_add(ctx.deadline)
-                    .unwrap_or_else(Instant::now)
-            });
-        } else {
-            frame_deadline = None;
-        }
-        let room = match reader.room() {
-            Ok(room) => room,
-            Err(refusal) => {
-                writer.push_refusal(refusal)?;
-                return send(stream, ctx, writer.bytes()).await;
-            }
-        };
-        let room_len = room.len();
-        let read = match frame_deadline {
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                ensure!(
-                    !left.is_zero(),
-                    "reading a request: past the request deadline"
-                );
-                with_deadline(left, stream.read(room))
-                    .await
-                    .ok_or_else(|| anyhow!("reading a request: past the request deadline"))??
-            }
-            None => stream.read(room).await?,
-        };
-        reader.filled(room_len, read);
-        if read == 0 {
-            ensure!(!reader.holds_partial(), "connection ended inside frame");
-            ended = true;
-        }
-    }
-}
-
-/// A connection refused admission: answered with its refusal once the client's `Hello` (no more
-/// than one takes) is read, or the request deadline passes, so the client reads the refusal rather
-/// than a reset (a TCP socket closed with bytes unread is reset, RFC 1122 §4.2.2.13); then ended.
-/// It opens no session, and reading the `Hello` takes nothing from the memory budget, whatever
-/// room it has left.
-async fn refuse_admission(
-    stream: &mut AsyncStream,
-    ctx: &Arc<DaemonContext>,
-    refused: Refused,
-) -> anyhow::Result<()> {
-    match with_deadline(ctx.deadline, drain_hello(stream)).await {
-        Some(Ok(false)) => return Ok(()),
-        Some(Err(error)) => return Err(error),
-        Some(Ok(true)) | None => {}
-    }
-    let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
-    writer.push_refusal(Refusal::from(refused))?;
-    send(stream, ctx, writer.bytes()).await
-}
-
-/// Reads one frame no longer than a `Hello` and drops it, through a buffer on the stack: `false`
-/// if the client ended the connection first. Of a longer frame only its length is read.
-async fn drain_hello(stream: &mut AsyncStream) -> anyhow::Result<bool> {
-    let mut chunk = [0u8; 4];
-    if !stream.read_exact(&mut chunk).await? {
-        return Ok(false);
-    }
-    let mut left = usize::try_from(u32::from_le_bytes(chunk)).unwrap_or(usize::MAX);
-    if left > hello_bound()? {
-        return Ok(true);
-    }
-    let size = chunk.len();
-    while let Some(room) = chunk
-        .get_mut(..left.min(size))
-        .filter(|room| !room.is_empty())
-    {
-        let read = stream.read(room).await?;
-        if read == 0 {
-            return Ok(false);
-        }
-        left = left.saturating_sub(read);
-    }
-    Ok(true)
-}
-
-/// The most bytes a `Hello` takes as a frame's payload: postcard's varints at their widest.
-fn hello_bound() -> anyhow::Result<usize> {
-    Ok(postcard::serialize_with_flavor::<
-        _,
-        postcard::ser_flavors::Size,
-        usize,
-    >(
-        &SqlRequest::Hello {
-            oldest: u32::MAX,
-            newest: u32::MAX,
-        },
-        postcard::ser_flavors::Size::default(),
-    )?)
-}
-
-/// `bytes` written whole on `stream` within the request deadline: a client that stops reading its
-/// answers ends its connection then, rather than hold its shard's task.
-async fn send(stream: &mut AsyncStream, ctx: &DaemonContext, bytes: &[u8]) -> anyhow::Result<()> {
-    with_deadline(ctx.deadline, stream.write_all(bytes))
-        .await
-        .unwrap_or_else(|| Err(anyhow!("writing answers: past the request deadline")))
-}
-
-/// One request's answer, encoded into `writer`.
-async fn answer_frame(
-    engine: &mut SqlEngine,
-    ctx: &Arc<DaemonContext>,
-    protocol: Protocol,
-    agreed: &mut Option<u32>,
-    writer: &mut FrameWriter,
-    payload: &[u8],
-) -> anyhow::Result<()> {
-    let request = match postcard::from_bytes::<SqlRequest>(payload) {
-        Ok(request) => request,
-        Err(err) => {
-            let refusal = amphora_api::invalid("SQL request", &err.to_string());
-            writer.push_refusal(refusal)?;
-            return Ok(());
-        }
-    };
-    let (request, version) = match (request, *agreed) {
-        (SqlRequest::Hello { .. }, Some(_)) => {
-            let refusal = amphora_api::invalid("SQL request", "Hello asked twice: versions agreed");
-            writer.push_refusal(refusal)?;
-            return Ok(());
-        }
-        (SqlRequest::Hello { oldest, newest }, None) => {
-            let both = newest.min(SQL_VERSION);
-            if both < oldest.max(SQL_VERSION_MIN) {
-                let refusal = amphora_api::invalid(
-                    "SQL versions",
-                    &format!(
-                        "client speaks {oldest}..={newest}, server speaks {SQL_VERSION_MIN}..={SQL_VERSION}"
-                    ),
-                );
-                writer.push_refusal(refusal)?;
-            } else {
-                match writer.push(&SqlAnswer::Agreed(both)) {
-                    Ok(_) => *agreed = Some(both),
-                    Err(refusal) => writer.push_refusal(refusal)?,
-                }
-            }
-            return Ok(());
-        }
-        (_, None) => {
-            let refusal = amphora_api::invalid("SQL request", "asked before Hello");
-            writer.push_refusal(refusal)?;
-            return Ok(());
-        }
-        (request, Some(version)) if version < request.version() => {
-            writer.push_refusal(crate::serve::unagreed(&request))?;
-            return Ok(());
-        }
-        (request, Some(version)) => (request, version),
-    };
-    // The decoded request's memory, held until it is answered: taken without waiting, since a
-    // shard's thread must not block.
-    let _decoded = match crate::serve::request_bytes(&request) {
-        Ok(0) => None,
-        Ok(bytes) => match ctx.budget.try_take(Use::Queues, bytes) {
-            Ok(charge) => Some(charge),
-            Err(refusal) => return answer_or_refuse(writer, Err(refusal), version, false),
-        },
-        Err(refusal) => return answer_or_refuse(writer, Err(refusal), version, false),
-    };
-    match request {
-        SqlRequest::Prepare { sql } => {
-            let prepared = match ctx.lifecycle.enter_in_flight() {
-                Err(refused) => Err(Refusal::from(refused)),
-                Ok(_guard) => engine.prepare(ctx, sql).await,
-            };
-            match prepared {
-                Ok((id, columns)) => {
-                    // An id the client never learns of is closed, its memory given back.
-                    if let Err(refusal) = writer.push(&SqlAnswer::Prepared { id, columns }) {
-                        writer.push_refusal(engine.close(id).err().unwrap_or(refusal))?;
-                    }
-                }
-                Err(refusal) => writer.push_refusal(refusal)?,
-            }
-        }
-        SqlRequest::ClosePrepared { id } => {
-            let closed = match ctx.lifecycle.enter_in_flight() {
-                Err(refused) => Err(Refusal::from(refused)),
-                Ok(_guard) => engine.close(id),
-            };
-            match closed {
-                Ok(()) => {
-                    // Closed, though the answer saying so can't be held.
-                    if writer.push(&SqlAnswer::Closed).is_err() {
-                        writer.push_refusal(Refusal::UnknownOutcome)?;
-                    }
-                }
-                Err(refusal) => writer.push_refusal(refusal)?,
-            }
-        }
-        SqlRequest::ExecRead { id, params } => {
-            let started = Instant::now();
-            match engine.read_into(ctx, id, &params, writer).await {
-                Ok(true) => ctx
-                    .metrics
-                    .query_finished(protocol, true, started.elapsed()),
-                Ok(false) => {
-                    let res = engine
-                        .answer(ctx, SqlRequest::ExecRead { id, params })
-                        .await;
-                    ctx.metrics
-                        .query_finished(protocol, res.is_ok(), started.elapsed());
-                    answer_or_refuse(writer, res, version, false)?;
-                }
-                Err(refusal) => {
-                    ctx.metrics
-                        .query_finished(protocol, false, started.elapsed());
-                    answer_or_refuse(writer, Err(refusal), version, false)?;
-                }
-            }
-        }
-        request => {
-            let is_write = matches!(
-                request,
-                SqlRequest::Write(_)
-                    | SqlRequest::ExecWrite { .. }
-                    | SqlRequest::ExecWriteTx { .. }
-            );
-            let started = Instant::now();
-            let mark = engine.mark();
-            let res = engine.answer(ctx, request).await;
-            ctx.metrics
-                .query_finished(protocol, res.is_ok(), started.elapsed());
-            // The store answers a write once it is durable, so a write it answered committed.
-            let committed = match &*engine {
-                SqlEngine::Records(_) => is_write && res.is_ok(),
-                SqlEngine::Sqlite(_) => engine.mark() > mark,
-            };
-            answer_or_refuse(writer, res, version, committed)?;
-        }
-    }
-    Ok(())
-}
-
 async fn execute_native_async(
     ctx: &Arc<DaemonContext>,
     is_write: bool,
@@ -2011,7 +1664,7 @@ async fn execute_native_async(
 /// the API's result bound for protocol 1) is answered refused instead, nothing of it kept:
 /// [`Refusal::UnknownOutcome`] when the request committed, since its commit stands though its
 /// answer can't be held.
-fn answer_or_refuse(
+pub(crate) fn answer_or_refuse(
     writer: &mut FrameWriter,
     res: Result<Vec<Table>, Refusal>,
     version: u32,
@@ -2473,7 +2126,7 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
     }
 }
 
-async fn handle_local_connection(local: LocalStream, ctx: Arc<DaemonContext>) {
+pub(crate) async fn handle_local_connection(local: LocalStream, ctx: Arc<DaemonContext>) {
     // Kernel peer authentication: require same OS user as the daemon process.
     let Ok(expected_user) = hyper_rt::local::current_user() else {
         return;
@@ -2863,24 +2516,9 @@ impl<S> Daemon<S> {
 
         let (pg_runtime, pg_db_path) = if spec.pg_listen.is_some() {
             let path = spec.data_dir.join("postgres.db");
-            let path_str = path
-                .to_str()
-                .ok_or_else(|| anyhow!("non-UTF-8 postgres database path {}", path.display()))?;
-            let pg_db = Arc::new(
-                PgDatabase::open(path_str, Arc::new(StorageMemory(Arc::clone(&budget))))
-                    .with_context(|| format!("opening postgres database {}", path.display()))?,
-            );
-            let commits = Committer::new(session_limit);
-            let coalescer =
-                Coalescer::new(&pg_db, commits.clone(), Arc::clone(&budget), session_limit);
             let require_tls = pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
             (
-                Some(PgRuntime {
-                    db: pg_db,
-                    commits,
-                    coalescer,
-                    require_tls,
-                }),
+                Some(PgRuntime::open(&path, &budget, session_limit, require_tls)?),
                 Some(path),
             )
         } else {
@@ -2998,51 +2636,8 @@ impl<S> Daemon<S> {
         let local_path = match spec.local_owner {
             Some(endpoint) => {
                 prepare_local_socket_path(&endpoint.path, spec.deadline)?;
-                let shard0 = *runtime
-                    .shard_ids()
-                    .first()
-                    .ok_or_else(|| anyhow!("runtime has no shards"))?;
-                let sock_path = endpoint.path.clone();
-                let local_ctx = Arc::clone(&ctx);
-                let (bound_tx, bound_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-                runtime
-                    .spawn_on(shard0, async move {
-                        let listener = match LocalListener::bind(&sock_path, backlog) {
-                            Ok(l) => {
-                                let _ = bound_tx.send(Ok(()));
-                                l
-                            }
-                            Err(err) => {
-                                let _ = bound_tx.send(Err(format!("{err}")));
-                                return;
-                            }
-                        };
-                        while let Some(accepted) =
-                            race_shutdown(&local_ctx.lifecycle, listener.accept()).await
-                        {
-                            match accepted {
-                                Ok(stream) => {
-                                    let conn_ctx = Arc::clone(&local_ctx);
-                                    let _ = hyper_rt::futures::spawn_detached(async move {
-                                        handle_local_connection(stream, conn_ctx).await;
-                                    });
-                                }
-                                Err(err) => {
-                                    tracing::warn!(target: TARGET, event = "local_accept_err", %err);
-                                    break;
-                                }
-                            }
-                        }
-                    })
-                    .map_err(|e| anyhow!("spawning local listener: {e}"))?;
-                match bound_rx.recv() {
-                    Ok(Ok(())) => Some(endpoint.path),
-                    Ok(Err(err)) => bail!(
-                        "binding local owner socket {}: {err}",
-                        endpoint.path.display()
-                    ),
-                    Err(_) => bail!("local owner listener exited before binding"),
-                }
+                spawn_local_listener(&runtime, &endpoint.path, backlog, &ctx)?;
+                Some(endpoint.path)
             }
             None => None,
         };

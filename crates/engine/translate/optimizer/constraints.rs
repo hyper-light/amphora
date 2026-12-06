@@ -1561,6 +1561,16 @@ pub fn constraints_from_where_clause(
             if !constraint.usable || !constraint.outer_join_compatible {
                 continue;
             }
+            let term_expr = &where_clause[constraint.where_clause_pos.0].expr;
+            if expr_uses_custom_collation(term_expr)
+                || constraint
+                    .constraining_expr
+                    .as_ref()
+                    .is_some_and(|(_, expr, _)| expr_uses_custom_collation(expr))
+            {
+                constraint.usable = false;
+                continue;
+            }
 
             let constrained_column = constraint
                 .table_col_pos
@@ -2443,7 +2453,8 @@ pub fn convert_to_vtab_constraint(
         .enumerate()
         .filter_map(|(i, constraint)| {
             // SQLite does not show an outer-join-incompatible term to xBestIndex.
-            // The `usable` field in ConstraintInfo only reports input readiness.
+            // Respect `constraint.usable` so collation-mismatched terms are never pushed to
+            // virtual tables either.
             if !constraint.outer_join_compatible {
                 return None;
             }
@@ -2457,7 +2468,7 @@ pub fn convert_to_vtab_constraint(
             to_ext_constraint_op(&constraint.operator).map(|op| ConstraintInfo {
                 column_index: table_col_pos as u32,
                 op,
-                usable: all_required_tables_are_on_left_side,
+                usable: constraint.usable && all_required_tables_are_on_left_side,
                 index: i,
             })
         })

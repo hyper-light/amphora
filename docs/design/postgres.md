@@ -337,8 +337,15 @@ Execute, Close, Sync and Flush (`crates/amphora/src/postgres/extended.rs`), a se
 portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/postgres.c` does with it.
 
 - A prepared statement is the raw tree and its parameters' types, given or deduced by analysis
-  (`parse_analyze_varparams`); each Bind analyzes it again with those types, and is refused `0A000` ("cached plan must
-  not change result type") when its columns changed. Nothing of a plan is kept between Binds yet.
+  (`parse_analyze_varparams`). It keeps its analysis (`CachedPlanSource`'s query tree), made at Parse or its first
+  Bind, while the schema generation it was made at stands (`RevalidateCachedQuery`): a Bind first takes up any schema
+  another session committed, and an analysis is kept only when the schema stood until it ended. A Bind after a change
+  analyzes again and is refused `0A000` ("cached plan must not change result type") when its columns' names, types or
+  typmods changed (`equalRowTypes`); a table made again with the same columns serves it, its portals describing the
+  new table's columns. It also
+  keeps the engine program its last finished run compiled (`CachedPlan`), by the lowered text and the generation the
+  program was compiled at, charged to the session's budget from its compile (`53200` without room) and let go with the
+  statement, on a schema change, or at the session's end.
 - The messages since the last Sync are one transaction (xact.c's `TBLOCK_STARTED`, then from the first message after an
   Execute `TBLOCK_IMPLICIT_INPROGRESS`): the engine's begins before the first of them that changes anything, commits at
   Sync, and is the client's once a BEGIN is among them. An error ends it at once, every message until Sync is skipped,
@@ -374,8 +381,11 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   before their transaction commits, where 19's frozen rows are.
 - TRUNCATE is every row deleted as row versions, in the transaction that keeps them or not: other sessions' reads go on over
   their snapshots, which 19's ACCESS EXCLUSIVE lock would hold up. RESTART IDENTITY changes nothing here (no column has a
-  sequence); CASCADE refuses `0A000` (`crates/pg-analysis/src/utility.rs`). A table a foreign key references is refused
-  `23503` by the key's check, as a DELETE of its rows is, where 19 refuses `0A000` (`heap_truncate_check_FKs`).
+  sequence); CASCADE refuses `0A000` (`crates/pg-analysis/src/utility.rs`). A table a key of a table outside the list
+  references is refused `0A000`, as 19's `heap_truncate_check_FKs`; the list's rows then go with no key checked or
+  acted on, as 19's do, so a key of a table referencing itself or a cycle among the list never refuses them. DROP TABLE
+  of a table a key of a table outside its list references is refused `2BP01` (`reportDependentObjects`), CASCADE
+  included: the analysis does not carry it, and the engine would delete the referencing rows where 19 drops the key.
 - VACUUM, with or without ANALYZE, checks its tables and the block and does nothing: the versioned storage reclaims its own
   dead versions, and the planner keeps its own statistics. FULL, FREEZE, VERBOSE and VACUUM of every table refuse `0A000`.
 - ALTER TABLE ADD PRIMARY KEY of one NOT NULL column is a unique index named as 19's, refused as 19's on a duplicate
@@ -417,8 +427,8 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   (PG-W3A), and a session's keys are enforced from its start: an orphan row and a change of a referenced key are refused
   `23503`, and `ON UPDATE CASCADE` carries a parent's new key (T-PG.9.3, over a socket). DELETE parses to 19's
   DeleteStmt (T-PG.6.3), but analysis has no DELETE yet: it refuses `0A000`, at Parse under the extended protocol, and
-  `ON DELETE` actions are reached only through the engine. TRUNCATE of a
-  referenced table is refused `23503` by the engine's key check, where 19 refuses `0A000` (`heap_truncate_check_FKs`).
+  `ON DELETE` actions are reached only through the engine. TRUNCATE of a table referenced from outside its list is
+  refused `0A000` (`heap_truncate_check_FKs`), and DROP TABLE of one `2BP01`.
 
 **Against the 10x bar.** Arithmetic and comparison on the hot path lower to the engine's own
 instructions (integer add with an overflow check that raises `22003`; comparisons of stored keys,

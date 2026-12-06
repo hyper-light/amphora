@@ -7,6 +7,9 @@
 //! it holds until its Executes are its rows, charged to the process's budget, and no reader
 //! (docs/design/postgres.md section 2, "Portals and long reads hold no connection between fetches").
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::num::NonZero;
 use std::rc::Rc;
 
 use amphora_engine::dialect::postgres::to_engine;
@@ -14,9 +17,11 @@ use amphora_engine::{LimboError, Statement, StepResult, Value as Stored};
 use amphora_engine_parser::ast::{
     self as engine_ast, Expr as EngineExpr, Literal as EngineLiteral,
 };
+use amphora_pg_analysis::expr::{Series, Table};
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::{
-    ExprKind, Field, Lowered, Query, Value, analyze, binary, fields, input, lower,
+    Array, Column, Expr, ExprKind, Field, Lowered, Query, Target, Value, analyze, binary, fields,
+    input, lower,
 };
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::gram;
@@ -130,7 +135,118 @@ pub(super) struct Prepared {
     fields: Option<Vec<Field>>,
     /// Eligible plain single-row `INSERT` plan for pipeline fusion, if any.
     pub(super) fused: Option<Rc<FusedInsertPlan>>,
+    /// Its analysis, which each Bind reuses while the schema it was made against stands
+    /// (`CachedPlanSource`'s query tree): none where it isn't an optimizable statement.
+    analyzed: RefCell<Option<Analyzed>>,
+    /// The engine program the last of its runs to end ran (`CachedPlan`): none until one ends.
+    compiled: RefCell<Option<Compiled>>,
     _held: Option<Charge>,
+}
+
+/// A statement's analysis and the schema generation it was made at
+/// ([`amphora_engine::Connection::schema_generation`], which changes with every change to the
+/// schema and never repeats, so the analysis holds exactly while it is unchanged).
+struct Analyzed {
+    generation: u64,
+    query: Rc<Query>,
+    /// Its result's columns as that schema has them, which a portal's RowDescription sends.
+    fields: Option<Vec<Field>>,
+    /// Declared last so `query` and `fields` drop before their charge refunds to the budget.
+    _held: Option<Charge>,
+}
+
+/// An engine program, ready to run, and what it was compiled from: the lowered text and the
+/// schema generation. A Bind lowering to the same text at the same generation runs it rather
+/// than compiling its own; the engine recompiles a program whose connection settings changed
+/// (its `PrepareContext`).
+pub(super) struct Compiled {
+    statement: Statement,
+    sql: String,
+    generation: u64,
+    held: Option<Charge>,
+}
+
+/// Where a running program goes once its run ended ([`Keep::give_back`]), the generation it was
+/// compiled at, and its charge, which it carries while it runs.
+pub(super) struct Keep {
+    home: Rc<Prepared>,
+    generation: u64,
+    held: Option<Charge>,
+}
+
+impl Keep {
+    /// The statement it gives back to; its program's charge goes with the program.
+    pub(super) fn into_home(self) -> Rc<Prepared> {
+        self.home
+    }
+
+    /// Gives `statement`, compiled from `sql`, back to the statement it came from, in place of any
+    /// program kept there; a program that can't be made ready again is let go.
+    pub(super) fn give_back(self, mut statement: Statement, sql: String) {
+        if statement.reset().is_err() {
+            return;
+        }
+        statement.clear_bindings();
+        if let Ok(mut kept) = self.home.compiled.try_borrow_mut() {
+            *kept = Some(Compiled {
+                statement,
+                sql,
+                generation: self.generation,
+                held: self.held,
+            });
+        }
+    }
+}
+
+impl Prepared {
+    /// Its kept program, taken to run, where it was compiled from `sql` at `generation`. A kept
+    /// program that wasn't is let go: the generation it was compiled at never comes back, and the
+    /// program this run compiles takes its place.
+    fn take_compiled(&self, sql: &str, generation: u64) -> Option<(Statement, Option<Charge>)> {
+        let kept = self.compiled.try_borrow_mut().ok()?.take()?;
+        if kept.generation == generation && kept.sql == sql {
+            Some((kept.statement, kept.held))
+        } else {
+            None
+        }
+    }
+
+    /// Its kept program, taken out: none where it keeps none.
+    pub(super) fn take_kept(&self) -> Option<Compiled> {
+        self.compiled.try_borrow_mut().ok()?.take()
+    }
+}
+
+/// What a compiled program is charged with until the engine reports a statement's footprint
+/// itself: the statement, the buffers of its program's instructions, cursor slots and result
+/// columns, the value each register the program uses holds, and its text twice: the statement's
+/// own and the lowered text it was compiled from, which [`Compiled`] keeps beside it. A program
+/// the engine shares between statements is charged to each.
+fn compiled_bytes(statement: &Statement, lowered: &Lowered) -> usize {
+    let program = statement.get_program().prepared();
+    [
+        std::mem::size_of::<Statement>(),
+        buffer_bytes(&program.insns),
+        buffer_bytes(&program.cursor_ref),
+        buffer_bytes(&program.result_columns),
+        program
+            .max_registers
+            .saturating_mul(std::mem::size_of::<Stored>()),
+        statement.get_sql().len(),
+        lowered.sql.capacity(),
+    ]
+    .into_iter()
+    .fold(0, usize::saturating_add)
+}
+
+/// The bytes `items`' buffer holds, used or not.
+fn buffer_bytes<T>(items: &Vec<T>) -> usize {
+    items.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+/// Like [`buffer_bytes`], constrained to `Copy` elements so any future heap field fails compilation.
+fn copy_buffer_bytes<T: Copy>(items: &Vec<T>) -> usize {
+    items.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
 /// What a statement is, as the extended protocol tells them apart.
@@ -164,7 +280,8 @@ enum Run {
         tag: Tag,
     },
     Show(String),
-    Change(Command, Lowered),
+    /// A statement that changes rows, and the prepared statement whose kept program runs it.
+    Change(Command, Lowered, Rc<Prepared>),
     /// Materialized single-row fused `INSERT` portal (e.g., bound before a `Flush`/`Describe`).
     FusedInsert {
         plan: Rc<FusedInsertPlan>,
@@ -224,10 +341,268 @@ impl Portal {
         !matches!(self.run, Run::Done)
     }
 
+    /// The program kept on the prepared statement it runs, taken out: none where it runs none.
+    pub(super) fn take_kept(&self) -> Option<Compiled> {
+        match &self.run {
+            Run::Change(_, _, prepared) | Run::Utility(prepared) => prepared.take_kept(),
+            Run::Empty
+            | Run::Rows { .. }
+            | Run::Show(_)
+            | Run::FusedInsert { .. }
+            | Run::Refused(_)
+            | Run::Done => None,
+        }
+    }
+
     /// Its transaction failed (`AtAbort_Portals`): its rows go, its columns stay.
     pub(super) fn fail(&mut self) {
         self.run = Run::Done;
         self._held.clear();
+    }
+}
+
+/// A session's portals (portalmem.c's `PortalHashTable`): the unnamed one, which nearly every
+/// Bind names, in a slot of its own, so binding and running it allocates no name.
+#[derive(Default)]
+pub(super) struct Portals {
+    unnamed: Option<Portal>,
+    named: BTreeMap<String, Portal>,
+}
+
+impl Portals {
+    pub(super) fn get(&self, name: &str) -> Option<&Portal> {
+        if name.is_empty() {
+            self.unnamed.as_ref()
+        } else {
+            self.named.get(name)
+        }
+    }
+
+    pub(super) fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// Puts `portal` under `name`, in place of any portal there.
+    pub(super) fn insert(&mut self, name: &str, portal: Portal) {
+        if name.is_empty() {
+            self.unnamed = Some(portal);
+        } else if let Some(slot) = self.named.get_mut(name) {
+            *slot = portal;
+        } else {
+            self.named.insert(name.to_owned(), portal);
+        }
+    }
+
+    pub(super) fn remove(&mut self, name: &str) -> Option<Portal> {
+        if name.is_empty() {
+            self.unnamed.take()
+        } else {
+            self.named.remove(name)
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.unnamed = None;
+        self.named.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.unnamed.is_none() && self.named.is_empty()
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Portal> {
+        self.unnamed.iter().chain(self.named.values())
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Portal> {
+        self.unnamed.iter_mut().chain(self.named.values_mut())
+    }
+}
+
+/// Heap bytes owned by `root` (excluding `size_of::<Value>()`), walked iteratively with no
+/// recursion (CLAUDE.md section 11).
+fn value_heap_bytes(root: &Value) -> usize {
+    match root {
+        Value::Bool(_)
+        | Value::Char(_)
+        | Value::Int4(_)
+        | Value::Int8(_)
+        | Value::Oid(_)
+        | Value::Timestamp(_) => 0,
+        Value::Text(s) | Value::Numeric(s) | Value::Unknown(s) => s.capacity(),
+        Value::Array(array) => {
+            let mut bytes = 0usize;
+            let mut stack = vec![array];
+            while let Some(array) = stack.pop() {
+                let Array {
+                    element: _,
+                    dimensions,
+                    elements,
+                } = array;
+                bytes = bytes
+                    .saturating_add(copy_buffer_bytes(dimensions))
+                    .saturating_add(buffer_bytes(elements));
+                for elem in elements.iter().flatten() {
+                    match elem {
+                        Value::Bool(_)
+                        | Value::Char(_)
+                        | Value::Int4(_)
+                        | Value::Int8(_)
+                        | Value::Oid(_)
+                        | Value::Timestamp(_) => {}
+                        Value::Text(s) | Value::Numeric(s) | Value::Unknown(s) => {
+                            bytes = bytes.saturating_add(s.capacity());
+                        }
+                        Value::Array(inner) => stack.push(inner),
+                    }
+                }
+            }
+            bytes
+        }
+    }
+}
+
+/// Heap bytes retained inside `query`, summed iteratively with no recursion (CLAUDE.md section 11).
+fn query_held_bytes(query: &Query) -> usize {
+    let Query {
+        command: _,
+        exprs,
+        tables,
+        joins,
+        from: _,
+        targets,
+        filter: _,
+        group,
+        sort,
+        limit: _,
+        locking: _,
+        params,
+    } = query;
+
+    let mut bytes = std::mem::size_of::<Query>()
+        .saturating_add(buffer_bytes(tables))
+        .saturating_add(copy_buffer_bytes(joins))
+        .saturating_add(buffer_bytes(targets))
+        .saturating_add(copy_buffer_bytes(group))
+        .saturating_add(copy_buffer_bytes(sort))
+        .saturating_add(copy_buffer_bytes(params));
+
+    for expr in exprs.iter() {
+        let Expr {
+            kind,
+            type_oid: _,
+            typmod: _,
+            location: _,
+        } = expr;
+        let kind_heap = match kind {
+            ExprKind::Const(None)
+            | ExprKind::Param(_)
+            | ExprKind::Var { .. }
+            | ExprKind::Relabel { .. }
+            | ExprKind::ViaIo { .. }
+            | ExprKind::NullTest { .. }
+            | ExprKind::CurrentTimestamp => 0,
+            ExprKind::Const(Some(value)) => value_heap_bytes(value),
+            ExprKind::Agg { args, .. }
+            | ExprKind::Op { args, .. }
+            | ExprKind::Func { args, .. }
+            | ExprKind::Bool { args, .. } => copy_buffer_bytes(args),
+        };
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<Expr>())
+            .saturating_add(kind_heap);
+    }
+
+    for table in tables {
+        let Table {
+            oid: _,
+            refname,
+            aliased: _,
+            columns,
+            series,
+            outputs,
+        } = table;
+        if let Some(Series {
+            start: _,
+            stop: _,
+            step: _,
+            location: _,
+        }) = series
+        {}
+        bytes = bytes
+            .saturating_add(refname.capacity())
+            .saturating_add(buffer_bytes(columns))
+            .saturating_add(outputs.as_ref().map_or(0, copy_buffer_bytes));
+        for column in columns {
+            let Column {
+                name,
+                type_oid: _,
+                typmod: _,
+                not_null: _,
+            } = column;
+            bytes = bytes.saturating_add(name.capacity());
+        }
+    }
+
+    for target in targets {
+        let Target {
+            name,
+            attnum: _,
+            expr: _,
+            junk: _,
+        } = target;
+        bytes = bytes.saturating_add(name.capacity());
+    }
+
+    bytes
+}
+
+/// Heap bytes retained by an owned `Vec<Field>`.
+fn fields_held_bytes(fields: &Vec<Field>) -> usize {
+    fields
+        .iter()
+        .map(|field| {
+            let Field {
+                name,
+                table: _,
+                attnum: _,
+                type_oid: _,
+                typmod: _,
+            } = field;
+            name.capacity()
+        })
+        .fold(
+            fields
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Field>()),
+            usize::saturating_add,
+        )
+}
+
+/// Exact heap bytes retained by a kept [`Analyzed`]: its `Rc<Query>` allocation (two refcounts +
+/// `Query` and every heap buffer inside it) plus its revalidated result columns.
+fn analyzed_bytes(query: &Query, fields: Option<&Vec<Field>>) -> usize {
+    std::mem::size_of::<usize>()
+        .saturating_mul(2)
+        .saturating_add(query_held_bytes(query))
+        .saturating_add(fields.map_or(0, fields_held_bytes))
+}
+
+/// Whether two results' columns are one row type (`equalRowTypes`, src/backend/access/common/
+/// tupdesc.c): the same names, types and typmods in the same order, whichever table and column of
+/// it each is read from, so a table made again with the same columns serves a kept statement.
+fn same_row_type(given: Option<&[Field]>, now: Option<&[Field]>) -> bool {
+    match (given, now) {
+        (None, None) => true,
+        (Some(given), Some(now)) => {
+            given.len() == now.len()
+                && given.iter().zip(now).all(|(given, now)| {
+                    given.name == now.name
+                        && given.type_oid == now.type_oid
+                        && given.typmod == now.typmod
+                })
+        }
+        (None, Some(_)) | (Some(_), None) => false,
     }
 }
 
@@ -237,6 +612,21 @@ fn field_bytes(fields: &[Field]) -> usize {
         .iter()
         .map(|field| std::mem::size_of::<Field>().saturating_add(field.name.len()))
         .fold(0, usize::saturating_add)
+}
+
+/// Binds `lowered`'s parameters' values to `statement`, `?1` first.
+pub(super) fn bind_lowered(statement: &mut Statement, lowered: &Lowered) -> Result<(), LimboError> {
+    for (at, (type_oid, value)) in lowered.binds.iter().enumerate() {
+        let value = match value {
+            None => Stored::Null,
+            Some(value) => to_engine(*type_oid, value)?,
+        };
+        let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
+            LimboError::InternalError("a statement has too many parameters".to_owned())
+        })?;
+        statement.bind_at(index, value)?;
+    }
+    Ok(())
 }
 
 /// A lowered INSERT's or UPDATE's bytes as they are held.
@@ -421,6 +811,7 @@ impl Executor {
         let mut params = types.to_vec();
         let mut columns = None;
         let mut fused = None;
+        let mut pending_analyzed = None;
         if let Some(id) = statement {
             let node = raw(&tree, id)?;
             what = What::of(node);
@@ -430,6 +821,8 @@ impl Executor {
             match (what, node) {
                 (What::Optimizable, _) => {
                     self.take_snapshot()?;
+                    let generation = self.schema_generation_now()?;
+                    self.analyses.set(self.analyses.get().saturating_add(1));
                     let query = analyze(&tree, id, &self.analysis(None), types)
                         .map_err(|e| refusal(e, sql))?;
                     if query.command == Command::Select {
@@ -437,7 +830,14 @@ impl Executor {
                     } else if query.command == Command::Insert {
                         fused = self.analyze_fused_insert(node, &query).map(Rc::new);
                     }
-                    params = query.params;
+                    params.clone_from(&query.params);
+                    // A Bind analyzes over the types analysis gave the parameters; this analysis
+                    // is that one only where the client gave them all, and only while the schema
+                    // it read stood until it ended.
+                    let stood = self.schema_generation_now()? == generation;
+                    if stood && types == query.params.as_slice() {
+                        pending_analyzed = Some((generation, query));
+                    }
                 }
                 (
                     _,
@@ -474,6 +874,19 @@ impl Executor {
             fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
         ];
         let held = self.charge(held.into_iter().fold(0, usize::saturating_add))?;
+        let analyzed = match pending_analyzed {
+            Some((generation, query)) => {
+                let kept_fields = columns.clone();
+                let analyzed_held = self.charge(analyzed_bytes(&query, kept_fields.as_ref()))?;
+                Some(Analyzed {
+                    generation,
+                    query: Rc::new(query),
+                    fields: kept_fields,
+                    _held: analyzed_held,
+                })
+            }
+            None => None,
+        };
         Ok(Prepared {
             sql: sql.to_owned(),
             tree,
@@ -482,6 +895,8 @@ impl Executor {
             params,
             fields: columns,
             fused,
+            analyzed: RefCell::new(analyzed),
+            compiled: RefCell::new(None),
             _held: held,
         })
     }
@@ -690,7 +1105,7 @@ impl Executor {
                 format!("cursor \"{portal}\" already exists"),
             ));
         }
-        self.portals.insert(portal.to_owned(), Portal::undefined());
+        self.portals.insert(portal, Portal::undefined());
         if count > 0 || prepared.what == What::Optimizable {
             self.take_snapshot()?;
         }
@@ -716,7 +1131,7 @@ impl Executor {
             }
             defined.formats = result_formats;
         }
-        self.portals.insert(portal.to_owned(), defined);
+        self.portals.insert(portal, defined);
         wire::message(out, b'2', |_| {})
     }
 
@@ -757,6 +1172,101 @@ impl Executor {
         }
     }
 
+    /// The connection's schema generation once it took up any schema another connection committed
+    /// (`AcceptInvalidationMessages`, which `RevalidateCachedQuery` runs before it trusts a kept
+    /// query tree): the schema an analysis or program made now is made against.
+    fn schema_generation_now(&self) -> Result<u64, PgError> {
+        let conn = self.conn()?;
+        conn.maybe_update_schema();
+        Ok(conn.schema_generation())
+    }
+
+    /// A statement's analysis at the schema's generation now (`RevalidateCachedQuery`,
+    /// plancache.c): the one kept while the schema stands, else one made again, whose result's
+    /// columns must be the statement's, and kept in its place.
+    fn analysis_of(
+        &self,
+        prepared: &Prepared,
+        id: NodeId,
+        session: &amphora_pg_analysis::Session<'_>,
+    ) -> Result<(Rc<Query>, Option<Vec<Field>>), PgError> {
+        let generation = self.schema_generation_now()?;
+        if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
+            if let Some(current) = kept.as_ref().filter(|kept| kept.generation == generation) {
+                return Ok((Rc::clone(&current.query), current.fields.clone()));
+            }
+            // Schema moved (or nothing kept): drop stale analysis and refund its charge before
+            // charging the replacement so old and new are never double-held and a refusal leaves
+            // no stale entry cached.
+            *kept = None;
+        }
+        if let Ok(mut kept) = prepared.compiled.try_borrow_mut()
+            && kept.as_ref().is_some_and(|c| c.generation != generation)
+        {
+            *kept = None;
+        }
+        let sql = prepared.sql.as_str();
+        self.analyses.set(self.analyses.get().saturating_add(1));
+        let query =
+            analyze(&prepared.tree, id, session, &prepared.params).map_err(|e| refusal(e, sql))?;
+        let columns = match query.command {
+            Command::Select => Some(fields(&query).map_err(|e| refusal(e, sql))?),
+            Command::Insert | Command::Update => None,
+        };
+        if !same_row_type(columns.as_deref(), prepared.fields.as_deref()) {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cached plan must not change result type",
+            ));
+        }
+        if self.schema_generation_now()? == generation {
+            let kept_fields = columns.clone();
+            let held = self.charge(analyzed_bytes(&query, kept_fields.as_ref()))?;
+            let query = Rc::new(query);
+            if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
+                *kept = Some(Analyzed {
+                    generation,
+                    query: Rc::clone(&query),
+                    fields: kept_fields,
+                    _held: held,
+                });
+            }
+            return Ok((query, columns));
+        }
+        Ok((Rc::new(query), columns))
+    }
+
+    /// `lowered`'s engine statement, its parameters bound (`GetCachedPlan`): `home`'s kept program
+    /// where it was compiled from the same text at the schema's generation now, else one compiled
+    /// now and charged, refused `53200` where the budget has no room for it. The [`Keep`] gives it
+    /// back to `home` once its run ended.
+    pub(super) fn compiled(
+        &self,
+        home: &Rc<Prepared>,
+        lowered: &Lowered,
+    ) -> Result<(Statement, Keep), PgError> {
+        let now = self.schema_generation_now()?;
+        let (mut statement, held, generation) = match home.take_compiled(&lowered.sql, now) {
+            Some((statement, held)) => (statement, held, now),
+            None => {
+                self.compiles.set(self.compiles.get().saturating_add(1));
+                let conn = self.conn()?;
+                let statement = conn.prepare(&lowered.sql).map_err(engine)?;
+                let held = self.charge(compiled_bytes(&statement, lowered))?;
+                // The schema the program was compiled against: `prepare` takes up one another
+                // connection committed since `now`.
+                (statement, held, conn.schema_generation())
+            }
+        };
+        bind_lowered(&mut statement, lowered).map_err(engine)?;
+        let keep = Keep {
+            home: Rc::clone(home),
+            generation,
+            held,
+        };
+        Ok((statement, keep))
+    }
+
     /// The portal of a statement over its parameters' values (`GetCachedPlan`, `PortalStart`).
     fn define(
         &self,
@@ -765,6 +1275,7 @@ impl Executor {
         params: &[Option<Value>],
     ) -> Result<Portal, PgError> {
         let mut held = 0usize;
+        let mut analyzed = None;
         let run = match (prepared.what, prepared.statement) {
             (What::Empty, _) | (_, None) => Run::Empty,
             (What::Show, Some(id)) => match raw(&prepared.tree, id)? {
@@ -775,8 +1286,8 @@ impl Executor {
             (What::Optimizable, Some(id)) => {
                 let sql = prepared.sql.as_str();
                 let session = self.analysis(Some(self.began));
-                let query = analyze(&prepared.tree, id, &session, &prepared.params)
-                    .map_err(|e| refusal(e, sql))?;
+                let (query, fields) = self.analysis_of(prepared, id, &session)?;
+                analyzed = Some(fields);
                 self.may_run(&query)?;
                 if query.locking.is_some() {
                     return Err(PgError::error(
@@ -784,22 +1295,19 @@ impl Executor {
                         "a SELECT that locks its rows is not supported through Bind",
                     ));
                 }
-                let columns = match query.command {
-                    Command::Select => Some(fields(&query).map_err(|e| refusal(e, sql))?),
-                    Command::Insert | Command::Update => None,
-                };
-                if columns != prepared.fields {
-                    return Err(PgError::error(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        "cached plan must not change result type",
-                    ));
-                }
                 match lower(&query, &session, params) {
                     Err(error) if error.runs => Run::Refused(refusal(error, sql)),
                     Err(error) => return Err(refusal(error, sql)),
                     Ok(lowered) if query.command == Command::Select => {
-                        let mut statement = self.prepared(&lowered).map_err(engine)?;
+                        let (mut statement, keep) = self.compiled(prepared, &lowered)?;
                         let (rows, refused) = collect(&mut statement);
+                        if refused.is_none() {
+                            keep.give_back(statement, lowered.sql);
+                        } else {
+                            // The program goes before the charge it is counted in.
+                            drop(statement);
+                            drop(keep);
+                        }
                         held = rows
                             .iter()
                             .map(|row| stored_row_bytes(row))
@@ -812,20 +1320,21 @@ impl Executor {
                     }
                     Ok(lowered) => {
                         held = change_bytes(&lowered);
-                        Run::Change(query.command, lowered)
+                        Run::Change(query.command, lowered, Rc::clone(prepared))
                     }
                 }
             }
         };
+        let fields = analyzed.unwrap_or_else(|| prepared.fields.clone());
         // The portal under its name, its columns, and what it runs or sends.
         let held = [
             std::mem::size_of::<Portal>(),
             name.len(),
-            prepared.fields.as_deref().map_or(0, field_bytes),
+            fields.as_deref().map_or(0, field_bytes),
             held,
         ];
         Ok(Portal {
-            fields: prepared.fields.clone(),
+            fields,
             formats: Formats::default(),
             run,
             _held: self
@@ -909,7 +1418,7 @@ impl Executor {
         let ran = self.run_portal(name, &mut portal, max_rows, out);
         // A transaction's end takes its portals with it.
         if self.block != Block::None {
-            self.portals.insert(name.to_owned(), portal);
+            self.portals.insert(name, portal);
         }
         if ran.is_ok() {
             self.pipelining = true;
@@ -937,14 +1446,14 @@ impl Executor {
             return Ok(self.send_rows(portal, max_rows, out)?);
         }
         match std::mem::replace(&mut portal.run, Run::Done) {
-            Run::Change(command, lowered) => {
+            Run::Change(command, lowered, prepared) => {
                 self.ensure_transaction()?;
                 self.take_snapshot()?;
-                let running = self.begin_change(command, lowered.clone())?;
+                let running = self.begin_change(command, lowered.clone(), Some(&prepared))?;
                 let ran = self.change(running, out);
                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                     // Undone: to be run again, whole, once the wait has ended.
-                    portal.run = Run::Change(command, lowered);
+                    portal.run = Run::Change(command, lowered, prepared);
                 }
                 ran
             }

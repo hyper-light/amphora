@@ -8,7 +8,11 @@
 //! columns (their collations and directions, `IndexInfo::key_info`) and, among records equal on
 //! those, by their bytes: a cell's key is then exactly the record put, and a record that replaces
 //! an equal one with other bytes (another spelling under NOCASE, a WITHOUT ROWID row's other
-//! columns) replaces it by removal and insertion, so each snapshot sees the record it saw.
+//! columns) replaces it by removal and insertion, so each snapshot sees the record it saw. A unique
+//! index on one ascending column of integers never NULL may instead keep its integer as the key,
+//! encoded as a rowid is, and the row's rowid as the value ([`KeyOrder::UniqueIntBe8`]): the cursor
+//! hands the executor the `[integer, rowid]` record it would have kept, and places each seek's
+//! probe among the integers as the record comparison would.
 //!
 //! The cursor holds no latch between calls. It reads a leaf at a time: the rows of the leaf its
 //! snapshot sees, copied under the leaf's shared latch with the frame's version they were copied
@@ -52,7 +56,7 @@ use crate::types::{
 };
 use crate::vdbe::Register;
 use crate::{Connection, Pager, Result};
-use amphora_engine_parser::ast::SortOrder;
+use amphora_engine_parser::ast::{NullsOrder, SortOrder};
 use smallvec::SmallVec;
 use std::cell::Cell as LocalCell;
 use std::cmp::Ordering;
@@ -86,36 +90,63 @@ fn corrupt(what: &str) -> LimboError {
     LimboError::Corrupt(format!("versioned cursor: {what}"))
 }
 
-/// How a tree's keys are ordered: by rowid, or by an index's columns and then the record's bytes.
-/// Its [`KeyOrder::comparator`] orders the tree itself, which can't return an error: a record it
-/// can't read is ordered by its bytes and marked, and the cursor's write that met it is refused
-/// (`Corrupt`), as SQLite's record comparison notes a corrupt record in the key it compares.
+/// How a tree's keys are ordered. Its [`KeyOrder::comparator`] orders the tree itself, which can't
+/// return an error: a record it can't read is ordered by its bytes and marked, and the cursor's
+/// write that met it is refused (`Corrupt`), as SQLite's record comparison notes a corrupt record
+/// in the key it compares.
 #[derive(Clone)]
-pub struct KeyOrder {
-    index: Option<Arc<IndexInfo>>,
-    unreadable: Arc<AtomicBool>,
+pub enum KeyOrder {
+    /// A table's: keys are [`rowid_key`]s, values the rows' records.
+    Rowid,
+    /// An index's, or a WITHOUT ROWID table's: keys are records with empty values, ordered by the
+    /// index's columns and then by the records' bytes.
+    Record {
+        info: Arc<IndexInfo>,
+        unreadable: Arc<AtomicBool>,
+    },
+    /// A unique index on one ascending column whose values are integers and never NULL: each
+    /// key is the column's integer as a [`rowid_key`] and its value the row's rowid, 8 bytes
+    /// big-endian, so the keys order as the integers do. The executor sees the record
+    /// `[integer, rowid]` the cursor makes of a row, as it would see it in a [`KeyOrder::Record`]
+    /// tree.
+    UniqueIntBe8(Arc<IndexInfo>),
 }
 
 impl KeyOrder {
     /// A table's: keys are [`rowid_key`]s.
     pub fn rowid() -> Self {
-        Self {
-            index: None,
-            unreadable: Arc::new(AtomicBool::new(false)),
-        }
+        Self::Rowid
     }
 
     /// An index's, or a WITHOUT ROWID table's: keys are records.
     pub fn index(info: Arc<IndexInfo>) -> Self {
-        Self {
-            index: Some(info),
+        Self::Record {
+            info,
             unreadable: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    /// A unique index's on one ascending integer column that is never NULL: keys are its integers.
+    pub fn unique_int_be8(info: Arc<IndexInfo>) -> Self {
+        Self::UniqueIntBe8(info)
+    }
+
+    /// The index the tree's keys belong to; `None` for a table's.
+    pub fn info(&self) -> Option<&Arc<IndexInfo>> {
+        match self {
+            Self::Rowid => None,
+            Self::Record { info, .. } | Self::UniqueIntBe8(info) => Some(info),
+        }
+    }
+
+    /// Whether the tree's keys order as their bytes do (`blink::Tree::mark_byte_order`).
+    pub fn is_byte_order(&self) -> bool {
+        matches!(self, Self::Rowid | Self::UniqueIntBe8(_))
+    }
+
     /// The order of two keys of the tree.
     fn order(&self, a: &[u8], b: &[u8]) -> Result<Ordering> {
-        let Some(info) = &self.index else {
+        let Self::Record { info, .. } = self else {
             return Ok(a.cmp(b));
         };
         let columns = compare_immutable_iter(
@@ -138,7 +169,7 @@ impl KeyOrder {
     /// The tree's comparison (`Database::open`'s): [`KeyOrder::order`], a record it can't read
     /// ordered by its bytes and marked.
     pub fn comparator(&self) -> Comparator {
-        if self.index.is_none() {
+        if self.is_byte_order() {
             return Box::new(|a: &[u8], b: &[u8]| a.cmp(b));
         }
         let order = self.clone();
@@ -148,13 +179,13 @@ impl KeyOrder {
     /// [`KeyOrder::order`], a record it can't read ordered by its bytes and marked.
     #[inline]
     pub fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
-        if self.index.is_none() {
+        let Self::Record { unreadable, .. } = self else {
             return a.cmp(b);
-        }
+        };
         match self.order(a, b) {
             Ok(o) => o,
             Err(_) => {
-                self.unreadable.store(true, AtomicOrdering::Release);
+                unreadable.store(true, AtomicOrdering::Release);
                 a.cmp(b)
             }
         }
@@ -162,8 +193,10 @@ impl KeyOrder {
 
     /// Refuses once the tree's comparison has met a record it can't read.
     fn check(&self) -> Result<()> {
-        if self.unreadable.load(AtomicOrdering::Acquire) {
-            return Err(corrupt("a key in the tree isn't a readable record"));
+        if let Self::Record { unreadable, .. } = self {
+            if unreadable.load(AtomicOrdering::Acquire) {
+                return Err(corrupt("a key in the tree isn't a readable record"));
+            }
         }
         Ok(())
     }
@@ -180,13 +213,106 @@ impl KeyOrder {
                 compare,
                 tie,
             } => {
-                let info = self
-                    .index
-                    .as_deref()
-                    .ok_or_else(|| corrupt("a record's seek on a table's tree"))?;
+                let Self::Record { info, .. } = self else {
+                    return Err(corrupt("a record's probe of a tree not keyed by records"));
+                };
                 compare.compare_payload(key, values.iter(), info, *tie)? == Ordering::Less
             }
         })
+    }
+}
+
+/// A unique integer index's row as the executor sees it: its integer and its rowid
+/// ([`KeyOrder::UniqueIntBe8`]).
+fn int_key_row(key: &[u8], value: &[u8]) -> Result<(i64, i64)> {
+    let rowid: [u8; 8] = value
+        .try_into()
+        .map_err(|_| corrupt("a unique integer index's rowid not 8 bytes"))?;
+    Ok((key_rowid(key)?, i64::from_be_bytes(rowid)))
+}
+
+/// The key and value a unique integer index keeps for `record`, the executor's `[integer, rowid]`
+/// ([`KeyOrder::UniqueIntBe8`]): refused (`InternalError`) for a record of another shape, which
+/// the index's column never holds.
+fn int_key_cell(record: ImmutableRecordRef<'_>) -> Result<([u8; 8], [u8; 8])> {
+    let mut values = record.iter()?;
+    let mut int = || match values.next() {
+        Some(Ok(ValueRef::Numeric(Numeric::Integer(v)))) => Ok(v),
+        Some(Err(e)) => Err(e),
+        _ => Err(LimboError::InternalError(
+            "a unique integer index's entry is not [integer, rowid]".into(),
+        )),
+    };
+    let (key, rowid) = (int()?, int()?);
+    if values.next().is_some() {
+        return Err(LimboError::InternalError(
+            "a unique integer index's entry is not [integer, rowid]".into(),
+        ));
+    }
+    Ok((rowid_key(key), rowid.to_be_bytes()))
+}
+
+/// Where a probe's value falls among the 64-bit integers, as the record comparison orders values:
+/// NULL before every number (after them all on a column ordered NULLS LAST), a REAL among the
+/// integers by its value (sqlite3IntFloatCompare), TEXT and BLOB after every number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntProbe {
+    BeforeAll,
+    AfterAll,
+    Int(i64),
+    /// A REAL strictly between two adjacent integers: the one below it and the one above.
+    Between(i64, i64),
+}
+
+impl IntProbe {
+    fn of(value: &ValueRef<'_>, nulls_last: bool) -> Self {
+        match value {
+            ValueRef::Null if nulls_last => Self::AfterAll,
+            ValueRef::Null => Self::BeforeAll,
+            ValueRef::Numeric(Numeric::Integer(i)) => Self::Int(*i),
+            ValueRef::Numeric(Numeric::Float(f)) => Self::real(f64::from(*f)),
+            ValueRef::Text(_) | ValueRef::Blob(_) => Self::AfterAll,
+        }
+    }
+
+    /// 2^63, the least REAL above every 64-bit integer; -2^63 is `i64::MIN` exactly.
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
+    fn real(r: f64) -> Self {
+        if r >= Self::TWO_POW_63 {
+            return Self::AfterAll;
+        }
+        if r < -Self::TWO_POW_63 {
+            return Self::BeforeAll;
+        }
+        // Within [-2^63, 2^63) a REAL's floor and ceiling are integers `real_to_i64` converts
+        // exactly: every REAL from 2^52 on is an integer already.
+        let (floor, ceil) = (
+            crate::vdbe::affinity::real_to_i64(r.floor()),
+            crate::vdbe::affinity::real_to_i64(r.ceil()),
+        );
+        if floor == ceil {
+            Self::Int(floor)
+        } else {
+            Self::Between(floor, ceil)
+        }
+    }
+
+    /// How `rowid` orders against `value`, as [`IntProbe::of`] places a value in the rowid's
+    /// column (ascending, NULLs first).
+    fn order_of(rowid: i64, value: &ValueRef<'_>) -> Ordering {
+        match Self::of(value, false) {
+            Self::BeforeAll => Ordering::Greater,
+            Self::AfterAll => Ordering::Less,
+            Self::Int(i) => rowid.cmp(&i),
+            Self::Between(floor, _) => {
+                if rowid <= floor {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+        }
     }
 }
 
@@ -629,6 +755,46 @@ struct BlobPin {
 }
 
 impl VersionedCursor {
+    /// Heap bytes owned by this cursor beside itself (descender routing cache, copied leaf rows,
+    /// joined overflow buffer, and positioned key/record buffers).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let rows_bytes = self
+            .rows
+            .low
+            .as_ref()
+            .map_or(0, Vec::capacity)
+            .saturating_add(self.rows.high.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.rows.edge.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.rows.bytes.capacity())
+            .saturating_add(self.rows.at.capacity().saturating_mul(std::mem::size_of::<(
+                usize,
+                usize,
+                usize,
+            )>()))
+            .saturating_add(self.rows.joined.value.capacity());
+        let at_bytes = match &self.at {
+            At::Put(k) | At::Gap(k) if k.spilled() => k.capacity(),
+            _ => 0,
+        };
+        let blob_bytes = self
+            .blob
+            .as_ref()
+            .map_or(0, |b| b.key.capacity().saturating_add(b.value.capacity()));
+        [
+            std::mem::size_of::<Self>(),
+            self.d.heap_bytes(),
+            rows_bytes,
+            at_bytes,
+            self.record.as_ref().map_or(0, |r| r.get_payload().len()),
+            self.moved.as_ref().map_or(0, Vec::capacity),
+            blob_bytes,
+            self.prefix_lo_buf.as_ref().map_or(0, RecordBuf::capacity),
+            self.prefix_hi_buf.as_ref().map_or(0, RecordBuf::capacity),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
+
     /// A cursor on tree `tree` of `db`, whose keys `order` orders (the order its comparison was
     /// opened with).
     pub fn new(
@@ -739,7 +905,7 @@ impl VersionedCursor {
     pub(crate) fn table_leaf_under_cursor(&self) -> Option<LeafUnderCursor<'_>> {
         if self.null_flag
             || self.rows.exact
-            || self.order.index.is_some()
+            || self.order.info().is_some()
             || self.blob.is_some()
             || self.moved.is_some()
         {
@@ -1287,10 +1453,14 @@ impl VersionedCursor {
     }
 
     fn seek_rowid(&mut self, rowid: i64, op: SeekOp) -> Result<SeekResult> {
-        if self.order.index.is_some() {
+        if self.order.info().is_some() {
             return Err(corrupt("a rowid's seek on an index's tree"));
         }
-        let key = rowid_key(rowid);
+        self.seek_key(rowid_key(rowid), op)
+    }
+
+    /// [`VersionedCursor::seek_rowid`] on a tree whose keys order as their bytes, by `key`.
+    fn seek_key(&mut self, key: [u8; 8], op: SeekOp) -> Result<SeekResult> {
         if matches!(
             op,
             SeekOp::GE { eq_only: true } | SeekOp::LE { eq_only: true }
@@ -1833,11 +2003,11 @@ impl VersionedCursor {
     }
 
     fn seek_values(&mut self, values: &[ValueRef<'_>], op: SeekOp) -> Result<SeekResult> {
-        let info = self
-            .order
-            .index
-            .clone()
-            .ok_or_else(|| corrupt("a record's seek on a table's tree"))?;
+        let info = match &self.order {
+            KeyOrder::Record { info, .. } => info.clone(),
+            KeyOrder::UniqueIntBe8(_) => return self.seek_int_key(values, op),
+            KeyOrder::Rowid => return Err(corrupt("a record's seek on a table's tree")),
+        };
         let compare = find_compare(values.iter().peekable(), &info);
         if matches!(op, SeekOp::GE { eq_only: true }) {
             if info.is_unique
@@ -1891,6 +2061,111 @@ impl VersionedCursor {
             _ => found,
         };
         Ok(if hit {
+            SeekResult::Found
+        } else {
+            SeekResult::NotFound
+        })
+    }
+
+    /// [`VersionedCursor::seek_values`] on a unique integer index's tree
+    /// ([`KeyOrder::UniqueIntBe8`]): the probe's first value placed among the integer keys as the
+    /// record comparison places it ([`IntProbe`]), then its rowid, when given, against the one row
+    /// that integer can have, with the seek's tie for a probe equal on both.
+    fn seek_int_key(&mut self, values: &[ValueRef<'_>], op: SeekOp) -> Result<SeekResult> {
+        let Some(first) = values.first() else {
+            return Err(corrupt(
+                "a seek with no key on a unique integer index's tree",
+            ));
+        };
+        let nulls_last = self.order.info().is_some_and(|info| {
+            info.key_info
+                .first()
+                .is_some_and(|k| k.nulls_order == Some(NullsOrder::Last))
+        });
+        let probe = IntProbe::of(first, nulls_last);
+        let rowid = values.get(1);
+        if matches!(
+            op,
+            SeekOp::GE { eq_only: true } | SeekOp::LE { eq_only: true }
+        ) {
+            // A value no integer equals finds no row, and no write can put one there.
+            let IntProbe::Int(int) = probe else {
+                self.null_flag = false;
+                self.leave();
+                self.at = At::Nowhere;
+                return Ok(SeekResult::NotFound);
+            };
+            if self.seek_key(rowid_key(int), SeekOp::GE { eq_only: true })? == SeekResult::NotFound
+            {
+                return Ok(SeekResult::NotFound);
+            }
+            let Some(rowid) = rowid else {
+                return Ok(SeekResult::Found);
+            };
+            let row_rowid = match self.current()? {
+                Some((key, value)) => int_key_row(key, value)?.1,
+                None => return Ok(SeekResult::NotFound),
+            };
+            if IntProbe::order_of(row_rowid, rowid) == Ordering::Equal {
+                return Ok(SeekResult::Found);
+            }
+            self.at = At::Nowhere;
+            return Ok(SeekResult::NotFound);
+        }
+        let forward = matches!(op, SeekOp::GE { .. } | SeekOp::GT);
+        let below = matches!(op, SeekOp::GE { .. } | SeekOp::LT);
+        let found = match probe {
+            IntProbe::BeforeAll => self.place(&Point::First, op)?,
+            IntProbe::AfterAll => self.place(&Point::Last, op)?,
+            IntProbe::Between(floor, ceil) => {
+                let key = rowid_key(if below { ceil } else { floor });
+                let point = if below {
+                    Point::Below(&key)
+                } else {
+                    Point::Above(&key)
+                };
+                self.place(&point, op)?
+            }
+            IntProbe::Int(i) => {
+                let key = rowid_key(i);
+                // With a rowid, start inclusively on the integer's own row and step past it below
+                // if its rowid falls on the excluded side of the probe.
+                let inclusive = if rowid.is_some() { forward } else { below };
+                let point = if inclusive {
+                    Point::Below(&key)
+                } else {
+                    Point::Above(&key)
+                };
+                let mut found = self.place(&point, op)?;
+                if let (Some(rowid), true) = (rowid, found) {
+                    let row = match self.current()? {
+                        Some((at, value)) if at == key.as_slice() => {
+                            Some(int_key_row(at, value)?.1)
+                        }
+                        _ => None,
+                    };
+                    if let Some(row_rowid) = row {
+                        let order = IntProbe::order_of(row_rowid, rowid);
+                        let kept = match op {
+                            SeekOp::GE { .. } => order != Ordering::Less,
+                            SeekOp::GT => order == Ordering::Greater,
+                            SeekOp::LE { .. } => order != Ordering::Greater,
+                            SeekOp::LT => order == Ordering::Less,
+                        };
+                        if !kept {
+                            let past = if forward {
+                                Point::Above(&key)
+                            } else {
+                                Point::Below(&key)
+                            };
+                            found = self.place(&past, op)?;
+                        }
+                    }
+                }
+                found
+            }
+        };
+        Ok(if found {
             SeekResult::Found
         } else {
             SeekResult::NotFound
@@ -1964,7 +2239,7 @@ impl VersionedCursor {
     /// if written (cursor positioned at `At::Put(key)`), or `Ok(false)` with zero mutations so the
     /// caller falls back cleanly to standard `exists()` + conflict handling.
     pub(crate) fn insert_rowid_if_absent(&mut self, rowid: i64, value: &[u8]) -> Result<bool> {
-        if self.order.index.is_some() {
+        if self.order.info().is_some() {
             return Ok(false);
         }
         let key = rowid_key(rowid);
@@ -1994,12 +2269,20 @@ impl VersionedCursor {
     /// avoiding redundant leaf copies and wide right-edge SSI gap reads (`AC-NS.2.1`).
     pub(crate) fn insert_index_direct(&mut self, record: ImmutableRecordRef<'_>) -> Result<()> {
         self.leave();
-        if self.order.index.is_none() {
-            return Err(LimboError::InternalError(
-                "a key of the other kind of tree inserted".into(),
-            ));
-        }
-        let new = record.get_payload();
+        let new = match &self.order {
+            KeyOrder::Record { .. } => record.get_payload(),
+            KeyOrder::UniqueIntBe8(_) => {
+                let (key, value) = int_key_cell(record)?;
+                self.put(&key, &value, None)?;
+                self.at = At::Put(CursorKey::from_slice(&key));
+                return Ok(());
+            }
+            KeyOrder::Rowid => {
+                return Err(LimboError::InternalError(
+                    "a key of the other kind of tree inserted".into(),
+                ))
+            }
+        };
         self.put(new, &[], None)?;
         self.at = At::Put(CursorKey::from_slice(new));
         Ok(())
@@ -2016,7 +2299,7 @@ impl VersionedCursor {
         rows: &[(&[u8], &[u8])],
         max_rowid: Option<i64>,
     ) -> Result<super::version::BatchInsertOutcome> {
-        if self.order.index.is_some() {
+        if self.order.info().is_some() {
             return Err(LimboError::InternalError(
                 "versioned cursor: rowid batch insert on index cursor".into(),
             ));
@@ -2052,9 +2335,10 @@ impl VersionedCursor {
 
     fn insert_key(&mut self, key: &BTreeKey<'_>) -> Result<()> {
         self.leave();
+        let int_cell: [u8; 8];
         let (k, value, table_rowid): (CursorKey, &[u8], Option<i64>) =
-            match (key, self.order.index.clone()) {
-                (BTreeKey::TableRowId((rowid, record)), None) => {
+            match (key, self.order.clone()) {
+                (BTreeKey::TableRowId((rowid, record)), KeyOrder::Rowid) => {
                     let record = record.ok_or_else(|| {
                         LimboError::InternalError(
                             "a table's row inserted without its record".into(),
@@ -2066,7 +2350,15 @@ impl VersionedCursor {
                         Some(*rowid),
                     )
                 }
-                (BTreeKey::IndexKey(record), Some(info)) => {
+                // The tree keeps one row per integer: a put on the key replaces its rowid, as
+                // a record equal on the columns replaces another below.
+                (BTreeKey::IndexKey(record), KeyOrder::UniqueIntBe8(_)) => {
+                    let (key, value) =
+                        int_key_cell(ImmutableRecordRef::from_bin_record(record.get_payload()))?;
+                    int_cell = value;
+                    (CursorKey::from_slice(&key), &int_cell, None)
+                }
+                (BTreeKey::IndexKey(record), KeyOrder::Record { info, .. }) => {
                     let new = record.get_payload();
                     // A record equal on the index's columns to the one the cursor is on (where the
                     // executor's seek placed it) replaces it: by removal first if its bytes differ,
@@ -2167,7 +2459,16 @@ impl VersionedCursor {
         if self.null_flag {
             return Ok(None);
         }
-        let is_index = self.order.index.is_some();
+        if matches!(self.order, KeyOrder::UniqueIntBe8(_)) {
+            if let (Some(key), Some(value)) = (self.moved_key(), self.moved.as_deref()) {
+                return int_key_row(key, value).map(|(_, rowid)| Some(rowid));
+            }
+            return match self.current()? {
+                Some((key, value)) => int_key_row(key, value).map(|(_, rowid)| Some(rowid)),
+                None => Ok(None),
+            };
+        }
+        let is_index = self.order.info().is_some();
         if let Some(key) = self.moved_key() {
             return key_rowid(key).map(Some);
         }
@@ -2188,10 +2489,13 @@ impl VersionedCursor {
         if self.null_flag {
             return Ok(None);
         }
+        if matches!(self.order, KeyOrder::UniqueIntBe8(_)) {
+            return Ok(self.record_now()?.map(ImmutableRecord::get_payload));
+        }
         if self.moved.is_some() {
             return Ok(self.moved.as_deref());
         }
-        let is_index = self.order.index.is_some();
+        let is_index = self.order.info().is_some();
         Ok(self
             .current()?
             .map(|(key, value)| if is_index { key } else { value }))
@@ -2202,7 +2506,7 @@ impl VersionedCursor {
     /// its record differs from what the handle last saw, so a write to the row by another cursor
     /// expires the handle while writes to other rows leave it. Only a table's rows.
     fn blob_row(&mut self) -> Result<&mut BlobPin> {
-        if self.order.index.is_some() {
+        if self.order.info().is_some() {
             return Err(LimboError::InternalError(
                 "incremental blob I/O is only supported on table rows".into(),
             ));
@@ -2215,14 +2519,27 @@ impl VersionedCursor {
         let ended = self.txn.as_ref().is_some_and(|t| t.lock().is_none());
         if ended {
             if let Some(pin) = self.blob.as_ref() {
+                // Read outside the transaction's snapshot, what is answered or refused here
+                // settles on the watching connection's switch (T-T1.3.1).
+                let switch = self
+                    .conn
+                    .upgrade()
+                    .and_then(|conn| conn.versioned_switch_for(&self.db));
                 let snap = self.db.snapshot()?;
+                let start = snap.start;
                 let now = self.db.get(&mut self.d, &snap, self.tree, &pin.key);
                 self.db.close_snapshot(snap);
                 if now?.as_deref() == Some(pin.value.as_slice()) {
+                    if let Some(switch) = &switch {
+                        switch.settle_external_read(start)?;
+                    }
                     return self
                         .blob
                         .as_mut()
                         .ok_or_else(|| corrupt("a blob row unpinned"));
+                }
+                if let Some(switch) = &switch {
+                    switch.settle_external_refusal()?;
                 }
                 self.blob_expired = true;
                 return Err(LimboError::BlobHandleExpired);
@@ -2345,8 +2662,33 @@ impl VersionedCursor {
             return Ok(None);
         }
         let current = self.record.as_ref().is_some_and(|r| !r.is_invalidated());
+        if !current && matches!(self.order, KeyOrder::UniqueIntBe8(_)) {
+            let buf = match self.record.take() {
+                Some(r) => r.retire(),
+                None => RecordBuf::alloc(),
+            };
+            let row = match (self.moved_key(), self.moved.as_deref()) {
+                (Some(key), Some(value)) => Some(int_key_row(key, value)?),
+                _ => match self.current()? {
+                    Some((key, value)) => Some(int_key_row(key, value)?),
+                    None => None,
+                },
+            };
+            let Some((int, rowid)) = row else {
+                self.record = Some(ImmutableRecord::from_buf(buf));
+                return Ok(None);
+            };
+            self.record = Some(ImmutableRecord::build(
+                [
+                    ValueRef::Numeric(Numeric::Integer(int)),
+                    ValueRef::Numeric(Numeric::Integer(rowid)),
+                ],
+                buf,
+            )?);
+            return Ok(self.record.as_ref());
+        }
         if !current {
-            let is_index = self.order.index.is_some();
+            let is_index = self.order.info().is_some();
             let mut record = match self.record.take() {
                 Some(r) => r,
                 None => ImmutableRecord::new(0)?,
@@ -2529,7 +2871,7 @@ impl CursorTrait for VersionedCursor {
     }
 
     fn index_info(&self) -> Option<&Arc<IndexInfo>> {
-        self.order.index.as_ref()
+        self.order.info()
     }
 
     fn seek_end(&mut self) -> IOResultOr<()> {
@@ -2552,7 +2894,7 @@ impl CursorTrait for VersionedCursor {
     }
 
     fn has_rowid(&self) -> bool {
-        self.order.index.as_ref().is_none_or(|info| info.has_rowid)
+        self.order.info().is_none_or(|info| info.has_rowid)
     }
 
     fn get_pager(&self) -> Arc<Pager> {
@@ -2908,5 +3250,316 @@ mod tests {
             0,
             "joined buffer was not released after moving to an inline-only leaf"
         );
+    }
+    /// A unique integer index's `[integer, rowid]` entry, as the executor makes it.
+    fn int_entry(int: i64, rowid: i64) -> ImmutableRecord {
+        let regs = [
+            Register::Value(Value::from_i64(int)),
+            Register::Value(Value::from_i64(rowid)),
+        ];
+        ImmutableRecord::from_registers(&regs, regs.len()).unwrap()
+    }
+
+    /// The order of a unique index on one ascending integer column and the rowid.
+    fn int_order() -> KeyOrder {
+        let key = || crate::types::KeyInfo {
+            sort_order: SortOrder::Asc,
+            collation: CollationSeq::Binary,
+            nulls_order: None,
+        };
+        KeyOrder::unique_int_be8(Arc::new(
+            IndexInfo::new([key(), key()], true, 2, true).unwrap(),
+        ))
+    }
+
+    /// The entries the unique integer index tests put, unsorted: the key domain's ends, -1, 0, 1
+    /// and 7, each with its own rowid.
+    const INT_ENTRIES: [(i64, i64); 6] = [
+        (0, 100),
+        (i64::MIN, 101),
+        (i64::MAX, 102),
+        (-1, 103),
+        (1, 104),
+        (7, 105),
+    ];
+
+    /// A unique integer index's tree holding [`INT_ENTRIES`], committed, with its pager.
+    fn int_index() -> (Arc<Database>, u64, Arc<Pager>) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let engine = crate::Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = engine.connect(ConnectOpts::new()).unwrap();
+        let pager = conn.pager.load().clone();
+        let order = int_order();
+        let db = Arc::new(
+            Database::open(Arc::new(Simulated::new(11, 1).unwrap()), 4_000, 1, || {
+                KeyOrder::rowid().comparator()
+            })
+            .unwrap(),
+        );
+        let mut d = Descender::new();
+        let tree = db.make_tree(&mut d, order.comparator()).unwrap();
+        db.v.mark_tree_byte_order(tree);
+        let txn = Arc::new(Mutex::new(Some(db.begin().unwrap())));
+        {
+            let mut w = VersionedCursor::new(
+                db.clone(),
+                tree,
+                order,
+                Access::Write(txn.clone()),
+                pager.clone(),
+            )
+            .unwrap();
+            for (int, rowid) in INT_ENTRIES {
+                let entry = int_entry(int, rowid);
+                now(w.insert(&BTreeKey::new_index_key(
+                    ImmutableRecordRef::from_bin_record(entry.get_payload()),
+                )));
+            }
+        }
+        let txn = txn.lock().take().unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        (db, tree, pager)
+    }
+
+    /// The `[integer, rowid]` the cursor's record holds, read from the record's bytes.
+    fn entry_at(c: &mut VersionedCursor) -> (i64, i64) {
+        let record = now(c.record()).expect("a record");
+        let values = record.get_values().unwrap();
+        match values.as_slice() {
+            [ValueRef::Numeric(Numeric::Integer(int)), ValueRef::Numeric(Numeric::Integer(rowid))] => {
+                (*int, *rowid)
+            }
+            other => panic!("not [integer, rowid]: {other:?}"),
+        }
+    }
+
+    /// Do: put [`INT_ENTRIES`] unsorted into a unique integer index's tree, then walk it forward
+    /// and back, reading each row's record, payload and rowid, and count it. Expect: the rows in
+    /// integer order from `i64::MIN` to `i64::MAX`, each record byte for byte the entry the
+    /// executor put, its rowid the entry's, and six rows (W2-1, AC-NS.2.1).
+    #[test]
+    fn unique_int_be8_rows_walk_in_integer_order_as_the_records_put() {
+        let (db, tree, pager) = int_index();
+        let mut c = VersionedCursor::new(
+            db.clone(),
+            tree,
+            int_order(),
+            Access::Read(db.snapshot().unwrap()),
+            pager,
+        )
+        .unwrap();
+        let sorted = [
+            (i64::MIN, 101),
+            (-1, 103),
+            (0, 100),
+            (1, 104),
+            (7, 105),
+            (i64::MAX, 102),
+        ];
+        now(c.rewind());
+        let mut forward = Vec::new();
+        while c.has_record() {
+            let (int, rowid) = entry_at(&mut c);
+            assert_eq!(now(c.rowid()), Some(rowid), "the rowid of {int}");
+            assert_eq!(
+                now(c.record_payload()).unwrap(),
+                int_entry(int, rowid).get_payload(),
+                "the payload of {int}"
+            );
+            forward.push((int, rowid));
+            now(c.next());
+        }
+        assert_eq!(forward, sorted);
+        now(c.last());
+        let mut back = Vec::new();
+        while c.has_record() {
+            back.push(entry_at(&mut c));
+            now(c.prev());
+        }
+        back.reverse();
+        assert_eq!(back, sorted);
+        assert_eq!(now(c.count()), 6);
+    }
+
+    /// Do: seek [`INT_ENTRIES`]'s tree by integers, REALs on and between integers and past the
+    /// 64-bit range, NULL, TEXT and BLOB, alone and with a rowid, each way, and exactly. Expect:
+    /// each lands where SQLite's record comparison places the probe (NULL before every number,
+    /// numbers by value, TEXT and BLOB after them, a probe equal on its values taking the seek's
+    /// tie), the expectations worked by hand (W2-1, AC-NS.2.1).
+    #[test]
+    fn unique_int_be8_seeks_land_where_the_record_comparison_places_each_probe() {
+        let (db, tree, pager) = int_index();
+        let mut c = VersionedCursor::new(
+            db.clone(),
+            tree,
+            int_order(),
+            Access::Read(db.snapshot().unwrap()),
+            pager,
+        )
+        .unwrap();
+        let int = |v: i64| ValueRef::Numeric(Numeric::Integer(v));
+        let real = |v: f64| ValueRef::Numeric(Numeric::Float(NonNan::new(v).unwrap()));
+        let ge = SeekOp::GE { eq_only: false };
+        let le = SeekOp::LE { eq_only: false };
+        let two_63 = 9_223_372_036_854_775_808.0;
+        let text = Value::from_text("7");
+        let blob = Value::from_slice(&[7]).unwrap();
+        let cases: Vec<(Vec<ValueRef<'_>>, SeekOp, Option<i64>)> = vec![
+            (vec![int(2)], ge, Some(7)),
+            (vec![int(1)], ge, Some(1)),
+            (vec![int(1)], SeekOp::GT, Some(7)),
+            (vec![int(6)], le, Some(1)),
+            (vec![int(7)], le, Some(7)),
+            (vec![int(7)], SeekOp::LT, Some(1)),
+            (vec![int(i64::MIN)], ge, Some(i64::MIN)),
+            (vec![int(i64::MIN)], SeekOp::LT, None),
+            (vec![int(i64::MAX)], SeekOp::GT, None),
+            (vec![int(i64::MAX)], le, Some(i64::MAX)),
+            (vec![real(0.5)], ge, Some(1)),
+            (vec![real(0.5)], SeekOp::GT, Some(1)),
+            (vec![real(0.5)], le, Some(0)),
+            (vec![real(0.5)], SeekOp::LT, Some(0)),
+            (vec![real(-0.5)], ge, Some(0)),
+            (vec![real(-0.5)], SeekOp::LT, Some(-1)),
+            (vec![real(1.0)], ge, Some(1)),
+            (vec![real(1.0)], SeekOp::GT, Some(7)),
+            (vec![real(1.0)], le, Some(1)),
+            (vec![real(1.0)], SeekOp::LT, Some(0)),
+            (vec![real(1e300)], ge, None),
+            (vec![real(1e300)], le, Some(i64::MAX)),
+            (vec![real(-1e300)], SeekOp::GT, Some(i64::MIN)),
+            (vec![real(-1e300)], le, None),
+            (vec![real(two_63)], ge, None),
+            (vec![real(two_63)], SeekOp::LT, Some(i64::MAX)),
+            (vec![real(-two_63)], ge, Some(i64::MIN)),
+            (vec![real(-two_63)], SeekOp::LT, None),
+            (vec![ValueRef::Null], ge, Some(i64::MIN)),
+            (vec![ValueRef::Null], SeekOp::GT, Some(i64::MIN)),
+            (vec![ValueRef::Null], le, None),
+            (vec![ValueRef::Null], SeekOp::LT, None),
+            (vec![text.as_value_ref()], ge, None),
+            (vec![text.as_value_ref()], le, Some(i64::MAX)),
+            (vec![blob.as_value_ref()], SeekOp::GT, None),
+            (vec![blob.as_value_ref()], SeekOp::LT, Some(i64::MAX)),
+            (vec![int(7), int(106)], ge, Some(i64::MAX)),
+            (vec![int(7), int(105)], ge, Some(7)),
+            (vec![int(7), int(105)], SeekOp::GT, Some(i64::MAX)),
+            (vec![int(7), int(104)], le, Some(1)),
+            (vec![int(7), int(105)], le, Some(7)),
+            (vec![int(7), int(105)], SeekOp::LT, Some(1)),
+            (vec![int(7), int(106)], SeekOp::LT, Some(7)),
+            (vec![int(7), int(104)], SeekOp::GT, Some(7)),
+            (vec![int(7), int(104)], SeekOp::LT, Some(1)),
+            (vec![int(7), int(106)], SeekOp::GT, Some(i64::MAX)),
+            (vec![int(2), int(0)], ge, Some(7)),
+            (vec![int(2), int(0)], le, Some(1)),
+            (vec![int(7)], SeekOp::GE { eq_only: true }, Some(7)),
+            (vec![int(7)], SeekOp::LE { eq_only: true }, Some(7)),
+            (vec![int(2)], SeekOp::GE { eq_only: true }, None),
+            (vec![real(7.0)], SeekOp::GE { eq_only: true }, Some(7)),
+            (vec![real(7.5)], SeekOp::GE { eq_only: true }, None),
+            (vec![ValueRef::Null], SeekOp::GE { eq_only: true }, None),
+            (
+                vec![text.as_value_ref()],
+                SeekOp::GE { eq_only: true },
+                None,
+            ),
+            (
+                vec![int(7), int(105)],
+                SeekOp::GE { eq_only: true },
+                Some(7),
+            ),
+            (vec![int(7), int(104)], SeekOp::GE { eq_only: true }, None),
+        ];
+        for (probe, op, want) in cases {
+            let got = now(c.seek_unpacked_values(&probe, op));
+            let landed = (got == SeekResult::Found).then(|| entry_at(&mut c).0);
+            assert_eq!(landed, want, "{probe:?} {op:?}");
+        }
+        // The same rows under NULLS LAST: a NULL probe sorts after every integer.
+        let key = |nulls_order| crate::types::KeyInfo {
+            sort_order: SortOrder::Asc,
+            collation: CollationSeq::Binary,
+            nulls_order,
+        };
+        let nulls_last = KeyOrder::unique_int_be8(Arc::new(
+            IndexInfo::new([key(Some(NullsOrder::Last)), key(None)], true, 2, true).unwrap(),
+        ));
+        let mut c = VersionedCursor::new(
+            db.clone(),
+            tree,
+            nulls_last,
+            Access::Read(db.snapshot().unwrap()),
+            c.pager.clone(),
+        )
+        .unwrap();
+        for (op, want) in [
+            (ge, None),
+            (SeekOp::GT, None),
+            (le, Some(i64::MAX)),
+            (SeekOp::LT, Some(i64::MAX)),
+        ] {
+            let got = now(c.seek_unpacked_values(&[ValueRef::Null], op));
+            let landed = (got == SeekResult::Found).then(|| entry_at(&mut c).0);
+            assert_eq!(landed, want, "NULL {op:?} under NULLS LAST");
+        }
+    }
+
+    /// Do: in a transaction on [`INT_ENTRIES`]'s tree, delete integer 1 by an exact seek, put it
+    /// back with another rowid, then put an entry whose integer is TEXT and one with a third
+    /// value. Expect: the delete leaves five rows and integer 1 unfound, the new entry reads
+    /// back with its rowid, and both malformed entries are refused with a typed error, the tree
+    /// unchanged (W2-1, AC-NS.2.1).
+    #[test]
+    fn unique_int_be8_writes_delete_replace_and_refuse_malformed_entries() {
+        let (db, tree, pager) = int_index();
+        let txn = Arc::new(Mutex::new(Some(db.begin().unwrap())));
+        let mut w = VersionedCursor::new(db, tree, int_order(), Access::Write(txn), pager).unwrap();
+        let one = [ValueRef::Numeric(Numeric::Integer(1))];
+        let exact = SeekOp::GE { eq_only: true };
+        assert_eq!(now(w.seek_unpacked_values(&one, exact)), SeekResult::Found);
+        now(w.delete());
+        assert_eq!(now(w.count()), 5);
+        assert_eq!(
+            now(w.seek_unpacked_values(&one, exact)),
+            SeekResult::NotFound
+        );
+        let entry = int_entry(1, 200);
+        now(w.insert(&BTreeKey::new_index_key(
+            ImmutableRecordRef::from_bin_record(entry.get_payload()),
+        )));
+        assert_eq!(now(w.seek_unpacked_values(&one, exact)), SeekResult::Found);
+        assert_eq!(entry_at(&mut w), (1, 200));
+        assert_eq!(now(w.rowid()), Some(200));
+        let text = ImmutableRecord::from_registers(
+            &[
+                Register::Value(Value::from_text("1")),
+                Register::Value(Value::from_i64(300)),
+            ],
+            2,
+        )
+        .unwrap();
+        let three = ImmutableRecord::from_registers(
+            &[
+                Register::Value(Value::from_i64(2)),
+                Register::Value(Value::from_i64(300)),
+                Register::Value(Value::from_i64(301)),
+            ],
+            3,
+        )
+        .unwrap();
+        for bad in [text, three] {
+            let refused = w
+                .insert(&BTreeKey::new_index_key(
+                    ImmutableRecordRef::from_bin_record(bad.get_payload()),
+                ))
+                .map(|_| ())
+                .map_err(|e| *e);
+            assert!(
+                matches!(refused, Err(LimboError::InternalError(_))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(now(w.count()), 6);
     }
 }

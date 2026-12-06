@@ -1477,6 +1477,66 @@ unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
+    /// Heap bytes held directly by this run's state (excluding cached subprogram statements,
+    /// which [`ProgramState::heap_bytes`] sums iteratively without recursion).
+    pub(crate) fn own_heap_bytes(&self) -> usize {
+        let held = self.registers.iter().fold(0usize, |n, register| {
+            n.saturating_add(match register {
+                Register::Value(value) => value_heap_bytes(value),
+                Register::Record(record) => record.get_payload().len(),
+                Register::Aggregate(_) => 0,
+            })
+        });
+        let params_held = self
+            .parameters
+            .iter()
+            .fold(0usize, |n, value| n.saturating_add(value_heap_bytes(value)));
+        let versioned_held = self.versioned_kept.iter().fold(0usize, |n, slot| {
+            n.saturating_add(slot.as_ref().map_or(0, cursor_heap_bytes))
+        });
+        let ephemeral_held = self.ephemeral_kept.values().fold(0usize, |n, cursor| {
+            n.saturating_add(cursor_heap_bytes(cursor))
+        });
+        [
+            array_bytes::<Register>(self.registers.len()),
+            held,
+            array_bytes::<Option<Cursor>>(self.cursors.capacity()),
+            array_bytes::<i64>(self.cursor_seqs.capacity()),
+            array_bytes::<Value>(self.parameters.capacity()),
+            params_held,
+            self.recycled_record_buf
+                .as_ref()
+                .map_or(0, crate::types::RecordBuf::capacity),
+            array_bytes::<Option<Cursor>>(self.versioned_kept.capacity()),
+            versioned_held,
+            array_bytes::<(usize, Cursor)>(self.ephemeral_kept.capacity()),
+            ephemeral_held,
+            array_bytes::<(usize, Box<Statement>)>(self.subprogram_stmt_cache.capacity()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
+    /// The bytes this run's state holds on the heap beside itself: its registers, bound
+    /// parameters, recycled record buffer, retained versioned/ephemeral cursors, cursor slots,
+    /// and cached subprogram statements, each at its allocated capacity.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut total = self.own_heap_bytes();
+        if self.subprogram_stmt_cache.is_empty() {
+            return total;
+        }
+        let mut stack: Vec<&Statement> = self
+            .subprogram_stmt_cache
+            .values()
+            .map(Box::as_ref)
+            .collect();
+        while let Some(sub) = stack.pop() {
+            total = total.saturating_add(sub.own_footprint_bytes());
+            stack.extend(sub.cached_subprograms());
+        }
+        total
+    }
+
     pub fn new(max_registers: usize, max_cursors: usize) -> Self {
         let cursors: Vec<Option<Cursor>> = (0..max_cursors).map(|_| None).collect();
         let cursor_seqs = vec![0i64; max_cursors];
@@ -2872,6 +2932,76 @@ impl PreparedProgram {
     pub const fn is_readonly(&self) -> bool {
         self.readonly
     }
+
+    /// The bytes this compiled program holds on the heap: itself, its instruction array and the
+    /// literal text and blob constants its instructions load, its cursor, result-column and plan
+    /// lists, and its SQL text, each at its allocated capacity. A statement charging its cache's
+    /// memory budget counts it ([`crate::Statement::memory_footprint_bytes`]).
+    pub fn heap_bytes(&self) -> usize {
+        let constants = self.insns.iter().fold(0usize, |n, (insn, _)| {
+            n.saturating_add(match insn {
+                Insn::String8 { value, .. } => value.capacity(),
+                Insn::Blob { value, .. } => value.capacity(),
+                _ => 0,
+            })
+        });
+        [
+            size_of::<Self>(),
+            array_bytes::<(Insn, usize)>(self.insns.capacity()),
+            constants,
+            array_bytes::<(Option<CursorKey>, CursorType)>(self.cursor_ref.capacity()),
+            array_bytes::<ResultSetColumn>(self.result_columns.capacity()),
+            array_bytes::<crate::row_changes::PlannedTable>(self.planned_tables.capacity()),
+            array_bytes::<crate::filter_shares::PlannedFilter>(self.planned_filters.capacity()),
+            array_bytes::<crate::subquery_rows::PlannedSubquery>(
+                self.planned_subqueries.capacity(),
+            ),
+            array_bytes::<row_counts::RowCountSite>(self.row_count_sites.capacity()),
+            array_bytes::<crate::skipping::SkipHint>(self.skip_hints.capacity()),
+            self.sql.capacity(),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+}
+
+/// The bytes an array of `n` `T`s takes; saturating, as no allocation reaches `usize::MAX`.
+pub(crate) fn array_bytes<T>(n: usize) -> usize {
+    n.saturating_mul(size_of::<T>())
+}
+
+/// The heap bytes `value` owns: an owned text's or a blob's buffer at its capacity.
+fn value_heap_bytes(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => match &text.value {
+            std::borrow::Cow::Owned(s) => s.capacity(),
+            std::borrow::Cow::Borrowed(_) => 0,
+        },
+        Value::Blob(blob) => blob.capacity(),
+        Value::Null | Value::Numeric(_) => 0,
+    }
+}
+
+/// Heap bytes owned by a retained cursor (`versioned_kept` or `ephemeral_kept`).
+fn cursor_heap_bytes(cursor: &Cursor) -> usize {
+    match cursor {
+        Cursor::BTree(..) => size_of::<crate::storage::btree::BTreeCursor>(),
+        Cursor::Dyn(inner, ..) => {
+            if let Some(vc) = (inner.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<crate::storage::versioned::cursor::VersionedCursor>()
+            {
+                vc.heap_bytes()
+            } else {
+                0
+            }
+        }
+        Cursor::Pseudo(..) => size_of::<crate::pseudo::PseudoCursor>(),
+        Cursor::Sorter(..) => size_of::<crate::vdbe::sorter::Sorter>(),
+        Cursor::MaterializedView(..) => {
+            size_of::<crate::incremental::cursor::MaterializedViewCursor>()
+        }
+        Cursor::IndexMethod(..) | Cursor::Virtual(..) | Cursor::NullRow => 0,
+    }
 }
 
 impl Program {
@@ -3254,7 +3384,12 @@ impl Program {
                         state.full_row_settled = true;
                         ProgramStep::Row
                     }
-                    Err(e) => ProgramStep::Error(Box::new(e)),
+                    Err(e) => {
+                        if let Err(abort_err) = self.abort(pager, Some(&e), state, true) {
+                            tracing::error!("Abort failed during error handling: {abort_err}");
+                        }
+                        ProgramStep::Error(Box::new(e))
+                    }
                 }
             }
             other => other,
@@ -4682,6 +4817,21 @@ impl Program {
                         &mut abort_error,
                         e,
                         "Failed to make the refused statement's snapshot durable",
+                    );
+                }
+            }
+            // Amphora (T-T1.3.1): a refusal may name a commit newer than the statement's
+            // snapshot, on the main database or an attached one, whether or not its transaction
+            // rolls back; a clean reset or drop names none.
+            if err.is_some() {
+                if let Err(e) = self.connection.each_versioned(|switch| {
+                    switch.refused();
+                    Ok(())
+                }) {
+                    capture_abort_error(
+                        &mut abort_error,
+                        e,
+                        "Failed to record a refusal's dependency during abort",
                     );
                 }
             }

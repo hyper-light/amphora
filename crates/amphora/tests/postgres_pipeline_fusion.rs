@@ -1596,7 +1596,7 @@ fn fused_flush_suspends_and_resumes_cleanly_on_row_lock_wait() {
 
 /// AC-T1.1.1, T-PG.11.1: `TRUNCATE p, c` (parent listed before child with live FK child rows)
 /// succeeds with `CommandComplete("TRUNCATE TABLE")` and empties both tables on a default
-/// `Executor`, preserving base's FK policy.
+/// `Executor`, whose foreign keys are enforced (`ExecuteTruncate` empties its list as one).
 #[test]
 fn truncate_parent_before_child_with_live_fk_rows_succeeds_on_default_executor() {
     let dir = tempfile::tempdir().unwrap();
@@ -1620,8 +1620,8 @@ fn truncate_parent_before_child_with_live_fk_rows_succeeds_on_default_executor()
     assert_eq!(command_tag(&msgs[0].1), "TRUNCATE TABLE");
     assert_eq!(msgs[1], (b'Z', b"I".to_vec()));
     assert!(
-        !conn.foreign_keys_enabled(),
-        "Executor::new must preserve base's default FK setting"
+        conn.foreign_keys_enabled(),
+        "Executor::new enforces foreign keys, as 19 always does"
     );
     assert_eq!(
         query_engine_rows(&conn, "SELECT count(*) FROM p"),

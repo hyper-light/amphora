@@ -243,6 +243,22 @@ fn guided_search(
 }
 
 impl FastInnerPage {
+    fn heap_bytes(&self) -> usize {
+        self.sep_keys
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_add(
+                self.sep_children
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(
+                self.sep_hints
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+    }
+
     fn empty() -> Self {
         Self {
             version: u64::MAX,
@@ -395,6 +411,25 @@ struct FastInnerCache {
 }
 
 impl FastInnerCache {
+    fn heap_bytes(&self) -> usize {
+        let root = self
+            .root_entry
+            .as_ref()
+            .map_or(0, FastInnerPage::heap_bytes);
+        let pages_table = self
+            .pages
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u64, FastInnerPage)>());
+        let pages_vecs = self
+            .pages
+            .values()
+            .fold(0usize, |n, p| n.saturating_add(p.heap_bytes()));
+        std::mem::size_of::<Self>()
+            .saturating_add(root)
+            .saturating_add(pages_table)
+            .saturating_add(pages_vecs)
+    }
+
     fn new(tree_uid: u64, epoch: u64, root_page: u64) -> Self {
         Self {
             tree_uid,
@@ -522,6 +557,25 @@ impl Default for Descender {
 impl Descender {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Heap bytes owned by this descender (inner-page routing cache and copied pages).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let copies_table = self
+            .copies
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u64, (u64, Vec<u8>))>());
+        let copies_bufs = self
+            .copies
+            .values()
+            .fold(0usize, |n, (_, buf)| n.saturating_add(buf.capacity()));
+        let fast_inner = self
+            .fast_inner
+            .as_ref()
+            .map_or(0, |cache| cache.heap_bytes());
+        copies_table
+            .saturating_add(copies_bufs)
+            .saturating_add(fast_inner)
     }
 
     #[inline]
