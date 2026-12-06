@@ -1377,6 +1377,62 @@ deltas across checkpoints and power cuts whose recovered row is not the record o
 value plus every committed delta, once per delta
 (`durable_escrow_deltas_recover_exactly_across_checkpoints_and_power_cuts`).
 
+### 16.7 Explicit-transaction fast point lookups and single-snapshot staged batch streaming (`W3-1`)
+
+**Decision.** Single-table integer point lookups (`PointLookupRoute::Rowid` and
+`PointLookupRoute::UniqueIntIndex` via `UniqueIntBe8`) bypass the VDBE inside explicit and
+pipelined `BEGIN` transactions across `Statement::try_stream_point_fast`, `Statement::step`, and
+the new batched API `Statement::try_stream_point_batch_fast(&mut self, keys: &[i64], visit_row)`
+(`AC-NS.2.1`, `T-NS.2.6`, `T-T1.3.1`).
+
+- **Explicit transactions (`Switch::read_rowid_point_in_txn`, `Statement::fast_point_tx_mode`).**
+  Clean transactions with `auto_commit == false`, `tx_state` in `{None, Read, Write {
+  schema_did_change: false }}`, no active sibling write (`n_active_writes == 0`), no pager write
+  lock, no DDL/escrow/buffered-write/unsealed-renewal state, and matching `schema_cookie` (checked
+  before and after snapshot resolution) read directly against the active `Txn`'s pinned snapshot
+  (`snap.own = Some(txn.id)`). Statement #1 after `BEGIN` (`TransactionState::None`) atomically
+  opens the pager read (`Switch::pager_read_begins` + `Pager::begin_read_tx`) and `ActiveTx::Txn`,
+  rolling both back if eligibility declines or an interrupt fires before publishing
+  `TransactionState::Read`. Because DML (`INSERT`/`UPDATE`/`DELETE`) and `ROLLBACK TO SAVEPOINT`
+  mutate `VTree` in place under `Writer::Open(txn.id)`, `VTree::read_value_fast` observes own
+  writes and savepoint rollbacks identically to VDBE; after `ROLLBACK TO SAVEPOINT` (which bumps
+  `prepare_context_generation`), the next run reprepares once and resumes 0-instruction reads.
+  Under `Validation::Precision` and `Validation::Ssi` (`txn.tracks_reads() == true`), every lookup
+  records exact `Versioned::keep_point` entries (table key for `Rowid`; index key always plus
+  resolved table rowid on hit for `UniqueIntIndex`). Under deferred sync (`SyncMode::Deferred`) and
+  `SyncMode::Off`, every read advances `last_dependency_ts` / `unflushed_external_ts` via
+  `Switch::read_at(seen)` identically to VDBE.
+- **Single-snapshot staged batch lookups (`Statement::try_stream_point_batch_fast`,
+  `blink::Tree::route_batch_u64` + `probe_routed_u64_with`, `Switch::read_rowid_point_batch_fast`).**
+  A batch of parameterized `i64` keys executes under a single `start_root_statement` and a single
+  pinned snapshot (leased durable/latest slot in autocommit, or active `Txn` snapshot in explicit
+  transactions) in fixed-stack waves bounded by `blink::batch_wave_width()` — hardware-derived from
+  `MachineProfile::current().l1d_bytes / (2 * page::PAGE_SIZE)` clamped to `4..=MAX_BATCH_WAVE`
+  (32; 16 on 128 KiB Apple Silicon L1D, 4–6 on 32–48 KiB x86_64 L1D; `CLAUDE.md §5`). Each wave
+  validates `root()` / `inner_epoch` once, prefetches cached `FastInnerPage::{sep_keys,
+  sep_children}` level-by-level via safe `prefetch::prefetch_read`, probes hinted seqlock leaves
+  (handling both unversioned and committed inline-stamped cells directly, propagating `FrameId`
+  hints across same-leaf keys, and dropping latches before invoking visitors), and falls back per
+  key to `VTree::read_value_fast` / `Database::join` for MVCC chains, own writes, or overflow rows
+  with zero steady-state heap allocations on non-overflow batches and zero new `unsafe`. For
+  `UniqueIntIndex`, each wave stages Hop 1 (`index_tree` sweep) -> single `shared.lock()` batch
+  `keep_point` when `tracks_reads` -> Hop 2 (`table_tree` sweep) while streaming columns in strict
+  `(key_idx, col_idx)` order.
+
+**Measured (`versioned_fast_point_paths --release`, 8,192 rows / 64 random keys/batch, 400 rounds,
+0 VDBE instructions, 0 steady-state heap allocations, Apple Silicon arm64):**
+- `rowid`: autocommit `91.3 -> 52.4 ns/q` (**1.74x**); explicit `BEGIN` (`RepeatableRead`)
+  `94.7 -> 52.7 ns/q` (**1.80x**).
+- `UniqueIntBe8`: autocommit `89.4 -> 51.9 ns/q` (**1.72x**); explicit `BEGIN` (`RepeatableRead`)
+  `90.8 -> 56.1 ns/q` (**1.62x**).
+
+**Falsified by.** Any explicit-transaction point lookup (`rowid` or `UniqueIntBe8`) across SQLite
+or Postgres dialects and `{ReadCommitted, RepeatableRead, Serializable}` that diverges from VDBE
+results, misses an SSI/Precision write-skew conflict, leaks an open pager/storage transaction on
+fallback or interrupt, fails to advance `last_dependency_ts` on deferred commits, allocates heap
+bytes in steady state, or executes `> 0` VDBE instructions across warm explicit-txn / batch runs
+(`versioned_fast_point_paths.rs`).
+
 ## Stages, each measured
 
 1. The buffer pool and the B-link tree, versioned rows, in memory: concurrent inserts and reads

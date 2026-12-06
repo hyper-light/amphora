@@ -150,15 +150,29 @@ fn run_bound(stmt: &mut Statement) -> (Vec<Vec<String>>, u64) {
     (rows, stmt.metrics().insn_executed - before)
 }
 
-/// What the VDBE answers for `id`: the same statement inside an explicit transaction, which
-/// the fast path never serves.
+/// RAII guard that forces VDBE execution on `conn` via a no-op progress handler and restores it on
+/// drop, giving an independent VDBE oracle both outside and inside explicit transactions.
+struct ForceVdbeGuard<'a>(&'a Arc<Connection>);
+
+impl<'a> ForceVdbeGuard<'a> {
+    fn new(conn: &'a Arc<Connection>) -> Self {
+        conn.set_progress_handler(100_000, Some(Box::new(|| false)));
+        Self(conn)
+    }
+}
+
+impl Drop for ForceVdbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_progress_handler(0, None);
+    }
+}
+
+/// What the VDBE answers for `id`, forced onto the VDBE via [`ForceVdbeGuard`].
 fn vdbe_point(conn: &Arc<Connection>, id: i64) -> Vec<Vec<String>> {
-    conn.execute("BEGIN").unwrap();
+    let _vdbe = ForceVdbeGuard::new(conn);
     let mut stmt = conn.prepare(POINT).unwrap();
     let (rows, executed) = run_point(&mut stmt, id);
     assert!(executed > 0, "the oracle ran on the VDBE");
-    drop(stmt);
-    conn.execute("ROLLBACK").unwrap();
     rows
 }
 
@@ -709,15 +723,13 @@ impl Mode {
     }
 }
 
-/// What the VDBE answers for `sql` at `id`, inside an explicit transaction the fast path never
-/// serves, each value as its `Debug` text.
+/// What the VDBE answers for `sql` at `id`, forced onto the VDBE via [`ForceVdbeGuard`], each
+/// value as its `Debug` text.
 fn vdbe_rows(conn: &Arc<Connection>, sql: &str, id: i64) -> Vec<Vec<String>> {
-    conn.execute("BEGIN").unwrap();
+    let _vdbe = ForceVdbeGuard::new(conn);
     let mut stmt = conn.prepare(sql).unwrap();
     let (rows, executed) = run_point(&mut stmt, id);
     assert!(executed > 0, "the oracle ran on the VDBE");
-    drop(stmt);
-    conn.execute("ROLLBACK").unwrap();
     rows
 }
 
@@ -1864,4 +1876,1016 @@ fn unique_int_be8_sql_dml_ranges_ssi_reopen_and_non_strict_parity() {
     check_unique_int_be8_durable_reopen();
     check_non_strict_sqlite_unique_parity();
     check_unique_int_be8_alter_column_and_reopen_transitions();
+}
+
+/// Streams a batch of keys through `try_stream_point_batch_fast` and returns each key's row as
+/// `Debug` strings (`None` when the fast batch path declined).
+fn stream_batch(stmt: &mut Statement, keys: &[i64]) -> Option<(usize, Vec<Vec<Vec<String>>>)> {
+    let before = stmt.metrics().insn_executed;
+    let mut by_key: Vec<Vec<Vec<String>>> = vec![Vec::new(); keys.len()];
+    let mut cur_key: Option<usize> = None;
+    let mut cur_row: Vec<String> = Vec::new();
+    let served = stmt
+        .try_stream_point_batch_fast(keys, |key_idx, col_idx, value| {
+            if cur_key != Some(key_idx) {
+                if let Some(prev) = cur_key {
+                    by_key[prev].push(std::mem::take(&mut cur_row));
+                }
+                if let Some(prev) = cur_key {
+                    assert!(key_idx > prev, "batch keys must arrive in ascending order");
+                }
+                cur_key = Some(key_idx);
+            }
+            assert_eq!(col_idx, cur_row.len(), "columns must arrive in order");
+            cur_row.push(format!("{:?}", value.to_owned().unwrap()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        stmt.metrics().insn_executed - before,
+        0,
+        "a fast batch runs no VDBE instruction"
+    );
+    if let Some(prev) = cur_key {
+        by_key[prev].push(cur_row);
+    }
+    served.map(|found_count| (found_count, by_key))
+}
+
+/// W3-1 (AC-NS.2.1, T-NS.2.6): inside an explicit `BEGIN..COMMIT` transaction (and pipelined
+/// multi-statement blocks), ALL 64/64 point lookups (both 1-hop `rowid` and 2-hop `UniqueIntBe8`,
+/// both SQLite and PostgreSQL dialects, across `ReadCommitted`, `RepeatableRead`, and
+/// `Serializable`) execute with 0 VDBE instructions on BOTH `try_stream_point_fast` and `step()`,
+/// answer identically to the VDBE oracle, and allocate 0 heap bytes once warm under snapshot
+/// isolation levels.
+#[test]
+fn explicit_txn_64_point_lookups_skip_vdbe_for_rowid_and_unique_int_in_both_dialects() {
+    let levels = [
+        None,
+        Some(Level::ReadCommitted),
+        Some(Level::RepeatableRead),
+        Some(Level::Serializable),
+    ];
+    let pgbench_sql = |d: Dialect| match d {
+        Dialect::Postgres => "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        Dialect::Sqlite => "SELECT abalance FROM pgbench_accounts WHERE aid = ?",
+    };
+    for dialect in DIALECTS {
+        // 1-hop rowid table.
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = dialect.open(&dir);
+        for level in levels {
+            if let Some(lvl) = level {
+                conn.set_isolation(lvl);
+            }
+            let mut stmt = warm_in(&conn, dialect);
+            conn.execute("BEGIN").unwrap();
+            for step_idx in 0..64usize {
+                let id = IDS[step_idx % IDS.len()];
+                let want = vdbe_rows(&conn, dialect.point(), id);
+                if step_idx % 2 == 0 {
+                    stmt.reset().unwrap();
+                    let streamed = stream_point(&mut stmt, id).unwrap_or_else(|| {
+                        panic!("{dialect:?} {level:?} step {step_idx}: rowid explicit txn must stream fast")
+                    });
+                    assert_eq!(
+                        streamed, want,
+                        "{dialect:?} {level:?} step {step_idx}: rowid stream matches VDBE"
+                    );
+                } else {
+                    let (got, executed) = run_point(&mut stmt, id);
+                    assert_eq!(
+                        executed, 0,
+                        "{dialect:?} {level:?} step {step_idx}: rowid explicit txn step must run 0 VDBE insns"
+                    );
+                    assert_eq!(
+                        got, want,
+                        "{dialect:?} {level:?} step {step_idx}: rowid step matches VDBE"
+                    );
+                }
+            }
+            // Verify 0 warm allocations inside explicit txn for non-tracking isolation levels.
+            if matches!(level, Some(Level::ReadCommitted | Level::RepeatableRead)) {
+                for id in [2i64, 1, 9, 3, 4, 5] {
+                    stmt.reset().unwrap();
+                    let _ = stream_point(&mut stmt, id).unwrap();
+                }
+                for id in [2i64, 1, 9, 3, 4, 5] {
+                    let mut served = None;
+                    let allocs = allocations_in(|| {
+                        stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(id))
+                            .unwrap();
+                        served = stmt.try_stream_point_fast(|_, _| Ok(())).unwrap();
+                    });
+                    assert_eq!(served, Some(id != 9));
+                    assert_eq!(
+                        allocs, 0,
+                        "{dialect:?} {level:?}: warm explicit txn stream allocated {allocs} for id={id}"
+                    );
+                }
+            }
+            conn.execute("COMMIT").unwrap();
+        }
+
+        // 2-hop UniqueIntBe8 table.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (_db2, conn2) = unique_int_keyed(&dir2, dialect);
+        let aids = [i64::from(i32::MIN), -1, 0, 1, i64::from(i32::MAX), 7];
+        for level in levels {
+            if let Some(lvl) = level {
+                conn2.set_isolation(lvl);
+            }
+            let mut stmt = conn2.prepare(pgbench_sql(dialect)).unwrap();
+            let _ = run_point(&mut stmt, 0);
+            conn2.execute("BEGIN").unwrap();
+            for step_idx in 0..64usize {
+                let aid = aids[step_idx % aids.len()];
+                let want = vdbe_rows(&conn2, pgbench_sql(dialect), aid);
+                if step_idx % 2 == 0 {
+                    stmt.reset().unwrap();
+                    let streamed = stream_point(&mut stmt, aid).unwrap_or_else(|| {
+                        panic!("{dialect:?} {level:?} step {step_idx}: UniqueIntBe8 explicit txn must stream fast")
+                    });
+                    assert_eq!(streamed, want);
+                } else {
+                    let (got, executed) = run_point(&mut stmt, aid);
+                    assert_eq!(
+                        executed, 0,
+                        "{dialect:?} {level:?} step {step_idx}: UniqueIntBe8 explicit txn step must run 0 VDBE insns"
+                    );
+                    assert_eq!(got, want);
+                }
+            }
+            conn2.execute("COMMIT").unwrap();
+        }
+    }
+}
+
+/// W3-1 (AC-NS.2.1, AC-T1.3.6): explicit-txn fast point lookups preserve exact isolation semantics:
+/// - `RepeatableRead` / SQLite default hides concurrent commits after `BEGIN`;
+/// - `ReadCommitted` reveals concurrent commits on statement #2 after `renew_snapshot()`;
+/// - `Serializable` (and default `Precision`) never drops rw-antidependencies or write-skew
+///   conflicts on hits OR misses for both `rowid` and `UniqueIntBe8`.
+#[test]
+fn explicit_txn_isolation_semantics_snapshot_read_committed_and_serializable() {
+    let pgbench_sql = |d: Dialect| match d {
+        Dialect::Postgres => "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        Dialect::Sqlite => "SELECT abalance FROM pgbench_accounts WHERE aid = ?",
+    };
+    for dialect in DIALECTS {
+        // 1. RepeatableRead vs ReadCommitted on rowid table.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, conn) = dialect.open(&dir);
+            let writer = connect(&db);
+
+            // RepeatableRead hides concurrent commit after statement #1.
+            conn.set_isolation(Level::RepeatableRead);
+            let mut stmt = warm_in(&conn, dialect);
+            conn.execute("BEGIN").unwrap();
+            let before_rr = stream_point(&mut stmt, 1).expect("RR stmt #1 fast");
+            assert_eq!(before_rr[0][3], format!("{:?}", Value::from_text("seven")));
+            writer
+                .execute("UPDATE t SET s = 'concurrent-rr' WHERE id = 1")
+                .unwrap();
+            let (after_rr, exec_rr) = run_point(&mut stmt, 1);
+            assert_eq!(exec_rr, 0, "{dialect:?}: RR stmt #2 fast");
+            assert_eq!(
+                after_rr[0][3],
+                format!("{:?}", Value::from_text("seven")),
+                "{dialect:?}: RepeatableRead must hide concurrent commit"
+            );
+            conn.execute("COMMIT").unwrap();
+
+            // ReadCommitted sees concurrent commit after renew_snapshot().
+            conn.set_isolation(Level::ReadCommitted);
+            let mut stmt_rc = warm_in(&conn, dialect);
+            conn.execute("BEGIN").unwrap();
+            let before_rc = stream_point(&mut stmt_rc, 1).expect("RC stmt #1 fast");
+            assert_eq!(
+                before_rc[0][3],
+                format!("{:?}", Value::from_text("concurrent-rr"))
+            );
+            writer
+                .execute("UPDATE t SET s = 'concurrent-rc' WHERE id = 1")
+                .unwrap();
+            conn.renew_snapshot().unwrap();
+            stmt_rc.reset().unwrap();
+            let after_rc = stream_point(&mut stmt_rc, 1).expect("RC stmt #2 fast");
+            assert_eq!(
+                after_rc[0][3],
+                format!("{:?}", Value::from_text("concurrent-rc")),
+                "{dialect:?}: ReadCommitted must see concurrent commit on statement #2"
+            );
+            conn.execute("COMMIT").unwrap();
+        }
+
+        // 2. Serializable write-skew on rowid table (both hit and miss/absent-key!).
+        for miss_case in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, _setup) = dialect.open(&dir);
+            let t1 = connect(&db);
+            let t2 = connect(&db);
+            t1.set_isolation(Level::Serializable);
+            t2.set_isolation(Level::Serializable);
+            let mut s1 = warm_in(&t1, dialect);
+            let mut s2 = warm_in(&t2, dialect);
+            t1.execute("BEGIN").unwrap();
+            t2.execute("BEGIN").unwrap();
+            if !miss_case {
+                let r1 = stream_point(&mut s1, 1).expect("SSI t1 read 1 fast");
+                let r2 = stream_point(&mut s2, 5).expect("SSI t2 read 5 fast");
+                assert_eq!(r1.len(), 1);
+                assert_eq!(r2.len(), 1);
+                t1.execute("UPDATE t SET s = 'skew1' WHERE id = 5").unwrap();
+                t2.execute("UPDATE t SET s = 'skew2' WHERE id = 1").unwrap();
+            } else {
+                // Absent-key write skew: T1 sees id=90 absent, inserts 91; T2 sees 91 absent, inserts 90.
+                let r1 = stream_point(&mut s1, 90).expect("SSI t1 miss 90 fast");
+                let r2 = stream_point(&mut s2, 91).expect("SSI t2 miss 91 fast");
+                assert!(r1.is_empty());
+                assert!(r2.is_empty());
+                t1.execute("INSERT INTO t VALUES (91, 1, 1.0, 'a', NULL)")
+                    .unwrap();
+                t2.execute("INSERT INTO t VALUES (90, 2, 2.0, 'b', NULL)")
+                    .unwrap();
+            }
+            t1.execute("COMMIT").unwrap();
+            let err = t2.execute("COMMIT");
+            assert!(
+                matches!(err, Err(LimboError::SerializationFailure)),
+                "{dialect:?} miss={miss_case}: expected SerializationFailure, got {err:?}"
+            );
+            let _ = t2.execute("ROLLBACK");
+        }
+
+        // 3. Serializable write-skew on UniqueIntBe8 table.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, _setup) = unique_int_keyed(&dir, dialect);
+            let t1 = connect(&db);
+            let t2 = connect(&db);
+            t1.set_isolation(Level::Serializable);
+            t2.set_isolation(Level::Serializable);
+            let mut s1 = t1.prepare(pgbench_sql(dialect)).unwrap();
+            let mut s2 = t2.prepare(pgbench_sql(dialect)).unwrap();
+            let _ = run_point(&mut s1, 0);
+            let _ = run_point(&mut s2, 1);
+            t1.execute("BEGIN").unwrap();
+            t2.execute("BEGIN").unwrap();
+            s1.reset().unwrap();
+            s2.reset().unwrap();
+            let r1 = stream_point(&mut s1, 0).expect("SSI 2-hop t1 fast");
+            let r2 = stream_point(&mut s2, 1).expect("SSI 2-hop t2 fast");
+            assert_eq!(r1.len(), 1);
+            assert_eq!(r2.len(), 1);
+            t1.execute("UPDATE pgbench_accounts SET abalance = 501 WHERE aid = 1")
+                .unwrap();
+            t2.execute("UPDATE pgbench_accounts SET abalance = 502 WHERE aid = 0")
+                .unwrap();
+            t1.execute("COMMIT").unwrap();
+            let err = t2.execute("COMMIT");
+            assert!(
+                matches!(err, Err(LimboError::SerializationFailure)),
+                "{dialect:?}: 2-hop SSI write skew must fail with SerializationFailure, got {err:?}"
+            );
+            let _ = t2.execute("ROLLBACK");
+        }
+    }
+}
+
+/// W3-1 (AC-NS.2.1, AC-NS.2.3): own-writes (same-table UPDATE/INSERT/DELETE, key-column UPDATE,
+/// cross-table writes like `tpcb`, `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`, and `ROLLBACK`) never
+/// return stale pre-write data and match VDBE bit-for-bit in both dialects.
+#[test]
+fn explicit_txn_own_writes_cross_table_savepoints_and_rollback_match_vdbe() {
+    let pgbench_sql = |d: Dialect| match d {
+        Dialect::Postgres => "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        Dialect::Sqlite => "SELECT abalance FROM pgbench_accounts WHERE aid = ?",
+    };
+    for dialect in DIALECTS {
+        // 1. Rowid table + auxiliary table (cross-table & same-table writes + savepoints).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (_db, conn) = dialect.open(&dir);
+            conn.execute(match dialect {
+                Dialect::Sqlite => "CREATE TABLE branches (bid INTEGER PRIMARY KEY, bal INTEGER)",
+                Dialect::Postgres => "CREATE TABLE branches (bid int8 PRIMARY KEY, bal int8)",
+            })
+            .unwrap();
+            conn.execute("INSERT INTO branches VALUES (1, 100)")
+                .unwrap();
+
+            let mut stmt = warm_in(&conn, dialect);
+            conn.execute("BEGIN").unwrap();
+            // Cross-table write (branches) followed by fast point read on t.
+            conn.execute("UPDATE branches SET bal = 200 WHERE bid = 1")
+                .unwrap();
+            let (r_cross, exec_cross) = run_point(&mut stmt, 1);
+            assert_eq!(
+                exec_cross, 0,
+                "{dialect:?}: cross-table write + fast read skips VDBE"
+            );
+            assert_eq!(r_cross, vdbe_rows(&conn, dialect.point(), 1));
+
+            // Same-table UPDATE, INSERT, DELETE + SAVEPOINT + ROLLBACK TO SAVEPOINT.
+            conn.execute("UPDATE t SET i = 99, s = 'own-upd' WHERE id = 1")
+                .unwrap();
+            let (r_upd, exec_upd) = run_point(&mut stmt, 1);
+            assert_eq!(exec_upd, 0, "{dialect:?}: same-table UPDATE + fast read");
+            assert_eq!(r_upd[0][1], format!("{:?}", Value::from_i64(99)));
+            assert_eq!(r_upd[0][3], format!("{:?}", Value::from_text("own-upd")));
+            assert_eq!(r_upd, vdbe_rows(&conn, dialect.point(), 1));
+
+            conn.execute("SAVEPOINT sp1").unwrap();
+            conn.execute("UPDATE t SET i = 777, s = 'sp-upd' WHERE id = 1")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (77, 77, 7.5, 'inserted', NULL)")
+                .unwrap();
+            conn.execute("DELETE FROM t WHERE id = 5").unwrap();
+
+            for id in [1i64, 77, 5] {
+                let want = vdbe_rows(&conn, dialect.point(), id);
+                stmt.reset().unwrap();
+                let got = stream_point(&mut stmt, id).expect("own-write inside savepoint fast");
+                assert_eq!(got, want, "{dialect:?}: savepoint own-write id={id}");
+            }
+
+            conn.execute("ROLLBACK TO sp1").unwrap();
+            // `ROLLBACK TO` bumps `prepare_context_generation` so statements prepared before the
+            // savepoint reprepare once against the restored schema, then resume 0-insn fast reads.
+            let (first_rb, _) = run_point(&mut stmt, 1);
+            assert_eq!(first_rb, vdbe_rows(&conn, dialect.point(), 1));
+            for id in [1i64, 77, 5] {
+                let want = vdbe_rows(&conn, dialect.point(), id);
+                let (got, executed) = run_point(&mut stmt, id);
+                assert_eq!(executed, 0, "{dialect:?}: post-ROLLBACK TO sp1 fast");
+                assert_eq!(got, want, "{dialect:?}: post-ROLLBACK TO sp1 id={id}");
+            }
+            assert_eq!(
+                run_point(&mut stmt, 1).0[0][1],
+                format!("{:?}", Value::from_i64(99))
+            );
+            assert!(run_point(&mut stmt, 77).0.is_empty());
+            assert_eq!(
+                run_point(&mut stmt, 5).0[0][3],
+                format!("{:?}", Value::from_text("five"))
+            );
+
+            conn.execute("ROLLBACK").unwrap();
+            let (after_rb, exec_rb) = run_point(&mut stmt, 1);
+            assert_eq!(exec_rb, 0);
+            assert_eq!(after_rb[0][1], format!("{:?}", Value::from_i64(7)));
+            assert_eq!(after_rb[0][3], format!("{:?}", Value::from_text("seven")));
+        }
+
+        // 2. UniqueIntBe8 table (`tpcb` shape: UPDATE accounts; SELECT abalance FROM accounts;).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (_db, conn) = unique_int_keyed(&dir, dialect);
+            let mut stmt = conn.prepare(pgbench_sql(dialect)).unwrap();
+            let _ = run_point(&mut stmt, 0);
+
+            conn.execute("BEGIN").unwrap();
+            conn.execute("UPDATE pgbench_accounts SET abalance = 9999 WHERE aid = 1")
+                .unwrap();
+            let (got, executed) = run_point(&mut stmt, 1);
+            assert_eq!(
+                executed, 0,
+                "{dialect:?}: tpcb UPDATE+SELECT on UniqueIntBe8 skips VDBE"
+            );
+            assert_eq!(got, vec![vec![format!("{:?}", Value::from_i64(9999))]]);
+            assert_eq!(got, vdbe_rows(&conn, pgbench_sql(dialect), 1));
+
+            conn.execute("SAVEPOINT sp_key").unwrap();
+            conn.execute("UPDATE pgbench_accounts SET aid = 4242 WHERE aid = 1")
+                .unwrap();
+            stmt.reset().unwrap();
+            assert!(
+                stream_point(&mut stmt, 1).unwrap().is_empty(),
+                "{dialect:?}: moved key 1 misses inside savepoint"
+            );
+            assert_eq!(
+                stream_point(&mut stmt, 4242).unwrap(),
+                vec![vec![format!("{:?}", Value::from_i64(9999))]]
+            );
+            conn.execute("ROLLBACK TO sp_key").unwrap();
+            let _ = run_point(&mut stmt, 4242);
+            stmt.reset().unwrap();
+            assert!(stream_point(&mut stmt, 4242).unwrap().is_empty());
+            assert_eq!(
+                stream_point(&mut stmt, 1).unwrap(),
+                vec![vec![format!("{:?}", Value::from_i64(9999))]]
+            );
+            conn.execute("ROLLBACK").unwrap();
+            assert_eq!(
+                run_point(&mut stmt, 1).0,
+                vec![vec![format!("{:?}", Value::from_i64(3))]]
+            );
+        }
+    }
+}
+
+/// W3-1 (T-T1.3.1): reading an unsynced deferred commit inside an explicit transaction via
+/// `try_stream_point_fast`, `step()`, or `try_stream_point_batch_fast` updates
+/// `Connection::last_dependency_ts()` identically to VDBE while the commit stays unsynced.
+#[test]
+fn explicit_txn_deferred_sync_updates_last_dependency_ts_like_vdbe() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open(&dir);
+    let storage = conn.versioned_storage().unwrap();
+    storage.sync_through(storage.newest()).unwrap();
+
+    let writer = connect(&db);
+    writer.set_versioned_deferred_sync(true);
+    writer
+        .execute("UPDATE t SET s = 'unsynced-1' WHERE id = 1")
+        .unwrap();
+    let ts1 = writer.last_versioned_commit_ts();
+    assert!(
+        storage.durable_published() < ts1,
+        "non-vacuity: ts1 starts undurable"
+    );
+
+    // Explicit txn reader under ReadCommitted + Deferred mode.
+    let reader = connect(&db);
+    reader.set_versioned_deferred_sync(true);
+    reader.set_isolation(Level::ReadCommitted);
+    let mut stmt = warm_in(&reader, Dialect::Sqlite);
+    reader.execute("BEGIN").unwrap();
+    let r1 = stream_point(&mut stmt, 1).expect("explicit deferred stream fast");
+    assert_eq!(r1[0][3], format!("{:?}", Value::from_text("unsynced-1")));
+    assert!(
+        reader.last_dependency_ts() >= ts1,
+        "explicit txn read must advance last_dependency_ts ({}) >= ts1 ({ts1})",
+        reader.last_dependency_ts()
+    );
+
+    // Second unsynced commit observed after renew_snapshot() via batch lookup.
+    writer
+        .execute("UPDATE t SET s = 'unsynced-2' WHERE id = 1")
+        .unwrap();
+    let ts2 = writer.last_versioned_commit_ts();
+    assert!(storage.durable_published() < ts2);
+    reader.renew_snapshot().unwrap();
+    stmt.reset().unwrap();
+    let (found, rows) = stream_batch(&mut stmt, &[1, 9]).expect("explicit deferred batch fast");
+    assert_eq!(found, 1);
+    assert_eq!(
+        rows[0][0][3],
+        format!("{:?}", Value::from_text("unsynced-2"))
+    );
+    assert!(rows[1].is_empty());
+    assert!(
+        reader.last_dependency_ts() >= ts2,
+        "explicit txn batch read must advance last_dependency_ts ({}) >= ts2 ({ts2})",
+        reader.last_dependency_ts()
+    );
+    reader.execute("COMMIT").unwrap();
+}
+
+/// W3-1 (AC-NS.2.1, T-NS.2.6, relentless-ceiling): `Statement::try_stream_point_batch_fast`
+/// matches VDBE bit-for-bit across hits, misses, NULLs, extremes, out-of-order columns,
+/// added-column defaults, overflow rows, both `rowid` and `UniqueIntBe8`, both dialects, autocommit
+/// and explicit transactions; allocates 0 heap bytes once warm; propagates visitor refusals cleanly
+/// and tracks SSI conflicts; and reports batch vs per-key release timing.
+#[test]
+fn batch_point_lookup_matches_vdbe_allocates_nothing_and_handles_errors() {
+    let pgbench_sql = |d: Dialect| match d {
+        Dialect::Postgres => "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        Dialect::Sqlite => "SELECT abalance FROM pgbench_accounts WHERE aid = ?",
+    };
+
+    for dialect in DIALECTS {
+        // 1. Rowid table: hits, misses, NULLs, extremes, added-column default, out-of-order cols,
+        //    overflow row, empty slice, autocommit & explicit txn.
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = dialect.open(&dir);
+        let big = "Z".repeat(6000);
+        let out_of_order = match dialect {
+            Dialect::Sqlite => {
+                conn.execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'def'")
+                    .unwrap();
+                conn.execute(format!(
+                    "INSERT INTO t VALUES (6, 6, 6.0, 'six', x'06', 'own'), (7, 7, 7.0, '{big}', x'07', 'ovf')"
+                ))
+                .unwrap();
+                "SELECT extra, s, id, r, b FROM t WHERE id = ?"
+            }
+            Dialect::Postgres => {
+                conn.execute(format!(
+                    "INSERT INTO t VALUES (6, 6, 6.0, 'six', '\\x06'), (7, 7, 7.0, '{big}', '\\x07')"
+                ))
+                .unwrap();
+                "SELECT s, id, r, b, i FROM t WHERE id = $1"
+            }
+        };
+        let mut stmt = conn.prepare(out_of_order).unwrap();
+        let _ = run_point(&mut stmt, 1);
+        stmt.reset().unwrap();
+
+        // Empty batch returns Ok(Some(0)).
+        assert_eq!(stream_batch(&mut stmt, &[]), Some((0, Vec::new())));
+
+        let batch_keys = [2i64, 9, 1, 3, 4, 5, 6, 7, 999, 1, 2];
+        let expected: Vec<Vec<Vec<String>>> = batch_keys
+            .iter()
+            .map(|&id| vdbe_rows(&conn, out_of_order, id))
+            .collect();
+        let expected_found = expected.iter().filter(|r| !r.is_empty()).count();
+
+        // Autocommit batch.
+        let (found_auto, got_auto) = stream_batch(&mut stmt, &batch_keys)
+            .unwrap_or_else(|| panic!("{dialect:?}: autocommit rowid batch must run fast"));
+        assert_eq!(found_auto, expected_found);
+        assert_eq!(got_auto, expected);
+
+        // Explicit txn batch.
+        conn.execute("BEGIN").unwrap();
+        let (found_tx, got_tx) = stream_batch(&mut stmt, &batch_keys)
+            .unwrap_or_else(|| panic!("{dialect:?}: explicit txn rowid batch must run fast"));
+        assert_eq!(found_tx, expected_found);
+        assert_eq!(got_tx, expected);
+        conn.execute("COMMIT").unwrap();
+
+        // Zero steady-state heap allocations for non-overflow keys (including NULLs & misses).
+        let warm_keys = [2i64, 9, 1, 3, 4, 5, 6, 999, 1, 2];
+        let mut warm_stmt = warm_in(&conn, dialect);
+        assert!(stream_batch(&mut warm_stmt, &warm_keys).is_some());
+        let mut seen_cols = 0usize;
+        let mut batch_found = None;
+        let allocs = allocations_in(|| {
+            batch_found = warm_stmt
+                .try_stream_point_batch_fast(&warm_keys, |_, _, _| {
+                    seen_cols += 1;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(batch_found, Some(8));
+        assert_eq!(seen_cols, 8 * 5);
+        assert_eq!(
+            allocs, 0,
+            "{dialect:?}: warm rowid batch allocated {allocs} bytes"
+        );
+
+        // Visitor refusal mid-batch fails cleanly until reset().
+        let mut visited = 0usize;
+        let err = warm_stmt.try_stream_point_batch_fast(&warm_keys, |k_idx, c_idx, _| {
+            visited += 1;
+            if k_idx == 2 && c_idx == 1 {
+                Err(LimboError::Interrupt)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(err, Err(LimboError::Interrupt)));
+        assert_eq!(
+            visited,
+            5 + 2,
+            "key 0 had 5 cols, key 1 missed, key 2 stopped at col 1"
+        );
+        assert_eq!(
+            warm_stmt
+                .try_stream_point_batch_fast(&warm_keys, |_, _, _| Ok(()))
+                .unwrap(),
+            None,
+            "failed batch statement declines until reset()"
+        );
+        warm_stmt.reset().unwrap();
+        assert_eq!(
+            warm_stmt
+                .try_stream_point_batch_fast(&warm_keys, |_, _, _| Ok(()))
+                .unwrap(),
+            Some(8)
+        );
+
+        // Const-key statement declines batch API.
+        let mut const_stmt = conn.prepare("SELECT id, s FROM t WHERE id = 1").unwrap();
+        let _ = const_stmt.run_collect_rows().unwrap();
+        const_stmt.reset().unwrap();
+        assert_eq!(
+            const_stmt
+                .try_stream_point_batch_fast(&[1, 2], |_, _, _| Ok(()))
+                .unwrap(),
+            None
+        );
+
+        // 2. UniqueIntBe8 table: batch hits, misses, metrics, zero allocations, autocommit & BEGIN.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (_db2, conn2) = unique_int_keyed(&dir2, dialect);
+        let mut u_stmt = conn2.prepare(pgbench_sql(dialect)).unwrap();
+        let _ = run_point(&mut u_stmt, 0);
+        u_stmt.reset().unwrap();
+
+        let u_keys = [i64::from(i32::MIN), 7, -1, 0, 999, 1, i64::from(i32::MAX)];
+        let u_want: Vec<Vec<Vec<String>>> = u_keys
+            .iter()
+            .map(|&aid| vdbe_rows(&conn2, pgbench_sql(dialect), aid))
+            .collect();
+        let u_want_found = u_want.iter().filter(|r| !r.is_empty()).count();
+
+        let before_m = u_stmt.metrics().clone();
+        let (u_found, u_got) = stream_batch(&mut u_stmt, &u_keys)
+            .unwrap_or_else(|| panic!("{dialect:?}: UniqueIntBe8 batch must run fast"));
+        assert_eq!(u_found, u_want_found);
+        assert_eq!(u_got, u_want);
+        let after_m = u_stmt.metrics();
+        assert_eq!(
+            after_m.rows_read - before_m.rows_read,
+            u64::try_from(u_want_found).unwrap()
+        );
+        assert_eq!(
+            after_m.btree_index_seeks - before_m.btree_index_seeks,
+            u64::try_from(u_keys.len()).unwrap()
+        );
+        assert_eq!(
+            after_m.btree_table_seeks - before_m.btree_table_seeks,
+            u64::try_from(u_want_found).unwrap()
+        );
+        assert_eq!(
+            after_m.btree_seeks - before_m.btree_seeks,
+            u64::try_from(u_keys.len() + u_want_found).unwrap()
+        );
+
+        // Zero warm allocations on UniqueIntBe8 batch.
+        conn2.set_isolation(Level::RepeatableRead);
+        conn2.execute("BEGIN").unwrap();
+        assert!(stream_batch(&mut u_stmt, &u_keys).is_some());
+        let allocs_u = allocations_in(|| {
+            let res = u_stmt
+                .try_stream_point_batch_fast(&u_keys, |_, _, _| Ok(()))
+                .unwrap();
+            assert_eq!(res, Some(u_want_found));
+        });
+        conn2.execute("COMMIT").unwrap();
+        assert_eq!(
+            allocs_u, 0,
+            "{dialect:?}: warm UniqueIntBe8 explicit-txn batch allocated {allocs_u}"
+        );
+    }
+
+    // 3. SSI write-skew detection through `try_stream_point_batch_fast` inside explicit `BEGIN`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _setup) = open(&dir);
+        let t1 = connect(&db);
+        let t2 = connect(&db);
+        t1.set_isolation(Level::Serializable);
+        t2.set_isolation(Level::Serializable);
+        let mut s1 = warm_in(&t1, Dialect::Sqlite);
+        let mut s2 = warm_in(&t2, Dialect::Sqlite);
+        t1.execute("BEGIN").unwrap();
+        t2.execute("BEGIN").unwrap();
+        assert_eq!(
+            s1.try_stream_point_batch_fast(&[1, 9], |_, _, _| Ok(()))
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            s2.try_stream_point_batch_fast(&[5, 9], |_, _, _| Ok(()))
+                .unwrap(),
+            Some(1)
+        );
+        t1.execute("UPDATE t SET s = 'b1' WHERE id = 5").unwrap();
+        t2.execute("UPDATE t SET s = 'b2' WHERE id = 1").unwrap();
+        t1.execute("COMMIT").unwrap();
+        let err = t2.execute("COMMIT");
+        assert!(
+            matches!(err, Err(LimboError::SerializationFailure)),
+            "SSI write skew via batch read must fail with SerializationFailure, got {err:?}"
+        );
+        let _ = t2.execute("ROLLBACK");
+    }
+}
+
+/// W3-1 (`relentless-ceiling`, AC-NS.2.1): multi-leaf release micro-benchmark and steady-state
+/// zero-allocation verification comparing 64-key `Statement::try_stream_point_batch_fast` against
+/// 64x `Statement::try_stream_point_fast` across both `rowid` (SQLite) and `UniqueIntBe8`
+/// (Postgres) in autocommit and explicit `BEGIN` (`RepeatableRead`).
+#[test]
+fn batch_point_lookup_release_microbench_and_zero_alloc() {
+    const N_ROWS: i64 = 8_192;
+    const BATCH_LEN: usize = 64;
+    const ROUNDS: usize = 400;
+
+    // Deterministic xorshift64 random keys spanning all leaves (multi-level B-link tree).
+    let mut keys = Vec::with_capacity(BATCH_LEN);
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..BATCH_LEN {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let k = i64::try_from(rng % u64::try_from(N_ROWS).unwrap()).unwrap() + 1;
+        keys.push(k);
+    }
+
+    // 1. Multi-leaf `rowid` table (SQLite).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bench-rowid.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open(
+            io,
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = connect(&db);
+        conn.execute(
+            "CREATE TABLE bench_r (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL, pad TEXT NOT NULL)",
+        )
+        .unwrap();
+        conn.execute("BEGIN").unwrap();
+        let mut ins = conn
+            .prepare("INSERT INTO bench_r VALUES (?, ?, ?)")
+            .unwrap();
+        let pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+        for i in 1..=N_ROWS {
+            ins.reset().unwrap();
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(i * 3))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::build_text(pad))
+                .unwrap();
+            ins.run_ignore_rows().unwrap();
+        }
+        conn.execute("COMMIT").unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT bal FROM bench_r WHERE id = ?")
+            .unwrap();
+        let _ = run_point(&mut stmt, 1);
+        stmt.reset().unwrap();
+        let insns_before = stmt.metrics().insn_executed;
+
+        // Warm caches & verify zero steady-state allocations.
+        let mut warm_sum = 0i64;
+        assert_eq!(
+            stmt.try_stream_point_batch_fast(&keys, |_, _, v| {
+                if let ValueRef::Numeric(amphora_engine::Numeric::Integer(n)) = v {
+                    warm_sum += n;
+                }
+                Ok(())
+            })
+            .unwrap(),
+            Some(BATCH_LEN)
+        );
+        let alloc_auto = allocations_in(|| {
+            let found = stmt
+                .try_stream_point_batch_fast(&keys, |_, _, _| Ok(()))
+                .unwrap();
+            assert_eq!(found, Some(BATCH_LEN));
+        });
+        assert_eq!(alloc_auto, 0, "multi-leaf rowid autocommit batch allocated");
+
+        let mut single_sum = 0i64;
+        let t0 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            for &k in &keys {
+                stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(k))
+                    .unwrap();
+                let hit = stmt
+                    .try_stream_point_fast(|_, v| {
+                        if let ValueRef::Numeric(amphora_engine::Numeric::Integer(n)) = v {
+                            single_sum += n;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(hit, Some(true));
+            }
+        }
+        let auto_single_ns = t0.elapsed().as_nanos() as f64 / (ROUNDS * BATCH_LEN) as f64;
+
+        let mut batch_sum = 0i64;
+        let t1 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            let found = stmt
+                .try_stream_point_batch_fast(&keys, |_, _, v| {
+                    if let ValueRef::Numeric(amphora_engine::Numeric::Integer(n)) = v {
+                        batch_sum += n;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(found, Some(BATCH_LEN));
+        }
+        let auto_batch_ns = t1.elapsed().as_nanos() as f64 / (ROUNDS * BATCH_LEN) as f64;
+        assert_eq!(batch_sum, single_sum);
+
+        // Explicit BEGIN (RepeatableRead).
+        conn.set_isolation(Level::RepeatableRead);
+        conn.execute("BEGIN").unwrap();
+        let _ = stmt
+            .try_stream_point_batch_fast(&keys, |_, _, _| Ok(()))
+            .unwrap();
+        let alloc_txn = allocations_in(|| {
+            let found = stmt
+                .try_stream_point_batch_fast(&keys, |_, _, _| Ok(()))
+                .unwrap();
+            assert_eq!(found, Some(BATCH_LEN));
+        });
+        assert_eq!(
+            alloc_txn, 0,
+            "multi-leaf rowid explicit-txn batch allocated"
+        );
+
+        let mut tx_single_sum = 0i64;
+        let t2 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            for &k in &keys {
+                stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(k))
+                    .unwrap();
+                let hit = stmt
+                    .try_stream_point_fast(|_, v| {
+                        if let ValueRef::Numeric(amphora_engine::Numeric::Integer(n)) = v {
+                            tx_single_sum += n;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(hit, Some(true));
+            }
+        }
+        let txn_single_ns = t2.elapsed().as_nanos() as f64 / (ROUNDS * BATCH_LEN) as f64;
+
+        let mut tx_batch_sum = 0i64;
+        let t3 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            let found = stmt
+                .try_stream_point_batch_fast(&keys, |_, _, v| {
+                    if let ValueRef::Numeric(amphora_engine::Numeric::Integer(n)) = v {
+                        tx_batch_sum += n;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(found, Some(BATCH_LEN));
+        }
+        let txn_batch_ns = t3.elapsed().as_nanos() as f64 / (ROUNDS * BATCH_LEN) as f64;
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(tx_batch_sum, tx_single_sum);
+        assert_eq!(tx_batch_sum, batch_sum);
+        assert_eq!(stmt.metrics().insn_executed, insns_before);
+
+        eprintln!(
+            "[W3-1 bench rowid 8192r/64k] auto: single={auto_single_ns:.1} ns/q, batch={auto_batch_ns:.1} ns/q ({:.2}x) | txn: single={txn_single_ns:.1} ns/q, batch={txn_batch_ns:.1} ns/q ({:.2}x)",
+            auto_single_ns / auto_batch_ns,
+            txn_single_ns / txn_batch_ns,
+        );
+    }
+
+    // 2. Multi-leaf `UniqueIntBe8` table (Postgres `pgbench_accounts` shape).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bench-unique.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open(
+            io,
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(PostgresDialect::new())),
+        )
+        .unwrap();
+        let conn = connect(&db);
+        conn.execute(
+            "CREATE TABLE pgbench_accounts (aid INT PRIMARY KEY, bid INT, abalance INT, filler CHAR(84))",
+        )
+        .unwrap();
+        conn.execute("BEGIN").unwrap();
+        let mut ins = conn
+            .prepare("INSERT INTO pgbench_accounts VALUES ($1, 1, $2, $3)")
+            .unwrap();
+        let pad = "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp";
+        for i in 1..=N_ROWS {
+            ins.reset().unwrap();
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(i * 5))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::build_text(pad))
+                .unwrap();
+            ins.run_ignore_rows().unwrap();
+        }
+        conn.execute("COMMIT").unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT abalance FROM pgbench_accounts WHERE aid = $1")
+            .unwrap();
+        let _ = run_point(&mut stmt, 1);
+        stmt.reset().unwrap();
+        let insns_before = stmt.metrics().insn_executed;
+
+        assert_eq!(
+            stmt.try_stream_point_batch_fast(&keys, |_, _, _| Ok(()))
+                .unwrap(),
+            Some(BATCH_LEN)
+        );
+        let alloc_auto = allocations_in(|| {
+            let found = stmt
+                .try_stream_point_batch_fast(&keys, |_, _, _| Ok(()))
+                .unwrap();
+            assert_eq!(found, Some(BATCH_LEN));
+        });
+        assert_eq!(
+            alloc_auto, 0,
+            "multi-leaf UniqueIntBe8 autocommit batch allocated"
+        );
+
+        let mut single_sum = 0i64;
+        let t0 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            for &k in &keys {
+                stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(k))
+                    .unwrap();
+                let hit = stmt
+                    .try_stream_point_fast(|_, v| {
+                        if let ValueRef::Numeric(amphora_engine::Numeric::Integer(n)) = v {
+                            single_sum += n;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(hit, Some(true));
+            }
+        }
+        let auto_single_ns = t0.elapsed().as_nanos() as f64 / (ROUNDS * BATCH_LEN) as f64;
+
+        let mut batch_sum = 0i64;
+        let t1 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            let found = stmt
+                .try_stream_point_batch_fast(&keys, |_, _, v| {
+                    if let ValueRef::Numeric(amphora_engine::Numeric::Integer(n)) = v {
+                        batch_sum += n;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(found, Some(BATCH_LEN));
+        }
+        let auto_batch_ns = t1.elapsed().as_nanos() as f64 / (ROUNDS * BATCH_LEN) as f64;
+        assert_eq!(batch_sum, single_sum);
+
+        conn.set_isolation(Level::RepeatableRead);
+        conn.execute("BEGIN").unwrap();
+        let _ = stmt
+            .try_stream_point_batch_fast(&keys, |_, _, _| Ok(()))
+            .unwrap();
+        let alloc_txn = allocations_in(|| {
+            let found = stmt
+                .try_stream_point_batch_fast(&keys, |_, _, _| Ok(()))
+                .unwrap();
+            assert_eq!(found, Some(BATCH_LEN));
+        });
+        assert_eq!(
+            alloc_txn, 0,
+            "multi-leaf UniqueIntBe8 explicit-txn batch allocated"
+        );
+
+        let mut tx_single_sum = 0i64;
+        let t2 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            for &k in &keys {
+                stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(k))
+                    .unwrap();
+                let hit = stmt
+                    .try_stream_point_fast(|_, v| {
+                        if let ValueRef::Numeric(amphora_engine::Numeric::Integer(n)) = v {
+                            tx_single_sum += n;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(hit, Some(true));
+            }
+        }
+        let txn_single_ns = t2.elapsed().as_nanos() as f64 / (ROUNDS * BATCH_LEN) as f64;
+
+        let mut tx_batch_sum = 0i64;
+        let t3 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            let found = stmt
+                .try_stream_point_batch_fast(&keys, |_, _, v| {
+                    if let ValueRef::Numeric(amphora_engine::Numeric::Integer(n)) = v {
+                        tx_batch_sum += n;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(found, Some(BATCH_LEN));
+        }
+        let txn_batch_ns = t3.elapsed().as_nanos() as f64 / (ROUNDS * BATCH_LEN) as f64;
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(tx_batch_sum, tx_single_sum);
+        assert_eq!(tx_batch_sum, batch_sum);
+        assert_eq!(stmt.metrics().insn_executed, insns_before);
+
+        eprintln!(
+            "[W3-1 bench UniqueIntBe8 8192r/64k] auto: single={auto_single_ns:.1} ns/q, batch={auto_batch_ns:.1} ns/q ({:.2}x) | txn: single={txn_single_ns:.1} ns/q, batch={txn_batch_ns:.1} ns/q ({:.2}x)",
+            auto_single_ns / auto_batch_ns,
+            txn_single_ns / txn_batch_ns,
+        );
+    }
 }

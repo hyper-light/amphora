@@ -15,7 +15,9 @@
 //! when its first cursor brings it ([`encode_order`]), so a reopened database orders the tree as
 //! before it replays a row of it.
 
-use super::blink::{Comparator, Descender};
+use super::blink::{
+    batch_wave_width, Comparator, Descender, RoutedProbeOutcome, WaveRoute, MAX_BATCH_WAVE,
+};
 use super::cursor::{rowid_key, Access, KeyOrder, SharedTxn, VersionedCursor};
 use super::disk::{Disk, Files, Simulated};
 use super::durable::Database as VDatabase;
@@ -841,7 +843,7 @@ impl Drop for ReadBurstGuard<'_> {
     }
 }
 
-/// Outcome of [`Switch::read_rowid_point_fast`].
+/// Outcome of [`Switch::read_rowid_point_fast`] and [`Switch::read_rowid_point_in_txn`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FastRowidOutcome {
     /// Target rowid found and decoded directly into the statement's output registers.
@@ -851,6 +853,53 @@ pub(crate) enum FastRowidOutcome {
     /// Precondition not met (explicit tx, schema mismatch, overflow row, unsafe SSI snapshot);
     /// caller falls back transparently to standard VDBE execution.
     Fallback,
+}
+
+/// Context passed to [`Switch::read_rowid_point_batch_fast`].
+pub(crate) struct FastBatchSpec<'a> {
+    pub(crate) in_txn: bool,
+    pub(crate) route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+    pub(crate) schema_cookie: u32,
+    pub(crate) keys: &'a [i64],
+}
+
+/// Internal per-batch execution state shared across wave loops in [`Switch::read_point_batch_on_route`].
+struct BatchExecCtx<'a> {
+    route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+    keys: &'a [i64],
+    snap: &'a Snapshot,
+    track: Option<(&'a SharedTxn, u64)>,
+    ssi_seq_before: Option<u64>,
+    is_interrupted: &'a dyn Fn() -> bool,
+}
+
+/// Parameters for finishing one overflow row inside a batch lookup.
+struct OverflowBatchRow<'a> {
+    snap: &'a Snapshot,
+    table_tree: u64,
+    key8: &'a [u8; 8],
+    key_idx: usize,
+    key: i64,
+    rowid: i64,
+}
+
+/// Outcome of [`Switch::read_rowid_point_batch_fast`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchPointOutcome {
+    /// All keys in the batch completed; `found` rows matched and were streamed to the caller.
+    Served { found: usize },
+    /// Preconditions failed before any row was emitted; caller falls back transparently.
+    Fallback,
+}
+
+/// Validated explicit-transaction read snapshot prepared for one or batched fast point lookups.
+struct PreparedTxnRead {
+    shared: SharedTxn,
+    txn_id: u64,
+    snap: Snapshot,
+    seen: Ts,
+    tracks_reads: bool,
+    opened_txn: bool,
 }
 
 /// What an analytic statement answered by a column copy reads at ([`Switch::reading`]).
@@ -2352,7 +2401,8 @@ impl Switch {
             SyncMode::Full => true,
             SyncMode::Off | SyncMode::Deferred => false,
         };
-        if (durable_read && self.owes.load(Ordering::Acquire) != 0)
+        if self.db.v.escrow_table().is_some()
+            || (durable_read && self.owes.load(Ordering::Acquire) != 0)
             || !self.storage.schema_cookie_matches(schema_cookie)
         {
             return Ok(FastRowidOutcome::Fallback);
@@ -2366,26 +2416,8 @@ impl Switch {
         } else {
             None
         };
-        let workers = self.db.v.clock.snap_workers();
-        let slot = match cache.leased_slot.as_ref() {
-            Some((held_workers, slot)) if Arc::ptr_eq(held_workers, workers) => *slot,
-            _ => {
-                if let Some((old_workers, old_slot)) = cache.leased_slot.take() {
-                    old_workers.release_read_snapshot_slot(old_slot);
-                }
-                let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
-                let hint = if raw_hint == usize::MAX {
-                    None
-                } else {
-                    Some(raw_hint)
-                };
-                let Ok(acquired) = self.db.v.clock.acquire_leased_read_slot(hint) else {
-                    return Ok(FastRowidOutcome::Fallback);
-                };
-                self.last_snap_slot.store(acquired, Ordering::Relaxed);
-                cache.leased_slot = Some((Arc::clone(workers), acquired));
-                acquired
-            }
+        let Some(slot) = self.acquire_or_reuse_fast_slot(cache) else {
+            return Ok(FastRowidOutcome::Fallback);
         };
         #[cfg(test)]
         self.fast_read_paused();
@@ -2417,7 +2449,7 @@ impl Switch {
             return Ok(FastRowidOutcome::Fallback);
         }
 
-        let outcome = self.read_point_on_route(route, key, &snap, cache, decode)?;
+        let (outcome, _) = self.read_point_on_route_with_rowid(route, key, &snap, cache, decode)?;
         drop(guard);
         if outcome == FastRowidOutcome::Fallback {
             return Ok(outcome);
@@ -2435,24 +2467,369 @@ impl Switch {
         Ok(outcome)
     }
 
-    /// Reads one point lookup along `route` at `snap`: either directly on the table tree or in
-    /// two hops through a verified [`KeyOrder::UniqueIntBe8`] index tree.
     #[inline]
-    fn read_point_on_route(
+    fn acquire_or_reuse_fast_slot(&self, cache: &mut FastRowidCache) -> Option<usize> {
+        let workers = self.db.v.clock.snap_workers();
+        match cache.leased_slot.as_ref() {
+            Some((held_workers, slot)) if Arc::ptr_eq(held_workers, workers) => Some(*slot),
+            _ => {
+                if let Some((old_workers, old_slot)) = cache.leased_slot.take() {
+                    old_workers.release_read_snapshot_slot(old_slot);
+                }
+                let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
+                let hint = if raw_hint == usize::MAX {
+                    None
+                } else {
+                    Some(raw_hint)
+                };
+                let acquired = self.db.v.clock.acquire_leased_read_slot(hint).ok()?;
+                self.last_snap_slot.store(acquired, Ordering::Relaxed);
+                cache.leased_slot = Some((Arc::clone(workers), acquired));
+                Some(acquired)
+            }
+        }
+    }
+
+    /// Cheap pre-check before opening a pager read transaction for statement #1 inside an explicit
+    /// `BEGIN` block (`Statement::fast_point_eligibility`).
+    #[inline]
+    pub(crate) fn can_fast_read_in_txn(&self, schema_cookie: u32) -> bool {
+        if self.db.v.escrow_table().is_some() || !self.storage.schema_cookie_matches(schema_cookie)
+        {
+            return false;
+        }
+        let state = self.state.lock();
+        !matches!(state.tx, ActiveTx::ReadOnlySnap { .. })
+            && state.failed.is_none()
+            && state.made.is_empty()
+            && state.dropped.is_empty()
+            && state.undone.is_empty()
+    }
+
+    /// Resolves (or lazily opens for statement #1 of an explicit `BEGIN`) the active
+    /// [`SharedTxn`] snapshot, settling any unsettled `FULL` snapshot and re-validating
+    /// `schema_cookie` after snapshot pinning. Rolls back any newly opened transaction on decline
+    /// or failure so callers never observe a half-open state.
+    fn prepare_txn_fast_read(&self, schema_cookie: u32) -> Result<Option<PreparedTxnRead>> {
+        if self.db.v.escrow_table().is_some() || !self.storage.schema_cookie_matches(schema_cookie)
+        {
+            return Ok(None);
+        }
+        let (shared, opened_txn) = {
+            let mut state = self.state.lock();
+            if matches!(state.tx, ActiveTx::ReadOnlySnap { .. })
+                || state.failed.is_some()
+                || !state.made.is_empty()
+                || !state.dropped.is_empty()
+                || !state.undone.is_empty()
+            {
+                return Ok(None);
+            }
+            match &state.tx {
+                ActiveTx::Txn(txn) => (txn.clone(), false),
+                ActiveTx::None => (
+                    self.txn_locked(&mut state, false, Opening::InTransaction)?,
+                    true,
+                ),
+                ActiveTx::ReadOnlySnap { .. } => return Ok(None),
+            }
+        };
+        let rollback_if_opened = |opened: bool| {
+            if opened {
+                let _ = self.finish(true);
+            }
+        };
+        let (txn_id, snap, seen, tracks_reads) = {
+            let guard = shared.lock();
+            let Some(txn) = guard.as_ref() else {
+                drop(guard);
+                rollback_if_opened(opened_txn);
+                return Ok(None);
+            };
+            if txn.has_buffered_writes() || txn.holds_escrow() || txn.takes_unsealed_renewal() {
+                drop(guard);
+                rollback_if_opened(opened_txn);
+                return Ok(None);
+            }
+            (
+                txn.id,
+                txn.snapshot(),
+                txn.start.max(txn.max_seen_ts()),
+                txn.tracks_reads(),
+            )
+        };
+        if self.read_waits(seen) {
+            if let Err(e) = self.settle_durable(seen) {
+                rollback_if_opened(opened_txn);
+                return Err(e);
+            }
+            let still_open = {
+                let state = self.state.lock();
+                matches!(&state.tx, ActiveTx::Txn(cur) if Arc::ptr_eq(cur, &shared))
+                    && shared.lock().as_ref().is_some_and(|txn| txn.id == txn_id)
+            };
+            if !still_open {
+                rollback_if_opened(opened_txn);
+                return Err(LimboError::TxError(
+                    "versioned storage: the connection's transaction ended while a read waited for its snapshot to be durable".into(),
+                ));
+            }
+        }
+        if !self.storage.schema_cookie_matches(schema_cookie) {
+            rollback_if_opened(opened_txn);
+            return Ok(None);
+        }
+        Ok(Some(PreparedTxnRead {
+            shared,
+            txn_id,
+            snap,
+            seen,
+            tracks_reads,
+            opened_txn,
+        }))
+    }
+
+    #[inline]
+    fn record_point_read_on_txn(
         &self,
+        txn: &mut Txn,
         route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
         key: i64,
+        found_rowid: Option<i64>,
+    ) -> Result<()> {
+        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
+        match route {
+            PointLookupRoute::Rowid { table_root } => {
+                let tree = tree_of(table_root)?;
+                let key8 = rowid_key(key);
+                self.db.v.keep_point(txn, tree, &key8)
+            }
+            PointLookupRoute::UniqueIntIndex {
+                index_root,
+                table_root,
+            } => {
+                let index_tree = tree_of(index_root)?;
+                let key8 = rowid_key(key);
+                self.db.v.keep_point(txn, index_tree, &key8)?;
+                if let Some(rowid) = found_rowid {
+                    let table_tree = tree_of(table_root)?;
+                    let rowid8 = rowid_key(rowid);
+                    self.db.v.keep_point(txn, table_tree, &rowid8)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Executes a single-table point lookup inside an active explicit (or pipelined) transaction
+    /// directly on the transaction's already-pinned MVCC snapshot (`snap.own = Some(txn.id)`),
+    /// seeing in-place own-writes and savepoint rollbacks accurately, recording exact `keep_point`
+    /// read tracking whenever `txn.tracks_reads()` holds (SSI / Precision), and advancing
+    /// `last_read_snapshot_ts` / `last_dependency_ts` identically to VDBE. Returns `(outcome,
+    /// opened_txn)` so the caller can atomically roll back a statement-#1 open on interrupt.
+    pub(crate) fn read_rowid_point_in_txn(
+        &self,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        schema_cookie: u32,
+        key: i64,
+        cache: &mut FastRowidCache,
+        decode: impl FnMut(i64, &[u8]) -> Result<()>,
+    ) -> Result<(FastRowidOutcome, bool)> {
+        let Some(prep) = self.prepare_txn_fast_read(schema_cookie)? else {
+            return Ok((FastRowidOutcome::Fallback, false));
+        };
+        let res = self.read_point_on_route_with_rowid(route, key, &prep.snap, cache, decode);
+        let (outcome, found_rowid) = match res {
+            Ok((FastRowidOutcome::Fallback, _)) => {
+                if prep.opened_txn {
+                    let _ = self.finish(true);
+                }
+                return Ok((FastRowidOutcome::Fallback, false));
+            }
+            Ok(pair) => pair,
+            Err(err) => {
+                if prep.opened_txn {
+                    let _ = self.finish(true);
+                }
+                return Err(err);
+            }
+        };
+        if prep.tracks_reads {
+            let tracked = {
+                let mut guard = prep.shared.lock();
+                match guard.as_mut() {
+                    Some(txn) if txn.id == prep.txn_id => {
+                        self.record_point_read_on_txn(txn, route, key, found_rowid)
+                    }
+                    _ => Err(LimboError::TxError(
+                        "versioned storage: transaction ended during point read".into(),
+                    )),
+                }
+            };
+            if let Err(err) = tracked {
+                if prep.opened_txn {
+                    let _ = self.finish(true);
+                }
+                return Err(err);
+            }
+        }
+        if self.sync_mode() == SyncMode::Off {
+            self.db.record_unflushed_external(prep.seen);
+        }
+        self.read_at(prep.seen);
+        Ok((outcome, prep.opened_txn))
+    }
+
+    /// Executes a batch of integer point lookups for `spec.keys` against ONE pinned snapshot
+    /// (either an autocommit leased snapshot or the connection's active explicit transaction
+    /// snapshot) using staged hardware-derived B-link waves (`blink::Tree::route_batch_u64` +
+    /// `probe_routed_u64_with`), streaming each hit to `on_row(key_idx, key, rowid, record_bytes)`
+    /// in strict ascending `key_idx` order.
+    pub(crate) fn read_rowid_point_batch_fast(
+        &self,
+        spec: FastBatchSpec<'_>,
+        cache: &mut FastRowidCache,
+        row_buf: &mut Vec<u8>,
+        is_interrupted: &dyn Fn() -> bool,
+        mut on_txn_ready: impl FnMut(bool),
+        on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
+    ) -> Result<BatchPointOutcome> {
+        let FastBatchSpec {
+            in_txn,
+            route,
+            schema_cookie,
+            keys,
+        } = spec;
+        if in_txn {
+            let Some(prep) = self.prepare_txn_fast_read(schema_cookie)? else {
+                return Ok(BatchPointOutcome::Fallback);
+            };
+            if !self.ensure_route_trees(route, &prep.snap, cache) {
+                if prep.opened_txn {
+                    let _ = self.finish(true);
+                }
+                return Ok(BatchPointOutcome::Fallback);
+            }
+            if is_interrupted() {
+                if prep.opened_txn {
+                    let _ = self.finish(true);
+                }
+                return Err(LimboError::Interrupt);
+            }
+            on_txn_ready(prep.opened_txn);
+            let track = if prep.tracks_reads {
+                Some((&prep.shared, prep.txn_id))
+            } else {
+                None
+            };
+            let found = self.read_point_batch_on_route(
+                BatchExecCtx {
+                    route,
+                    keys,
+                    snap: &prep.snap,
+                    track,
+                    ssi_seq_before: None,
+                    is_interrupted,
+                },
+                cache,
+                row_buf,
+                on_row,
+            )?;
+            if self.sync_mode() == SyncMode::Off {
+                self.db.record_unflushed_external(prep.seen);
+            }
+            self.read_at(prep.seen);
+            return Ok(BatchPointOutcome::Served { found });
+        }
+
+        let mode = self.sync_mode();
+        let durable_read = match mode {
+            SyncMode::Full => true,
+            SyncMode::Off | SyncMode::Deferred => false,
+        };
+        if self.db.v.escrow_table().is_some()
+            || (durable_read && self.owes.load(Ordering::Acquire) != 0)
+            || !self.storage.schema_cookie_matches(schema_cookie)
+        {
+            return Ok(BatchPointOutcome::Fallback);
+        }
+        let (idle_clean, is_ssi) = self.state.fast_flags();
+        if !idle_clean {
+            return Ok(BatchPointOutcome::Fallback);
+        }
+        let seq_before = is_ssi.then(|| self.db.v.clock.out_first_seq());
+        let Some(slot) = self.acquire_or_reuse_fast_slot(cache) else {
+            return Ok(BatchPointOutcome::Fallback);
+        };
+        #[cfg(test)]
+        self.fast_read_paused();
+        let pinned = if durable_read {
+            self.db.v.clock.pin_leased_durable_read_snapshot(slot)?
+        } else {
+            self.db.v.clock.pin_leased_latest_read_snapshot(slot)?
+        };
+        let Some(snap) = pinned else {
+            return Ok(BatchPointOutcome::Fallback);
+        };
+
+        struct LeasedUnpinGuard<'a>(&'a Clock, usize);
+        impl Drop for LeasedUnpinGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.unpin_leased_read_snapshot(self.1);
+            }
+        }
+        let guard = LeasedUnpinGuard(&self.db.v.clock, slot);
+
+        let safe = self.storage.schema_cookie_matches(schema_cookie)
+            && !(durable_read && self.needs_latest_snapshot(snap.start, false))
+            && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
+        if !safe || !self.ensure_route_trees(route, &snap, cache) {
+            return Ok(BatchPointOutcome::Fallback);
+        }
+
+        let found = self.read_point_batch_on_route(
+            BatchExecCtx {
+                route,
+                keys,
+                snap: &snap,
+                track: None,
+                ssi_seq_before: seq_before,
+                is_interrupted,
+            },
+            cache,
+            row_buf,
+            on_row,
+        )?;
+        drop(guard);
+        if let Some(before) = seq_before {
+            if self.db.v.clock.out_first_seq() != before {
+                self.refused();
+                return Err(LimboError::SerializationFailure);
+            }
+        }
+        if mode == SyncMode::Off {
+            self.db.record_unflushed_external(snap.start);
+        }
+        self.read_at(snap.start);
+        Ok(BatchPointOutcome::Served { found })
+    }
+
+    /// Ensures the cached [`HeldTree`] handle(s) for `route` are valid at `snap` (and, for 2-hop
+    /// routes, verifies `KeyOrder::UniqueIntBe8` on the index tree) BEFORE a batch emits any row.
+    fn ensure_route_trees(
+        &self,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
         snap: &Snapshot,
         cache: &mut FastRowidCache,
-        mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
-    ) -> Result<FastRowidOutcome> {
+    ) -> bool {
         use crate::vdbe::rowid_point_lookup::PointLookupRoute;
         match route {
             PointLookupRoute::Rowid { table_root } => {
                 let Ok(tree) = tree_of(table_root) else {
-                    return Ok(FastRowidOutcome::Fallback);
+                    return false;
                 };
-                self.read_point_on(tree, key, snap, cache, |val_bytes| decode(key, val_bytes))
+                self.ensure_table_tree(tree, snap, cache)
             }
             PointLookupRoute::UniqueIntIndex {
                 index_root,
@@ -2460,40 +2837,662 @@ impl Switch {
             } => {
                 let (Ok(index_tree), Ok(table_tree)) = (tree_of(index_root), tree_of(table_root))
                 else {
-                    return Ok(FastRowidOutcome::Fallback);
+                    return false;
                 };
-                let idx_cache = cache
-                    .index
-                    .get_or_insert_with(|| Box::new(FastIndexCache::default()));
-                let held = idx_cache.tree_id == index_tree
-                    && idx_cache
-                        .vtree
-                        .as_ref()
-                        .is_some_and(|h| h.current(&self.db.v, Some(snap.start)).is_some());
-                if !held {
-                    let is_unique_int = self
-                        .storage
-                        .orders
-                        .read()
-                        .get(&index_tree)
-                        .and_then(|slot| slot.get())
-                        .is_some_and(|order| matches!(order, KeyOrder::UniqueIntBe8(_)));
-                    if !is_unique_int {
-                        return Ok(FastRowidOutcome::Fallback);
+                self.ensure_index_tree(index_tree, snap, cache)
+                    && self.ensure_table_tree(table_tree, snap, cache)
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure_table_tree(&self, tree: u64, snap: &Snapshot, cache: &mut FastRowidCache) -> bool {
+        let held = cache.tree_id == tree
+            && cache
+                .vtree
+                .as_ref()
+                .is_some_and(|h| h.current(&self.db.v, Some(snap.start)).is_some());
+        if !held {
+            let Ok(vt) = self.db.v.tree_arc(tree, snap) else {
+                return false;
+            };
+            cache.tree_id = tree;
+            cache.vtree = Some(vt);
+            cache.descender = Descender::new();
+        }
+        cache
+            .vtree
+            .as_ref()
+            .is_some_and(|h| h.current(&self.db.v, Some(snap.start)).is_some())
+    }
+
+    #[inline]
+    fn ensure_index_tree(
+        &self,
+        index_tree: u64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+    ) -> bool {
+        let idx_cache = cache
+            .index
+            .get_or_insert_with(|| Box::new(FastIndexCache::default()));
+        let held = idx_cache.tree_id == index_tree
+            && idx_cache
+                .vtree
+                .as_ref()
+                .is_some_and(|h| h.current(&self.db.v, Some(snap.start)).is_some());
+        if !held {
+            let is_unique_int = self
+                .storage
+                .orders
+                .read()
+                .get(&index_tree)
+                .and_then(|slot| slot.get())
+                .is_some_and(|order| matches!(order, KeyOrder::UniqueIntBe8(_)));
+            if !is_unique_int {
+                return false;
+            }
+            let Ok(vt) = self.db.v.tree_arc(index_tree, snap) else {
+                return false;
+            };
+            idx_cache.tree_id = index_tree;
+            idx_cache.vtree = Some(vt);
+            idx_cache.descender = Descender::new();
+        }
+        idx_cache
+            .vtree
+            .as_ref()
+            .is_some_and(|h| h.current(&self.db.v, Some(snap.start)).is_some())
+    }
+
+    /// Joins overflow chunks into `row_buf` for an inline cell prefix that reached
+    /// `overflow::inline_len`, invokes `on_row`, and contracts `row_buf` under CLRS §17.4 so a
+    /// rare large row does not bloat long-lived statement buffers.
+    #[cold]
+    fn finish_overflow_batch_row(
+        &self,
+        d: &mut Descender,
+        ovf: OverflowBatchRow<'_>,
+        row_buf: &mut Vec<u8>,
+        on_row: &mut impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.db
+            .join(d, ovf.snap, ovf.table_tree, ovf.key8, row_buf)?;
+        let res = on_row(ovf.key_idx, ovf.key, ovf.rowid, row_buf);
+        let retain_cap = super::page::MAX_CELL.saturating_mul(4);
+        if row_buf.capacity() > retain_cap {
+            row_buf.clear();
+            row_buf.shrink_to(super::page::MAX_CELL);
+        }
+        res
+    }
+
+    fn read_point_batch_on_route(
+        &self,
+        ctx: BatchExecCtx<'_>,
+        cache: &mut FastRowidCache,
+        row_buf: &mut Vec<u8>,
+        mut on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
+        let BatchExecCtx {
+            route,
+            keys,
+            snap,
+            track,
+            ssi_seq_before,
+            is_interrupted,
+        } = ctx;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let wave_width = batch_wave_width();
+        let mut found_total = 0usize;
+        match route {
+            PointLookupRoute::Rowid { table_root } => {
+                let table_tree = tree_of(table_root)?;
+                let Some(tbl_vt) = cache
+                    .vtree
+                    .as_ref()
+                    .and_then(|h| h.current(&self.db.v, Some(snap.start)))
+                else {
+                    return Err(LimboError::InternalError(
+                        "versioned storage: batch table tree missing after check".into(),
+                    ));
+                };
+                let needs_gy = tbl_vt.needs_graveyard(snap.start);
+                let mut keys_be = [0u64; MAX_BATCH_WAVE];
+                let mut routes = [WaveRoute::default(); MAX_BATCH_WAVE];
+                let mut refreshed = [None; MAX_BATCH_WAVE];
+
+                let mut base = 0usize;
+                while base < keys.len() {
+                    if is_interrupted() {
+                        return Err(LimboError::Interrupt);
                     }
-                    let Ok(vt) = self.db.v.tree_arc(index_tree, snap) else {
-                        return Ok(FastRowidOutcome::Fallback);
+                    if let Some(before) = ssi_seq_before {
+                        if self.db.v.clock.out_first_seq() != before {
+                            self.refused();
+                            return Err(LimboError::SerializationFailure);
+                        }
+                    }
+                    let end = base.saturating_add(wave_width).min(keys.len());
+                    let Some(wave_keys) = keys.get(base..end) else {
+                        break;
                     };
-                    idx_cache.tree_id = index_tree;
-                    idx_cache.vtree = Some(vt);
-                    idx_cache.descender = Descender::new();
+                    let w = wave_keys.len();
+                    for (slot, &k) in keys_be.iter_mut().take(w).zip(wave_keys.iter()) {
+                        *slot = u64::from_be_bytes(rowid_key(k));
+                    }
+                    if let Some((shared, txn_id)) = track {
+                        let mut guard = shared.lock();
+                        let txn = guard.as_mut().filter(|t| t.id == txn_id).ok_or_else(|| {
+                            LimboError::TxError(
+                                "versioned storage: transaction ended during batch read".into(),
+                            )
+                        })?;
+                        for &k in wave_keys {
+                            let key8 = rowid_key(k);
+                            self.db.v.keep_point(txn, table_tree, &key8)?;
+                        }
+                    }
+                    let Some(keys_be_slice) = keys_be.get(..w) else {
+                        break;
+                    };
+                    let Some(routes_slice) = routes.get_mut(..w) else {
+                        break;
+                    };
+                    tbl_vt.tree().route_batch_u64(
+                        &self.db.v.pool,
+                        &mut cache.descender,
+                        keys_be_slice,
+                        routes_slice,
+                    )?;
+                    let mut prev_leaf: u64 = 0;
+                    let mut prev_fid: Option<super::seqlock_pool::FrameId> = None;
+                    for i in 0..w {
+                        let Some(&key) = wave_keys.get(i) else {
+                            break;
+                        };
+                        let Some(mut route_i) = routes.get(i).copied() else {
+                            break;
+                        };
+                        if route_i.leaf_hint.is_none()
+                            && route_i.leaf_page != 0
+                            && route_i.leaf_page == prev_leaf
+                        {
+                            route_i.leaf_hint = prev_fid;
+                        }
+                        let key_idx = base.saturating_add(i);
+                        let key8 = rowid_key(key);
+                        let mut overflowed = false;
+                        let (probe, fid) = tbl_vt.tree().probe_routed_u64_with(
+                            &self.db.v.pool,
+                            &mut cache.descender,
+                            &route_i,
+                            snap.start,
+                            |val_bytes| {
+                                if overflow::continues(&key8, val_bytes) {
+                                    row_buf.clear();
+                                    row_buf.extend_from_slice(val_bytes);
+                                    overflowed = true;
+                                    Ok(())
+                                } else {
+                                    on_row(key_idx, key, key, val_bytes)
+                                }
+                            },
+                        )?;
+                        if let Some(ref_slot) = refreshed.get_mut(i) {
+                            *ref_slot = fid;
+                        }
+                        if route_i.leaf_page != 0 {
+                            prev_leaf = route_i.leaf_page;
+                            prev_fid = fid.or(route_i.leaf_hint);
+                        }
+                        match probe {
+                            RoutedProbeOutcome::FoundInline => {
+                                if overflowed {
+                                    self.finish_overflow_batch_row(
+                                        &mut cache.descender,
+                                        OverflowBatchRow {
+                                            snap,
+                                            table_tree,
+                                            key8: &key8,
+                                            key_idx,
+                                            key,
+                                            rowid: key,
+                                        },
+                                        row_buf,
+                                        &mut on_row,
+                                    )?;
+                                }
+                                found_total = found_total.saturating_add(1);
+                            }
+                            RoutedProbeOutcome::Absent if !needs_gy => {}
+                            RoutedProbeOutcome::NeedsMvcc | RoutedProbeOutcome::Absent => {
+                                let mut got_mvcc = false;
+                                let mut mvcc_overflow = false;
+                                let hit = tbl_vt.read_value_fast(
+                                    super::version::FastReadCtx {
+                                        pool: &self.db.v.pool,
+                                        descender: &mut cache.descender,
+                                        clock: &self.db.v.clock,
+                                        snap,
+                                        scratch: &mut cache.scratch,
+                                    },
+                                    &key8,
+                                    |val_bytes| {
+                                        row_buf.clear();
+                                        row_buf.extend_from_slice(val_bytes);
+                                        mvcc_overflow = overflow::continues(&key8, val_bytes);
+                                        got_mvcc = true;
+                                        Ok(())
+                                    },
+                                )?;
+                                if hit.is_some() && got_mvcc {
+                                    if mvcc_overflow {
+                                        self.finish_overflow_batch_row(
+                                            &mut cache.descender,
+                                            OverflowBatchRow {
+                                                snap,
+                                                table_tree,
+                                                key8: &key8,
+                                                key_idx,
+                                                key,
+                                                rowid: key,
+                                            },
+                                            row_buf,
+                                            &mut on_row,
+                                        )?;
+                                    } else {
+                                        on_row(key_idx, key, key, row_buf)?;
+                                    }
+                                    found_total = found_total.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..w {
+                        if let (Some(Some(fid)), Some(route_i)) =
+                            (refreshed.get(i).copied(), routes.get(i))
+                        {
+                            cache.descender.apply_wave_hint(route_i, fid);
+                        }
+                    }
+                    base = end;
                 }
+                Ok(found_total)
+            }
+            PointLookupRoute::UniqueIntIndex {
+                index_root,
+                table_root,
+            } => {
+                let index_tree = tree_of(index_root)?;
+                let table_tree = tree_of(table_root)?;
+                let Some(tbl_vt) = cache
+                    .vtree
+                    .as_ref()
+                    .and_then(|h| h.current(&self.db.v, Some(snap.start)))
+                else {
+                    return Err(LimboError::InternalError(
+                        "versioned storage: batch table tree missing after check".into(),
+                    ));
+                };
+                let Some(idx_cache) = cache.index.as_mut() else {
+                    return Err(LimboError::InternalError(
+                        "versioned storage: batch index cache missing after check".into(),
+                    ));
+                };
                 let Some(idx_vt) = idx_cache
                     .vtree
                     .as_ref()
                     .and_then(|h| h.current(&self.db.v, Some(snap.start)))
                 else {
-                    return Ok(FastRowidOutcome::Fallback);
+                    return Err(LimboError::InternalError(
+                        "versioned storage: batch index tree missing after check".into(),
+                    ));
+                };
+                let idx_needs_gy = idx_vt.needs_graveyard(snap.start);
+                let tbl_needs_gy = tbl_vt.needs_graveyard(snap.start);
+                let mut idx_keys_be = [0u64; MAX_BATCH_WAVE];
+                let mut idx_routes = [WaveRoute::default(); MAX_BATCH_WAVE];
+                let mut idx_refreshed = [None; MAX_BATCH_WAVE];
+                let mut hop1_rowids = [None; MAX_BATCH_WAVE];
+                let mut tbl_keys_be = [0u64; MAX_BATCH_WAVE];
+                let mut tbl_map = [0usize; MAX_BATCH_WAVE];
+                let mut tbl_routes = [WaveRoute::default(); MAX_BATCH_WAVE];
+                let mut tbl_refreshed = [None; MAX_BATCH_WAVE];
+
+                let mut base = 0usize;
+                while base < keys.len() {
+                    if is_interrupted() {
+                        return Err(LimboError::Interrupt);
+                    }
+                    if let Some(before) = ssi_seq_before {
+                        if self.db.v.clock.out_first_seq() != before {
+                            self.refused();
+                            return Err(LimboError::SerializationFailure);
+                        }
+                    }
+                    let end = base.saturating_add(wave_width).min(keys.len());
+                    let Some(wave_keys) = keys.get(base..end) else {
+                        break;
+                    };
+                    let w = wave_keys.len();
+
+                    // Wave Hop 1: sweep `index_tree` for all `w` keys together (keeps
+                    // `idx_cache.descender` L1-hot without thrashing against `table_tree`).
+                    for (slot, &k) in idx_keys_be.iter_mut().take(w).zip(wave_keys.iter()) {
+                        *slot = u64::from_be_bytes(rowid_key(k));
+                    }
+                    let Some(idx_keys_slice) = idx_keys_be.get(..w) else {
+                        break;
+                    };
+                    let Some(idx_routes_slice) = idx_routes.get_mut(..w) else {
+                        break;
+                    };
+                    idx_vt.tree().route_batch_u64(
+                        &self.db.v.pool,
+                        &mut idx_cache.descender,
+                        idx_keys_slice,
+                        idx_routes_slice,
+                    )?;
+                    let mut prev_leaf: u64 = 0;
+                    let mut prev_fid: Option<super::seqlock_pool::FrameId> = None;
+                    let mut tbl_n = 0usize;
+                    for i in 0..w {
+                        let Some(&key) = wave_keys.get(i) else {
+                            break;
+                        };
+                        let Some(mut route_i) = idx_routes.get(i).copied() else {
+                            break;
+                        };
+                        if route_i.leaf_hint.is_none()
+                            && route_i.leaf_page != 0
+                            && route_i.leaf_page == prev_leaf
+                        {
+                            route_i.leaf_hint = prev_fid;
+                        }
+                        let mut parsed_rowid: Option<i64> = None;
+                        let (probe, fid) = idx_vt.tree().probe_routed_u64_with(
+                            &self.db.v.pool,
+                            &mut idx_cache.descender,
+                            &route_i,
+                            snap.start,
+                            |val_bytes| {
+                                let bytes: [u8; 8] = val_bytes.try_into().map_err(|_| {
+                                    LimboError::Corrupt(
+                                        "versioned cursor: a unique integer index row's rowid not 8 bytes"
+                                            .into(),
+                                    )
+                                })?;
+                                parsed_rowid = Some(i64::from_be_bytes(bytes));
+                                Ok(())
+                            },
+                        )?;
+                        if let Some(ref_slot) = idx_refreshed.get_mut(i) {
+                            *ref_slot = fid;
+                        }
+                        if route_i.leaf_page != 0 {
+                            prev_leaf = route_i.leaf_page;
+                            prev_fid = fid.or(route_i.leaf_hint);
+                        }
+                        let resolved = match probe {
+                            RoutedProbeOutcome::FoundInline => parsed_rowid,
+                            RoutedProbeOutcome::Absent if !idx_needs_gy => None,
+                            RoutedProbeOutcome::NeedsMvcc | RoutedProbeOutcome::Absent => {
+                                let key8 = rowid_key(key);
+                                let mut mvcc_rowid: Option<i64> = None;
+                                let hit = idx_vt.read_value_fast(
+                                    super::version::FastReadCtx {
+                                        pool: &self.db.v.pool,
+                                        descender: &mut idx_cache.descender,
+                                        clock: &self.db.v.clock,
+                                        snap,
+                                        scratch: &mut cache.scratch,
+                                    },
+                                    &key8,
+                                    |val_bytes| {
+                                        let bytes: [u8; 8] = val_bytes.try_into().map_err(|_| {
+                                            LimboError::Corrupt(
+                                                "versioned cursor: a unique integer index row's rowid not 8 bytes"
+                                                    .into(),
+                                            )
+                                        })?;
+                                        mvcc_rowid = Some(i64::from_be_bytes(bytes));
+                                        Ok(())
+                                    },
+                                )?;
+                                hit.and(mvcc_rowid)
+                            }
+                        };
+                        if let Some(slot) = hop1_rowids.get_mut(i) {
+                            *slot = resolved;
+                        }
+                        if let Some(rowid) = resolved {
+                            if let (Some(tk), Some(tm)) =
+                                (tbl_keys_be.get_mut(tbl_n), tbl_map.get_mut(tbl_n))
+                            {
+                                *tk = u64::from_be_bytes(rowid_key(rowid));
+                                *tm = i;
+                                tbl_n = tbl_n.saturating_add(1);
+                            }
+                        }
+                    }
+                    for i in 0..w {
+                        if let (Some(Some(fid)), Some(route_i)) =
+                            (idx_refreshed.get(i).copied(), idx_routes.get(i))
+                        {
+                            idx_cache.descender.apply_wave_hint(route_i, fid);
+                        }
+                    }
+
+                    // Track all index keys (and found table rowids) under ONE txn lock per wave.
+                    if let Some((shared, txn_id)) = track {
+                        let mut guard = shared.lock();
+                        let txn = guard.as_mut().filter(|t| t.id == txn_id).ok_or_else(|| {
+                            LimboError::TxError(
+                                "versioned storage: transaction ended during batch read".into(),
+                            )
+                        })?;
+                        for i in 0..w {
+                            if let Some(&k) = wave_keys.get(i) {
+                                let key8 = rowid_key(k);
+                                self.db.v.keep_point(txn, index_tree, &key8)?;
+                            }
+                            if let Some(Some(rowid)) = hop1_rowids.get(i).copied() {
+                                let rowid8 = rowid_key(rowid);
+                                self.db.v.keep_point(txn, table_tree, &rowid8)?;
+                            }
+                        }
+                    }
+
+                    // Wave Hop 2: sweep `table_tree` for all `tbl_n` resolved rowids together.
+                    if tbl_n > 0 {
+                        let Some(tbl_keys_slice) = tbl_keys_be.get(..tbl_n) else {
+                            break;
+                        };
+                        let Some(tbl_routes_slice) = tbl_routes.get_mut(..tbl_n) else {
+                            break;
+                        };
+                        tbl_vt.tree().route_batch_u64(
+                            &self.db.v.pool,
+                            &mut cache.descender,
+                            tbl_keys_slice,
+                            tbl_routes_slice,
+                        )?;
+                        let mut prev_tbl_leaf: u64 = 0;
+                        let mut prev_tbl_fid: Option<super::seqlock_pool::FrameId> = None;
+                        for j in 0..tbl_n {
+                            let Some(&i) = tbl_map.get(j) else {
+                                break;
+                            };
+                            let Some(&key) = wave_keys.get(i) else {
+                                break;
+                            };
+                            let Some(Some(rowid)) = hop1_rowids.get(i).copied() else {
+                                continue;
+                            };
+                            let Some(mut route_j) = tbl_routes.get(j).copied() else {
+                                break;
+                            };
+                            if route_j.leaf_hint.is_none()
+                                && route_j.leaf_page != 0
+                                && route_j.leaf_page == prev_tbl_leaf
+                            {
+                                route_j.leaf_hint = prev_tbl_fid;
+                            }
+                            let key_idx = base.saturating_add(i);
+                            let rowid8 = rowid_key(rowid);
+                            let mut overflowed = false;
+                            let (probe, fid) = tbl_vt.tree().probe_routed_u64_with(
+                                &self.db.v.pool,
+                                &mut cache.descender,
+                                &route_j,
+                                snap.start,
+                                |val_bytes| {
+                                    if overflow::continues(&rowid8, val_bytes) {
+                                        row_buf.clear();
+                                        row_buf.extend_from_slice(val_bytes);
+                                        overflowed = true;
+                                        Ok(())
+                                    } else {
+                                        on_row(key_idx, key, rowid, val_bytes)
+                                    }
+                                },
+                            )?;
+                            if let Some(ref_slot) = tbl_refreshed.get_mut(j) {
+                                *ref_slot = fid;
+                            }
+                            if route_j.leaf_page != 0 {
+                                prev_tbl_leaf = route_j.leaf_page;
+                                prev_tbl_fid = fid.or(route_j.leaf_hint);
+                            }
+                            match probe {
+                                RoutedProbeOutcome::FoundInline => {
+                                    if overflowed {
+                                        self.finish_overflow_batch_row(
+                                            &mut cache.descender,
+                                            OverflowBatchRow {
+                                                snap,
+                                                table_tree,
+                                                key8: &rowid8,
+                                                key_idx,
+                                                key,
+                                                rowid,
+                                            },
+                                            row_buf,
+                                            &mut on_row,
+                                        )?;
+                                    }
+                                    found_total = found_total.saturating_add(1);
+                                }
+                                RoutedProbeOutcome::Absent if !tbl_needs_gy => {}
+                                RoutedProbeOutcome::NeedsMvcc | RoutedProbeOutcome::Absent => {
+                                    let mut got_mvcc = false;
+                                    let mut mvcc_overflow = false;
+                                    let hit = tbl_vt.read_value_fast(
+                                        super::version::FastReadCtx {
+                                            pool: &self.db.v.pool,
+                                            descender: &mut cache.descender,
+                                            clock: &self.db.v.clock,
+                                            snap,
+                                            scratch: &mut cache.scratch,
+                                        },
+                                        &rowid8,
+                                        |val_bytes| {
+                                            row_buf.clear();
+                                            row_buf.extend_from_slice(val_bytes);
+                                            mvcc_overflow = overflow::continues(&rowid8, val_bytes);
+                                            got_mvcc = true;
+                                            Ok(())
+                                        },
+                                    )?;
+                                    if hit.is_some() && got_mvcc {
+                                        if mvcc_overflow {
+                                            self.finish_overflow_batch_row(
+                                                &mut cache.descender,
+                                                OverflowBatchRow {
+                                                    snap,
+                                                    table_tree,
+                                                    key8: &rowid8,
+                                                    key_idx,
+                                                    key,
+                                                    rowid,
+                                                },
+                                                row_buf,
+                                                &mut on_row,
+                                            )?;
+                                        } else {
+                                            on_row(key_idx, key, rowid, row_buf)?;
+                                        }
+                                        found_total = found_total.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        for j in 0..tbl_n {
+                            if let (Some(Some(fid)), Some(route_j)) =
+                                (tbl_refreshed.get(j).copied(), tbl_routes.get(j))
+                            {
+                                cache.descender.apply_wave_hint(route_j, fid);
+                            }
+                        }
+                    }
+                    base = end;
+                }
+                Ok(found_total)
+            }
+        }
+    }
+
+    /// Reads one point lookup along `route` at `snap`: either directly on the table tree or in
+    /// two hops through a verified [`KeyOrder::UniqueIntBe8`] index tree, also returning the
+    /// resolved table rowid on a hit (for exact `keep_point` tracking under SSI / Precision).
+    #[inline]
+    fn read_point_on_route_with_rowid(
+        &self,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        key: i64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+        mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
+    ) -> Result<(FastRowidOutcome, Option<i64>)> {
+        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
+        match route {
+            PointLookupRoute::Rowid { table_root } => {
+                let Ok(tree) = tree_of(table_root) else {
+                    return Ok((FastRowidOutcome::Fallback, None));
+                };
+                let outcome =
+                    self.read_point_on(tree, key, snap, cache, |val_bytes| decode(key, val_bytes))?;
+                let found_key = if outcome == FastRowidOutcome::Found {
+                    Some(key)
+                } else {
+                    None
+                };
+                Ok((outcome, found_key))
+            }
+            PointLookupRoute::UniqueIntIndex {
+                index_root,
+                table_root,
+            } => {
+                let (Ok(index_tree), Ok(table_tree)) = (tree_of(index_root), tree_of(table_root))
+                else {
+                    return Ok((FastRowidOutcome::Fallback, None));
+                };
+                if !self.ensure_index_tree(index_tree, snap, cache) {
+                    return Ok((FastRowidOutcome::Fallback, None));
+                }
+                let Some(idx_cache) = cache.index.as_mut() else {
+                    return Ok((FastRowidOutcome::Fallback, None));
+                };
+                let Some(idx_vt) = idx_cache
+                    .vtree
+                    .as_ref()
+                    .and_then(|h| h.current(&self.db.v, Some(snap.start)))
+                else {
+                    return Ok((FastRowidOutcome::Fallback, None));
                 };
                 let key8 = rowid_key(key);
                 let mut found_rowid: Option<i64> = None;
@@ -2523,17 +3522,17 @@ impl Switch {
                 let rowid = match hop1 {
                     Some(true) => match found_rowid {
                         Some(rowid) => rowid,
-                        None => return Ok(FastRowidOutcome::Fallback),
+                        None => return Ok((FastRowidOutcome::Fallback, None)),
                     },
-                    Some(false) => return Ok(FastRowidOutcome::Fallback),
-                    None => return Ok(FastRowidOutcome::NotFound),
+                    Some(false) => return Ok((FastRowidOutcome::Fallback, None)),
+                    None => return Ok((FastRowidOutcome::NotFound, None)),
                 };
                 match self.read_point_on(table_tree, rowid, snap, cache, |val_bytes| {
                     decode(rowid, val_bytes)
                 })? {
-                    FastRowidOutcome::Found => Ok(FastRowidOutcome::Found),
+                    FastRowidOutcome::Found => Ok((FastRowidOutcome::Found, Some(rowid))),
                     FastRowidOutcome::NotFound | FastRowidOutcome::Fallback => {
-                        Ok(FastRowidOutcome::Fallback)
+                        Ok((FastRowidOutcome::Fallback, None))
                     }
                 }
             }
@@ -2608,6 +3607,9 @@ impl Switch {
     /// `Ok(None)` when the connection is in a transaction, a schema change is under way or the
     /// snapshot can't be pinned or isn't safe under SSI: the caller reads statement by statement.
     pub fn begin_read_burst(&self) -> Result<Option<ReadBurstGuard<'_>>> {
+        if self.db.v.escrow_table().is_some() {
+            return Ok(None);
+        }
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(None);
@@ -2701,7 +3703,8 @@ impl Switch {
         {
             return Ok(FastRowidOutcome::Fallback);
         }
-        let outcome = self.read_point_on_route(route, key, &burst.snap, cache, decode)?;
+        let (outcome, _) =
+            self.read_point_on_route_with_rowid(route, key, &burst.snap, cache, decode)?;
         if outcome != FastRowidOutcome::Fallback {
             burst.served.store(true, Ordering::Relaxed);
             if burst.pinned_mode == SyncMode::Off {

@@ -439,6 +439,12 @@ enum FastRowidState {
     Interrupted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastPointTxMode {
+    Autocommit,
+    ExplicitTxn { needs_begin_read: bool },
+}
+
 /// Amphora (PL.7): a run timed for the fitted cost model (`optimizer::cost_fit`): its counters
 /// when it began, and the nanoseconds it has run. A run's time is its steps' time and its waits on
 /// IO between them; the caller's time between a row and the next step, and a busy handler's sleep,
@@ -994,15 +1000,10 @@ impl Statement {
         }
     }
 
-    /// The rowid this statement's run looks up without the VDBE ([`crate::vdbe::rowid_point_lookup`]),
-    /// or `None` when any condition under which the fast path answers exactly as the VDBE does
-    /// fails: an explicit transaction, a connection or statement state the VDBE alone handles, a
-    /// reached deadline, or a key that is not an integer.
+    /// Transaction mode under which a fast point lookup may execute without the VDBE.
     #[inline]
-    fn fast_point_rowid(&mut self) -> Option<i64> {
-        use crate::vdbe::rowid_point_lookup::RowidKeySource;
-
-        let plan = self.program.rowid_point_lookup.as_ref()?;
+    fn fast_point_tx_mode(&mut self) -> Option<FastPointTxMode> {
+        let _plan = self.program.rowid_point_lookup.as_ref()?;
         if !matches!(self.query_mode, QueryMode::Normal)
             || self.origin != StatementOrigin::Root
             || self.is_blob_handle
@@ -1018,18 +1019,43 @@ impl Statement {
         }
         let conn = &self.program.connection;
         conn.main_versioned()?;
-        if !conn.get_auto_commit()
-            || !matches!(conn.get_tx_state(), TransactionState::None)
-            || conn.is_closed()
+        if conn.is_closed()
             || conn.is_interrupted()
             || conn.has_progress_handler()
             || self.pager.read_ended()
+            || self.pager.holds_write_lock()
             || !self.program.prepare_context.matches_connection(conn)
             || self.statistics_moved()
             || self.state.db_mv_store(conn).is_some()
         {
             return None;
         }
+        let tx_mode = match (conn.get_auto_commit(), conn.get_tx_state()) {
+            (true, TransactionState::None) => FastPointTxMode::Autocommit,
+            (false, TransactionState::None) => {
+                if conn.n_active_writes.load(Ordering::Acquire) > 0 {
+                    return None;
+                }
+                FastPointTxMode::ExplicitTxn {
+                    needs_begin_read: true,
+                }
+            }
+            (
+                false,
+                TransactionState::Read
+                | TransactionState::Write {
+                    schema_did_change: false,
+                },
+            ) => {
+                if conn.n_active_writes.load(Ordering::Acquire) > 0 {
+                    return None;
+                }
+                FastPointTxMode::ExplicitTxn {
+                    needs_begin_read: false,
+                }
+            }
+            _ => return None,
+        };
         // The VDBE checks its deadline at its run's first instruction, right as it arms it, then
         // once per `MAX_CHECK_INTERVAL` instructions (no progress handler here); a lookup runs
         // each of its instructions at most once, so one no longer than that is checked only as
@@ -1043,12 +1069,59 @@ impl Statement {
                 return None;
             }
         }
-        match plan.key {
-            RowidKeySource::Const(v) => Some(v),
+        Some(tx_mode)
+    }
+
+    /// The transaction mode and integer key this statement's run looks up without the VDBE
+    /// ([`crate::vdbe::rowid_point_lookup`]), or `None` when any condition under which the fast
+    /// path answers exactly as the VDBE does fails.
+    #[inline]
+    fn fast_point_eligibility(&mut self) -> Option<(FastPointTxMode, i64)> {
+        use crate::vdbe::rowid_point_lookup::RowidKeySource;
+
+        let tx_mode = self.fast_point_tx_mode()?;
+        let plan = self.program.rowid_point_lookup.as_ref()?;
+        let key = match plan.key {
+            RowidKeySource::Const(v) => v,
             RowidKeySource::Param(index) => match self.state.get_parameter_ref(index) {
-                Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => Some(*v),
-                _ => None,
+                Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => *v,
+                _ => return None,
             },
+        };
+        Some((tx_mode, key))
+    }
+
+    /// Counts `runs` fast point lookups (`found` hits) as the VDBE counts them.
+    #[inline]
+    fn count_fast_point_batch(
+        &mut self,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        runs: usize,
+        found: usize,
+    ) {
+        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
+        let runs_u64 = u64::try_from(runs).unwrap_or(u64::MAX);
+        let found_u64 = u64::try_from(found).unwrap_or(u64::MAX);
+        self.runs_since_planned = self.runs_since_planned.saturating_add(runs_u64);
+        self.state.metrics.rows_read = self.state.metrics.rows_read.wrapping_add(found_u64);
+        match route {
+            PointLookupRoute::Rowid { .. } => {
+                self.state.metrics.btree_seeks =
+                    self.state.metrics.btree_seeks.wrapping_add(runs_u64);
+                self.state.metrics.btree_table_seeks =
+                    self.state.metrics.btree_table_seeks.wrapping_add(runs_u64);
+            }
+            PointLookupRoute::UniqueIntIndex { .. } => {
+                self.state.metrics.btree_index_seeks =
+                    self.state.metrics.btree_index_seeks.wrapping_add(runs_u64);
+                self.state.metrics.btree_table_seeks =
+                    self.state.metrics.btree_table_seeks.wrapping_add(found_u64);
+                self.state.metrics.btree_seeks = self
+                    .state
+                    .metrics
+                    .btree_seeks
+                    .wrapping_add(runs_u64.wrapping_add(found_u64));
+            }
         }
     }
 
@@ -1061,35 +1134,13 @@ impl Statement {
         route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
         found: bool,
     ) {
-        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
-        self.runs_since_planned = self.runs_since_planned.saturating_add(1);
-        if found {
-            self.state.metrics.rows_read = self.state.metrics.rows_read.wrapping_add(1);
-        }
-        match route {
-            PointLookupRoute::Rowid { .. } => {
-                self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
-                self.state.metrics.btree_table_seeks =
-                    self.state.metrics.btree_table_seeks.wrapping_add(1);
-            }
-            PointLookupRoute::UniqueIntIndex { .. } => {
-                self.state.metrics.btree_index_seeks =
-                    self.state.metrics.btree_index_seeks.wrapping_add(1);
-                if found {
-                    self.state.metrics.btree_table_seeks =
-                        self.state.metrics.btree_table_seeks.wrapping_add(1);
-                    self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(2);
-                } else {
-                    self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
-                }
-            }
-        }
+        self.count_fast_point_batch(route, 1, usize::from(found));
     }
 
     /// Runs this statement's point lookup without the VDBE when the fast path serves it (a
-    /// single-table rowid lookup on versioned storage, under the conditions [`Statement::step`]'s
-    /// fast path keeps), handing `visit` each column of the row it finds, in result order,
-    /// borrowed from the row: once warm, nothing is allocated.
+    /// single-table rowid or `UniqueIntBe8` lookup on versioned storage, in autocommit or inside
+    /// an explicit/pipelined transaction), handing `visit` each column of the row it finds, in
+    /// result order, borrowed from the row: once warm, nothing is allocated.
     ///
     /// - `Ok(None)`: not served here; the statement is untouched, so run it with
     ///   [`Statement::step`].
@@ -1123,6 +1174,148 @@ impl Statement {
         self.stream_point_fast(Some(burst), visit)
     }
 
+    /// Runs a batch of point lookups for `keys` against a single pinned MVCC snapshot (or the
+    /// connection's open explicit transaction snapshot) without the VDBE, invoking
+    /// `visit_row(key_idx, col_idx, val)` in strict key and column order for every matching row.
+    ///
+    /// - `Ok(None)`: not served here; the statement is untouched (fall back per key to
+    ///   [`Statement::try_stream_point_fast`] / [`Statement::step`]).
+    /// - `Ok(Some(found_count))`: all `keys.len()` lookups completed (`found_count` rows found),
+    ///   and the statement is ready for its next run with its bindings kept.
+    /// - `Err`: a read failed (e.g., [`LimboError::SerializationFailure`], [`LimboError::Interrupt`])
+    ///   or `visit_row` refused; the statement enters `Failed` and must be reset before reuse.
+    pub fn try_stream_point_batch_fast<F>(
+        &mut self,
+        keys: &[i64],
+        mut visit_row: F,
+    ) -> Result<Option<usize>>
+    where
+        F: FnMut(usize, usize, ValueRef<'_>) -> Result<()>,
+    {
+        use crate::storage::versioned::switch::{BatchPointOutcome, FastBatchSpec, FastRowidCache};
+        use crate::vdbe::rowid_point_lookup::RowidKeySource;
+
+        if !matches!(self.state.execution_state, ProgramExecutionState::Init)
+            || self.fast_rowid_state != FastRowidState::Inactive
+            || !matches!(self.durable_wait, DurableWaitState::None)
+            || self.analyze_refresh.is_some()
+            || self.counted_as_active_root
+        {
+            return Ok(None);
+        }
+        let Some(tx_mode) = self.fast_point_tx_mode() else {
+            return Ok(None);
+        };
+        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
+            return Ok(None);
+        };
+        if !matches!(plan.key, RowidKeySource::Param(_)) {
+            return Ok(None);
+        }
+        if keys.is_empty() {
+            return Ok(Some(0));
+        }
+        let conn = &self.program.connection;
+        let Some(switch) = conn.main_versioned() else {
+            return Ok(None);
+        };
+        let route = plan.route;
+        let schema_cookie = plan.schema_cookie;
+        let (in_txn, needs_begin_read) = match tx_mode {
+            FastPointTxMode::Autocommit => (false, false),
+            FastPointTxMode::ExplicitTxn { needs_begin_read } => {
+                if needs_begin_read && !switch.can_fast_read_in_txn(schema_cookie) {
+                    return Ok(None);
+                }
+                (true, needs_begin_read)
+            }
+        };
+        conn.start_root_statement()?;
+        self.counted_as_active_root = true;
+
+        let mut began_pager_read = false;
+        if needs_begin_read && !self.pager.holds_read_lock() {
+            switch.pager_read_begins();
+            if let Err(err) = self.pager.begin_read_tx() {
+                self.state.execution_state = ProgramExecutionState::Failed;
+                self.release_active_root_if_counted();
+                return Err(err);
+            }
+            began_pager_read = true;
+        }
+        let mut txn_state_committed = false;
+        let cache = self
+            .fast_rowid_cache
+            .get_or_insert_with(|| Box::new(FastRowidCache::default()));
+        let row_buf = &mut self.fast_point_row;
+        let is_interrupted = || conn.is_interrupted();
+        let read = switch.read_rowid_point_batch_fast(
+            FastBatchSpec {
+                in_txn,
+                route,
+                schema_cookie,
+                keys,
+            },
+            cache,
+            row_buf,
+            &is_interrupted,
+            |_opened_txn| {
+                if needs_begin_read {
+                    conn.set_tx_state(TransactionState::Read);
+                    txn_state_committed = true;
+                }
+            },
+            |key_idx, key, rowid, record_bytes| {
+                plan.visit_row(key, rowid, record_bytes, |col_idx, val| {
+                    visit_row(key_idx, col_idx, val)
+                })
+            },
+        );
+        if self.program.connection.is_interrupted() {
+            if began_pager_read && !txn_state_committed {
+                self.pager.end_read_tx();
+            }
+            self.state.execution_state = ProgramExecutionState::Failed;
+            self.release_active_root_if_counted();
+            return Err(LimboError::Interrupt);
+        }
+        let result = match read {
+            Ok(BatchPointOutcome::Served { found }) => {
+                self.count_fast_point_batch(route, keys.len(), found);
+                self.query_timeout_override = None;
+                let misses = keys.len().saturating_sub(found);
+                for _ in 0..found {
+                    self.program
+                        .connection
+                        .metrics
+                        .record_fast_rowid_point(true);
+                }
+                for _ in 0..misses {
+                    self.program
+                        .connection
+                        .metrics
+                        .record_fast_rowid_point(false);
+                }
+                Ok(Some(found))
+            }
+            Ok(BatchPointOutcome::Fallback) => {
+                if began_pager_read && !txn_state_committed {
+                    self.pager.end_read_tx();
+                }
+                Ok(None)
+            }
+            Err(err) => {
+                if began_pager_read && !txn_state_committed {
+                    self.pager.end_read_tx();
+                }
+                self.state.execution_state = ProgramExecutionState::Failed;
+                Err(err)
+            }
+        };
+        self.release_active_root_if_counted();
+        result
+    }
+
     fn stream_point_fast(
         &mut self,
         burst: Option<&crate::storage::versioned::switch::ReadBurstGuard<'_>>,
@@ -1138,9 +1331,12 @@ impl Statement {
         {
             return Ok(None);
         }
-        let Some(key) = self.fast_point_rowid() else {
+        let Some((tx_mode, key)) = self.fast_point_eligibility() else {
             return Ok(None);
         };
+        if burst.is_some() && tx_mode != FastPointTxMode::Autocommit {
+            return Ok(None);
+        }
         let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
             return Ok(None);
         };
@@ -1148,8 +1344,30 @@ impl Statement {
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
         };
+        let route = plan.route;
+        let schema_cookie = plan.schema_cookie;
+        let needs_begin_read = match tx_mode {
+            FastPointTxMode::Autocommit => false,
+            FastPointTxMode::ExplicitTxn { needs_begin_read } => {
+                if needs_begin_read && !switch.can_fast_read_in_txn(schema_cookie) {
+                    return Ok(None);
+                }
+                needs_begin_read
+            }
+        };
         conn.start_root_statement()?;
         self.counted_as_active_root = true;
+
+        let mut began_pager_read = false;
+        if needs_begin_read && !self.pager.holds_read_lock() {
+            switch.pager_read_begins();
+            if let Err(err) = self.pager.begin_read_tx() {
+                self.state.execution_state = ProgramExecutionState::Failed;
+                self.release_active_root_if_counted();
+                return Err(err);
+            }
+            began_pager_read = true;
+        }
         let cache = self
             .fast_rowid_cache
             .get_or_insert_with(|| Box::new(FastRowidCache::default()));
@@ -1163,27 +1381,64 @@ impl Statement {
             row.extend_from_slice(record_bytes);
             Ok(())
         };
-        let route = plan.route;
-        let read = match burst {
-            Some(burst) => {
-                switch.read_rowid_point_in_burst(burst, route, plan.schema_cookie, key, cache, keep)
+        let (read, opened_txn) = match (burst, tx_mode) {
+            (Some(burst), FastPointTxMode::Autocommit) => (
+                switch.read_rowid_point_in_burst(burst, route, schema_cookie, key, cache, keep),
+                false,
+            ),
+            (None, FastPointTxMode::Autocommit) => (
+                switch.read_rowid_point_fast(route, schema_cookie, key, cache, keep),
+                false,
+            ),
+            (None, FastPointTxMode::ExplicitTxn { .. }) => {
+                match switch.read_rowid_point_in_txn(route, schema_cookie, key, cache, keep) {
+                    Ok((outcome, opened)) => (Ok(outcome), opened),
+                    Err(err) => (Err(err), false),
+                }
             }
-            None => switch.read_rowid_point_fast(route, plan.schema_cookie, key, cache, keep),
+            (Some(_), FastPointTxMode::ExplicitTxn { .. }) => {
+                (Ok(FastRowidOutcome::Fallback), false)
+            }
         };
         // An interrupt taken while this statement was the connection's running root ends the
         // run: going idle below would clear it, and a fallback's step would never see it.
         if self.program.connection.is_interrupted() {
+            if opened_txn {
+                let _ = switch.finish(true);
+            }
+            if began_pager_read {
+                self.pager.end_read_tx();
+            }
             self.state.execution_state = ProgramExecutionState::Failed;
             self.release_active_root_if_counted();
             return Err(LimboError::Interrupt);
         }
         let visited = match read {
-            Ok(FastRowidOutcome::Found) => plan
-                .visit_row(key, found_rowid, &self.fast_point_row, &mut visit)
-                .map(|()| Some(true)),
-            Ok(FastRowidOutcome::NotFound) => Ok(Some(false)),
-            Ok(FastRowidOutcome::Fallback) => Ok(None),
-            Err(err) => Err(err),
+            Ok(FastRowidOutcome::Found) => {
+                if needs_begin_read {
+                    conn.set_tx_state(TransactionState::Read);
+                }
+                plan.visit_row(key, found_rowid, &self.fast_point_row, &mut visit)
+                    .map(|()| Some(true))
+            }
+            Ok(FastRowidOutcome::NotFound) => {
+                if needs_begin_read {
+                    conn.set_tx_state(TransactionState::Read);
+                }
+                Ok(Some(false))
+            }
+            Ok(FastRowidOutcome::Fallback) => {
+                if began_pager_read {
+                    self.pager.end_read_tx();
+                }
+                Ok(None)
+            }
+            Err(err) => {
+                if began_pager_read {
+                    self.pager.end_read_tx();
+                }
+                Err(err)
+            }
         };
         match visited {
             Ok(Some(found)) => {
@@ -1205,7 +1460,7 @@ impl Statement {
     fn try_step_rowid_point_fast(&mut self) -> Result<Option<StepResult>> {
         use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
 
-        let Some(key) = self.fast_point_rowid() else {
+        let Some((tx_mode, key)) = self.fast_point_eligibility() else {
             return Ok(None);
         };
         let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
@@ -1215,14 +1470,35 @@ impl Statement {
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
         };
-        if !self.counted_as_active_root {
-            conn.start_root_statement()?;
-            self.counted_as_active_root = true;
-        }
         let route = plan.route;
         let schema_cookie = plan.schema_cookie;
         let start_reg = plan.start_reg;
         let count = plan.count;
+        let needs_begin_read = match tx_mode {
+            FastPointTxMode::Autocommit => false,
+            FastPointTxMode::ExplicitTxn { needs_begin_read } => {
+                if needs_begin_read && !switch.can_fast_read_in_txn(schema_cookie) {
+                    return Ok(None);
+                }
+                needs_begin_read
+            }
+        };
+        if !self.counted_as_active_root {
+            conn.start_root_statement()?;
+            self.counted_as_active_root = true;
+        }
+        let mut began_pager_read = false;
+        if needs_begin_read && !self.pager.holds_read_lock() {
+            switch.pager_read_begins();
+            if let Err(err) = self.pager.begin_read_tx() {
+                self.fast_rowid_state = FastRowidState::Inactive;
+                self.state.execution_state = ProgramExecutionState::Failed;
+                self.busy = false;
+                self.release_active_root_if_counted();
+                return Err(err);
+            }
+            began_pager_read = true;
+        }
         let cache = self
             .fast_rowid_cache
             .get_or_insert_with(|| Box::new(FastRowidCache::default()));
@@ -1232,21 +1508,37 @@ impl Statement {
         // register is written before a row is), so a hit after it reuses their buffers.
         self.fast_rowid_registers_dirty = true;
         let registers = self.state.registers_mut();
-        let read = switch.read_rowid_point_fast(
-            route,
-            schema_cookie,
-            key,
-            cache,
-            |rowid, record_bytes| plan.decode_row(key, rowid, record_bytes, registers),
-        );
+        let decode =
+            |rowid, record_bytes: &[u8]| plan.decode_row(key, rowid, record_bytes, registers);
+        let (read, opened_txn) = match tx_mode {
+            FastPointTxMode::Autocommit => (
+                switch.read_rowid_point_fast(route, schema_cookie, key, cache, decode),
+                false,
+            ),
+            FastPointTxMode::ExplicitTxn { .. } => {
+                match switch.read_rowid_point_in_txn(route, schema_cookie, key, cache, decode) {
+                    Ok((outcome, opened)) => (Ok(outcome), opened),
+                    Err(err) => (Err(err), false),
+                }
+            }
+        };
         // An interrupt taken during the read ends the run, as it ends the VDBE's: answering the
         // row, or going idle on a miss (which clears it), would drop it.
         if self.program.connection.is_interrupted() {
+            if opened_txn {
+                let _ = switch.finish(true);
+            }
+            if began_pager_read {
+                self.pager.end_read_tx();
+            }
             return Ok(Some(self.interrupt_fast_rowid_run()));
         }
         let outcome = match read {
             Ok(outcome) => outcome,
             Err(err) => {
+                if began_pager_read {
+                    self.pager.end_read_tx();
+                }
                 self.fast_rowid_state = FastRowidState::Inactive;
                 self.clear_fast_rowid_registers();
                 self.state.execution_state = ProgramExecutionState::Failed;
@@ -1258,9 +1550,18 @@ impl Statement {
         match outcome {
             FastRowidOutcome::Found => {
                 if !self.state.set_result_row(start_reg, count) {
+                    if opened_txn {
+                        let _ = switch.finish(true);
+                    }
+                    if began_pager_read {
+                        self.pager.end_read_tx();
+                    }
                     self.fast_rowid_state = FastRowidState::Inactive;
                     self.clear_fast_rowid_registers();
                     return Ok(None);
+                }
+                if needs_begin_read {
+                    conn.set_tx_state(TransactionState::Read);
                 }
                 self.count_fast_point(route, true);
                 self.fast_rowid_state = FastRowidState::YieldedRow;
@@ -1270,6 +1571,9 @@ impl Statement {
                 Ok(Some(StepResult::Row))
             }
             FastRowidOutcome::NotFound => {
+                if needs_begin_read {
+                    conn.set_tx_state(TransactionState::Read);
+                }
                 self.count_fast_point(route, false);
                 self.fast_rowid_state = FastRowidState::Done;
                 self.busy = false;
@@ -1280,6 +1584,9 @@ impl Statement {
                 Ok(Some(StepResult::Done))
             }
             FastRowidOutcome::Fallback => {
+                if began_pager_read {
+                    self.pager.end_read_tx();
+                }
                 self.fast_rowid_state = FastRowidState::Inactive;
                 self.clear_fast_rowid_registers();
                 Ok(None)
