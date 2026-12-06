@@ -1067,6 +1067,66 @@ Mechanical gate for `W4-C2c`..`W4-C4`: `git diff <base>..HEAD -- crates/engine |
 
 **Falsified by.** Paired quiesced A/B on shipped features showing cyclic rings fail to beat background pre-allocated fresh turn files (in which case cyclic rings are dropped and background pre-allocated fresh turn files ship); reopening a 4-commit ring file written with `B_write = 4096` on a host with `B_read = 16384` (either intact or with offset `0` torn mid-wraparound) failing to decode all durable commits `[1, 2, 3, 4]` identically; a mixed-stride or invalid/misaligned-`block_stride` or `generation == 0` verified ring file (explicitly including a `32 KiB` ring with a verified `16 KiB`-stride frame in `[0, 16384)` and a `4 KiB`-stride frame at `20480`, `24576`, or `28672`, or an authenticated frame with misaligned/non-power-of-two `block_stride` or `generation == 0`) failing to reject with `LimboError::Corrupt`; any **checksum-incomplete / unverified** cut of an unsynced first ring append (`0` verified frames, where `block_hash` fails — explicitly including cuts at bytes `1, 2, 3, 4, 16, 32, 40, 64, 96` starting with `b"ARNG"` and zeroed thereafter, tears inside `payload_len` bytes `9..15` of a recycled 1-block slot overwriting `payload_len = 4048` (`0xd0 0x0f..`) with `payload_len = 255` (`0xff 0x00..`) leaving out-of-range unverified `payload_len = 4095 > file_len - 40`, AND a 17-byte torn overwrite of a checkpointed single-slot ring from `generation = 255` to `256` leaving unverified `generation == 0` with valid `block_stride` and zero bytes past `span`) failing with `LimboError::Corrupt` instead of classifying as an accepted empty torn first write and running `reinit_for_host_stride` (`truncate(0) + sync`, host-aligned pre-allocation + `sync`, `file_stride = Some(B_host)`) before accepting an append; a cut in trailing zero padding (e.g., at byte `40 + payload_len = 100` of a 4096-byte frame, byte-identical to an acknowledged frame whose `block_hash` and inner `MAGIC_V2` checksums both pass) being discarded as empty instead of replayed normally under the verified-frame branch; a zero-verified-frame file carrying wrong-format/garbage offset-0 magic (`b"ARDO"`, `b"ARD2"`, `b"XXXX"`, `b"A\x01\0\0"`) or non-zero bytes past a torn first-write prefix (e.g., two damaged frames in an `8192`-byte ring or non-zero trailing bytes past `span`) opening silently instead of failing closed with `LimboError::Corrupt`; any legal `MAGIC_V2` record (up to `HEAD_V2 + u32::MAX = 4,294,967,336` bytes) failing to encode in the outer `RING_MAGIC` `payload_len: u64` header or any multi-record batch splitting mid-record across frames; a bounded watchdog test where concurrent `write_sync` writers hit a full ring across multiple lanes (plus `make_tree`/`log_alone` under `gate.write()`, a refused-checkpoint/blocked-growth disk case, and wrapped growth with end-of-ring padding such as `live = [(2B, 2B), (0, 2B)]` in a `5B` ring) hanging, deadlocking inside `Redo::cut()`, losing pending records, overwriting un-checkpointed blocks, or failing to return a typed `LimboError::DatabaseFull`/I/O error immediately; any acknowledged commit lost across 10,000-seed torn wraparound or wrapped-growth relocation crash tests (`T-T1.3.1`, `T-T1.4.1`); or any `+unsafe` introduced outside `uring.rs`/`memory.rs`.
 
+**Status (`W2-3B2`, 2026-12-06): turn files stay the shipped layout; the ring is not wired.**
+- *The gate has not run.* No paired A/B of `RedoRing` (`redo_ring.rs`) against turn files has been
+  measured: the only host available for this change had a load average of 11.8–21.4 on 18 cores,
+  against the `< 2` this section and `CLAUDE.md §7` require. By this section's own rule the turn
+  files (`redo-<lane>-<turn>`) remain the one native redo layout, and `RedoRing` and
+  `AdaptiveCohortSizer` stay unwired: built and tested in `crates/engine/tests/versioned_redo_ring.rs`,
+  but on no commit or recovery path.
+- *What `CP2`'s `sample` showed, and what changed for it.* On `simple_update_tcp_c32_p256`
+  (212,299 TPS), 1,625 of 1,902 samples (85.4%) of the `amphora-macos-ioring` thread sat in
+  `fcntl(F_FULLFSYNC)` on one channel, and `Redo::cut` held `lane.ends` across `ftruncate(0)` of
+  the retired turn (7.4–19.6 ms tails on APFS), stalling that lane's flushes. Two changes follow:
+  1. *One channel per turn file* (`disk.rs`, `Files::redo_rings`, `TurnChannel`): `redo-<lane>-0`
+     and `redo-<lane>-1` each have their own `IoRingBackend`, lock and allocated length, where
+     both turns of a lane used to share one. A barrier on one turn never queues behind I/O on
+     the other; the cost is one more lazily opened channel (one file descriptor and, on macOS,
+     one `amphora-macos-ioring` worker thread) per lane whose second turn is used.
+  2. *The cut truncates off `lane.ends`* (`redo.rs`, `Redo::cut`): it does its bookkeeping
+     under `lane.ends`, sets `owed_cut[turn]`, takes `lane.cutting` (lock order `ends` ->
+     `cutting`), releases `ends`, and only then truncates the retired turn on its own channel.
+     The lane's flushes to its active turn neither wait for the truncation nor share its file
+     lock. A flush about to write a turn still owed its cut (an append that read the turn
+     before a switch) waits on `cutting` first (`Redo::await_cut`), so nothing is written to a
+     file ahead of its truncation. The `ftruncate(0)` itself still runs, on the checkpoint's
+     thread: removing it needs either the ring or fresh pre-allocated turn files, and that is
+     what the A/B decides.
+
+```mermaid
+sequenceDiagram
+    participant C as Redo::cut (checkpoint thread)
+    participant E as lane.ends
+    participant K as lane.cutting
+    participant F as flush of the active turn 1
+    participant D0 as redo-L-0 channel
+    participant D1 as redo-L-1 channel
+    C->>E: lock: clear turn 0's pending, offsets[0] = 0, durable = max(durable, covered)
+    C->>K: owed_cut[0] = true, lock
+    C->>E: unlock
+    par the cut truncates the retired turn
+        C->>D0: ftruncate(0)
+    and the lane keeps flushing
+        F->>E: lock: turn_to_flush = 1, await_cut(1) finds nothing owed
+        F->>D1: pwrite + F_FULLFSYNC / fdatasync / FlushFileBuffers
+        F->>E: unlock
+    end
+    C->>K: owed_cut[0] = false, unlock
+```
+- *Proven by* `crates/engine/tests/versioned_redo_ring.rs`:
+  `a_flush_to_the_active_turn_completes_while_a_cut_truncates_the_retired_one` (a cut parked
+  inside its truncation of turn 0 while a flush of turn 1 on the same lane completes),
+  `a_power_cut_between_a_cuts_bookkeeping_and_its_truncation_loses_nothing` (the process stops
+  before the parked truncation runs, the power is cut over 16 seeds, and recovery from the
+  checkpoint replays exactly the acknowledged commits after it), and, on real files
+  (`F_FULLFSYNC` on macOS), `each_turn_file_owns_its_barrier_channel` and
+  `concurrent_flushes_to_both_turns_keep_each_files_bytes`.
+- *Next.* Run the paired A/B on a quiet host (`loadavg < 2`, alternating reps, real barriers):
+  variant A is fresh, pre-allocated turn files with the cut's truncation moved to background
+  preparation; variant B is `RedoRing` in place of both turn files with `AdaptiveCohortSizer`
+  sizing its cohorts. Report median, p99, CV, bytes per flush, flushes per second and
+  crash-recovery parity for each. Then wire the winner and delete the loser.
+
 ---
 
 ### 16.4 Zero-overshoot pre-reserved credit-based sharded `version::Budget` and cross-use process reclaim (`W4-C3`)

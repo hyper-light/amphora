@@ -1,14 +1,21 @@
 //! The redo ring (`storage::versioned::redo_ring`; CP-T1.3, T-T1.3.1, AC-NS.2.1): a redo file
 //! written in place across wraps, never cut, recovering exactly the frames a checkpoint has not
-//! covered after a power cut, and a flush cohort sized from measured barrier costs.
+//! covered after a power cut, and a flush cohort sized from measured barrier costs. Also the
+//! shipped two-turn layout's file channels (`docs/design/engine.md` §16.3): each turn file has its
+//! own barrier channel, and a checkpoint's cut of the retired turn never holds up a flush to the
+//! active one (AC-T1.3.3).
 
 use amphora_engine::storage::versioned::disk::{Disk, File, Files, Simulated};
+use amphora_engine::storage::versioned::io_ring::BarrierCounts;
+use amphora_engine::storage::versioned::redo::{self, LaneId, Op, PreparedFrame, Redo};
 use amphora_engine::storage::versioned::redo_ring::{
     AdaptiveCohortSizer, RecoveredFrame, RedoRing, RingError, RingGeometry, FRAME_HEADER_BYTES,
     FRAME_TRAILER_BYTES,
 };
 use amphora_engine::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 const RING: File = File::Redo { lane: 0, turn: 0 };
 
@@ -1061,4 +1068,284 @@ fn reclaiming_a_burst_contracts_retained_heap_bytes_back_to_baseline() {
     assert_eq!(after.generation, 1);
     let scan = RedoRing::scan(&disk, RING, geometry).unwrap();
     assert_eq!(ts_of(&scan.frames), vec![101]);
+}
+
+/// A one-shot latch: closed until opened, then open for good.
+struct Latch {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+/// How long a test waits on a latch before calling the wait a hang. A hang guard only: every
+/// latch here opens within microseconds when the behaviour holds, and never when it breaks.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
+impl Latch {
+    fn new() -> Self {
+        Self {
+            open: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.cv.wait(open).unwrap();
+        }
+    }
+    /// Whether it opened within [`HANG_GUARD`].
+    fn opened(&self) -> bool {
+        let (open, _) = self
+            .cv
+            .wait_timeout_while(self.open.lock().unwrap(), HANG_GUARD, |open| !*open)
+            .unwrap();
+        *open
+    }
+}
+
+/// A disk whose truncation of `GATED` to nothing parks until `release` opens, after opening
+/// `entered`: a cut caught in the middle of its file I/O.
+struct ParkedCut {
+    inner: Simulated,
+    entered: Latch,
+    release: Latch,
+}
+
+const GATED: File = File::Redo { lane: 0, turn: 0 };
+
+impl Disk for ParkedCut {
+    fn lanes(&self) -> usize {
+        self.inner.lanes()
+    }
+    fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.inner.read_at(file, offset, buf)
+    }
+    fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+        self.inner.write_at(file, offset, data)
+    }
+    fn sync(&self, file: File) -> Result<()> {
+        self.inner.sync(file)
+    }
+    fn len(&self, file: File) -> Result<u64> {
+        self.inner.len(file)
+    }
+    fn truncate(&self, file: File, len: u64) -> Result<()> {
+        if file == GATED && len == 0 {
+            self.entered.open();
+            self.release.wait();
+        }
+        self.inner.truncate(file, len)
+    }
+    fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+        self.inner.write_sync(file, offset, data)
+    }
+    fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+        self.inner.write_vectored_sync(file, offset, slices)
+    }
+}
+
+fn push_put(redo: &Redo, lane: LaneId, ts: u64) {
+    let op = Op::Put {
+        tree: 0,
+        key: ts.to_be_bytes().to_vec(),
+        value: vec![u8::try_from(ts % 251).unwrap(); 48],
+    };
+    let mut payload = Vec::new();
+    redo::encode_op_into(&mut payload, &op).unwrap();
+    let frame = PreparedFrame::prepare_raw(&payload, 1).unwrap();
+    let ready = redo.ready_framed(lane, ts, &frame, &payload).unwrap();
+    redo.push_framed(ready).unwrap();
+}
+
+/// Every record's timestamp in `redo-0-<turn>`, as recovery reads it.
+fn turn_timestamps(disk: &dyn Disk, turn: usize) -> Vec<u64> {
+    let file = File::Redo { lane: 0, turn };
+    let mut buf = vec![0u8; usize::try_from(disk.len(file).unwrap()).unwrap()];
+    let n = disk.read_at(file, 0, &mut buf).unwrap();
+    buf.truncate(n);
+    let (records, _) = redo::decode_all(&buf).unwrap();
+    records.into_iter().map(|r| r.ts).collect()
+}
+
+/// AC-T1.3.3, T-T1.3.1. Do: hold a checkpoint's cut inside its truncation of the retired turn 0,
+/// and flush a commit on the active turn 1 of the same lane. Expect: the flush completes while the
+/// truncation is still parked (the lane's flushes never wait on a cut's file I/O), the cut then
+/// finishes, and the files hold exactly what recovery needs: turn 0 empty, turn 1 the commit.
+#[test]
+fn a_flush_to_the_active_turn_completes_while_a_cut_truncates_the_retired_one() {
+    let disk = ParkedCut {
+        inner: Simulated::new(31, 1).unwrap(),
+        entered: Latch::new(),
+        release: Latch::new(),
+    };
+    let redo = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
+    let lane = redo.lane();
+    push_put(&redo, lane, 1);
+    redo.sync(&disk, lane, 1).unwrap();
+    assert_eq!(turn_timestamps(&disk, 0), vec![1]);
+    assert_eq!(redo.switch(1).unwrap(), 0);
+    push_put(&redo, lane, 2);
+
+    let flushed = Latch::new();
+    let (overlapped, cut, flush) = std::thread::scope(|s| {
+        let cut = s.spawn(|| redo.cut(&disk, 0, 1));
+        assert!(disk.entered.opened(), "the cut never truncated turn 0");
+        let flush = s.spawn(|| {
+            let r = redo.sync(&disk, lane, 2);
+            flushed.open();
+            r
+        });
+        let overlapped = flushed.opened();
+        disk.release.open();
+        (overlapped, cut.join().unwrap(), flush.join().unwrap())
+    });
+    cut.unwrap();
+    flush.unwrap();
+    assert!(
+        overlapped,
+        "a flush to turn 1 waited for the cut's truncation of turn 0"
+    );
+    assert_eq!(redo.durable(), 2);
+    assert_eq!(turn_timestamps(&disk, 0), Vec::<u64>::new());
+    assert_eq!(turn_timestamps(&disk, 1), vec![2]);
+    assert_eq!(
+        redo::read(&disk)
+            .unwrap()
+            .iter()
+            .filter(|f| !f.is_empty())
+            .map(|f| f.turn)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+}
+
+/// T-T1.3.1. Do: park a checkpoint's cut of turn 0 inside its truncation, flush commit 3 on turn 1
+/// meanwhile, then stop the process before the truncation runs and cut the power, over many power
+/// cut draws. Expect: recovery from the checkpoint at 1 replays exactly the acknowledged commits
+/// after it, 2 and 3: the uncut turn 0 brings back only what the checkpoint holds.
+#[test]
+fn a_power_cut_between_a_cuts_bookkeeping_and_its_truncation_loses_nothing() {
+    for seed in 0..16u64 {
+        let disk = ParkedCut {
+            inner: Simulated::new(seed, 1).unwrap(),
+            entered: Latch::new(),
+            release: Latch::new(),
+        };
+        let redo = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
+        let lane = redo.lane();
+        push_put(&redo, lane, 1);
+        redo.sync(&disk, lane, 1).unwrap();
+        assert_eq!(redo.switch(1).unwrap(), 0);
+        push_put(&redo, lane, 2);
+        redo.sync(&disk, lane, 2).unwrap();
+        push_put(&redo, lane, 3);
+
+        let flushed = Latch::new();
+        let (overlapped, cut, flush) = std::thread::scope(|s| {
+            let cut = s.spawn(|| redo.cut(&disk, 0, 1));
+            assert!(
+                disk.entered.opened(),
+                "seed {seed}: the cut never truncated turn 0"
+            );
+            let flush = s.spawn(|| {
+                let r = redo.sync(&disk, lane, 3);
+                flushed.open();
+                r
+            });
+            let overlapped = flushed.opened();
+            disk.inner.crash_after(0);
+            disk.release.open();
+            (overlapped, cut.join().unwrap(), flush.join().unwrap())
+        });
+        assert!(
+            overlapped,
+            "seed {seed}: the flush of 3 waited for the cut's truncation"
+        );
+        flush.unwrap();
+        assert!(
+            cut.is_err(),
+            "seed {seed}: the stopped process's truncation ran"
+        );
+        disk.inner.power_cut().unwrap();
+
+        let replay = redo::merge(redo::read(&disk).unwrap(), 1, 1).unwrap();
+        assert_eq!(
+            replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![2, 3],
+            "seed {seed}"
+        );
+        assert_eq!(replay.newest, 3, "seed {seed}");
+    }
+}
+
+/// A fresh directory's files with one lane.
+fn one_lane_files() -> (tempfile::TempDir, Files) {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::open(dir.path(), 1).unwrap();
+    (dir, files)
+}
+
+fn barriers(counts: BarrierCounts) -> u64 {
+    counts.full_metadata + counts.whole_file_data + counts.in_place_data_sync
+}
+
+/// AC-T1.3.3. Do: flush turn 0 of a lane on real files, then turn 1. Expect: each turn file's
+/// barriers run on its own channel: turn 0's flushes leave turn 1's channel with no barrier, and
+/// turn 1's add none to turn 0's.
+#[test]
+fn each_turn_file_owns_its_barrier_channel() {
+    let (_dir, files) = one_lane_files();
+    let turn0 = File::Redo { lane: 0, turn: 0 };
+    let turn1 = File::Redo { lane: 0, turn: 1 };
+    for i in 0..4u64 {
+        files.write_sync(turn0, i * 64, &[0xA5; 64]).unwrap();
+    }
+    let after_turn0 = barriers(files.barrier_counts(turn0).unwrap());
+    assert!(after_turn0 >= 4, "{after_turn0} barriers for 4 flushes");
+    assert_eq!(barriers(files.barrier_counts(turn1).unwrap()), 0);
+
+    for i in 0..3u64 {
+        files.write_sync(turn1, i * 64, &[0x5A; 64]).unwrap();
+    }
+    assert!(barriers(files.barrier_counts(turn1).unwrap()) >= 3);
+    assert_eq!(barriers(files.barrier_counts(turn0).unwrap()), after_turn0);
+}
+
+/// AC-T1.3.3, T-T1.3.1. Do: flush both turn files of one lane from two threads at once, each
+/// write a distinct pattern at its own offsets. Expect: every flush succeeds and each file reads
+/// back exactly its own writes.
+#[test]
+fn concurrent_flushes_to_both_turns_keep_each_files_bytes() {
+    let (_dir, files) = one_lane_files();
+    let rounds = 64u64;
+    let len = 512usize;
+    std::thread::scope(|s| {
+        for turn in 0..2usize {
+            let files = &files;
+            s.spawn(move || {
+                let file = File::Redo { lane: 0, turn };
+                for i in 0..rounds {
+                    let fill =
+                        u8::try_from(turn * 100 + usize::try_from(i % 100).unwrap()).unwrap();
+                    files
+                        .write_sync(file, i * len as u64, &vec![fill; len])
+                        .unwrap();
+                }
+            });
+        }
+    });
+    for turn in 0..2usize {
+        let file = File::Redo { lane: 0, turn };
+        assert_eq!(files.len(file).unwrap(), rounds * len as u64);
+        let mut buf = vec![0u8; usize::try_from(rounds).unwrap() * len];
+        assert_eq!(files.read_at(file, 0, &mut buf).unwrap(), buf.len());
+        for (i, chunk) in buf.chunks(len).enumerate() {
+            let fill = u8::try_from(turn * 100 + i % 100).unwrap();
+            assert!(chunk.iter().all(|&b| b == fill), "turn {turn} write {i}");
+        }
+    }
 }

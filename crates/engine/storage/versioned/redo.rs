@@ -2498,6 +2498,13 @@ struct Lane {
     stripes: Box<[AppendStripe]>,
     ends: Mutex<LaneEnds>,
     durable: AtomicU64,
+    /// Held by [`Redo::cut`] across its truncation of the retired turn's file, taken after
+    /// `ends` (lock order `ends` -> `cutting`): the truncation runs with `ends` released, so the
+    /// lane's flushes to its active turn never wait on it.
+    cutting: Mutex<()>,
+    /// `owed_cut[turn]`: a cut has emptied `turn`'s offsets and is still truncating its file; a
+    /// flush writes nothing to that turn until `cutting` is free ([`Redo::await_cut`]).
+    owed_cut: [AtomicBool; 2],
 }
 
 /// Verified stack-framed `MAGIC_V2` append capability ([`Redo::ready_framed`],
@@ -2841,6 +2848,8 @@ impl Redo {
                             sealed_through: 0,
                         }),
                         durable: AtomicU64::new(redo_durable),
+                        cutting: Mutex::new(()),
+                        owed_cut: [AtomicBool::new(false), AtomicBool::new(false)],
                     }
                 })
                 .collect(),
@@ -3762,6 +3771,7 @@ impl Redo {
             };
             let Some(t) = turn_to_flush(lane, current_turn, batch_ceiling) else {
                 if let Some((from_ts, seal_ts)) = pending_seal.take() {
+                    self.await_cut(lane, current_turn)?;
                     let members = self.sealed_members().inspect_err(|e| self.poison(e))?;
                     let seal_bytes = encode_epoch_seal_record(from_ts, seal_ts, members);
                     let end = ends.offsets.get(current_turn).copied().unwrap_or(0);
@@ -3808,6 +3818,7 @@ impl Redo {
                 }
                 return Ok(());
             };
+            self.await_cut(lane, t)?;
 
             let ticket = if let Some(adaptive) = self.adaptive.get() {
                 match adaptive.try_acquire_ticket(&self.routing_lanes) {
@@ -4264,10 +4275,29 @@ impl Redo {
         self.in_flight_cv.notify_all();
     }
 
+    /// Waits, holding `lane.ends`, until a cut still truncating `turn`'s file has emptied it:
+    /// nothing is written to a turn's file ahead of its cut ([`Redo::cut`]).
+    fn await_cut(&self, lane: &Lane, turn: usize) -> Result<()> {
+        if lane
+            .owed_cut
+            .get(turn)
+            .is_some_and(|owed| owed.load(Ordering::Acquire))
+        {
+            drop(lane.cutting.lock());
+            self.usable()?;
+        }
+        Ok(())
+    }
+
     /// Cuts every lane's file of turn `turn` to nothing, with its records not yet flushed: a
     /// checkpoint durable on the data file holds its commits, every one up to `covered`. The cut
     /// takes no barrier: a power cut may undo it, bringing back records the checkpoint holds,
     /// which recovery skips ([`merge`]); the turn's next flush makes it durable with its records.
+    ///
+    /// A lane's `ends` is held only for the bookkeeping. The file's truncation runs after it is
+    /// released, under `cutting`, on the retired turn's own channel ([`super::disk::Files`]):
+    /// the lane's flushes to its active turn neither wait for the truncation nor share its file
+    /// lock, and a flush to the retired turn waits for it ([`Redo::await_cut`]).
     pub fn cut(&self, disk: &dyn Disk, turn: usize, covered: u64) -> Result<()> {
         if turn >= 2 {
             return Err(LimboError::InvalidArgument(format!(
@@ -4306,12 +4336,6 @@ impl Redo {
                     }
                 }
             };
-            if had_bytes {
-                if let Err(e) = disk.truncate(file, 0) {
-                    self.poison(&e);
-                    return Err(e);
-                }
-            }
             if let Some(e) = ends.offsets.get_mut(turn) {
                 *e = 0;
             }
@@ -4331,6 +4355,21 @@ impl Redo {
                 }
             }
             lane.durable.fetch_max(d, Ordering::AcqRel);
+            if !had_bytes {
+                continue;
+            }
+            let owed = lane.owed_cut.get(turn).ok_or_else(|| {
+                LimboError::InternalError(format!("versioned storage: invalid redo turn {turn}"))
+            })?;
+            owed.store(true, Ordering::Release);
+            let cutting = lane.cutting.lock();
+            drop(ends);
+            if let Err(e) = disk.truncate(file, 0) {
+                self.poison(&e);
+                return Err(e);
+            }
+            owed.store(false, Ordering::Release);
+            drop(cutting);
         }
         if let Some(n) = self.logged.get(turn) {
             n.store(0, Ordering::Release);
