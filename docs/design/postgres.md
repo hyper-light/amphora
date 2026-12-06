@@ -362,15 +362,19 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
 19.0 server; the statements it sends and no others (`crates/pg-analysis/src/{copy,reloptions,utility}.rs`,
 `crates/amphora/src/postgres/copy.rs`).
 
-- COPY FROM STDIN, text format, FREEZE, a list of columns: `copyfromparse.c`'s reader (line ends found on the first line,
-  backslash escapes, `\N`, `\.`) over data in pieces of any size; each row is a row of the engine's INSERT, converted as it
-  comes and inserted in batches of 1000 rows or 65,535 bytes, so the first of several refusals is 19's, with its CONTEXT. CSV,
-  binary, WHERE, other options, files and COPY TO refuse `0A000`. While it goes on, Flush and Sync are ignored and any other
+- COPY FROM STDIN in text, CSV or binary format, FREEZE, a list of columns: `copyfromparse.c`'s readers (line ends found
+  on the first line, backslash escapes, `\N`, `\.`; CSV's quotes; binary's signature, header and field lengths) over data in
+  pieces of any size; each row is converted as it comes and held in a wave charged to the session's memory budget before it
+  is held, each wave one bulk insert, so the first of several refusals is 19's, with its CONTEXT; a row the budget has no
+  room to add to a wave goes in on its own (`crates/amphora/src/postgres/copy.rs`). WHERE, files, programs and COPY TO
+  refuse `0A000`. While it goes on, Flush and Sync are ignored and any other
   message ends the connection as 19 does; a COPY of a Query, the statements after it, and one of the extended protocol, work.
   FREEZE is refused where 19 refuses it (`55000`, `25000`) and changes nothing else: Amphora's rows are visible to no one
   before their transaction commits, where 19's frozen rows are.
 - TRUNCATE is every row deleted as row versions, in the transaction that keeps them or not: other sessions' reads go on over
-  their snapshots, which 19's ACCESS EXCLUSIVE lock would hold up. RESTART IDENTITY and CASCADE change nothing here.
+  their snapshots, which 19's ACCESS EXCLUSIVE lock would hold up. RESTART IDENTITY changes nothing here (no column has a
+  sequence); CASCADE refuses `0A000` (`crates/pg-analysis/src/utility.rs`). A table a foreign key references is refused
+  `23503` by the key's check, as a DELETE of its rows is, where 19 refuses `0A000` (`heap_truncate_check_FKs`).
 - VACUUM, with or without ANALYZE, checks its tables and the block and does nothing: the versioned storage reclaims its own
   dead versions, and the planner keeps its own statistics. FULL, FREEZE, VERBOSE and VACUUM of every table refuse `0A000`.
 - ALTER TABLE ADD PRIMARY KEY of one NOT NULL column is a unique index named as 19's, refused as 19's on a duplicate
@@ -662,7 +666,9 @@ isolation level (`Level::rules` in `crates/engine/storage/versioned/switch.rs`, 
 - **READ COMMITTED** (PostgreSQL's default, and `READ UNCOMMITTED`'s execution level) validates per
   transaction with `Validation::Snapshot` (`waits: true`, `follows: true` in `Level::rules`). Each
   statement renews its snapshot (`Clock::renew`), and takes its schema again only when a commit changed the catalog
-  after its pager read began (`Switch::catalog_moved`, `catalog_changed_at` against `header_at`); a writer or
+  after its pager read began (`Switch::catalog_moved`, `catalog_changed_at` against `header_at`, read again after the
+  snapshot is taken); the schema's snapshot is then taken under the schema hold, so it has no table the schema lacks,
+  and a transaction that has written nothing is checked from that read on (`Connection::renew_snapshot`); a writer or
   `SELECT ... FOR UPDATE` hitting a row held by an open transaction waits on the holder's end event, and when the holder commits re-reads
   the newest version and re-tests `WHERE` (EvalPlanQual via `Clock::follow` and `Insn::LockRow`),
   applying or skipping without `40001`. Remaining gaps vs PostgreSQL 19: `DELETE`, `LOCK TABLE`, and
