@@ -5612,7 +5612,7 @@ mod tests {
         let (mut holder, mut waiter, mut other) = (session(&h), session(&w), session(&c));
         let mut out = Vec::new();
         for sql in [
-            "CREATE TABLE t (a int4 PRIMARY KEY, b int4)",
+            "CREATE TABLE t (a int4, b int4)",
             "INSERT INTO t (a, b) VALUES (1, 10)",
             "BEGIN",
             "UPDATE t SET b = 11 WHERE a = 1",
