@@ -47,7 +47,9 @@ pub struct EscrowSlot {
 /// `floor`: the newest commit timestamp forgotten ([`EscrowSlot::forget_through`]), below which
 /// no snapshot can be answered; `held`: the reservations held by transactions
 /// ([`EscrowSlot::reserve_held`]), each with room kept in `deltas` so its commit never allocates;
-/// `charged_cap`: the exact `deltas.capacity()` charged to the store's budget.
+/// `charged_cap`: the exact `deltas.capacity()` charged to the store's budget; `retired`: the
+/// slot's row left the registry with its tree's drop ([`EscrowSlot::retire`]), so no reservation
+/// is taken or committed on it again.
 ///
 /// Invariants: `deltas.capacity() >= deltas.len() + held` and `charged_cap == deltas.capacity()`.
 #[derive(Debug, Default)]
@@ -56,6 +58,13 @@ struct History {
     floor: u64,
     held: usize,
     charged_cap: usize,
+    retired: bool,
+}
+
+/// The refusal of a reservation or commit on a slot whose tree was dropped: the transaction
+/// changed a table a concurrent DDL removed.
+fn retired_slot() -> LimboError {
+    LimboError::SchemaConflict
 }
 
 /// Bytes occupied by `entries` `(commit_ts, delta)` history slots.
@@ -311,6 +320,9 @@ impl EscrowSlot {
     ) -> Result<(i64, usize), LimboError> {
         let reservation = self.reserve(d)?;
         let mut history = self.history.lock();
+        if history.retired {
+            return Err(retired_slot());
+        }
         let new_held = history
             .held
             .checked_add(1)
@@ -422,9 +434,14 @@ impl EscrowSlot {
     /// Whether `count` reservations held on the slot can commit at a timestamp after `last`, the
     /// newest one published: refused with [`LimboError::InternalError`], a broken invariant, when
     /// the slot holds fewer or already holds a commit after `last`. Asked under the clock's
-    /// publish lock before the commit is logged, so [`EscrowSlot::commit_held`] then holds.
+    /// publish lock before the commit is logged, so [`EscrowSlot::commit_held`] then holds. A
+    /// retired slot ([`EscrowSlot::retire`]) is refused with [`LimboError::SchemaConflict`]: its
+    /// tree's drop is logged before this commit, which recovery could not replay after it.
     pub(crate) fn check_commit_held(&self, count: usize, last: u64) -> Result<(), LimboError> {
         let history = self.history.lock();
+        if history.retired {
+            return Err(retired_slot());
+        }
         let newest = history.newest();
         if newest > last {
             return Err(LimboError::InternalError(format!(
@@ -438,6 +455,24 @@ impl EscrowSlot {
             )));
         }
         Ok(())
+    }
+
+    /// The newest commit timestamp the slot's value holds: its last delta's, or, with none kept,
+    /// the newest forgotten or the one it was registered at.
+    pub(crate) fn newest_commit(&self) -> u64 {
+        self.history.lock().newest()
+    }
+
+    /// Whether a transaction holds a reservation on the slot ([`EscrowSlot::reserve_held`]).
+    pub(crate) fn holds_reservations(&self) -> bool {
+        self.history.lock().held > 0
+    }
+
+    /// Retires the slot as its tree's drop takes its row out of the registry: every later
+    /// [`EscrowSlot::reserve_held`] and [`EscrowSlot::check_commit_held`] is refused, while a
+    /// reservation still held is given back as usual. A retired slot is never claimed again.
+    pub(crate) fn retire(&self) {
+        self.history.lock().retired = true;
     }
 
     /// The [`IntDomain`] this slot was registered with.
@@ -722,6 +757,7 @@ impl EscrowTable {
                 floor: committed_at,
                 held: 0,
                 charged_cap: 0,
+                retired: false,
             };
         }
         self.claimed.store(next, Ordering::Release);

@@ -1966,7 +1966,8 @@ impl Database {
     }
 
     /// Drops tree `tree` (`AC-NS.2.5`), logged as a record of its own, durable before it returns;
-    /// refused (`Busy`) while a transaction still open has changed one of its rows. The tree is
+    /// refused (`Busy`) while a transaction still open has changed one of its rows or holds an
+    /// escrow reservation on one; its escrow registrations are retired with it (§16.6). The tree is
     /// marked dropped as the record's timestamp publishes (`DropReady::mark`), so a snapshot
     /// started before it still reads the tree and none started at or past it does. Its pages
     /// stay in the file, unreferenced: the pool keeps no free list yet. Row changes and
@@ -2440,6 +2441,9 @@ impl Database {
             if end > pos {
                 let slice = rows.get(pos..end).unwrap_or(&[]);
                 let _changing = self.gate.read();
+                for &(key, _) in slice {
+                    self.v.refuse_escrowed_write(tree_id, key)?;
+                }
                 self.v.attach_trees(txn);
                 let outcome = self.v.with_tree(tree_id, |t| {
                     t.put_sorted_fresh_batch(&self.v.pool, d, &self.v.clock, txn, slice)
@@ -2506,9 +2510,11 @@ impl Database {
         value: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         let tree = self.user_tree(tree)?;
-        self.v.refuse_escrowed_write(tree, key)?;
         let (head, chunks) = overflow::split(key, value)?;
+        // Checked under the gate, which `register_escrow_column` takes exclusive: a registration
+        // is wholly before the check or wholly after the install.
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(tree, key)?;
         let before = self.v.with_tree(tree, |t| {
             t.put(&self.v.pool, d, &self.v.clock, txn, key, head)
         })?;
@@ -2532,6 +2538,7 @@ impl Database {
         let tree = self.user_tree(held.id())?;
         let (head, chunks) = overflow::split(key, value)?;
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(tree, key)?;
         let mut put = |vt: &VTree| {
             if let Some(rowid) = table_rowid {
                 self.v.observe_rowid_on_vtree(txn, vt, rowid)?;
@@ -2563,6 +2570,7 @@ impl Database {
             return Ok(false);
         }
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(tree, key)?;
         self.v.attach_trees(txn);
         let mut put = |vt: &VTree| {
             let inserted = vt.put_if_absent(&self.v.pool, d, &self.v.clock, txn, key, head)?;
@@ -2672,8 +2680,8 @@ impl Database {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         let tree = self.user_tree(tree)?;
-        self.v.refuse_escrowed_write(tree, key)?;
         let _changing = self.gate.read();
+        self.v.refuse_escrowed_write(tree, key)?;
         let mut before = self
             .v
             .with_tree(tree, |t| t.remove(&self.v.pool, d, &self.v.clock, txn, key))?;
@@ -2711,6 +2719,8 @@ impl Database {
             ExistingEscrow::Registered(existing) => return Ok(Some(existing)),
             ExistingEscrow::Unregistered(others) => others,
         };
+        // The gate held exclusive keeps every commit out, so `visible` stays at `snap.start`
+        // after the snapshot closes, and the slot is seeded at the commit its value was read at.
         let snap = self.snapshot()?;
         let snap_start = snap.start;
         let read_res = self.v.with_tree_at(tree, &snap, |t| {

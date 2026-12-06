@@ -790,7 +790,7 @@ All five contracts below are locked before any `W4-C1`..`W4-C5` code lands.
 | `41..41+body_len` | `body_len` | `payload` | `[u8]` | Raw `ops_stream` directly from `&txn.redo.bytes` (`flags == 0`) or `lz4_flex::block::compress_into(ops_stream, &mut out)` (`flags == 0x01`). |
 
 **Uncompressed `ops_stream` layout (`raw_len` bytes, starting cleanly at byte offset `0`):**
-- Exactly `op_count` concatenated, self-contained logical tree operations starting at byte `0` (with zero leading count prefix inside `ops_stream` or `RedoBuf::bytes`), using the exact `Op` encoding (`redo.rs:42-67, 90-118`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`, `6` = `Header`, `7` = `EpochSeal`, `8` = `EscrowAdd`, §16.6), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`.
+- Exactly `op_count` concatenated, self-contained logical tree operations starting at byte `0` (with zero leading count prefix inside `ops_stream` or `RedoBuf::bytes`), using the exact `Op` encoding (`redo.rs:42-67, 90-118`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`, `6` = `Header`, `7` = `EpochSeal`, `8` = `EscrowAdd`, §16.6), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`, and for `kind == 8` `col_idx: u16` LE + `delta: i64` LE.
 - Every logical mutation — primary table rows, every secondary-index entry, and every overflow chunk (`overflow.rs`) — is logged in full. Secondary-index ops are never omitted (`AC-NS.2.1`, `AC-NS.2.4`).
 
 **Contiguous per-`Txn` `RedoBuf` (exact backing-capacity accounting) and off-lock commit pipeline (`W4-C1`, `W4-C2b`):**
@@ -1269,7 +1269,15 @@ dropped transaction give back all of theirs.
 lock (the `Custom` target; the parallel `RedoFast` path refuses one), and its deltas settle at its
 commit timestamp `ts` before `ts` is visible. It is a writer even when it changes no row: its
 reads are validated (Precision, OCC, SSI) and a schema change since it began refuses it
-(`SchemaConflict`), though it keeps no write set, since its deltas commute. Before it is logged,
+(`SchemaConflict`). Its write set holds every row it holds a reservation on, read from its
+`Op::EscrowAdd` records (`Versioned::sorted_write_set`): blind deltas commute, so escrow writers
+that read nothing (pgbench's `UPDATE ... SET bbalance = bbalance + $1`) never conflict with each
+other, while a transaction that read an escrowed row (`VTree::read`, or `Versioned::escrow_value`,
+which keeps a point read under every validation but snapshot isolation) meets a concurrent delta's
+commit as it would a put of the row: Precision and SSI through the kept write set (an `rw`
+antidependency either way round), OCC through the slot's newest commit timestamp
+(`Versioned::escrow_moved_since` in `occ_pinned`). Kept commits are charged to the budget and given
+back by the next publish or collection once no open transaction began before them. Before it is logged,
 under that lock, every reservation is checked to commit (`Versioned::check_escrow_commit`: the
 slot holds as many, and nothing newer than the last commit); a settlement refused after that is a
 broken invariant, returned without making `ts` visible and without rolling the logged commit back.
@@ -1287,6 +1295,18 @@ less, to nothing when empty), and refunds the exact freed capacity bytes; droppi
 every history buffer and refunds all remaining capacity. A `start` older than what was forgotten
 is refused, never answered stale. A column registered after commits starts its history at the
 newest visible commit, so a snapshot older than its registration is refused the same way.
+
+**General writes and drops.** A row with escrow columns takes no general write: every mutation
+path checks the registry under the gate `register_escrow_column` takes exclusive
+(`Database::put`, `remove`, `put_on_vtree`, `put_if_absent_on_vtree`,
+`put_sorted_fresh_rowid_batch`, and a buffered put or removal as its commit flushes it), so a
+registration is wholly before a write's check or wholly after its install, and each is refused
+`InvalidArgument`. A tree's drop is refused `Busy` while a transaction holds a reservation on one
+of its rows (`Versioned::open_changes`); once dropped, its rows leave the registry, their charge is
+given back, and their slots are retired (`EscrowSlot::retire`): a reservation or a commit on one
+is refused `SchemaConflict`, so no `Op::EscrowAdd` is ever logged after the tree's `Op::Dropped`.
+Recovery refuses as `Corrupt` a delta naming a chunked row or growing a row to its cell's overflow
+length (`overflow::inline_len`), which registration never admits.
 
 **Recovery.** A row's cell keeps the value its escrow column held when registered; the slot holds
 every delta since. A checkpoint at `T` (§7) therefore lists each escrowed row whole in its
