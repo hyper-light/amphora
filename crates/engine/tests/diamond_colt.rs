@@ -133,6 +133,7 @@ fn oracle_triangles(edges: &[(i64, i64, i64)]) -> (i64, i64, Vec<(i64, i64, i64)
 ///    - Connected hubs (50 -> 51): 300 edges from 51 + 300 edges into 50 sharing only 5 vertices
 ///      (90,000 binary wedges -> 5 triangles, exercising Lazy COLT sub-index intersection!).
 ///    - 6-vertex directed clique (1..=6): 6 * 5 * 4 = 120 directed triangles.
+///
 ///    Asserts 100% exact count, sum, and ordered row parity vs both independent Rust oracle
 ///    and forced binary join, proves non-vacuous `HashLookup`/`HashColtIntersect`/`HashColtNext`,
 ///    and proves `>= 20x` intermediate work reduction!
@@ -225,14 +226,27 @@ fn diamond_colt_skewed_triangle_parity_and_work_reduction() {
                 colt_rows, bin_rows,
                 "{kind:?} {jm:?}: triangle count/sum parity mismatch"
             );
-            // Prove >= 20x reduction in VDBE work (vm_steps AND build_rows)!
+            // Prove >= 20x reduction in VDBE work and linear-only hash build size (2 * |E|,
+            // avoiding the 160,000-row binary wedge blow-up).
+            eprintln!(
+                "[diamond_colt][triangle][{kind:?}][{jm:?}] colt_steps={} bin_steps={} ratio={:.1}x colt_build_rows={}",
+                colt_work.vm_steps,
+                bin_work.vm_steps,
+                bin_work.vm_steps as f64 / colt_work.vm_steps.max(1) as f64,
+                colt_work.build_rows,
+            );
             assert!(
                 colt_work.vm_steps * 20 <= bin_work.vm_steps,
                 "{kind:?} {jm:?}: expected >=20x vm_steps reduction; colt={colt_work:?} vs binary={bin_work:?}"
             );
+            assert_eq!(
+                colt_work.build_rows,
+                (edges.len() * 2) as u64,
+                "{kind:?} {jm:?}: expected strictly linear 2*|E| build rows; colt={colt_work:?}"
+            );
             assert!(
-                colt_work.build_rows * 20 <= bin_work.build_rows,
-                "{kind:?} {jm:?}: expected >=20x build_rows reduction; colt={colt_work:?} vs binary={bin_work:?}"
+                colt_work.build_rows * 20 <= 160_000,
+                "{kind:?} {jm:?}: expected >=20x build_rows below 160k binary wedges; colt={colt_work:?}"
             );
 
             // Exact row + ORDER BY parity against independent Rust oracle.
@@ -277,14 +291,15 @@ fn diamond_colt_four_cycle_diamond_parity_and_work_reduction() {
         c_rows.push((0, 60_000 + i, i % 3));
         d_rows.push((50_000 + i, 30_000 + i, i % 11));
     }
-    // Small 4-cycle core: 10 matching cycles with n:m fanout (2 rows per key in b & c).
+    // Small 4-cycle core: 10 matching cycles with n:m fanout (2 rows per key in c & d so
+    // HashColtIntersect(c, d) exercises n:m multiplicity in both arms while 1:1 edge a-b expands first).
     for k in 100_001..=100_010_i64 {
         a_rows.push((k, k, k % 13));
         b_rows.push((k, k + 100, 2));
-        b_rows.push((k, k + 100, 3));
         c_rows.push((k + 100, k + 200, 4));
         c_rows.push((k + 100, k + 200, 5));
         d_rows.push((k + 200, k, 6));
+        d_rows.push((k + 200, k, 7));
     }
 
     // Independent Rust hash-indexed oracle.
@@ -366,6 +381,14 @@ fn diamond_colt_four_cycle_diamond_parity_and_work_reduction() {
             );
 
             let (colt_rows, colt_work) = run_query(&conn, jm, sql);
+            eprintln!(
+                "[diamond_colt][4-cycle][{kind:?}][{jm:?}] colt_steps={} bin_steps={} ratio={:.1}x colt_build={} bin_build={}",
+                colt_work.vm_steps,
+                bin_work.vm_steps,
+                bin_work.vm_steps as f64 / colt_work.vm_steps.max(1) as f64,
+                colt_work.build_rows,
+                bin_work.build_rows,
+            );
             assert_eq!(
                 colt_rows, bin_rows,
                 "{kind:?} {jm:?}: 4-cycle parity mismatch"
@@ -432,6 +455,12 @@ fn diamond_colt_four_clique_multiway_colt_and_parity() {
                 "{kind:?} {jm:?}: expected >=2 HashColtIntersect stages for K4, got {colt_count}; ops={ops:?}"
             );
             let (colt_rows, colt_work) = run_query(&conn, jm, sql);
+            eprintln!(
+                "[diamond_colt][4-clique][{kind:?}][{jm:?}] colt_steps={} bin_steps={} ratio={:.1}x",
+                colt_work.vm_steps,
+                bin_work.vm_steps,
+                bin_work.vm_steps as f64 / colt_work.vm_steps.max(1) as f64,
+            );
             assert_eq!(colt_rows, bin_rows, "{kind:?} {jm:?}: K4 parity mismatch");
             assert!(
                 colt_work.vm_steps * 20 <= bin_work.vm_steps,
@@ -504,6 +533,12 @@ fn diamond_colt_acyclic_nm_diamond_defers_expand_until_lookups_pass() {
             "{kind:?}: expected hoisted HashLookup + HashExpand on acyclic n:m diamond, got {ops:?}"
         );
         let (diam_rows, diam_work) = run_query(&conn, JoinMethods::HashJoinsOnly, sql);
+        eprintln!(
+            "[diamond_colt][acyclic-diamond][{kind:?}][HashJoinsOnly] diam_steps={} bin_steps={} ratio={:.1}x",
+            diam_work.vm_steps,
+            bin_work.vm_steps,
+            bin_work.vm_steps as f64 / diam_work.vm_steps.max(1) as f64,
+        );
         assert_eq!(
             diam_rows, expected,
             "{kind:?}: acyclic diamond parity mismatch"
@@ -789,24 +824,29 @@ fn diamond_colt_tight_statement_memory_budget_spills_cleanly() {
         exec(&conn, "PRAGMA temp_store = FILE");
         exec(&conn, "PRAGMA cache_size = 200");
 
-        let ops = explain_opcodes(&conn, JoinMethods::ByCost, sql);
+        let ops = explain_opcodes(&conn, JoinMethods::HashJoinsOnly, sql);
         assert!(
             ops.iter().any(|op| op == "HashLookup")
                 && ops.iter().any(|op| op == "HashColtIntersect"),
             "{kind:?}: expected Diamond/COLT opcodes under tight memory, got {ops:?}"
         );
 
-        let (rows, work) = run_query(&conn, JoinMethods::ByCost, sql);
+        let (rows, work) = run_query(&conn, JoinMethods::HashJoinsOnly, sql);
         assert_eq!(rows, expected, "{kind:?}: spilled COLT parity mismatch");
         assert!(
             work.spill_bytes > 0,
             "{kind:?}: expected non-zero spill bytes under minimum cache_size, got {work:?}"
         );
-        // Repeat run on the same connection to confirm zero leaked temp/memory state.
-        let (rows_again, _) = run_query(&conn, JoinMethods::ByCost, sql);
+        // Repeat run on the same connection to confirm zero leaked temp/memory state, plus ByCost parity.
+        let (rows_again, _) = run_query(&conn, JoinMethods::HashJoinsOnly, sql);
         assert_eq!(
             rows_again, expected,
             "{kind:?}: repeat spilled run mismatch"
+        );
+        let (by_cost_rows, _) = run_query(&conn, JoinMethods::ByCost, sql);
+        assert_eq!(
+            by_cost_rows, expected,
+            "{kind:?}: ByCost parity mismatch under tight memory"
         );
     }
 }

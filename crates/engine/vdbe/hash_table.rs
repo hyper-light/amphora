@@ -4316,7 +4316,11 @@ impl HashTable {
             * cost.cpu_cost_per_where_step.max(0.0);
         let colt_cost = (existing_or_len as f64) * cost.hash_insert_cost.max(0.0)
             + (cumulative_probes as f64) * cost.hash_lookup_cost.max(0.0);
-        if !(linear_cost > colt_cost) || !budget_ok {
+        if !linear_cost.is_finite()
+            || !colt_cost.is_finite()
+            || linear_cost <= colt_cost
+            || !budget_ok
+        {
             return Ok(None);
         }
 
@@ -4516,15 +4520,11 @@ fn find_peer_match_indexed(
     mut slot_plus_one: u32,
     probe_val: ValueRef,
     probe_hash: u64,
-    collation: CollationSeq,
 ) -> Option<(usize, u32)> {
     while slot_plus_one != 0 {
-        let Some(node_idx) = usize::try_from(slot_plus_one)
+        let node_idx = usize::try_from(slot_plus_one)
             .ok()
-            .and_then(|v| v.checked_sub(1))
-        else {
-            return None;
-        };
+            .and_then(|v| v.checked_sub(1))?;
         let next_slot = sub_idx.sub_next.get(node_idx).copied().unwrap_or(0);
         if sub_idx.sub_hashes.get(node_idx).copied() == Some(probe_hash) {
             if let Some(entry_idx) = sub_idx
@@ -4535,7 +4535,7 @@ fn find_peer_match_indexed(
                 if let Some(entry) = bucket.entries.get(entry_idx) {
                     if ht.entry_matches_active_key(bucket, handle, entry) {
                         if let Some(val) = entry.payload_values.get(sub_idx.payload_col_idx) {
-                            if values_equal(val.as_ref(), probe_val, collation) {
+                            if values_equal(val.as_ref(), probe_val, sub_idx.collation) {
                                 return Some((entry_idx, next_slot));
                             }
                         }
@@ -4600,7 +4600,6 @@ fn init_peer_for_key(
             head,
             probe_val,
             probe_hash,
-            collation,
         ) else {
             return false;
         };
@@ -4662,7 +4661,6 @@ fn advance_peer_for_key(
                 next_slot,
                 probe_val,
                 probe_hash,
-                collation,
             ) else {
                 return false;
             };
@@ -7322,7 +7320,7 @@ mod hashtests {
                 .unwrap()
                 .unwrap();
         let mut bin_count = 0usize;
-        while let Some(_) = colt_step_iter(&tables, &mut iter_bin).unwrap() {
+        while colt_step_iter(&tables, &mut iter_bin).unwrap().is_some() {
             bin_count += 1;
         }
         assert_eq!(bin_count, 12);
@@ -7339,7 +7337,7 @@ mod hashtests {
             .unwrap()
             .unwrap();
         let mut nc_count = 0usize;
-        while let Some(_) = colt_step_iter(&tables, &mut iter_nc).unwrap() {
+        while colt_step_iter(&tables, &mut iter_nc).unwrap().is_some() {
             nc_count += 1;
         }
         assert_eq!(nc_count, 13);
@@ -7404,7 +7402,7 @@ mod hashtests {
             .unwrap()
             .unwrap();
         let mut count = 0usize;
-        while let Some(_) = colt_step_iter(&tables, &mut iter).unwrap() {
+        while colt_step_iter(&tables, &mut iter).unwrap().is_some() {
             count += 1;
         }
         // 600 rows across 50 values => 12 rows per value per side => 50 * 12 * 12 = 7200 matches.

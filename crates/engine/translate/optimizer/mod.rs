@@ -1475,12 +1475,24 @@ fn apply_select_table_plan(
     table_plan: Option<TableAccessPlan>,
     resolver: &Resolver,
 ) -> Result<()> {
-    let Some(mut table_plan) = table_plan else {
+    let Some(table_plan) = table_plan else {
         return Ok(());
     };
-    if table_plan.sort_eliminated && diamond::has_cyclic_candidate(plan, resolver) {
-        table_plan.sort_eliminated = false;
-    }
+    let sort_was_eliminated = table_plan.sort_eliminated;
+    let saved_order_by = if sort_was_eliminated {
+        Some(plan.order_by.clone())
+    } else {
+        None
+    };
+    let group_sort_already_elided = plan
+        .group_by
+        .as_ref()
+        .is_some_and(|group| group.sort_elided);
+    let dp_sort_penalty = if sort_was_eliminated {
+        cost::estimate_sort_cpu_cost(table_plan.join.output_cardinality, &table_plan.params).0
+    } else {
+        0.0
+    };
     let (lip_params, lip_base_rows, lip_filtered_rows, dp_plan_cost) = (
         table_plan.params.clone(),
         table_plan.base_rows.clone(),
@@ -1521,11 +1533,24 @@ fn apply_select_table_plan(
     let applied_diamond = diamond::apply_diamond_colt_plan(
         plan,
         resolver,
-        &lip_base_rows,
-        &lip_filtered_rows,
-        &lip_params,
-        dp_plan_cost,
+        &diamond::DiamondPlanInput {
+            base_rows: &lip_base_rows,
+            filtered_rows: &lip_filtered_rows,
+            params: &lip_params,
+            dp_plan_cost,
+            sort_was_eliminated,
+            dp_sort_penalty,
+        },
     )?;
+    if applied_diamond && sort_was_eliminated {
+        plan.loop_order.clear();
+        if let Some(order_by) = saved_order_by {
+            plan.order_by = order_by;
+        }
+        if let Some(group) = plan.group_by.as_mut() {
+            group.sort_elided = group_sort_already_elided;
+        }
+    }
     // When an inner hash-join build table receives an RPT+ lookahead filter, materialize its
     // filtered rowids so `star::emit_builds`/`star::emit_probes` prune rows BEFORE `HashBuild`.
     // Restrict to the leading probe loop (`join_order[0]`) with a plain table-scan build input

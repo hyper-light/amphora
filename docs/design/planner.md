@@ -3151,10 +3151,13 @@ flowchart LR
   equivalence classes via an iterative Union-Find matching `(comparison_affinity, CollationSeq)`,
   partitions connected components via iterative BFS, and identifies genuine hypergraph cycles via
   exact iterative GYO hypergraph reduction (`component_is_cyclic`, zero runtime recursion).
-  Acyclic multi-branch hash-join diamonds (`>= 2` inner hash joins, no `no_reorder` `CROSS JOIN`
-  barrier, no bushy `build_group` override) qualify for hoisted `Lookup`-before-`Expand`. Under
+  Acyclic multi-branch hash-join diamonds (`>= 2` runtime-built inner joins—inner hash joins and
+  ephemeral autoindexes—with at least one inner hash join, no `no_reorder` `CROSS JOIN` barrier,
+  and no bushy `build_group` override) qualify for hoisted `Lookup`-before-`Expand`. Under
   `JoinMethods::ByCost` / `ByCostWithMerge`, plans are admitted only when `CostModelParams`-derived
-  build + lookup cost does not exceed the DP join plan's cost.
+  scan, build, `table_share` spill, step-by-step `Lookup`/`Expand`/`ColtIntersect` fanout, and
+  sort-restoration costs do not exceed the DP join plan's cost, and `sort_eliminated` elision is
+  restored only when a Diamond/COLT plan is actually admitted.
 - **Separated `Lookup`/`Expand` & O(1) hub handles (`vdbe/hash_table.rs`, `vdbe/execute.rs`).**
   `Insn::HashLookup` resolves a compact `LookupHandle { partition_idx, bucket_idx, key_hash,
   match_count }` without copying payload rows; `HashBucket::uniform_key` tracks whether all entries

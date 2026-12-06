@@ -29,7 +29,8 @@ use crate::translate::expr::{
 use crate::translate::plan::{
     ColtIntersectMember, DiamondBuildTable, DiamondColtPlan, DiamondKeyRef, DiamondStep,
     HashJoinKey, HashJoinMethod, HashJoinOp, HashJoinType, IterationDirection, JoinOrderMember,
-    JoinOrigin, JoinType, Operation, Scan, SelectPlan, TableReferences, WhereTermOrigin,
+    JoinOrigin, JoinType, Operation, Scan, Search, SelectPlan, SimpleAggregate, TableReferences,
+    WhereTerm, WhereTermOrigin,
 };
 use crate::translate::planner::{expr_reads_an_outer_query, table_mask_from_expr, TableMask};
 use crate::util::exprs_are_equivalent;
@@ -125,27 +126,13 @@ impl UnionFind {
     }
 }
 
-/// Fast pre-check run before `apply_table_access_plan` so cyclic queries with `ORDER BY` /
-/// `GROUP BY` do not elide their explicit sort before Diamond/COLT replaces the join tree.
-pub(crate) fn has_cyclic_candidate(plan: &SelectPlan, resolver: &Resolver) -> bool {
-    #[cfg(test)]
-    if super::bushy_test_hook::is_active() {
-        return false;
-    }
-    if !allows_diamond_colt(plan, resolver) {
-        return false;
-    }
-    let inner_tables = leading_inner_btree_tables(plan);
-    if inner_tables.len() < 3 {
-        return false;
-    }
-    let Ok(graph) = extract_join_graph(plan, resolver, &inner_tables) else {
-        return false;
-    };
-    let components = connected_components(&inner_tables, &graph.edges);
-    components
-        .iter()
-        .any(|comp| comp.len() >= 3 && component_is_cyclic(comp, &graph.classes))
+pub(crate) struct DiamondPlanInput<'a> {
+    pub base_rows: &'a [f64],
+    pub filtered_rows: &'a [f64],
+    pub params: &'a CostModelParams,
+    pub dp_plan_cost: f64,
+    pub sort_was_eliminated: bool,
+    pub dp_sort_penalty: f64,
 }
 
 /// Plan and apply a unified Diamond `Lookup`/`Expand` + Free Join Lazy `COLT` multi-way join
@@ -154,11 +141,16 @@ pub(crate) fn has_cyclic_candidate(plan: &SelectPlan, resolver: &Resolver) -> bo
 pub(crate) fn apply_diamond_colt_plan(
     plan: &mut SelectPlan,
     resolver: &Resolver,
-    base_rows: &[f64],
-    filtered_rows: &[f64],
-    params: &CostModelParams,
-    dp_plan_cost: f64,
+    input: &DiamondPlanInput<'_>,
 ) -> Result<bool> {
+    let DiamondPlanInput {
+        base_rows,
+        filtered_rows,
+        params,
+        dp_plan_cost,
+        sort_was_eliminated,
+        dp_sort_penalty: _,
+    } = *input;
     #[cfg(test)]
     if super::bushy_test_hook::is_active() {
         return Ok(false);
@@ -166,11 +158,15 @@ pub(crate) fn apply_diamond_colt_plan(
     if !allows_diamond_colt(plan, resolver) {
         return Ok(false);
     }
-    if !plan.loop_order.is_empty()
-        || plan
-            .group_by
-            .as_ref()
-            .is_some_and(|group| group.sort_elided)
+    if matches!(plan.simple_aggregate, Some(SimpleAggregate::MinMax(_))) {
+        return Ok(false);
+    }
+    if !sort_was_eliminated
+        && (!plan.loop_order.is_empty()
+            || plan
+                .group_by
+                .as_ref()
+                .is_some_and(|group| group.sort_elided))
     {
         return Ok(false);
     }
@@ -241,61 +237,13 @@ pub(crate) fn apply_diamond_colt_plan(
     }
 
     // Under cost-based join selection, respect CostModelParams: do not force hash builds when
-    // host-calibrated or pinned scan + build + spill + lookup costs exceed the DP plan's cost.
+    // host-calibrated or pinned scan + build + spill + step fanout + sort-restoration costs
+    // exceed the DP plan's cost.
     if resolver.join_methods() != JoinMethods::HashJoinsOnly
         && dp_plan_cost.is_finite()
         && dp_plan_cost > 0.0
     {
-        let analyze_stats = &resolver.schema().analyze_stats;
-        let joined = plan.table_references.joined_tables();
-        let mem_budget = table_share(params.statement_memory, diamond_plan.build_tables.len());
-        let driving_filt = table_eff_rows(
-            diamond_plan.driving_table_idx,
-            base_rows,
-            filtered_rows,
-            params,
-        );
-        let driving_base = base_rows
-            .get(diamond_plan.driving_table_idx)
-            .copied()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(params.rows_per_table_fallback)
-            .max(1.0);
-        let driving_params = joined
-            .get(diamond_plan.driving_table_idx)
-            .map(|t| params.for_table(t, analyze_stats))
-            .unwrap_or_else(|| params.clone());
-        let num_builds = diamond_plan.build_tables.len() as f64;
-        let mut diamond_cost = super::cost::estimate_scan_cost(driving_base, 1.0, &driving_params)
-            .0
-            + driving_filt
-                * num_builds
-                * (params.hash_cpu_cost.max(0.0) + params.hash_lookup_cost.max(0.0));
-        for bt in &diamond_plan.build_tables {
-            let base = base_rows
-                .get(bt.table_idx)
-                .copied()
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(params.rows_per_table_fallback)
-                .max(1.0);
-            let filt = table_eff_rows(bt.table_idx, base_rows, filtered_rows, params);
-            let bt_params = joined
-                .get(bt.table_idx)
-                .map(|t| params.for_table(t, analyze_stats))
-                .unwrap_or_else(|| params.clone());
-            let hash_params = bt_params.clone().with_hash_build(&bt_params);
-            let scan_cost = super::cost::estimate_scan_cost(base, 1.0, &bt_params).0;
-            let build_cost =
-                filt * (params.hash_cpu_cost.max(0.0) + params.hash_insert_cost.max(0.0));
-            let spill_cost = if params.statement_memory > 0
-                && filt * hash_params.hash_bytes_per_row > mem_budget as f64
-            {
-                2.0 * (filt / bt_params.rows_per_table_page.max(1.0)).ceil()
-            } else {
-                0.0
-            };
-            diamond_cost += scan_cost + build_cost + spill_cost;
-        }
+        let diamond_cost = estimate_diamond_cost(plan, resolver, &diamond_plan, input);
         if diamond_cost > dp_plan_cost {
             return Ok(false);
         }
@@ -303,6 +251,234 @@ pub(crate) fn apply_diamond_colt_plan(
 
     install_diamond_colt_plan(plan, &comp, diamond_plan, params)?;
     Ok(true)
+}
+
+fn diamond_key_build_expr<'a>(
+    key: &DiamondKeyRef,
+    where_clause: &'a [WhereTerm],
+) -> Option<&'a Expr> {
+    let term = where_clause.get(key.where_clause_idx)?;
+    let Ok(Some((lhs, _, rhs))) = as_binary_components(&term.expr) else {
+        return None;
+    };
+    Some(if key.build_side == BinaryExprSide::Lhs {
+        lhs
+    } else {
+        rhs
+    })
+}
+
+/// Equality selectivity of one build-side key expression derived from PK uniqueness, `ANALYZE`
+/// index statistics, or `CostModelParams::sel_eq_indexed` (matching DP's indexed/hash equi-join
+/// selectivity scale, zero picked constants).
+fn expr_join_selectivity(
+    expr: &Expr,
+    table: Option<&crate::translate::plan::JoinedTable>,
+    base_rows: f64,
+    resolver: &Resolver,
+    params: &CostModelParams,
+) -> f64 {
+    let min_sel = 1.0 / base_rows.max(1.0);
+    match expr {
+        Expr::RowId { .. } => return min_sel,
+        Expr::Column {
+            is_rowid_alias: true,
+            ..
+        } => return min_sel,
+        Expr::Column { column, .. } => {
+            if let Some(Table::BTree(btree)) = table.map(|t| &t.table) {
+                let stats = resolver.schema().analyze_stats.table_stats(&btree.name);
+                if let Some(table_stat) = stats {
+                    for index in resolver.schema().get_indices(&btree.name) {
+                        let leading_matches = index
+                            .columns
+                            .first()
+                            .is_some_and(|c| c.expr.is_none() && c.pos_in_table == *column);
+                        if !leading_matches {
+                            continue;
+                        }
+                        if let Some(idx_stat) = table_stat.index_stats.get(&index.name) {
+                            let total = idx_stat
+                                .total_rows
+                                .or(table_stat.row_count)
+                                .map_or(base_rows, |r| r as f64)
+                                .max(1.0);
+                            if let Some(&avg_rows) = idx_stat.avg_rows_per_distinct_prefix.first() {
+                                if avg_rows > 0 {
+                                    return (avg_rows as f64 / total).clamp(min_sel, 1.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    params.sel_eq_indexed.clamp(min_sel, 1.0)
+}
+
+fn keys_join_selectivity(
+    keys: &[DiamondKeyRef],
+    table: Option<&crate::translate::plan::JoinedTable>,
+    base_rows: f64,
+    where_clause: &[WhereTerm],
+    resolver: &Resolver,
+    params: &CostModelParams,
+) -> f64 {
+    let min_sel = 1.0 / base_rows.max(1.0);
+    let mut sel = 1.0;
+    for key in keys {
+        let key_sel = diamond_key_build_expr(key, where_clause)
+            .map(|e| expr_join_selectivity(e, table, base_rows, resolver, params))
+            .unwrap_or(params.sel_eq_indexed);
+        sel *= key_sel;
+    }
+    sel.clamp(min_sel, 1.0)
+}
+
+fn estimate_diamond_cost(
+    plan: &SelectPlan,
+    resolver: &Resolver,
+    diamond_plan: &DiamondColtPlan,
+    input: &DiamondPlanInput<'_>,
+) -> f64 {
+    let DiamondPlanInput {
+        base_rows,
+        filtered_rows,
+        params,
+        dp_sort_penalty,
+        ..
+    } = *input;
+    let analyze_stats = &resolver.schema().analyze_stats;
+    let joined = plan.table_references.joined_tables();
+    let mem_budget = table_share(params.statement_memory, diamond_plan.build_tables.len());
+    let driving_filt = table_eff_rows(
+        diamond_plan.driving_table_idx,
+        base_rows,
+        filtered_rows,
+        params,
+    );
+    let driving_base = base_rows
+        .get(diamond_plan.driving_table_idx)
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(params.rows_per_table_fallback)
+        .max(1.0);
+    let driving_params = joined
+        .get(diamond_plan.driving_table_idx)
+        .map(|t| params.for_table(t, analyze_stats))
+        .unwrap_or_else(|| params.clone());
+    let mut diamond_cost =
+        super::cost::estimate_scan_cost(driving_base, 1.0, &driving_params).0 + dp_sort_penalty;
+
+    let mut build_filt: Vec<f64> = Vec::with_capacity(diamond_plan.build_tables.len());
+    let mut build_base: Vec<f64> = Vec::with_capacity(diamond_plan.build_tables.len());
+    for bt in &diamond_plan.build_tables {
+        let base = base_rows
+            .get(bt.table_idx)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(params.rows_per_table_fallback)
+            .max(1.0);
+        let filt = table_eff_rows(bt.table_idx, base_rows, filtered_rows, params);
+        build_base.push(base);
+        build_filt.push(filt);
+        let bt_params = joined
+            .get(bt.table_idx)
+            .map(|t| params.for_table(t, analyze_stats))
+            .unwrap_or_else(|| params.clone());
+        let hash_params = bt_params.clone().with_hash_build(&bt_params);
+        let scan_cost = super::cost::estimate_scan_cost(base, 1.0, &bt_params).0;
+        let build_cost = filt * (params.hash_cpu_cost.max(0.0) + params.hash_insert_cost.max(0.0));
+        let spill_cost = if params.statement_memory > 0
+            && filt * hash_params.hash_bytes_per_row > mem_budget as f64
+        {
+            2.0 * (filt / bt_params.rows_per_table_page.max(1.0)).ceil()
+        } else {
+            0.0
+        };
+        diamond_cost += scan_cost + build_cost + spill_cost;
+    }
+
+    // Price intermediate Lookup, Expand, and ColtIntersect fanout step-by-step.
+    let lookup_unit = params.hash_cpu_cost.max(0.0) + params.hash_lookup_cost.max(0.0);
+    let row_unit = params.cpu_cost_per_row.max(0.0);
+    let mut bucket_fanout = vec![1.0_f64; diamond_plan.build_tables.len()];
+    let mut stream_rows = driving_filt;
+    for step in &diamond_plan.steps {
+        match step {
+            DiamondStep::Lookup { build_idx } => {
+                diamond_cost += stream_rows * lookup_unit;
+                if let (Some(bt), Some(&base), Some(&filt)) = (
+                    diamond_plan.build_tables.get(*build_idx),
+                    build_base.get(*build_idx),
+                    build_filt.get(*build_idx),
+                ) {
+                    let sel = keys_join_selectivity(
+                        &bt.lookup_keys,
+                        joined.get(bt.table_idx),
+                        base,
+                        &plan.where_clause,
+                        resolver,
+                        params,
+                    );
+                    if let Some(slot) = bucket_fanout.get_mut(*build_idx) {
+                        *slot = (filt * sel).max(0.0);
+                    }
+                }
+            }
+            DiamondStep::Expand { build_idx } => {
+                let fanout = bucket_fanout.get(*build_idx).copied().unwrap_or(1.0);
+                stream_rows *= fanout;
+                diamond_cost += stream_rows * row_unit;
+            }
+            DiamondStep::ColtIntersect { members, .. } => {
+                let mut driver_pos = 0usize;
+                let mut driver_fanout = f64::INFINITY;
+                for (pos, member) in members.iter().enumerate() {
+                    let f = bucket_fanout.get(member.build_idx).copied().unwrap_or(1.0);
+                    if f < driver_fanout {
+                        driver_fanout = f;
+                        driver_pos = pos;
+                    }
+                }
+                if !driver_fanout.is_finite() {
+                    driver_fanout = 0.0;
+                }
+                let other_count = members.len().saturating_sub(1) as f64;
+                diamond_cost += stream_rows * driver_fanout * other_count * lookup_unit;
+                let mut intersect_fanout = driver_fanout;
+                for (pos, member) in members.iter().enumerate() {
+                    if pos == driver_pos {
+                        continue;
+                    }
+                    let f = bucket_fanout.get(member.build_idx).copied().unwrap_or(1.0);
+                    let colt_sel = diamond_plan
+                        .build_tables
+                        .get(member.build_idx)
+                        .and_then(|bt| {
+                            let key = bt.colt_keys.get(member.colt_key_slot)?;
+                            let expr = diamond_key_build_expr(key, &plan.where_clause)?;
+                            let base = build_base.get(member.build_idx).copied().unwrap_or(1.0);
+                            Some(expr_join_selectivity(
+                                expr,
+                                joined.get(bt.table_idx),
+                                base,
+                                resolver,
+                                params,
+                            ))
+                        })
+                        .unwrap_or(params.sel_eq_indexed);
+                    intersect_fanout *= (f * colt_sel).min(f);
+                }
+                stream_rows *= intersect_fanout;
+                diamond_cost += stream_rows * row_unit;
+            }
+        }
+    }
+
+    diamond_cost
 }
 
 fn allows_diamond_colt(plan: &SelectPlan, resolver: &Resolver) -> bool {
@@ -396,22 +572,32 @@ fn is_eligible_acyclic_diamond(plan: &SelectPlan, comp: &[usize], edges: &[EquiE
     }) {
         return false;
     }
-    let mut hash_joins_in_comp: usize = 0;
+    let mut runtime_built_joins: usize = 0;
+    let mut has_hash_join = false;
     let mut has_materialized_prefix = false;
     for &idx in comp {
-        if let Some(Operation::HashJoin(hj)) = joined.get(idx).map(|t| &t.op) {
-            if !hj.build_group.is_empty() {
-                return false;
-            }
-            if hj.join_type == HashJoinType::Inner && comp.contains(&hj.build_table_idx) {
-                hash_joins_in_comp = hash_joins_in_comp.saturating_add(1);
-                if hj.materialize_build_input {
-                    has_materialized_prefix = true;
+        match joined.get(idx).map(|t| &t.op) {
+            Some(Operation::HashJoin(hj)) => {
+                if !hj.build_group.is_empty() {
+                    return false;
+                }
+                if hj.join_type == HashJoinType::Inner && comp.contains(&hj.build_table_idx) {
+                    runtime_built_joins = runtime_built_joins.saturating_add(1);
+                    has_hash_join = true;
+                    if hj.materialize_build_input {
+                        has_materialized_prefix = true;
+                    }
                 }
             }
+            Some(Operation::Search(Search::Seek {
+                index: Some(index), ..
+            })) if index.ephemeral => {
+                runtime_built_joins = runtime_built_joins.saturating_add(1);
+            }
+            _ => {}
         }
     }
-    if hash_joins_in_comp < 2 {
+    if runtime_built_joins < 2 || !has_hash_join {
         return false;
     }
     // Either eliminates a materialized intermediate prefix or has a hub node with >=2 distinct
@@ -866,7 +1052,8 @@ fn build_diamond_colt_plan(
         }
 
         // Substep A: Eagerly hoist ALL ready `Lookup`s whose lookup keys are bound now.
-        let mut ready_lookups: Vec<(usize, Vec<(usize, BinaryExprSide, usize)>, f64)> = Vec::new();
+        type ReadyLookup = (usize, Vec<(usize, BinaryExprSide, usize)>, f64);
+        let mut ready_lookups: Vec<ReadyLookup> = Vec::new();
         for &t in &remaining {
             if table_to_build_idx.iter().any(|&(tbl, _)| tbl == t) {
                 continue;
@@ -910,7 +1097,8 @@ fn build_diamond_colt_plan(
 
         // Substep B: If >= 2 already-looked-up remaining tables share an unbound variable with
         // compatible (affinity, collation), emit a worst-case-optimal `ColtIntersect` step!
-        let mut best_colt: Option<(usize, Vec<(usize, usize, usize)>, usize, f64)> = None;
+        type ColtCandidate = (usize, Vec<(usize, usize, usize)>, usize, f64);
+        let mut best_colt: Option<ColtCandidate> = None;
         for class in &graph.classes {
             if bound_vars.contains(&class.var_id) {
                 continue;

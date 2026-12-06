@@ -621,10 +621,10 @@ fn single_table_prefilter_terms(
     Ok(term_indices)
 }
 
-fn diamond_key_exprs<'a>(
-    predicates: &'a [WhereTerm],
+fn diamond_key_exprs(
+    predicates: &[WhereTerm],
     key: DiamondKeyRef,
-) -> Result<(&'a Expr, &'a Expr, &'a Expr, &'a Expr)> {
+) -> Result<(&Expr, &Expr, &Expr, &Expr)> {
     let term = predicates.get(key.where_clause_idx).ok_or_else(|| {
         crate::LimboError::InternalError("diamond key where_clause index out of range".to_string())
     })?;
