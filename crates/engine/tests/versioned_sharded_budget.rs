@@ -1768,52 +1768,51 @@ fn cc1_escrow_and_hot_key_hooks_concurrent_conservation_bounded_budget_zero_dead
         assert_eq!(ctrl.costs(hot_hash).ewma_abort_cost_ns, 0);
     }
 
-    // 3. Escrow table registration, capacity bound, zero-alloc lookup, and wrong-txn rejection.
+    // 3. Escrow column registration, capacity bound, zero-alloc lookup.
+    use amphora_engine::storage::versioned::escrow_bamboo::{EscrowDelta, IntDomain};
     v.enable_escrow(4).unwrap();
     let initial: i64 = 25;
-    let inv_slot = v.register_escrow_key(0, b"inventory", initial).unwrap();
-    assert_eq!(
-        v.register_escrow_key(0, b"inventory", 999).unwrap(),
-        inv_slot
-    );
+    let register = |key: &[u8], stored: i64| {
+        v.register_escrow_column(0, key, 0, IntDomain::Int8, Some(stored))
+    };
+    let inv_slot = register(b"inventory", initial).unwrap().unwrap();
+    assert_eq!(register(b"inventory", 999).unwrap(), Some(inv_slot));
     let lookup_allocs = allocations_in(|| {
-        assert_eq!(v.escrow_slot_for(0, b"inventory"), Some(inv_slot));
+        assert_eq!(v.escrow_column_for(0, b"inventory", 0), Some(inv_slot));
     });
-    assert_eq!(lookup_allocs, 0, "escrow_slot_for must allocate 0 bytes");
+    assert_eq!(lookup_allocs, 0, "escrow_column_for must allocate 0 bytes");
 
     // Fill remaining 3 slots, verify 5th fails cleanly with typed error.
-    let _ = v.register_escrow_key(0, b"slot-1", 0).unwrap();
-    let _ = v.register_escrow_key(0, b"slot-2", 0).unwrap();
-    let _ = v.register_escrow_key(0, b"slot-3", 0).unwrap();
-    assert!(v.register_escrow_key(0, b"slot-overflow", 0).is_err());
+    let _ = register(b"slot-1", 0).unwrap();
+    let _ = register(b"slot-2", 0).unwrap();
+    let _ = register(b"slot-3", 0).unwrap();
+    assert!(register(b"slot-overflow", 0).is_err());
+    let bounded = |delta: i64| EscrowDelta {
+        delta,
+        min_bound: Some(0),
+        max_bound: Some(1_000),
+        where_min: None,
+        where_max: None,
+    };
 
-    // Wrong-txn reservation, drop-auto-abort, and commit-failure (`SerializationFailure`) auto-abort
-    // must all restore escrow headroom cleanly.
+    // An abort, and a commit refused (`SerializationFailure`), must both restore escrow headroom.
     {
         let t = v.tree(0).unwrap();
         let mut d = Descender::new();
-        let txn_a = v.clock.begin().unwrap();
-        let txn_b = v.clock.begin().unwrap();
-        let mut esc_a = v.begin_escrow(&txn_a);
-        assert!(v
-            .escrow_reserve(&txn_b, &mut esc_a, inv_slot, -10, Some(0), Some(1_000))
-            .is_err());
-        v.escrow_reserve(&txn_a, &mut esc_a, inv_slot, -15, Some(0), Some(1_000))
+        let mut txn_a = v.clock.begin().unwrap();
+        v.escrow_add(&mut txn_a, 0, b"inventory", 0, bounded(-15))
             .unwrap();
         assert_eq!(
             v.escrow_table().unwrap().slot(inv_slot).unwrap().floor(),
             10
         );
-        // Drop `esc_a` without committing -> automatic abort restores floor immediately!
-        drop(esc_a);
+        v.abort(txn_a, &mut d).unwrap();
         assert_eq!(
             v.escrow_table().unwrap().slot(inv_slot).unwrap().floor(),
             25
         );
-        v.abort(txn_a, &mut d).unwrap();
-        v.abort(txn_b, &mut d).unwrap();
 
-        // Precision serialization failure during `commit_with_escrow` must roll back escrow too.
+        // Precision serialization failure during the commit must roll back escrow too.
         let mut reader_writer = v.clock.begin().unwrap();
         let _ = t
             .read(&v.pool, &mut d, &v.clock, &mut reader_writer, b"hot_item")
@@ -1829,16 +1828,8 @@ fn cc1_escrow_and_hot_key_hooks_concurrent_conservation_bounded_budget_zero_dead
         )
         .unwrap();
         v.commit(concurrent, &mut d).unwrap();
-        let mut esc_fail = v.begin_escrow(&reader_writer);
-        v.escrow_reserve(
-            &reader_writer,
-            &mut esc_fail,
-            inv_slot,
-            -20,
-            Some(0),
-            Some(1_000),
-        )
-        .unwrap();
+        v.escrow_add(&mut reader_writer, 0, b"inventory", 0, bounded(-20))
+            .unwrap();
         t.set(
             &v.pool,
             &mut d,
@@ -1849,7 +1840,7 @@ fn cc1_escrow_and_hot_key_hooks_concurrent_conservation_bounded_budget_zero_dead
         )
         .unwrap();
         assert!(matches!(
-            v.commit_with_escrow(reader_writer, esc_fail, &mut d),
+            v.commit(reader_writer, &mut d),
             Err(LimboError::SerializationFailure)
         ));
         let slot = v.escrow_table().unwrap().slot(inv_slot).unwrap();
@@ -1885,12 +1876,11 @@ fn cc1_escrow_and_hot_key_hooks_concurrent_conservation_bounded_budget_zero_dead
                         (op % 3) as i64 + 1
                     };
                     let mut txn = v.clock.begin().unwrap();
-                    let mut esc = v.begin_escrow(&txn);
-                    match v.escrow_reserve(&txn, &mut esc, inv_slot, delta, Some(0), Some(1_000)) {
+                    match v.escrow_add(&mut txn, 0, b"inventory", 0, bounded(delta)) {
                         Ok(()) => {}
                         Err(LimboError::Constraint(_)) => {
                             rejected_ops.fetch_add(1, Ordering::Relaxed);
-                            v.abort_with_escrow(txn, esc, &mut d).unwrap();
+                            v.abort(txn, &mut d).unwrap();
                             continue;
                         }
                         Err(other) => panic!("unexpected escrow error: {other:?}"),
@@ -1911,12 +1901,10 @@ fn cc1_escrow_and_hot_key_hooks_concurrent_conservation_bounded_budget_zero_dead
                     .unwrap();
 
                     if op % 3 == 0 {
-                        v.abort_with_escrow(txn, esc, &mut d).unwrap();
+                        v.abort(txn, &mut d).unwrap();
                         aborted_ops.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        let (_, settled) = v.commit_with_escrow(txn, esc, &mut d).unwrap();
-                        assert_eq!(settled.len(), 1);
-                        assert_eq!(settled[0].0, inv_slot);
+                        v.commit(txn, &mut d).unwrap();
                         committed_delta.fetch_add(delta, Ordering::AcqRel);
                         committed_ops.fetch_add(1, Ordering::Relaxed);
                     }

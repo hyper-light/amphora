@@ -27,7 +27,8 @@
 //! (`u64` XXH3 over bytes `0..33`), then `payload` (`body_len` bytes). Uncompressed `ops_stream`
 //! (`raw_len` bytes) starts at byte `0` with `op_count` concatenated operations: `tree` (`u64`),
 //! `kind` (`u8`: `1` put, `2` remove, `3` made, `4` dropped, `5` ordered, `6` header, `7`
-//! epoch_seal), `key_len` (`u32`) + `key`, and for `kind == 1` only `val_len` (`u32`) + `value`.
+//! epoch_seal, `8` escrow_add), `key_len` (`u32`) + `key`, then for `kind == 1` `val_len` (`u32`)
+//! + `value`, and for `kind == 8` `col_idx` (`u16`) + `delta` (`i64`).
 
 use super::disk::{Disk, File};
 use super::page::PAGE_SIZE;
@@ -71,6 +72,9 @@ const KIND_DROPPED: u8 = 4;
 const KIND_ORDERED: u8 = 5;
 const KIND_HEADER: u8 = 6;
 const KIND_EPOCH_SEAL: u8 = 7;
+const KIND_ESCROW_ADD: u8 = 8;
+/// Bytes an [`Op::EscrowAdd`] carries after its key: `col_idx` (`u16`) and `delta` (`i64`).
+const ESCROW_ADD_TAIL: usize = size_of::<u16>() + size_of::<i64>();
 
 /// System tree ID reserved exclusively for [`Op::EpochSeal`] prefix-fence records (`T-T1.3.1`).
 pub const EPOCH_SEAL_TREE: u64 = u64::MAX;
@@ -191,6 +195,14 @@ pub enum Op {
         from_ts: u64,
         members: EpochMembers,
     },
+    /// A commutative delta committed to column `col_idx` of row `key` (escrow,
+    /// [`super::escrow_bamboo::EscrowSlot`]): replayed as the row's integer column plus `delta`.
+    EscrowAdd {
+        tree: u64,
+        key: Vec<u8>,
+        col_idx: u16,
+        delta: i64,
+    },
 }
 
 /// Zero-allocation borrowed view of one encoded [`Op`] inside a pure `ops_stream`.
@@ -220,6 +232,12 @@ pub enum OpRef<'a> {
         from_ts: u64,
         members: EpochMembers,
     },
+    EscrowAdd {
+        tree: u64,
+        key: &'a [u8],
+        col_idx: u16,
+        delta: i64,
+    },
 }
 
 impl OpRef<'_> {
@@ -242,6 +260,17 @@ impl OpRef<'_> {
             },
             Self::Header(meta) => Op::Header(meta),
             Self::EpochSeal { from_ts, members } => Op::EpochSeal { from_ts, members },
+            Self::EscrowAdd {
+                tree,
+                key,
+                col_idx,
+                delta,
+            } => Op::EscrowAdd {
+                tree,
+                key: key.to_vec(),
+                col_idx,
+                delta,
+            },
         }
     }
 }
@@ -283,6 +312,13 @@ pub fn remove_encoded_len(key_len: usize) -> Result<usize> {
     MIN_OP_BYTES.checked_add(key_len).ok_or(LimboError::TooBig)
 }
 
+/// Exact encoded byte length of an `EscrowAdd` op inside `ops_stream`.
+pub fn escrow_add_encoded_len(key_len: usize) -> Result<usize> {
+    remove_encoded_len(key_len)?
+        .checked_add(ESCROW_ADD_TAIL)
+        .ok_or(LimboError::TooBig)
+}
+
 /// Exact encoded byte length of a `Header` op inside `ops_stream` (`13 + 28 = 41` bytes).
 #[inline]
 #[must_use]
@@ -299,6 +335,7 @@ pub fn op_encoded_len(op: &Op) -> Result<usize> {
         Op::Ordered { order, .. } => remove_encoded_len(order.len()),
         Op::Header(_) => Ok(header_encoded_len()),
         Op::EpochSeal { .. } => Ok(EPOCH_SEAL_OP_LEN),
+        Op::EscrowAdd { key, .. } => escrow_add_encoded_len(key.len()),
     }
 }
 
@@ -322,6 +359,24 @@ pub fn encode_remove_into(out: &mut Vec<u8>, tree: u64, key: &[u8]) -> Result<()
     out.push(KIND_REMOVE);
     out.extend_from_slice(&klen.to_le_bytes());
     out.extend_from_slice(key);
+    Ok(())
+}
+
+/// Appends one encoded `EscrowAdd` op directly to `out` (validates length before mutating `out`).
+pub fn encode_escrow_add_into(
+    out: &mut Vec<u8>,
+    tree: u64,
+    key: &[u8],
+    col_idx: u16,
+    delta: i64,
+) -> Result<()> {
+    let klen = u32::try_from(key.len()).map_err(|_| LimboError::TooBig)?;
+    out.extend_from_slice(&tree.to_le_bytes());
+    out.push(KIND_ESCROW_ADD);
+    out.extend_from_slice(&klen.to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(&col_idx.to_le_bytes());
+    out.extend_from_slice(&delta.to_le_bytes());
     Ok(())
 }
 
@@ -376,6 +431,12 @@ pub fn encode_op_into(out: &mut Vec<u8>, op: &Op) -> Result<()> {
             out.extend_from_slice(&epoch_seal_op(*from_ts, *members));
             Ok(())
         }
+        Op::EscrowAdd {
+            tree,
+            key,
+            col_idx,
+            delta,
+        } => encode_escrow_add_into(out, *tree, key, *col_idx, *delta),
     }
 }
 
@@ -512,6 +573,16 @@ impl<'a> Reader<'a> {
         let b: [u8; 8] = self.take(8)?.try_into().ok()?;
         Some(u64::from_le_bytes(b))
     }
+
+    fn u16(&mut self) -> Option<u16> {
+        let b: [u8; 2] = self.take(2)?.try_into().ok()?;
+        Some(u16::from_le_bytes(b))
+    }
+
+    fn i64(&mut self) -> Option<i64> {
+        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(i64::from_le_bytes(b))
+    }
 }
 
 fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
@@ -548,6 +619,16 @@ fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
                 },
             };
             Ok(OpRef::EpochSeal { from_ts, members })
+        }
+        KIND_ESCROW_ADD => {
+            let col_idx = r.u16().ok_or_else(bad)?;
+            let delta = r.i64().ok_or_else(bad)?;
+            Ok(OpRef::EscrowAdd {
+                tree,
+                key,
+                col_idx,
+                delta,
+            })
         }
         _ => Err(bad()),
     }

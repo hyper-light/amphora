@@ -2588,7 +2588,8 @@ twice the build's rows".
   weights, whose build and probe times include hashing, that price is zero, so a measured
   filter-lookup weight (Filter ops timed like the hash probes of QT.5 step 3a) is next.
   LIP (filters from several dimensions applied to the fact scan in their measured order) and
-  predicate transfer across the join graph are not built yet.
+  predicate transfer across the join graph were not built at this step (implemented in Decision
+  lane W3-5 below).
 
 ## Decision (lane qs5-10): calibration from repeated samples, and the filter's lookup and a WHERE step measured
 
@@ -2619,8 +2620,9 @@ under load). It now samples:
   0.003. The defaults of both stand only where the clock never moved.
 - **Open.** `hash_bytes_per_row` is now the build table's row (lane qs5-13, T-QT.5.7), and the
   `rhs_has_selective_seek` gate is gone (lane qs5-15, T-QT.5.8): a seek kept from the start and a
-  hash join are weighed by cost alone. LIP and predicate transfer across star joins (T-QT.5.3),
-  sort-merge and prefetched index joins are not built.
+  hash join are weighed by cost alone. Generalized multi-hop and cyclic RPT+ predicate transfer
+  landed in Decision lane W3-5 below; sort-merge landed in lane qs5-21; prefetched index joins
+  remain open.
 
 ## Decision (lane g6s3): learned plan hints, kept for a query class only where its held-out runs beat the cost model
 
@@ -3031,3 +3033,92 @@ moves the version (T12's seek at 876.5, then 3,603.6 rows' visits).
 **Falsified by.** Two prepares on one connection with no closed epoch or weight batch between them
 that read different inputs or choose different plans; an epoch within the spread between epochs that
 moves the share; a share that moves more than once while a cache warms with no change in the work.
+
+## Decision (lane W3-5): generalized multi-hop and cyclic RPT+ cascade predicate transfer
+
+**Decision.** QT.5, PL.5, W3-5. Replaces the 1-hop star-only `lip::choose` pass with a unified
+`RPT+` cascade predicate transfer planner (`translate/optimizer/predicate_transfer.rs`), single-pass
+topological VDBE codegen (`translate/main_loop/star.rs`), inline min/max + blocked Bloom cascade
+filters (`vdbe/bloom_filter.rs`), and two VDBE control opcodes (`Insn::FilterInit`,
+`Insn::FilterSeal`) shared identically across both SQLite and PostgreSQL dialects.
+
+```mermaid
+flowchart LR
+    N["Stage 0: nation (local WHERE)"] -->|"F0: [min,max] + Bloom"| C["Stage 1: customer (StarProbes F0)"]
+    C -->|"F1: [min,max] + Bloom"| O["Stage 2: orders (StarProbes F1)"]
+    O -->|"F2: [min,max] + Bloom"| L["Main/Build Scan: lineitem (StarProbes F2)"]
+    F0Empty["Upstream NoKeys"] -.->|"FilterInit pc_if_empty"| Skip["Mark downstream NoKeys & skip scan"]
+```
+
+- **Acyclic spanning transfer DAG (`predicate_transfer::plan_transfer_graph`).** Eligible nodes are
+  plain inner `rowid` B-tree tables (`plain_inner && rowid_btree`). Edges come from binary-collation
+  (`None | Binary | Unset`) `=` equalities (`ast::Operator::Equals`) across `WHERE`, `Implied`, and
+  `INNER JOIN ON` origins (`WhereTermOrigin::Join(JoinOrigin::Inner(_))`). Selective roots are
+  identified from `JoinedSetRows`'s singleton filtered row estimates (`BestJoinOrderResult::filtered_table_rows`,
+  with zero picked constants). An iterative selective-root wave orders reachable tables by
+  `(eff_rows, eff_sel, hop_dist, Reverse(plan_pos), table_idx)` and orients every edge strictly
+  from lower rank to higher rank (`dag_rank[u] < dag_rank[v]`), guaranteeing cycle-freedom on
+  arbitrary cyclic join graphs (triangles, diamonds, cliques) with zero runtime recursion.
+- **Cost derivation (zero picked constants).** Every transfer chain's profitability and optimal
+  per-key false-positive rate (`fp_per_key`) are derived strictly from `CostModelParams` via
+  `access_method::bloom_filter_costs`:
+  - Per-stage build cost is `build_cost(base_rows, local_terms, params)` plus upstream probe cost
+    `local_surviving * bloom_lookup_cost * incoming_probes` plus intermediate filter bit costs.
+  - When a lookahead transfer targets an unmaterialized inner `HashJoin` build table, the cost model
+    adds `RowidOnly` materialization overhead `surviving * (cpu_cost_per_row + cpu_cost_per_rowid_seek)`
+    and, when admitted, sets `HashJoinOp::materialize_build_input = true` so `select.rs` filters the
+    build table via `star::emit_builds`/`star::emit_probes` before `HashBuild`.
+  - Under `StarFilters::ByCost`, a transfer chain is admitted only when `costs.with_filter < costs.without`
+    (or when DP join search already priced the 1-hop edge via `lip::price_read`, preserving Lane
+    T19/T20). Statement memory `params.statement_memory` is divided evenly across all admitted
+    cascade filters (`max_bytes = statement_memory / filters.len()`), matching `qt_5_16`.
+- **Cascade filter (`vdbe/bloom_filter.rs`).** `BloomFilter` tracks an inline, zero-heap-allocation
+  `RangeBounds` (`Empty`, `Integer { min: i64, max: i64 }`, `Disabled`) alongside its cache-blocked
+  `fastbloom` bit vector. Out-of-range integer (and exact integral float) probes are rejected before
+  hashing or touching the bitset. `exact_f64_to_i64` mirrors SQLite's `sqlite_int_float_cmp`
+  (`-2^63 <= f < 2^63` and `f.trunc() == f`), so `1 == 1.0`, `0 == -0.0`, and `i64::MIN`/`i64::MAX`
+  never suffer false negatives or overflow, while `+2^63` does not falsely match `i64::MAX` and any
+  non-integral float, `TEXT`, `BLOB`, or multi-column composite key disables integer range bounds
+  cleanly.
+- **Topological codegen & empty-root short-circuiting (`main_loop/star.rs`, `vdbe/{insn,builder,explain,execute}.rs`).**
+  Each `TransferStage` scans its source table at most once per statement inside `Insn::Once`,
+  populating all outgoing filters in a single pass. `Insn::FilterInit` initializes output filters
+  and jumps directly to `pc_if_empty` (sealing outputs to `Store::NoKeys`) whenever any upstream
+  filter is already `Store::NoKeys`, skipping downstream intermediate scans entirely on empty
+  selective roots. `Insn::FilterSeal` seals each stage immediately upon loop exit and records peak
+  simultaneous bytes in `StatementMetrics::star_filter_bytes`. Dominating outermost-loop stages are
+  cached in `ProgramBuilder::transfer_filter_cursors` so materialized build subplans and main-plan
+  probes share built filters without rescanning.
+- **Outer-join, NULL, affinity, and collation invariants.**
+  - Plans with any `RIGHT` or `FULL OUTER` join emit no transfer filters; `LEFT`, `SEMI`, and `ANTI`
+    join right tables are excluded from the transfer graph, and outer-join `ON` predicates are never
+    extracted.
+  - `NULL` join keys are never inserted into hashes or range bounds and always probe false on `=`;
+    `IS` / `IS NOT DISTINCT FROM` predicates never generate transfer edges.
+  - Both build and probe sides apply `Insn::Affinity` using `comparison_affinity(build, probe)` so
+    SQLite numeric affinity and PostgreSQL types match exact join equality. Non-binary collations
+    (`NOCASE`, `RTRIM`, locale, custom, explicit `COLLATE`) are excluded.
+
+**Sources.**
+- Y. Yang, H. Zhao, X. Yu, P. Koutris, "Predicate Transfer: Efficient Pre-Filtering on Multi-Join
+  Queries", CIDR 2024.
+- Y. Qiao, P. Boncz, C. Zhang, "RPT+: Asymmetric Transfer Plans and Cascade Filters for Predicate
+  Transfer", PVLDB 2025.
+- J. Zhu, N. Potti, S. Saurabh, J. M. Patel, "Looking Ahead Makes Query Plans Robust", VLDB 2017.
+- A. Broder, M. Mitzenmacher, "Network Applications of Bloom Filters: A Survey", 2004, §2.1.
+
+**Evidence.**
+- `crates/engine/tests/predicate_transfer_rpt.rs`: dual-dialect (`SqliteDialect` + `PostgresDialect`)
+  4-table chain (`nation -> customer -> orders -> lineitem`) proving `>= 3` cascade stages, `>95%`
+  pruning before `HashBuild` (`build_rows` reduced by `>95%`), cyclic triangle and diamond joins,
+  empty selective root (`0` hash build rows), NULL/`IS`/`IS NOT DISTINCT FROM`, duplicates,
+  `i64::MIN`/`i64::MAX`, `LEFT`/`RIGHT`/`FULL OUTER` preservation, SQLite numeric affinity
+  (`1 = 1.0`, `-0.0 = 0`, `2.5`), `TEXT` binary vs `NOCASE` collations, unselective skip under
+  `ByCost`, and prepared-statement re-execution across `Planned`/`Measured`/`MeasuredFading`.
+- `vdbe::bloom_filter::bloomtests::rpt_cascade_min_max_range_rejects_out_of_range_and_preserves_numeric_parity`
+  and existing `star_filters`, `join_methods`, `lip`, and `join` test suites.
+
+**Falsified by.** Any query whose `StarFilters::ByCost` or `StarFilters::Always` result differs
+from `StarFilters::Off`; any cyclic join graph producing a cycle or runtime recursion in stage
+order; any peak `star_filter_bytes` exceeding `statement_memory`; or any unselective predicate
+emitting unprofitable transfer under `StarFilters::ByCost`.
