@@ -4700,17 +4700,20 @@ impl Txn {
                 let freed_pool = std::mem::take(&mut self.key_pool_cap_charged)
                     .saturating_add(std::mem::take(&mut self.key_pool_keys_charged));
                 payer.release(freed_pool);
-                free_emptied_charged(&mut self.locked, &mut self.locked_cap_charged, &mut payer);
             }
 
-            // The emptied `locked` is charged on its own and freed past its high water. The
-            // emptied `reads` and `trees` keep their capacity only charged: the reads' charge
-            // covers it first, any shortfall is reserved, and a refusal frees them.
+            // The emptied `locked` is charged on its own and freed past its high water or while
+            // a memory waiter is parked, whether or not this transaction wrote. The emptied
+            // `reads` and `trees` keep their capacity only charged: the reads' charge covers it
+            // first, any shortfall is reserved, and a refusal frees them.
             update_scratch_ewma(&mut self.ewma_locked_len, used_locked);
             let locked_high = self
                 .ewma_locked_len
                 .saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
-            if u64::try_from(self.locked.capacity()).unwrap_or(u64::MAX) > locked_high {
+            if self.locked.capacity() > 0
+                && (u64::try_from(self.locked.capacity()).unwrap_or(u64::MAX) > locked_high
+                    || memory::has_waiters())
+            {
                 let mut payer = CreditPayer {
                     lease: &mut self.credit_lease,
                     budget: cb,
@@ -4852,32 +4855,32 @@ impl Txn {
         drop(redo_bytes);
         drop(reads);
         drop(locked);
+        let locked_charged = std::mem::take(&mut self.locked_cap_charged);
         drop(trees);
         drop(arena);
 
         let charged = std::mem::take(&mut self.charged);
         let read_bytes = std::mem::take(&mut self.read_bytes);
-        let extra_charged = key_pool_charged
-            .saturating_add(inline_writes_charged)
-            .saturating_add(std::mem::take(&mut self.locked_cap_charged));
-        let total_footprint = charged
-            .saturating_add(read_bytes)
-            .saturating_add(extra_charged);
+        let refund = charged
+            .checked_add(read_bytes)
+            .and_then(|s| s.checked_add(key_pool_charged))
+            .and_then(|s| s.checked_add(inline_writes_charged))
+            .and_then(|s| s.checked_add(locked_charged));
+        // The footprint is an EWMA sample and saturates; the refund is released exactly.
+        let total_footprint = refund.unwrap_or(u64::MAX);
 
         if total_footprint > 0 {
             if let Some(ref mut lease) = self.credit_lease {
                 lease.record_txn_footprint(total_footprint);
             }
-            if let Some(refund) = charged
-                .checked_add(read_bytes)
-                .and_then(|s| s.checked_add(extra_charged))
-            {
+            if let Some(refund) = refund {
                 self.release_credit(refund);
             } else {
                 self.release_credit(charged);
                 self.release_credit(read_bytes);
                 self.release_credit(key_pool_charged);
                 self.release_credit(inline_writes_charged);
+                self.release_credit(locked_charged);
             }
         }
     }
@@ -16209,6 +16212,89 @@ mod tests {
         assert!(
             retained < lock_bytes,
             "the reused scratch holds {retained} B"
+        );
+    }
+
+    /// Do: on a shared budget, a transaction locks 1,024 committed rows (16,384 B of locks) and
+    /// aborts keeping its scratch, which one transaction reuses to write one row, committing
+    /// keeping it; and on a new scratch a transaction locks the 1,024 rows and aborts keeping it.
+    /// Each runs once with no memory waiter and once with one parked (the burst before the
+    /// write, before it parks). Expect: with no waiter each scratch keeps its lock list's charge;
+    /// with one, each keeps no lock list and no charge for one, and holds at least the locks'
+    /// bytes less of the budget than its twin with no waiter: the waiter gets the room
+    /// (T-PG.15.1, docs/design/engine.md §16.4).
+    #[test]
+    fn aborted_lock_burst_gives_its_room_to_a_memory_waiter() {
+        let _global = memory::test_global_memory_lock();
+        let source = Arc::new(super::super::memory::Capped::new(16 << 20));
+        let mut v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Snapshot);
+        v.clock = Clock::within(Budget::shared(source));
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let rows = lock_burst_rows(&v, &t, &mut d);
+        let lock_bytes = u64::try_from(rows.len() * size_of::<LockedRow>()).unwrap();
+        assert_eq!(lock_bytes, 16_384);
+        let lock_all = |d: &mut Descender, scratch: TxnScratch| {
+            let mut burst = v.clock.begin_with_scratch(scratch).unwrap();
+            let seen = burst.snapshot().start;
+            for key in &rows {
+                assert_eq!(
+                    t.lock(&v.pool, d, &v.clock, &mut burst, key, seen).unwrap(),
+                    Locked::Held
+                );
+            }
+            v.abort_returning_scratch(burst, d).unwrap().unwrap()
+        };
+        let write_one = |d: &mut Descender, scratch: TxnScratch, key: &[u8]| {
+            let mut w = v.clock.begin_with_scratch(scratch).unwrap();
+            t.put(&v.pool, d, &v.clock, &mut w, key, b"1").unwrap();
+            commit_keeping_scratch(&v, w, d)
+        };
+        let held_by = |scratch: TxnScratch| {
+            let held = v.budget_held();
+            drop(scratch);
+            held.saturating_sub(v.budget_held())
+        };
+
+        let alone = lock_all(&mut d, TxnScratch::new(v.clock.budget()));
+        let written_alone = write_one(&mut d, alone, b"x");
+        assert!(
+            written_alone.locked_cap_charged >= lock_bytes,
+            "with no waiter a write keeps the burst's lock list"
+        );
+        let written_alone = held_by(written_alone);
+        let aborted_alone = lock_all(&mut d, TxnScratch::new(v.clock.budget()));
+        assert!(
+            aborted_alone.locked_cap_charged >= lock_bytes,
+            "with no waiter an aborted burst keeps its lock list"
+        );
+        let aborted_alone = held_by(aborted_alone);
+
+        let burst = lock_all(&mut d, TxnScratch::new(v.clock.budget()));
+        let _waiter = memory::enter_waiter();
+        let written = write_one(&mut d, burst, b"y");
+        assert_eq!(
+            (written.locked.capacity(), written.locked_cap_charged),
+            (0, 0),
+            "a write under a waiter"
+        );
+        let written = held_by(written);
+        assert!(
+            written_alone.saturating_sub(written) >= lock_bytes,
+            "under a waiter the written scratch holds {written} B, with none {written_alone} B"
+        );
+        let aborted = lock_all(&mut d, TxnScratch::new(v.clock.budget()));
+        assert_eq!(
+            (aborted.locked.capacity(), aborted.locked_cap_charged),
+            (0, 0),
+            "an aborted burst under a waiter"
+        );
+        let aborted = held_by(aborted);
+        assert!(
+            aborted_alone.saturating_sub(aborted) >= lock_bytes,
+            "under a waiter the aborted scratch holds {aborted} B, with none {aborted_alone} B"
         );
     }
 
