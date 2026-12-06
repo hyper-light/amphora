@@ -4082,8 +4082,8 @@ fn bulk_insert_rows_fallback_chunks_over_variable_cap_and_rolls_back_atomically(
 }
 
 /// Regression for R3 P2 (`AC-T1.1.1`, `AC-MB.1.2`, `T-PG.11.1`):
-/// Do: stream wide (`1.2 MB`) rows through bulk-ineligible COPY paths (`UNIQUE` with auto rowid
-/// and `CHECK (length(a) >= 0)`) under a `4 MiB` session `Memory::Budget` (single-row and
+/// Do: stream wide (`1.2 MB`) rows through bulk-ineligible COPY paths (`UNIQUE` with auto rowid,
+/// in text and CSV, and `CHECK (length(a) >= 0)`) under a `4 MiB` session `Memory::Budget` (single-row and
 /// multi-row 256 KiB chunks), plus oversized rows (`2.5 MB` and indexed `1.2 MB` text) and
 /// mid-stream CHECK / `CopyFail` aborts.
 /// Expect: fitting wide rows complete within `<= 1.0x` session budget with exact data integrity
@@ -4096,13 +4096,27 @@ fn copy_streaming_wide_row_stays_within_budget_and_rejects_oversized_rows() {
     let limit: u64 = 4 * 1024 * 1024;
     let wide_len: usize = 1_200_000;
 
-    // 1. Single 1.2 MB wide row on both `UNIQUE` and `CHECK (length(a) >= 0)` streaming tables,
-    //    measured end-to-end through `run_copy_chunked` (matching `repro_streaming_wide_row_budget.sh`).
-    for (name, ddl) in [
-        ("stream_uniq", "CREATE TABLE w (k int UNIQUE, a text)"),
+    // 1. Single 1.2 MB wide row on both `UNIQUE` and `CHECK (length(a) >= 0)` streaming tables, in
+    //    text and CSV, measured end-to-end through `run_copy_chunked` (matching
+    //    `repro_streaming_wide_row_budget.sh`).
+    for (name, ddl, copy, delimiter) in [
+        (
+            "stream_uniq",
+            "CREATE TABLE w (k int UNIQUE, a text)",
+            "COPY w (k, a) FROM STDIN",
+            b'\t',
+        ),
         (
             "stream_chk",
             "CREATE TABLE w (k int, a text, CHECK (length(a) >= 0))",
+            "COPY w (k, a) FROM STDIN",
+            b'\t',
+        ),
+        (
+            "stream_csv",
+            "CREATE TABLE w (k int UNIQUE, a text)",
+            "COPY w (k, a) FROM STDIN WITH (FORMAT csv)",
+            b',',
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -4115,7 +4129,8 @@ fn copy_streaming_wide_row_stays_within_budget_and_rejects_oversized_rows() {
         conn.execute(ddl).unwrap();
 
         let mut payload = Vec::with_capacity(wide_len + 8);
-        payload.extend_from_slice(b"7\t");
+        payload.push(b'7');
+        payload.push(delimiter);
         payload.extend(std::iter::repeat_n(b'x', wide_len));
         payload.push(b'\n');
 
@@ -4125,12 +4140,7 @@ fn copy_streaming_wide_row_stays_within_budget_and_rejects_oversized_rows() {
             vec!["BEGIN"]
         );
         let base = counting_alloc::reset_peak();
-        let msgs = run_copy_chunked(
-            &mut session,
-            "COPY w (k, a) FROM STDIN",
-            &payload,
-            256 * 1024,
-        );
+        let msgs = run_copy_chunked(&mut session, copy, &payload, 256 * 1024);
         let peak_growth = counting_alloc::peak().saturating_sub(base);
         let retained_after = counting_alloc::cur().saturating_sub(base);
         let transient = peak_growth.saturating_sub(retained_after);

@@ -364,8 +364,9 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
 
 - COPY FROM STDIN in text, CSV or binary format, FREEZE, a list of columns: `copyfromparse.c`'s readers (line ends found
   on the first line, backslash escapes, `\N`, `\.`; CSV's quotes; binary's signature, header and field lengths) over data in
-  pieces of any size; each row is converted as it comes and held in a wave charged to the session's memory budget before it
-  is held, each wave one bulk insert, so the first of several refusals is 19's, with its CONTEXT; a row the budget has no
+  pieces of any size; each row is converted as it comes, held once while it is (a line that ends what the reader holds
+  is moved out of its buffer, each field is reserved at its raw length, and a text field becomes its value without a
+  copy), and held in a wave charged to the session's memory budget before it is held, each wave one bulk insert, so the first of several refusals is 19's, with its CONTEXT; a row the budget has no
   room to add to a wave goes in on its own (`crates/amphora/src/postgres/copy.rs`). WHERE, files, programs and COPY TO
   refuse `0A000`. While it goes on, Flush and Sync are ignored and any other
   message ends the connection as 19 does; a COPY of a Query, the statements after it, and one of the extended protocol, work.

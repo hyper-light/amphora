@@ -4,6 +4,7 @@
 
 use std::num::NonZeroU32;
 
+use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::tree::{Node, NodeId, Tree};
 
 use crate::binary;
@@ -758,7 +759,7 @@ impl Lines {
         match found {
             Ok(Found::Line { end, next }) => {
                 self.number = self.number.saturating_add(1);
-                let line = self.held.get(self.at..end).unwrap_or_default().to_vec();
+                let line = cut_line(&mut self.held, self.at, end, next);
                 self.at = next;
                 self.scan = next;
                 if self.at >= self.held.len() {
@@ -1049,7 +1050,7 @@ impl CsvLines {
                 if self.scan_state != CsvScanState::OutsideQuote {
                     self.ended = true;
                     self.finish_line_number();
-                    let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                    let line = cut_line(&mut self.held, start, i, i);
                     self.reset_line_state(i);
                     return Ok(CsvRead::UnterminatedAtEof(line));
                 }
@@ -1059,7 +1060,7 @@ impl CsvLines {
                     return Ok(CsvRead::End);
                 }
                 self.finish_line_number();
-                let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                let line = cut_line(&mut self.held, start, i, i);
                 self.reset_line_state(i);
                 return Ok(CsvRead::Line(line));
             };
@@ -1083,8 +1084,9 @@ impl CsvLines {
                     }
                     self.eol = Eol::Nl;
                     self.finish_line_number();
-                    let line = self.held.get(start..i).unwrap_or_default().to_vec();
-                    self.reset_line_state(i.saturating_add(1));
+                    let next = i.saturating_add(1);
+                    let line = cut_line(&mut self.held, start, i, next);
+                    self.reset_line_state(next);
                     return Ok(CsvRead::Line(line));
                 }
                 b'\r' => {
@@ -1097,8 +1099,9 @@ impl CsvLines {
                         (Eol::Unknown | Eol::CrNl, Some(b'\n')) => {
                             self.eol = Eol::CrNl;
                             self.finish_line_number();
-                            let line = self.held.get(start..i).unwrap_or_default().to_vec();
-                            self.reset_line_state(i.saturating_add(2));
+                            let next = i.saturating_add(2);
+                            let line = cut_line(&mut self.held, start, i, next);
+                            self.reset_line_state(next);
                             return Ok(CsvRead::Line(line));
                         }
                         (Eol::CrNl | Eol::Nl, _) => {
@@ -1110,8 +1113,9 @@ impl CsvLines {
                         (Eol::Unknown | Eol::Cr, _) => {
                             self.eol = Eol::Cr;
                             self.finish_line_number();
-                            let line = self.held.get(start..i).unwrap_or_default().to_vec();
-                            self.reset_line_state(i.saturating_add(1));
+                            let next = i.saturating_add(1);
+                            let line = cut_line(&mut self.held, start, i, next);
+                            self.reset_line_state(next);
                             return Ok(CsvRead::Line(line));
                         }
                     }
@@ -1123,6 +1127,19 @@ impl CsvLines {
             }
         }
     }
+}
+
+/// The line `start..end` of `held`, whose next line begins at `next`. A line that ends what is
+/// held takes the buffer itself, moved and never copied, so a wide row is not held twice while it
+/// is parsed; a line with more held after it is copied out, so the rest stays where it is.
+fn cut_line(held: &mut Vec<u8>, start: usize, end: usize, next: usize) -> Vec<u8> {
+    if next < held.len() {
+        return held.get(start..end).unwrap_or_default().to_vec();
+    }
+    let mut line = std::mem::take(held);
+    line.truncate(end);
+    line.drain(..start.min(line.len()));
+    line
 }
 
 enum Found {
@@ -1898,7 +1915,7 @@ impl CopyIn {
             });
         }
         let mut row: Vec<Option<Value>> = vec![None; self.columns.len()];
-        let (fields, _) = self.split_fields(line).map_err(whole)?;
+        let (mut fields, _) = self.split_fields(line).map_err(whole)?;
         // pg_verify_mbstr of what an escape made, as the line is taken apart.
         for text in fields.iter().flatten() {
             if let Some(error) = invalid_encoding(text) {
@@ -1916,14 +1933,14 @@ impl CopyIn {
                     "a column of the copied table is missing",
                 )));
             };
-            let Some(field) = fields.get(position) else {
+            let Some(field) = fields.get_mut(position) else {
                 return Err(whole(bad_format(format!(
                     "missing data for column \"{}\"",
                     column.name
                 ))));
             };
-            let Some(text) = field else { continue };
-            let of_column = |error: Error| Refused {
+            let Some(text) = field.take() else { continue };
+            let of_column = |text: &[u8], error: Error| Refused {
                 error,
                 context: format!(
                     "COPY {}, line {number}, column {}: \"{}\"",
@@ -1932,12 +1949,20 @@ impl CopyIn {
                     shown(text)
                 ),
             };
-            let Ok(word) = std::str::from_utf8(text) else {
-                return Err(of_column(Error::internal("a field isn't UTF-8")));
+            // `textin` is the identity and `func::fitted` keeps text as it is, so a text field
+            // becomes its value without a copy: a wide row is never held twice.
+            let value = if column.type_oid == type_oid::TEXT {
+                String::from_utf8(text).map(Value::Text).map_err(|error| {
+                    of_column(error.as_bytes(), Error::internal("a field isn't UTF-8"))
+                })?
+            } else {
+                let Ok(word) = std::str::from_utf8(&text) else {
+                    return Err(of_column(&text, Error::internal("a field isn't UTF-8")));
+                };
+                func::input(column.type_oid, word, session)
+                    .and_then(|value| func::fitted(column.type_oid, column.typmod, value))
+                    .map_err(|error| of_column(&text, error))?
             };
-            let value = func::input(column.type_oid, word, session)
-                .and_then(|value| func::fitted(column.type_oid, column.typmod, value))
-                .map_err(of_column)?;
             if let Some(slot) = row.get_mut(*at) {
                 *slot = Some(value);
             }
@@ -2121,7 +2146,12 @@ fn split_csv(
     let mut fields = Vec::new();
     let mut at = 0usize;
     loop {
-        let mut field = Vec::new();
+        let mut field = Vec::with_capacity(csv_field_len(
+            line.get(at..).unwrap_or_default(),
+            delimiter,
+            quote,
+            escape,
+        ));
         let mut saw_quote = false;
         let mut ended = false;
         let mut mode = CsvFieldMode::NotInQuote;
@@ -2167,6 +2197,32 @@ fn split_csv(
             return Ok(fields);
         }
     }
+}
+
+/// The raw length of the CSV field `rest` begins with: its bytes up to the first delimiter outside
+/// quotes, scanned as [`split_csv`] does. Its decoded bytes are never more, as quotes are dropped
+/// and an escape pair decodes to one byte.
+fn csv_field_len(rest: &[u8], delimiter: u8, quote: u8, escape: u8) -> usize {
+    let mut at = 0usize;
+    let mut mode = CsvFieldMode::NotInQuote;
+    while let Some(&c) = rest.get(at) {
+        match mode {
+            CsvFieldMode::NotInQuote if c == delimiter => return at,
+            CsvFieldMode::NotInQuote if c == quote => mode = CsvFieldMode::InQuote,
+            CsvFieldMode::InQuote
+                if c == escape
+                    && rest
+                        .get(at.saturating_add(1))
+                        .is_some_and(|&next| next == quote || next == escape) =>
+            {
+                at = at.saturating_add(1);
+            }
+            CsvFieldMode::InQuote if c == quote => mode = CsvFieldMode::NotInQuote,
+            CsvFieldMode::NotInQuote | CsvFieldMode::InQuote => {}
+        }
+        at = at.saturating_add(1);
+    }
+    rest.len()
 }
 
 #[cfg(test)]
@@ -2475,6 +2531,55 @@ mod tests {
         for (sql, expected) in cases {
             let err = parse_copy(sql, cols.clone()).expect_err(sql);
             assert_eq!(err.sqlstate, expected, "{sql}: {err:?}");
+        }
+    }
+
+    /// T-PG.11.2: a text column's field becomes its value, moved rather than copied, as `textin`
+    /// makes it. Do: read text and CSV lines of a text column holding escapes, quotes, an empty
+    /// string and a NULL, whole and a byte at a time. Expect: the hand-worked values, each what
+    /// `func::input` and `func::fitted` of type text make of the decoded field.
+    #[test]
+    fn text_fields_become_the_values_textin_makes() {
+        let cols = vec![Column {
+            name: "b".into(),
+            type_oid: type_oid::TEXT,
+            typmod: -1,
+            not_null: false,
+        }];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+        for (sql, payload, decoded) in [
+            (
+                "COPY t FROM STDIN",
+                "a\\tb\\\\c\n\n\\N\n",
+                [Some("a\tb\\c"), Some(""), None],
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv)",
+                "\"a,\"\"b\"\"\"\n\"\"\n\n",
+                [Some("a,\"b\""), Some(""), None],
+            ),
+        ] {
+            let spec = parse_copy(sql, cols.clone()).unwrap();
+            let expected: Vec<Vec<Option<Value>>> = decoded
+                .iter()
+                .map(|text| vec![text.map(|text| Value::Text(text.to_owned()))])
+                .collect();
+            for text in decoded.iter().flatten() {
+                let made = func::input(type_oid::TEXT, text, &session)
+                    .and_then(|value| func::fitted(type_oid::TEXT, -1, value))
+                    .unwrap();
+                assert_eq!(made, Value::Text((*text).to_owned()), "{sql}");
+            }
+            for piece in [1, payload.len()] {
+                let rows = feed_all(&spec, payload.as_bytes(), piece, &session).unwrap();
+                let values: Vec<_> = rows.into_iter().map(|(_, values)| values).collect();
+                assert_eq!(values, expected, "{sql} in pieces of {piece}");
+            }
         }
     }
 
