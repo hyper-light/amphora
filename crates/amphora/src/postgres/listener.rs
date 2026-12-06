@@ -884,15 +884,22 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 // packet takes (`PQ_RECV_BUFFER_SIZE`), so bytes a client sent together with an
                 // encryption request are read with it and refused FATAL 08P01 whatever the answer
                 // (`ProcessStartupPacket`, src/backend/tcop/backend_startup.c).
-                let wanted = if session.startup().is_none() {
-                    total.max(PQ_RECV_BUFFER_SIZE)
-                } else {
-                    if room == Room::Startup {
-                        input.shrink_to(total.max(input.len()));
-                        room = Room::Frames;
+                let wanted = match room {
+                    Room::Startup if session.startup().is_none() => total.max(PQ_RECV_BUFFER_SIZE),
+                    Room::Startup => {
+                        room = Room::Frames(total);
+                        total
                     }
-                    total
+                    Room::Frames(_) => total,
                 };
+                if let Room::Frames(kept) = room {
+                    // A room grown past the kept one for a frame now read and stepped is given back,
+                    // so a session waiting for its next frame holds only the room it keeps.
+                    input.shrink_to(kept.max(input.len()));
+                    if wanted > kept {
+                        room = Room::Frames(kept.saturating_mul(2));
+                    }
+                }
                 // What the input holds while it reads toward the frame (`read_window`, never less
                 // than its room) is charged before it is held; a charge already that size (the
                 // room, query after query) is kept rather than taken again.
@@ -1027,14 +1034,16 @@ enum Drive {
     FinishCommit,
 }
 
-/// What sizes a session's input room (REV-PG-W1B-R2 #6).
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What sizes a session's input room (REV-PG-W1B-R2 #6); whatever it holds is charged.
+#[derive(Clone, Copy)]
 enum Room {
     /// PostgreSQL's one read of a startup packet (`PQ_RECV_BUFFER_SIZE`), until the startup packet
     /// is in; the first read after it gives that room back.
     Startup,
-    /// What the session's own frames ask for ([`read_window`]), charged while it is held.
-    Frames,
+    /// The room kept between frames: doubled each time a frame outgrows it (CLRS §17.4, so a
+    /// steady session reallocates O(log) times), and given back to when a frame's larger room
+    /// ([`read_window`]) has been read and stepped.
+    Frames(usize),
 }
 
 /// The bytes a PostgreSQL backend takes from its socket in one read (`PQ_RECV_BUFFER_SIZE`,

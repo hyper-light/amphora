@@ -400,12 +400,13 @@ fn t_pg_2_3_a_whole_frame_past_the_memory_budget_is_refused_53200_and_closed_cle
 }
 
 /// T-PG.2.3, AC-MB.1.1, AC-MB.1.2 (REV-PG-W1B-R2 #6): the room a session's input holds is charged
-/// while it holds it, and the room its startup read took (`PQ_RECV_BUFFER_SIZE`, 8192 bytes,
-/// REL_19_0 src/backend/libpq/pqcomm.c) is given back once the startup packet is in. Do: log in,
-/// run a short statement, go idle. Expect: the session holds less than those 8192 bytes. Do: run a
-/// 12 KiB statement, go idle. Expect: the session's charge holds the room that frame took.
+/// while it holds it, and given back when it is no longer needed: the room its startup read took
+/// (`PQ_RECV_BUFFER_SIZE`, 8192 bytes, REL_19_0 src/backend/libpq/pqcomm.c) once the startup packet
+/// is in, and the room a large frame took once it is stepped. Do: log in, run a short statement, go
+/// idle. Expect: the session holds less than those 8192 bytes. Do: run a 12 KiB statement, go idle.
+/// Expect: the session again holds less than 8192 bytes.
 #[test]
-fn t_pg_2_3_an_idle_sessions_input_room_is_its_frames_and_stays_charged() {
+fn t_pg_2_3_an_idle_sessions_input_room_is_given_back_after_startup_and_a_large_frame() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("postgres.db");
     let budget = Budget::new(Box::new(Limit(1 << 26)));
@@ -429,13 +430,13 @@ fn t_pg_2_3_an_idle_sessions_input_room_is_its_frames_and_stays_charged() {
             idle < 8192,
             "an idle session's charge {idle} still holds its startup's room"
         );
-        let big = format!("select '{}'", "x".repeat(12 * 1024));
-        let frame = u64::try_from(frontend(b'Q', format!("{big}\0").as_bytes()).len()).unwrap();
-        client.query(&big).await;
+        client
+            .query(&format!("select '{}'", "x".repeat(12 * 1024)))
+            .await;
         let after = budget.held(Use::Sessions);
         assert!(
-            after >= frame,
-            "an idle session's charge {after} misses the {frame}-byte room its input kept"
+            after < 8192,
+            "an idle session's charge {after} still holds the room a 12 KiB frame took"
         );
     });
 }
