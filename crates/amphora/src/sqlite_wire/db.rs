@@ -241,10 +241,9 @@ impl Durability {
                 };
                 loop {
                     if waiting.closing {
-                        waiting
-                            .wakers
-                            .drain(..)
-                            .for_each(|waiter| waiter.waker.wake());
+                        let woken = std::mem::take(&mut waiting.wakers);
+                        drop(waiting);
+                        woken.into_iter().for_each(|waiter| waiter.waker.wake());
                         return;
                     }
                     if let Some(oldest) = waiting.wakers.iter().map(|waiter| waiter.ts).min() {

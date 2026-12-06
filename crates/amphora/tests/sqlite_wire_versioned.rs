@@ -1177,3 +1177,178 @@ fn a_second_hello_is_refused_and_the_agreed_version_kept() {
         [[Value::Integer(5)]]
     );
 }
+
+/// Every charge `budget` holds, summed across its uses.
+fn held_total(budget: &amphora::memory::Budget) -> u64 {
+    [
+        amphora::memory::Use::Queues,
+        amphora::memory::Use::Images,
+        amphora::memory::Use::Caches,
+        amphora::memory::Use::Chunks,
+        amphora::memory::Use::Sessions,
+    ]
+    .into_iter()
+    .map(|used| budget.held(used))
+    .sum::<u64>()
+}
+
+/// REV-SQLITE-W3B-R3 P1 #1 (T-T1.3.1, CLAUDE.md §3): a daemon whose memory budget's limit is then
+/// set to one byte, leaving no room for a session or a frame's buffer; a local client sends `Q`
+/// and its Hello. Expect its admission refused typed (`Unavailable`: the memory budget), not the
+/// connection ended unanswered; the 30 s receive only guards the test against a server that never
+/// ends the connection.
+#[cfg(unix)]
+#[test]
+fn a_connection_refused_for_memory_is_answered_typed_with_no_room_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    limit.store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    raw.write_all(&local_frames(&[SqlRequest::Hello {
+        oldest: 1,
+        newest: 4,
+    }]))
+    .unwrap();
+    let answers = answers_until_closed(&mut raw);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SqlAnswer::Refused(Refusal::Unavailable(_))]
+        ),
+        "{answers:?}"
+    );
+}
+
+/// REV-SQLITE-W3B-R3 P2 #2 (T-T1.3.1, CLAUDE.md §2): a daemon whose request deadline is 500 ms,
+/// its one session taken; a second local connection sends only its `Q` tag, then nothing. Expect
+/// its admission refused (`Full`) and the connection ended at the deadline rather than held open
+/// on a Hello that never comes; the 30 s receive only guards the test against a server that never
+/// ends it.
+#[cfg(unix)]
+#[test]
+fn a_refused_connection_that_sends_nothing_is_answered_by_the_request_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    spec.cores = Some(1);
+    spec.session_budget_override = Some(1);
+    spec.deadline = Duration::from_millis(500);
+    let daemon = Daemon::start_versioned(spec).unwrap();
+    let _taken = tcp(&daemon);
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    raw.write_all(&local_frames(&[])).unwrap();
+    let answers = answers_until_closed(&mut raw);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SqlAnswer::Refused(Refusal::Full { .. })]
+        ),
+        "{answers:?}"
+    );
+}
+
+/// REV-SQLITE-W3B-R3 P2 #3 (T-T1.3.1): three TCP clients in turn, each pipelining a read and an
+/// 8 MiB write to a daemon whose budget is then set 1 MiB past every charge held: the daemon
+/// answers the read, refuses the write's frame for memory before it is read whole, and ends the
+/// connection while the client is still sending it. Expect every client both answers, the read's
+/// rows then the write refused `TooLarge` (its failed send never discards answers already sent),
+/// and its next request refused rather than written to a connection left part written.
+#[test]
+fn a_tcp_client_answered_before_it_sent_everything_keeps_its_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    for round in 0..3 {
+        let mut conn = tcp(&daemon);
+        let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+        limit.store(
+            held_total(&budget) + (1 << 20),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let answers = pipe.pipeline(&[
+            SqlRequest::Read(st("SELECT 1", vec![])),
+            SqlRequest::Write(vec![st(
+                "SELECT ?1",
+                vec![Value::Text("x".repeat(8 << 20))],
+            )]),
+        ]);
+        limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+        let answers = answers.unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+        let [first, refused]: [SqlAnswer; 2] = answers.try_into().unwrap();
+        assert_eq!(table_of(first).rows, [[Value::Integer(1)]], "round {round}");
+        assert!(
+            matches!(refused, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+            "round {round}: {refused:?}"
+        );
+        let again = pipe.ask(&SqlRequest::Read(st("SELECT 3", vec![])));
+        assert!(again.is_err(), "round {round}: {again:?}");
+    }
+}
+
+/// REV-SQLITE-W3B-R3 P2 #4 (T-T1.3.1): a local client prepares `SELECT 1`, then its pipeline of an
+/// 8 MiB write is refused early and the owner ends the connection. Expect the client's next
+/// `prepare` and its run of the first statement's id both refused: on a new connection `SELECT 2`
+/// would take the same id, and that id would silently run it.
+#[test]
+fn a_local_client_that_prepared_opens_no_new_connection_once_its_own_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut conn = amphora::daemon::LocalOwnerClient::connect(
+        daemon.local_path().unwrap(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    let (one, _) = pipe.prepare("SELECT 1").unwrap();
+    limit.store(
+        held_total(&budget) + (1 << 20),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let _ = pipe.pipeline(&[SqlRequest::Write(vec![st(
+        "SELECT ?1",
+        vec![Value::Text("x".repeat(8 << 20))],
+    )])]);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let two = pipe.prepare("SELECT 2");
+    assert!(two.is_err(), "{two:?}");
+    let aliased = pipe.exec_read(one, vec![]);
+    assert!(aliased.is_err(), "{aliased:?}");
+}
+
+/// REV-SQLITE-W3B-R3 P2 #5 (T-T1.3.1): a control `exec` of two inserts of one key, the second
+/// refused for the key's uniqueness when it runs. Expect the exec refused and the first insert's
+/// row not there: the statements run as one transaction, as they do on the store.
+#[test]
+fn a_control_exec_whose_second_statement_fails_leaves_nothing_of_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let path = daemon.local_path().unwrap();
+    let ask = |line: &str| {
+        amphora::daemon::LocalOwnerClient::ask_control(path, line, Duration::from_secs(10))
+    };
+    ask("exec CREATE TABLE r5 (id INTEGER PRIMARY KEY)").unwrap();
+    let refused = ask("exec INSERT INTO r5 (id) VALUES (1); INSERT INTO r5 (id) VALUES (1)");
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(ask("count SELECT count(*) FROM r5").unwrap(), "0");
+    ask("exec INSERT INTO r5 (id) VALUES (1); INSERT INTO r5 (id) VALUES (2)").unwrap();
+    assert_eq!(ask("count SELECT count(*) FROM r5").unwrap(), "2");
+}

@@ -979,7 +979,8 @@ pub enum SqlAnswer {
     Tables(#[serde(deserialize_with = "bounded_tables")] Vec<Table>),
     /// The request refused, and why: a write's statements all rolled back, unless the refusal is
     /// `Timeout` or `UnknownOutcome`, whose write may have committed. The answer's last frame, its
-    /// rows sent before it dropped. The connection goes on.
+    /// rows sent before it dropped. A request's own refusal leaves the connection open; a frame,
+    /// admission or commit durability refused ends it once the refusal is sent.
     Refused(Refusal),
     /// Version 2: rows of the request's statement `statement` (counted from 0), ahead of those its
     /// table holds in the last frame. An answer past one frame comes in frames of at most the
@@ -2274,29 +2275,38 @@ impl SqlPipe for SqlClient {
         );
         let bytes = pipelined(requests)?;
         self.broken = true;
-        let answers = match self.r.get_ref() {
+        let (answers, whole) = match self.r.get_ref() {
             Link::Plain(_) if requests.len() > 1 => self.duplex(&bytes, requests)?,
             Link::Plain(_) | Link::Accepted(_) | Link::Dialed(_) => {
                 let link = self.r.get_mut();
                 link.write_all(&bytes)?;
                 link.flush()?;
-                answers(&mut self.r, requests, self.deadline)?
+                (answers(&mut self.r, requests, self.deadline)?, true)
             }
         };
-        self.broken = false;
+        // Answered before its requests all went (the member refused one early and ended the
+        // connection), the connection is left part written: no later request goes on it.
+        self.broken = !whole;
         Ok(answers)
     }
 }
 
 impl SqlClient {
     /// `bytes` sent while `requests`' answers are read: what the socket takes now, from this
-    /// thread; the rest, once its send buffer is full, from a second thread on the socket. An
-    /// exchange that fails shuts the socket, so the second thread's write ends with it.
-    fn duplex(&mut self, bytes: &[u8], requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
+    /// thread; the rest, once its send buffer is full, from a second thread on the socket. The
+    /// answers, and whether every byte was sent. A write that fails (the member refused a request
+    /// early and ended the connection) shuts only the socket's sending side, so the answers the
+    /// member sent before it ended are still read; its failure is the error only when they don't
+    /// come. Reading them failing shuts the socket whole, so the second thread's write ends too.
+    fn duplex(
+        &mut self,
+        bytes: &[u8],
+        requests: &[SqlRequest],
+    ) -> anyhow::Result<(Vec<SqlAnswer>, bool)> {
         let sent = send_now(&self.socket, bytes)?;
         let rest = bytes.get(sent..).unwrap_or_default();
         if rest.is_empty() {
-            return answers(&mut self.r, requests, self.deadline);
+            return Ok((answers(&mut self.r, requests, self.deadline)?, true));
         }
         let socket = &self.socket;
         let (r, deadline) = (&mut self.r, self.deadline);
@@ -2306,10 +2316,8 @@ impl SqlClient {
                 .spawn_scoped(scope, move || {
                     let mut w = socket;
                     let wrote = w.write_all(rest);
-                    // A write that failed leaves answers that never come: the read wakes now
-                    // rather than at its deadline.
                     if wrote.is_err() {
-                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                        let _ = socket.shutdown(std::net::Shutdown::Write);
                     }
                     wrote
                 })?;
@@ -2320,9 +2328,11 @@ impl SqlClient {
             let wrote = writer
                 .join()
                 .map_err(|_| anyhow!("a pipeline's writer ended without finishing"))?;
-            // A write that failed is why the answers stopped: it is the error surfaced.
-            wrote?;
-            answered
+            match (answered, wrote) {
+                (Ok(answers), wrote) => Ok((answers, wrote.is_ok())),
+                (Err(_), Err(write)) => Err(write.into()),
+                (Err(error), Ok(())) => Err(error),
+            }
         })
     }
 }

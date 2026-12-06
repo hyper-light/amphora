@@ -6,6 +6,7 @@ use amphora_api::Refusal;
 use serde::Serialize;
 
 use crate::memory::{Budget, Use};
+use crate::serve::SqlAnswer;
 
 /// The `Q` wire's frame: a little-endian `u32` length, then that many postcard bytes.
 const LENGTH_BYTES: usize = std::mem::size_of::<u32>();
@@ -142,13 +143,20 @@ impl FrameReader {
         Ok(self.buf.get_mut(held..).unwrap_or_default())
     }
 
-    /// The buffer's capacity grown to `target`, charged before it is allocated.
+    /// The buffer's capacity grown to `target`, charged before it is allocated. An allocation
+    /// past what the budget then covers is given back whole while the buffer holds nothing.
     fn grow(&mut self, target: usize) -> Result<(), Refusal> {
         if target > self.buf.capacity() {
             self.held.cover(target)?;
             self.buf
                 .reserve_exact(target.saturating_sub(self.buf.len()));
-            self.held.cover(self.buf.capacity())?;
+            if let Err(refusal) = self.held.cover(self.buf.capacity()) {
+                if self.buf.is_empty() {
+                    self.buf = Vec::new();
+                    self.held.cover(0)?;
+                }
+                return Err(refusal);
+            }
         }
         Ok(())
     }
@@ -159,7 +167,10 @@ impl FrameReader {
         self.buf.truncate(held.saturating_add(read));
         self.peaks.saw(self.buf.len());
         if read == room {
-            self.burst = self.burst.max(room.saturating_mul(2)).min(self.max);
+            self.burst = self
+                .burst
+                .max(room.saturating_mul(2))
+                .min(self.max.max(LENGTH_BYTES));
         }
     }
 }
@@ -168,10 +179,10 @@ impl FrameReader {
 /// that may go leaves in one write. An answer that waits on a commit's durability (a write's, or
 /// a read's that may show an undurable commit) is fenced: it and every answer after it stay
 /// unsent until the commit is durable, so no answer is sent before one asked earlier. Every byte
-/// is charged to the process's `Use::Sessions` budget before it is allocated: an answer past the
-/// budget's room is refused, nothing of it kept, and once the budget can't cover the buffer's
-/// next doubling the writer is [`Self::full`] and its connection runs no more requests until its
-/// answers leave. Once every answer has left, the buffer keeps only what the last two bursts of
+/// is charged to the process's `Use::Sessions` budget before it is allocated, but for a refusal
+/// the budget can't cover ([`Self::push_refusal`]): an answer past the budget's room is refused,
+/// nothing of it kept, and once the budget can't cover the buffer's next doubling the writer is
+/// [`Self::full`] and its connection runs no more requests until its answers leave. Once every answer has left, the buffer keeps only what the last two bursts of
 /// answers needed ([`Peaks`]) and its budget still covers, and is not full.
 pub(crate) struct FrameWriter {
     buf: Vec<u8>,
@@ -284,6 +295,17 @@ fn overflow() -> Refusal {
     amphora_api::invalid("SQL answer", "length overflows usize")
 }
 
+/// The bytes `value` takes as one frame: its length prefix and postcard's encoding.
+fn framed_size<T: Serialize>(value: &T) -> Result<usize, Refusal> {
+    postcard::serialize_with_flavor::<T, postcard::ser_flavors::Size, usize>(
+        value,
+        postcard::ser_flavors::Size::default(),
+    )
+    .map_err(|e| amphora_api::invalid("SQL answer", &e.to_string()))?
+    .checked_add(LENGTH_BYTES)
+    .ok_or_else(overflow)
+}
+
 impl FrameWriter {
     pub(crate) fn new(budget: Arc<Budget>) -> Self {
         Self {
@@ -323,12 +345,28 @@ impl FrameWriter {
     /// Appends `value` as one frame: the payload's length. Its bytes are charged before they are
     /// allocated; refused, the frames before it are left as they were.
     pub(crate) fn push<T: Serialize>(&mut self, value: &T) -> Result<usize, Refusal> {
-        let size = postcard::serialize_with_flavor::<T, postcard::ser_flavors::Size, usize>(
-            value,
-            postcard::ser_flavors::Size::default(),
-        )
-        .map_err(|e| amphora_api::invalid("SQL answer", &e.to_string()))?;
-        self.reserve(size.checked_add(LENGTH_BYTES).ok_or_else(overflow)?)?;
+        self.reserve(framed_size(value)?)?;
+        self.encode(value)
+    }
+
+    /// Appends `refusal`'s answer as one frame, never refused for the budget: charged while the
+    /// budget covers it, else held uncharged (a refusal's few bytes, as `serve.rs`'s
+    /// `refused_frame` sends them) with the writer [`Self::full`], so its connection runs nothing
+    /// more until it and every answer before it have left.
+    pub(crate) fn push_refusal(&mut self, refusal: Refusal) -> Result<(), Refusal> {
+        let answer = SqlAnswer::Refused(refusal);
+        let frame = framed_size(&answer)?;
+        if self.reserve(frame).is_err() {
+            self.buf.reserve_exact(frame);
+            self.full = true;
+        }
+        self.encode(&answer)?;
+        Ok(())
+    }
+
+    /// Appends `value` as one frame into room already reserved: the payload's length. Failed, the
+    /// frames before it are left as they were.
+    fn encode<T: Serialize>(&mut self, value: &T) -> Result<usize, Refusal> {
         let at = self.buf.len();
         self.buf.extend_from_slice(&[0u8; LENGTH_BYTES]);
         let encoded =
@@ -416,8 +454,9 @@ impl FrameWriter {
     }
 
     /// Every answer held back, its commit's durability refused: replaced by `refused`, one for
-    /// each, so nothing undurable is acknowledged and every request is still answered in order.
-    pub(crate) fn refuse_held<T: Serialize>(&mut self, refused: &T) -> Result<(), Refusal> {
+    /// each ([`Self::push_refusal`]), so nothing undurable is acknowledged and every request is
+    /// still answered in order.
+    pub(crate) fn refuse_held(&mut self, refused: &Refusal) -> Result<(), Refusal> {
         let Some(first) = self.fences.front() else {
             return Ok(());
         };
@@ -429,7 +468,7 @@ impl FrameWriter {
         self.fences.clear();
         self.buf.truncate(at);
         for _ in 0..answers {
-            self.push(refused)?;
+            self.push_refusal(refused.clone())?;
         }
         self.peaks.saw(self.buf.len());
         Ok(())
@@ -738,8 +777,7 @@ mod tests {
         let third = held.len();
         held.push(&SqlAnswer::Closed).unwrap();
         held.answered(third, None);
-        held.refuse_held(&SqlAnswer::Refused(Refusal::UnknownOutcome))
-            .unwrap();
+        held.refuse_held(&Refusal::UnknownOutcome).unwrap();
         let mut answers = Vec::new();
         let mut rest = held.bytes();
         while rest.len() >= 4 {
@@ -865,6 +903,59 @@ mod tests {
             affected: 0,
             last_insert_rowid: 0,
         }])
+    }
+
+    /// REV-SQLITE-W3B-R3 P1 #1 (T-T1.3.1, CLAUDE.md §3): a writer holding a read's answer, its
+    /// budget's `Use::Sessions` room then all taken; a second answer pushed (refused for the
+    /// budget), then a request's refusal and a committed write's `UnknownOutcome`. Expect the
+    /// read's answer kept as it was with both refusals behind it, in order, and the writer full,
+    /// so its connection sends them before it runs more: no request left unanswered.
+    #[test]
+    fn refusals_go_behind_held_answers_with_no_room_left() {
+        // A test input: a machine whose limit reads 1 MiB, nothing resident yet.
+        let fed = crate::memory::tests::Fed::new(Some(1 << 20), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let mut writer = FrameWriter::new(Arc::clone(&budget));
+        let at = writer.len();
+        writer.push(&SqlAnswer::Agreed(4)).unwrap();
+        writer.answered(at, None);
+        let kept = writer.bytes().to_vec();
+        let room = budget.room(Use::Sessions).unwrap() - budget.held(Use::Sessions);
+        budget.hold(Use::Sessions, room).unwrap();
+        assert!(writer.push(&blob_answer(1 << 10)).is_err());
+        assert_eq!(writer.bytes(), kept.as_slice());
+        let refused = Refusal::TooLarge {
+            what: "a SQL answer".to_owned(),
+            size: 1 << 21,
+            limit: 1 << 20,
+        };
+        writer.push_refusal(refused).unwrap();
+        writer.push_refusal(Refusal::UnknownOutcome).unwrap();
+        assert!(writer.full());
+        assert_eq!(&writer.bytes()[..kept.len()], kept.as_slice());
+        let mut answers = Vec::new();
+        let mut rest = writer.bytes();
+        while rest.len() >= 4 {
+            let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            answers.push(postcard::from_bytes::<SqlAnswer>(&rest[4..4 + len]).unwrap());
+            rest = &rest[4 + len..];
+        }
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [
+                    SqlAnswer::Agreed(4),
+                    SqlAnswer::Refused(Refusal::TooLarge { .. }),
+                    SqlAnswer::Refused(Refusal::UnknownOutcome)
+                ]
+            ),
+            "{answers:?}"
+        );
+        let ready = writer.ready(u64::MAX);
+        assert_eq!(ready, writer.len());
+        writer.sent(ready);
+        assert!(!writer.full());
+        budget.give(Use::Sessions, room);
     }
 
     /// R2 P0 #1 (T-T1.3.1, CLAUDE.md §2): under a 1.5 MiB `Use::Sessions` room, a 1.4 MiB answer

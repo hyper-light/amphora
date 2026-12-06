@@ -1640,13 +1640,11 @@ async fn run_native_q_loop(
     protocol: Protocol,
     refused_admission: Option<Refused>,
 ) -> anyhow::Result<()> {
+    if let Some(refused) = refused_admission {
+        return refuse_admission(stream, ctx, refused).await;
+    }
     let mut agreed: Option<u32> = None;
-    // A connection refused admission reads no more than the Hello it is refused in answer to.
-    let frame_max = match refused_admission {
-        Some(_) => hello_bound()?,
-        None => amphora_api::REQUEST_MAX,
-    };
-    let mut reader = FrameReader::new(frame_max, Arc::clone(&ctx.budget));
+    let mut reader = FrameReader::new(amphora_api::REQUEST_MAX, Arc::clone(&ctx.budget));
     let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
     let mut engine = SqlEngine::for_connection(ctx);
     let mut ended = false;
@@ -1676,20 +1674,14 @@ async fn run_native_q_loop(
                 Err(refusal) => {
                     // Nothing past a frame refused can be read: it is answered behind every
                     // answer before it, and the connection ends once they have all left.
-                    let refusal = refused_admission.clone().map_or(refusal, Refusal::from);
                     let at = writer.len();
-                    writer.push(&SqlAnswer::Refused(refusal))?;
+                    writer.push_refusal(refusal)?;
                     writer.answered(at, None);
                     ended = true;
                     drained = true;
                     break;
                 }
             };
-            if let Some(refused) = &refused_admission {
-                writer.push(&SqlAnswer::Refused(Refusal::from(refused.clone())))?;
-                send(stream, ctx, writer.bytes()).await?;
-                return Ok(());
-            }
             if batch.is_none() {
                 batch = ctx.lifecycle.enter_in_flight().ok();
             }
@@ -1720,7 +1712,7 @@ async fn run_native_q_loop(
                 .await
                 .unwrap_or(Err(Refusal::Timeout));
             if let Err(refusal) = durable {
-                writer.refuse_held(&SqlAnswer::Refused(refusal))?;
+                writer.refuse_held(&refusal)?;
                 send(stream, ctx, writer.bytes()).await?;
                 return Ok(());
             }
@@ -1747,8 +1739,7 @@ async fn run_native_q_loop(
         let room = match reader.room() {
             Ok(room) => room,
             Err(refusal) => {
-                let refusal = refused_admission.clone().map_or(refusal, Refusal::from);
-                writer.push(&SqlAnswer::Refused(refusal))?;
+                writer.push_refusal(refusal)?;
                 return send(stream, ctx, writer.bytes()).await;
             }
         };
@@ -1770,6 +1761,45 @@ async fn run_native_q_loop(
         if read == 0 {
             ensure!(!reader.holds_partial(), "connection ended inside frame");
             ended = true;
+        }
+    }
+}
+
+/// A connection refused admission: answered with its refusal once the client's `Hello` (no more
+/// than one takes) is read, or the request deadline passes, so the client reads the refusal rather
+/// than a reset; then ended. It opens no session.
+async fn refuse_admission(
+    stream: &mut AsyncStream,
+    ctx: &Arc<DaemonContext>,
+    refused: Refused,
+) -> anyhow::Result<()> {
+    let mut reader = FrameReader::new(hello_bound()?, Arc::clone(&ctx.budget));
+    match with_deadline(ctx.deadline, read_frame(stream, &mut reader)).await {
+        Some(Ok(false)) => return Ok(()),
+        Some(Err(error)) => return Err(error),
+        Some(Ok(true)) | None => {}
+    }
+    let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
+    writer.push_refusal(Refusal::from(refused))?;
+    send(stream, ctx, writer.bytes()).await
+}
+
+/// Reads until `reader` holds a whole frame, or one it refuses: `false` if the client ended the
+/// connection first.
+async fn read_frame(stream: &mut AsyncStream, reader: &mut FrameReader) -> anyhow::Result<bool> {
+    loop {
+        match reader.next() {
+            Ok(Next::More) => {}
+            Ok(Next::Frame(_)) | Err(_) => return Ok(true),
+        }
+        let Ok(room) = reader.room() else {
+            return Ok(true);
+        };
+        let room_len = room.len();
+        let read = stream.read(room).await?;
+        reader.filled(room_len, read);
+        if read == 0 {
+            return Ok(false);
         }
     }
 }
@@ -1804,14 +1834,14 @@ async fn answer_frame(
         Ok(request) => request,
         Err(err) => {
             let refusal = amphora_api::invalid("SQL request", &err.to_string());
-            writer.push(&SqlAnswer::Refused(refusal))?;
+            writer.push_refusal(refusal)?;
             return Ok(());
         }
     };
     let (request, version) = match (request, *agreed) {
         (SqlRequest::Hello { .. }, Some(_)) => {
             let refusal = amphora_api::invalid("SQL request", "Hello asked twice: versions agreed");
-            writer.push(&SqlAnswer::Refused(refusal))?;
+            writer.push_refusal(refusal)?;
             return Ok(());
         }
         (SqlRequest::Hello { oldest, newest }, None) => {
@@ -1823,7 +1853,7 @@ async fn answer_frame(
                         "client speaks {oldest}..={newest}, server speaks {SQL_VERSION_MIN}..={SQL_VERSION}"
                     ),
                 );
-                writer.push(&SqlAnswer::Refused(refusal))?;
+                writer.push_refusal(refusal)?;
             } else {
                 *agreed = Some(both);
                 writer.push(&SqlAnswer::Agreed(both))?;
@@ -1832,11 +1862,11 @@ async fn answer_frame(
         }
         (_, None) => {
             let refusal = amphora_api::invalid("SQL request", "asked before Hello");
-            writer.push(&SqlAnswer::Refused(refusal))?;
+            writer.push_refusal(refusal)?;
             return Ok(());
         }
         (request, Some(version)) if version < request.version() => {
-            writer.push(&SqlAnswer::Refused(crate::serve::unagreed(&request)))?;
+            writer.push_refusal(crate::serve::unagreed(&request))?;
             return Ok(());
         }
         (request, Some(version)) => (request, version),
@@ -1959,7 +1989,7 @@ fn answer_or_refuse(
         } else {
             refusal
         };
-        writer.push(&SqlAnswer::Refused(refusal))?;
+        writer.push_refusal(refusal)?;
     }
     Ok(())
 }
@@ -1980,7 +2010,7 @@ fn encode_sql_answer(
             } else {
                 refusal.without_serialization()
             };
-            writer.push(&SqlAnswer::Refused(adapted))?;
+            writer.push_refusal(adapted)?;
             return Ok(());
         }
     };
@@ -1992,11 +2022,11 @@ fn encode_sql_answer(
     }
     writer.truncate(at);
     if version < 2 {
-        writer.push(&SqlAnswer::Refused(Refusal::TooLarge {
+        writer.push_refusal(Refusal::TooLarge {
             what: "a SQL answer".to_owned(),
             size,
             limit: amphora_api::RESULT_MAX,
-        }))?;
+        })?;
         return Ok(());
     }
     let SqlAnswer::Tables(mut tables) = answer else {
@@ -2087,17 +2117,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
                         Ok(())
                     })
                     .map_err(|e| anyhow!("refused write: {e:?}"))?,
-                DaemonStorage::Sqlite(db) => {
-                    crate::sql::validate(&sql, true).map_err(|e| anyhow!("refused write: {e}"))?;
-                    let left = until
-                        .checked_duration_since(Instant::now())
-                        .filter(|left| !left.is_zero())
-                        .ok_or_else(|| anyhow!("refused write: past the request deadline"))?;
-                    let conn = db.connect()?;
-                    conn.set_query_timeout(left);
-                    conn.execute(&sql)
-                        .map_err(|e| anyhow!("refused write: {e}"))?;
-                }
+                DaemonStorage::Sqlite(db) => exec_on(db, &sql, until)?,
             }
             Ok(String::new())
         }
@@ -2178,40 +2198,95 @@ fn count_on(db: &SqliteVersionedDb, sql: &str, until: Instant) -> anyhow::Result
         crate::sql::selects(sql).map_err(|e| anyhow!("refused read: {e}"))?,
         "refused read: a count runs a SELECT"
     );
-    let left = until
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .ok_or_else(|| anyhow!("refused read: past the request deadline"))?;
     let conn = db.connect()?;
     let mut statement = conn
         .prepare(sql)
         .map_err(|e| anyhow!("refused read: {e}"))?;
-    statement.set_query_timeout_override(Some(Some(left)));
     let mut first = None;
+    step_until(&mut statement, "read", until, |statement| {
+        if first.is_none() {
+            first = statement.row().and_then(|row| {
+                row.get_values()
+                    .next()
+                    .and_then(amphora_engine::Value::as_int)
+            });
+        }
+    })?;
+    first.ok_or_else(|| anyhow!("refused read: the query returned no integer"))
+}
+
+/// `sql`'s statements run as one transaction on a connection of their own, each stopped at
+/// `until`: the `exec` request on a [`SqliteVersionedDb`]. One failing, or `until` passing before
+/// the commit, and none of them stands, as on the store.
+fn exec_on(db: &SqliteVersionedDb, sql: &str, until: Instant) -> anyhow::Result<()> {
+    crate::sql::validate(sql, true).map_err(|e| anyhow!("refused write: {e}"))?;
+    let conn = db.connect()?;
+    conn.execute("BEGIN")
+        .map_err(|e| anyhow!("refused write: {e}"))?;
+    let ran = run_each(&conn, sql, until).and_then(|()| {
+        conn.execute("COMMIT")
+            .map_err(|e| anyhow!("refused write: {e}"))
+    });
+    if ran.is_err() && !conn.get_auto_commit() {
+        conn.execute("ROLLBACK")
+            .map_err(|e| anyhow!("refused write: rolling back: {e}"))?;
+    }
+    ran
+}
+
+/// Each of `sql`'s statements on `conn`, stepped to its end and stopped at `until`.
+fn run_each(
+    conn: &Arc<amphora_engine::Connection>,
+    sql: &str,
+    until: Instant,
+) -> anyhow::Result<()> {
+    for statement in conn.query_runner(sql.as_bytes()) {
+        let Some(mut statement) = statement.map_err(|e| anyhow!("refused write: {e}"))? else {
+            continue;
+        };
+        step_until(&mut statement, "write", until, |_| {})?;
+    }
+    ensure!(
+        Instant::now() < until,
+        "refused write: past the request deadline"
+    );
+    Ok(())
+}
+
+/// Steps `statement` to its end, stopped at `until` to the nanosecond, `row` given each row it
+/// yields: refused as a `verb` ("read", "write") when it fails, is interrupted, or passes `until`.
+fn step_until(
+    statement: &mut amphora_engine::Statement,
+    verb: &str,
+    until: Instant,
+    mut row: impl FnMut(&amphora_engine::Statement),
+) -> anyhow::Result<()> {
+    let left = until
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| anyhow!("refused {verb}: past the request deadline"))?;
+    statement.set_query_timeout_override(Some(Some(left)));
     loop {
-        match statement.step().map_err(|e| anyhow!("refused read: {e}"))? {
-            amphora_engine::StepResult::Row => {
-                if first.is_none() {
-                    first = statement.row().and_then(|row| {
-                        row.get_values()
-                            .next()
-                            .and_then(amphora_engine::Value::as_int)
-                    });
-                }
-            }
-            amphora_engine::StepResult::Done => break,
+        match statement
+            .step()
+            .map_err(|e| anyhow!("refused {verb}: {e}"))?
+        {
+            amphora_engine::StepResult::Row => row(statement),
+            amphora_engine::StepResult::Done => return Ok(()),
             amphora_engine::StepResult::IO
             | amphora_engine::StepResult::Yield
             | amphora_engine::StepResult::Sleep { .. } => statement
                 .get_pager()
                 .io
                 .step()
-                .map_err(|e| anyhow!("refused read: {e}"))?,
-            amphora_engine::StepResult::Busy => bail!("refused read: database is busy"),
-            amphora_engine::StepResult::Interrupt => bail!("refused read: interrupted"),
+                .map_err(|e| anyhow!("refused {verb}: {e}"))?,
+            amphora_engine::StepResult::Busy => bail!("refused {verb}: database is busy"),
+            amphora_engine::StepResult::Interrupt if Instant::now() >= until => {
+                bail!("refused {verb}: past the request deadline")
+            }
+            amphora_engine::StepResult::Interrupt => bail!("refused {verb}: interrupted"),
         }
     }
-    first.ok_or_else(|| anyhow!("refused read: the query returned no integer"))
 }
 
 async fn run_control_loop(
@@ -3168,6 +3243,9 @@ pub struct LocalOwnerClient {
     path: PathBuf,
     /// How long connecting, or one exchange of requests and answers, may take.
     deadline: Duration,
+    /// The owner answered a `Prepare` on this client's connection: its ids name statements on that
+    /// connection only, so once it ends the client opens no other (an id would run another's).
+    prepared: bool,
 }
 
 /// A `Q` connection to the local owner socket at `path`, its protocol version agreed, within
@@ -3223,6 +3301,7 @@ impl LocalOwnerClient {
             runtime,
             path: path.to_path_buf(),
             deadline,
+            prepared: false,
         })
     }
 
@@ -3291,11 +3370,18 @@ impl LocalOwnerClient {
 
 impl SqlPipe for LocalOwnerClient {
     /// The requests' answers on the connection held, or a new one when the last exchange left
-    /// none to reuse.
+    /// none to reuse and none of this client's prepared ids names a statement on the one it left.
     fn pipeline(&mut self, requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
         let stream = match self.stream.take() {
             Some(stream) => stream,
-            None => open_local(&mut self.runtime, &self.path, self.deadline)?,
+            None => {
+                ensure!(
+                    !self.prepared,
+                    "the connection this client prepared statements on ended, and its ids name \
+                     nothing on another: open another client"
+                );
+                open_local(&mut self.runtime, &self.path, self.deadline)?
+            }
         };
         let bytes = crate::serve::pipelined(requests)?;
         let tables: Vec<usize> = requests.iter().map(SqlRequest::tables).collect();
@@ -3328,12 +3414,19 @@ impl SqlPipe for LocalOwnerClient {
             })
             .map_err(|e| anyhow!("local client runtime error: {e}"))?;
         self.stream = returned_stream;
+        if let Ok(answers) = &outcome {
+            self.prepared |= answers
+                .iter()
+                .any(|answer| matches!(answer, SqlAnswer::Prepared { .. }));
+        }
         outcome
     }
 }
 
-/// `send` and `answer` run on this task together until `answer` ends, or either fails: the
-/// answer, and whether every byte was sent.
+/// `send` and `answer` run on this task together until `answer` ends: the answer, and whether
+/// every byte was sent. A send that fails (the owner refused a request early and ended the
+/// connection) leaves `answer` reading what the owner sent before it ended; the send's failure is
+/// the error only when no answer comes.
 async fn duplex<S, A, T>(send: S, answer: A) -> anyhow::Result<(T, bool)>
 where
     S: Future<Output = Result<(), hyper_rt::RtError>>,
@@ -3341,19 +3434,20 @@ where
 {
     let mut send = std::pin::pin!(send);
     let mut answer = std::pin::pin!(answer);
-    let mut sent = false;
+    let mut sending: Option<Result<(), hyper_rt::RtError>> = None;
     std::future::poll_fn(|cx| {
-        if !sent {
-            match send.as_mut().poll(cx) {
-                Poll::Ready(Ok(())) => sent = true,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(anyhow!("local write: {e}"))),
-                Poll::Pending => {}
-            }
+        if sending.is_none()
+            && let Poll::Ready(sent) = send.as_mut().poll(cx)
+        {
+            sending = Some(sent);
         }
-        answer
-            .as_mut()
-            .poll(cx)
-            .map(|answered| answered.map(|answers| (answers, sent)))
+        answer.as_mut().poll(cx).map(|answered| match answered {
+            Ok(answers) => Ok((answers, matches!(sending, Some(Ok(()))))),
+            Err(error) => match sending.take() {
+                Some(Err(e)) => Err(anyhow!("local write: {e}")),
+                Some(Ok(())) | None => Err(error),
+            },
+        })
     })
     .await
 }
@@ -5480,4 +5574,35 @@ fn cli_status(rest: &[String]) -> anyhow::Result<String> {
         return Ok(text);
     }
     bail!("status target {target:?} is neither a live local socket nor a config file");
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    /// REV-SQLITE-W3B-R3 P2 #5 (T-T1.3.1, CLAUDE.md §2): an `exec` on the versioned engine with
+    /// 500 µs of its deadline left, its statement an insert of a million generated rows. Expect
+    /// it refused past the request deadline and none of its rows there: a deadline under a
+    /// millisecond still stops the statement, never read as no deadline at all.
+    #[test]
+    fn an_exec_with_under_a_millisecond_left_stops_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("t.db"), crate::memory::process()).unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+        exec_on(&db, "CREATE TABLE big (x INTEGER)", far).unwrap();
+        let until = Instant::now() + Duration::from_micros(500);
+        let refused = exec_on(
+            &db,
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000) \
+             INSERT INTO big SELECT x FROM c",
+            until,
+        )
+        .unwrap_err();
+        assert!(
+            refused.to_string().contains("past the request deadline"),
+            "{refused:#}"
+        );
+        assert_eq!(count_on(&db, "SELECT count(*) FROM big", far).unwrap(), 0);
+    }
 }
