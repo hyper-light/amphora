@@ -1490,7 +1490,7 @@ impl Drop for Connection {
                 .n_connections
                 .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
         }
-        crate::storage::bulk_insert::clear_fast_path_runs(self.skipping_id());
+        crate::storage::bulk_insert::forget_connection(self.skipping_id());
     }
 }
 
@@ -1511,6 +1511,111 @@ struct BulkFallbackTarget<'a> {
     expected_width: usize,
     has_rowid: bool,
     is_btree_table: bool,
+}
+
+/// One batch for [`Connection::bulk_insert_rows`] or [`Connection::bulk_insert_flat_values`].
+enum BulkBatch<'r, R> {
+    /// Rows the caller keeps: the fast path copies their values.
+    Rows(&'r [R]),
+    /// Rows of `row_width` values laid end to end, handed over whole.
+    Flat {
+        row_width: std::num::NonZeroUsize,
+        values: Vec<Value>,
+    },
+}
+
+impl<R: AsRef<[Value]>> BulkBatch<'_, R> {
+    fn is_empty(&self) -> bool {
+        match self {
+            BulkBatch::Rows(rows) => rows.is_empty(),
+            BulkBatch::Flat { values, .. } => values.is_empty(),
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        match self {
+            BulkBatch::Rows(rows) => rows.len(),
+            BulkBatch::Flat { row_width, values } => {
+                values.len().checked_div(row_width.get()).unwrap_or(0)
+            }
+        }
+    }
+
+    /// Refuses a batch whose rows are not `expected` values wide.
+    fn check_width(&self, table: &str, expected: usize) -> Result<()> {
+        match self {
+            BulkBatch::Rows(rows) => {
+                for row in rows.iter() {
+                    let supplied = row.as_ref().len();
+                    if supplied != expected {
+                        crate::bail_parse_error!(
+                            "table {table} has {expected} columns but {supplied} values were supplied"
+                        );
+                    }
+                }
+            }
+            BulkBatch::Flat { row_width, values } => {
+                if row_width.get() != expected {
+                    crate::bail_parse_error!(
+                        "table {table} has {expected} columns but {row_width} values were supplied"
+                    );
+                }
+                if values.len().checked_rem(row_width.get()) != Some(0) {
+                    crate::bail_parse_error!(
+                        "{} values do not fill whole rows of {row_width} columns",
+                        values.len()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_rowid_kinds(
+        &self,
+        idx: usize,
+        kinds: &mut crate::storage::bulk_insert::BatchRowidKinds,
+    ) {
+        let mut record = |row: &[Value]| {
+            if let Some(value) = row.get(idx) {
+                kinds.record_value(value);
+            }
+        };
+        match self {
+            BulkBatch::Rows(rows) => rows.iter().for_each(|row| record(row.as_ref())),
+            BulkBatch::Flat { row_width, values } => {
+                values.chunks_exact(row_width.get()).for_each(record);
+            }
+        }
+    }
+
+    /// The batch's values end to end: rows are copied into `spare` when it has room, else into a
+    /// buffer of exactly their size; a flat batch is moved.
+    fn into_flat(self, spare: Vec<Value>, row_width: usize) -> Result<Vec<Value>> {
+        match self {
+            BulkBatch::Rows(rows) => {
+                let cells = rows
+                    .len()
+                    .checked_mul(row_width)
+                    .ok_or(LimboError::OutOfMemory)?;
+                let mut flat = if spare.capacity() >= cells {
+                    spare
+                } else {
+                    drop(spare);
+                    let mut fresh = Vec::new();
+                    fresh
+                        .try_reserve_exact(cells)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                    fresh
+                };
+                for row in rows {
+                    flat.extend(row.as_ref().iter().cloned());
+                }
+                Ok(flat)
+            }
+            BulkBatch::Flat { values, .. } => Ok(values),
+        }
+    }
 }
 
 enum BulkFallbackTxnKind {
@@ -4511,6 +4616,10 @@ impl Connection {
     /// engine when the table is eligible, or fails closed atomically to prepared-statement
     /// execution inside a transaction/savepoint when ineligible (e.g., triggers, `WITHOUT ROWID`,
     /// `AUTOINCREMENT`, `GENERATED`, `STRICT`, partial/expression indexes, self-referencing FKs).
+    ///
+    /// The fast path's program is compiled once and kept for the connection's next batch into the
+    /// same table and columns; any change to what it was compiled from compiles it again
+    /// ([`Connection::bulk_insert_program_builds`]).
     #[instrument(skip_all, level = Level::DEBUG)]
     #[amphora_engine_macros::trace_stack]
     pub fn bulk_insert_rows<R: AsRef<[Value]>>(
@@ -4520,133 +4629,298 @@ impl Connection {
         rows: &[R],
         opts: crate::BulkInsertOpts,
     ) -> Result<crate::BulkInsertOutcome> {
+        self.bulk_insert_batch(table, columns, BulkBatch::Rows(rows), opts)
+    }
+
+    /// [`Connection::bulk_insert_rows`] for rows of `row_width` values laid end to end in
+    /// `values`, which the fast path takes without copying.
+    #[instrument(skip_all, level = Level::DEBUG)]
+    #[amphora_engine_macros::trace_stack]
+    pub fn bulk_insert_flat_values(
+        self: &Arc<Connection>,
+        table: &str,
+        columns: Option<&[&str]>,
+        row_width: usize,
+        values: Vec<Value>,
+        opts: crate::BulkInsertOpts,
+    ) -> Result<crate::BulkInsertOutcome> {
+        let Some(row_width) = std::num::NonZeroUsize::new(row_width) else {
+            crate::bail_parse_error!("bulk insert rows must be at least one value wide");
+        };
+        self.bulk_insert_batch::<&[Value]>(
+            table,
+            columns,
+            BulkBatch::Flat { row_width, values },
+            opts,
+        )
+    }
+
+    /// Number of bulk-insert fast-path programs this connection has compiled.
+    pub fn bulk_insert_program_builds(&self) -> u64 {
+        crate::storage::bulk_insert::program_builds(self.skipping_id())
+    }
+
+    fn bulk_insert_batch<R: AsRef<[Value]>>(
+        self: &Arc<Connection>,
+        table: &str,
+        columns: Option<&[&str]>,
+        batch: BulkBatch<'_, R>,
+        opts: crate::BulkInsertOpts,
+    ) -> Result<crate::BulkInsertOutcome> {
+        use crate::storage::bulk_insert::BulkEligibility;
+
+        let col_slice: &[&str] = columns.unwrap_or(&[]);
+        let program = match self.take_bulk_program(table, col_slice, opts)? {
+            Some(program) => {
+                if let Err(err) =
+                    batch.check_width(&program.target.table_name, program.target.expected_width)
+                {
+                    self.keep_bulk_program(program);
+                    return Err(err);
+                }
+                program
+            }
+            None => {
+                let target = self.resolve_bulk_insert_target(table, col_slice)?;
+                batch.check_width(target.resolved_table.get_name(), target.expected_width)?;
+                if batch.is_empty() {
+                    return Ok(self.empty_bulk_insert());
+                }
+                match self.analyze_bulk_insert_eligibility(&target, col_slice)? {
+                    BulkEligibility::Eligible(plan) => {
+                        self.compile_bulk_program(&target, table, col_slice, *plan, opts)?
+                    }
+                    BulkEligibility::Ineligible => {
+                        let fallback = BulkFallbackTarget {
+                            database_id: target.database_id,
+                            table_name: target.resolved_table.get_name(),
+                            columns: col_slice,
+                            expected_width: target.expected_width,
+                            has_rowid: target.has_rowid,
+                            is_btree_table: target.resolved_table.btree().is_some(),
+                        };
+                        return self.bulk_insert_batch_fallback(
+                            &fallback,
+                            &batch,
+                            opts.fk_check_mode,
+                        );
+                    }
+                }
+            }
+        };
+        if batch.is_empty() {
+            self.keep_bulk_program(program);
+            return Ok(self.empty_bulk_insert());
+        }
+        if program
+            .rowid_rule
+            .requires_fallback(self, |idx, kinds| batch.record_rowid_kinds(idx, kinds))
+        {
+            let fallback = BulkFallbackTarget {
+                database_id: program.target.database_id,
+                table_name: &program.target.table_name,
+                columns: col_slice,
+                expected_width: program.target.expected_width,
+                has_rowid: program.target.has_rowid,
+                is_btree_table: true,
+            };
+            let outcome = self.bulk_insert_batch_fallback(&fallback, &batch, opts.fk_check_mode);
+            self.keep_bulk_program(program);
+            return outcome;
+        }
+        self.run_bulk_program(program, batch)
+    }
+
+    fn empty_bulk_insert(&self) -> crate::BulkInsertOutcome {
+        self.set_changes(0);
+        crate::BulkInsertOutcome {
+            rows_inserted: 0,
+            last_insert_rowid: None,
+            used_fast_path: false,
+        }
+    }
+
+    /// Whether a bulk insert into `table` (`col_slice`) under `opts` may run the program compiled
+    /// for `key`: the connection's schemas, pager and compile-time settings are the ones it was
+    /// compiled against.
+    fn bulk_program_matches(
+        &self,
+        key: &crate::storage::bulk_insert::BulkProgramKey,
+        table: &str,
+        col_slice: &[&str],
+        opts: crate::BulkInsertOpts,
+    ) -> bool {
+        let temp_schema = self
+            .temp
+            .database
+            .read()
+            .as_ref()
+            .map(|t| Arc::as_ptr(&*t.db.schema.lock()));
+        key.table == table
+            && key
+                .columns
+                .iter()
+                .map(String::as_str)
+                .eq(col_slice.iter().copied())
+            && key.fk_check_mode == opts.fk_check_mode
+            && key.prepare_generation == self.prepare_context_generation()
+            && key.skipping_installs == self.db.skipping.installs()
+            && key.privileged == (self.is_nested_stmt() || self.is_mvcc_bootstrap_connection())
+            && std::ptr::eq(key.main_schema.as_ptr(), Arc::as_ptr(&*self.schema.read()))
+            && key.temp_schema.as_ref().map(crate::sync::Weak::as_ptr) == temp_schema
+            && std::ptr::eq(
+                key.pager.as_ptr(),
+                std::sync::Arc::as_ptr(&*self.pager.load()),
+            )
+    }
+
+    /// Takes the connection's kept bulk-insert program when it was compiled for this insert
+    /// as the connection stands now.
+    fn take_bulk_program(
+        &self,
+        table: &str,
+        col_slice: &[&str],
+        opts: crate::BulkInsertOpts,
+    ) -> Result<Option<crate::storage::bulk_insert::CachedBulkProgram>> {
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        if self.get_query_only() {
+            crate::bail_parse_error!("Cannot execute write statement in query_only mode");
+        }
+        self.maybe_update_schema();
+        Ok(crate::storage::bulk_insert::take_program(
+            self.skipping_id(),
+            |key| self.bulk_program_matches(key, table, col_slice, opts),
+        ))
+    }
+
+    fn keep_bulk_program(&self, program: crate::storage::bulk_insert::CachedBulkProgram) {
+        crate::storage::bulk_insert::keep_program(self.skipping_id(), program);
+    }
+
+    /// Compiles the fast-path program for `plan` with its rows read from a slot each run fills.
+    fn compile_bulk_program(
+        self: &Arc<Connection>,
+        target: &ResolvedBulkTarget,
+        table: &str,
+        col_slice: &[&str],
+        plan: crate::storage::bulk_insert::BulkInsertPlan<'_>,
+        opts: crate::BulkInsertOpts,
+    ) -> Result<crate::storage::bulk_insert::CachedBulkProgram> {
         use crate::storage::bulk_insert::{
-            emit_bulk_insert_program_body, BatchRowidKinds, BulkBatchSource, BulkEligibility,
-            BulkInsertOutcome, DirectRows,
+            emit_bulk_insert_program_body, BulkBatchSource, BulkProgramKey, CachedBulkProgram,
+            CachedBulkTarget, DirectBatch,
         };
         use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
 
-        let col_slice: &[&str] = columns.unwrap_or(&[]);
-        let target = self.resolve_bulk_insert_target(table, col_slice)?;
-
-        for row in rows {
-            let slice = row.as_ref();
-            if slice.len() != target.expected_width {
-                crate::bail_parse_error!(
-                    "table {} has {} columns but {} values were supplied",
-                    target.resolved_table.get_name(),
-                    target.expected_width,
-                    slice.len()
-                );
-            }
-        }
-
-        if rows.is_empty() {
-            self.set_changes(0);
-            return Ok(BulkInsertOutcome {
-                rows_inserted: 0,
-                last_insert_rowid: None,
-                used_fast_path: false,
-            });
-        }
-
-        let eligibility = self.analyze_bulk_insert_eligibility(&target, col_slice)?;
-
-        let plan_opt = match eligibility {
-            BulkEligibility::Eligible(plan) => {
-                let mut rowid_kinds = BatchRowidKinds::initial_for(&plan.rowid_input);
-                if plan.has_non_transactional_rowid(self) {
-                    if let Some(idx) = plan.rowid_input.nullable_input_idx() {
-                        for row in rows {
-                            if let Some(val) = row.as_ref().get(idx) {
-                                rowid_kinds.record_value(val);
-                            }
-                        }
-                    }
-                }
-                if plan.non_transactional_rowid_requires_fallback(
-                    self,
-                    opts.fk_check_mode,
-                    rowid_kinds,
-                ) {
-                    None
-                } else {
-                    Some(plan)
-                }
-            }
-            BulkEligibility::Ineligible => None,
+        let rowid_rule = plan.abort_rowid_rule(opts.fk_check_mode);
+        let cached_target = CachedBulkTarget {
+            database_id: target.database_id,
+            table_name: target.resolved_table.get_name().to_string(),
+            expected_width: target.expected_width,
+            input_width: plan.input_width,
+            has_rowid: target.has_rowid,
         };
+        let key = BulkProgramKey {
+            table: table.to_string(),
+            columns: col_slice.iter().map(|c| (*c).to_string()).collect(),
+            fk_check_mode: opts.fk_check_mode,
+            main_schema: Arc::downgrade(&target.main_schema),
+            temp_schema: target.temp_schema.as_ref().map(Arc::downgrade),
+            pager: std::sync::Arc::downgrade(&*self.pager.load()),
+            prepare_generation: self.prepare_context_generation(),
+            skipping_installs: self.db.skipping.installs(),
+            privileged: self.is_nested_stmt() || self.is_mvcc_bootstrap_connection(),
+        };
+        let rows = Arc::new(crate::sync::Mutex::new(DirectBatch::default()));
 
-        if let Some(plan) = plan_opt {
-            let row_width = plan.input_width;
-            let total_cells = rows
-                .len()
-                .checked_mul(row_width)
-                .ok_or(LimboError::OutOfMemory)?;
-            let mut flat = Vec::new();
-            flat.try_reserve_exact(total_cells)
-                .map_err(|_| LimboError::OutOfMemory)?;
-            for row in rows {
-                flat.extend(row.as_ref().iter().cloned());
-            }
-
-            let num_cursors = 1usize
-                .checked_add(plan.indices.len())
-                .and_then(|n| n.checked_add(plan.child_fks.len()))
-                .ok_or(LimboError::OutOfMemory)?;
-            let mut program = ProgramBuilder::new(
-                QueryMode::Normal,
-                None,
-                ProgramBuilderOpts::new(num_cursors, 0, 0),
-            );
-            if target.database_id == crate::MAIN_DB_ID {
-                program.write_target = Some(crate::row_changes::WriteTarget {
-                    counter: self.db.row_changes.counter(&plan.table.name),
-                    changes: self.db.row_changes.clone(),
-                    sign: 1,
-                });
-            }
-            program.prologue();
-            program
-                .begin_write_on_database(target.database_id, target.target_schema.schema_version)?;
-            emit_bulk_insert_program_body(
-                &mut program,
-                *plan,
-                BulkBatchSource::Direct(Arc::new(crate::sync::Mutex::new(Some(DirectRows {
-                    row_width,
-                    values: flat,
-                })))),
-                opts.fk_check_mode,
-            )?;
-            program.epilogue(&target.main_schema);
-
-            let built = program.build(Arc::clone(self), true, "")?;
-            let pager = self.pager.load().clone();
-            Statement::new(built, pager, QueryMode::Normal, 0).run_ignore_rows()?;
-
-            let rows_inserted = u64::try_from(rows.len()).map_err(|_| {
-                LimboError::InternalError("bulk insert row count exceeds u64".into())
-            })?;
-            return Ok(BulkInsertOutcome {
-                rows_inserted,
-                last_insert_rowid: Some(self.last_insert_rowid()),
-                used_fast_path: true,
+        let num_cursors = 1usize
+            .checked_add(plan.indices.len())
+            .and_then(|n| n.checked_add(plan.child_fks.len()))
+            .ok_or(LimboError::OutOfMemory)?;
+        let mut program = ProgramBuilder::new(
+            QueryMode::Normal,
+            None,
+            ProgramBuilderOpts::new(num_cursors, 0, 0),
+        );
+        if target.database_id == crate::MAIN_DB_ID {
+            program.write_target = Some(crate::row_changes::WriteTarget {
+                counter: self.db.row_changes.counter(&plan.table.name),
+                changes: self.db.row_changes.clone(),
+                sign: 1,
             });
         }
-
-        // Fail-closed ACID fallback for ineligible tables.
-        self.bulk_insert_rows_fallback(
-            &BulkFallbackTarget {
-                database_id: target.database_id,
-                table_name: target.resolved_table.get_name(),
-                columns: col_slice,
-                expected_width: target.expected_width,
-                has_rowid: target.has_rowid,
-                is_btree_table: target.resolved_table.btree().is_some(),
-            },
-            rows,
+        program.prologue();
+        program.begin_write_on_database(target.database_id, target.target_schema.schema_version)?;
+        emit_bulk_insert_program_body(
+            &mut program,
+            plan,
+            BulkBatchSource::Direct(Arc::clone(&rows)),
             opts.fk_check_mode,
-        )
+        )?;
+        program.epilogue(&target.main_schema);
+        let built = program.build(Arc::clone(self), true, "")?;
+        crate::storage::bulk_insert::record_program_build(self.skipping_id());
+        Ok(CachedBulkProgram {
+            key,
+            program: Arc::clone(built.prepared()),
+            rows,
+            target: cached_target,
+            rowid_rule,
+        })
+    }
+
+    /// Runs `program` on `batch` and keeps it for the connection's next batch. The slot holds no
+    /// row of the batch once the run ends, whether it succeeded or failed.
+    fn run_bulk_program<R: AsRef<[Value]>>(
+        self: &Arc<Connection>,
+        program: crate::storage::bulk_insert::CachedBulkProgram,
+        batch: BulkBatch<'_, R>,
+    ) -> Result<crate::BulkInsertOutcome> {
+        use crate::storage::bulk_insert::{BulkInsertOutcome, DirectBatch, DirectRows};
+
+        let rows_inserted = u64::try_from(batch.row_count())
+            .map_err(|_| LimboError::InternalError("bulk insert row count exceeds u64".into()))?;
+        let row_width = program.target.input_width;
+        let spare = program.rows.lock().take_spare();
+        let values = match batch.into_flat(spare, row_width) {
+            Ok(values) => values,
+            Err(err) => {
+                self.keep_bulk_program(program);
+                return Err(err);
+            }
+        };
+        *program.rows.lock() = DirectBatch::Pending(DirectRows { row_width, values });
+        let bound = Program::from_prepared(Arc::clone(&program.program), Arc::clone(self));
+        let run = Statement::new(bound, self.pager.load().clone(), QueryMode::Normal, 0)
+            .run_ignore_rows();
+        program.rows.lock().settle();
+        self.keep_bulk_program(program);
+        run?;
+        Ok(BulkInsertOutcome {
+            rows_inserted,
+            last_insert_rowid: Some(self.last_insert_rowid()),
+            used_fast_path: true,
+        })
+    }
+
+    fn bulk_insert_batch_fallback<R: AsRef<[Value]>>(
+        self: &Arc<Connection>,
+        target: &BulkFallbackTarget<'_>,
+        batch: &BulkBatch<'_, R>,
+        fk_check_mode: crate::FkCheckMode,
+    ) -> Result<crate::BulkInsertOutcome> {
+        match batch {
+            BulkBatch::Rows(rows) => self.bulk_insert_rows_fallback(target, rows, fk_check_mode),
+            BulkBatch::Flat { row_width, values } => {
+                let mut rows: Vec<&[Value]> = Vec::new();
+                rows.try_reserve_exact(batch.row_count())
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                rows.extend(values.chunks_exact(row_width.get()));
+                self.bulk_insert_rows_fallback(target, &rows, fk_check_mode)
+            }
+        }
     }
 
     fn bulk_insert_rows_fallback<R: AsRef<[Value]>>(

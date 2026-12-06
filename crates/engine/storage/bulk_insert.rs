@@ -32,7 +32,7 @@ use crate::numeric::fp::FpDigits;
 use crate::schema::{BTreeTable, CheckConstraint, Index, IndexState, ResolvedFkRef, Schema};
 use crate::storage::btree::{BTreeKey, CursorTrait, UnpackedKeyBuf};
 use crate::storage::versioned::cursor::VersionedCursor;
-use crate::sync::{Arc, Mutex};
+use crate::sync::{Arc, Mutex, Weak};
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::{comparison_affinity, sanitize_string};
 use crate::translate::planner::ROWID_STRS;
@@ -52,23 +52,121 @@ use crate::{Connection, MvCursor, Result, MAIN_DB_ID, TEMP_DB_ID};
 /// SQLite `vdbe.c` `OP_NewRowid` random probe cap when `max_rowid == i64::MAX`.
 const SQLITE_NEW_ROWID_MAX_ATTEMPTS: u32 = 100;
 
-/// Per-connection count of completed `Insn::BulkInsert` fast-path runs; entries are bounded by
-/// live connections and removed on [`Connection`] drop.
-static FAST_PATH_RUNS: LazyLock<Mutex<FxHashMap<usize, u64>>> =
+/// Per-connection bulk-insert state, keyed by [`Connection::skipping_id`]: one entry per live
+/// connection, each holding at most one program, removed on [`Connection`] drop.
+static CONNECTION_BULK: LazyLock<Mutex<FxHashMap<usize, ConnectionBulk>>> =
     LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
+/// One connection's bulk-insert counters and the one program it keeps for its next batch.
+#[derive(Default)]
+struct ConnectionBulk {
+    fast_path_runs: u64,
+    program_builds: u64,
+    program: Option<CachedBulkProgram>,
+}
+
 pub(crate) fn record_fast_path_run(conn_id: usize) {
-    let mut map = FAST_PATH_RUNS.lock();
-    let entry = map.entry(conn_id).or_insert(0);
-    *entry = entry.saturating_add(1);
+    let mut map = CONNECTION_BULK.lock();
+    let entry = map.entry(conn_id).or_default();
+    entry.fast_path_runs = entry.fast_path_runs.saturating_add(1);
 }
 
 pub(crate) fn fast_path_runs(conn_id: usize) -> u64 {
-    FAST_PATH_RUNS.lock().get(&conn_id).copied().unwrap_or(0)
+    CONNECTION_BULK
+        .lock()
+        .get(&conn_id)
+        .map_or(0, |entry| entry.fast_path_runs)
 }
 
-pub(crate) fn clear_fast_path_runs(conn_id: usize) {
-    FAST_PATH_RUNS.lock().remove(&conn_id);
+pub(crate) fn program_builds(conn_id: usize) -> u64 {
+    CONNECTION_BULK
+        .lock()
+        .get(&conn_id)
+        .map_or(0, |entry| entry.program_builds)
+}
+
+/// Removes the connection's counters and kept program; the program drops after the map's lock
+/// is released.
+pub(crate) fn forget_connection(conn_id: usize) {
+    let gone = CONNECTION_BULK.lock().remove(&conn_id);
+    drop(gone);
+}
+
+/// Takes the connection's kept program out of its slot. It is returned only when `matches` accepts
+/// its key; a program of another key is dropped, after the map's lock is released.
+pub(crate) fn take_program(
+    conn_id: usize,
+    matches: impl FnOnce(&BulkProgramKey) -> bool,
+) -> Option<CachedBulkProgram> {
+    let kept = CONNECTION_BULK
+        .lock()
+        .get_mut(&conn_id)
+        .and_then(|entry| entry.program.take())?;
+    if matches(&kept.key) {
+        Some(kept)
+    } else {
+        drop(kept);
+        None
+    }
+}
+
+/// Keeps `program` in the connection's one slot for its next batch; a program the slot held is
+/// dropped after the map's lock is released.
+pub(crate) fn keep_program(conn_id: usize, program: CachedBulkProgram) {
+    let replaced = CONNECTION_BULK
+        .lock()
+        .entry(conn_id)
+        .or_default()
+        .program
+        .replace(program);
+    drop(replaced);
+}
+
+pub(crate) fn record_program_build(conn_id: usize) {
+    let mut map = CONNECTION_BULK.lock();
+    let entry = map.entry(conn_id).or_default();
+    entry.program_builds = entry.program_builds.saturating_add(1);
+}
+
+/// What a programmatic bulk-insert program was compiled from. A batch reuses the program only
+/// when each part is unchanged; the schemas and the pager are compared by identity, held weakly
+/// so their allocations cannot be reused by another object while the key lives.
+pub(crate) struct BulkProgramKey {
+    /// The table as the caller named it.
+    pub table: String,
+    /// The columns as the caller named them; empty for every insertable column.
+    pub columns: Vec<String>,
+    pub fk_check_mode: FkCheckMode,
+    pub main_schema: Weak<Schema>,
+    pub temp_schema: Option<Weak<Schema>>,
+    pub pager: std::sync::Weak<crate::Pager>,
+    /// [`Connection::prepare_context_generation`]: bumped by every setting that changes
+    /// compilation (`PRAGMA foreign_keys`, change capture, an adopted schema, MVCC root
+    /// publication).
+    pub prepare_generation: u64,
+    /// `Database::skipping` installs: a summary installed on the table makes it ineligible.
+    pub skipping_installs: u64,
+    /// Whether the connection could write internal tables (nested statement or MVCC bootstrap).
+    pub privileged: bool,
+}
+
+/// The table a kept program writes, as its batches check widths and fall back.
+pub(crate) struct CachedBulkTarget {
+    pub database_id: usize,
+    pub table_name: String,
+    pub expected_width: usize,
+    pub input_width: usize,
+    pub has_rowid: bool,
+}
+
+/// A compiled programmatic bulk-insert program and the slot its runs read rows from (`L3`,
+/// RES-SCALE10 §1.5): compiled once per [`BulkProgramKey`] and bound to the connection per batch.
+pub(crate) struct CachedBulkProgram {
+    pub key: BulkProgramKey,
+    pub program: Arc<crate::vdbe::PreparedProgram>,
+    pub rows: Arc<Mutex<DirectBatch>>,
+    pub target: CachedBulkTarget,
+    pub rowid_rule: AbortRowidRule,
 }
 
 /// Foreign-key verification timing for [`Connection::bulk_insert_rows`].
@@ -117,6 +215,59 @@ pub(crate) struct DirectRows {
     pub values: Vec<Value>,
 }
 
+/// The slot a programmatic bulk-insert program reads its batch from.
+#[derive(Debug)]
+pub(crate) enum DirectBatch {
+    /// No batch waiting. `spare` is the last batch's buffer, empty, kept for the next batch.
+    Idle { spare: Vec<Value> },
+    /// A batch waiting for the program's `BulkInsert` to take it.
+    Pending(DirectRows),
+}
+
+impl Default for DirectBatch {
+    fn default() -> Self {
+        DirectBatch::Idle { spare: Vec::new() }
+    }
+}
+
+impl DirectBatch {
+    fn take_pending(&mut self) -> Option<DirectRows> {
+        match std::mem::take(self) {
+            DirectBatch::Pending(rows) => Some(rows),
+            idle @ DirectBatch::Idle { .. } => {
+                *self = idle;
+                None
+            }
+        }
+    }
+
+    /// Empties `values`, whose rows were consumed, and keeps its buffer for the next batch.
+    fn recycle(&mut self, mut values: Vec<Value>) {
+        values.clear();
+        *self = DirectBatch::Idle { spare: values };
+    }
+
+    /// The empty buffer the next batch is copied into; the slot is left idle without one.
+    pub(crate) fn take_spare(&mut self) -> Vec<Value> {
+        match std::mem::take(self) {
+            DirectBatch::Idle { spare } => spare,
+            DirectBatch::Pending(rows) => {
+                let mut values = rows.values;
+                values.clear();
+                values
+            }
+        }
+    }
+
+    /// Ends a run: rows its program never took (it failed before `BulkInsert`) are dropped and
+    /// their buffer kept, empty, so no batch outlives the run it was handed to.
+    pub(crate) fn settle(&mut self) {
+        if let Some(rows) = self.take_pending() {
+            self.recycle(rows.values);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum BulkBatchSource {
     /// Prepared SQL `INSERT ... VALUES` template; reusable across `Statement::reset` + re-bind.
@@ -124,8 +275,9 @@ pub(crate) enum BulkBatchSource {
         row_width: usize,
         cells: Vec<BulkValueSource>,
     },
-    /// Programmatic one-shot flat row buffer moved out on execution without a second clone.
-    Direct(Arc<Mutex<Option<DirectRows>>>),
+    /// Programmatic flat row buffer, filled before each run and moved out by it without a
+    /// second clone.
+    Direct(Arc<Mutex<DirectBatch>>),
 }
 
 #[derive(Debug, Clone)]
@@ -334,14 +486,71 @@ pub(crate) struct BulkInsertPlan<'a> {
     pub policy: PlannedConflictPolicy<'a>,
 }
 
+/// Returns `true` when `database_id` allocates auto-rowids outside the table transaction's
+/// rollback boundary (Pager MVCC atomic allocator or Versioned storage with a dialect-managed
+/// rowid counter such as PostgreSQL).
+fn has_non_transactional_rowid(connection: &Connection, database_id: usize) -> bool {
+    connection.mv_store_for_db(database_id).is_some()
+        || (connection.versioned_for(database_id).is_some()
+            && connection.dialect().name() != "sqlite")
+}
+
+/// Under `Abort`, a batch with an auto/nullable rowid on a non-transactional rowid backend fails
+/// closed when it mixes explicit rowids or Stage 2 can raise a conflict.
+fn abort_requires_fallback(
+    non_transactional: bool,
+    has_stage2_conflict: bool,
+    rowids: BatchRowidKinds,
+) -> bool {
+    rowids.saw_auto_or_nullable && non_transactional && (rowids.saw_explicit || has_stage2_conflict)
+}
+
+/// The plan facts an `Abort` batch's rowid inputs are judged against, kept once the plan is
+/// compiled into a program.
+#[derive(Debug, Clone)]
+pub(crate) struct AbortRowidRule {
+    database_id: usize,
+    rowid_input: BulkRowidInput,
+    has_stage2_conflict: bool,
+}
+
+impl AbortRowidRule {
+    /// Whether a batch must fail closed to standard VDBE. `scan` records, across the batch's
+    /// rows, the nullable rowid input at the index it is given; it runs only on a
+    /// non-transactional rowid backend.
+    pub(crate) fn requires_fallback(
+        &self,
+        connection: &Connection,
+        scan: impl FnOnce(usize, &mut BatchRowidKinds),
+    ) -> bool {
+        let non_transactional = has_non_transactional_rowid(connection, self.database_id);
+        let mut rowids = BatchRowidKinds::initial_for(&self.rowid_input);
+        if non_transactional {
+            if let Some(idx) = self.rowid_input.nullable_input_idx() {
+                scan(idx, &mut rowids);
+            }
+        }
+        abort_requires_fallback(non_transactional, self.has_stage2_conflict, rowids)
+    }
+}
+
 impl<'a> BulkInsertPlan<'a> {
-    /// Returns `true` when the target database allocates auto-rowids outside the table
-    /// transaction's rollback boundary (Pager MVCC atomic allocator or Versioned storage with a
-    /// dialect-managed rowid counter such as PostgreSQL).
     pub(crate) fn has_non_transactional_rowid(&self, connection: &Connection) -> bool {
-        connection.mv_store_for_db(self.database_id).is_some()
-            || (connection.versioned_for(self.database_id).is_some()
-                && connection.dialect().name() != "sqlite")
+        has_non_transactional_rowid(connection, self.database_id)
+    }
+
+    fn has_stage2_conflict(&self, fk_check_mode: FkCheckMode) -> bool {
+        self.indices.iter().any(|idx| idx.unique)
+            || (matches!(fk_check_mode, FkCheckMode::PerRow)
+                && self.child_fks.iter().any(|fk| !fk.deferred))
+    }
+
+    pub(crate) fn abort_rowid_rule(&self, fk_check_mode: FkCheckMode) -> AbortRowidRule {
+        AbortRowidRule {
+            database_id: self.database_id,
+            rowid_input: self.rowid_input.clone(),
+            has_stage2_conflict: self.has_stage2_conflict(fk_check_mode),
+        }
     }
 
     /// Returns `true` when this batch must fail closed to standard VDBE due to auto/nullable
@@ -365,13 +574,11 @@ impl<'a> BulkInsertPlan<'a> {
             return false;
         }
         if matches!(self.policy, PlannedConflictPolicy::Abort) {
-            if !self.has_non_transactional_rowid(connection) {
-                return false;
-            }
-            let has_stage2_conflict = self.indices.iter().any(|idx| idx.unique)
-                || (matches!(fk_check_mode, FkCheckMode::PerRow)
-                    && self.child_fks.iter().any(|fk| !fk.deferred));
-            return rowids.saw_explicit || has_stage2_conflict;
+            return abort_requires_fallback(
+                self.has_non_transactional_rowid(connection),
+                self.has_stage2_conflict(fk_check_mode),
+                rowids,
+            );
         }
         if self.has_non_transactional_rowid(connection) {
             return true;
@@ -4262,7 +4469,7 @@ impl OpBulkInsertState {
                 (*row_width, n, None)
             }
             BulkBatchSource::Direct(slot) => {
-                let taken = slot.lock().take().ok_or_else(|| {
+                let taken = slot.lock().take_pending().ok_or_else(|| {
                     LimboError::InternalError("bulk insert direct batch already consumed".into())
                 })?;
                 let n = if taken.row_width == 0 {
@@ -4358,7 +4565,7 @@ impl OpBulkInsertState {
                     }
                 }
             }
-            (BulkBatchSource::Direct(_), Some(mut flat)) => {
+            (BulkBatchSource::Direct(slot), Some(mut flat)) => {
                 for row_idx in 0..num_rows {
                     let row_base = row_idx
                         .checked_mul(row_width)
@@ -4415,6 +4622,7 @@ impl OpBulkInsertState {
                         self.raw_rowids.push(raw_rid);
                     }
                 }
+                slot.lock().recycle(flat);
             }
             _ => {
                 return Err(LimboError::InternalError(

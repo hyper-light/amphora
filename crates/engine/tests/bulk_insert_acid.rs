@@ -3723,3 +3723,393 @@ fn r5_pg_versioned_reopen_mixed_explicit_and_null_rowid() {
         );
     }
 }
+
+/// Every row of `t(id, k, v)` in `id` order.
+fn l3_rows(conn: &Arc<Connection>) -> Vec<Vec<Value>> {
+    query(conn, "SELECT id, k, v FROM t ORDER BY id")
+}
+
+/// The row `l3_rows` reads back for `id`, worked by hand: `k = id * 10`, `v = 'v<id>'`.
+fn l3_row(id: i64) -> Vec<Value> {
+    vec![int(id), int(id * 10), text(format!("v{id}"))]
+}
+
+fn assert_constraint(err: LimboError, ctx: &str) {
+    assert_eq!(err.sqlite_result_code(), 19, "{ctx}: {err:?}");
+    assert!(
+        matches!(err, LimboError::Constraint(_)),
+        "{ctx}: expected Constraint, got {err:?}"
+    );
+}
+
+/// `L3` (RES-SCALE10 §1.5, `T-T1.7.1`, `AC-T1.8.6`): do 500 `bulk_insert_rows` waves and then
+/// 500 `bulk_insert_flat_values` waves into one table on one connection, expect exactly one
+/// compiled bulk-insert program for all 1,000 waves, 1,000 fast-path runs, and every row exactly
+/// as a row-by-row insert would leave it, across both dialects and all storage modes, and after
+/// reopening.
+#[test]
+fn l3_one_program_serves_a_thousand_waves_of_rows_and_flat_values() {
+    const WAVES: i64 = 500;
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("{dialect:?}/{mode:?}");
+            let db = open_db(dialect, mode);
+            let conn = &db.conn;
+            conn.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT NOT NULL)",
+            )
+            .unwrap();
+            assert_eq!(conn.bulk_insert_program_builds(), 0, "{ctx}");
+            let runs_before = conn.bulk_insert_fast_path_runs();
+
+            // Each wave carries two rows, the larger id first, so every wave is sorted.
+            let mut expected = Vec::new();
+            for wave in 0..WAVES {
+                let (lo, hi) = (wave * 2 + 1, wave * 2 + 2);
+                let rows = [l3_row(hi), l3_row(lo)];
+                let out = conn
+                    .bulk_insert_rows("t", None, &rows, BulkInsertOpts::default())
+                    .unwrap();
+                assert!(out.used_fast_path, "{ctx} wave {wave}");
+                assert_eq!(out.rows_inserted, 2, "{ctx} wave {wave}");
+                assert_eq!(out.last_insert_rowid, Some(lo), "{ctx} wave {wave}");
+                expected.push(l3_row(lo));
+                expected.push(l3_row(hi));
+            }
+            assert_eq!(conn.bulk_insert_program_builds(), 1, "{ctx}: rows waves");
+
+            for wave in WAVES..WAVES * 2 {
+                let (lo, hi) = (wave * 2 + 1, wave * 2 + 2);
+                let values: Vec<Value> = l3_row(hi).into_iter().chain(l3_row(lo)).collect();
+                let out = conn
+                    .bulk_insert_flat_values("t", None, 3, values, BulkInsertOpts::default())
+                    .unwrap();
+                assert!(out.used_fast_path, "{ctx} flat wave {wave}");
+                assert_eq!(out.rows_inserted, 2, "{ctx} flat wave {wave}");
+                assert_eq!(out.last_insert_rowid, Some(lo), "{ctx} flat wave {wave}");
+                expected.push(l3_row(lo));
+                expected.push(l3_row(hi));
+            }
+            assert_eq!(
+                conn.bulk_insert_program_builds(),
+                1,
+                "{ctx}: 1,000 waves compile one program"
+            );
+            assert_eq!(
+                conn.bulk_insert_fast_path_runs(),
+                runs_before + 2 * u64::try_from(WAVES).unwrap(),
+                "{ctx}"
+            );
+            assert_rows_typed(&l3_rows(conn), &expected, &ctx);
+            assert_integrity_ok(conn, &ctx);
+
+            let TestDb {
+                dir,
+                db_path,
+                _db,
+                conn,
+                ..
+            } = db;
+            drop(conn);
+            drop(_db);
+            let (_db2, conn2) = open_existing(&db_path, dialect, mode, false);
+            assert_rows_typed(&l3_rows(&conn2), &expected, &format!("{ctx} reopen"));
+            drop(dir);
+        }
+    }
+}
+
+/// `L3` (`T-T1.7.1`): a flat batch whose width is zero, is not the table's, or does not fill whole
+/// rows is refused with a typed error before anything is written.
+#[test]
+fn l3_flat_values_refuse_rows_of_the_wrong_width() {
+    let db = open_db(DialectKind::Sqlite, StorageMode::Wal);
+    let conn = &db.conn;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT NOT NULL)")
+        .unwrap();
+    for (width, values, ctx) in [
+        (0, vec![int(1)], "zero width"),
+        (2, vec![int(1), int(10)], "narrower than the table"),
+        (
+            3,
+            vec![int(1), int(10), text("v1"), int(2)],
+            "partial last row",
+        ),
+    ] {
+        let err = conn
+            .bulk_insert_flat_values("t", None, width, values, BulkInsertOpts::default())
+            .unwrap_err();
+        assert!(matches!(err, LimboError::ParseError(_)), "{ctx}: {err:?}");
+    }
+    assert_eq!(scalar_i64(conn, "SELECT count(*) FROM t"), 0);
+}
+
+/// `L3` (`T-T1.7.1`, `AC-T1.8.6`): change what the kept program was compiled from between waves
+/// (`PRAGMA foreign_keys`, `ALTER TABLE ADD COLUMN`, `CREATE INDEX`, `CREATE TRIGGER`,
+/// `DROP TRIGGER`, `DROP TABLE` and create again), expect the next wave to compile again and to
+/// behave exactly as the changed schema requires: a foreign key or unique index it enforces, a
+/// trigger that makes the table ineligible and fires on the fallback, and nothing compiled for an
+/// ineligible table.
+#[test]
+fn l3_schema_and_pragma_changes_compile_the_kept_program_again() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("{mode:?}");
+        let db = open_db(DialectKind::Sqlite, mode);
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+        conn.execute(
+            "CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id), a INTEGER)",
+        )
+        .unwrap();
+        conn.execute("CREATE TABLE log(id INTEGER)").unwrap();
+        conn.execute("PRAGMA foreign_keys = OFF").unwrap();
+        let wave = |rows: &[Vec<Value>]| {
+            conn.bulk_insert_rows("child", None, rows, BulkInsertOpts::default())
+        };
+        let count = |sql: &str| scalar_i64(conn, sql);
+
+        // A missing parent is accepted while foreign keys are off, by one program.
+        assert!(
+            wave(&[vec![int(1), int(99), int(1)]])
+                .unwrap()
+                .used_fast_path,
+            "{ctx}"
+        );
+        assert!(
+            wave(&[vec![int(2), int(99), int(2)]])
+                .unwrap()
+                .used_fast_path,
+            "{ctx}"
+        );
+        assert_eq!(conn.bulk_insert_program_builds(), 1, "{ctx}");
+
+        conn.execute("PRAGMA foreign_keys = ON").unwrap();
+        assert_fk_err(
+            wave(&[vec![int(3), int(99), int(3)]]).unwrap_err(),
+            &format!("{ctx}: foreign keys on"),
+        );
+        assert_eq!(conn.bulk_insert_program_builds(), 2, "{ctx}");
+        assert!(
+            wave(&[vec![int(3), int(1), int(3)]])
+                .unwrap()
+                .used_fast_path,
+            "{ctx}"
+        );
+        assert_eq!(conn.bulk_insert_program_builds(), 2, "{ctx}");
+
+        conn.execute("PRAGMA foreign_keys = OFF").unwrap();
+        assert!(
+            wave(&[vec![int(4), int(99), int(4)]])
+                .unwrap()
+                .used_fast_path,
+            "{ctx}"
+        );
+        assert_eq!(conn.bulk_insert_program_builds(), 3, "{ctx}");
+        assert_eq!(count("SELECT count(*) FROM child"), 4, "{ctx}");
+
+        conn.execute("ALTER TABLE child ADD COLUMN extra TEXT DEFAULT 'x'")
+            .unwrap();
+        let err = wave(&[vec![int(5), int(1), int(5)]]).unwrap_err();
+        assert!(matches!(err, LimboError::ParseError(_)), "{ctx}: {err:?}");
+        assert!(
+            wave(&[vec![int(5), int(1), int(5), text("e5")]])
+                .unwrap()
+                .used_fast_path
+        );
+        assert_eq!(conn.bulk_insert_program_builds(), 4, "{ctx}");
+        assert_rows_typed(
+            &query(
+                conn,
+                "SELECT id, extra FROM child WHERE id >= 4 ORDER BY id",
+            ),
+            &[vec![int(4), text("x")], vec![int(5), text("e5")]],
+            &format!("{ctx}: added column"),
+        );
+
+        conn.execute("CREATE UNIQUE INDEX child_a ON child(a)")
+            .unwrap();
+        assert_unique_err(
+            wave(&[vec![int(6), int(1), int(5), text("e6")]]).unwrap_err(),
+            "child.a",
+            &format!("{ctx}: unique index"),
+        );
+        assert_eq!(conn.bulk_insert_program_builds(), 5, "{ctx}");
+        assert_eq!(count("SELECT count(*) FROM child"), 5, "{ctx}");
+
+        conn.execute(
+            "CREATE TRIGGER child_log AFTER INSERT ON child BEGIN INSERT INTO log VALUES (new.id); END",
+        )
+        .unwrap();
+        let out = wave(&[vec![int(7), int(1), int(7), text("e7")]]).unwrap();
+        assert!(
+            !out.used_fast_path,
+            "{ctx}: a trigger makes the table ineligible"
+        );
+        assert_eq!(out.rows_inserted, 1, "{ctx}");
+        assert_eq!(
+            count("SELECT count(*) FROM log WHERE id = 7"),
+            1,
+            "{ctx}: trigger fired"
+        );
+        assert_eq!(
+            conn.bulk_insert_program_builds(),
+            5,
+            "{ctx}: nothing compiled"
+        );
+
+        conn.execute("DROP TRIGGER child_log").unwrap();
+        assert!(
+            wave(&[vec![int(8), int(1), int(8), text("e8")]])
+                .unwrap()
+                .used_fast_path
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM log"),
+            1,
+            "{ctx}: no trigger fired"
+        );
+        assert_eq!(conn.bulk_insert_program_builds(), 6, "{ctx}");
+
+        conn.execute("DROP TABLE child").unwrap();
+        conn.execute("CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER, a INTEGER UNIQUE)")
+            .unwrap();
+        assert!(
+            wave(&[vec![int(9), int(1), int(9)]])
+                .unwrap()
+                .used_fast_path,
+            "{ctx}"
+        );
+        assert_eq!(conn.bulk_insert_program_builds(), 7, "{ctx}");
+        assert_rows_typed(
+            &query(conn, "SELECT id, pid, a FROM child ORDER BY id"),
+            &[vec![int(9), int(1), int(9)]],
+            &format!("{ctx}: recreated table"),
+        );
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
+/// `L3` (`T-T1.7.1`, `AC-T1.8.6`): fail waves on `UNIQUE`, `NOT NULL` and `CHECK`, roll a wave
+/// back to a `SAVEPOINT`, and roll back an explicit transaction, all on one kept program; expect
+/// each failed or rolled-back wave to leave no row, each later wave to insert exactly its own rows,
+/// no recompilation but the one a savepoint rollback asks of every prepared program, and the same
+/// rows after reopening, across both dialects and all storage modes.
+#[test]
+fn l3_failed_and_rolled_back_waves_leave_no_rows_for_the_next_wave() {
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("{dialect:?}/{mode:?}");
+            let db = open_db(dialect, mode);
+            let conn = &db.conn;
+            conn.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT NOT NULL CHECK (v <> 'bad'))",
+            )
+            .unwrap();
+            let rows_wave = |ids: &[i64]| {
+                let rows: Vec<Vec<Value>> = ids.iter().map(|id| l3_row(*id)).collect();
+                conn.bulk_insert_rows("t", None, &rows, BulkInsertOpts::default())
+            };
+
+            rows_wave(&[2, 1]).unwrap();
+            let duplicate_k = [l3_row(4), vec![int(3), int(10), text("v3")]];
+            assert_constraint(
+                conn.bulk_insert_rows("t", None, &duplicate_k, BulkInsertOpts::default())
+                    .unwrap_err(),
+                &format!("{ctx}: unique"),
+            );
+            let null_v = [l3_row(4), vec![int(3), int(30), Value::Null]];
+            assert_constraint(
+                conn.bulk_insert_rows("t", None, &null_v, BulkInsertOpts::default())
+                    .unwrap_err(),
+                &format!("{ctx}: not null"),
+            );
+            let bad_v = [l3_row(4), vec![int(3), int(30), text("bad")]];
+            assert_constraint(
+                conn.bulk_insert_rows("t", None, &bad_v, BulkInsertOpts::default())
+                    .unwrap_err(),
+                &format!("{ctx}: check"),
+            );
+            let flat_duplicate: Vec<Value> = l3_row(4)
+                .into_iter()
+                .chain([int(3), int(20), text("v3")])
+                .collect();
+            assert_constraint(
+                conn.bulk_insert_flat_values(
+                    "t",
+                    None,
+                    3,
+                    flat_duplicate,
+                    BulkInsertOpts::default(),
+                )
+                .unwrap_err(),
+                &format!("{ctx}: flat unique"),
+            );
+            assert_rows_typed(&l3_rows(conn), &[l3_row(1), l3_row(2)], &ctx);
+
+            let out = rows_wave(&[4, 3]).unwrap();
+            assert_eq!(out.rows_inserted, 2, "{ctx}");
+            assert_rows_typed(
+                &l3_rows(conn),
+                &[l3_row(1), l3_row(2), l3_row(3), l3_row(4)],
+                &format!("{ctx}: the wave after failures inserts its own rows"),
+            );
+            assert_eq!(
+                conn.bulk_insert_program_builds(),
+                1,
+                "{ctx}: failed waves keep the program"
+            );
+
+            conn.execute("BEGIN").unwrap();
+            rows_wave(&[5, 6]).unwrap();
+            conn.execute("SAVEPOINT s").unwrap();
+            rows_wave(&[7, 8]).unwrap();
+            assert_eq!(
+                conn.bulk_insert_program_builds(),
+                1,
+                "{ctx}: in a savepoint"
+            );
+            // A savepoint rollback restores the schema snapshot and bumps the prepare-context
+            // generation (`vdbe/execute.rs`, `op_savepoint`), so every prepared program, this one
+            // included, compiles again once.
+            conn.execute("ROLLBACK TO SAVEPOINT s").unwrap();
+            conn.execute("RELEASE SAVEPOINT s").unwrap();
+            rows_wave(&[9]).unwrap();
+            conn.execute("COMMIT").unwrap();
+            assert_eq!(
+                conn.bulk_insert_program_builds(),
+                2,
+                "{ctx}: after ROLLBACK TO"
+            );
+
+            conn.execute("BEGIN").unwrap();
+            rows_wave(&[10]).unwrap();
+            conn.execute("ROLLBACK").unwrap();
+            rows_wave(&[11]).unwrap();
+
+            let expected: Vec<Vec<Value>> =
+                [1, 2, 3, 4, 5, 6, 9, 11].into_iter().map(l3_row).collect();
+            assert_rows_typed(&l3_rows(conn), &expected, &format!("{ctx}: transactions"));
+            assert_eq!(
+                conn.bulk_insert_program_builds(),
+                2,
+                "{ctx}: ROLLBACK and later waves keep the program"
+            );
+            assert_integrity_ok(conn, &ctx);
+
+            let TestDb {
+                dir,
+                db_path,
+                _db,
+                conn,
+                ..
+            } = db;
+            drop(conn);
+            drop(_db);
+            let (_db2, conn2) = open_existing(&db_path, dialect, mode, false);
+            assert_rows_typed(&l3_rows(&conn2), &expected, &format!("{ctx} reopen"));
+            drop(dir);
+        }
+    }
+}
