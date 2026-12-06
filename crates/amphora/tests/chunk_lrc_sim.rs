@@ -1605,3 +1605,25 @@ fn archival_clay_refuses_five_losses_before_reading_its_parities() {
     );
     assert_eq!(counting.gets, 10, "the data shards and no parity");
 }
+
+/// The simulation's transport: take a node down, then add a new server in its place; expect the
+/// new node up and answering, holding nothing of the old one's.
+#[test]
+fn a_node_added_in_place_of_a_down_one_is_up() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut mesh = MemoryMesh::new();
+    let node = NodeId(1);
+    mesh.add(ChunkServer::new(node, CELL, NODE_CAPACITY));
+    mesh.inject(Fault::Down { node }).unwrap();
+    mesh.add(ChunkServer::new(node, CELL, NODE_CAPACITY));
+    assert_eq!(
+        mesh.session(writer).call(
+            node,
+            ChunkRequest::List {
+                segment: segment(90)
+            }
+        ),
+        Ok(ChunkReply::Listed(vec![]))
+    );
+}
