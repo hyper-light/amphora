@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::num::NonZero;
 use std::rc::Rc;
 
 use amphora_engine::dialect::postgres::to_engine;
@@ -135,6 +136,8 @@ pub(super) struct Prepared {
     /// Its analysis, which each Bind reuses while the schema it was made against stands
     /// (`CachedPlanSource`'s query tree): none where it isn't an optimizable statement.
     analyzed: RefCell<Option<Analyzed>>,
+    /// The engine program the last of its runs to end ran (`CachedPlan`): none until one ends.
+    compiled: RefCell<Option<Compiled>>,
     _held: Option<Charge>,
 }
 
@@ -144,6 +147,93 @@ pub(super) struct Prepared {
 struct Analyzed {
     generation: u64,
     query: Rc<Query>,
+}
+
+/// An engine program, ready to run, and what it was compiled from: the lowered text and the
+/// schema generation. A Bind lowering to the same text at the same generation runs it rather
+/// than compiling its own; the engine recompiles a program whose connection settings changed
+/// (its `PrepareContext`).
+pub(super) struct Compiled {
+    statement: Statement,
+    sql: String,
+    generation: u64,
+    held: Option<Charge>,
+}
+
+/// Where a running program goes once its run ended ([`Keep::give_back`]), the generation it was
+/// compiled at, and its charge, which it carries while it runs.
+pub(super) struct Keep {
+    home: Rc<Prepared>,
+    generation: u64,
+    held: Option<Charge>,
+}
+
+impl Keep {
+    /// The statement it gives back to; its program's charge goes with the program.
+    pub(super) fn into_home(self) -> Rc<Prepared> {
+        self.home
+    }
+
+    /// Gives `statement`, compiled from `sql`, back to the statement it came from, in place of any
+    /// program kept there; a program that can't be made ready again is let go.
+    pub(super) fn give_back(self, mut statement: Statement, sql: String) {
+        if statement.reset().is_err() {
+            return;
+        }
+        statement.clear_bindings();
+        if let Ok(mut kept) = self.home.compiled.try_borrow_mut() {
+            *kept = Some(Compiled {
+                statement,
+                sql,
+                generation: self.generation,
+                held: self.held,
+            });
+        }
+    }
+}
+
+impl Prepared {
+    /// Its kept program, taken to run, where it was compiled from `sql` at `generation`. A kept
+    /// program that wasn't is let go: the generation it was compiled at never comes back, and the
+    /// program this run compiles takes its place.
+    fn take_compiled(&self, sql: &str, generation: u64) -> Option<(Statement, Option<Charge>)> {
+        let kept = self.compiled.try_borrow_mut().ok()?.take()?;
+        if kept.generation == generation && kept.sql == sql {
+            Some((kept.statement, kept.held))
+        } else {
+            None
+        }
+    }
+
+    /// Its kept program, taken out: none where it keeps none.
+    pub(super) fn take_kept(&self) -> Option<Compiled> {
+        self.compiled.try_borrow_mut().ok()?.take()
+    }
+}
+
+/// What a compiled program is charged with until the engine reports a statement's footprint
+/// itself: the statement, the buffers of its program's instructions, cursor slots and result
+/// columns, the value each register the program uses holds, and its text. A program the engine
+/// shares between statements is charged to each.
+fn compiled_bytes(statement: &Statement) -> usize {
+    let program = statement.get_program().prepared();
+    [
+        std::mem::size_of::<Statement>(),
+        buffer_bytes(&program.insns),
+        buffer_bytes(&program.cursor_ref),
+        buffer_bytes(&program.result_columns),
+        program
+            .max_registers
+            .saturating_mul(std::mem::size_of::<Stored>()),
+        statement.get_sql().len(),
+    ]
+    .into_iter()
+    .fold(0, usize::saturating_add)
+}
+
+/// The bytes `items`' buffer holds, used or not.
+fn buffer_bytes<T>(items: &Vec<T>) -> usize {
+    items.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
 /// What a statement is, as the extended protocol tells them apart.
@@ -177,7 +267,8 @@ enum Run {
         tag: Tag,
     },
     Show(String),
-    Change(Command, Lowered),
+    /// A statement that changes rows, and the prepared statement whose kept program runs it.
+    Change(Command, Lowered, Rc<Prepared>),
     /// Materialized single-row fused `INSERT` portal (e.g., bound before a `Flush`/`Describe`).
     FusedInsert {
         plan: Rc<FusedInsertPlan>,
@@ -319,6 +410,21 @@ fn field_bytes(fields: &[Field]) -> usize {
         .iter()
         .map(|field| std::mem::size_of::<Field>().saturating_add(field.name.len()))
         .fold(0, usize::saturating_add)
+}
+
+/// Binds `lowered`'s parameters' values to `statement`, `?1` first.
+pub(super) fn bind_lowered(statement: &mut Statement, lowered: &Lowered) -> Result<(), LimboError> {
+    for (at, (type_oid, value)) in lowered.binds.iter().enumerate() {
+        let value = match value {
+            None => Stored::Null,
+            Some(value) => to_engine(*type_oid, value)?,
+        };
+        let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
+            LimboError::InternalError("a statement has too many parameters".to_owned())
+        })?;
+        statement.bind_at(index, value)?;
+    }
+    Ok(())
 }
 
 /// A lowered INSERT's or UPDATE's bytes as they are held.
@@ -579,6 +685,7 @@ impl Executor {
             fields: columns,
             fused,
             analyzed: RefCell::new(analyzed),
+            compiled: RefCell::new(None),
             _held: held,
         })
     }
@@ -893,6 +1000,35 @@ impl Executor {
         Ok(query)
     }
 
+    /// `lowered`'s engine statement, its parameters bound (`GetCachedPlan`): `home`'s kept program
+    /// where it was compiled from the same text at the schema's generation now, else one compiled
+    /// now and charged, refused `53200` where the budget has no room for it. The [`Keep`] gives it
+    /// back to `home` once its run ended.
+    pub(super) fn compiled(
+        &self,
+        home: &Rc<Prepared>,
+        lowered: &Lowered,
+    ) -> Result<(Statement, Keep), PgError> {
+        let conn = self.conn()?;
+        let generation = conn.schema_generation();
+        let (mut statement, held) = match home.take_compiled(&lowered.sql, generation) {
+            Some(kept) => kept,
+            None => {
+                self.compiles.set(self.compiles.get().saturating_add(1));
+                let statement = conn.prepare(&lowered.sql).map_err(engine)?;
+                let held = self.charge(compiled_bytes(&statement))?;
+                (statement, held)
+            }
+        };
+        bind_lowered(&mut statement, lowered).map_err(engine)?;
+        let keep = Keep {
+            home: Rc::clone(home),
+            generation,
+            held,
+        };
+        Ok((statement, keep))
+    }
+
     /// The portal of a statement over its parameters' values (`GetCachedPlan`, `PortalStart`).
     fn define(
         &self,
@@ -923,8 +1059,11 @@ impl Executor {
                     Err(error) if error.runs => Run::Refused(refusal(error, sql)),
                     Err(error) => return Err(refusal(error, sql)),
                     Ok(lowered) if query.command == Command::Select => {
-                        let mut statement = self.prepared(&lowered).map_err(engine)?;
+                        let (mut statement, keep) = self.compiled(prepared, &lowered)?;
                         let (rows, refused) = collect(&mut statement);
+                        if refused.is_none() {
+                            keep.give_back(statement, lowered.sql);
+                        }
                         held = rows
                             .iter()
                             .map(|row| stored_row_bytes(row))
@@ -937,7 +1076,7 @@ impl Executor {
                     }
                     Ok(lowered) => {
                         held = change_bytes(&lowered);
-                        Run::Change(query.command, lowered)
+                        Run::Change(query.command, lowered, Rc::clone(prepared))
                     }
                 }
             }
@@ -1062,14 +1201,14 @@ impl Executor {
             return Ok(self.send_rows(portal, max_rows, out)?);
         }
         match std::mem::replace(&mut portal.run, Run::Done) {
-            Run::Change(command, lowered) => {
+            Run::Change(command, lowered, prepared) => {
                 self.ensure_transaction()?;
                 self.take_snapshot()?;
-                let running = self.begin_change(command, lowered.clone())?;
+                let running = self.begin_change(command, lowered.clone(), Some(&prepared))?;
                 let ran = self.change(running, out);
                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                     // Undone: to be run again, whole, once the wait has ended.
-                    portal.run = Run::Change(command, lowered);
+                    portal.run = Run::Change(command, lowered, prepared);
                 }
                 ran
             }

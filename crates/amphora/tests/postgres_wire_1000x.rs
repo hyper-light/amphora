@@ -154,15 +154,17 @@ fn parse_typed(executor: &mut Executor, name: &str, sql: &str, types: &[u32]) ->
     send(executor, b'P', &body, &mut Vec::new())
 }
 
-/// Bind of statement `name` to the unnamed portal over text `params`, Execute of all its rows and
-/// Sync: the first column of each DataRow, or the SQLSTATE the Bind or Execute refused.
-fn bind_execute(
+/// Bind of statement `name` to portal `portal` over text `params`, its answer added to `out`: the
+/// SQLSTATE it refused.
+fn bind(
     executor: &mut Executor,
+    portal: &str,
     name: &str,
     params: &[&str],
-) -> Result<Vec<String>, String> {
+    out: &mut Vec<u8>,
+) -> Option<String> {
     let mut body = Vec::new();
-    cstring(&mut body, "");
+    cstring(&mut body, portal);
     cstring(&mut body, name);
     body.extend_from_slice(&0i16.to_be_bytes());
     body.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
@@ -171,20 +173,19 @@ fn bind_execute(
         body.extend_from_slice(param.as_bytes());
     }
     body.extend_from_slice(&0i16.to_be_bytes());
-    let mut out = Vec::new();
-    let refused = send(executor, b'B', &body, &mut out).or_else(|| {
-        let mut body = Vec::new();
-        cstring(&mut body, "");
-        body.extend_from_slice(&0i32.to_be_bytes());
-        send(executor, b'E', &body, &mut out)
-    });
-    executor.sync(&mut Vec::new()).unwrap();
-    if let Some(code) = refused {
-        return Err(code);
-    }
-    if let Some(code) = sqlstates(&out).into_iter().next() {
-        return Err(code);
-    }
+    send(executor, b'B', &body, out)
+}
+
+/// Execute of all of portal `portal`'s rows, its answer added to `out`: the SQLSTATE it refused.
+fn execute_all(executor: &mut Executor, portal: &str, out: &mut Vec<u8>) -> Option<String> {
+    let mut body = Vec::new();
+    cstring(&mut body, portal);
+    body.extend_from_slice(&0i32.to_be_bytes());
+    send(executor, b'E', &body, out)
+}
+
+/// The first column of each DataRow (`D`) in `out`, as text.
+fn first_columns(out: &[u8]) -> Vec<String> {
     let mut values = Vec::new();
     let mut at = 0;
     while at + 5 <= out.len() {
@@ -199,7 +200,163 @@ fn bind_execute(
         }
         at += 1 + len;
     }
-    Ok(values)
+    values
+}
+
+/// Bind of statement `name` to the unnamed portal over text `params`, Execute of all its rows and
+/// Sync: the first column of each DataRow, or the SQLSTATE the Bind or Execute refused.
+fn bind_execute(
+    executor: &mut Executor,
+    name: &str,
+    params: &[&str],
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let refused =
+        bind(executor, "", name, params, &mut out).or_else(|| execute_all(executor, "", &mut out));
+    executor.sync(&mut Vec::new()).unwrap();
+    if let Some(code) = refused {
+        return Err(code);
+    }
+    if let Some(code) = sqlstates(&out).into_iter().next() {
+        return Err(code);
+    }
+    Ok(first_columns(&out))
+}
+
+/// Another engine connection to `db`, as another session's.
+fn other_session(db: &Arc<amphora_engine::Database>) -> Arc<Connection> {
+    db.connect(
+        ConnectOpts::new()
+            .with_versioned_storage()
+            .with_memory(amphora_engine::storage::versioned::memory::machine()),
+    )
+    .unwrap()
+}
+
+/// `SELECT v FROM t ORDER BY k` read on its own connection, as text.
+fn values_of_t(conn: &Arc<Connection>) -> Vec<Value> {
+    conn.prepare("SELECT v FROM t ORDER BY k")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+}
+
+/// T-PG.10.1 (a prepared statement's runs reuse the engine program its first run compiled while
+/// the text it lowers to and the schema stand, as 19's `GetCachedPlan` reuses a generic plan,
+/// src/backend/utils/cache/plancache.c). Do: Parse `SELECT v FROM t WHERE k = $1` with `$1` typed
+/// `int4`, then Bind, Execute and Sync it 16 times over different keys. Expect: each answers its
+/// key's row, and one program compiled for all 16. Do: make another table, then run it twice.
+/// Expect: the right rows, and exactly one more program. Do: Parse `UPDATE t SET v = $2 WHERE
+/// k = $1`, run it once for each key. Expect: each row changed, as another connection reads, and
+/// one program compiled for all 16 runs.
+#[test]
+fn a_prepared_statement_compiles_its_program_once_per_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("compiled.db"));
+    let mut session = executor(&conn);
+    conn.execute("CREATE TABLE t (k integer primary key, v integer)")
+        .unwrap();
+    for k in 0..16 {
+        conn.execute(format!("INSERT INTO t VALUES ({k}, {})", k * 10))
+            .unwrap();
+    }
+    assert_eq!(
+        parse_typed(&mut session, "s", "SELECT v FROM t WHERE k = $1", &[23]),
+        None
+    );
+    for k in 0..16 {
+        assert_eq!(
+            bind_execute(&mut session, "s", &[&k.to_string()]),
+            Ok(vec![(k * 10).to_string()])
+        );
+    }
+    assert_eq!(session.compiles(), 1, "16 runs, one program");
+
+    conn.execute("CREATE TABLE other (x integer)").unwrap();
+    assert_eq!(
+        bind_execute(&mut session, "s", &["3"]),
+        Ok(vec!["30".to_owned()])
+    );
+    assert_eq!(
+        bind_execute(&mut session, "s", &["4"]),
+        Ok(vec!["40".to_owned()])
+    );
+    assert_eq!(
+        session.compiles(),
+        2,
+        "the schema changed once: one more program"
+    );
+
+    assert_eq!(
+        parse_typed(
+            &mut session,
+            "u",
+            "UPDATE t SET v = $2 WHERE k = $1",
+            &[23, 23]
+        ),
+        None
+    );
+    for k in 0..16 {
+        assert_eq!(
+            bind_execute(&mut session, "u", &[&k.to_string(), &(k * 100).to_string()]),
+            Ok(Vec::new())
+        );
+    }
+    assert_eq!(session.compiles(), 3, "16 changes, one program");
+    assert_eq!(
+        values_of_t(&conn),
+        (0..16)
+            .map(|k| Value::from_i64(k * 100))
+            .collect::<Vec<_>>(),
+        "every row changed"
+    );
+}
+
+/// T-PG.10.1 (a portal reads what its Bind saw, as 19's `PortalStart` takes its snapshot; a kept
+/// program reads the snapshot of the Bind that runs it, never one before). Do: Parse `SELECT v FROM
+/// t WHERE k = $1`, run it for key 1, then on another connection set that row's `v` to 20 and
+/// commit, and run it again. Expect: 10, then 20, from one program. Do: Bind it to portal `p1`;
+/// on the other connection set `v` to 30; Bind it to portal `p2`; Execute `p1`, then `p2`, then
+/// Sync. Expect: `p1` answers 20 and `p2` 30.
+#[test]
+fn a_kept_program_reads_the_snapshot_of_the_bind_that_runs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("snapshot.db"));
+    let other = other_session(&db);
+    let mut session = executor(&conn);
+    conn.execute("CREATE TABLE t (k integer primary key, v integer)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    assert_eq!(
+        parse_typed(&mut session, "s", "SELECT v FROM t WHERE k = $1", &[23]),
+        None
+    );
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    other.execute("UPDATE t SET v = 20 WHERE k = 1").unwrap();
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["20".to_owned()]),
+        "the commit before this Bind is seen"
+    );
+    assert_eq!(session.compiles(), 1, "by the kept program");
+
+    let mut out = Vec::new();
+    assert_eq!(bind(&mut session, "p1", "s", &["1"], &mut out), None);
+    other.execute("UPDATE t SET v = 30 WHERE k = 1").unwrap();
+    assert_eq!(bind(&mut session, "p2", "s", &["1"], &mut out), None);
+    let mut first = Vec::new();
+    assert_eq!(execute_all(&mut session, "p1", &mut first), None);
+    let mut second = Vec::new();
+    assert_eq!(execute_all(&mut session, "p2", &mut second), None);
+    session.sync(&mut Vec::new()).unwrap();
+    assert_eq!(first_columns(&first), vec!["20".to_owned()], "p1's Bind");
+    assert_eq!(first_columns(&second), vec!["30".to_owned()], "p2's Bind");
 }
 
 /// T-PG.10.1 (a prepared statement's Binds reuse one analysis while the schema stands, and make it
@@ -342,6 +499,15 @@ fn a_kept_analysis_is_charged_with_its_statement_53200() {
     );
     let parsed = ample.held(Use::Sessions);
     assert!(parsed > before, "the statement is charged while it stands");
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    let bound = ample.held(Use::Sessions);
+    assert!(
+        bound > parsed,
+        "the program the first Bind compiled is kept, and charged"
+    );
     for _ in 0..8 {
         assert_eq!(
             bind_execute(&mut session, "s", &["1"]),
@@ -349,8 +515,8 @@ fn a_kept_analysis_is_charged_with_its_statement_53200() {
         );
         assert_eq!(
             ample.held(Use::Sessions),
-            parsed,
-            "a Bind keeps nothing past its Sync"
+            bound,
+            "a later Bind keeps nothing more past its Sync"
         );
     }
     let mut close = vec![b'S'];
@@ -381,4 +547,51 @@ fn a_kept_analysis_is_charged_with_its_statement_53200() {
         untyped, typed,
         "a kept analysis is charged whether its Parse or its first Bind keeps it"
     );
+}
+
+/// AC-MB.1.2 (as above: refused `out_of_memory` `53200` where there is no room, and nothing kept
+/// past a session's end): a prepared statement's compiled program is charged from its compile on.
+/// Do: under an ample budget, Parse `SELECT v FROM t WHERE k = $1` and run it once, measuring what
+/// the Parse holds and what the run adds. Do: on a new session under a budget one byte short of
+/// both, Parse it and run it. Expect: the Parse is answered, the run refused `53200`, the session
+/// holds what its Parse did and no more, and nothing once the session is gone. Do: run another
+/// statement on the session. Expect: answered.
+#[test]
+fn a_compiled_program_is_charged_and_refused_where_there_is_no_room_53200() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("program.db"));
+    conn.execute("CREATE TABLE t (k integer primary key, v integer)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    let sql = "SELECT v FROM t WHERE k = $1";
+
+    let ample = Budget::new(Box::new(FixedLimit(64 * 1024 * 1024)));
+    let mut session = executor(&conn).charged_to(Arc::clone(&ample));
+    assert_eq!(parse_typed(&mut session, "s", sql, &[23]), None);
+    let parsed = ample.held(Use::Sessions);
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    let program = ample.held(Use::Sessions) - parsed;
+    assert!(program > 0, "the kept program is charged");
+    drop(session);
+    assert_eq!(ample.held(Use::Sessions), 0, "nothing held once it is gone");
+
+    let short = Budget::new(Box::new(FixedLimit(parsed + program - 1)));
+    let mut session = executor(&conn).charged_to(Arc::clone(&short));
+    assert_eq!(parse_typed(&mut session, "s", sql, &[23]), None);
+    assert_eq!(short.held(Use::Sessions), parsed);
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Err("53200".to_owned())
+    );
+    assert_eq!(
+        short.held(Use::Sessions),
+        parsed,
+        "the refused run holds nothing"
+    );
+    assert_eq!(run(&mut session, "SELECT 1"), Vec::<String>::new());
+    drop(session);
+    assert_eq!(short.held(Use::Sessions), 0, "nothing held once it is gone");
 }

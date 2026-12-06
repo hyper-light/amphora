@@ -43,7 +43,8 @@ use super::coalesce::{
 use super::copy::{CopyIn, Then};
 use super::extended::{Formats, Message, Object, Values};
 use super::portal::{
-    FusedInsertPlan, Portal, Portals, Prepared, collect, setting_field, stored_row_bytes,
+    Compiled, FusedInsertPlan, Keep, Portal, Portals, Prepared, bind_lowered, collect,
+    setting_field, stored_row_bytes,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -567,8 +568,9 @@ enum SlotState {
     Pending { waker: Option<Waker> },
     /// Terminal outcome published by a worker or pool failure handler.
     Ready(CommitOutcome),
-    /// Executor dropped before consuming the result; worker drops `conn` without waking.
-    Abandoned,
+    /// Executor dropped before consuming the result; worker drops `conn` without waking, and
+    /// the programs the session's prepared statements kept once the commit has ended.
+    Abandoned { _held: Vec<Compiled> },
 }
 
 struct CommitJob {
@@ -708,7 +710,10 @@ impl Committer {
             .shared
             .spawn_worker_if_needed(SpawnCaller::CommitSlot(&slot))?;
         self.0.shared.condvar.notify_one();
-        Ok(PendingCommit { slot })
+        Ok(PendingCommit {
+            slot,
+            held: Vec::new(),
+        })
     }
 }
 
@@ -949,7 +954,7 @@ fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
         slot: Some(job.slot),
     };
     let abandoned_before_start = active.slot.as_ref().is_none_or(|slot| match slot.lock() {
-        Ok(guard) => matches!(*guard, SlotState::Abandoned),
+        Ok(guard) => matches!(*guard, SlotState::Abandoned { .. }),
         Err(_) => true,
     });
     if abandoned_before_start {
@@ -994,12 +999,12 @@ fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
 fn publish_outcome(slot: &Arc<Mutex<SlotState>>, outcome: CommitOutcome) {
     let waker = {
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        match std::mem::replace(&mut *guard, SlotState::Abandoned) {
+        match std::mem::replace(&mut *guard, SlotState::Abandoned { _held: Vec::new() }) {
             SlotState::Pending { waker } => {
                 *guard = SlotState::Ready(outcome);
                 waker
             }
-            SlotState::Abandoned => None,
+            SlotState::Abandoned { .. } => None,
             SlotState::Ready(prev) => {
                 *guard = SlotState::Ready(prev);
                 None
@@ -1013,6 +1018,8 @@ fn publish_outcome(slot: &Arc<Mutex<SlotState>>, outcome: CommitOutcome) {
 
 struct PendingCommit {
     slot: Arc<Mutex<SlotState>>,
+    /// What goes with the commit if it is abandoned, let go once it has ended.
+    held: Vec<Compiled>,
 }
 
 impl PendingCommit {
@@ -1021,7 +1028,7 @@ impl PendingCommit {
             return Poll::Ready(());
         };
         match &mut *guard {
-            SlotState::Ready(_) | SlotState::Abandoned => Poll::Ready(()),
+            SlotState::Ready(_) | SlotState::Abandoned { .. } => Poll::Ready(()),
             SlotState::Pending { waker } => {
                 match waker {
                     Some(existing) if existing.will_wake(cx.waker()) => {}
@@ -1038,10 +1045,10 @@ impl PendingCommit {
         };
         match &*guard {
             SlotState::Pending { .. } => Poll::Pending,
-            SlotState::Ready(_) | SlotState::Abandoned => {
-                match std::mem::replace(&mut *guard, SlotState::Abandoned) {
+            SlotState::Ready(_) | SlotState::Abandoned { .. } => {
+                match std::mem::replace(&mut *guard, SlotState::Abandoned { _held: Vec::new() }) {
                     SlotState::Ready(outcome) => Poll::Ready(Ok(outcome)),
-                    SlotState::Pending { .. } | SlotState::Abandoned => {
+                    SlotState::Pending { .. } | SlotState::Abandoned { .. } => {
                         Poll::Ready(Err(internal("commit finished without a result")))
                     }
                 }
@@ -1053,7 +1060,9 @@ impl PendingCommit {
 impl Drop for PendingCommit {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.slot.lock() {
-            *guard = SlotState::Abandoned;
+            *guard = SlotState::Abandoned {
+                _held: std::mem::take(&mut self.held),
+            };
         }
     }
 }
@@ -1287,6 +1296,8 @@ pub struct Executor {
     fresh: BTreeSet<u32>,
     /// The analyses of extended-protocol statements made, for [`Executor::analyses`].
     pub(super) analyses: Cell<u64>,
+    /// The engine programs compiled for prepared statements, for [`Executor::compiles`].
+    pub(super) compiles: Cell<u64>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -1329,6 +1340,17 @@ pub(super) struct Running {
     source: ChangeSource,
     /// Whether it has a savepoint of its own in the block's transaction, to be undone to.
     in_block: bool,
+    /// The prepared statement its program goes back to once it ran to its end: none for a
+    /// program compiled for this run alone.
+    keep: Option<Keep>,
+}
+
+/// A statement that changes rows, ended partway to run again: what it runs, and the prepared
+/// statement its program is kept in.
+struct Undone {
+    command: Command,
+    source: ChangeSource,
+    home: Option<Rc<Prepared>>,
 }
 
 /// Why a statement didn't complete: a refusal, a row another session's open transaction changed,
@@ -1427,6 +1449,7 @@ impl Executor {
             copying: None,
             fresh: BTreeSet::new(),
             analyses: Cell::new(0),
+            compiles: Cell::new(0),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -1473,6 +1496,9 @@ impl Executor {
         self.coalesce_cache = CoalesceSessionCache::default();
         self.catalog.answers = RefCell::default();
         self.catalog.conn = None;
+        for prepared in self.unnamed.iter().chain(self.named.values()) {
+            drop(prepared.take_kept());
+        }
         self.conn = None;
     }
 
@@ -1497,6 +1523,13 @@ impl Executor {
     #[must_use]
     pub fn analyses(&self) -> u64 {
         self.analyses.get()
+    }
+
+    /// The engine programs this session's Binds and Executes have compiled for their prepared
+    /// statements.
+    #[must_use]
+    pub fn compiles(&self) -> u64 {
+        self.compiles.get()
     }
 
     /// Attaches a bounded off-thread commit pool so durable commits do not block the event loop.
@@ -1922,7 +1955,7 @@ impl Executor {
                 if self.block == Block::None && self.committer.is_some() && conn.get_auto_commit() {
                     conn.execute("BEGIN").map_err(engine)?;
                 }
-                let running = self.begin_change(command, lowered)?;
+                let running = self.begin_change(command, lowered, None)?;
                 self.change(running, out)?;
             }
         }
@@ -2117,12 +2150,15 @@ impl Executor {
     }
 
     /// A statement that changes rows, ready to run: in a block, undone alone when it has to be.
+    /// It runs `home`'s kept program where that serves it, and gives its program back to `home`
+    /// once it ran to its end.
     pub(super) fn begin_change(
         &self,
         command: Command,
         lowered: Lowered,
+        home: Option<&Rc<Prepared>>,
     ) -> Result<Box<Running>, PgError> {
-        self.begin_change_source(command, ChangeSource::Lowered(lowered))
+        self.begin_change_source(command, ChangeSource::Lowered(lowered), home)
     }
 
     /// A pre-decoded single-row fused `INSERT`, ready to run through [`Self::change`].
@@ -2131,35 +2167,46 @@ impl Executor {
         plan: Rc<FusedInsertPlan>,
         values: Vec<Value>,
     ) -> Result<Box<Running>, PgError> {
-        self.begin_change_source(Command::Insert, ChangeSource::Fused { plan, values })
+        self.begin_change_source(Command::Insert, ChangeSource::Fused { plan, values }, None)
     }
 
     fn begin_change_source(
         &self,
         command: Command,
         source: ChangeSource,
+        home: Option<&Rc<Prepared>>,
     ) -> Result<Box<Running>, PgError> {
         let conn = self.conn()?;
         let in_block = !conn.get_auto_commit();
         if in_block {
             conn.open_statement().map_err(engine)?;
         }
-        let prepared = match &source {
-            ChangeSource::Lowered(lowered) => self.prepared(lowered),
-            ChangeSource::Fused { plan, values } => self.prepared_values(&plan.insert_sql, values),
+        let prepared = match (&source, home) {
+            (ChangeSource::Lowered(lowered), Some(home)) => self
+                .compiled(home, lowered)
+                .map(|(statement, keep)| (statement, Some(keep))),
+            (ChangeSource::Lowered(lowered), None) => self
+                .prepared(lowered)
+                .map(|statement| (statement, None))
+                .map_err(engine),
+            (ChangeSource::Fused { plan, values }, _) => self
+                .prepared_values(&plan.insert_sql, values)
+                .map(|statement| (statement, None))
+                .map_err(engine),
         };
         match prepared {
-            Ok(statement) => Ok(Box::new(Running {
+            Ok((statement, keep)) => Ok(Box::new(Running {
                 statement,
                 command,
                 source,
                 in_block,
+                keep,
             })),
             Err(error) => {
                 if in_block {
                     conn.close_statement(true).map_err(engine)?;
                 }
-                Err(engine(error))
+                Err(error)
             }
         }
     }
@@ -2199,7 +2246,15 @@ impl Executor {
                         Command::Insert => format!("INSERT 0 {changed}"),
                         Command::Select | Command::Update => format!("UPDATE {changed}"),
                     };
-                    drop(running);
+                    let Running {
+                        statement,
+                        source,
+                        keep,
+                        ..
+                    } = *running;
+                    if let (Some(keep), ChangeSource::Lowered(lowered)) = (keep, source) {
+                        keep.give_back(statement, lowered.sql);
+                    }
                     if self.block == Block::None
                         && self.committer.is_some()
                         && !conn.get_auto_commit()
@@ -2219,7 +2274,11 @@ impl Executor {
                 }
                 Err(error) => error,
             };
-            let (command, source) = self.undo(running)?;
+            let Undone {
+                command,
+                source,
+                home,
+            } = self.undo(running)?;
             match error {
                 LimboError::RowTaken(Some(holder)) => {
                     return Err(Stop::Wait {
@@ -2229,26 +2288,32 @@ impl Executor {
                 }
                 LimboError::RowTaken(None) if policy(self.level).needs_epq() => {
                     conn.renew_snapshot().map_err(engine)?;
-                    running = self.begin_change_source(command, source)?;
+                    running = self.begin_change_source(command, source, home.as_ref())?;
                 }
                 error => return Err(engine(error).into()),
             }
         }
     }
 
-    /// Ends a statement partway, what it changed undone.
-    fn undo(&self, running: Box<Running>) -> Result<(Command, ChangeSource), PgError> {
+    /// Ends a statement partway, what it changed undone, and lets go of its program: what it ran
+    /// from, and the prepared statement its run is to keep its program in, if any.
+    fn undo(&self, running: Box<Running>) -> Result<Undone, PgError> {
         let Running {
             statement,
             command,
             source,
             in_block,
+            keep,
         } = *running;
         drop(statement);
         if in_block {
             self.conn()?.close_statement(true).map_err(engine)?;
         }
-        Ok((command, source))
+        Ok(Undone {
+            command,
+            source,
+            home: keep.map(Keep::into_home),
+        })
     }
 
     pub(super) fn step(&self, statement: &mut Statement) -> Result<Ran, LimboError> {
@@ -2268,6 +2333,7 @@ impl Executor {
         }
     }
 
+    /// `lowered`'s engine statement, compiled for this run alone, its parameters bound.
     pub(super) fn prepared(&self, lowered: &Lowered) -> Result<Statement, LimboError> {
         let conn = self.conn.as_ref().ok_or_else(|| {
             LimboError::InternalError(
@@ -2275,16 +2341,7 @@ impl Executor {
             )
         })?;
         let mut statement = conn.prepare(&lowered.sql)?;
-        for (at, (type_oid, value)) in lowered.binds.iter().enumerate() {
-            let value = match value {
-                None => Value::Null,
-                Some(value) => to_engine(*type_oid, value)?,
-            };
-            let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
-                LimboError::InternalError("a statement has too many parameters".to_owned())
-            })?;
-            statement.bind_at(index, value)?;
-        }
+        bind_lowered(&mut statement, lowered)?;
         Ok(statement)
     }
 
@@ -4080,8 +4137,16 @@ impl Drop for Executor {
             // commit (and rollback on error) completes; dropping `committing` marks the slot
             // `Abandoned` so the worker drops its `Arc<Connection>` cleanly without waking.
             match committing.state {
-                CommitState::InFlight(_) => {
-                    drop(committing);
+                CommitState::InFlight(mut pending) => {
+                    // The programs kept on `conn` go with the commit, let go by the worker
+                    // once it has ended, never beside it on this thread.
+                    pending.held = self
+                        .unnamed
+                        .iter()
+                        .chain(self.named.values())
+                        .filter_map(|prepared| prepared.take_kept())
+                        .collect();
+                    drop(pending);
                     self.block = Block::None;
                     self.queried = false;
                     self.portals.clear();
@@ -4930,6 +4995,101 @@ mod tests {
         drop(committer);
     }
 
+    /// AC-MB.1.2 (what a session holds is let go when it ends) and `launch_commit`'s contract (a
+    /// commit worker owns the session's connection until its commit ends): a session dropped while
+    /// its commit runs on a worker lets go of the programs its prepared statements keep only once
+    /// that commit has ended, on the worker, never beside it. Do: run a prepared UPDATE to its
+    /// commit, so its program is kept; run it again and Sync with the worker holding its commit, and
+    /// drop the session. Expect: the kept program still charged. Do: let the commit end. Expect:
+    /// nothing charged, and the second UPDATE committed.
+    #[test]
+    fn a_session_dropped_mid_commit_lets_go_of_its_programs_once_the_commit_ends() {
+        use super::super::session::Statements;
+        use crate::memory::Use;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        let (_dir, conn) = test_conn();
+        conn.execute("CREATE TABLE t (k int4 primary key, v int4)")
+            .unwrap();
+        conn.execute("INSERT INTO t (k, v) VALUES (1, 10)").unwrap();
+        let hold = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        let holding = Arc::clone(&hold);
+        let committer = Committer::with_runner(1, move |c| {
+            if holding.swap(false, SeqCst) {
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30));
+            }
+            c.execute("COMMIT")
+        });
+        let budget = Budget::new(Box::new(Limit(Arc::new(AtomicU64::new(1 << 30)))));
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let mut executor = Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock))
+            .charged_to(Arc::clone(&budget))
+            .with_committer(committer.clone());
+        let mut out = Vec::new();
+        executor
+            .extended(
+                Message::read(
+                    b'P',
+                    b"u\0UPDATE t SET v = $1 WHERE k = 1\0\0\x01\0\0\0\x17",
+                )
+                .unwrap(),
+                &mut out,
+            )
+            .unwrap();
+        let run = |executor: &mut Executor, value: &[u8], out: &mut Vec<u8>| {
+            let mut bind = b"\0u\0\0\0\0\x01".to_vec();
+            bind.extend_from_slice(&i32::try_from(value.len()).unwrap().to_be_bytes());
+            bind.extend_from_slice(value);
+            bind.extend_from_slice(b"\0\0");
+            executor
+                .extended(Message::read(b'B', &bind).unwrap(), out)
+                .unwrap();
+            executor
+                .extended(Message::read(b'E', b"\0\0\0\0\0").unwrap(), out)
+                .unwrap();
+            executor.sync(out).unwrap()
+        };
+        assert_eq!(run(&mut executor, b"20", &mut out), Flow::Committing);
+        let (woken_tx, woken_rx) = mpsc::channel();
+        let waker: std::task::Waker = Arc::new(NotifyWaker(woken_tx)).into();
+        let mut cx = Context::from_waker(&waker);
+        while executor.poll_commit(&mut cx).is_pending() {
+            woken_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        executor.finish_commit(&mut out).unwrap();
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+
+        hold.store(true, SeqCst);
+        assert_eq!(run(&mut executor, b"30", &mut out), Flow::Committing);
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        drop(executor);
+        assert!(
+            budget.held(Use::Sessions) > 0,
+            "the kept program goes with the commit the worker still runs"
+        );
+        release_tx.send(()).unwrap();
+        drop(committer);
+        assert_eq!(
+            budget.held(Use::Sessions),
+            0,
+            "let go once the commit ended"
+        );
+        assert_eq!(
+            conn.prepare("SELECT v FROM t WHERE k = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![Value::from_i64(30)]]
+        );
+    }
+
     struct NotifyWaker(mpsc::Sender<()>);
 
     impl std::task::Wake for NotifyWaker {
@@ -5147,6 +5307,16 @@ mod tests {
         assert_eq!(sqlstates(&out), Vec::<String>::new());
         out.clear();
         let bind = b"\0s\0\0\0\0\0\0\0";
+        // The statement's first run compiles the program it keeps, charged while it is kept.
+        for message in [&b"B\0s\0\0\0\0\0\0\0"[..], &b"E\0\0\0\0\0"[..]] {
+            let (tag, body) = message.split_first().unwrap();
+            executor
+                .extended(Message::read(*tag, body).unwrap(), &mut out)
+                .unwrap();
+        }
+        executor.sync(&mut out).unwrap();
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+        out.clear();
         let before = budget.held(Use::Sessions);
         executor
             .extended(Message::read(b'B', bind).unwrap(), &mut out)
