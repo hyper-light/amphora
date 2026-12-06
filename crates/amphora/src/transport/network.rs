@@ -240,10 +240,21 @@ impl<T> Spare<T> {
     }
 
     /// Keeps `config`, a refused connection's, for a later connection, and gives `refusal`:
-    /// a refused handshake leaves its side's sessions as they were, so they still resume.
+    /// a refused handshake leaves its side's sessions as they were, so they still resume. The
+    /// refusal is the connection's outcome whatever keeping came to ([`Spare::handed_back`]).
     fn kept<R>(&self, config: T, refusal: Refusal) -> Result<R, Refusal> {
-        self.keep(config)?;
+        self.handed_back(self.keep(config));
         Err(refusal)
+    }
+
+    /// What handing a connection's configuration back came to, told and never the connection's
+    /// outcome: a completed answer, or the connection's own refusal (`Error::UnknownOutcome`
+    /// among them), is its caller's to act on. Keeping fails only on the configurations' lock
+    /// poisoned, which refuses the side's next connection at its take.
+    fn handed_back(&self, kept: Result<(), Refusal>) {
+        if let Err(error) = kept {
+            tracing::warn!(target: "amphora.transport", event = "configuration_not_kept", %error);
+        }
     }
 
     /// Keeps `config`, a finished connection's, for a later connection.
@@ -507,7 +518,7 @@ pub(super) fn listen(
                 pulls.as_deref(),
                 Instant::now(),
             );
-            tls.finish(stream)?;
+            tls.spare.handed_back(tls.finish(stream));
             served
         }),
     )?;
@@ -594,7 +605,7 @@ pub(super) fn request(
         }
     };
     let answer = common::exchange(&mut stream, request, version, until);
-    dialer.finish(stream)?;
+    dialer.spare.handed_back(dialer.finish(stream));
     answer
 }
 
@@ -953,5 +964,34 @@ mod tests {
                 Some(hyper_tls::HandshakeKind::Resumed)
             ]
         );
+    }
+
+    /// REV-P14-5-R2 #6, do: a node asks a peer a probe, and while it is under way a thread
+    /// panics holding the dial's kept configurations' lock. Expect: the probe's answer, as the
+    /// peer gave it, never the lock's refusal of the configuration handed back; the dial's next
+    /// request is refused, its take reading the poisoned lock.
+    #[test]
+    fn a_completed_answer_is_the_callers_whatever_handing_its_configuration_back_came_to() {
+        let pki = Pki::new();
+        let (node, _served) = node(&pki, "node-1");
+        let dial = Dial::new(&pki.credentials("node-0")).unwrap();
+        let address = node.address().unwrap();
+        let named = name("node-1").unwrap();
+        let poison = || {
+            let Dial(dialer) = &dial;
+            std::thread::scope(|scope| {
+                let held = scope.spawn(|| {
+                    let _configs = dialer.spare.0.lock().unwrap();
+                    panic!("a thread panics holding the kept configurations' lock");
+                });
+                assert!(held.join().is_err());
+            });
+        };
+        let answered = request(&dial, address, &named, Request::Probe, until(), |_| {
+            poison();
+            Ok(())
+        });
+        assert!(matches!(answered, Ok(Answer::Done)), "{:?}", answered.err());
+        assert!(request(&dial, address, &named, Request::Probe, until(), |_| Ok(())).is_err());
     }
 }
