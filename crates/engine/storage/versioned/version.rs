@@ -1745,6 +1745,33 @@ impl Budget {
     pub fn credit_source(&self) -> Arc<dyn Source> {
         Arc::clone(self.credit_budget()) as Arc<dyn Source>
     }
+
+    #[cfg(test)]
+    fn current_shard(&self) -> usize {
+        self.inner.current_shard()
+    }
+
+    #[cfg(test)]
+    fn reserve_on(&self, shard: usize, what: &'static str, n: usize) -> Result<u64> {
+        self.inner.reserve_on(shard, what, n)
+    }
+
+    #[cfg(test)]
+    fn release_on(&self, shard: usize, n: u64) {
+        self.inner.release_on(shard, n);
+    }
+
+    #[cfg(test)]
+    fn reserve(&self, what: &'static str, n: usize) -> Result<Charge> {
+        let shard = self.current_shard();
+        let bytes = self.reserve_on(shard, what, n)?;
+        Ok(Charge { shard, bytes })
+    }
+
+    #[cfg(test)]
+    fn release(&self, charge: Charge) {
+        self.release_on(charge.shard, charge.bytes);
+    }
 }
 
 impl FreshMemoryMeter for Budget {
@@ -1843,6 +1870,98 @@ pub struct FreshTreeSummary {
     pub page_count: u64,
 }
 
+/// Budget-charged flat stream of encoded `Op::Put` overflow chunks owned by an active
+/// [`super::durable::FreshTreeSession`] or staged [`StagedFreshTree`] until commit materializes
+/// them into the overflow tree. Automatically refunds 100% of charged memory on drop.
+pub(super) struct StagedOverflowChunks {
+    bytes: Vec<u8>,
+    charged: u64,
+    budget: Arc<BudgetInner>,
+}
+
+impl StagedOverflowChunks {
+    pub(super) fn new(budget: &Budget) -> Self {
+        Self {
+            bytes: Vec::new(),
+            charged: 0,
+            budget: Arc::clone(&budget.inner),
+        }
+    }
+
+    pub(super) fn push_chunk(
+        &mut self,
+        overflow_tree: u64,
+        chunk_key: &[u8],
+        chunk: &[u8],
+    ) -> Result<()> {
+        let need = redo::put_encoded_len(chunk_key.len(), chunk.len())?;
+        let target_len = self
+            .bytes
+            .len()
+            .checked_add(need)
+            .ok_or(LimboError::TooBig)?;
+        if target_len > self.bytes.capacity() {
+            let doubled = self.bytes.capacity().saturating_mul(2);
+            let want_cap = target_len.max(doubled);
+            let want_u64 = u64::try_from(want_cap).map_err(|_| LimboError::TooBig)?;
+            let delta = want_u64.saturating_sub(self.charged);
+            if delta > 0 {
+                self.budget
+                    .credit_budget()
+                    .take("fresh tree overflow chunks", delta)?;
+            }
+            let reserve_add = want_cap.saturating_sub(self.bytes.len());
+            if self.bytes.try_reserve(reserve_add).is_err() {
+                if delta > 0 {
+                    self.budget.credit_budget().give(delta);
+                }
+                return Err(LimboError::OutOfMemory);
+            }
+            let actual = u64::try_from(self.bytes.capacity()).map_err(|_| LimboError::TooBig)?;
+            let now_charged = self.charged.saturating_add(delta);
+            if actual > now_charged {
+                let extra = actual.saturating_sub(now_charged);
+                if let Err(err) = self
+                    .budget
+                    .credit_budget()
+                    .take("fresh tree overflow chunks", extra)
+                {
+                    self.charged = now_charged;
+                    return Err(err);
+                }
+                self.charged = actual;
+            } else {
+                let surplus = now_charged.saturating_sub(actual);
+                if surplus > 0 {
+                    self.budget.credit_budget().give(surplus);
+                }
+                self.charged = actual;
+            }
+        }
+        redo::encode_put_into(&mut self.bytes, overflow_tree, chunk_key, chunk)
+    }
+
+    #[inline]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+impl Drop for StagedOverflowChunks {
+    fn drop(&mut self) {
+        self.bytes = Vec::new();
+        let freed = std::mem::take(&mut self.charged);
+        if freed > 0 {
+            self.budget.credit_budget().give(freed);
+        }
+    }
+}
+
 /// Uncommitted bottom-up fresh tree build owned by an active [`Txn`] until commit, rollback,
 /// abort, or drop.
 pub(super) struct StagedFreshTree {
@@ -1853,6 +1972,7 @@ pub(super) struct StagedFreshTree {
     pub(super) allocated_pages: Vec<u64>,
     pub(super) root_index: usize,
     pub(super) alloc_cap_charged: u64,
+    pub(super) overflow_chunks: Option<StagedOverflowChunks>,
 }
 
 /// Active bottom-up fresh tree build session on [`Versioned`], holding exclusive build ownership
@@ -1917,7 +2037,17 @@ impl VFreshTreeSession<'_> {
 
     /// Flushes remaining open levels and stages the finished tree atomically on `txn` for root
     /// publication at commit time.
-    pub fn finish_and_stage(mut self, txn: &mut Txn) -> Result<FreshTreeSummary> {
+    pub fn finish_and_stage(self, txn: &mut Txn) -> Result<FreshTreeSummary> {
+        self.finish_and_stage_with_overflow(txn, None)
+    }
+
+    /// Flushes remaining open levels and stages the finished tree together with any owned
+    /// [`StagedOverflowChunks`] atomically on `txn` for publication at commit time.
+    pub(super) fn finish_and_stage_with_overflow(
+        mut self,
+        txn: &mut Txn,
+        overflow_chunks: Option<StagedOverflowChunks>,
+    ) -> Result<FreshTreeSummary> {
         if txn.id != self.txn_id {
             self.release_on_failure();
             return Err(LimboError::InvalidArgument(
@@ -1946,7 +2076,7 @@ impl VFreshTreeSession<'_> {
             key_count: built.key_count,
             page_count,
         };
-        txn.push_staged_fresh(self.tree, built, self.v.page_free_list());
+        txn.push_staged_fresh(self.tree, built, overflow_chunks, self.v.page_free_list());
         self.disarmed = true;
         Ok(summary)
     }
@@ -1960,36 +2090,6 @@ impl VFreshTreeSession<'_> {
 impl Drop for VFreshTreeSession<'_> {
     fn drop(&mut self) {
         self.release_on_failure();
-    }
-}
-
-/// Placeholder wrapper to keep the preceding `impl Budget` block cleanly terminated.
-impl Budget {
-    #[cfg(test)]
-    fn current_shard(&self) -> usize {
-        self.inner.current_shard()
-    }
-
-    #[cfg(test)]
-    fn reserve_on(&self, shard: usize, what: &'static str, n: usize) -> Result<u64> {
-        self.inner.reserve_on(shard, what, n)
-    }
-
-    #[cfg(test)]
-    fn release_on(&self, shard: usize, n: u64) {
-        self.inner.release_on(shard, n);
-    }
-
-    #[cfg(test)]
-    fn reserve(&self, what: &'static str, n: usize) -> Result<Charge> {
-        let shard = self.current_shard();
-        let bytes = self.reserve_on(shard, what, n)?;
-        Ok(Charge { shard, bytes })
-    }
-
-    #[cfg(test)]
-    fn release(&self, charge: Charge) {
-        self.release_on(charge.shard, charge.bytes);
     }
 }
 
@@ -4108,12 +4208,30 @@ impl Txn {
         &self.staged_fresh
     }
 
-    /// Stages a finished fresh tree build on `self`, transferring ownership of its allocated pages
-    /// and their exact budget charge so commit publishes them and rollback/abort/drop reclaims them.
+    #[inline]
+    pub(super) fn has_staged_fresh_overflow(&self) -> bool {
+        self.staged_fresh
+            .iter()
+            .any(|s| s.overflow_chunks.as_ref().is_some_and(|c| !c.is_empty()))
+    }
+
+    pub(super) fn take_staged_fresh_overflow_at(
+        &mut self,
+        idx: usize,
+    ) -> Option<StagedOverflowChunks> {
+        self.staged_fresh
+            .get_mut(idx)
+            .and_then(|s| s.overflow_chunks.take())
+    }
+
+    /// Stages a finished fresh tree build on `self`, transferring ownership of its allocated pages,
+    /// any staged overflow chunks, and their exact budget charges so commit publishes them and
+    /// rollback/abort/drop reclaims them.
     pub(super) fn push_staged_fresh(
         &mut self,
         tree: u64,
         built: FreshTreeBuilt,
+        overflow_chunks: Option<StagedOverflowChunks>,
         free_list: &Arc<PageFreeList>,
     ) {
         if self.page_free_list.is_none() {
@@ -4127,6 +4245,7 @@ impl Txn {
             allocated_pages: built.allocated_pages,
             root_index: built.root_index,
             alloc_cap_charged: built.allocated_cap_charged,
+            overflow_chunks,
         });
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
     }
@@ -8119,6 +8238,9 @@ struct OpenInlineEntry {
 struct OpenInlineShard {
     entries: Mutex<Vec<OpenInlineEntry>>,
     count: AtomicUsize,
+    /// In-flight mutating operations pinned on this thread stripe for lock-free Dekker exclusion
+    /// against [`VTree::claim_fresh_builder`].
+    in_flight: AtomicUsize,
 }
 
 impl OpenInlineShard {
@@ -8126,7 +8248,18 @@ impl OpenInlineShard {
         Self {
             entries: Mutex::new(Vec::new()),
             count: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
         }
+    }
+}
+
+struct VTreeWritePin<'a> {
+    shard: &'a OpenInlineShard,
+}
+
+impl Drop for VTreeWritePin<'_> {
+    fn drop(&mut self) {
+        self.shard.in_flight.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -8163,6 +8296,12 @@ pub struct VTree {
     /// Active transaction ID owning a bottom-up [`FreshTreeBuilder`] on this tree (`0` when none).
     /// Structurally serializes concurrent writers against an in-flight fresh build without locks.
     fresh_builder: AtomicU64,
+    /// Commit timestamp at which a fresh-tree publish installed this [`VTree`] (`0` for non-fresh
+    /// trees). Any writer whose snapshot predates this timestamp is refused `WriteWriteConflict`.
+    published_at: AtomicU64,
+    /// Commit timestamp at which a newer [`VTree`] replaced this one (`0` while current). Once
+    /// non-zero, this historical [`VTree`] is strictly read-only.
+    replaced_at: AtomicU64,
 }
 
 const HEAD_ANY_BIT: u64 = 1;
@@ -8201,6 +8340,8 @@ impl VTree {
             last_compacted_ts: AtomicU64::new(0),
             budget: OnceLock::new(),
             fresh_builder: AtomicU64::new(0),
+            published_at: AtomicU64::new(0),
+            replaced_at: AtomicU64::new(0),
         }
     }
 
@@ -8215,54 +8356,74 @@ impl VTree {
         self.fresh_builder.load(Ordering::Acquire) != 0
     }
 
+    fn verify_empty_for_fresh_publish(
+        &self,
+        pool: &Pool,
+        conflict_on_non_empty: bool,
+    ) -> Result<()> {
+        for shard in &self.open_inline {
+            if shard.in_flight.load(Ordering::SeqCst) > 0 || shard.count.load(Ordering::Acquire) > 0
+            {
+                return Err(LimboError::WriteWriteConflict);
+            }
+        }
+        let non_empty_err = || {
+            if conflict_on_non_empty {
+                LimboError::WriteWriteConflict
+            } else {
+                LimboError::InvalidArgument(format!(
+                    "versioned storage: tree {} is not empty for fresh tree build",
+                    self.id
+                ))
+            }
+        };
+        if self.has_any_heads() {
+            for shard in &self.heads {
+                if shard.len.load(Ordering::Acquire) > 0 && !shard.read().is_empty() {
+                    return Err(non_empty_err());
+                }
+            }
+        }
+        let r = pool.read(self.tree.root())?;
+        if page::kind(&r)? != page::Kind::Leaf
+            || page::count(&r)? != 0
+            || page::right(&r)?.is_some()
+            || page::high(&r)?.is_some()
+        {
+            return Err(non_empty_err());
+        }
+        Ok(())
+    }
+
     /// Claims exclusive bottom-up fresh-build ownership of this tree for `txn_id` after verifying
-    /// the tree has zero rows, zero version heads, and zero open writers.
-    pub(super) fn claim_fresh_builder(&self, pool: &Pool, txn_id: u64) -> Result<()> {
+    /// `txn_start` is not older than this tree's publication and the tree has zero rows, zero
+    /// version heads, zero open inline writes, and zero in-flight writers.
+    pub(super) fn claim_fresh_builder(
+        &self,
+        pool: &Pool,
+        txn_id: u64,
+        txn_start: Ts,
+    ) -> Result<()> {
         if txn_id == 0 {
             return Err(LimboError::InvalidArgument(
                 "versioned storage: invalid transaction id for fresh tree build".into(),
             ));
         }
+        let pub_at = self.published_at.load(Ordering::Acquire);
+        if (pub_at != 0 && pub_at > txn_start) || self.replaced_at.load(Ordering::Acquire) != 0 {
+            return Err(LimboError::WriteWriteConflict);
+        }
         if self
             .fresh_builder
-            .compare_exchange(0, txn_id, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(0, txn_id, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return Err(LimboError::WriteWriteConflict);
         }
-        let check = (|| -> Result<()> {
-            if self.has_any_heads() {
-                for shard in &self.heads {
-                    if shard.len.load(Ordering::Acquire) > 0 && !shard.read().is_empty() {
-                        return Err(LimboError::InvalidArgument(format!(
-                            "versioned storage: tree {} is not empty for fresh tree build",
-                            self.id
-                        )));
-                    }
-                }
-            }
-            for shard in &self.open_inline {
-                if shard.count.load(Ordering::Acquire) > 0 {
-                    return Err(LimboError::WriteWriteConflict);
-                }
-            }
-            let r = pool.read(self.tree.root())?;
-            if page::kind(&r)? != page::Kind::Leaf
-                || page::count(&r)? != 0
-                || page::right(&r)?.is_some()
-                || page::high(&r)?.is_some()
-            {
-                return Err(LimboError::InvalidArgument(format!(
-                    "versioned storage: tree {} is not empty for fresh tree build",
-                    self.id
-                )));
-            }
-            Ok(())
-        })();
-        if let Err(err) = check {
+        if let Err(err) = self.verify_empty_for_fresh_publish(pool, false) {
             let _ =
                 self.fresh_builder
-                    .compare_exchange(txn_id, 0, Ordering::AcqRel, Ordering::Acquire);
+                    .compare_exchange(txn_id, 0, Ordering::SeqCst, Ordering::SeqCst);
             return Err(err);
         }
         Ok(())
@@ -8272,15 +8433,39 @@ impl VTree {
     pub(super) fn release_fresh_builder(&self, txn_id: u64) {
         let _ = self
             .fresh_builder
-            .compare_exchange(txn_id, 0, Ordering::AcqRel, Ordering::Acquire);
+            .compare_exchange(txn_id, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 
+    /// Non-pinning check refusing writes from snapshots predating a fresh-tree publish, onto a
+    /// replaced historical tree, or onto a tree with an active fresh-tree builder.
     #[inline]
-    fn check_no_fresh_builder(&self) -> Result<()> {
-        if self.fresh_builder.load(Ordering::Acquire) != 0 {
+    pub(super) fn check_writable_for(&self, txn: &Txn) -> Result<()> {
+        if self.fresh_builder.load(Ordering::SeqCst) != 0 {
+            return Err(LimboError::WriteWriteConflict);
+        }
+        let pub_at = self.published_at.load(Ordering::Acquire);
+        if pub_at != 0 && pub_at > txn.start {
+            return Err(LimboError::WriteWriteConflict);
+        }
+        if self.replaced_at.load(Ordering::Acquire) != 0 {
             return Err(LimboError::WriteWriteConflict);
         }
         Ok(())
+    }
+
+    /// Pins this thread stripe as an in-flight writer BEFORE loading `fresh_builder` (`SeqCst`
+    /// Dekker pair with [`VTree::claim_fresh_builder`]), then enforces fresh-publish snapshot
+    /// fencing and replaced-tree immutability.
+    #[inline]
+    fn enter_write_for(&self, txn: &Txn) -> Result<VTreeWritePin<'_>> {
+        let shard_idx = thread_stripe_index(self.open_inline.len());
+        let shard = self.open_inline.get(shard_idx).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing open inline shard".into())
+        })?;
+        shard.in_flight.fetch_add(1, Ordering::SeqCst);
+        let pin = VTreeWritePin { shard };
+        self.check_writable_for(txn)?;
+        Ok(pin)
     }
 
     #[inline]
@@ -10128,7 +10313,7 @@ impl VTree {
         key: &[u8],
         seen: Ts,
     ) -> Result<Locked> {
-        self.check_no_fresh_builder()?;
+        let _write_pin = self.enter_write_for(txn)?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
         txn.reserve_lock(clock.budget.credit_budget())?;
@@ -10235,7 +10420,7 @@ impl VTree {
         key: &[u8],
         value: &[u8],
     ) -> Result<bool> {
-        self.check_no_fresh_builder()?;
+        let _write_pin = self.enter_write_for(txn)?;
         Tree::check_row(key, value)?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
@@ -10380,7 +10565,7 @@ impl VTree {
         row: (&[u8], &[u8]),
         map_before: impl FnOnce(Option<&[u8]>) -> R,
     ) -> Result<R> {
-        self.check_no_fresh_builder()?;
+        let _write_pin = self.enter_write_for(txn)?;
         let (key, value) = row;
         Tree::check_row(key, value)?;
         txn.check_budget(&clock.budget)?;
@@ -10489,7 +10674,7 @@ impl VTree {
         if rows.is_empty() {
             return Ok(BatchInsertOutcome::AllInserted);
         }
-        self.check_no_fresh_builder()?;
+        let _write_pin = self.enter_write_for(txn)?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
         self.bind_budget(&clock.budget)?;
@@ -10750,7 +10935,7 @@ impl VTree {
         key: &[u8],
         map_before: impl FnOnce(Option<&[u8]>) -> R,
     ) -> Result<R> {
-        self.check_no_fresh_builder()?;
+        let _write_pin = self.enter_write_for(txn)?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
         let op_len = redo::remove_encoded_len(key.len())?;
@@ -11572,6 +11757,7 @@ pub(crate) struct HeldTree {
     vtree: Arc<VTree>,
     catalog_epoch: u64,
     dropped_at: Ts,
+    historical: bool,
 }
 
 impl HeldTree {
@@ -11597,6 +11783,9 @@ impl HeldTree {
     /// at `at`, or for a write with `None`.
     #[inline]
     pub(crate) fn serves(&self, at: Option<Ts>) -> bool {
+        if at.is_none() && self.historical {
+            return false;
+        }
         tree_seen_at(self.dropped_at, at)
     }
 
@@ -11604,7 +11793,9 @@ impl HeldTree {
     /// dropped then.
     #[inline]
     pub(crate) fn reusable_at(&self, catalog_epoch: u64) -> bool {
-        self.catalog_epoch == catalog_epoch && self.dropped_at == TREE_NOT_DROPPED
+        !self.historical
+            && self.catalog_epoch == catalog_epoch
+            && self.dropped_at == TREE_NOT_DROPPED
     }
 }
 
@@ -11703,7 +11894,7 @@ impl TreeSlotEntry {
     }
 
     #[inline]
-    fn clone_arc_at(&self, at: Option<Ts>) -> Option<Arc<VTree>> {
+    fn clone_arc_at(&self, at: Option<Ts>) -> Option<(Arc<VTree>, bool)> {
         if let Some(start) = at {
             let pub_at = self.published_at.load(Ordering::Acquire);
             if pub_at != 0 && start < pub_at {
@@ -11714,12 +11905,12 @@ impl TreeSlotEntry {
                         .find(|r| start < r.published_at)
                         .map(|r| Arc::clone(&r.prev))
                 };
-                if hist.is_some() {
-                    return hist;
+                if let Some(vt) = hist {
+                    return Some((vt, true));
                 }
             }
         }
-        self.clone_arc()
+        self.clone_arc().map(|vt| (vt, false))
     }
 
     /// Pre-reserves capacity in `replaced` before a commit logs its redo record so
@@ -11735,11 +11926,13 @@ impl TreeSlotEntry {
     /// [`VTree`] in `replaced` for older snapshots (`start < at`).
     fn install_replaced(&self, new_tree: Arc<VTree>, at: Ts) -> Option<Arc<VTree>> {
         let mut replaced = self.replaced.lock();
+        new_tree.published_at.store(at, Ordering::Release);
         #[cfg(not(shuttle))]
         let old = self.tree.swap(Some(new_tree));
         #[cfg(shuttle)]
         let old = self.tree.lock().replace(new_tree);
         if let Some(ref prev) = old {
+            prev.replaced_at.store(at, Ordering::Release);
             replaced.push(ReplacedTree {
                 published_at: at,
                 prev: Arc::clone(prev),
@@ -12623,7 +12816,7 @@ impl Versioned {
         if !tree_seen_at(dropped_at, Some(snap.start)) {
             return Err(no_tree(id));
         }
-        let vtree = entry
+        let (vtree, historical) = entry
             .clone_arc_at(Some(snap.start))
             .ok_or_else(|| no_tree(id))?;
         Ok(HeldTree {
@@ -12631,6 +12824,7 @@ impl Versioned {
             vtree,
             catalog_epoch,
             dropped_at,
+            historical,
         })
     }
 
@@ -12677,7 +12871,7 @@ impl Versioned {
     pub fn begin_fresh_tree_build(&self, txn: &mut Txn, id: u64) -> Result<VFreshTreeSession<'_>> {
         txn.check_budget(&self.clock.budget)?;
         let (cmp, byte_order) = self.with_tree(id, |t| {
-            t.claim_fresh_builder(&self.pool, txn.id)?;
+            t.claim_fresh_builder(&self.pool, txn.id, txn.start)?;
             Ok((t.tree.shared_comparator(), t.tree.is_byte_order()))
         })?;
         if let Err(err) = self.clock.writes_to(txn, id) {
@@ -12759,9 +12953,12 @@ impl Versioned {
             entry.reserve_replaced()?;
             let new_vt = entry
                 .with_ref(|old| {
-                    if old.fresh_builder.load(Ordering::Acquire) != txn.id {
+                    if old.fresh_builder.load(Ordering::Acquire) != txn.id
+                        || old.replaced_at.load(Ordering::Acquire) != 0
+                    {
                         return Err(LimboError::WriteWriteConflict);
                     }
+                    old.verify_empty_for_fresh_publish(&self.pool, true)?;
                     Ok(Arc::new(old.new_from_existing(staged.root_page)))
                 })
                 .ok_or_else(|| no_tree(staged.tree))??;

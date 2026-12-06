@@ -1668,3 +1668,672 @@ fn fresh_tree_column_feed_receives_rows_including_overflow() {
     assert_eq!(counts.lost, 0);
     assert_eq!(feed.queued_bytes(), expected_bytes);
 }
+
+/// `AC-NS.2.1` (REV-W3-BULK-L4-CLAUDE P1 #1): a transaction whose snapshot began before a
+/// fresh-tree publish must be refused with `WriteWriteConflict` on every write entry point
+/// (`put`, `remove`, `lock`, `put_sorted_fresh_rowid_batch`, `begin_fresh_tree_build`) across all
+/// validation modes (`Snapshot`, `Precision`, `Ssi`, `Occ`), while unrelated trees and newer
+/// snapshots remain unaffected.
+#[test]
+fn fresh_tree_old_snapshot_writers_refused_across_all_validation_modes() {
+    let open = |seed: u64| {
+        let disk = Arc::new(Simulated::new(seed, 1).unwrap());
+        let db = Database::open(disk, 512, 2, byte_cmp).unwrap();
+        db.mark_tree_byte_order(0).unwrap();
+        db.mark_tree_byte_order(1).unwrap();
+        db
+    };
+
+    // Scenario A (baseline): normal put by a later commit refuses an older snapshot's overwrite.
+    {
+        let db = open(9_001);
+        let mut d = Descender::new();
+        let mut t_old = db.begin().unwrap();
+        let mut t_w = db.begin().unwrap();
+        db.put(&mut d, &mut t_w, 0, &make_be8_key(1), b"committed-by-t_w")
+            .unwrap();
+        db.commit(t_w, &mut d, db.lane(), true).unwrap();
+        assert!(matches!(
+            db.put(&mut d, &mut t_old, 0, &make_be8_key(1), b"old-overwrite"),
+            Err(LimboError::WriteWriteConflict)
+        ));
+        db.abort(t_old, &mut d).unwrap();
+        assert_eq!(
+            get_row(&db, 0, &make_be8_key(1)).as_deref(),
+            Some(&b"committed-by-t_w"[..])
+        );
+    }
+
+    // Scenario B: fresh publish then old-snapshot `put` overwrite -> WriteWriteConflict, fresh row intact.
+    {
+        let db = open(9_002);
+        let mut d = Descender::new();
+        let mut t_old = db.begin().unwrap();
+        let mut t_build = db.begin().unwrap();
+        let (k1, k2) = (make_be8_key(1), make_be8_key(2));
+        db.build_fresh_tree(
+            &mut d,
+            &mut t_build,
+            0,
+            [(&k1[..], &b"fresh-v1"[..]), (&k2[..], &b"fresh-v2"[..])],
+        )
+        .unwrap();
+        db.commit(t_build, &mut d, db.lane(), true).unwrap();
+
+        assert_eq!(db.get(&mut d, &t_old.snapshot(), 0, &k1).unwrap(), None);
+        assert!(matches!(
+            db.put(&mut d, &mut t_old, 0, &k1, b"old-overwrite"),
+            Err(LimboError::WriteWriteConflict)
+        ));
+        // Unrelated tree 1 remains writable by `t_old`.
+        db.put(&mut d, &mut t_old, 1, &k1, b"tree1-ok").unwrap();
+        db.commit(t_old, &mut d, db.lane(), true).unwrap();
+        assert_eq!(get_row(&db, 0, &k1).as_deref(), Some(&b"fresh-v1"[..]));
+        assert_eq!(get_row(&db, 1, &k1).as_deref(), Some(&b"tree1-ok"[..]));
+
+        // A snapshot started after the publish can update tree 0 and read its own writes.
+        let mut t_new = db.begin().unwrap();
+        db.put(&mut d, &mut t_new, 0, &k1, b"new-update").unwrap();
+        assert_eq!(
+            db.get(&mut d, &t_new.snapshot(), 0, &k1)
+                .unwrap()
+                .as_deref(),
+            Some(&b"new-update"[..])
+        );
+        db.commit(t_new, &mut d, db.lane(), true).unwrap();
+        assert_eq!(get_row(&db, 0, &k1).as_deref(), Some(&b"new-update"[..]));
+    }
+
+    // Scenario C: fresh publish then old-snapshot insert of a distinct key `k9` -> WriteWriteConflict
+    // (never writes into a published tree whose root its snapshot cannot read).
+    {
+        let db = open(9_003);
+        let mut d = Descender::new();
+        let mut t_old = db.begin().unwrap();
+        let mut t_build = db.begin().unwrap();
+        let (k1, k9) = (make_be8_key(1), make_be8_key(9));
+        db.build_fresh_tree(&mut d, &mut t_build, 0, [(&k1[..], &b"fresh-v1"[..])])
+            .unwrap();
+        db.commit(t_build, &mut d, db.lane(), true).unwrap();
+
+        assert!(matches!(
+            db.put(&mut d, &mut t_old, 0, &k9, b"mine"),
+            Err(LimboError::WriteWriteConflict)
+        ));
+        db.abort(t_old, &mut d).unwrap();
+        assert_eq!(get_row(&db, 0, &k9), None);
+    }
+
+    // Scenario D: fresh publish then old-snapshot `remove`, `lock`, and `put_sorted_fresh_rowid_batch`
+    // (inline and overflow) -> all refused with WriteWriteConflict.
+    {
+        let db = open(9_004);
+        let mut d = Descender::new();
+        let mut t_old = db.begin().unwrap();
+        let mut t_build = db.begin().unwrap();
+        let (k1, k5) = (make_be8_key(1), make_be8_key(5));
+        db.build_fresh_tree(&mut d, &mut t_build, 0, [(&k1[..], &b"fresh-v1"[..])])
+            .unwrap();
+        db.commit(t_build, &mut d, db.lane(), true).unwrap();
+
+        assert!(matches!(
+            db.remove(&mut d, &mut t_old, 0, &k1),
+            Err(LimboError::WriteWriteConflict)
+        ));
+        let seen = t_old.snapshot().start;
+        assert!(matches!(
+            db.lock(&mut d, &mut t_old, 0, &k1, seen),
+            Err(LimboError::WriteWriteConflict)
+        ));
+        assert!(matches!(
+            db.put_sorted_fresh_rowid_batch(&mut d, &mut t_old, 0, &[(&k5[..], &b"inline"[..])]),
+            Err(LimboError::WriteWriteConflict)
+        ));
+        let big = make_payload(5, PAGE_SIZE * 2);
+        assert!(matches!(
+            db.put_sorted_fresh_rowid_batch(&mut d, &mut t_old, 0, &[(&k5[..], &big[..])]),
+            Err(LimboError::WriteWriteConflict)
+        ));
+        db.abort(t_old, &mut d).unwrap();
+        assert_eq!(get_row(&db, 0, &k1).as_deref(), Some(&b"fresh-v1"[..]));
+    }
+
+    // Empty fresh publish also fences an older snapshot from claiming a fresh build on tree 0.
+    {
+        let db = open(9_005);
+        let mut d = Descender::new();
+        let mut t_old = db.begin().unwrap();
+        let mut t_build = db.begin().unwrap();
+        db.build_fresh_tree(
+            &mut d,
+            &mut t_build,
+            0,
+            std::iter::empty::<(&[u8], &[u8])>(),
+        )
+        .unwrap();
+        db.commit(t_build, &mut d, db.lane(), true).unwrap();
+        assert!(matches!(
+            db.begin_fresh_tree_build(&mut t_old, 0),
+            Err(LimboError::WriteWriteConflict)
+        ));
+        db.abort(t_old, &mut d).unwrap();
+    }
+
+    // All four validation modes (`Snapshot`, `Precision`, `Ssi`, `Occ`) refuse old-snapshot overwrites.
+    for (idx, validation) in [
+        Validation::Snapshot,
+        Validation::Precision,
+        Validation::Ssi,
+        Validation::Occ,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let db = open(9_100 + idx as u64);
+        let mut d = Descender::new();
+        let rules = Rules {
+            validation: Some(validation),
+            waits: false,
+            follows: false,
+        };
+        let mut t_old = db.begin().unwrap();
+        t_old.isolate(rules);
+        let mut t_build = db.begin().unwrap();
+        t_build.isolate(rules);
+        let k1 = make_be8_key(1);
+        db.build_fresh_tree(&mut d, &mut t_build, 0, [(&k1[..], &b"fresh-v1"[..])])
+            .unwrap();
+        db.commit(t_build, &mut d, db.lane(), true).unwrap();
+
+        assert!(
+            matches!(
+                db.put(&mut d, &mut t_old, 0, &k1, b"old-overwrite"),
+                Err(LimboError::WriteWriteConflict)
+            ),
+            "{validation:?}: expected WriteWriteConflict for old-snapshot put after fresh publish"
+        );
+        db.abort(t_old, &mut d).unwrap();
+        assert_eq!(get_row(&db, 0, &k1).as_deref(), Some(&b"fresh-v1"[..]));
+    }
+}
+
+/// `AC-NS.2.4`, `AC-MB.1.2` (REV-W3-BULK-L4-CLAUDE P1 #2, P1 #3, P2 #4): `FreshTreeSession` owns
+/// its staged overflow chunks until `finish_and_stage` attaches them atomically with the staged
+/// tree — drop, `finish_and_stage` error, mid-session savepoint rollback, pre-stage savepoint
+/// rollback, and mid-stream `push` error leave zero orphan chunks, zero truncated values, zero
+/// collateral rollback of unrelated work, and exact `MemoryBudget` return to baseline.
+#[test]
+fn fresh_tree_session_overflow_ownership_drop_savepoint_and_error_isolation() {
+    let open = |seed: u64, trees: usize| {
+        let disk = Arc::new(Simulated::new(seed, 1).unwrap());
+        let db = Database::open(disk, 512, trees, byte_cmp).unwrap();
+        for t in 0..trees as u64 {
+            db.mark_tree_byte_order(t).unwrap();
+        }
+        db
+    };
+
+    // (a) Dropped session after 6-page overflow push leaves zero orphan chunks; subsequent shorter
+    // 2-page overflow put reads back exact bytes with zero stale tail.
+    {
+        let db = open(7_301, 2);
+        let mut d = Descender::new();
+        let k = make_be8_key(5);
+        let mut txn = db.begin().unwrap();
+        {
+            let mut s = db.begin_fresh_tree_build(&mut txn, 0).unwrap();
+            s.push(&mut d, &mut txn, &k, &vec![0xEEu8; PAGE_SIZE * 6])
+                .unwrap();
+            // Session dropped without finish or abort.
+        }
+        assert_eq!(
+            db.v.clock.budget().held(),
+            0,
+            "dropped session must refund 100% of overflow chunk budget"
+        );
+        db.put(&mut d, &mut txn, 1, b"other", b"work").unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        assert_eq!(get_row(&db, 0, &k), None);
+
+        let want = vec![0x11u8; PAGE_SIZE * 2];
+        let mut t2 = db.begin().unwrap();
+        db.put(&mut d, &mut t2, 0, &k, &want).unwrap();
+        db.commit(t2, &mut d, db.lane(), true).unwrap();
+        assert_eq!(get_row(&db, 0, &k).as_deref(), Some(&want[..]));
+    }
+
+    // (b) `finish_and_stage` error (wrong transaction) cleans up owned overflow chunks and refunds budget.
+    {
+        let db = open(7_302, 2);
+        let mut d = Descender::new();
+        let k = make_be8_key(7);
+        let mut txn = db.begin().unwrap();
+        let mut other = db.begin().unwrap();
+        let mut s = db.begin_fresh_tree_build(&mut txn, 0).unwrap();
+        s.push(&mut d, &mut txn, &k, &vec![0xDDu8; PAGE_SIZE * 5])
+            .unwrap();
+        assert!(matches!(
+            s.finish_and_stage(&mut other),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert_eq!(db.v.clock.budget().held(), 0);
+        db.abort(other, &mut d).unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+
+        let want = vec![0x22u8; PAGE_SIZE * 2];
+        let mut t2 = db.begin().unwrap();
+        db.put(&mut d, &mut t2, 0, &k, &want).unwrap();
+        db.commit(t2, &mut d, db.lane(), true).unwrap();
+        assert_eq!(get_row(&db, 0, &k).as_deref(), Some(&want[..]));
+    }
+
+    // (c) Savepoint taken mid-session and rolled back before `finish_and_stage` must not strip
+    // overflow chunks from rows pushed after the savepoint (zero silent truncation).
+    {
+        let db = open(7_501, 2);
+        let mut d = Descender::new();
+        let (k1, k2) = (make_be8_key(1), make_be8_key(2));
+        let v1 = vec![0x11u8; PAGE_SIZE * 3];
+        let v2 = vec![0x22u8; PAGE_SIZE * 3];
+        let mut txn = db.begin().unwrap();
+        let mut s = db.begin_fresh_tree_build(&mut txn, 0).unwrap();
+        s.push(&mut d, &mut txn, &k1, &v1).unwrap();
+        let sp = txn.savepoint();
+        s.push(&mut d, &mut txn, &k2, &v2).unwrap();
+        db.rollback_to(&mut d, &mut txn, sp).unwrap();
+        let summary = s.finish_and_stage(&mut txn).unwrap();
+        assert_eq!(summary.key_count, 2);
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        assert_eq!(get_row(&db, 0, &k1).as_deref(), Some(&v1[..]));
+        assert_eq!(get_row(&db, 0, &k2).as_deref(), Some(&v2[..]));
+    }
+
+    // (d) Savepoint taken BEFORE `finish_and_stage` and rolled back AFTER `finish_and_stage`
+    // atomically discards BOTH staged tree and staged overflow chunks, leaving zero orphan chunks.
+    {
+        let db = open(7_502, 2);
+        let mut d = Descender::new();
+        let k = make_be8_key(9);
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 1, &k, b"keep").unwrap();
+        let sp = txn.savepoint();
+        db.build_fresh_tree(
+            &mut d,
+            &mut txn,
+            0,
+            [(&k[..], &vec![0xCCu8; PAGE_SIZE * 5][..])],
+        )
+        .unwrap();
+        db.rollback_to(&mut d, &mut txn, sp).unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        assert_eq!(get_row(&db, 0, &k), None);
+        assert_eq!(get_row(&db, 1, &k).as_deref(), Some(&b"keep"[..]));
+
+        let want = vec![0x33u8; PAGE_SIZE * 2];
+        let mut t2 = db.begin().unwrap();
+        db.put(&mut d, &mut t2, 0, &k, &want).unwrap();
+        db.commit(t2, &mut d, db.lane(), true).unwrap();
+        assert_eq!(get_row(&db, 0, &k).as_deref(), Some(&want[..]));
+    }
+
+    // (e) Failed `push` after an overflow row must never roll back caller's unrelated puts or
+    // sibling finished fresh-tree builds on other trees.
+    {
+        let db = open(7_102, 3);
+        let mut d = Descender::new();
+        let big = vec![0xABu8; PAGE_SIZE * 3];
+        let mut txn = db.begin().unwrap();
+        let mut a = db.begin_fresh_tree_build(&mut txn, 0).unwrap();
+        a.push(&mut d, &mut txn, &make_be8_key(5), &big).unwrap();
+        db.put(&mut d, &mut txn, 1, &make_be8_key(77), b"unrelated")
+            .unwrap();
+        let (k1, k2) = (make_be8_key(1), make_be8_key(2));
+        let summary_b = db
+            .build_fresh_tree(
+                &mut d,
+                &mut txn,
+                2,
+                [(&k1[..], &b"b1"[..]), (&k2[..], &b"b2"[..])],
+            )
+            .unwrap();
+        assert_eq!(summary_b.key_count, 2);
+
+        let err = a.push(&mut d, &mut txn, &make_be8_key(3), b"out-of-order");
+        assert!(matches!(err, Err(LimboError::InvalidArgument(_))));
+        drop(a);
+        assert_eq!(
+            db.get(&mut d, &txn.snapshot(), 1, &make_be8_key(77))
+                .unwrap()
+                .as_deref(),
+            Some(&b"unrelated"[..])
+        );
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        assert!(scan_all(&db, 0).is_empty());
+        assert_eq!(
+            get_row(&db, 1, &make_be8_key(77)).as_deref(),
+            Some(&b"unrelated"[..])
+        );
+        assert_eq!(get_row(&db, 2, &k1).as_deref(), Some(&b"b1"[..]));
+        assert_eq!(get_row(&db, 2, &k2).as_deref(), Some(&b"b2"[..]));
+    }
+}
+
+/// `AC-MB.1.2`, `T-CS.2.1` (REV-W3-BULK-L4-CLAUDE P3 #1): column-feed op extraction from staged
+/// fresh trees is strictly charged to `MemoryBudget` (verified against an identical no-feed
+/// control via a peak-tracking `Source`) and refunded completely on both error and commit.
+#[test]
+fn fresh_tree_column_feed_ops_charged_to_memory_budget() {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    struct PeakSource {
+        inner: Capped,
+        peak: AtomicU64,
+    }
+
+    impl PeakSource {
+        fn new(limit: u64) -> Self {
+            Self {
+                inner: Capped::new(limit),
+                peak: AtomicU64::new(0),
+            }
+        }
+
+        fn held(&self) -> u64 {
+            self.inner.held()
+        }
+
+        fn reset_peak(&self) {
+            self.peak.store(self.inner.held(), AtomicOrdering::SeqCst);
+        }
+
+        fn peak(&self) -> u64 {
+            self.peak.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    impl Source for PeakSource {
+        fn take(&self, what: &'static str, bytes: u64) -> amphora_engine::Result<()> {
+            self.inner.take(what, bytes)?;
+            self.peak
+                .fetch_max(self.inner.held(), AtomicOrdering::SeqCst);
+            Ok(())
+        }
+
+        fn give(&self, bytes: u64) {
+            self.inner.give(bytes);
+        }
+
+        fn room(&self) -> amphora_engine::Result<u64> {
+            self.inner.room()
+        }
+    }
+
+    let rows: Vec<([u8; 8], Vec<u8>)> = (1..=400u64)
+        .map(|i| {
+            let len = if i % 40 == 0 { 6 * 1024 } else { 200 };
+            (make_be8_key(i), make_payload(i, len))
+        })
+        .collect();
+    let expected_bytes: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
+
+    let run_commit = |with_feed: bool, seed: u64| -> (u64, u64) {
+        let disk = Arc::new(Simulated::new(seed, 1).unwrap());
+        let source = Arc::new(PeakSource::new(64 * 1024 * 1024));
+        let db = Database::open_in(
+            disk,
+            Room::Shared(source.clone()),
+            1,
+            byte_cmp,
+            decode_order,
+        )
+        .unwrap();
+        db.mark_tree_byte_order(0).unwrap();
+        let feed = if with_feed {
+            let f = Arc::new(Feed::new(0, capped(u64::MAX), Box::new(|| 0)));
+            db.keep_columns(f.clone()).unwrap();
+            Some(f)
+        } else {
+            None
+        };
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.build_fresh_tree(
+            &mut d,
+            &mut txn,
+            0,
+            rows.iter().map(|(k, v)| (&k[..], &v[..])),
+        )
+        .unwrap();
+        let before = source.held();
+        source.reset_peak();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        let peak_delta = source.peak().saturating_sub(before);
+        if let Some(f) = feed {
+            assert_eq!(f.counts().offered, 1);
+            assert_eq!(f.queued_bytes(), expected_bytes);
+        }
+        let held_after =
+            db.v.clock
+                .budget()
+                .held()
+                .saturating_sub(db.lz4_scratch_charged());
+        (peak_delta, held_after)
+    };
+
+    let (peak_no_feed, held_no_feed) = run_commit(false, 981);
+    let (peak_with_feed, held_with_feed) = run_commit(true, 981);
+    assert_eq!(
+        held_with_feed, held_no_feed,
+        "column feed must refund 100% of its MemoryBudget charge after commit"
+    );
+    let min_col_ops_charge = u64::try_from(expected_bytes / 2).unwrap();
+    assert!(
+        peak_with_feed >= peak_no_feed.saturating_add(min_col_ops_charge),
+        "column feed extraction must be charged to MemoryBudget: peak_no_feed={peak_no_feed}, peak_with_feed={peak_with_feed}, expected_row_bytes={expected_bytes}"
+    );
+
+    // Also verify tight `MemoryBudget` refusal when headroom allows redo encoding but cannot fit
+    // the budgeted column-feed ops buffer -> typed `MemoryBudget` and exact budget return to 0.
+    {
+        let disk = Arc::new(Simulated::new(982, 1).unwrap());
+        let source = Arc::new(PeakSource::new(64 * 1024 * 1024));
+        let db = Database::open_in(
+            disk,
+            Room::Shared(source.clone()),
+            1,
+            byte_cmp,
+            decode_order,
+        )
+        .unwrap();
+        db.mark_tree_byte_order(0).unwrap();
+        let feed = Arc::new(Feed::new(0, capped(u64::MAX), Box::new(|| 0)));
+        db.keep_columns(feed.clone()).unwrap();
+
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.build_fresh_tree(
+            &mut d,
+            &mut txn,
+            0,
+            rows.iter().map(|(k, v)| (&k[..], &v[..])),
+        )
+        .unwrap();
+        // Leave headroom strictly below `peak_with_feed` so column-feed staging hits MemoryBudget.
+        let headroom = peak_no_feed.saturating_add(4 * 1024);
+        let squeeze = source.room().unwrap().saturating_sub(headroom);
+        source.take("test squeeze column ops", squeeze).unwrap();
+        let err = db.commit(txn, &mut d, db.lane(), true);
+        source.give(squeeze);
+        assert!(
+            matches!(err, Err(LimboError::MemoryBudget(_))),
+            "expected MemoryBudget under tight headroom for column ops, got {err:?}"
+        );
+        assert!(scan_all(&db, 0).is_empty());
+        assert_eq!(feed.counts().offered, 0);
+        assert_eq!(db.v.clock.budget().held(), 0);
+    }
+}
+
+/// `AC-NS.2.1` (REV-W3-BULK-L4-CLAUDE claim race): concurrent normal writers racing
+/// `begin_fresh_tree_build` / `commit` on empty trees never land orphan heads in a replaced tree
+/// or corrupt tree invariants.
+#[test]
+fn fresh_tree_claim_concurrent_writer_race_stress() {
+    use std::sync::Barrier;
+
+    let rounds = 32usize;
+    let disk = Arc::new(Simulated::new(9_200, 4).unwrap());
+    let db = Arc::new(Database::open(disk, 2_048, rounds, byte_cmp).unwrap());
+    for t in 0..rounds as u64 {
+        db.mark_tree_byte_order(t).unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(3));
+    let db_b = Arc::clone(&db);
+    let bar_b = Arc::clone(&barrier);
+    let builder = std::thread::spawn(move || {
+        let mut d = Descender::new();
+        let mut commits = vec![None; rounds];
+        let k1 = make_be8_key(1);
+        let k2 = make_be8_key(2);
+        for t in 0..rounds as u64 {
+            bar_b.wait();
+            let mut txn = db_b.begin().unwrap();
+            if db_b
+                .build_fresh_tree(
+                    &mut d,
+                    &mut txn,
+                    t,
+                    [(&k1[..], &b"fresh-1"[..]), (&k2[..], &b"fresh-2"[..])],
+                )
+                .is_ok()
+            {
+                if let Ok(ts) = db_b.commit(txn, &mut d, db_b.lane(), false) {
+                    commits[t as usize] = Some(ts);
+                }
+            } else {
+                db_b.abort(txn, &mut d).unwrap();
+            }
+        }
+        commits
+    });
+
+    let db_w1 = Arc::clone(&db);
+    let bar_w1 = Arc::clone(&barrier);
+    let writer1 = std::thread::spawn(move || {
+        let mut d = Descender::new();
+        let mut commits = vec![None; rounds];
+        let k1 = make_be8_key(1);
+        for t in 0..rounds as u64 {
+            bar_w1.wait();
+            let mut txn = db_w1.begin().unwrap();
+            if db_w1.put(&mut d, &mut txn, t, &k1, b"writer-1").is_ok() {
+                if let Ok(ts) = db_w1.commit(txn, &mut d, db_w1.lane(), false) {
+                    commits[t as usize] = Some(ts);
+                }
+            } else {
+                db_w1.abort(txn, &mut d).unwrap();
+            }
+        }
+        commits
+    });
+
+    let db_w2 = Arc::clone(&db);
+    let bar_w2 = Arc::clone(&barrier);
+    let writer2 = std::thread::spawn(move || {
+        let mut d = Descender::new();
+        let mut commits = vec![None; rounds];
+        let k3 = make_be8_key(3);
+        for t in 0..rounds as u64 {
+            bar_w2.wait();
+            let mut txn = db_w2.begin().unwrap();
+            if db_w2
+                .put_sorted_fresh_rowid_batch(&mut d, &mut txn, t, &[(&k3[..], &b"batch-3"[..])])
+                .is_ok()
+            {
+                if let Ok(ts) = db_w2.commit(txn, &mut d, db_w2.lane(), false) {
+                    commits[t as usize] = Some(ts);
+                }
+            } else {
+                db_w2.abort(txn, &mut d).unwrap();
+            }
+        }
+        commits
+    });
+
+    let built = builder.join().unwrap();
+    let w1 = writer1.join().unwrap();
+    let w2 = writer2.join().unwrap();
+    let total_commits =
+        built.iter().flatten().count() + w1.iter().flatten().count() + w2.iter().flatten().count();
+    assert!(
+        total_commits > 0,
+        "stress race must commit at least one contender"
+    );
+
+    let mut d = Descender::new();
+    for t in 0..rounds {
+        let tid = t as u64;
+        db.verify_tree_structure(tid).unwrap();
+        assert!(
+            !db.v.open_changes(tid).unwrap(),
+            "tree {tid} must have zero leaked open writers or fresh_builder claims"
+        );
+        let rows: BTreeMap<Vec<u8>, Vec<u8>> = scan_all(&db, tid).into_iter().collect();
+        let b_ts = built[t];
+        let w1_ts = w1[t];
+        let w2_ts = w2[t];
+        if let Some(bt) = b_ts {
+            assert_eq!(
+                rows.get(&make_be8_key(2)[..]).map(Vec::as_slice),
+                Some(&b"fresh-2"[..])
+            );
+            if let Some(wt) = w1_ts {
+                assert!(
+                    wt > bt,
+                    "tree {tid}: writer1 cannot commit before fresh publish and both succeed"
+                );
+                assert_eq!(
+                    rows.get(&make_be8_key(1)[..]).map(Vec::as_slice),
+                    Some(&b"writer-1"[..])
+                );
+            } else {
+                assert_eq!(
+                    rows.get(&make_be8_key(1)[..]).map(Vec::as_slice),
+                    Some(&b"fresh-1"[..])
+                );
+            }
+            if let Some(wt) = w2_ts {
+                assert!(
+                    wt > bt,
+                    "tree {tid}: writer2 cannot commit before fresh publish and both succeed"
+                );
+                assert_eq!(
+                    rows.get(&make_be8_key(3)[..]).map(Vec::as_slice),
+                    Some(&b"batch-3"[..])
+                );
+            } else {
+                assert!(!rows.contains_key(&make_be8_key(3)[..]));
+            }
+        } else {
+            assert!(!rows.contains_key(&make_be8_key(2)[..]));
+            assert_eq!(
+                rows.get(&make_be8_key(1)[..]).map(Vec::as_slice),
+                w1_ts.map(|_| &b"writer-1"[..])
+            );
+            assert_eq!(
+                rows.get(&make_be8_key(3)[..]).map(Vec::as_slice),
+                w2_ts.map(|_| &b"batch-3"[..])
+            );
+            if w1_ts.is_none() && w2_ts.is_none() {
+                // Mutual Dekker conflict: verify `fresh_builder` was cleanly released and a retry works.
+                let mut retry = db.begin().unwrap();
+                let k1 = make_be8_key(1);
+                db.build_fresh_tree(&mut d, &mut retry, tid, [(&k1[..], &b"retry"[..])])
+                    .unwrap();
+                db.commit(retry, &mut d, db.lane(), false).unwrap();
+                assert_eq!(get_row(&db, tid, &k1).as_deref(), Some(&b"retry"[..]));
+            }
+        }
+    }
+}

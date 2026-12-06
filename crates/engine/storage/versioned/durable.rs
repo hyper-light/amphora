@@ -41,8 +41,8 @@ use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{
     contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, ExistingEscrow,
     FastCommitOpts, FastRedoPayload, FreshTreeSummary, HeldTree, Locked, RedoBuf, Savepoint,
-    ScratchRecycle, ShardedGate, Snapshot, Ts, Txn, TxnScratch, VFreshTreeSession, VTree,
-    Versioned,
+    ScratchRecycle, ShardedGate, Snapshot, StagedOverflowChunks, Ts, Txn, TxnScratch,
+    VFreshTreeSession, VTree, Versioned,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1777,16 +1777,231 @@ impl Drop for BudgetedPageMap<'_> {
     }
 }
 
+/// Budget-charged `Vec<Op>` buffer for column-feed reconstruction (`CLAUDE.md §2`: charges both
+/// vector backing capacity and owned key/value/order heap allocations, refunding 100% on drop).
+struct BudgetedColumnOps<'a> {
+    budget: &'a Budget,
+    ops: Vec<Op>,
+    vec_charged: u64,
+    payload_charged: u64,
+}
+
+impl<'a> BudgetedColumnOps<'a> {
+    fn new(budget: &'a Budget) -> Self {
+        Self {
+            budget,
+            ops: Vec::new(),
+            vec_charged: 0,
+            payload_charged: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[Op] {
+        &self.ops
+    }
+
+    #[cfg(test)]
+    fn into_ops(mut self) -> Vec<Op> {
+        std::mem::take(&mut self.ops)
+    }
+
+    fn reserve_vec_more(&mut self, additional: usize) -> Result<()> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let need = self
+            .ops
+            .len()
+            .checked_add(additional)
+            .ok_or(LimboError::TooBig)?;
+        if need <= self.ops.capacity() {
+            return Ok(());
+        }
+        let doubled = self.ops.capacity().saturating_mul(2);
+        let want_cap = need.max(doubled);
+        let want_bytes = u64::try_from(
+            want_cap
+                .checked_mul(size_of::<Op>())
+                .ok_or(LimboError::TooBig)?,
+        )
+        .map_err(|_| LimboError::IntegerOverflow)?;
+        let delta = want_bytes.saturating_sub(self.vec_charged);
+        if delta > 0 {
+            self.budget.credit_budget().take("column feed ops", delta)?;
+        }
+        let reserve_add = want_cap.saturating_sub(self.ops.len());
+        if self.ops.try_reserve(reserve_add).is_err() {
+            if delta > 0 {
+                self.budget.credit_budget().give(delta);
+            }
+            return Err(LimboError::OutOfMemory);
+        }
+        let actual_bytes = u64::try_from(
+            self.ops
+                .capacity()
+                .checked_mul(size_of::<Op>())
+                .ok_or(LimboError::TooBig)?,
+        )
+        .map_err(|_| LimboError::IntegerOverflow)?;
+        let now_charged = self.vec_charged.saturating_add(delta);
+        if actual_bytes > now_charged {
+            let extra = actual_bytes.saturating_sub(now_charged);
+            if let Err(err) = self.budget.credit_budget().take("column feed ops", extra) {
+                self.vec_charged = now_charged;
+                return Err(err);
+            }
+            self.vec_charged = actual_bytes;
+        } else {
+            let surplus = now_charged.saturating_sub(actual_bytes);
+            if surplus > 0 {
+                self.budget.credit_budget().give(surplus);
+            }
+            self.vec_charged = actual_bytes;
+        }
+        Ok(())
+    }
+
+    fn alloc_bytes(&mut self, src: &[u8]) -> Result<Vec<u8>> {
+        if src.is_empty() {
+            return Ok(Vec::new());
+        }
+        let want = u64::try_from(src.len()).map_err(|_| LimboError::TooBig)?;
+        self.budget.credit_budget().take("column feed ops", want)?;
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(src.len()).is_err() {
+            self.budget.credit_budget().give(want);
+            return Err(LimboError::OutOfMemory);
+        }
+        buf.extend_from_slice(src);
+        let actual = u64::try_from(buf.capacity()).map_err(|_| LimboError::TooBig)?;
+        if actual > want {
+            let extra = actual.saturating_sub(want);
+            if let Err(err) = self.budget.credit_budget().take("column feed ops", extra) {
+                self.budget.credit_budget().give(want);
+                return Err(err);
+            }
+        } else {
+            let surplus = want.saturating_sub(actual);
+            if surplus > 0 {
+                self.budget.credit_budget().give(surplus);
+            }
+        }
+        self.payload_charged = self.payload_charged.saturating_add(actual);
+        Ok(buf)
+    }
+
+    fn push_put(&mut self, tree: u64, key: &[u8], value: &[u8]) -> Result<()> {
+        self.reserve_vec_more(1)?;
+        let key_buf = self.alloc_bytes(key)?;
+        let val_buf = self.alloc_bytes(value)?;
+        self.ops.push(Op::Put {
+            tree,
+            key: key_buf,
+            value: val_buf,
+        });
+        Ok(())
+    }
+
+    fn push_remove(&mut self, tree: u64, key: &[u8]) -> Result<()> {
+        self.reserve_vec_more(1)?;
+        let key_buf = self.alloc_bytes(key)?;
+        self.ops.push(Op::Remove { tree, key: key_buf });
+        Ok(())
+    }
+
+    fn push_ordered(&mut self, tree: u64, order: &[u8]) -> Result<()> {
+        self.reserve_vec_more(1)?;
+        let order_buf = self.alloc_bytes(order)?;
+        self.ops.push(Op::Ordered {
+            tree,
+            order: order_buf,
+        });
+        Ok(())
+    }
+
+    fn push_unit(&mut self, op: Op) -> Result<()> {
+        self.reserve_vec_more(1)?;
+        self.ops.push(op);
+        Ok(())
+    }
+
+    fn extend_put_value(&mut self, idx: usize, extra: &[u8]) -> Result<()> {
+        if extra.is_empty() {
+            return Ok(());
+        }
+        let Some(Op::Put { value, .. }) = self.ops.get_mut(idx) else {
+            return Ok(());
+        };
+        let old_cap = u64::try_from(value.capacity()).map_err(|_| LimboError::TooBig)?;
+        let need = value
+            .len()
+            .checked_add(extra.len())
+            .ok_or(LimboError::TooBig)?;
+        if need > value.capacity() {
+            let doubled = value.capacity().saturating_mul(2);
+            let want_cap = need.max(doubled);
+            let want_u64 = u64::try_from(want_cap).map_err(|_| LimboError::TooBig)?;
+            let delta = want_u64.saturating_sub(old_cap);
+            if delta > 0 {
+                self.budget.credit_budget().take("column feed ops", delta)?;
+            }
+            let reserve_add = want_cap.saturating_sub(value.len());
+            if value.try_reserve(reserve_add).is_err() {
+                if delta > 0 {
+                    self.budget.credit_budget().give(delta);
+                }
+                return Err(LimboError::OutOfMemory);
+            }
+            let actual = u64::try_from(value.capacity()).map_err(|_| LimboError::TooBig)?;
+            let now_cap = old_cap.saturating_add(delta);
+            if actual > now_cap {
+                let extra_charge = actual.saturating_sub(now_cap);
+                if let Err(err) = self
+                    .budget
+                    .credit_budget()
+                    .take("column feed ops", extra_charge)
+                {
+                    self.payload_charged = self.payload_charged.saturating_add(delta);
+                    return Err(err);
+                }
+                self.payload_charged = self
+                    .payload_charged
+                    .saturating_add(actual.saturating_sub(old_cap));
+            } else {
+                let surplus = now_cap.saturating_sub(actual);
+                if surplus > 0 {
+                    self.budget.credit_budget().give(surplus);
+                }
+                self.payload_charged = self
+                    .payload_charged
+                    .saturating_add(actual.saturating_sub(old_cap));
+            }
+        }
+        value.extend_from_slice(extra);
+        Ok(())
+    }
+}
+
+impl Drop for BudgetedColumnOps<'_> {
+    fn drop(&mut self) {
+        self.ops = Vec::new();
+        let freed = std::mem::take(&mut self.vec_charged)
+            .saturating_add(std::mem::take(&mut self.payload_charged));
+        if freed > 0 {
+            self.budget.credit_budget().give(freed);
+        }
+    }
+}
+
 /// Active transactional bottom-up [`super::blink::FreshTreeBuilder`] session on [`Database`],
-/// writing inline leaf cells bottom-up and overflow tails into the database's overflow tree
-/// atomically under one transaction (`L4`).
+/// owning its built pages and budget-charged overflow chunks until [`Self::finish_and_stage`]
+/// attaches both atomically to the transaction (`L4`).
 pub struct FreshTreeSession<'a> {
     db: &'a Database,
     inner: Option<VFreshTreeSession<'a>>,
+    overflow_chunks: Option<StagedOverflowChunks>,
     tree: u64,
     txn_id: u64,
-    overflow_sp: Savepoint,
-    wrote_overflow: bool,
 }
 
 impl FreshTreeSession<'_> {
@@ -1810,23 +2025,20 @@ impl FreshTreeSession<'_> {
             .map_or(0, VFreshTreeSession::allocated_page_count)
     }
 
-    fn rollback_session(&mut self, d: &mut Descender, txn: &mut Txn) {
+    fn abort_owned(&mut self) {
+        self.overflow_chunks = None;
         if let Some(inner) = self.inner.take() {
             inner.abort();
         }
-        if self.wrote_overflow && txn.id == self.txn_id {
-            let _ = self.db.rollback_to(d, txn, self.overflow_sp);
-            self.wrote_overflow = false;
-        }
     }
 
-    /// Appends one strictly ascending `(key, value)` row into the fresh tree, automatically
-    /// chunking overflow values identically to [`Database::put`]. On any error (duplicate key,
-    /// out-of-order key, `TooBig`, `MemoryBudget`, `DatabaseFull`), immediately aborts the
-    /// session, reclaims every allocated page, and rolls back any overflow chunks written so far.
+    /// Appends one strictly ascending `(key, value)` row into the fresh tree, staging overflow
+    /// chunks inside this session (never mutating caller's live transaction state mid-session).
+    /// On any error (duplicate key, out-of-order key, `TooBig`, `MemoryBudget`, `DatabaseFull`),
+    /// immediately aborts the session, reclaims every allocated page, and drops all owned chunks.
     pub fn push(
         &mut self,
-        d: &mut Descender,
+        _d: &mut Descender,
         txn: &mut Txn,
         key: &[u8],
         value: &[u8],
@@ -1836,72 +2048,80 @@ impl FreshTreeSession<'_> {
                 "versioned storage: fresh tree push called with a different transaction".into(),
             ));
         }
-        let Some(inner) = self.inner.as_mut() else {
+        if self.inner.is_none() {
             return Err(LimboError::InvalidArgument(
                 "versioned storage: fresh tree build session already ended".into(),
             ));
-        };
+        }
         let (head, chunks) = match overflow::split(key, value) {
             Ok(split) => split,
             Err(err) => {
-                self.rollback_session(d, txn);
+                self.abort_owned();
                 return Err(err);
             }
         };
-        if let Err(err) = inner.push(key, head) {
-            self.rollback_session(d, txn);
+        let push_res = match self.inner.as_mut() {
+            Some(inner) => inner.push(key, head),
+            None => Err(LimboError::InvalidArgument(
+                "versioned storage: fresh tree build session already ended".into(),
+            )),
+        };
+        if let Err(err) = push_res {
+            self.abort_owned();
             return Err(err);
         }
         if !chunks.is_empty() {
-            let write_res: Result<()> = {
-                let _changing = self.db.gate.read();
-                self.db.v.with_tree(self.db.overflow, |store| {
-                    for (idx, chunk) in chunks.into_iter().enumerate() {
-                        let i = u32::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?;
-                        let ck = overflow::chunk_key(self.tree, key, i);
-                        let _ = store.put(&self.db.v.pool, d, &self.db.v.clock, txn, &ck, chunk)?;
-                        self.wrote_overflow = true;
-                    }
-                    Ok(())
-                })
-            };
-            if let Err(err) = write_res {
-                self.rollback_session(d, txn);
+            let overflow_tree = self.db.overflow;
+            let tree = self.tree;
+            let buf = self
+                .overflow_chunks
+                .get_or_insert_with(|| StagedOverflowChunks::new(self.db.v.clock.budget()));
+            let stage_res: Result<()> = (|| {
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    let i = u32::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?;
+                    let ck = overflow::chunk_key(tree, key, i);
+                    buf.push_chunk(overflow_tree, &ck, chunk)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = stage_res {
+                self.abort_owned();
                 return Err(err);
             }
         }
         Ok(())
     }
 
-    /// Finalizes the fresh tree and stages it on `txn` for atomic root publish at commit time.
+    /// Finalizes the fresh tree and stages both the tree and its owned overflow chunks atomically
+    /// on `txn` for publication at commit time.
     pub fn finish_and_stage(mut self, txn: &mut Txn) -> Result<FreshTreeSummary> {
         if txn.id != self.txn_id {
-            if let Some(inner) = self.inner.take() {
-                inner.abort();
-            }
+            self.abort_owned();
             return Err(LimboError::InvalidArgument(
                 "versioned storage: fresh tree staged onto a different transaction".into(),
             ));
         }
         let Some(inner) = self.inner.take() else {
+            self.abort_owned();
             return Err(LimboError::InvalidArgument(
                 "versioned storage: fresh tree build session already ended".into(),
             ));
         };
-        inner.finish_and_stage(txn)
+        let overflow_chunks = self.overflow_chunks.take();
+        inner.finish_and_stage_with_overflow(txn, overflow_chunks)
     }
 
-    /// Explicitly aborts this session, reclaiming every allocated page and rolling back overflow
-    /// chunks written during this build.
-    pub fn abort(mut self, d: &mut Descender, txn: &mut Txn) -> Result<()> {
-        if let Some(inner) = self.inner.take() {
-            inner.abort();
-        }
-        if self.wrote_overflow && txn.id == self.txn_id {
-            self.wrote_overflow = false;
-            self.db.rollback_to(d, txn, self.overflow_sp)?;
-        }
+    /// Explicitly aborts this session, reclaiming every allocated page and dropping all owned
+    /// overflow chunks without touching unrelated transaction writes.
+    pub fn abort(mut self, _d: &mut Descender, _txn: &mut Txn) -> Result<()> {
+        self.abort_owned();
         Ok(())
+    }
+}
+
+impl Drop for FreshTreeSession<'_> {
+    fn drop(&mut self) {
+        self.abort_owned();
     }
 }
 
@@ -2670,7 +2890,6 @@ impl Database {
     pub fn begin_fresh_tree_build(&self, txn: &mut Txn, tree: u64) -> Result<FreshTreeSession<'_>> {
         let tree = self.user_tree(tree)?;
         self.redo.usable()?;
-        let overflow_sp = txn.savepoint();
         let inner = {
             let _changing = self.gate.read();
             self.v.begin_fresh_tree_build(txn, tree)?
@@ -2678,10 +2897,9 @@ impl Database {
         Ok(FreshTreeSession {
             db: self,
             inner: Some(inner),
+            overflow_chunks: None,
             tree,
             txn_id: txn.id,
-            overflow_sp,
-            wrote_overflow: false,
         })
     }
 
@@ -2750,14 +2968,41 @@ impl Database {
         Ok((out, op_count))
     }
 
-    /// Extracts leaf cells of staged fresh trees that have registered column feeds so column
-    /// copies receive every row atomically on commit (`never-trade-functionality`).
-    fn extract_staged_fresh_column_ops(&self, txn: &Txn) -> Result<Vec<Op>> {
-        let feeds = self.columns.read();
-        if feeds.is_empty() {
-            return Ok(Vec::new());
+    /// Materializes staged overflow chunks of all staged fresh trees into `self.overflow` inside
+    /// `txn` at commit time, releasing each tree's chunk buffer immediately after materializing it.
+    fn materialize_staged_fresh_overflow(&self, txn: &mut Txn, d: &mut Descender) -> Result<()> {
+        if !txn.has_staged_fresh_overflow() {
+            return Ok(());
         }
-        let mut out = Vec::new();
+        let count = txn.staged_fresh_trees().len();
+        for idx in 0..count {
+            let Some(chunks) = txn.take_staged_fresh_overflow_at(idx) else {
+                continue;
+            };
+            if chunks.is_empty() {
+                continue;
+            }
+            self.v.with_tree(self.overflow, |store| {
+                for op in OpIter::new(chunks.as_bytes()) {
+                    if let OpRef::Put { key, value, .. } = op? {
+                        let _ = store.put(&self.v.pool, d, &self.v.clock, txn, key, value)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Extracts leaf cells of staged fresh trees that have registered column feeds into a
+    /// budget-charged [`BudgetedColumnOps`] buffer so column copies receive every row atomically
+    /// on commit (`never-trade-functionality`, `CLAUDE.md §2`).
+    fn extract_staged_fresh_column_ops(&self, txn: &Txn) -> Result<BudgetedColumnOps<'_>> {
+        let feeds = self.columns.read();
+        let mut out = BudgetedColumnOps::new(self.v.clock.budget());
+        if feeds.is_empty() {
+            return Ok(out);
+        }
         for staged in txn.staged_fresh_trees() {
             if !feeds.iter().any(|f| f.tree() == staged.tree) {
                 continue;
@@ -2769,13 +3014,7 @@ impl Database {
                 }
                 let count = page::count(&r)?;
                 for i in 0..count {
-                    let key = page::key(&r, i)?.to_vec();
-                    let value = page::value(&r, i)?.to_vec();
-                    out.push(Op::Put {
-                        tree: staged.tree,
-                        key,
-                        value,
-                    });
+                    out.push_put(staged.tree, page::key(&r, i)?, page::value(&r, i)?)?;
                 }
             }
         }
@@ -3022,11 +3261,11 @@ impl Database {
                 }
             }
             if let Some(&(key, value)) = rows.get(pos) {
-                // Single overflowing row: check visibility first so duplicate rowids report
-                // ConflictAt, then insert via full overflow-aware `Database::put`.
                 let visible = {
                     let mut scratch = Vec::new();
-                    self.v.with_tree(tree_id, |t| {
+                    let _changing = self.gate.read();
+                    self.v.with_tree(tree_id, |t| t.check_writable_for(txn))?;
+                    self.v.with_tree_at(tree_id, &txn.newest(), |t| {
                         t.get_into(
                             &self.v.pool,
                             d,
@@ -3671,6 +3910,12 @@ impl Database {
                 chosen_lane = lane;
                 ts
             } else {
+                if txn.has_staged_fresh_overflow() {
+                    if let Err(err) = self.materialize_staged_fresh_overflow(txn, d) {
+                        let _ = self.v.abort_in_place(txn, d, ScratchRecycle::Drop);
+                        return Err(err);
+                    }
+                }
                 let bulk_redo = if txn.has_staged_fresh_trees() {
                     match self.encode_staged_fresh_redo(txn) {
                         Ok(encoded) => Some(encoded),
@@ -3685,7 +3930,7 @@ impl Database {
                 let fresh_col_ops =
                     if txn.has_staged_fresh_trees() && self.has_columns.load(Ordering::Acquire) {
                         match self.extract_staged_fresh_column_ops(txn) {
-                            Ok(ops) => ops,
+                            Ok(ops) => Some(ops),
                             Err(err) => {
                                 drop(bulk_redo);
                                 let _ = self.v.abort_in_place(txn, d, ScratchRecycle::Drop);
@@ -3693,7 +3938,7 @@ impl Database {
                             }
                         }
                     } else {
-                        Vec::new()
+                        None
                     };
                 let prepare = |redo: &RedoBuf| {
                     let (combined_owned, total_op_count): (Option<BudgetedBulkBytes<'_>>, u32) =
@@ -3738,9 +3983,10 @@ impl Database {
                     let whole = if !self.has_columns.load(Ordering::Acquire)
                         || self.columns.read().is_empty()
                     {
+                        drop(fresh_col_ops);
                         None
                     } else {
-                        Some(self.whole_from_redo_with_prefix(redo, &fresh_col_ops)?)
+                        Some(self.whole_from_redo_budgeted(redo, fresh_col_ops)?)
                     };
                     Ok((frame, compressed, combined_owned, total_op_count, whole))
                 };
@@ -3751,7 +3997,7 @@ impl Database {
                     Option<Lz4ScratchGuard<'_>>,
                     Option<BudgetedBulkBytes<'_>>,
                     u32,
-                    Option<Vec<Op>>,
+                    Option<BudgetedColumnOps<'_>>,
                 )| {
                     let lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
                     chosen_lane = lane;
@@ -3822,7 +4068,7 @@ impl Database {
                         Some(feeds) if feeds.is_empty() => None,
                         Some(_) => match whole {
                             Some(whole) => Some(whole),
-                            None => Some(self.whole_from_redo_with_prefix(redo, &fresh_col_ops)?),
+                            None => Some(self.whole_from_redo_budgeted(redo, None)?),
                         },
                     };
                     if let Some(with) = with {
@@ -3848,7 +4094,7 @@ impl Database {
                     drop(combined_owned);
                     if let (Some(whole), Some(feeds)) = (whole, feeds) {
                         for feed in feeds.iter() {
-                            feed.offer(ts, &whole);
+                            feed.offer(ts, whole.as_slice());
                         }
                     }
                     Ok(())
@@ -4321,100 +4567,46 @@ impl Database {
     }
 
     /// Reconstructs whole row operations for column copies directly from `redo` via zero-copy
-    /// [`OpIter`] (`AC-NS.2.4`): each put whose value continues in overflow chunks is joined with
-    /// its chunks written in the same commit, omitting overflow-tree operations.
-    fn whole_from_redo(&self, redo: &RedoBuf) -> Result<Vec<Op>> {
-        self.whole_from_redo_bytes(
+    /// [`OpIter`] (`AC-NS.2.4`), taking ownership of any budget-charged staged fresh-tree ops
+    /// without cloning them and charging all appended/joined bytes to `MemoryBudget` (`CLAUDE.md §2`).
+    fn whole_from_redo_budgeted<'a>(
+        &'a self,
+        redo: &RedoBuf,
+        prefix_ops: Option<BudgetedColumnOps<'a>>,
+    ) -> Result<BudgetedColumnOps<'a>> {
+        self.whole_from_redo_budgeted_bytes(
             redo.as_bytes(),
             usize::try_from(redo.op_count()).unwrap_or(0),
+            prefix_ops,
         )
     }
 
-    fn whole_from_redo_with_prefix(&self, redo: &RedoBuf, prefix_ops: &[Op]) -> Result<Vec<Op>> {
-        if prefix_ops.is_empty() {
-            return self.whole_from_redo(redo);
-        }
+    fn whole_from_redo_budgeted_bytes<'a>(
+        &'a self,
+        bytes: &[u8],
+        reserve_hint: usize,
+        prefix_ops: Option<BudgetedColumnOps<'a>>,
+    ) -> Result<BudgetedColumnOps<'a>> {
         let mut open: rustc_hash::FxHashMap<Vec<u8>, usize> = rustc_hash::FxHashMap::default();
-        let mut out: Vec<Op> = Vec::new();
-        let hint = prefix_ops
-            .len()
-            .saturating_add(usize::try_from(redo.op_count()).unwrap_or(0));
-        if hint > 0 {
-            out.try_reserve(hint).map_err(|_| LimboError::OutOfMemory)?;
+        let mut out = prefix_ops.unwrap_or_else(|| BudgetedColumnOps::new(self.v.clock.budget()));
+        if reserve_hint > 0 {
+            out.reserve_vec_more(reserve_hint)?;
         }
-        for op in prefix_ops {
+        for (idx, op) in out.as_slice().iter().enumerate() {
             if let Op::Put { tree, key, value } = op {
                 if overflow::continues(key, value) {
                     let mut prefix = overflow::chunk_key(*tree, key, 0);
                     prefix.truncate(prefix.len().saturating_sub(4));
-                    open.insert(prefix, out.len());
+                    open.insert(prefix, idx);
                 }
             }
-            out.push(op.clone());
-        }
-        for op in OpIter::new(redo.as_bytes()) {
-            match op? {
-                OpRef::Put { tree, key, value } if tree == self.overflow => {
-                    let prefix = key.get(..key.len().saturating_sub(4)).unwrap_or_default();
-                    if let Some(Op::Put { value: whole, .. }) =
-                        open.get(prefix).and_then(|&at| out.get_mut(at))
-                    {
-                        whole.extend_from_slice(value);
-                    }
-                }
-                OpRef::Remove { tree, .. } if tree == self.overflow => {}
-                OpRef::Put { tree, .. } if redo::is_system_tree(tree) => {}
-                OpRef::Put { tree, key, value } => {
-                    let mut prefix = overflow::chunk_key(tree, key, 0);
-                    prefix.truncate(prefix.len().saturating_sub(4));
-                    if overflow::continues(key, value) {
-                        open.insert(prefix, out.len());
-                    } else {
-                        open.remove(&prefix);
-                    }
-                    out.push(Op::Put {
-                        tree,
-                        key: key.to_vec(),
-                        value: value.to_vec(),
-                    });
-                }
-                OpRef::Remove { tree, key } => {
-                    let mut prefix = overflow::chunk_key(tree, key, 0);
-                    prefix.truncate(prefix.len().saturating_sub(4));
-                    open.remove(&prefix);
-                    out.push(Op::Remove {
-                        tree,
-                        key: key.to_vec(),
-                    });
-                }
-                OpRef::Made { tree } => out.push(Op::Made { tree }),
-                OpRef::Dropped { tree } => out.push(Op::Dropped { tree }),
-                OpRef::Ordered { tree, order } => out.push(Op::Ordered {
-                    tree,
-                    order: order.to_vec(),
-                }),
-                OpRef::EscrowAdd { .. } => return Err(escrow_not_columnar()),
-                OpRef::Header(_) | OpRef::EpochSeal { .. } => {}
-            }
-        }
-        Ok(out)
-    }
-
-    fn whole_from_redo_bytes(&self, bytes: &[u8], reserve_hint: usize) -> Result<Vec<Op>> {
-        let mut open: rustc_hash::FxHashMap<Vec<u8>, usize> = rustc_hash::FxHashMap::default();
-        let mut out: Vec<Op> = Vec::new();
-        if reserve_hint > 0 {
-            out.try_reserve(reserve_hint)
-                .map_err(|_| LimboError::OutOfMemory)?;
         }
         for op in OpIter::new(bytes) {
             match op? {
                 OpRef::Put { tree, key, value } if tree == self.overflow => {
                     let prefix = key.get(..key.len().saturating_sub(4)).unwrap_or_default();
-                    if let Some(Op::Put { value: whole, .. }) =
-                        open.get(prefix).and_then(|&at| out.get_mut(at))
-                    {
-                        whole.extend_from_slice(value);
+                    if let Some(&at) = open.get(prefix) {
+                        out.extend_put_value(at, value)?;
                     }
                 }
                 OpRef::Remove { tree, .. } if tree == self.overflow => {}
@@ -4423,36 +4615,33 @@ impl Database {
                     let mut prefix = overflow::chunk_key(tree, key, 0);
                     prefix.truncate(prefix.len().saturating_sub(4));
                     if overflow::continues(key, value) {
-                        open.insert(prefix, out.len());
+                        open.insert(prefix, out.as_slice().len());
                     } else {
                         open.remove(&prefix);
                     }
-                    out.push(Op::Put {
-                        tree,
-                        key: key.to_vec(),
-                        value: value.to_vec(),
-                    });
+                    out.push_put(tree, key, value)?;
                 }
                 OpRef::Remove { tree, key } => {
                     let mut prefix = overflow::chunk_key(tree, key, 0);
                     prefix.truncate(prefix.len().saturating_sub(4));
                     open.remove(&prefix);
-                    out.push(Op::Remove {
-                        tree,
-                        key: key.to_vec(),
-                    });
+                    out.push_remove(tree, key)?;
                 }
-                OpRef::Made { tree } => out.push(Op::Made { tree }),
-                OpRef::Dropped { tree } => out.push(Op::Dropped { tree }),
-                OpRef::Ordered { tree, order } => out.push(Op::Ordered {
-                    tree,
-                    order: order.to_vec(),
-                }),
+                OpRef::Made { tree } => out.push_unit(Op::Made { tree })?,
+                OpRef::Dropped { tree } => out.push_unit(Op::Dropped { tree })?,
+                OpRef::Ordered { tree, order } => out.push_ordered(tree, order)?,
                 OpRef::EscrowAdd { .. } => return Err(escrow_not_columnar()),
                 OpRef::Header(_) | OpRef::EpochSeal { .. } => {}
             }
         }
         Ok(out)
+    }
+
+    #[cfg(test)]
+    fn whole_from_redo_bytes(&self, bytes: &[u8], reserve_hint: usize) -> Result<Vec<Op>> {
+        Ok(self
+            .whole_from_redo_budgeted_bytes(bytes, reserve_hint, None)?
+            .into_ops())
     }
 
     /// Rolls `txn` back to `sp` ([`Versioned::rollback_to`]).
