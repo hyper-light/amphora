@@ -145,6 +145,9 @@ pub(crate) enum MorselHookFor {
     /// The versioned storage's column copies (G11 step 5, CS.5), for a statement on a table
     /// declared `COLUMNAR` (`docs/design/columnar.md`, decision 1, item 1).
     Copies,
+    /// The versioned storage with parallel morsels enabled: column copies for qualifying
+    /// `COLUMNAR` aggregates, and B-link row-range morsels for row tables, joins, and fallbacks.
+    Versioned,
 }
 
 pub struct Resolver<'a> {
@@ -265,6 +268,8 @@ pub struct Resolver<'a> {
     automatic_indexes: bool,
     /// Amphora: what the hook ahead of a qualifying scan is for, if anything.
     morsel_hook: MorselHookFor,
+    /// Amphora: live versioned storage handle for columnar access-method cost estimation.
+    versioned_storage: Option<Arc<crate::storage::versioned::switch::Storage>>,
     /// Cached flag: true when this connection has an active temp database.
     ///
     /// Computed once at Resolver construction to avoid repeated
@@ -413,6 +418,7 @@ impl<'a> Resolver<'a> {
             adaptive_joins: false,
             automatic_indexes: true,
             morsel_hook: MorselHookFor::Off,
+            versioned_storage: None,
             has_temp_schema,
             fk_action_compile_stack: FkActionCompileStack::default(),
             trigger_compile_stack: TriggerCompileStack::default(),
@@ -648,6 +654,17 @@ impl<'a> Resolver<'a> {
         self.morsel_hook = hook;
     }
 
+    pub(crate) fn versioned_storage(&self) -> Option<&crate::storage::versioned::switch::Storage> {
+        self.versioned_storage.as_deref()
+    }
+
+    pub(crate) fn set_versioned_storage(
+        &mut self,
+        storage: Option<Arc<crate::storage::versioned::switch::Storage>>,
+    ) {
+        self.versioned_storage = storage;
+    }
+
     pub fn fork(&self) -> Resolver<'a> {
         Resolver {
             schema: self.schema,
@@ -692,6 +709,7 @@ impl<'a> Resolver<'a> {
             adaptive_joins: self.adaptive_joins,
             automatic_indexes: self.automatic_indexes,
             morsel_hook: self.morsel_hook,
+            versioned_storage: self.versioned_storage.clone(),
             has_temp_schema: self.has_temp_schema,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             trigger_compile_stack: self.trigger_compile_stack.clone(),
@@ -743,6 +761,7 @@ impl<'a> Resolver<'a> {
             adaptive_joins: self.adaptive_joins,
             automatic_indexes: self.automatic_indexes,
             morsel_hook: self.morsel_hook,
+            versioned_storage: self.versioned_storage.clone(),
             has_temp_schema: self.has_temp_schema,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             trigger_compile_stack: self.trigger_compile_stack.clone(),

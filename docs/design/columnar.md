@@ -184,9 +184,21 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    versioned storage's redo records [c1]; a replica can run the same core once the entries it
    applies carry rows, which today they don't [c6]. Whether copies live on replicas that don't vote,
    as TiFlash's do [c55][c56], is placement's choice (CP-T1.9).
-8. **SQLite's answers, bit for bit, or the rows answer** (lane C3, AC-T1.8). The translator hands
-   the copies a one-table statement's filter, GROUP BY and aggregates (`translate/parallel.rs`,
-   SQLite dialect only: a PostgreSQL statement never takes the hook). Beyond COUNT, MIN, MAX, SUM
+8. **Dialect-consistent answers, bit for bit, or the rows answer** (lane C3, AC-T1.8). The
+   translator hands the copies a one-table statement's filter, GROUP BY and aggregates on both
+   SQLite and PostgreSQL dialects for tables declared `COLUMNAR` (`translate/parallel.rs`), with
+   consistent integer-sum overflow refusal across serial, morsel, and columnar paths
+   (`LimboError::IntegerOverflow` on SQLite and SQLSTATE `22003` on PostgreSQL, noting that
+   PostgreSQL `19` widens `sum(bigint)` to `numeric`). The optimizer models
+   `AccessMethodParams::ColumnarScan` in `translate/optimizer/cost.rs` only when an exact column
+   copy exists and the query executes on the copy, using the copy's real per-granule zone-map
+   min/max summaries (falling back to keeping all granules when predicates cannot be proven to
+   skip), column projection width, queued deltas, and measured copy-vs-row scan rates so both
+   dialects pick columnar scans over non-covering indexes when cheaper while keeping point lookups
+   and non-aggregate queries on row B-tree or secondary-index seeks. When `ParallelMode::On` is
+   enabled on versioned storage, row tables, multi-table joins, and declined columnar queries
+   execute via optimistic, latch-fallback B-link key-range morsels pinned to the query's MVCC
+   snapshot. Beyond COUNT, MIN, MAX, SUM
    and AVG of a column, it hands over:
    - a whole table's `COUNT(*)` (whether the planner scans the table B-tree or a non-partial
      covering secondary index), which the serial loop answers with `Insn::Count`. Only the copies
@@ -288,8 +300,8 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
 4. **Which way is the default is open.** The A/B harness (`columns_sql::tests::ab`, T-CB.4.1) forces
    each way's failure mode: a laptop's cap with one big table, many tables under a small cap, steady
    pressure, bursty pressure that frees memory in small pieces, a table that grows while its copy
-   waits, and a huge cap with many tables; and at fleet scale, 64 tables in half a copy's room, and
-   64 growing tables given room for every copy at once and then none, so copies are bought and let
+   waits, and a huge cap with many tables; and at fleet scale, `64` tables in half a copy's room, and
+   `64` growing tables given room for every copy at once and then none, so copies are bought and let
    go together. The scenarios are defined once (`storage::versioned::columns_ab`, AC-CB.4.3) for the
    test and the DuckDB driver; each record says what its scenario forces, counts the copies' trace
    events by reason, and gives the last copy let go with its refusal, the copies still waiting, and
@@ -304,7 +316,7 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    reset) and set again after, so a copy that must grow with its table meets the cap, not the rows;
    the A/B test checks that no growing table's write is refused and that, under waves, copies a wave
    bought are let go in a round after it (T-CB.4.3). The same driver
-   runs the concurrency ladder (`--ladder`, AC-CB.4.5): 1, 8, 32, 128, 512, 2048 and 4096 clients at
+   runs the concurrency ladder (`--ladder`, AC-CB.4.5): `1`, `8`, `32`, `128`, `512`, `2048` and `4096` clients at
    once on each engine, each its own connection and thread, one record a step with p50, p99 and
    p99.9, and the client's threads, connections, peak resident bytes and own share of the time, to
    show whether the client bounds the top step. Only statements a copy could answer are weighed

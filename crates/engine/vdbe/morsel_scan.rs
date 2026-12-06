@@ -24,8 +24,16 @@ use super::morsel::{
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::pager::{PageRef, Pager};
 use crate::storage::sqlite3_ondisk::PageType;
+use crate::storage::versioned::blink::Descender;
+use crate::storage::versioned::columns_path::{
+    scan_versioned_rowid_range, versioned_rowid_dividers,
+};
+use crate::storage::versioned::cursor::rowid_key;
+use crate::storage::versioned::durable::Database as VDatabase;
+use crate::storage::versioned::switch::tree_of;
+use crate::storage::versioned::version::Snapshot;
 use crate::sync::Arc;
-use crate::types::{IOResult, SeekKey, SeekOp, SeekResult, Value};
+use crate::types::{IOResult, ImmutableRecordRef, SeekKey, SeekOp, SeekResult, Value};
 use crate::util::IOExt;
 use crate::vdbe::insn::MorselOuter;
 
@@ -33,10 +41,27 @@ fn storage(error: crate::LimboError) -> MorselError {
     MorselError::Storage(Box::new(error))
 }
 
-/// A table b-tree read in morsels of leaf pages, through the statement's pager.
+enum TableBacking {
+    Pager {
+        pager: Arc<Pager>,
+        root: i64,
+    },
+    Versioned {
+        db: Arc<VDatabase>,
+        snap: Snapshot,
+        tree: u64,
+    },
+}
+
+/// Per-worker point-seek cursor for [`TableSource::seek_row`].
+pub enum TableCursor {
+    Pager(Box<BTreeCursor>),
+    Versioned(Box<Descender>),
+}
+
+/// A table b-tree read in morsels of leaf pages, through either the pager or a versioned MVCC snapshot.
 pub struct TableSource {
-    pager: Arc<Pager>,
-    root: i64,
+    backing: TableBacking,
     columns: usize,
     rowid_alias: Option<usize>,
     /// Each column's value in a row written before it was added; empty when every one is NULL.
@@ -129,8 +154,7 @@ impl TableSource {
         upper.try_reserve_exact(level.len())?;
         upper.extend(level.into_iter().map(|(_, bound, _)| bound));
         Ok(TableSource {
-            pager,
-            root,
+            backing: TableBacking::Pager { pager, root },
             columns,
             rowid_alias,
             defaults,
@@ -138,6 +162,49 @@ impl TableSource {
             upper,
             floor: None,
         })
+    }
+
+    /// Partitions a versioned B-link table into optimistic, latch-fallback rowid-range morsels pinned to `snap`.
+    pub(crate) fn open_versioned(
+        db: Arc<VDatabase>,
+        snap: Snapshot,
+        root: i64,
+        columns: usize,
+        rowid_alias: Option<usize>,
+        defaults: Vec<Value>,
+    ) -> Result<Self, MorselError> {
+        let tree = tree_of(root).map_err(storage)?;
+        let upper = versioned_rowid_dividers(&db, &snap, tree).map_err(storage)?;
+        Ok(TableSource {
+            backing: TableBacking::Versioned { db, snap, tree },
+            columns,
+            rowid_alias,
+            defaults,
+            reals: Vec::new(),
+            upper,
+            floor: None,
+        })
+    }
+
+    fn populate_row(
+        &self,
+        rowid: i64,
+        values: Vec<Value>,
+        row: &mut Vec<Value>,
+    ) -> Result<(), MorselError> {
+        row.clear();
+        row.try_reserve(self.columns)?;
+        row.extend(values.into_iter().take(self.columns));
+        self.pad(row);
+        if let Some(at) = self.rowid_alias {
+            let slot = row.get_mut(at).ok_or(MorselError::NoColumn {
+                column: at,
+                width: self.columns,
+            })?;
+            *slot = Value::from_i64(rowid);
+        }
+        self.realify(row);
+        Ok(())
     }
 
     /// Reads an INTEGER in each of `reals`, columns of REAL affinity, as a REAL, as the serial
@@ -230,114 +297,140 @@ impl TableSource {
         let upper = *self.upper.get(last).ok_or(MorselError::Overflow {
             what: "a morsel's leaves",
         })?;
-        let io = &self.pager.io;
-        let mut cursor = BTreeCursor::new_table(self.pager.clone(), self.root, self.columns);
-        let positioned = match lower {
-            None => {
-                io.block(|| cursor.rewind()).map_err(storage)?;
-                true
-            }
-            Some(lower) => {
-                match io
-                    .block(|| cursor.seek(SeekKey::TableRowId(lower), SeekOp::GT))
-                    .map_err(storage)?
-                {
-                    SeekResult::Found => true,
-                    SeekResult::NotFound => false,
-                    SeekResult::TryAdvance => {
-                        io.block(|| cursor.next()).map_err(storage)?;
-                        true
-                    }
-                }
-            }
-        };
-        if !positioned {
-            return Ok(());
-        }
         let mut row: Vec<Value> = Vec::new();
         row.try_reserve_exact(self.columns)?;
-        // Ends: each pass moves the cursor to the next row; the loop stops when the rows run out
-        // or a rowid passes the morsel's last leaf.
-        while let Some(rowid) = io.block(|| cursor.rowid()).map_err(storage)? {
-            if upper.is_some_and(|bound| rowid > bound) {
-                break;
-            }
-            let values = io
-                .block(|| {
-                    Ok(match cursor.record()? {
-                        IOResult::Done(Some(record)) => {
-                            IOResult::Done(Some(record.get_values_owned()?))
+        match &self.backing {
+            TableBacking::Pager { pager, root } => {
+                let io = &pager.io;
+                let mut cursor = BTreeCursor::new_table(pager.clone(), *root, self.columns);
+                let positioned = match lower {
+                    None => {
+                        io.block(|| cursor.rewind()).map_err(storage)?;
+                        true
+                    }
+                    Some(lower) => {
+                        match io
+                            .block(|| cursor.seek(SeekKey::TableRowId(lower), SeekOp::GT))
+                            .map_err(storage)?
+                        {
+                            SeekResult::Found => true,
+                            SeekResult::NotFound => false,
+                            SeekResult::TryAdvance => {
+                                io.block(|| cursor.next()).map_err(storage)?;
+                                true
+                            }
                         }
-                        IOResult::Done(None) => IOResult::Done(None),
-                        IOResult::IO(wait) => IOResult::IO(wait),
-                    })
+                    }
+                };
+                if !positioned {
+                    return Ok(());
+                }
+                while let Some(rowid) = io.block(|| cursor.rowid()).map_err(storage)? {
+                    if upper.is_some_and(|bound| rowid > bound) {
+                        break;
+                    }
+                    let values = io
+                        .block(|| {
+                            Ok(match cursor.record()? {
+                                IOResult::Done(Some(record)) => {
+                                    IOResult::Done(Some(record.get_values_owned()?))
+                                }
+                                IOResult::Done(None) => IOResult::Done(None),
+                                IOResult::IO(wait) => IOResult::IO(wait),
+                            })
+                        })
+                        .map_err(storage)?
+                        .ok_or(MorselError::Corrupt("a row has no record"))?;
+                    self.populate_row(rowid, values, &mut row)?;
+                    if !each(rowid, &row)? {
+                        break;
+                    }
+                    io.block(|| cursor.next()).map_err(storage)?;
+                }
+                Ok(())
+            }
+            TableBacking::Versioned { db, snap, tree } => {
+                let mut callback_err: Option<MorselError> = None;
+                scan_versioned_rowid_range(db, snap, *tree, lower, upper, |rowid, payload| {
+                    let values = ImmutableRecordRef::from_bin_record(payload).get_values_owned()?;
+                    if let Err(err) = self.populate_row(rowid, values, &mut row) {
+                        callback_err = Some(err);
+                        return Ok(false);
+                    }
+                    match each(rowid, &row) {
+                        Ok(cont) => Ok(cont),
+                        Err(err) => {
+                            callback_err = Some(err);
+                            Ok(false)
+                        }
+                    }
                 })
-                .map_err(storage)?
-                .ok_or(MorselError::Corrupt("a row has no record"))?;
-            row.clear();
-            row.extend(values.into_iter().take(self.columns));
-            self.pad(&mut row);
-            if let Some(at) = self.rowid_alias {
-                let slot = row.get_mut(at).ok_or(MorselError::NoColumn {
-                    column: at,
-                    width: self.columns,
-                })?;
-                *slot = Value::from_i64(rowid);
+                .map_err(storage)?;
+                if let Some(err) = callback_err {
+                    return Err(err);
+                }
+                Ok(())
             }
-            self.realify(&mut row);
-            if !each(rowid, &row)? {
-                break;
-            }
-            io.block(|| cursor.next()).map_err(storage)?;
         }
-        Ok(())
     }
 
     /// A cursor of the caller's own on the table, for [`TableSource::seek_row`] (lane qs6-16).
-    pub fn cursor(&self) -> BTreeCursor {
-        BTreeCursor::new_table(self.pager.clone(), self.root, self.columns)
+    pub fn cursor(&self) -> TableCursor {
+        match &self.backing {
+            TableBacking::Pager { pager, root } => TableCursor::Pager(Box::new(
+                BTreeCursor::new_table(pager.clone(), *root, self.columns),
+            )),
+            TableBacking::Versioned { .. } => TableCursor::Versioned(Box::new(Descender::new())),
+        }
     }
 
     /// Reads the row `rowid` into `row` through `cursor` (one of [`TableSource::cursor`]'s), its
     /// columns as [`TableSource::scan`] gives them; false when the table has no such row.
     pub fn seek_row(
         &self,
-        cursor: &mut BTreeCursor,
+        cursor: &mut TableCursor,
         rowid: i64,
         row: &mut Vec<Value>,
     ) -> Result<bool, MorselError> {
-        let io = &self.pager.io;
-        let found = io
-            .block(|| cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }))
-            .map_err(storage)?;
-        if !matches!(found, SeekResult::Found) {
-            return Ok(false);
+        match (&self.backing, cursor) {
+            (TableBacking::Pager { pager, .. }, TableCursor::Pager(cursor)) => {
+                let io = &pager.io;
+                let found = io
+                    .block(|| cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }))
+                    .map_err(storage)?;
+                if !matches!(found, SeekResult::Found) {
+                    return Ok(false);
+                }
+                let values = io
+                    .block(|| {
+                        Ok(match cursor.record()? {
+                            IOResult::Done(Some(record)) => {
+                                IOResult::Done(Some(record.get_values_owned()?))
+                            }
+                            IOResult::Done(None) => IOResult::Done(None),
+                            IOResult::IO(wait) => IOResult::IO(wait),
+                        })
+                    })
+                    .map_err(storage)?
+                    .ok_or(MorselError::Corrupt("a row has no record"))?;
+                self.populate_row(rowid, values, row)?;
+                Ok(true)
+            }
+            (TableBacking::Versioned { db, snap, tree }, TableCursor::Versioned(descender)) => {
+                let key = rowid_key(rowid);
+                let Some(payload) = db.get(descender, snap, *tree, &key).map_err(storage)? else {
+                    return Ok(false);
+                };
+                let values = ImmutableRecordRef::from_bin_record(&payload)
+                    .get_values_owned()
+                    .map_err(storage)?;
+                self.populate_row(rowid, values, row)?;
+                Ok(true)
+            }
+            _ => Err(MorselError::Corrupt(
+                "morsel cursor backing does not match table source",
+            )),
         }
-        let values = io
-            .block(|| {
-                Ok(match cursor.record()? {
-                    IOResult::Done(Some(record)) => {
-                        IOResult::Done(Some(record.get_values_owned()?))
-                    }
-                    IOResult::Done(None) => IOResult::Done(None),
-                    IOResult::IO(wait) => IOResult::IO(wait),
-                })
-            })
-            .map_err(storage)?
-            .ok_or(MorselError::Corrupt("a row has no record"))?;
-        row.clear();
-        row.try_reserve(self.columns)?;
-        row.extend(values.into_iter().take(self.columns));
-        self.pad(row);
-        if let Some(at) = self.rowid_alias {
-            let slot = row.get_mut(at).ok_or(MorselError::NoColumn {
-                column: at,
-                width: self.columns,
-            })?;
-            *slot = Value::from_i64(rowid);
-        }
-        self.realify(row);
-        Ok(true)
     }
 
     /// Every row in rowid order, read on the caller's thread: a hash join's build side.
@@ -1343,7 +1436,7 @@ pub struct SeekLink {
 
 /// A worker's cursor and row for each seek link of a chain, by the link's place (lane qs6-16).
 pub struct SeekSlot {
-    cursor: Option<BTreeCursor>,
+    cursor: Option<TableCursor>,
     row: Vec<Value>,
 }
 

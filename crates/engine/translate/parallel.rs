@@ -66,8 +66,14 @@ pub(crate) fn emit_morsel_hook(
     // A one-table scan runs a copy of its loop body in the workers (lane qs6-7), and so does a
     // join, over each joined row (lane qs6-12); the simple shape's own filter and aggregates stay
     // for the versioned storage's column copy, which also counts a whole table's rows (lane C3).
-    let copies = resolver.morsel_hook() == crate::translate::emitter::MorselHookFor::Copies;
-    let simple = shape(plan, copies);
+    let hook = resolver.morsel_hook();
+    let copies_only = hook == crate::translate::emitter::MorselHookFor::Copies;
+    let count_for_copy = matches!(
+        hook,
+        crate::translate::emitter::MorselHookFor::Copies
+            | crate::translate::emitter::MorselHookFor::Versioned
+    ) && has_columnar_single_table(plan);
+    let simple = shape(plan, count_for_copy);
     let is_simple = simple.is_some();
     // Whether a table the planner reads by a seek may be a link; how it is read (a hash table,
     // or a seek per joined row) is the executor's (lane qs6-16).
@@ -109,7 +115,7 @@ pub(crate) fn emit_morsel_hook(
     };
     // On the versioned storage the hook is the column copy's, which only a table declared
     // COLUMNAR keeps (docs/design/columnar.md, decision 1, item 1).
-    if copies && !declared(plan, data.root_page) {
+    if copies_only && !declared(plan, data.root_page) {
         return Ok(None);
     }
     let body = looped.as_ref().map(|looped| MorselBody {
@@ -1021,6 +1027,184 @@ fn declared(plan: &SelectPlan, root: i64) -> bool {
         .joined_tables()
         .iter()
         .any(|t| matches!(&t.table, Table::BTree(b) if b.root_page == root && b.columnar))
+}
+
+/// Whether `plan` is a single-table `COLUMNAR` aggregate shape that `emit_morsel_hook` +
+/// `columns_sql::aggregate` can actually answer from a column copy (independent of the chosen
+/// `Operation`, which the optimizer is selecting right now).
+pub(crate) fn column_copy_eligible(plan: &SelectPlan) -> bool {
+    if !plain(plan, true) {
+        return false;
+    }
+    let [joined] = plan.table_references.joined_tables() else {
+        return false;
+    };
+    let Some(table) = stored(joined) else {
+        return false;
+    };
+    if !table.columnar || !defaults(table).is_empty() {
+        return false;
+    }
+    let columns = table.columns();
+    let id = joined.internal_id;
+    let rowid_col = rowid_alias(table);
+    let column = |expr: &Expr| -> Option<usize> {
+        let col_idx = match expr {
+            Expr::Column {
+                table: t, column, ..
+            } if *t == id => *column,
+            Expr::RowId { table: t, .. } if *t == id => rowid_col?,
+            _ => return None,
+        };
+        let col = columns.get(col_idx)?;
+        let plain = matches!(
+            col.affinity(),
+            Affinity::Integer | Affinity::Text | Affinity::Blob | Affinity::None
+        ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset);
+        plain.then_some(col_idx)
+    };
+    let compared = |expr: &Expr| -> Option<usize> {
+        let col_idx = match expr {
+            Expr::Column {
+                table: t, column, ..
+            } if *t == id => *column,
+            Expr::RowId { table: t, .. } if *t == id => rowid_col?,
+            _ => return None,
+        };
+        let col = columns.get(col_idx)?;
+        (matches!(col.affinity(), Affinity::Integer | Affinity::Real)
+            && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset))
+        .then_some(col_idx)
+    };
+    for term in &plan.where_clause {
+        if term.consumed {
+            continue;
+        }
+        if predicate(&term.expr, &column, table).is_none()
+            && parameter(&term.expr, &compared, &plan.table_references).is_none()
+        {
+            return false;
+        }
+    }
+    let summed = |expr: &Expr| -> Option<usize> {
+        let Expr::Column {
+            table: t, column, ..
+        } = expr
+        else {
+            return None;
+        };
+        let col = columns.get(*column)?;
+        (*t == id && matches!(col.affinity(), Affinity::Integer | Affinity::Real))
+            .then_some(*column)
+    };
+    let arm = |expr: &Expr| {
+        summed(expr)
+            .map(Arm::Column)
+            .or_else(|| integer(expr).map(Arm::Integer))
+    };
+    let case = |expr: &Expr| -> Option<Case> {
+        let Expr::Case {
+            base: None,
+            when_then_pairs,
+            else_expr: Some(otherwise),
+        } = expr
+        else {
+            return None;
+        };
+        let [(when, then)] = when_then_pairs.as_slice() else {
+            return None;
+        };
+        let when = match summed(when) {
+            Some(at) => When::Truthy(at),
+            None => match predicate(when, &column, table)? {
+                Predicate::Compare {
+                    column,
+                    op,
+                    value: Value::Numeric(crate::numeric::Numeric::Integer(value)),
+                } => When::Compare { column, op, value },
+                _ => return None,
+            },
+        };
+        Some(Case {
+            when,
+            then: arm(then)?,
+            otherwise: arm(otherwise)?,
+        })
+    };
+    outputs(plan, &column, &summed, &case).is_some()
+}
+
+/// Extracts constant-literal column filters from `where_clause` on `table` for evaluating real
+/// columnar zone-map granule skipping at plan time. Unbound parameters and non-literal predicates
+/// are omitted so the caller never guesses skipped granules.
+pub(crate) fn columnar_zone_filters(
+    table: &BTreeTable,
+    table_id: TableInternalId,
+    where_clause: &[crate::translate::plan::WhereTerm],
+) -> Vec<crate::storage::versioned::columns::scan::Filter> {
+    use crate::storage::versioned::columns::scan::{Cell, Filter, Op};
+    let columns = table.columns();
+    let rowid_col = rowid_alias(table);
+    let column = |expr: &Expr| -> Option<usize> {
+        let col_idx = match expr {
+            Expr::Column {
+                table: t, column, ..
+            } if *t == table_id => *column,
+            Expr::RowId { table: t, .. } if *t == table_id => rowid_col?,
+            _ => return None,
+        };
+        let col = columns.get(col_idx)?;
+        let plain = matches!(
+            col.affinity(),
+            Affinity::Integer | Affinity::Text | Affinity::Blob | Affinity::None
+        ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset);
+        plain.then_some(col_idx)
+    };
+    let mut out = Vec::new();
+    for term in where_clause {
+        if term.consumed {
+            continue;
+        }
+        let Some(pred) = predicate(&term.expr, &column, table) else {
+            continue;
+        };
+        match pred {
+            Predicate::Compare { column, op, value } => {
+                let lit = match value {
+                    Value::Null => Cell::Null,
+                    Value::Numeric(crate::numeric::Numeric::Integer(i)) => Cell::Int(i),
+                    Value::Numeric(crate::numeric::Numeric::Float(f)) => Cell::Real(f64::from(f)),
+                    Value::Text(t) => Cell::Text(t.as_str().as_bytes().to_vec()),
+                    Value::Blob(b) => Cell::Blob(b.to_vec()),
+                };
+                let op = match op {
+                    CmpOp::Lt => Op::Lt,
+                    CmpOp::Le => Op::Le,
+                    CmpOp::Eq => Op::Eq,
+                    CmpOp::Ne => Op::Ne,
+                    CmpOp::Gt => Op::Gt,
+                    CmpOp::Ge => Op::Ge,
+                };
+                out.push(Filter::Cmp {
+                    col: column,
+                    op,
+                    lit,
+                });
+            }
+            Predicate::IsNull { column } => out.push(Filter::IsNull(column)),
+            Predicate::NotNull { column } => out.push(Filter::NotNull(column)),
+            Predicate::Parameter { .. } => {}
+        }
+    }
+    out
+}
+
+/// Whether `plan` scans a single B-tree table declared `COLUMNAR`.
+fn has_columnar_single_table(plan: &SelectPlan) -> bool {
+    matches!(
+        plan.table_references.joined_tables(),
+        [joined] if matches!(&joined.table, Table::BTree(b) if b.columnar)
+    )
 }
 
 fn window(plan: &SelectPlan) -> Option<Window> {

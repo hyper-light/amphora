@@ -1692,8 +1692,12 @@ impl ScanAggregate<'_> {
                     Aggregate::Sum(_),
                 ) => match agg.sum {
                     Sum::Null => {}
-                    Sum::Int(v) => {
-                        let total = i128::from(v);
+                    Sum::Int(_) | Sum::Numeric(_) => {
+                        let total = match agg.sum {
+                            Sum::Int(i) => i128::from(i),
+                            Sum::Numeric(n) => n,
+                            _ => 0,
+                        };
                         *integers = integers.checked_add(total).ok_or(MorselError::Overflow {
                             what: "an integer sum",
                         })?;
@@ -1715,14 +1719,6 @@ impl ScanAggregate<'_> {
                         };
                         *pos_bound = pos_bound.saturating_add(batch_pos);
                         *neg_bound = neg_bound.saturating_add(batch_neg);
-                        *seen = true;
-                    }
-                    Sum::Numeric(v) => {
-                        *integers = integers.checked_add(v).ok_or(MorselError::Overflow {
-                            what: "an integer sum",
-                        })?;
-                        *pos_bound = u128::MAX;
-                        *neg_bound = u128::MAX;
                         *seen = true;
                     }
                     Sum::Real(f) => {

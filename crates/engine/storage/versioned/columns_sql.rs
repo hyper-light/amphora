@@ -43,8 +43,8 @@
 
 use super::blink::Descender;
 use super::columns::scan::{
-    Agg, Cache, Cell, Counts, Data, Decode, Filter, KeyRange, Op, Placed, Plan, Query,
-    RecordTransform, Records, Sources, Wanted,
+    order, Agg, Cache, Cell, Counts, Data, Decode, Filter, KeyRange, Op, Placed, Plan, Query,
+    RecordTransform, Records, Sources, Summary, Wanted,
 };
 use super::columns::{
     as_u64, sized_for_retry, Block, Columns, Feed, Packed, RowSink, Rows, Rowset,
@@ -82,6 +82,8 @@ pub struct CopyCounts {
     /// Granules the copy's scans read, and rows in them.
     pub granules: u64,
     pub granule_rows: u64,
+    /// Granules and blocks skipped via zone-map summaries or key-range bounds.
+    pub skipped_granules: u64,
     /// Rebuilds made.
     pub rebuilds: u64,
     /// Copies let go because the memory source refused their blocks.
@@ -304,12 +306,115 @@ pub enum Dropped {
 
 pub use super::columns::BLOCKS;
 
+/// Fixed-size numeric zone-map bound cached per `(generation, block, column)` for planner costing.
+#[derive(Clone, Copy, Debug)]
+enum ZoneBound {
+    Empty,
+    Int(i64),
+    Real(f64),
+    Other,
+}
+
+impl ZoneBound {
+    fn from_cell(cell: Option<&Cell>) -> Self {
+        match cell {
+            None | Some(Cell::Null) => Self::Empty,
+            Some(Cell::Int(i)) => Self::Int(*i),
+            Some(Cell::Real(f)) => Self::Real(*f),
+            Some(Cell::Text(_) | Cell::Blob(_)) => Self::Other,
+        }
+    }
+
+    fn to_cell(self) -> Option<Cell> {
+        match self {
+            Self::Int(i) => Some(Cell::Int(i)),
+            Self::Real(f) => Some(Cell::Real(f)),
+            Self::Empty | Self::Other => None,
+        }
+    }
+}
+
+/// Fixed-size per-granule summary for one column, mirroring `columns::scan::Filter::excludes`.
+#[derive(Clone, Copy, Debug)]
+struct ColZoneSummary {
+    rows: usize,
+    nulls: usize,
+    min: ZoneBound,
+    max: ZoneBound,
+}
+
+impl ColZoneSummary {
+    fn from_summary(rows: usize, summary: Option<&Summary>) -> Self {
+        match summary {
+            Some(s) => Self {
+                rows,
+                nulls: s.nulls,
+                min: ZoneBound::from_cell(s.min.as_ref()),
+                max: ZoneBound::from_cell(s.max.as_ref()),
+            },
+            None => Self {
+                rows,
+                nulls: rows,
+                min: ZoneBound::Empty,
+                max: ZoneBound::Empty,
+            },
+        }
+    }
+
+    /// Returns `true` only when real zone-map bounds prove no row in this granule can satisfy `filter`.
+    fn excludes(&self, filter: &Filter) -> bool {
+        match filter {
+            Filter::Cmp { op, lit, .. } => {
+                if *lit == Cell::Null {
+                    return true;
+                }
+                let (Some(min), Some(max)) = (self.min.to_cell(), self.max.to_cell()) else {
+                    return matches!(self.min, ZoneBound::Empty)
+                        && matches!(self.max, ZoneBound::Empty);
+                };
+                let (lo, hi) = (order(&min, lit), order(&max, lit));
+                match op {
+                    Op::Eq => lo == std::cmp::Ordering::Greater || hi == std::cmp::Ordering::Less,
+                    Op::Ne => lo == std::cmp::Ordering::Equal && hi == std::cmp::Ordering::Equal,
+                    Op::Lt => lo != std::cmp::Ordering::Less,
+                    Op::Le => lo == std::cmp::Ordering::Greater,
+                    Op::Gt => hi != std::cmp::Ordering::Greater,
+                    Op::Ge => hi == std::cmp::Ordering::Less,
+                }
+            }
+            Filter::IsNull(_) => self.nulls == 0,
+            Filter::NotNull(_) => self.nulls == self.rows,
+        }
+    }
+}
+
+struct ZoneMaps {
+    generation: u64,
+    ts: Ts,
+    blocks: usize,
+    cols: HashMap<usize, Vec<ColZoneSummary>>,
+}
+
 /// One table's copy: its columns, its decoded blocks kept between scans, and the lock its rebuilds
 /// take, so two statements don't rebuild it at once.
 pub(crate) struct TableCopy {
     columns: Columns<Packed>,
     cache: Cache,
     rebuilding: Mutex<()>,
+    sizer_stopped: std::sync::atomic::AtomicBool,
+    zone_maps: Mutex<Option<ZoneMaps>>,
+}
+
+/// Live columnar-copy cost inputs handed to the query optimizer (`AccessMethodParams::ColumnarScan`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColumnarPlanHint {
+    pub exact: bool,
+    pub rows: u64,
+    pub queued: u64,
+    pub total_granules: u64,
+    pub skipped_granules: u64,
+    pub copy_nanos_per_row: Option<f64>,
+    pub rows_nanos_per_row: Option<f64>,
 }
 
 /// A storage's SQL tables' copies.
@@ -469,6 +574,70 @@ impl Copies {
         let e = cost.entry(timed.of.tree).or_insert((0, 0));
         e.0 = e.0.saturating_add(timed.nanos);
         e.1 = e.1.saturating_add(u128::from(rows));
+    }
+
+    /// Records row-path execution time for a statement answered by versioned B-link morsels
+    /// instead of the serial VDBE loop.
+    pub(crate) fn rows_measured_elapsed(&self, timed: RowsTimed, scanned_rows: u64, nanos: u128) {
+        let rows = timed.table_rows.unwrap_or(scanned_rows);
+        if rows == 0 {
+            return;
+        }
+        let mut cost = match timed.kind {
+            RowsKind::Full => self.rows_cost.lock(),
+            RowsKind::Count => self.count_cost.lock(),
+        };
+        let e = cost.entry(timed.tree).or_insert((0, 0));
+        e.0 = e.0.saturating_add(nanos);
+        e.1 = e.1.saturating_add(u128::from(rows));
+    }
+
+    /// Returns the optimizer's live cost inputs for `root_page` when an exact column copy is kept,
+    /// deriving `skipped_granules` from the copy's real per-granule zone-map summaries.
+    pub(crate) fn plan_hint(
+        &self,
+        root_page: i64,
+        db: &VDatabase,
+        rowid_alias: Option<usize>,
+        reals: &[usize],
+        filters: &[Filter],
+    ) -> Option<ColumnarPlanHint> {
+        let tree = tree_of(root_page).ok()?;
+        let copy = self.tables.lock().get(&tree).cloned()?;
+        let snap = db.snapshot().ok()?;
+        let view = copy.columns.plan_view(snap.start);
+        if !view.exact {
+            db.close_snapshot(snap);
+            return None;
+        }
+        let (_, _, blocks) = copy.columns.shape();
+        let skipped = if blocks > 0 && !filters.is_empty() {
+            count_skipped_granules(
+                &copy,
+                &At {
+                    db,
+                    snap: &snap,
+                    tree,
+                },
+                blocks,
+                view.queued,
+                &SqlRows { rowid_alias, reals },
+                filters,
+            )
+        } else {
+            0
+        };
+        db.close_snapshot(snap);
+        let rows_nanos_per_row = self.rows_rate(tree, RowsKind::Full);
+        Some(ColumnarPlanHint {
+            exact: view.exact,
+            rows: as_u64(view.rows),
+            queued: as_u64(view.queued),
+            total_granules: as_u64(blocks),
+            skipped_granules: as_u64(skipped),
+            copy_nanos_per_row: view.nanos_per_row,
+            rows_nanos_per_row,
+        })
     }
 
     /// `tree`'s row path's measured nanoseconds per row of the table for `kind`; None before a
@@ -713,6 +882,8 @@ impl Copies {
             columns: Columns::new(feed, self.room.clone()),
             cache: Cache::new(self.room.clone()),
             rebuilding: Mutex::new(()),
+            sizer_stopped: std::sync::atomic::AtomicBool::new(false),
+            zone_maps: Mutex::new(None),
         });
         tables.insert(tree, copy.clone());
         self.rented.lock().remove(&tree);
@@ -823,11 +994,150 @@ impl Decode for SqlRows<'_> {
 /// doesn't take, or groups past the statement's memory, is a decline: the serial loop answers.
 struct OnCores<'a> {
     cache: &'a Cache,
+    zone_maps: &'a Mutex<Option<ZoneMaps>>,
+    gen_id: Option<u64>,
+    blocks: usize,
     mode: ParallelMode,
     sums: crate::RealSums,
     costs: &'a Mutex<Option<MachineCosts>>,
     budget: &'a MemoryBudget,
     declined: std::cell::Cell<bool>,
+}
+
+fn filter_column(filter: &Filter) -> usize {
+    match *filter {
+        Filter::Cmp { col, .. } | Filter::IsNull(col) | Filter::NotNull(col) => col,
+    }
+}
+
+fn record_zone_maps(
+    zone_maps: &Mutex<Option<ZoneMaps>>,
+    gen_id: u64,
+    ts: Ts,
+    blocks: usize,
+    cols: &[usize],
+    granules: &[Placed],
+) {
+    if blocks == 0 || cols.is_empty() {
+        return;
+    }
+    let mut guard = zone_maps.lock();
+    let entry = match guard.as_mut() {
+        Some(existing) if existing.generation == gen_id && existing.blocks == blocks => {
+            existing.ts = ts;
+            existing
+        }
+        _ => guard.insert(ZoneMaps {
+            generation: gen_id,
+            ts,
+            blocks,
+            cols: HashMap::new(),
+        }),
+    };
+    for &col in cols {
+        let mut summaries = vec![
+            ColZoneSummary {
+                rows: 0,
+                nulls: 0,
+                min: ZoneBound::Empty,
+                max: ZoneBound::Empty,
+            };
+            blocks
+        ];
+        for placed in granules {
+            let Some(block_idx) = placed.block else {
+                continue;
+            };
+            if let Some(slot) = summaries.get_mut(block_idx) {
+                *slot =
+                    ColZoneSummary::from_summary(placed.granule.rows, placed.granule.summary(col));
+            }
+        }
+        entry.cols.insert(col, summaries);
+    }
+}
+
+fn count_skipped_granules(
+    copy: &TableCopy,
+    rows: &At<'_>,
+    blocks: usize,
+    queued: usize,
+    dec: &SqlRows<'_>,
+    filters: &[Filter],
+) -> usize {
+    let snap_ts = rows.snap.start;
+    let Some(gen_id) = copy.columns.live().into_iter().max() else {
+        return 0;
+    };
+    let mut needed = Vec::new();
+    for filter in filters {
+        let col = filter_column(filter);
+        if !needed.contains(&col) {
+            needed.push(col);
+        }
+    }
+    let missing: Vec<usize> = {
+        let guard = copy.zone_maps.lock();
+        match guard.as_ref() {
+            Some(zm)
+                if zm.generation == gen_id
+                    && zm.blocks == blocks
+                    && (queued == 0 || zm.ts == snap_ts) =>
+            {
+                needed
+                    .iter()
+                    .copied()
+                    .filter(|col| !zm.cols.contains_key(col))
+                    .collect()
+            }
+            _ => needed.clone(),
+        }
+    };
+    if !missing.is_empty() {
+        let ephemeral = Cache::new(memory::capped(0));
+        let wanted = Wanted::of(missing.iter().copied());
+        match copy.columns.granules(
+            snap_ts,
+            rows,
+            dec,
+            &ephemeral,
+            &KeyRange::default(),
+            &wanted,
+        ) {
+            Ok((granules, sources)) if sources.fallbacks == 0 => {
+                record_zone_maps(
+                    &copy.zone_maps,
+                    gen_id,
+                    snap_ts,
+                    blocks,
+                    &missing,
+                    &granules,
+                );
+            }
+            _ => return 0,
+        }
+    }
+    let guard = copy.zone_maps.lock();
+    let Some(zm) = guard.as_ref() else {
+        return 0;
+    };
+    if zm.generation != gen_id || zm.blocks != blocks {
+        return 0;
+    }
+    let mut skipped = 0usize;
+    for block_idx in 0..blocks {
+        let excluded = filters.iter().any(|filter| {
+            let col = filter_column(filter);
+            zm.cols
+                .get(&col)
+                .and_then(|per_block| per_block.get(block_idx))
+                .is_some_and(|summary| summary.excludes(filter))
+        });
+        if excluded {
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    skipped
 }
 
 fn morsel(e: MorselError) -> LimboError {
@@ -844,6 +1154,23 @@ impl<B: Block> CopyScan<B> for OnCores<'_> {
         q: &Query,
     ) -> Result<Scanned> {
         let (granules, sources) = copy.granules(s, rows, dec, self.cache, &q.keys, &q.columns())?;
+        let full_keys = matches!(
+            (&q.keys.lo, &q.keys.hi),
+            (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+        );
+        if sources.fallbacks == 0 && full_keys {
+            if let Some(gen_id) = self.gen_id {
+                let mut cols = Vec::new();
+                for placed in &granules {
+                    for (col, summary) in placed.granule.summaries.iter().enumerate() {
+                        if summary.is_some() && !cols.contains(&col) {
+                            cols.push(col);
+                        }
+                    }
+                }
+                record_zone_maps(self.zone_maps, gen_id, s, self.blocks, &cols, &granules);
+            }
+        }
         // A SUM over text or blobs: SQLite sums text by its numeric prefix and makes the sum a
         // real, which the copy's scan doesn't; it declines, and the serial loop answers.
         if let Some(kind) = sums_text(q, &granules) {
@@ -1074,6 +1401,7 @@ pub(crate) fn aggregate(
     let q = query(data, statement_memory)?;
     // At the transaction's own snapshot (lane colcopy-10, AC-CB.4.7); in autocommit with none
     // open, at one of the statement's own, taken as its first cursor's would be (T-T1.3.1).
+    let mut refine_sizer = false;
     let answered = match switch.reading(connection.get_auto_commit())? {
         Reading::Txn(shared) => {
             let snap = shared
@@ -1081,31 +1409,36 @@ pub(crate) fn aggregate(
                 .as_ref()
                 .map(Txn::snapshot)
                 .ok_or_else(ended)?;
-            let answered = read(copies, db, &copy, &snap, tree, data, &q, connection);
+            let (answered, refine) = read(copies, db, &copy, &snap, tree, data, &q, connection)?;
+            refine_sizer = refine;
             // What the copy answered is kept as read, the whole table, for the transaction's
             // validation: a superset of the rows the aggregate depends on refuses more, never
             // less, as the rows' cursor walking every row would keep.
-            if matches!(answered, Ok(Handed::Copy(_))) {
+            if matches!(answered, Handed::Copy(_)) {
                 let mut guard = shared.lock();
                 let txn = guard.as_mut().ok_or_else(ended)?;
                 db.v.keep_read(txn, tree, None, None)?;
             }
-            answered
+            Ok(answered)
         }
         Reading::Own(own) => {
             let answered = read(copies, db, &copy, &own.snap, tree, data, &q, connection);
             let closed = switch.close_reading(own);
             // Only an answer the copy gave was read at the snapshot its close may refuse.
             match answered {
-                Ok(Handed::Copy(copied)) => closed.map(|()| Handed::Copy(copied)),
-                other => other,
+                Ok((Handed::Copy(copied), refine)) => {
+                    refine_sizer = refine;
+                    closed.map(|()| Handed::Copy(copied))
+                }
+                Ok((other, _)) => Ok(other),
+                Err(err) => Err(err),
             }
         }
     };
     // The copy's upkeep runs once the statement's own snapshot is closed, so that snapshot pins
     // no generation the copy could let go of. A copy let go while the statement ran is not kept up.
     if answered.is_ok() && copies.keeps(tree, &copy) {
-        upkeep(copies, db, &copy, tree)?;
+        upkeep(copies, db, &copy, tree, refine_sizer)?;
     }
     if matches!(answered, Ok(Handed::Rows(_))) {
         copies.by_rows(tree, !copies.has(tree));
@@ -1127,7 +1460,7 @@ fn read(
     data: &MorselAggregateData,
     q: &Query,
     connection: &crate::Connection,
-) -> Result<Handed> {
+) -> Result<(Handed, bool)> {
     let base = copies.base;
     let clock = move || nanos(base);
     let rows = At { db, snap, tree };
@@ -1144,7 +1477,7 @@ fn read(
     if let Err(refused) = copy.columns.catch_up(tick(base)) {
         let expected = as_u64(copy.columns.granted()).saturating_add(asked(&refused));
         copies.let_go(db, tree, refused, expected)?;
-        return Ok(timed(None));
+        return Ok((timed(None), false));
     }
     // Both paths priced as measured on this table (lane R6): the copy by its scans' time per row of
     // the table, the rows by the time the engine's serial loop took for the statements the copies
@@ -1178,8 +1511,13 @@ fn read(
     let answer = match chosen {
         Some((choice, view)) if choice.path == Path::Copy => {
             let budget = MemoryBudget::new(q.budget);
+            let (_, _, blocks) = copy.columns.shape();
+            let gen_id = copy.columns.live().into_iter().max();
             let scan = OnCores {
                 cache: &copy.cache,
+                zone_maps: &copy.zone_maps,
+                gen_id,
+                blocks,
                 mode: connection.parallel_mode(),
                 sums: connection.real_sums(),
                 costs: &connection.morsel_costs,
@@ -1204,17 +1542,44 @@ fn read(
                     answer,
                     counts,
                     sources,
-                    ..
+                    measured,
+                    row_reads,
                 }) => {
                     count_copy(copies, &counts, &sources);
+                    let skipped = counts.skipped.saturating_add(sources.skipped);
+                    tracing::trace!(
+                        target: "amphora::columns",
+                        tree,
+                        row_reads,
+                        skipped,
+                        "column copy answered"
+                    );
+                    let filtered_whole_key = !q.filters.is_empty()
+                        && matches!(
+                            (&q.keys.lo, &q.keys.hi),
+                            (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+                        );
+                    let refine = measured
+                        && filtered_whole_key
+                        && skipped == 0
+                        && !copy
+                            .sizer_stopped
+                            .load(std::sync::atomic::Ordering::Relaxed);
                     let mut out = Vec::with_capacity(answer.len());
                     for row in answer {
                         out.push(row.into_iter().map(value).collect::<Result<Vec<_>>>()?);
                     }
-                    Handed::Copy(out)
+                    (Handed::Copy(out), refine)
                 }
-                Err(_) if scan.declined.get() => {
-                    timed(Some(as_u64(view.rows.saturating_add(view.queued))))
+                Err(_) if scan.declined.get() => (
+                    timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+                    false,
+                ),
+                Err(LimboError::IntegerOverflow) if connection.dialect().name() == "postgres" => {
+                    return Err(LimboError::Postgres {
+                        sqlstate: "22003",
+                        message: "bigint out of range".into(),
+                    });
                 }
                 Err(e) => return Err(e),
             }
@@ -1228,27 +1593,37 @@ fn read(
                 c.unserved = c.unserved.saturating_add(1);
             }
             tracing::debug!(target: "amphora::columns", tree, snapshot = snap.start, "column copy refused: no generation answers the statement's snapshot");
-            timed(None)
+            (timed(None), false)
         }
         Some((_, view)) => {
             let mut c = copies.counts.lock();
             c.rows = c.rows.saturating_add(1);
-            timed(Some(as_u64(view.rows.saturating_add(view.queued))))
+            (
+                timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+                false,
+            )
         }
         None => {
             tracing::debug!(target: "amphora::column_path", tree, "column copy or rows: the rows, not yet timed on this table, answer and are timed");
             let mut c = copies.counts.lock();
             c.rows = c.rows.saturating_add(1);
-            timed(None)
+            (timed(None), false)
         }
     };
     Ok(answer)
 }
 
 /// The copy's own upkeep after a statement: a copy behind was not read, and is made current for
-/// the next statement; then the generation no open snapshot reads is let go, with its decoded
-/// blocks.
-fn upkeep(copies: &Copies, db: &VDatabase, copy: &TableCopy, tree: u64) -> Result<()> {
+/// the next statement; when a filtered/ranged scan measured a single block without skipping any
+/// granule, `Sizer::choose` halves the block size if room allows; then the generation no open
+/// snapshot reads is let go, with its decoded blocks.
+fn upkeep(
+    copies: &Copies,
+    db: &VDatabase,
+    copy: &TableCopy,
+    tree: u64,
+    refine_sizer: bool,
+) -> Result<()> {
     let base = copies.base;
     let clock = move || nanos(base);
     if copy.columns.wants_rebuild() {
@@ -1261,11 +1636,62 @@ fn upkeep(copies: &Copies, db: &VDatabase, copy: &TableCopy, tree: u64) -> Resul
             let built = rebuild(copies, db, copy, &now, tree, &clock);
             db.close_snapshot(now);
             built?;
+            copy.sizer_stopped
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    } else if refine_sizer {
+        let _one = copy.rebuilding.lock();
+        let (rows, old_size, old_blocks) = copy.columns.shape();
+        if rows > 1
+            && old_size.is_some_and(|s| s > 1)
+            && !copy
+                .sizer_stopped
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let now = db.snapshot()?;
+            let res = rebuild_for_sizer(copies, db, copy, &now, tree, &clock);
+            db.close_snapshot(now);
+            if res? {
+                let (_, new_size, new_blocks) = copy.columns.shape();
+                if new_blocks <= old_blocks || new_size >= old_size {
+                    copy.sizer_stopped
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
+                copy.sizer_stopped
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     copy.columns.release(db.v.clock.low_watermark());
     copy.cache.keep_live(&copy.columns);
     Ok(())
+}
+
+/// Optional sizer-driven rebuild: leaves the healthy generation untouched if memory is tight.
+fn rebuild_for_sizer(
+    copies: &Copies,
+    db: &VDatabase,
+    copy: &TableCopy,
+    snap: &Snapshot,
+    tree: u64,
+    clock: &dyn Fn() -> u128,
+) -> Result<bool> {
+    let base = copies.base;
+    let rows = At { db, snap, tree };
+    let start = clock();
+    let read = match copy
+        .columns
+        .rebuild_with_need(snap.start, &rows, tick(base))
+    {
+        Ok(read) => read,
+        Err((LimboError::MemoryBudget(_), _)) => return Ok(false),
+        Err((other, _)) => return Err(other),
+    };
+    copies.read_for_build(tree, read.rows, read.bytes);
+    copy.columns.rebuilt(clock().saturating_sub(start));
+    copies.built(tree, read.rows);
+    Ok(true)
 }
 
 /// Rebuilds `tree`'s copy from its rows at `snap`, under the copy's rebuild lock; let go if its
@@ -1311,11 +1737,14 @@ fn rebuild(
     Ok(())
 }
 
-fn count_copy(copies: &Copies, counts: &Counts, _sources: &Sources) {
+fn count_copy(copies: &Copies, counts: &Counts, sources: &Sources) {
     let mut c = copies.counts.lock();
     c.copy = c.copy.saturating_add(1);
     c.granules = c.granules.saturating_add(counts.granules);
     c.granule_rows = c.granule_rows.saturating_add(counts.rows);
+    c.skipped_granules = c
+        .skipped_granules
+        .saturating_add(counts.skipped.saturating_add(sources.skipped));
 }
 
 #[cfg(test)]
