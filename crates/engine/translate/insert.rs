@@ -235,6 +235,15 @@ impl<'a> InsertEmitCtx<'a> {
     }
 }
 
+pub(crate) struct InsertDirectArgs {
+    pub(crate) on_conflict: Option<ResolveType>,
+    pub(crate) tbl_name: QualifiedName,
+    pub(crate) columns: Vec<ast::Name>,
+    pub(crate) body: InsertBody,
+    pub(crate) returning: Vec<ResultColumn>,
+    pub(crate) with: Option<With>,
+}
+
 #[allow(clippy::too_many_arguments)]
 #[amphora_engine_macros::trace_stack]
 pub fn translate_insert(
@@ -242,12 +251,46 @@ pub fn translate_insert(
     on_conflict: Option<ResolveType>,
     tbl_name: QualifiedName,
     columns: Vec<ast::Name>,
-    mut body: InsertBody,
-    mut returning: Vec<ResultColumn>,
+    body: InsertBody,
+    returning: Vec<ResultColumn>,
     with: Option<With>,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
+    translate_insert_with_direct(
+        resolver,
+        InsertDirectArgs {
+            on_conflict,
+            tbl_name,
+            columns,
+            body,
+            returning,
+            with,
+        },
+        program,
+        connection,
+        None,
+    )
+}
+
+#[amphora_engine_macros::trace_stack]
+pub(crate) fn translate_insert_with_direct(
+    resolver: &mut Resolver,
+    args: InsertDirectArgs,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+    direct_plan: Option<&mut Option<super::direct::DirectPlan>>,
+) -> Result<()> {
+    let InsertDirectArgs {
+        on_conflict,
+        tbl_name,
+        columns,
+        mut body,
+        mut returning,
+        with,
+    } = args;
+    let has_with_clause =
+        with.is_some() || matches!(&body, InsertBody::Select(sel, _) if sel.with.is_some());
     let opts = ProgramBuilderOpts::new(1, 30, 5);
     program.extend(&opts);
 
@@ -345,6 +388,28 @@ pub fn translate_insert(
 
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
+
+    if let Some(slot) = direct_plan {
+        if cdc_table.is_none() {
+            let direct_ctx = super::direct::InsertDirectCtx {
+                bt: &btree_table,
+                database_id,
+                on_conflict,
+                has_upsert: !upsert_actions.is_empty(),
+                has_returning: !returning.is_empty(),
+                has_with: has_with_clause,
+                inserting_multiple_rows,
+                provided_columns: &columns,
+                row_values: &values,
+            };
+            *slot = super::direct::try_build_insert_direct_plan(
+                &direct_ctx,
+                resolver,
+                program,
+                connection,
+            );
+        }
+    }
 
     if inserting_multiple_rows
         && returning.is_empty()

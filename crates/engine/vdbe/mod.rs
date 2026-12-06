@@ -45,7 +45,26 @@ pub mod morsel_scan;
 mod native_extension_tests;
 pub mod row_counts;
 pub mod row_header;
-pub(crate) mod rowid_point_lookup;
+/// Retired bytecode-scraping module replaced by planner-IR [`crate::translate::direct::DirectPlan`].
+/// Retained solely as a zero-sized stub for `vdbe/builder.rs::build_prepared_program`.
+pub(crate) mod rowid_point_lookup {
+    use super::builder::{CursorKey, CursorType};
+    use super::insn::Insn;
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct RowidPointLookupPlan;
+
+    impl RowidPointLookupPlan {
+        #[inline]
+        pub(crate) fn for_program(
+            _insns: &[(Insn, usize)],
+            _cursor_ref: &[(Option<CursorKey>, CursorType)],
+            _max_registers: usize,
+        ) -> Option<Self> {
+            None
+        }
+    }
+}
 pub mod rowset;
 pub mod sorter;
 pub(crate) mod star_order;
@@ -2879,6 +2898,8 @@ pub struct Program {
     pub connection: Arc<Connection>,
     /// [`writes_blind`] of the program's instructions, decided once as it is bound.
     writes_blind: bool,
+    /// Unified planner-IR direct OLTP plan (`docs/design/engine.md §16.8`).
+    pub(crate) direct_plan: Option<Box<crate::translate::direct::DirectPlan>>,
 }
 
 /// Captures connection settings at statement preparation time for cache invalidation.
@@ -3016,7 +3037,24 @@ impl Program {
             prepared,
             connection,
             writes_blind,
+            direct_plan: None,
         }
+    }
+
+    pub(crate) fn set_direct_plan(&mut self, plan: Option<crate::translate::direct::DirectPlan>) {
+        self.direct_plan = plan.map(Box::new);
+    }
+
+    #[inline]
+    pub(crate) fn direct_plan(&self) -> Option<&crate::translate::direct::DirectPlan> {
+        self.direct_plan.as_deref()
+    }
+
+    pub(crate) fn direct_plan_heap_bytes(&self) -> usize {
+        let retired = self.prepared.rowid_point_lookup.as_ref().map_or(0, |_| 0);
+        self.direct_plan.as_deref().map_or(retired, |plan| {
+            size_of::<crate::translate::direct::DirectPlan>().saturating_add(plan.heap_bytes())
+        })
     }
 
     #[inline]
@@ -3514,10 +3552,89 @@ impl Program {
                         };
                     }
                     let result = match insn {
+                        Insn::Rewind { cursor_id, .. } => {
+                            if let Some(switch) = program.connection.main_versioned() {
+                                if switch.has_active_escrow() {
+                                    mark_escrow_rewind_ineligible_for_jit(
+                                        program, state, switch, *cursor_id,
+                                    );
+                                }
+                            }
+                            execute::op_rewind(program, state, insn, pager)
+                        }
                         Insn::Next { .. } => step_inline!(execute::op_next),
                         Insn::ResultRow { .. } => step_inline!(execute::op_result_row),
-                        Insn::Column { .. } => step_inline!(execute::op_column),
-                        Insn::ColumnRange { .. } => step_inline!(execute::op_column_range),
+                        Insn::Column {
+                            cursor_id,
+                            column,
+                            dest,
+                            ..
+                        } => {
+                            let res = execute::op_column(program, state, insn, pager);
+                            if let Ok(InsnFunctionStepResult::Step) = &res {
+                                if let Some(switch) = program.connection.main_versioned() {
+                                    if switch.has_active_escrow() {
+                                        if let Err(err) = overlay_vdbe_escrow_column(
+                                            program, state, switch, *cursor_id, *column, *dest,
+                                        ) {
+                                            match dispatch_cold(
+                                                program,
+                                                state,
+                                                pager,
+                                                waker,
+                                                Err(Box::new(err)),
+                                            ) {
+                                                Some(step) => return step,
+                                                None => continue 'io_check,
+                                            }
+                                        }
+                                    }
+                                }
+                                state.metrics.insn_executed =
+                                    state.metrics.insn_executed.wrapping_add(1);
+                                continue;
+                            }
+                            res
+                        }
+                        Insn::ColumnRange {
+                            cursor_id,
+                            start_column,
+                            dest,
+                            defaults,
+                        } => {
+                            let res = execute::op_column_range(program, state, insn, pager);
+                            if let Ok(InsnFunctionStepResult::Step) = &res {
+                                if let Some(switch) = program.connection.main_versioned() {
+                                    if switch.has_active_escrow() {
+                                        for offset in 0..defaults.len() {
+                                            if let (Some(col), Some(dst)) = (
+                                                start_column.checked_add(offset),
+                                                dest.checked_add(offset),
+                                            ) {
+                                                if let Err(err) = overlay_vdbe_escrow_column(
+                                                    program, state, switch, *cursor_id, col, dst,
+                                                ) {
+                                                    match dispatch_cold(
+                                                        program,
+                                                        state,
+                                                        pager,
+                                                        waker,
+                                                        Err(Box::new(err)),
+                                                    ) {
+                                                        Some(step) => return step,
+                                                        None => continue 'io_check,
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                state.metrics.insn_executed =
+                                    state.metrics.insn_executed.wrapping_add(1);
+                                continue;
+                            }
+                            res
+                        }
                         Insn::RowId { .. } => step_inline!(execute::op_row_id),
                         Insn::Prev { .. } => step_inline!(execute::op_prev),
                         Insn::Eq { .. } => step_inline!(execute::op_eq),
@@ -3554,6 +3671,85 @@ impl Program {
                         None => continue 'io_check,
                     }
                 }
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn mark_escrow_rewind_ineligible_for_jit(
+                program: &Program,
+                state: &mut ProgramState,
+                switch: &crate::storage::versioned::switch::Switch,
+                cursor_id: usize,
+            ) {
+                let Some((_, CursorType::BTreeTable(table))) = program.cursor_ref.get(cursor_id)
+                else {
+                    return;
+                };
+                if !table.has_rowid || table.root_page <= 0 {
+                    return;
+                }
+                let Ok(tree) = u64::try_from(table.root_page) else {
+                    return;
+                };
+                if !switch.storage().tree_has_escrow(tree) {
+                    return;
+                }
+                if let Ok(rewind_pc) = usize::try_from(state.pc) {
+                    state.jit_loops.insert(
+                        rewind_pc,
+                        copy_patch::vdbe_loop::VdbeJitLoopState::Ineligible,
+                    );
+                }
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn overlay_vdbe_escrow_column(
+                program: &Program,
+                state: &mut ProgramState,
+                switch: &crate::storage::versioned::switch::Switch,
+                cursor_id: usize,
+                column: usize,
+                dest: usize,
+            ) -> Result<()> {
+                let Some((_, CursorType::BTreeTable(table))) = program.cursor_ref.get(cursor_id)
+                else {
+                    return Ok(());
+                };
+                if !table.has_rowid || table.root_page <= 0 {
+                    return Ok(());
+                }
+                let Ok(tree) = u64::try_from(table.root_page) else {
+                    return Ok(());
+                };
+                if !switch.storage().tree_has_escrow(tree) {
+                    return Ok(());
+                }
+                let Ok(col_idx) = u16::try_from(column) else {
+                    return Ok(());
+                };
+                let Some(cursor) = state.cursors.get_mut(cursor_id).and_then(|c| c.as_mut()) else {
+                    return Ok(());
+                };
+                let Cursor::Dyn(inner, ..) = cursor else {
+                    return Ok(());
+                };
+                let inner_any: &dyn std::any::Any = inner.as_ref();
+                if !inner_any.is::<crate::storage::versioned::cursor::VersionedCursor>() {
+                    return Ok(());
+                }
+                let Ok(IOResult::Done(Some(rowid))) = inner.rowid() else {
+                    return Ok(());
+                };
+                let is_postgres = program.connection.dialect().name() == "postgres";
+                if let Some(val) =
+                    switch.read_escrow_column_current(tree, rowid, col_idx, is_postgres)?
+                {
+                    if let Some(reg) = state.registers.get_mut(dest) {
+                        reg.set_int(val);
+                    }
+                }
+                Ok(())
             }
 
             #[inline(never)]

@@ -1511,6 +1511,87 @@ across multi-wave batches, allocates heap bytes in steady state, or executes `> 
 instructions across warm explicit-txn / batch runs (`versioned_fast_point_paths.rs`,
 `switch.rs`).
 
+### 16.8 Planner-IR Unified `DirectPlan` and Contention-Triggered Auto-Escrow (`W3-2`)
+
+**Decision.** Point OLTP statements across both SQLite 3.54.1 (`Rowid` primary keys) and
+PostgreSQL 19.0 (`UniqueIntBe8` primary keys and lowered `pg_proc_176/177/180/181/463/464`
+arithmetic calls) compile directly from validated planner/AST IR into a single unified
+`DirectPlan` enum (`crates/engine/translate/direct.rs`, attached to `Program::direct_plan`)
+instead of scraping emitted VDBE bytecode (`rowid_point_lookup.rs` retired; `AC-NS.2.1`,
+`T-NS.2.6`).
+
+- **Planner-IR classification (`DirectPlan`).** Five variants cover single-table OLTP point
+  operations when the table has no triggers, foreign keys, materialized-view dependencies,
+  generated columns, `RETURNING`, `ON CONFLICT` upserts, `AUTOINCREMENT`, CTEs, subqueries, or
+  secondary/partial/expression indexes (any unsupported feature returns `None` and executes on the
+  standard VDBE with zero divergence):
+  1. `PointSelect`: single-table `Rowid` or 2-hop `UniqueIntBe8` point `SELECT` (subsuming
+     `RowidPointLookupPlan`), reading directly with escrow column overlay support.
+  2. `CommutativeDeltaUpdate`: single-column integer delta `UPDATE` (`SET col = col +/- d` or PG
+     `pg_proc_177/181/463/464`) classified via `escrow_bamboo::classify_escrow_update` with exact
+     `WHERE` and `CHECK` bounds and `IntDomain::{Int4, Int8}` range checking (`22003` on PG; float
+     promotion fallback on SQLite).
+  3. `PointUpdate`: single-row PK-only `UPDATE` over literal, bound-parameter, or `col +/- delta`
+     assignments (simultaneous SET evaluation, column affinity, `STRICT`, `NOT NULL` `23502`, and
+     PG `INT2`/`INT4`/`INT8`/`BPCHAR` coercion).
+  4. `PointDelete`: single-row PK-only `DELETE` on `Rowid` or `UniqueIntBe8` (atomic table +
+     index removal under a statement savepoint in explicit transactions).
+  5. `PointInsert`: single-row `INSERT INTO t [(cols...)] VALUES (...)` with lock-free
+     `RowidAllocator` auto-rowid allocation (lazily seeded once from committed max rowid with no
+     SSI tail range read), explicit rowid and `UniqueIntBe8` duplicate-key checks (`23505` /
+     `UNIQUE constraint failed`), and atomic table + index insertion.
+- **Automatic zero-knob contention-triggered escrow (`Switch::execute_direct_delta_update`).**
+  Cold rows execute as 0-VDBE B-link delta patches (`escrow_bamboo::patch_record_int_column` +
+  `Database::put`), avoiding `gate.write()` stalls and slot exhaustion on cold account tables.
+  When a `CommutativeDeltaUpdate` encounters real write contention (`WriteWriteConflict` or
+  PostgreSQL `RowTaken`), `Switch` lazily enables `EscrowTable` with hardware/OS-page-derived
+  capacity (`lanes * (os_page_bytes / size_of::<EscrowSlot>())`, halving on `MemoryBudget`) and
+  attempts `Database::register_escrow_column` (skipped whenever `Storage::copy_counts().kept > 0`
+  so `COLUMNAR` tables never emit `Op::EscrowAdd` refused by `whole_from_redo`). If the conflicting
+  writer already committed, registration succeeds immediately and autocommit / `READ COMMITTED`
+  statements execute `Versioned::escrow_add` without aborting; if the conflicting writer is still
+  open, a bounded `PendingEscrowPromotion` is queued and drained in `Switch::end` immediately after
+  the holder finishes. Recording `Storage::escrow_registered_at` in `has_undurable_read_floor`
+  and requiring `txn.start >= registered_at` before admitting `escrow_add` guarantees that every
+  transaction holding an escrow reservation has `txn.start >= history.floor`, while snapshots
+  predating registration read exact pre-registration MVCC versions from the B-link tree.
+- **Snapshot-exact escrow read overlay across both fast and VDBE paths.** Because `VersionedCursor`
+  reads cells holding pre-registration values (`§16.6`), both `PointSelect` (`Switch::escrow_overrides_for_row`)
+  and VDBE scans/aggregates (`overlay_vdbe_escrow_column` after `Insn::Column`/`Insn::ColumnRange`,
+  plus disabling `leaf_batch_plan` whenever `Switch::has_active_escrow()` is true) overlay live
+  snapshot/own-write escrow values via `Versioned::escrow_value` (or `EscrowSlot::value_at` on
+  autocommit snapshots). This costs one `Acquire` load when escrow is inactive and preserves exact
+  MVCC visibility, savepoint rollbacks, and SSI `keep_point` tracking when active.
+- **Known storage boundary inherited from `§16.6`.** Because `Database::{put, remove, lock}`
+  refuse general writes (`LimboError::InvalidArgument`) on rows with active escrow columns until
+  reopen and escrow-quiescing/unregistration is not yet built in `durable.rs` / `version.rs`, a
+  non-commutative `UPDATE` or `DELETE` targeting an already-promoted hot row before reopen returns
+  that typed `InvalidArgument` refusal rather than silently clobbering committed escrow deltas.
+
+```mermaid
+flowchart LR
+    SQL["SQL AST + Planner IR"] --> DP{"DirectPlan?"}
+    DP -->|No| VDBE["Standard VDBE + cold escrow overlay"]
+    DP -->|PointSelect| PS["0-VDBE PointSelect + escrow overrides"]
+    DP -->|PointUpdate / Delete / Insert| DML["0-VDBE Direct B-link DML"]
+    DP -->|CommutativeDeltaUpdate| REG{"Slot registered?"}
+    REG -->|Yes| ESC["Versioned::escrow_add (lock-free, 0 VDBE)"]
+    REG -->|No| BL["0-VDBE B-link patch_record + put"]
+    BL -->|Conflict / RowTaken| PROMO["Lazy enable_escrow + register_escrow_column / queue on Switch::end"]
+    PROMO --> ESC
+```
+
+**Falsified by.** A 32-thread `tpcb` run against 1 hot branch and 10 tellers across SQLite or
+PostgreSQL whose committed sums diverge (`SUM(bbalance) != SUM(tbalance) != SUM(abalance) !=
+SUM(delta)`), whose `pgbench_history` count drops a committed transaction, whose 5 statements
+execute `> 0` VDBE instructions, whose `Storage::escrow_direct_hits()` remains `0`, or whose sums
+diverge after closing and reopening from disk; any differential VDBE oracle (`ForceVdbeGuard`)
+divergence across missing rows, `NULL`, `NOT NULL` (`23502`), duplicate PK (`23505`), `INT4`/`INT8`
+overflow (`22003`), `CHECK` (`23514`), `WHERE` guards, triggers, FKs, secondary/partial/expression
+indexes, `SAVEPOINT`/`ROLLBACK TO`/`ROLLBACK`, `{ReadCommitted, RepeatableRead, Serializable}` SSI
+write skew, `SyncMode::Deferred` commit/dependency timestamps, `last_insert_rowid()`, or `COLUMNAR`
+visibility (`crates/engine/tests/direct_plan_oltp.rs`).
+
 ## Stages, each measured
 
 1. The buffer pool and the B-link tree, versioned rows, in memory: concurrent inserts and reads

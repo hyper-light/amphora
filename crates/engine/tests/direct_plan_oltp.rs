@@ -1,0 +1,1180 @@
+//! Lane W3-2 (`AC-NS.2.1`, `T-NS.2.6`, `docs/design/engine.md §16.8`):
+//! Unified planner-IR `DirectPlan` (0-VDBE OLTP point reads/writes) + automatic zero-knob
+//! contention-triggered transactional escrow across both SQLite 3.54.1 and PostgreSQL 19.0.
+//!
+//! Covers:
+//! 1. 32-thread `tpcb` workload against 1 hot branch + 10 tellers across both `SqliteDialect`
+//!    (rowid PKs) and `PostgresDialect` (`UniqueIntBe8` PKs + PG-lowered `pg_proc_177`), proving:
+//!    - exact conservation (`SUM(bbalance) == SUM(tbalance) == SUM(abalance) == SUM(delta)`),
+//!    - zero lost updates (`COUNT(*) FROM pgbench_history == committed_txns`),
+//!    - 0 VDBE instructions (`insn_executed` delta == 0) on all 5 statements,
+//!    - non-vacuous automatic escrow hits (`storage.escrow_direct_hits() > 0`) with zero knobs,
+//!    - exact crash/reopen durability from disk.
+//! 2. Differential VDBE oracle (`ForceVdbeGuard`) parity for `CommutativeDeltaUpdate`,
+//!    `PointUpdate`, `PointDelete`, `PointInsert`, and `PointSelect` across:
+//!    - missing rows (`changes == 0`),
+//!    - `NULL` values and `NOT NULL` (`23502` / `Constraint`),
+//!    - duplicate primary keys (`23505` / `UNIQUE constraint failed`) on both `Rowid` and `UniqueIntBe8`,
+//!    - `INT4` / `INT8` overflow (`22003` on PG; SQLite float promotion fallback),
+//!    - `CHECK` constraints (`23514` / `CHECK constraint failed`) and directional `WHERE` guards
+//!      (`changes == 0`) on both cold rows and promoted escrowed rows,
+//!    - triggers, foreign keys, secondary/partial/expression indexes (clean VDBE fallback),
+//!    - `SAVEPOINT` / `ROLLBACK TO` / `ROLLBACK`,
+//!    - `ReadCommitted`, `RepeatableRead`/`Snapshot`, and `Serializable` (SSI write skew),
+//!    - `SyncMode::Deferred` (`last_versioned_commit_ts` / `last_dependency_ts`),
+//!    - `last_insert_rowid()`, `changes()`, `total_changes()`,
+//!    - `COLUMNAR` table visibility after 0-VDBE direct writes.
+
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+
+use amphora_engine::storage::versioned::switch::Level;
+use amphora_engine::{
+    ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenOptions, PlatformIO,
+    PostgresDialect, SqliteDialect, Statement, StepResult, Value,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dialect {
+    Sqlite,
+    Postgres,
+}
+
+const DIALECTS: [Dialect; 2] = [Dialect::Sqlite, Dialect::Postgres];
+
+impl Dialect {
+    fn open_at(self, path: &std::path::Path) -> (Arc<Database>, Arc<Connection>) {
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let opts = match self {
+            Dialect::Sqlite => OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+            Dialect::Postgres => OpenOptions::new(Arc::new(PostgresDialect::new())),
+        };
+        let db = Database::open(io, path.to_str().unwrap(), opts).unwrap();
+        let conn = connect(&db);
+        (db, conn)
+    }
+
+    fn open(self, dir: &tempfile::TempDir) -> (Arc<Database>, Arc<Connection>) {
+        let path = dir.path().join("direct_plan.db");
+        self.open_at(&path)
+    }
+
+    fn param(self, n: usize) -> String {
+        match self {
+            Dialect::Sqlite => format!("?{n}"),
+            Dialect::Postgres => format!("${n}"),
+        }
+    }
+}
+
+fn connect(db: &Arc<Database>) -> Arc<Connection> {
+    db.connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap()
+}
+
+/// Forces every statement executed on `conn` onto the standard VDBE by installing a no-op
+/// progress handler (`no-bolt-ons`: uses an existing public Connection API).
+struct ForceVdbeGuard<'a>(&'a Arc<Connection>);
+
+impl<'a> ForceVdbeGuard<'a> {
+    fn new(conn: &'a Arc<Connection>) -> Self {
+        conn.set_progress_handler(100_000, Some(Box::new(|| false)));
+        Self(conn)
+    }
+}
+
+impl Drop for ForceVdbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_progress_handler(0, None);
+    }
+}
+
+fn p(idx: usize) -> NonZeroUsize {
+    NonZeroUsize::new(idx).unwrap()
+}
+
+/// Drives a prepared DML statement to `Done`, returning `(insn_delta, Result<()>)`.
+fn run_dml(stmt: &mut Statement) -> (u64, Result<(), LimboError>) {
+    let before = stmt.metrics().insn_executed;
+    loop {
+        match stmt.step() {
+            Ok(StepResult::Done) => {
+                let delta = stmt.metrics().insn_executed.saturating_sub(before);
+                return (delta, Ok(()));
+            }
+            Ok(StepResult::Row) => {}
+            Ok(StepResult::IO) | Ok(StepResult::Yield) | Ok(StepResult::Sleep { .. }) => {
+                if let Err(e) = stmt._io().step() {
+                    let delta = stmt.metrics().insn_executed.saturating_sub(before);
+                    return (delta, Err(e));
+                }
+            }
+            Ok(StepResult::Interrupt) => {
+                let delta = stmt.metrics().insn_executed.saturating_sub(before);
+                return (delta, Err(LimboError::Interrupt));
+            }
+            Ok(StepResult::Busy) => {
+                let delta = stmt.metrics().insn_executed.saturating_sub(before);
+                return (delta, Err(LimboError::Busy));
+            }
+            Err(err) => {
+                let delta = stmt.metrics().insn_executed.saturating_sub(before);
+                return (delta, Err(err));
+            }
+        }
+    }
+}
+
+fn query_i64(conn: &Arc<Connection>, sql: &str) -> i64 {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 1, "expected 1 row from `{sql}`, got {rows:?}");
+    rows[0][0]
+        .as_int()
+        .unwrap_or_else(|| panic!("expected int from `{sql}`, got {:?}", rows[0][0]))
+}
+
+fn query_all_debug(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<String>> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    stmt.run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.iter().map(|v| format!("{v:?}")).collect())
+        .collect()
+}
+
+fn error_tag(err: &LimboError) -> String {
+    match err {
+        LimboError::Postgres { sqlstate, .. } => format!("PG:{sqlstate}"),
+        LimboError::Constraint(msg) if msg.contains("NOT NULL") => "SQLITE:NOT_NULL".into(),
+        LimboError::Constraint(msg) if msg.contains("UNIQUE") => "SQLITE:UNIQUE".into(),
+        LimboError::Constraint(msg) if msg.contains("CHECK") => "SQLITE:CHECK".into(),
+        LimboError::Constraint(msg) if msg.contains("FOREIGN KEY") => "SQLITE:FK".into(),
+        LimboError::Constraint(_) => "SQLITE:CONSTRAINT".into(),
+        LimboError::IntegerOverflow => "OVERFLOW".into(),
+        LimboError::SerializationFailure => "SSI".into(),
+        LimboError::WriteWriteConflict => "WWC".into(),
+        LimboError::RowTaken(_) => "ROW_TAKEN".into(),
+        other => format!("OTHER:{other}"),
+    }
+}
+
+/// Seeds the schema cookie cache on `conn` via one VDBE read so subsequent `DirectPlan` runs
+/// execute with 0 VDBE instructions immediately.
+fn warm_cookie(conn: &Arc<Connection>, table: &str) {
+    let mut s = conn
+        .prepare(format!("SELECT COUNT(*) FROM {table}"))
+        .unwrap();
+    let _ = s.run_collect_rows().unwrap();
+}
+
+/// W3-2 (`AC-NS.2.1`, `T-NS.2.6`): 32-thread `tpcb` against 1 hot branch + 10 tellers in BOTH
+/// SQLite 3.54.1 (rowid PKs) and PostgreSQL 19.0 (`UniqueIntBe8` PKs + PG-lowered `pg_proc_177`).
+/// Verifies:
+/// 1. Exact conservation (`SUM(bbalance) == SUM(tbalance) == SUM(abalance) == SUM(delta)`).
+/// 2. Zero lost updates (`COUNT(*) FROM pgbench_history == committed_txns`).
+/// 3. Zero VDBE instructions (`insn_executed == 0`) on ALL 5 statements.
+/// 4. Non-vacuous automatic zero-knob escrow activation (`escrow_direct_hits() > 0`).
+/// 5. Exact crash/reopen durability after closing and reopening from disk.
+#[test]
+fn tpcb_32_threads_hot_branch_0_vdbe_auto_escrow_conservation_and_reopen_durability() {
+    const THREADS: usize = 32;
+    const TXNS_PER_THREAD: usize = 20;
+    const ACCOUNTS: i64 = 1000;
+    const TELLERS: i64 = 10;
+
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("tpcb_{dialect:?}.db"));
+        let expected_sum: i64;
+        let expected_txns: i64;
+
+        {
+            let (db, setup) = dialect.open_at(&path);
+            let int_pk = match dialect {
+                Dialect::Sqlite => "INTEGER PRIMARY KEY",
+                Dialect::Postgres => "INT PRIMARY KEY",
+            };
+            setup
+                .execute(format!(
+                    "CREATE TABLE pgbench_branches (bid {int_pk}, bbalance INT NOT NULL, filler TEXT)"
+                ))
+                .unwrap();
+            setup
+                .execute(format!(
+                    "CREATE TABLE pgbench_tellers (tid {int_pk}, bid INT NOT NULL, tbalance INT NOT NULL, filler TEXT)"
+                ))
+                .unwrap();
+            setup
+                .execute(format!(
+                    "CREATE TABLE pgbench_accounts (aid {int_pk}, bid INT NOT NULL, abalance INT NOT NULL, filler TEXT)"
+                ))
+                .unwrap();
+            setup
+                .execute(
+                    "CREATE TABLE pgbench_history (tid INT, bid INT, aid INT, delta INT, mtime INT)",
+                )
+                .unwrap();
+
+            setup.execute("BEGIN").unwrap();
+            setup
+                .execute("INSERT INTO pgbench_branches VALUES (1, 0, 'b1')")
+                .unwrap();
+            for tid in 1..=TELLERS {
+                setup
+                    .execute(format!(
+                        "INSERT INTO pgbench_tellers VALUES ({tid}, 1, 0, 't{tid}')"
+                    ))
+                    .unwrap();
+            }
+            for aid in 1..=ACCOUNTS {
+                setup
+                    .execute(format!(
+                        "INSERT INTO pgbench_accounts VALUES ({aid}, 1, 0, 'a{aid}')"
+                    ))
+                    .unwrap();
+            }
+            setup.execute("COMMIT").unwrap();
+
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let total_delta = Arc::new(AtomicU64::new(0));
+            let total_commits = Arc::new(AtomicU64::new(0));
+            let total_vdbe_insns = Arc::new(AtomicU64::new(0));
+
+            // For Postgres, use the exact PG-19 lowered `pg_proc_177` (int4pl) form for updates
+            // to prove DirectPlan normalizes PG lowered arithmetic procs into escrow deltas.
+            let upd_acct_sql = match dialect {
+                Dialect::Sqlite => {
+                    "UPDATE pgbench_accounts SET abalance = abalance + ?1 WHERE aid = ?2"
+                }
+                Dialect::Postgres => {
+                    "UPDATE \"pgbench_accounts\" SET \"abalance\" = pg_proc_177(\"abalance\", ?1) WHERE (\"aid\" = ?2)"
+                }
+            };
+            let sel_acct_sql = match dialect {
+                Dialect::Sqlite => "SELECT abalance FROM pgbench_accounts WHERE aid = ?1",
+                Dialect::Postgres => {
+                    "SELECT \"abalance\" FROM \"pgbench_accounts\" WHERE (\"aid\" = ?1)"
+                }
+            };
+            let upd_teller_sql = match dialect {
+                Dialect::Sqlite => {
+                    "UPDATE pgbench_tellers SET tbalance = tbalance + ?1 WHERE tid = ?2"
+                }
+                Dialect::Postgres => {
+                    "UPDATE \"pgbench_tellers\" SET \"tbalance\" = pg_proc_177(\"tbalance\", ?1) WHERE (\"tid\" = ?2)"
+                }
+            };
+            let upd_branch_sql = match dialect {
+                Dialect::Sqlite => {
+                    "UPDATE pgbench_branches SET bbalance = bbalance + ?1 WHERE bid = ?2"
+                }
+                Dialect::Postgres => {
+                    "UPDATE \"pgbench_branches\" SET \"bbalance\" = pg_proc_177(\"bbalance\", ?1) WHERE (\"bid\" = ?2)"
+                }
+            };
+            let ins_hist_sql =
+                "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES (?1, ?2, ?3, ?4, ?5)";
+
+            std::thread::scope(|scope| {
+                for tid_idx in 0..THREADS {
+                    let db = Arc::clone(&db);
+                    let barrier = Arc::clone(&barrier);
+                    let total_delta = Arc::clone(&total_delta);
+                    let total_commits = Arc::clone(&total_commits);
+                    let total_vdbe_insns = Arc::clone(&total_vdbe_insns);
+                    scope.spawn(move || {
+                        let conn = connect(&db);
+                        if dialect == Dialect::Postgres {
+                            conn.set_isolation(Level::ReadCommitted);
+                        }
+                        warm_cookie(&conn, "pgbench_branches");
+
+                        let mut stmt_upd_acct = conn.prepare(upd_acct_sql).unwrap();
+                        let mut stmt_sel_acct = conn.prepare(sel_acct_sql).unwrap();
+                        let mut stmt_upd_teller = conn.prepare(upd_teller_sql).unwrap();
+                        let mut stmt_upd_branch = conn.prepare(upd_branch_sql).unwrap();
+                        let mut stmt_ins_hist = conn.prepare(ins_hist_sql).unwrap();
+
+                        barrier.wait();
+
+                        let mut committed = 0usize;
+                        let mut sum_delta = 0i64;
+                        let mut attempt = 0usize;
+                        while committed < TXNS_PER_THREAD {
+                            attempt += 1;
+                            // Disjoint account range per thread so accounts stay uncontended while
+                            // 1 branch and 10 tellers experience extreme 32-thread hot contention.
+                            let aid = (tid_idx as i64) * 30 + ((committed as i64) % 30) + 1;
+                            let tid = ((tid_idx + committed) as i64 % TELLERS) + 1;
+                            let bid = 1i64;
+                            let delta = ((tid_idx as i64 + 1) * 10) + (committed as i64);
+                            let mtime = (tid_idx * 1000 + committed) as i64;
+
+                            conn.execute("BEGIN").unwrap();
+                            let tx_res: Result<(), LimboError> = (|| {
+                                stmt_upd_acct.reset()?;
+                                stmt_upd_acct.bind_at(p(1), Value::from_i64(delta))?;
+                                stmt_upd_acct.bind_at(p(2), Value::from_i64(aid))?;
+                                let (d1, r1) = run_dml(&mut stmt_upd_acct);
+                                r1?;
+                                total_vdbe_insns.fetch_add(d1, Ordering::Relaxed);
+
+                                stmt_sel_acct.reset()?;
+                                stmt_sel_acct.bind_at(p(1), Value::from_i64(aid))?;
+                                let sel_before = stmt_sel_acct.metrics().insn_executed;
+                                let rows = stmt_sel_acct.run_collect_rows()?;
+                                let d2 = stmt_sel_acct
+                                    .metrics()
+                                    .insn_executed
+                                    .saturating_sub(sel_before);
+                                total_vdbe_insns.fetch_add(d2, Ordering::Relaxed);
+                                assert_eq!(rows.len(), 1);
+
+                                stmt_upd_teller.reset()?;
+                                stmt_upd_teller.bind_at(p(1), Value::from_i64(delta))?;
+                                stmt_upd_teller.bind_at(p(2), Value::from_i64(tid))?;
+                                let (d3, r3) = run_dml(&mut stmt_upd_teller);
+                                r3?;
+                                total_vdbe_insns.fetch_add(d3, Ordering::Relaxed);
+
+                                stmt_upd_branch.reset()?;
+                                stmt_upd_branch.bind_at(p(1), Value::from_i64(delta))?;
+                                stmt_upd_branch.bind_at(p(2), Value::from_i64(bid))?;
+                                let (d4, r4) = run_dml(&mut stmt_upd_branch);
+                                r4?;
+                                total_vdbe_insns.fetch_add(d4, Ordering::Relaxed);
+
+                                stmt_ins_hist.reset()?;
+                                stmt_ins_hist.bind_at(p(1), Value::from_i64(tid))?;
+                                stmt_ins_hist.bind_at(p(2), Value::from_i64(bid))?;
+                                stmt_ins_hist.bind_at(p(3), Value::from_i64(aid))?;
+                                stmt_ins_hist.bind_at(p(4), Value::from_i64(delta))?;
+                                stmt_ins_hist.bind_at(p(5), Value::from_i64(mtime))?;
+                                let (d5, r5) = run_dml(&mut stmt_ins_hist);
+                                r5?;
+                                total_vdbe_insns.fetch_add(d5, Ordering::Relaxed);
+
+                                conn.execute("COMMIT")?;
+                                Ok(())
+                            })();
+
+                            match tx_res {
+                                Ok(()) => {
+                                    committed += 1;
+                                    sum_delta += delta;
+                                }
+                                Err(
+                                    LimboError::WriteWriteConflict
+                                    | LimboError::RowTaken(_)
+                                    | LimboError::SerializationFailure,
+                                ) => {
+                                    // Roll back if still in an explicit txn (e.g., PG RowTaken).
+                                    if !conn.get_auto_commit() {
+                                        let _ = conn.execute("ROLLBACK");
+                                    }
+                                    assert!(
+                                        attempt < TXNS_PER_THREAD * 200,
+                                        "{dialect:?} thread {tid_idx}: excessive conflict retries ({attempt})"
+                                    );
+                                    std::thread::yield_now();
+                                }
+                                Err(other) => {
+                                    panic!("{dialect:?} thread {tid_idx} unexpected error: {other}")
+                                }
+                            }
+                        }
+
+                        total_delta.fetch_add(sum_delta as u64, Ordering::Relaxed);
+                        total_commits.fetch_add(committed as u64, Ordering::Relaxed);
+                    });
+                }
+            });
+
+            expected_sum = total_delta.load(Ordering::Acquire) as i64;
+            expected_txns = total_commits.load(Ordering::Acquire) as i64;
+            assert_eq!(expected_txns, (THREADS * TXNS_PER_THREAD) as i64);
+
+            // Non-vacuity #1: ZERO VDBE instructions executed across ALL 5 statements!
+            assert_eq!(
+                total_vdbe_insns.load(Ordering::Acquire),
+                0,
+                "{dialect:?}: all 5 tpcb statements must execute with 0 VDBE instructions"
+            );
+
+            // Non-vacuity #2: automatic zero-knob escrow activated on hot branch/tellers!
+            let escrow_hits = setup.versioned_storage().unwrap().escrow_direct_hits();
+            assert!(
+                escrow_hits > 0,
+                "{dialect:?}: expected non-vacuous automatic escrow hits (> 0) under 32-thread contention, got {escrow_hits}"
+            );
+
+            // Conservation check BEFORE reopen (reads through both PointSelect & VDBE SUM scan).
+            let branch_sum = query_i64(&setup, "SELECT SUM(bbalance) FROM pgbench_branches");
+            let teller_sum = query_i64(&setup, "SELECT SUM(tbalance) FROM pgbench_tellers");
+            let acct_sum = query_i64(&setup, "SELECT SUM(abalance) FROM pgbench_accounts");
+            let hist_sum = query_i64(&setup, "SELECT SUM(delta) FROM pgbench_history");
+            let hist_cnt = query_i64(&setup, "SELECT COUNT(*) FROM pgbench_history");
+            let branch_point = query_i64(
+                &setup,
+                "SELECT bbalance FROM pgbench_branches WHERE bid = 1",
+            );
+
+            assert_eq!(branch_sum, expected_sum, "{dialect:?}: branch SUM mismatch");
+            assert_eq!(
+                branch_point, expected_sum,
+                "{dialect:?}: branch point-select mismatch"
+            );
+            assert_eq!(teller_sum, expected_sum, "{dialect:?}: teller SUM mismatch");
+            assert_eq!(acct_sum, expected_sum, "{dialect:?}: account SUM mismatch");
+            assert_eq!(hist_sum, expected_sum, "{dialect:?}: history SUM mismatch");
+            assert_eq!(
+                hist_cnt, expected_txns,
+                "{dialect:?}: history COUNT mismatch (lost updates!)"
+            );
+        }
+
+        // Crash / reopen durability: reopen from disk and re-verify exact conservation!
+        {
+            let (_db, reopened) = dialect.open_at(&path);
+            let branch_sum = query_i64(&reopened, "SELECT SUM(bbalance) FROM pgbench_branches");
+            let teller_sum = query_i64(&reopened, "SELECT SUM(tbalance) FROM pgbench_tellers");
+            let acct_sum = query_i64(&reopened, "SELECT SUM(abalance) FROM pgbench_accounts");
+            let hist_sum = query_i64(&reopened, "SELECT SUM(delta) FROM pgbench_history");
+            let hist_cnt = query_i64(&reopened, "SELECT COUNT(*) FROM pgbench_history");
+
+            assert_eq!(
+                branch_sum, expected_sum,
+                "{dialect:?}: reopened branch SUM mismatch"
+            );
+            assert_eq!(
+                teller_sum, expected_sum,
+                "{dialect:?}: reopened teller SUM mismatch"
+            );
+            assert_eq!(
+                acct_sum, expected_sum,
+                "{dialect:?}: reopened account SUM mismatch"
+            );
+            assert_eq!(
+                hist_sum, expected_sum,
+                "{dialect:?}: reopened history SUM mismatch"
+            );
+            assert_eq!(
+                hist_cnt, expected_txns,
+                "{dialect:?}: reopened history COUNT mismatch"
+            );
+        }
+    }
+}
+
+/// W3-2 (`AC-NS.2.1`): Differential VDBE oracle (`ForceVdbeGuard`) parity across BOTH SQLite and
+/// PostgreSQL for `PointInsert`, `PointUpdate`, `CommutativeDeltaUpdate`, `PointDelete`, and
+/// `PointSelect` covering: missing rows, NULL, NOT NULL (`23502`), UNIQUE duplicate PK (`23505`),
+/// INT4/INT8 overflow (`22003` vs SQLite float fallback), CHECK (`23514`), and WHERE guards
+/// (`changes == 0`).
+#[test]
+fn differential_vdbe_oracle_parity_across_dml_errors_nulls_overflow_and_guards() {
+    for dialect in DIALECTS {
+        let dir_direct = tempfile::tempdir().unwrap();
+        let dir_oracle = tempfile::tempdir().unwrap();
+        let (_db_d, direct) = dialect.open(&dir_direct);
+        let (_db_o, oracle) = dialect.open(&dir_oracle);
+
+        let setup_ddl = |conn: &Arc<Connection>| {
+            let pk = match dialect {
+                Dialect::Sqlite => "INTEGER PRIMARY KEY",
+                Dialect::Postgres => "INT PRIMARY KEY",
+            };
+            conn.execute(format!(
+                "CREATE TABLE acct (id {pk}, bal INT CHECK (bal >= 0), nn INT NOT NULL, label TEXT)"
+            ))
+            .unwrap();
+            conn.execute(format!("CREATE TABLE kv (id {pk}, name TEXT NOT NULL)"))
+                .unwrap();
+            conn.execute("CREATE TABLE log (k INT, v INT NOT NULL)")
+                .unwrap();
+            conn.execute("INSERT INTO acct VALUES (1, 100, 10, 'one'), (2, NULL, 20, 'two')")
+                .unwrap();
+            conn.execute("INSERT INTO kv VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            warm_cookie(conn, "acct");
+        };
+        setup_ddl(&direct);
+        setup_ddl(&oracle);
+
+        let _vdbe = ForceVdbeGuard::new(&oracle);
+
+        let p1 = dialect.param(1);
+        let p2 = dialect.param(2);
+        let p3 = dialect.param(3);
+        let p4 = dialect.param(4);
+
+        // Helper comparing direct (0-VDBE when `expect_zero_vdbe`) against VDBE oracle.
+        let compare_dml = |sql: &str, binds: &[Value], expect_zero_vdbe: bool, label: &str| {
+            let mut s_d = direct.prepare(sql).unwrap();
+            let mut s_o = oracle.prepare(sql).unwrap();
+            for (i, val) in binds.iter().enumerate() {
+                s_d.bind_at(p(i + 1), val.clone()).unwrap();
+                s_o.bind_at(p(i + 1), val.clone()).unwrap();
+            }
+            let (insns_d, res_d) = run_dml(&mut s_d);
+            let (insns_o, res_o) = run_dml(&mut s_o);
+            assert!(insns_o > 0, "{dialect:?} {label}: oracle must use VDBE");
+            if expect_zero_vdbe {
+                assert_eq!(
+                    insns_d, 0,
+                    "{dialect:?} {label}: direct path must execute 0 VDBE insns, got {insns_d}"
+                );
+            }
+            match (&res_d, &res_o) {
+                (Ok(()), Ok(())) => {
+                    assert_eq!(
+                        direct.changes(),
+                        oracle.changes(),
+                        "{dialect:?} {label}: changes() mismatch"
+                    );
+                }
+                (Err(ed), Err(eo)) => {
+                    assert_eq!(
+                        error_tag(ed),
+                        error_tag(eo),
+                        "{dialect:?} {label}: error mismatch direct={ed:?} oracle={eo:?}"
+                    );
+                }
+                _ => panic!(
+                    "{dialect:?} {label}: outcome mismatch direct={res_d:?} oracle={res_o:?}"
+                ),
+            }
+            assert_eq!(
+                query_all_debug(&direct, "SELECT id, bal, nn, label FROM acct ORDER BY id"),
+                query_all_debug(&oracle, "SELECT id, bal, nn, label FROM acct ORDER BY id"),
+                "{dialect:?} {label}: acct table diverged"
+            );
+            assert_eq!(
+                query_all_debug(&direct, "SELECT k, v FROM log ORDER BY rowid"),
+                query_all_debug(&oracle, "SELECT k, v FROM log ORDER BY rowid"),
+                "{dialect:?} {label}: log table diverged"
+            );
+        };
+
+        // 1. PointInsert: 0-VDBE on non-CHECK tables (`kv` with PK + `log` auto-rowid) across
+        //    normal insert, duplicate PK (23505 / UNIQUE), NOT NULL (23502 / Constraint), and
+        //    last_insert_rowid() parity; plus CHECK-table (`acct`) VDBE fallback parity.
+        let ins_kv = format!("INSERT INTO kv VALUES ({p1}, {p2})");
+        compare_dml(
+            &ins_kv,
+            &[Value::from_i64(3), Value::from_text("three")],
+            true,
+            "insert_kv_ok",
+        );
+        compare_dml(
+            &ins_kv,
+            &[Value::from_i64(3), Value::from_text("dup")],
+            true,
+            "insert_kv_dup_pk",
+        );
+        compare_dml(
+            &ins_kv,
+            &[Value::from_i64(4), Value::Null],
+            true,
+            "insert_kv_not_null",
+        );
+        let ins_acct = format!("INSERT INTO acct VALUES ({p1}, {p2}, {p3}, {p4})");
+        compare_dml(
+            &ins_acct,
+            &[
+                Value::from_i64(3),
+                Value::from_i64(50),
+                Value::from_i64(30),
+                Value::from_text("three"),
+            ],
+            false,
+            "insert_acct_check_fallback_ok",
+        );
+        compare_dml(
+            &ins_acct,
+            &[
+                Value::from_i64(3),
+                Value::from_i64(60),
+                Value::from_i64(31),
+                Value::from_text("dup"),
+            ],
+            false,
+            "insert_acct_dup_pk",
+        );
+        compare_dml(
+            &ins_acct,
+            &[
+                Value::from_i64(4),
+                Value::from_i64(60),
+                Value::Null,
+                Value::from_text("null_nn"),
+            ],
+            false,
+            "insert_acct_not_null",
+        );
+        let ins_log = format!("INSERT INTO log (k, v) VALUES ({p1}, {p2})");
+        compare_dml(
+            &ins_log,
+            &[Value::from_i64(7), Value::from_i64(77)],
+            true,
+            "insert_auto_rowid",
+        );
+        assert_eq!(
+            direct.last_insert_rowid(),
+            oracle.last_insert_rowid(),
+            "{dialect:?}: last_insert_rowid mismatch"
+        );
+
+        // 2. CommutativeDeltaUpdate: normal, missing row (changes == 0), NULL col (stays NULL,
+        //    changes == 1), CHECK violation (23514 / Constraint), WHERE guard false (changes == 0),
+        //    INT4 overflow (PG 22003 via lowered pg_proc_177) / INT8 overflow (SQLite float fallback).
+        let delta_sql = match dialect {
+            Dialect::Sqlite => format!("UPDATE acct SET bal = bal + {p1} WHERE id = {p2}"),
+            Dialect::Postgres => {
+                format!("UPDATE acct SET bal = pg_proc_177(bal, {p1}) WHERE id = {p2}")
+            }
+        };
+        compare_dml(
+            &delta_sql,
+            &[Value::from_i64(25), Value::from_i64(1)],
+            true,
+            "delta_add_ok",
+        );
+        compare_dml(
+            &delta_sql,
+            &[Value::from_i64(25), Value::from_i64(999)],
+            true,
+            "delta_missing_row",
+        );
+        compare_dml(
+            &delta_sql,
+            &[Value::from_i64(25), Value::from_i64(2)],
+            true,
+            "delta_null_col",
+        );
+        compare_dml(
+            &delta_sql,
+            &[Value::from_i64(-500), Value::from_i64(1)],
+            true,
+            "delta_check_violation",
+        );
+        let guard_sql = format!("UPDATE acct SET bal = bal - {p1} WHERE id = {p2} AND bal >= {p1}");
+        compare_dml(
+            &guard_sql,
+            &[Value::from_i64(500), Value::from_i64(1)],
+            true,
+            "delta_where_guard_false",
+        );
+        compare_dml(
+            &guard_sql,
+            &[Value::from_i64(25), Value::from_i64(1)],
+            true,
+            "delta_where_guard_true",
+        );
+
+        // Overflow parity: PG INT4 raises 22003 with 0 VDBE insns; SQLite promotes i64 overflow
+        // cleanly via VDBE fallback.
+        if dialect == Dialect::Postgres {
+            compare_dml(
+                &delta_sql,
+                &[Value::from_i64(i64::from(i32::MAX)), Value::from_i64(1)],
+                true,
+                "pg_int4_overflow_22003",
+            );
+        } else {
+            compare_dml(
+                &delta_sql,
+                &[Value::from_i64(i64::MAX), Value::from_i64(1)],
+                false,
+                "sqlite_int8_overflow_float_fallback",
+            );
+            // Restore row 1 back to integer 100 for remaining checks.
+            direct
+                .execute("UPDATE acct SET bal = 100 WHERE id = 1")
+                .unwrap();
+            oracle
+                .execute("UPDATE acct SET bal = 100 WHERE id = 1")
+                .unwrap();
+        }
+
+        // 3. PointUpdate: non-CHECK table `kv` (update text + NOT NULL violation + missing row).
+        let upd_kv = format!("UPDATE kv SET name = {p1} WHERE id = {p2}");
+        compare_dml(
+            &upd_kv,
+            &[Value::from_text("alpha"), Value::from_i64(1)],
+            true,
+            "point_update_ok",
+        );
+        compare_dml(
+            &upd_kv,
+            &[Value::from_text("ghost"), Value::from_i64(999)],
+            true,
+            "point_update_missing",
+        );
+        compare_dml(
+            &upd_kv,
+            &[Value::Null, Value::from_i64(1)],
+            true,
+            "point_update_not_null",
+        );
+        assert_eq!(
+            query_all_debug(&direct, "SELECT id, name FROM kv ORDER BY id"),
+            query_all_debug(&oracle, "SELECT id, name FROM kv ORDER BY id"),
+            "{dialect:?}: kv diverged after point updates"
+        );
+
+        // 4. PointDelete: existing row + missing row.
+        let del_kv = format!("DELETE FROM kv WHERE id = {p1}");
+        compare_dml(&del_kv, &[Value::from_i64(2)], true, "point_delete_ok");
+        compare_dml(
+            &del_kv,
+            &[Value::from_i64(999)],
+            true,
+            "point_delete_missing",
+        );
+        assert_eq!(
+            query_all_debug(&direct, "SELECT id, name FROM kv ORDER BY id"),
+            query_all_debug(&oracle, "SELECT id, name FROM kv ORDER BY id"),
+            "{dialect:?}: kv diverged after point deletes"
+        );
+    }
+}
+
+/// W3-2 (`AC-NS.2.1`): Tables with triggers, foreign keys, secondary indexes, partial indexes, or
+/// expression indexes must cleanly decline `DirectPlan` and execute identically to VDBE.
+#[test]
+fn direct_plan_declines_triggers_foreign_keys_and_secondary_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = Dialect::Sqlite.open(&dir);
+
+    // 1. Trigger must fire on INSERT/UPDATE/DELETE.
+    conn.execute("CREATE TABLE src (id INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    conn.execute("CREATE TABLE audit (op TEXT, k INTEGER)")
+        .unwrap();
+    conn.execute(
+        "CREATE TRIGGER tr_ins AFTER INSERT ON src BEGIN INSERT INTO audit VALUES ('I', NEW.id); END",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE TRIGGER tr_upd AFTER UPDATE ON src BEGIN INSERT INTO audit VALUES ('U', NEW.id); END",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE TRIGGER tr_del AFTER DELETE ON src BEGIN INSERT INTO audit VALUES ('D', OLD.id); END",
+    )
+    .unwrap();
+    warm_cookie(&conn, "src");
+
+    let mut ins = conn.prepare("INSERT INTO src VALUES (?1, ?2)").unwrap();
+    ins.bind_at(p(1), Value::from_i64(1)).unwrap();
+    ins.bind_at(p(2), Value::from_i64(10)).unwrap();
+    let (d_ins, r_ins) = run_dml(&mut ins);
+    r_ins.unwrap();
+    assert!(d_ins > 0, "trigger table must decline DirectPlan INSERT");
+
+    let mut upd = conn
+        .prepare("UPDATE src SET v = v + ?1 WHERE id = ?2")
+        .unwrap();
+    upd.bind_at(p(1), Value::from_i64(5)).unwrap();
+    upd.bind_at(p(2), Value::from_i64(1)).unwrap();
+    let (d_upd, r_upd) = run_dml(&mut upd);
+    r_upd.unwrap();
+    assert!(d_upd > 0, "trigger table must decline DirectPlan UPDATE");
+
+    let mut del = conn.prepare("DELETE FROM src WHERE id = ?1").unwrap();
+    del.bind_at(p(1), Value::from_i64(1)).unwrap();
+    let (d_del, r_del) = run_dml(&mut del);
+    r_del.unwrap();
+    assert!(d_del > 0, "trigger table must decline DirectPlan DELETE");
+
+    assert_eq!(
+        query_all_debug(&conn, "SELECT op, k FROM audit ORDER BY rowid"),
+        vec![
+            vec![
+                "Text(Text { value: \"I\", subtype: Text })",
+                "Numeric(Integer(1))"
+            ],
+            vec![
+                "Text(Text { value: \"U\", subtype: Text })",
+                "Numeric(Integer(1))"
+            ],
+            vec![
+                "Text(Text { value: \"D\", subtype: Text })",
+                "Numeric(Integer(1))"
+            ],
+        ]
+    );
+
+    // 2. Foreign keys must be enforced (parent & child decline DirectPlan).
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))")
+        .unwrap();
+    conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+    conn.execute("INSERT INTO child VALUES (10, 1)").unwrap();
+    warm_cookie(&conn, "parent");
+
+    let mut bad_child = conn.prepare("INSERT INTO child VALUES (?1, ?2)").unwrap();
+    bad_child.bind_at(p(1), Value::from_i64(11)).unwrap();
+    bad_child.bind_at(p(2), Value::from_i64(999)).unwrap();
+    let (d_fk_ins, r_fk_ins) = run_dml(&mut bad_child);
+    assert!(d_fk_ins > 0, "FK child must decline DirectPlan INSERT");
+    assert!(r_fk_ins.is_err(), "FK violation must fail");
+
+    let mut bad_parent_del = conn.prepare("DELETE FROM parent WHERE id = ?1").unwrap();
+    bad_parent_del.bind_at(p(1), Value::from_i64(1)).unwrap();
+    let (d_fk_del, r_fk_del) = run_dml(&mut bad_parent_del);
+    assert!(d_fk_del > 0, "FK parent must decline DirectPlan DELETE");
+    assert!(r_fk_del.is_err(), "FK parent delete must fail");
+
+    // 3. Secondary / partial / expression indexes must stay consistent via VDBE fallback.
+    conn.execute("CREATE TABLE indexed (id INTEGER PRIMARY KEY, v INTEGER, name TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX idx_partial ON indexed(v) WHERE v > 0")
+        .unwrap();
+    conn.execute("CREATE INDEX idx_expr ON indexed(lower(name))")
+        .unwrap();
+    conn.execute("INSERT INTO indexed VALUES (1, 10, 'Hello')")
+        .unwrap();
+    warm_cookie(&conn, "indexed");
+
+    let mut upd_idx = conn
+        .prepare("UPDATE indexed SET v = v + ?1 WHERE id = ?2")
+        .unwrap();
+    upd_idx.bind_at(p(1), Value::from_i64(5)).unwrap();
+    upd_idx.bind_at(p(2), Value::from_i64(1)).unwrap();
+    let (d_idx, r_idx) = run_dml(&mut upd_idx);
+    r_idx.unwrap();
+    assert!(d_idx > 0, "indexed table must decline DirectPlan UPDATE");
+    assert_eq!(query_i64(&conn, "SELECT id FROM indexed WHERE v = 15"), 1);
+}
+
+/// W3-2 (`AC-NS.2.1`): `SAVEPOINT`, `ROLLBACK TO`, `ROLLBACK`, `ReadCommitted`, `RepeatableRead`,
+/// `Serializable` (SSI write skew), and `SyncMode::Deferred` commit/dependency timestamps across
+/// direct 0-VDBE writes and promoted escrow rows.
+#[test]
+fn savepoints_isolation_ssi_write_skew_and_deferred_sync_on_direct_writes_and_escrow() {
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = dialect.open(&dir);
+        let pk = match dialect {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+        conn.execute(format!(
+            "CREATE TABLE acct (id {pk}, bal INT NOT NULL CHECK (bal >= 0))"
+        ))
+        .unwrap();
+        conn.execute("INSERT INTO acct VALUES (1, 100), (2, 100)")
+            .unwrap();
+        warm_cookie(&conn, "acct");
+
+        // Trigger automatic escrow on row 1 via a 2-thread conflict on a hot counter.
+        {
+            let b = Arc::new(Barrier::new(2));
+            let db1 = Arc::clone(&db);
+            let db2 = Arc::clone(&db);
+            let b1 = Arc::clone(&b);
+            let b2 = Arc::clone(&b);
+            let t1 = std::thread::spawn(move || {
+                let c = connect(&db1);
+                warm_cookie(&c, "acct");
+                c.execute("BEGIN").unwrap();
+                let mut s = c
+                    .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                    .unwrap();
+                s.bind_at(p(1), Value::from_i64(1)).unwrap();
+                s.bind_at(p(2), Value::from_i64(1)).unwrap();
+                let (_, res) = run_dml(&mut s);
+                res.unwrap();
+                b1.wait();
+                // Wait briefly for peer to hit conflict and queue promotion, then commit.
+                b1.wait();
+                c.execute("COMMIT").unwrap();
+            });
+            let t2 = std::thread::spawn(move || {
+                let c = connect(&db2);
+                warm_cookie(&c, "acct");
+                b2.wait();
+                let mut s = c
+                    .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                    .unwrap();
+                s.bind_at(p(1), Value::from_i64(1)).unwrap();
+                s.bind_at(p(2), Value::from_i64(1)).unwrap();
+                let (_, res) = run_dml(&mut s);
+                assert!(
+                    res.is_err(),
+                    "{dialect:?}: concurrent writer should collide on unescrowed row"
+                );
+                b2.wait();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        }
+        // Now row 1 is automatically promoted to escrow; verify next delta hits escrow with 0 VDBE!
+        {
+            let mut s = conn
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            s.bind_at(p(1), Value::from_i64(9)).unwrap();
+            s.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (insns, res) = run_dml(&mut s);
+            res.unwrap();
+            assert_eq!(insns, 0);
+            assert!(conn.versioned_storage().unwrap().escrow_direct_hits() > 0);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 110);
+        }
+
+        // 1. CHECK (23514) and WHERE guard false (changes == 0) on promoted escrowed row 1!
+        {
+            let mut s_chk = conn
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            s_chk.bind_at(p(1), Value::from_i64(-200)).unwrap();
+            s_chk.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (insns, res) = run_dml(&mut s_chk);
+            assert_eq!(insns, 0);
+            assert_eq!(error_tag(&res.unwrap_err()), "SQLITE:CHECK");
+
+            let mut s_where = conn
+                .prepare("UPDATE acct SET bal = bal - ?1 WHERE id = ?2 AND bal >= ?1")
+                .unwrap();
+            s_where.bind_at(p(1), Value::from_i64(500)).unwrap();
+            s_where.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (insns, res) = run_dml(&mut s_where);
+            res.unwrap();
+            assert_eq!(insns, 0);
+            assert_eq!(conn.changes(), 0);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 110);
+        }
+
+        // 2. SAVEPOINT / ROLLBACK TO / ROLLBACK on escrowed row 1 + cold row 2.
+        {
+            conn.execute("BEGIN").unwrap();
+            let mut upd = conn
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            upd.bind_at(p(1), Value::from_i64(5)).unwrap();
+            upd.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (i1, r1) = run_dml(&mut upd);
+            r1.unwrap();
+            assert_eq!(i1, 0);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 115);
+
+            conn.execute("SAVEPOINT sp1").unwrap();
+            upd.reset().unwrap();
+            upd.bind_at(p(1), Value::from_i64(50)).unwrap();
+            upd.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (i2, r2) = run_dml(&mut upd);
+            r2.unwrap();
+            assert_eq!(i2, 0);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 165);
+
+            conn.execute("ROLLBACK TO sp1").unwrap();
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"),
+                115,
+                "{dialect:?}: ROLLBACK TO must undo escrowed delta after savepoint"
+            );
+            conn.execute("RELEASE sp1").unwrap();
+            conn.execute("COMMIT").unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 115);
+
+            // Full ROLLBACK hides escrowed delta completely.
+            conn.execute("BEGIN").unwrap();
+            upd.reset().unwrap();
+            upd.bind_at(p(1), Value::from_i64(40)).unwrap();
+            upd.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (_, r3) = run_dml(&mut upd);
+            r3.unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 155);
+            conn.execute("ROLLBACK").unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 115);
+        }
+
+        // 3. RepeatableRead hides concurrent escrowed commit; ReadCommitted sees it on renew_snapshot().
+        {
+            let reader = connect(&db);
+            let writer = connect(&db);
+            warm_cookie(&reader, "acct");
+            warm_cookie(&writer, "acct");
+
+            reader.set_isolation(Level::RepeatableRead);
+            reader.execute("BEGIN").unwrap();
+            let snap_before = query_i64(&reader, "SELECT bal FROM acct WHERE id = 1");
+            assert_eq!(snap_before, 115);
+
+            let mut w_upd = writer
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            w_upd.bind_at(p(1), Value::from_i64(10)).unwrap();
+            w_upd.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (iw, rw) = run_dml(&mut w_upd);
+            rw.unwrap();
+            assert_eq!(iw, 0);
+
+            assert_eq!(
+                query_i64(&reader, "SELECT bal FROM acct WHERE id = 1"),
+                115,
+                "{dialect:?}: RepeatableRead must see pre-commit escrow snapshot"
+            );
+            reader.execute("COMMIT").unwrap();
+
+            reader.set_isolation(Level::ReadCommitted);
+            reader.execute("BEGIN").unwrap();
+            assert_eq!(query_i64(&reader, "SELECT bal FROM acct WHERE id = 1"), 125);
+            w_upd.reset().unwrap();
+            w_upd.bind_at(p(1), Value::from_i64(5)).unwrap();
+            w_upd.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (_, rw2) = run_dml(&mut w_upd);
+            rw2.unwrap();
+            reader.renew_snapshot().unwrap();
+            assert_eq!(
+                query_i64(&reader, "SELECT bal FROM acct WHERE id = 1"),
+                130,
+                "{dialect:?}: ReadCommitted must see concurrent escrowed commit after renew_snapshot"
+            );
+            reader.execute("COMMIT").unwrap();
+        }
+
+        // 4. Serializable SSI write skew: T1 reads row 1 & writes row 2, T2 reads row 2 & writes
+        //    escrowed row 1 -> second commit MUST fail with SerializationFailure!
+        {
+            let c1 = connect(&db);
+            let c2 = connect(&db);
+            c1.set_isolation(Level::Serializable);
+            c2.set_isolation(Level::Serializable);
+            warm_cookie(&c1, "acct");
+            warm_cookie(&c2, "acct");
+
+            c1.execute("BEGIN").unwrap();
+            c2.execute("BEGIN").unwrap();
+            let r1 = query_i64(&c1, "SELECT bal FROM acct WHERE id = 1");
+            let r2 = query_i64(&c2, "SELECT bal FROM acct WHERE id = 2");
+            assert_eq!(r1, 130);
+            assert_eq!(r2, 100);
+
+            let mut u1 = c1
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            u1.bind_at(p(1), Value::from_i64(1)).unwrap();
+            u1.bind_at(p(2), Value::from_i64(2)).unwrap();
+            let (i1, res1) = run_dml(&mut u1);
+            res1.unwrap();
+            assert_eq!(i1, 0);
+
+            let mut u2 = c2
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            u2.bind_at(p(1), Value::from_i64(1)).unwrap();
+            u2.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (i2, res2) = run_dml(&mut u2);
+            res2.unwrap();
+            assert_eq!(i2, 0);
+
+            c1.execute("COMMIT").unwrap();
+            let commit2 = c2.execute("COMMIT");
+            assert!(
+                matches!(commit2, Err(LimboError::SerializationFailure)),
+                "{dialect:?}: SSI write skew involving escrowed row must fail with SerializationFailure, got {commit2:?}"
+            );
+        }
+
+        // 5. SyncMode::Deferred: last_versioned_commit_ts and last_dependency_ts advance monotonically.
+        {
+            let def = connect(&db);
+            warm_cookie(&def, "acct");
+            def.set_versioned_deferred_sync(true);
+            let ts0 = def.last_versioned_commit_ts();
+            let dep0 = def.last_dependency_ts();
+            let mut u = def
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            u.bind_at(p(1), Value::from_i64(1)).unwrap();
+            u.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (iu, ru) = run_dml(&mut u);
+            ru.unwrap();
+            assert_eq!(iu, 0);
+            let ts1 = def.last_versioned_commit_ts();
+            let dep1 = def.last_dependency_ts();
+            assert!(ts1 > ts0, "{dialect:?}: deferred commit_ts must advance");
+            assert!(
+                dep1 >= ts1 && dep1 > dep0,
+                "{dialect:?}: deferred dependency_ts must cover commit_ts"
+            );
+            def.versioned_storage().unwrap().sync_through(ts1).unwrap();
+            def.set_versioned_deferred_sync(false);
+        }
+    }
+}
+
+/// W3-2 (`AC-NS.2.1`): `COLUMNAR` table copies stay 100% consistent and immediately visible after
+/// 0-VDBE `PointInsert`, `CommutativeDeltaUpdate`, `PointUpdate`, and `PointDelete`.
+#[test]
+fn columnar_visibility_preserved_across_all_direct_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = Dialect::Sqlite.open(&dir);
+
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL) COLUMNAR")
+        .unwrap();
+    conn.execute("INSERT INTO items VALUES (1, 10), (2, 20)")
+        .unwrap();
+    warm_cookie(&conn, "items");
+
+    // Trigger columnar copy build.
+    let storage = conn.versioned_storage().unwrap();
+    for _ in 0..8 {
+        assert_eq!(query_i64(&conn, "SELECT SUM(qty) FROM items"), 30);
+        if storage.copy_counts().kept > 0 {
+            break;
+        }
+    }
+    assert!(
+        storage.copy_counts().kept > 0,
+        "expected COLUMNAR copy to be resident"
+    );
+
+    // 1. Direct PointInsert (0 VDBE insns) -> immediately visible in columnar SUM.
+    let mut ins = conn.prepare("INSERT INTO items VALUES (?1, ?2)").unwrap();
+    ins.bind_at(p(1), Value::from_i64(3)).unwrap();
+    ins.bind_at(p(2), Value::from_i64(30)).unwrap();
+    let (d_ins, r_ins) = run_dml(&mut ins);
+    r_ins.unwrap();
+    assert_eq!(d_ins, 0);
+    assert_eq!(query_i64(&conn, "SELECT SUM(qty) FROM items"), 60);
+
+    // 2. Direct CommutativeDeltaUpdate (0 VDBE insns, stays on B-link while COLUMNAR copy exists) -> visible.
+    let mut delta = conn
+        .prepare("UPDATE items SET qty = qty + ?1 WHERE id = ?2")
+        .unwrap();
+    delta.bind_at(p(1), Value::from_i64(5)).unwrap();
+    delta.bind_at(p(2), Value::from_i64(1)).unwrap();
+    let (d_delta, r_delta) = run_dml(&mut delta);
+    r_delta.unwrap();
+    assert_eq!(d_delta, 0);
+    assert_eq!(query_i64(&conn, "SELECT SUM(qty) FROM items"), 65);
+
+    // 3. Direct PointUpdate (0 VDBE insns) -> visible.
+    let mut upd = conn
+        .prepare("UPDATE items SET qty = ?1 WHERE id = ?2")
+        .unwrap();
+    upd.bind_at(p(1), Value::from_i64(25)).unwrap();
+    upd.bind_at(p(2), Value::from_i64(2)).unwrap();
+    let (d_upd, r_upd) = run_dml(&mut upd);
+    r_upd.unwrap();
+    assert_eq!(d_upd, 0);
+    assert_eq!(query_i64(&conn, "SELECT SUM(qty) FROM items"), 70);
+
+    // 4. Direct PointDelete (0 VDBE insns) -> visible.
+    let mut del = conn.prepare("DELETE FROM items WHERE id = ?1").unwrap();
+    del.bind_at(p(1), Value::from_i64(3)).unwrap();
+    let (d_del, r_del) = run_dml(&mut del);
+    r_del.unwrap();
+    assert_eq!(d_del, 0);
+    assert_eq!(query_i64(&conn, "SELECT SUM(qty) FROM items"), 40);
+}

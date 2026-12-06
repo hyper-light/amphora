@@ -672,6 +672,7 @@ impl Statement {
         [
             size_of::<Self>(),
             self.program.prepared.heap_bytes(),
+            self.program.direct_plan_heap_bytes(),
             self.generic
                 .as_ref()
                 .map_or(0, |generic| generic.prepared.heap_bytes()),
@@ -985,7 +986,11 @@ impl Statement {
             return;
         }
         self.fast_rowid_registers_dirty = false;
-        if let Some(plan) = self.program.rowid_point_lookup.as_ref() {
+        if let Some(plan) = self
+            .program
+            .direct_plan()
+            .and_then(crate::translate::direct::DirectPlan::as_point_select)
+        {
             if let Some(end) = plan.start_reg.checked_add(plan.count) {
                 if let Some(slice) = self.state.registers_mut().get_mut(plan.start_reg..end) {
                     for reg in slice {
@@ -1003,7 +1008,10 @@ impl Statement {
     /// Transaction mode under which a fast point lookup may execute without the VDBE.
     #[inline]
     fn fast_point_tx_mode(&mut self) -> Option<FastPointTxMode> {
-        let _plan = self.program.rowid_point_lookup.as_ref()?;
+        let _plan = self
+            .program
+            .direct_plan()
+            .and_then(crate::translate::direct::DirectPlan::as_point_select)?;
         if !matches!(self.query_mode, QueryMode::Normal)
             || self.origin != StatementOrigin::Root
             || self.is_blob_handle
@@ -1073,17 +1081,20 @@ impl Statement {
     }
 
     /// The transaction mode and integer key this statement's run looks up without the VDBE
-    /// ([`crate::vdbe::rowid_point_lookup`]), or `None` when any condition under which the fast
-    /// path answers exactly as the VDBE does fails.
+    /// ([`crate::translate::direct::PointSelectPlan`]), or `None` when any condition under which
+    /// the fast path answers exactly as the VDBE does fails.
     #[inline]
     fn fast_point_eligibility(&mut self) -> Option<(FastPointTxMode, i64)> {
-        use crate::vdbe::rowid_point_lookup::RowidKeySource;
+        use crate::translate::direct::{DirectPlan, IntOperand};
 
         let tx_mode = self.fast_point_tx_mode()?;
-        let plan = self.program.rowid_point_lookup.as_ref()?;
+        let plan = self
+            .program
+            .direct_plan()
+            .and_then(DirectPlan::as_point_select)?;
         let key = match plan.key {
-            RowidKeySource::Const(v) => v,
-            RowidKeySource::Param(index) => match self.state.get_parameter_ref(index) {
+            IntOperand::Const(v) => v,
+            IntOperand::Param(index) => match self.state.get_parameter_ref(index) {
                 Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => *v,
                 _ => return None,
             },
@@ -1095,11 +1106,11 @@ impl Statement {
     #[inline]
     fn count_fast_point_batch(
         &mut self,
-        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        route: crate::translate::direct::PointLookupRoute,
         runs: usize,
         found: usize,
     ) {
-        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
+        use crate::translate::direct::PointLookupRoute;
         let runs_u64 = u64::try_from(runs).unwrap_or(u64::MAX);
         let found_u64 = u64::try_from(found).unwrap_or(u64::MAX);
         self.runs_since_planned = self.runs_since_planned.saturating_add(runs_u64);
@@ -1129,11 +1140,7 @@ impl Statement {
     /// direct rowid lookup (or one index seek plus one deferred table seek on a 2-hop hit), and
     /// one row read when it found one.
     #[inline]
-    fn count_fast_point(
-        &mut self,
-        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
-        found: bool,
-    ) {
+    fn count_fast_point(&mut self, route: crate::translate::direct::PointLookupRoute, found: bool) {
         self.count_fast_point_batch(route, 1, usize::from(found));
     }
 
@@ -1193,7 +1200,7 @@ impl Statement {
         F: FnMut(usize, usize, ValueRef<'_>) -> Result<()>,
     {
         use crate::storage::versioned::switch::{BatchPointOutcome, FastBatchSpec, FastRowidCache};
-        use crate::vdbe::rowid_point_lookup::RowidKeySource;
+        use crate::translate::direct::{DirectPlan, IntOperand};
 
         if !matches!(self.state.execution_state, ProgramExecutionState::Init)
             || self.fast_rowid_state != FastRowidState::Inactive
@@ -1206,10 +1213,14 @@ impl Statement {
         let Some(tx_mode) = self.fast_point_tx_mode() else {
             return Ok(None);
         };
-        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
+        let Some(plan) = self
+            .program
+            .direct_plan()
+            .and_then(DirectPlan::as_point_select)
+        else {
             return Ok(None);
         };
-        if !matches!(plan.key, RowidKeySource::Param(_)) {
+        if !matches!(plan.key, IntOperand::Param(_)) {
             return Ok(None);
         }
         if keys.is_empty() {
@@ -1337,13 +1348,18 @@ impl Statement {
         if burst.is_some() && tx_mode != FastPointTxMode::Autocommit {
             return Ok(None);
         }
-        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
+        let Some(plan) = self
+            .program
+            .direct_plan()
+            .and_then(crate::translate::direct::DirectPlan::as_point_select)
+        else {
             return Ok(None);
         };
         let conn = &self.program.connection;
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
         };
+        let is_postgres = conn.dialect().name() == "postgres";
         let route = plan.route;
         let schema_cookie = plan.schema_cookie;
         let needs_begin_read = match tx_mode {
@@ -1375,10 +1391,13 @@ impl Statement {
         // last, once the read is done.
         let row = &mut self.fast_point_row;
         let mut found_rowid = key;
-        let keep = |rowid: i64, record_bytes: &[u8]| {
+        let mut found_overrides: smallvec::SmallVec<[(u16, i64); 2]> = smallvec::SmallVec::new();
+        let keep = |rowid: i64, record_bytes: &[u8], overrides: &[(u16, i64)]| {
             found_rowid = rowid;
             row.clear();
             row.extend_from_slice(record_bytes);
+            found_overrides.clear();
+            found_overrides.extend_from_slice(overrides);
             Ok(())
         };
         let (read, opened_txn) = match (burst, tx_mode) {
@@ -1387,11 +1406,18 @@ impl Statement {
                 false,
             ),
             (None, FastPointTxMode::Autocommit) => (
-                switch.read_rowid_point_fast(route, schema_cookie, key, cache, keep),
+                switch.read_rowid_point_fast(route, schema_cookie, key, is_postgres, cache, keep),
                 false,
             ),
             (None, FastPointTxMode::ExplicitTxn { .. }) => {
-                match switch.read_rowid_point_in_txn(route, schema_cookie, key, cache, keep) {
+                match switch.read_rowid_point_in_txn(
+                    route,
+                    schema_cookie,
+                    key,
+                    is_postgres,
+                    cache,
+                    keep,
+                ) {
                     Ok((outcome, opened)) => (Ok(outcome), opened),
                     Err(err) => (Err(err), false),
                 }
@@ -1416,8 +1442,14 @@ impl Statement {
                 if needs_begin_read {
                     conn.set_tx_state(TransactionState::Read);
                 }
-                plan.visit_row(key, found_rowid, &self.fast_point_row, &mut visit)
-                    .map(|()| Some(true))
+                plan.visit_row_with_escrow(
+                    key,
+                    found_rowid,
+                    &self.fast_point_row,
+                    &found_overrides,
+                    &mut visit,
+                )
+                .map(|()| Some(true))
             }
             Ok(FastRowidOutcome::NotFound) => {
                 if needs_begin_read {
@@ -1461,13 +1493,18 @@ impl Statement {
         let Some((tx_mode, key)) = self.fast_point_eligibility() else {
             return Ok(None);
         };
-        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
+        let Some(plan) = self
+            .program
+            .direct_plan()
+            .and_then(crate::translate::direct::DirectPlan::as_point_select)
+        else {
             return Ok(None);
         };
         let conn = &self.program.connection;
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
         };
+        let is_postgres = conn.dialect().name() == "postgres";
         let route = plan.route;
         let schema_cookie = plan.schema_cookie;
         let start_reg = plan.start_reg;
@@ -1506,15 +1543,23 @@ impl Statement {
         // register is written before a row is), so a hit after it reuses their buffers.
         self.fast_rowid_registers_dirty = true;
         let registers = self.state.registers_mut();
-        let decode =
-            |rowid, record_bytes: &[u8]| plan.decode_row(key, rowid, record_bytes, registers);
+        let decode = |rowid, record_bytes: &[u8], overrides: &[(u16, i64)]| {
+            plan.decode_row_with_escrow(key, rowid, record_bytes, registers, overrides)
+        };
         let (read, opened_txn) = match tx_mode {
             FastPointTxMode::Autocommit => (
-                switch.read_rowid_point_fast(route, schema_cookie, key, cache, decode),
+                switch.read_rowid_point_fast(route, schema_cookie, key, is_postgres, cache, decode),
                 false,
             ),
             FastPointTxMode::ExplicitTxn { .. } => {
-                match switch.read_rowid_point_in_txn(route, schema_cookie, key, cache, decode) {
+                match switch.read_rowid_point_in_txn(
+                    route,
+                    schema_cookie,
+                    key,
+                    is_postgres,
+                    cache,
+                    decode,
+                ) {
                     Ok((outcome, opened)) => (Ok(outcome), opened),
                     Err(err) => (Err(err), false),
                 }
@@ -1598,6 +1643,275 @@ impl Statement {
         }
     }
 
+    /// Executes a planner-IR [`crate::translate::direct::DirectPlan`] DML write
+    /// (`CommutativeDeltaUpdate`, `PointUpdate`, `PointDelete`, `PointInsert`) directly on the
+    /// versioned storage with zero VDBE instructions, returning `Ok(None)` to fall back cleanly to
+    /// VDBE whenever any precondition does not hold (`docs/design/engine.md §16.8`).
+    fn try_step_direct_write_fast(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
+        use crate::storage::versioned::switch::{DirectWriteOpts, DirectWriteOutcome};
+        use crate::translate::direct::{resolve_int_operand, DeltaClassification, DirectPlan};
+
+        let Some(plan) = self.program.direct_plan() else {
+            return Ok(None);
+        };
+        let schema_cookie = match plan {
+            DirectPlan::PointSelect(_) => return Ok(None),
+            DirectPlan::CommutativeDeltaUpdate(p) => p.schema_cookie,
+            DirectPlan::PointUpdate(p) => p.schema_cookie,
+            DirectPlan::PointDelete(p) => p.schema_cookie,
+            DirectPlan::PointInsert(p) => p.schema_cookie,
+        };
+        if !matches!(self.query_mode, QueryMode::Normal)
+            || self.origin != StatementOrigin::Root
+            || self.is_blob_handle
+            || self.busy_handler_state.is_some()
+            || self.lock_release.is_some()
+            || self.exact_search.is_some()
+            || self.generic.is_some()
+            || self.custom_run.is_some()
+            || self.cost_sample.is_some()
+            || self.program.reads_parameter_values
+            || self.program.writes_pager_header
+            || self.program.reads_pager_directly
+        {
+            return Ok(None);
+        }
+        let conn = &self.program.connection;
+        let Some(switch) = conn.main_versioned() else {
+            return Ok(None);
+        };
+        if conn.is_closed()
+            || conn.is_interrupted()
+            || conn.is_readonly(crate::MAIN_DB_ID)
+            || conn.has_progress_handler()
+            || conn.get_count_changes()
+            || conn.row_counters()
+            || conn.n_active_writes.load(Ordering::Acquire) > 0
+            || self.pager.read_ended()
+            || self.pager.holds_write_lock()
+            || !self.program.prepare_context.matches_connection(conn)
+            || self.statistics_moved()
+            || self.state.db_mv_store(conn).is_some()
+        {
+            return Ok(None);
+        }
+        let (in_txn, needs_begin_read) = match (conn.get_auto_commit(), conn.get_tx_state()) {
+            (true, TransactionState::None) => (false, false),
+            (false, TransactionState::None) => {
+                if !switch.can_fast_read_in_txn(schema_cookie) {
+                    return Ok(None);
+                }
+                (true, true)
+            }
+            (
+                false,
+                TransactionState::Read
+                | TransactionState::Write {
+                    schema_did_change: false,
+                },
+            ) => (true, false),
+            _ => return Ok(None),
+        };
+        if let Some(timeout) = self.query_timeout() {
+            let checked_only_at_start = u64::try_from(self.program.insns.len())
+                .is_ok_and(|insns| insns <= crate::vdbe::MAX_CHECK_INTERVAL);
+            if timeout.is_zero() || !checked_only_at_start {
+                return Ok(None);
+            }
+        }
+
+        // Pre-validate key / delta operands before opening a root statement or pager read tx.
+        enum PreparedDirectOp {
+            Delta {
+                key: i64,
+                delta: crate::storage::versioned::escrow_bamboo::EscrowDelta,
+            },
+            Update {
+                key: i64,
+            },
+            Delete {
+                key: i64,
+            },
+            Insert,
+        }
+        let prepared_op = match plan {
+            DirectPlan::PointSelect(_) => return Ok(None),
+            DirectPlan::CommutativeDeltaUpdate(delta_plan) => {
+                match delta_plan.classify(|idx| self.state.get_parameter_ref(idx)) {
+                    DeltaClassification::Classified { key, delta } => {
+                        PreparedDirectOp::Delta { key, delta }
+                    }
+                    DeltaClassification::Fallback => return Ok(None),
+                    DeltaClassification::Error(err) => {
+                        self.state.execution_state = ProgramExecutionState::Failed;
+                        self.busy = false;
+                        return Err(err);
+                    }
+                }
+            }
+            DirectPlan::PointUpdate(upd_plan) => {
+                let Some(key) =
+                    resolve_int_operand(upd_plan.key, &|idx| self.state.get_parameter_ref(idx))
+                else {
+                    return Ok(None);
+                };
+                PreparedDirectOp::Update { key }
+            }
+            DirectPlan::PointDelete(del_plan) => {
+                let Some(key) =
+                    resolve_int_operand(del_plan.key, &|idx| self.state.get_parameter_ref(idx))
+                else {
+                    return Ok(None);
+                };
+                PreparedDirectOp::Delete { key }
+            }
+            DirectPlan::PointInsert(_) => PreparedDirectOp::Insert,
+        };
+
+        if !self.counted_as_active_root {
+            conn.start_root_statement()?;
+            self.counted_as_active_root = true;
+        }
+        let mut began_pager_read = false;
+        if needs_begin_read && !self.pager.holds_read_lock() {
+            switch.pager_read_begins();
+            if let Err(err) = self.pager.begin_read_tx() {
+                self.fast_rowid_state = FastRowidState::Inactive;
+                self.state.execution_state = ProgramExecutionState::Failed;
+                self.busy = false;
+                self.release_active_root_if_counted();
+                return Err(err);
+            }
+            began_pager_read = true;
+        }
+
+        let async_durable = waker.is_some();
+        let fp_digits = conn.fp_digits();
+        let opts = DirectWriteOpts {
+            in_txn,
+            async_durable,
+            fp_digits,
+        };
+        let state_ref = &self.state;
+        let exec_res = match (plan, prepared_op) {
+            (
+                DirectPlan::CommutativeDeltaUpdate(delta_plan),
+                PreparedDirectOp::Delta { key, delta },
+            ) => switch.execute_direct_delta_update(
+                delta_plan.as_ref(),
+                key,
+                delta,
+                in_txn,
+                async_durable,
+            ),
+            (DirectPlan::PointUpdate(upd_plan), PreparedDirectOp::Update { key }) => switch
+                .execute_direct_point_update(
+                    upd_plan,
+                    key,
+                    |idx| state_ref.get_parameter_ref(idx),
+                    opts,
+                ),
+            (DirectPlan::PointDelete(del_plan), PreparedDirectOp::Delete { key }) => {
+                switch.execute_direct_point_delete(del_plan, key, in_txn, async_durable)
+            }
+            (DirectPlan::PointInsert(ins_plan), PreparedDirectOp::Insert) => switch
+                .execute_direct_point_insert(
+                    ins_plan,
+                    |idx| state_ref.get_parameter_ref(idx),
+                    opts,
+                    &self.pager,
+                ),
+            _ => Ok(DirectWriteOutcome::Fallback),
+        };
+
+        match exec_res {
+            Ok(DirectWriteOutcome::Done {
+                changes,
+                last_insert_rowid,
+                pending_durable_ts,
+            }) => {
+                if in_txn {
+                    conn.set_tx_state(TransactionState::Write {
+                        schema_did_change: false,
+                    });
+                }
+                self.runs_since_planned = self.runs_since_planned.saturating_add(1);
+                *self.state.n_change.get_mut() = changes;
+                *self.state.n_total_change.get_mut() = changes;
+                if let Some(rowid) = last_insert_rowid {
+                    conn.update_last_rowid(rowid);
+                }
+                if self.program.change_cnt_on {
+                    conn.set_changes(changes);
+                    conn.add_total_changes(changes);
+                }
+                self.query_timeout_override = None;
+                if let Some(commit_ts) = pending_durable_ts {
+                    if let Some(switch_arc) = conn.versioned.as_ref().cloned() {
+                        self.state.execution_state = ProgramExecutionState::Done;
+                        self.durable_wait = DurableWaitState::Pending {
+                            switch: switch_arc,
+                            commit_ts,
+                            registered: None,
+                        };
+                        return self.poll_durable_wait(waker).map(Some);
+                    }
+                    switch.settle_durable(commit_ts)?;
+                }
+                if let Some(target) = self.program.write_target.as_ref() {
+                    target.fold(changes);
+                }
+                conn.metrics.record_statement(&self.state.metrics);
+                self.fast_rowid_state = FastRowidState::Done;
+                self.busy = false;
+                self.state.execution_state = ProgramExecutionState::Done;
+                self.release_active_root_if_counted();
+                Ok(Some(StepResult::Done))
+            }
+            Ok(DirectWriteOutcome::Fallback) => {
+                if began_pager_read {
+                    self.pager.end_read_tx();
+                }
+                if conn.is_interrupted() {
+                    return Ok(Some(self.interrupt_fast_rowid_run()));
+                }
+                Ok(None)
+            }
+            Err(err) => {
+                match err {
+                    LimboError::WriteWriteConflict
+                    | LimboError::SchemaConflict
+                    | LimboError::SerializationFailure => {
+                        conn.rollback_current_txn_state(&self.pager, true);
+                        conn.set_changes(0);
+                    }
+                    LimboError::RowTaken(_) => {
+                        if !in_txn {
+                            conn.rollback_current_txn_state(&self.pager, true);
+                        } else if began_pager_read {
+                            conn.set_tx_state(TransactionState::Read);
+                        }
+                        conn.set_changes(0);
+                    }
+                    _ => {
+                        if !in_txn {
+                            if began_pager_read {
+                                self.pager.end_read_tx();
+                            }
+                        } else if began_pager_read {
+                            conn.set_tx_state(TransactionState::Read);
+                        }
+                    }
+                }
+                self.fast_rowid_state = FastRowidState::Inactive;
+                self.state.execution_state = ProgramExecutionState::Failed;
+                self.busy = false;
+                self.release_active_root_if_counted();
+                Err(err)
+            }
+        }
+    }
+
     /// Ends a fast point lookup's run on an interrupt as the VDBE ends its run on one: no row
     /// shown, the statement interrupted until its reset, and the interrupt ended with the run.
     #[cold]
@@ -1648,6 +1962,27 @@ impl Statement {
         }
         if matches!(self.state.execution_state, ProgramExecutionState::Init) {
             if let Some(res) = self.try_step_rowid_point_fast()? {
+                return Ok(res);
+            }
+            if matches!(
+                self.program.direct_plan(),
+                Some(crate::translate::direct::DirectPlan::CommutativeDeltaUpdate(_))
+            ) && self.origin == StatementOrigin::Root
+                && matches!(self.query_mode, QueryMode::Normal)
+                && !self.program.connection.is_closed()
+                && !self
+                    .program
+                    .prepare_context
+                    .matches_connection(&self.program.connection)
+                && self
+                    .program
+                    .connection
+                    .main_versioned()
+                    .is_some_and(|s| s.has_active_escrow())
+            {
+                self.reprepare()?;
+            }
+            if let Some(res) = self.try_step_direct_write_fast(waker)? {
                 return Ok(res);
             }
             if self.fast_rowid_registers_dirty {
@@ -1794,11 +2129,18 @@ impl Statement {
                     return Err(err);
                 }
             }
+            let escrow_invalidates_leaf_batch = self.program.leaf_batch_plan.is_some()
+                && self
+                    .program
+                    .connection
+                    .main_versioned()
+                    .is_some_and(|s| s.has_active_escrow());
             if !self
                 .program
                 .prepare_context
                 .matches_connection(&self.program.connection)
                 || self.statistics_moved()
+                || escrow_invalidates_leaf_batch
             {
                 if let Err(err) = self.reprepare() {
                     self.release_active_root_if_counted();

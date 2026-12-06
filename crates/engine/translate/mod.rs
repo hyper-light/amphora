@@ -14,6 +14,7 @@ pub(crate) mod attach;
 pub(crate) mod collate;
 mod compound_select;
 pub(crate) mod delete;
+pub(crate) mod direct;
 pub(crate) mod display;
 pub(crate) mod emitter;
 pub mod eqp;
@@ -55,7 +56,6 @@ use crate::connection::PrepareOptions;
 use crate::schema::Schema;
 use crate::storage::pager::Pager;
 use crate::sync::Arc;
-use crate::translate::delete::translate_delete;
 use crate::translate::emitter::Resolver;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, QueryMode};
 use crate::vdbe::Program;
@@ -64,13 +64,10 @@ use alter::translate_alter_table;
 use amphora_engine_parser::ast;
 use analyze::translate_analyze;
 use index::{translate_create_index, translate_drop_index, translate_optimize, translate_reindex};
-use insert::translate_insert;
 use rollback::{translate_release, translate_rollback, translate_savepoint};
 use schema::{translate_create_table, translate_create_virtual_table, translate_drop_table};
-use select::translate_select;
 use tracing::{instrument, Level};
 use transaction::{translate_tx_begin, translate_tx_commit};
-use update::translate_update;
 
 #[instrument(skip_all, level = Level::DEBUG)]
 #[allow(clippy::too_many_arguments)]
@@ -273,6 +270,7 @@ pub fn translate(
     tracing::debug!(target: "amphora::join_search", ?weights, ?rowid_seek, ?cached_page, ?page_miss, ?fitted, "the weights this plan is made on");
     resolver.set_fitted_weights(fitted);
 
+    let mut direct_plan: Option<direct::DirectPlan> = None;
     match stmt {
         // There can be no nesting with pragma, so lift it up here
         ast::Stmt::Pragma { name, body } => {
@@ -285,7 +283,14 @@ pub fn translate(
                 &mut program,
             )?;
         }
-        stmt => translate_inner(stmt, &mut resolver, &mut program, &connection, input)?,
+        stmt => translate_inner_with_direct(
+            stmt,
+            &mut resolver,
+            &mut program,
+            &connection,
+            input,
+            Some(&mut direct_plan),
+        )?,
     };
 
     program.epilogue(schema);
@@ -301,7 +306,43 @@ pub fn translate(
     program.planned_subqueries = plan_values.take_planned_subqueries();
     program.write_target = write_target;
 
-    program.build(connection, change_cnt_on, input)
+    let mut built = program.build(connection, change_cnt_on, input)?;
+    if built
+        .connection
+        .main_versioned()
+        .is_some_and(|s| s.has_active_escrow())
+    {
+        if let Some(prepared) = Arc::get_mut(&mut built.prepared) {
+            prepared.leaf_batch_plan = None;
+        }
+    }
+    if let Some(plan) = direct_plan {
+        let valid = !built.writes_pager_header
+            && !built.reads_pager_directly
+            && !built.refreshes_analyze_stats
+            && !built.is_subprogram
+            && built.row_count_sites.is_empty()
+            && match &plan {
+                direct::DirectPlan::PointSelect(select) => {
+                    built.readonly
+                        && built.write_databases.is_empty()
+                        && select
+                            .start_reg
+                            .checked_add(select.count)
+                            .is_some_and(|end| end <= built.max_registers)
+                }
+                direct::DirectPlan::CommutativeDeltaUpdate(_)
+                | direct::DirectPlan::PointUpdate(_)
+                | direct::DirectPlan::PointDelete(_)
+                | direct::DirectPlan::PointInsert(_) => {
+                    !built.readonly && built.result_columns.is_empty()
+                }
+            };
+        if valid {
+            built.set_direct_plan(Some(plan));
+        }
+    }
+    Ok(built)
 }
 
 /// Amphora: the program of one online index backfill batch ([`index::emit_index_backfill`]),
@@ -351,6 +392,18 @@ pub fn translate_inner(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
+) -> Result<()> {
+    translate_inner_with_direct(stmt, resolver, program, connection, input, None)
+}
+
+#[amphora_engine_macros::trace_stack(detail = stmt_kind(&stmt))]
+fn translate_inner_with_direct(
+    stmt: ast::Stmt,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    input: &str,
+    direct_plan: Option<&mut Option<direct::DirectPlan>>,
 ) -> Result<()> {
     let is_write = matches!(
         stmt,
@@ -519,15 +572,18 @@ pub fn translate_inner(
                     "DELETE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
                 );
             }
-            translate_delete(
-                &tbl_name,
+            delete::translate_delete_with_direct(
+                delete::DeleteDirectArgs {
+                    tbl_name: &tbl_name,
+                    where_clause,
+                    returning,
+                    indexed,
+                    with,
+                },
                 resolver,
-                where_clause,
-                returning,
-                indexed,
-                with,
                 program,
                 connection,
+                direct_plan,
             )?
         }
         ast::Stmt::Detach { name } => {
@@ -613,13 +669,14 @@ pub fn translate_inner(
         } => translate_rollback(program, tx_name, savepoint_name)?,
         ast::Stmt::Savepoint { name } => translate_savepoint(program, name)?,
         ast::Stmt::Select(select) => {
-            translate_select(
+            select::translate_select_with_direct(
                 select,
                 &[],
                 resolver,
                 program,
                 plan::QueryDestination::ResultRows,
                 connection,
+                direct_plan,
             )?;
         }
         ast::Stmt::Update(update) => {
@@ -628,7 +685,13 @@ pub fn translate_inner(
                     "UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
                 );
             }
-            translate_update(update, resolver, program, connection)?
+            update::translate_update_with_direct(
+                update,
+                resolver,
+                program,
+                connection,
+                direct_plan,
+            )?
         }
         ast::Stmt::Vacuum { name, into } => {
             vacuum::translate_vacuum(program, name.as_ref(), into.as_deref(), connection.clone())?
@@ -640,16 +703,19 @@ pub fn translate_inner(
             columns,
             body,
             returning,
-        } => translate_insert(
+        } => insert::translate_insert_with_direct(
             resolver,
-            or_conflict,
-            tbl_name,
-            columns,
-            body,
-            returning,
-            with,
+            insert::InsertDirectArgs {
+                on_conflict: or_conflict,
+                tbl_name,
+                columns,
+                body,
+                returning,
+                with,
+            },
             program,
             connection,
+            direct_plan,
         )?,
         ast::Stmt::CreateSequence {
             if_not_exists,
