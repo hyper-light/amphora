@@ -1248,9 +1248,12 @@ flowchart LR
 ### 16.6 Transactional escrow deltas (`Op::EscrowAdd`, `KIND_ESCROW_ADD = 8`, `W2-2C`)
 
 **Decision.** A hot commutative column (pgbench `tpcb-like`'s `bbalance = bbalance + $delta WHERE
-bid = $bid`) is registered once per row and column (`Versioned::register_escrow_column(tree, key,
-col_idx, IntDomain, stored)`; a stored `NULL` takes no slot, so its update stays a
-read-modify-write) and updated by `Versioned::escrow_add(txn, tree, key, col_idx, EscrowDelta)`:
+bid = $bid`) is registered once per row and column (`durable::Database::register_escrow_column(d,
+tree, key, col_idx, IntDomain)` under the exclusive `gate.write()` — verifying an inline committed
+SQLite row with full-width integer headroom and no open writer, returning `Ok(None)` for an absent
+row or stored `NULL`, refusing non-integer/out-of-range/chunked/conflicting-domain inputs with
+`InvalidArgument`, and seeding `Versioned::register_escrow_column` at the exact `visible` floor)
+and updated by `Versioned::escrow_add(txn, tree, key, col_idx, EscrowDelta)`:
 a reservation on the column's `EscrowSlot` (O'Neil, ACM TODS 11(4), 1986) admitted against the
 column type's domain (`22003`), its `CHECK` and its `WHERE` bounds, taking no row lock, so
 concurrent writers of one row never meet a `WriteWriteConflict`. The transaction holds it in
@@ -1275,13 +1278,15 @@ the lock `committed` moves under: a snapshot taken at `start` reads
 `committed - sum(delta : commit_ts > start)` (`EscrowSlot::value_at`), so REPEATABLE READ and
 SERIALIZABLE read the exact value at their start, and a READ COMMITTED statement, renewed, the
 newest; a transaction adds the deltas it holds on that store (read your writes), summed exactly
-and refused with `22003` outside the column's domain. Each history entry is charged to the budget
-when its reservation is taken (16 bytes), and the room for it is kept in the slot's history then,
-so a commit never allocates. Collection forgets every entry at or below the low watermark and
-gives its charge back, and the history buffer contracts as a head shard does (CLRS §17.4.2: to
-twice what it holds once a quarter full, to nothing when empty); a `start` older than what was
-forgotten is refused, never answered stale. A column registered after commits starts its history
-at the newest visible commit, so a snapshot older than its registration is refused the same way.
+and refused with `22003` outside the column's domain. Each slot's history buffer charges its exact allocated backing capacity
+(`deltas.capacity() * 16` bytes) to the budget before growing via `try_reserve_exact` (CLRS §17.4
+doubling with exact-fit fallback on tight budgets), so a commit never allocates and zero capacity
+slack goes uncharged. Collection forgets every entry at or below the low watermark, contracts the
+history buffer as a head shard does (CLRS §17.4.2: to twice what it holds once a quarter full or
+less, to nothing when empty), and refunds the exact freed capacity bytes; dropping the store frees
+every history buffer and refunds all remaining capacity. A `start` older than what was forgotten
+is refused, never answered stale. A column registered after commits starts its history at the
+newest visible commit, so a snapshot older than its registration is refused the same way.
 
 **Recovery.** A row's cell keeps the value its escrow column held when registered; the slot holds
 every delta since. A checkpoint at `T` (§7) therefore lists each escrowed row whole in its

@@ -11,8 +11,10 @@
 //! waits on the event of every predecessor becoming durable, and a predecessor's abort dooms every
 //! transitive dependent at once.
 
+use super::credit_lease::HierarchicalBudget;
+use super::memory::Source;
 use crate::error::{BudgetFull, LimboError};
-use crate::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use amphora_engine_parser::ast::{Expr, Literal, Name, Operator, UnaryOperator};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -44,14 +46,24 @@ pub struct EscrowSlot {
 /// The deltas committed after the oldest open snapshot, oldest first, as `(commit_ts, delta)`;
 /// `floor`: the newest commit timestamp forgotten ([`EscrowSlot::forget_through`]), below which
 /// no snapshot can be answered; `held`: the reservations held by transactions
-/// ([`EscrowSlot::reserve_held`]), each with room kept in `deltas` so its commit never allocates.
+/// ([`EscrowSlot::reserve_held`]), each with room kept in `deltas` so its commit never allocates;
+/// `charged_cap`: the exact `deltas.capacity()` charged to the store's budget.
 ///
-/// Invariant: `deltas.capacity() >= deltas.len() + held`.
+/// Invariants: `deltas.capacity() >= deltas.len() + held` and `charged_cap == deltas.capacity()`.
 #[derive(Debug, Default)]
 struct History {
     deltas: VecDeque<(u64, i64)>,
     floor: u64,
     held: usize,
+    charged_cap: usize,
+}
+
+/// Bytes occupied by `entries` `(commit_ts, delta)` history slots.
+fn history_entry_bytes(entries: usize) -> Result<u64, LimboError> {
+    entries
+        .checked_mul(size_of::<(u64, i64)>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(LimboError::IntegerOverflow)
 }
 
 impl History {
@@ -62,13 +74,29 @@ impl History {
 
     /// CLRS §17.4.2 contraction, as the heads' shards contract: once the deltas kept and the room
     /// held for reservations fill a quarter of the buffer or less, it shrinks to twice them, and
-    /// to nothing when none are left.
-    fn contract(&mut self) {
+    /// to nothing when none are left. Updates `charged_cap` and `history_bytes` to match the new
+    /// capacity and returns the exact bytes to give back to the budget after dropping the lock.
+    fn contract_and_refund(&mut self, history_bytes: &AtomicU64) -> Result<u64, LimboError> {
         let live = self.deltas.len().saturating_add(self.held);
         if live == 0 {
             self.deltas = VecDeque::new();
-        } else if live.saturating_mul(4) < self.deltas.capacity() {
+        } else if live.saturating_mul(4) <= self.deltas.capacity() {
             self.deltas.shrink_to(live.saturating_mul(2));
+        }
+        self.reconcile_shrink(history_bytes)
+    }
+
+    /// Reconciles `charged_cap` and `history_bytes` after `deltas` contracted, returning freed
+    /// bytes to refund to the budget once the history lock drops.
+    fn reconcile_shrink(&mut self, history_bytes: &AtomicU64) -> Result<u64, LimboError> {
+        let new_cap = self.deltas.capacity();
+        if new_cap < self.charged_cap {
+            let freed_bytes = history_entry_bytes(self.charged_cap.saturating_sub(new_cap))?;
+            self.charged_cap = new_cap;
+            history_bytes.fetch_sub(freed_bytes, Ordering::AcqRel);
+            Ok(freed_bytes)
+        } else {
+            Ok(0)
         }
     }
 }
@@ -89,6 +117,15 @@ impl IntDomain {
         match self {
             Self::Int4 => (i64::from(i32::MIN), i64::from(i32::MAX)),
             Self::Int8 => (i64::MIN, i64::MAX),
+        }
+    }
+
+    /// Maximum SQLite record body width in bytes for any value in this domain
+    /// (<https://www.sqlite.org/fileformat2.html#record_format>).
+    pub(crate) fn max_serial_width(self) -> usize {
+        match self {
+            Self::Int4 => 4,
+            Self::Int8 => 8,
         }
     }
 }
@@ -260,22 +297,103 @@ impl EscrowSlot {
     }
 
     /// Reserves `d` as [`EscrowSlot::reserve`] does and holds it for a transaction, keeping room
-    /// for its commit's history entry: refused with [`LimboError::OutOfMemory`] (the reservation
-    /// given back) when that room cannot be had. Returns the delta held, which the transaction
-    /// settles with [`EscrowSlot::commit_held`] or [`EscrowSlot::abort_held`].
-    pub(crate) fn reserve_held(&self, d: EscrowDelta) -> Result<i64, LimboError> {
+    /// for its commit's history entry with exact capacity pre-charging to `budget`: refused with
+    /// [`LimboError::MemoryBudget`] before allocating when the budget lacks room, or
+    /// [`LimboError::OutOfMemory`] on allocator failure (the reservation given back in both
+    /// cases). Returns `(delta, prev_cap)`, which the transaction settles with
+    /// [`EscrowSlot::commit_held`], [`EscrowSlot::abort_held`], or
+    /// [`EscrowSlot::rollback_reserve_held`].
+    pub(crate) fn reserve_held(
+        &self,
+        d: EscrowDelta,
+        budget: &HierarchicalBudget,
+        history_bytes: &AtomicU64,
+    ) -> Result<(i64, usize), LimboError> {
         let reservation = self.reserve(d)?;
         let mut history = self.history.lock();
-        let room = history
+        let new_held = history
             .held
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
-        history
+        let needed = history
             .deltas
-            .try_reserve(room)
-            .map_err(|_| LimboError::OutOfMemory)?;
-        history.held = room;
-        Ok(reservation.hold())
+            .len()
+            .checked_add(new_held)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let old_cap = history.deltas.capacity();
+        if needed > old_cap {
+            // CLRS §17.4 geometric doubling with exact-fit fallback on tight budgets.
+            let preferred_cap = needed.max(old_cap.saturating_mul(2));
+            let preferred_delta = history_entry_bytes(
+                preferred_cap
+                    .checked_sub(history.charged_cap)
+                    .ok_or(LimboError::IntegerOverflow)?,
+            )?;
+            let exact_delta = history_entry_bytes(
+                needed
+                    .checked_sub(history.charged_cap)
+                    .ok_or(LimboError::IntegerOverflow)?,
+            )?;
+            let (target_cap, reserved_bytes) =
+                match budget.take("escrow delta history", preferred_delta) {
+                    Ok(()) => (preferred_cap, preferred_delta),
+                    Err(LimboError::MemoryBudget(_)) if preferred_delta > exact_delta => {
+                        budget.take("escrow delta history", exact_delta)?;
+                        (needed, exact_delta)
+                    }
+                    Err(e) => return Err(e),
+                };
+            let additional = target_cap
+                .checked_sub(history.deltas.len())
+                .ok_or(LimboError::IntegerOverflow)?;
+            if history.deltas.try_reserve_exact(additional).is_err() {
+                budget.give(reserved_bytes);
+                return Err(LimboError::OutOfMemory);
+            }
+            let actual_cap = history.deltas.capacity();
+            let actual_total = history_entry_bytes(actual_cap)?;
+            let prev_total = history_entry_bytes(history.charged_cap)?;
+            let already_charged = prev_total
+                .checked_add(reserved_bytes)
+                .ok_or(LimboError::IntegerOverflow)?;
+            if actual_total > already_charged {
+                let extra = actual_total.saturating_sub(already_charged);
+                if let Err(e) = budget.take("escrow delta history", extra) {
+                    if old_cap == 0 {
+                        history.deltas = VecDeque::new();
+                    } else {
+                        history.deltas.shrink_to(old_cap);
+                    }
+                    let after_cap = history.deltas.capacity();
+                    let after_total = history_entry_bytes(after_cap)?;
+                    if already_charged > after_total {
+                        budget.give(already_charged.saturating_sub(after_total));
+                    }
+                    if after_total > prev_total {
+                        history_bytes
+                            .fetch_add(after_total.saturating_sub(prev_total), Ordering::AcqRel);
+                    } else if prev_total > after_total {
+                        history_bytes
+                            .fetch_sub(prev_total.saturating_sub(after_total), Ordering::AcqRel);
+                    }
+                    history.charged_cap = after_cap;
+                    return Err(e);
+                }
+                history_bytes.fetch_add(actual_total.saturating_sub(prev_total), Ordering::AcqRel);
+            } else {
+                let refund = already_charged.saturating_sub(actual_total);
+                if refund > 0 {
+                    budget.give(refund);
+                }
+                if actual_total > prev_total {
+                    history_bytes
+                        .fetch_add(actual_total.saturating_sub(prev_total), Ordering::AcqRel);
+                }
+            }
+            history.charged_cap = actual_cap;
+        }
+        history.held = new_held;
+        Ok((reservation.hold(), old_cap))
     }
 
     /// Commits a held reservation's `delta` ([`EscrowSlot::reserve_held`]) at commit timestamp
@@ -322,6 +440,17 @@ impl EscrowSlot {
         Ok(())
     }
 
+    /// The [`IntDomain`] this slot was registered with.
+    pub(crate) fn domain(&self) -> IntDomain {
+        if self.least.load(Ordering::Acquire) == i64::from(i32::MIN)
+            && self.greatest.load(Ordering::Acquire) == i64::from(i32::MAX)
+        {
+            IntDomain::Int4
+        } else {
+            IntDomain::Int8
+        }
+    }
+
     /// `value` as the slot's column holds it: refused with [`LimboError::IntegerOverflow`] outside
     /// its [`IntDomain`].
     pub(crate) fn in_domain(&self, value: i128) -> Result<i64, LimboError> {
@@ -333,14 +462,54 @@ impl EscrowSlot {
         i64::try_from(value).map_err(|_| LimboError::IntegerOverflow)
     }
 
-    /// Gives a held reservation's headroom back ([`EscrowSlot::reserve_held`]).
-    pub(crate) fn abort_held(&self, delta: i64) -> Result<(), LimboError> {
-        let mut history = self.history.lock();
-        history.held = history.held.checked_sub(1).ok_or_else(|| {
-            LimboError::InternalError("escrow abort of a reservation not held".into())
-        })?;
-        history.contract();
-        drop(history);
+    /// Gives a held reservation's headroom back ([`EscrowSlot::reserve_held`]), contracting the
+    /// history buffer and refunding freed capacity to `budget`.
+    pub(crate) fn abort_held(
+        &self,
+        delta: i64,
+        budget: &HierarchicalBudget,
+        history_bytes: &AtomicU64,
+    ) -> Result<(), LimboError> {
+        let freed_bytes = {
+            let mut history = self.history.lock();
+            history.held = history.held.checked_sub(1).ok_or_else(|| {
+                LimboError::InternalError("escrow abort of a reservation not held".into())
+            })?;
+            history.contract_and_refund(history_bytes)?
+        };
+        if freed_bytes > 0 {
+            budget.give(freed_bytes);
+        }
+        self.settle_abort(delta)
+    }
+
+    /// Undoes a just-taken [`EscrowSlot::reserve_held`] when the transaction could not record the
+    /// reservation (e.g., redo or escrow buffer budget refusal), shrinking any growth above
+    /// `max(live, prev_cap)` and refunding freed capacity to `budget`.
+    pub(crate) fn rollback_reserve_held(
+        &self,
+        delta: i64,
+        prev_cap: usize,
+        budget: &HierarchicalBudget,
+        history_bytes: &AtomicU64,
+    ) -> Result<(), LimboError> {
+        let freed_bytes = {
+            let mut history = self.history.lock();
+            history.held = history.held.checked_sub(1).ok_or_else(|| {
+                LimboError::InternalError("escrow rollback of a reservation not held".into())
+            })?;
+            let live = history.deltas.len().saturating_add(history.held);
+            let target = live.max(prev_cap);
+            if target == 0 {
+                history.deltas = VecDeque::new();
+            } else if target < history.deltas.capacity() {
+                history.deltas.shrink_to(target);
+            }
+            history.reconcile_shrink(history_bytes)?
+        };
+        if freed_bytes > 0 {
+            budget.give(freed_bytes);
+        }
         self.settle_abort(delta)
     }
 
@@ -368,20 +537,32 @@ impl EscrowSlot {
     }
 
     /// Forgets the deltas committed at or before `floor`, the oldest snapshot still open, which
-    /// no snapshot reads behind. Returns how many it forgot.
-    pub(crate) fn forget_through(&self, floor: u64) -> usize {
-        let mut history = self.history.lock();
-        let mut forgot = 0usize;
-        while let Some(&(ts, _)) = history.deltas.front() {
-            if ts > floor {
-                break;
+    /// no snapshot reads behind, contracting the history buffer and refunding freed capacity to
+    /// `budget`. Returns how many deltas it forgot.
+    pub(crate) fn forget_through(
+        &self,
+        floor: u64,
+        budget: &HierarchicalBudget,
+        history_bytes: &AtomicU64,
+    ) -> Result<usize, LimboError> {
+        let (forgot, freed_bytes) = {
+            let mut history = self.history.lock();
+            let mut forgot = 0usize;
+            while let Some(&(ts, _)) = history.deltas.front() {
+                if ts > floor {
+                    break;
+                }
+                history.deltas.pop_front();
+                forgot = forgot.saturating_add(1);
             }
-            history.deltas.pop_front();
-            forgot = forgot.saturating_add(1);
+            history.floor = history.floor.max(floor);
+            let freed_bytes = history.contract_and_refund(history_bytes)?;
+            (forgot, freed_bytes)
+        };
+        if freed_bytes > 0 {
+            budget.give(freed_bytes);
         }
-        history.floor = history.floor.max(floor);
-        history.contract();
-        forgot
+        Ok(forgot)
     }
 
     /// The committed deltas still kept for open snapshots.
@@ -540,6 +721,7 @@ impl EscrowTable {
                 deltas: VecDeque::new(),
                 floor: committed_at,
                 held: 0,
+                charged_cap: 0,
             };
         }
         self.claimed.store(next, Ordering::Release);
@@ -550,6 +732,15 @@ impl EscrowTable {
     pub fn claimed_slots(&self) -> &[EscrowSlot] {
         let claimed = self.claimed.load(Ordering::Acquire);
         self.slots.get(..claimed).unwrap_or(&[])
+    }
+
+    /// Drops every slot's history buffer before its owner refunds `history_bytes` on drop.
+    pub(crate) fn clear_histories(&mut self) {
+        for slot in self.slots.iter_mut() {
+            let history = slot.history.get_mut();
+            history.deltas = VecDeque::new();
+            history.charged_cap = 0;
+        }
     }
 
     /// The claimed slot `id` names; an id past the claimed slots is refused.
@@ -584,6 +775,115 @@ fn budget_full<T>(what: &'static str, held: usize, limit: usize) -> LimboError {
     }))
 }
 
+/// Decoded column value for durable escrow column registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordIntColumn {
+    /// SQL `NULL` (serial type 0): takes no escrow slot.
+    Null,
+    /// Integer column value and its current encoded width in bytes inside the record body.
+    Int { value: i64, width: usize },
+}
+
+struct ColumnSpan {
+    type_at: usize,
+    type_len: usize,
+    serial: u64,
+    body_at: usize,
+    width: usize,
+}
+
+struct LocatedColumn {
+    size_len: usize,
+    header_end: usize,
+    col_count: u16,
+    target: Option<ColumnSpan>,
+}
+
+/// Validates a SQLite record's header and body lengths and locates `col_idx`, if present.
+fn locate_record_column(record: &[u8], col_idx: u16) -> Result<LocatedColumn, LimboError> {
+    let (header_len, size_len) = read_varint(record, 0)?;
+    let header_end = usize::try_from(header_len)
+        .ok()
+        .filter(|&end| end >= size_len && end <= record.len())
+        .ok_or_else(|| record_corrupt("header size outside the record"))?;
+    let mut target = None;
+    let mut next_type = size_len;
+    let mut next_body = header_end;
+    let mut column = Some(0u16);
+    let mut col_count = 0u16;
+    while next_type < header_end {
+        let (serial, len) = read_varint(record, next_type)?;
+        let width = serial_width(serial)?;
+        let this = column.ok_or_else(|| record_corrupt("past 65,536 columns"))?;
+        if this == col_idx {
+            target = Some(ColumnSpan {
+                type_at: next_type,
+                type_len: len,
+                serial,
+                body_at: next_body,
+                width,
+            });
+        }
+        next_type = next_type
+            .checked_add(len)
+            .ok_or(LimboError::IntegerOverflow)?;
+        next_body = next_body
+            .checked_add(width)
+            .ok_or(LimboError::IntegerOverflow)?;
+        column = this.checked_add(1);
+        col_count = column.unwrap_or(u16::MAX);
+    }
+    if next_type != header_end {
+        return Err(record_corrupt("serial type past its header"));
+    }
+    if next_body != record.len() {
+        return Err(record_corrupt("body not the length its header declares"));
+    }
+    Ok(LocatedColumn {
+        size_len,
+        header_end,
+        col_count,
+        target,
+    })
+}
+
+/// Decodes column `col_idx` of a SQLite record for durable escrow registration:
+/// `Ok(RecordIntColumn::Null)` for SQL `NULL`, `Ok(RecordIntColumn::Int { .. })` for an integer,
+/// [`LimboError::InvalidArgument`] for an out-of-range column or non-integer (`REAL`/`TEXT`/`BLOB`),
+/// and [`LimboError::Corrupt`] for a malformed SQLite record.
+pub(crate) fn decode_record_int_column(
+    record: &[u8],
+    col_idx: u16,
+) -> Result<RecordIntColumn, LimboError> {
+    let located = locate_record_column(record, col_idx)?;
+    let span = located.target.ok_or_else(|| {
+        LimboError::InvalidArgument(format!(
+            "escrow: column {col_idx} is out of range for record with {} columns",
+            located.col_count
+        ))
+    })?;
+    if span.serial == 0 {
+        return Ok(RecordIntColumn::Null);
+    }
+    let body_end = span
+        .body_at
+        .checked_add(span.width)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let held = record
+        .get(span.body_at..body_end)
+        .ok_or_else(|| record_corrupt("body cut short"))?;
+    let value = int_of(span.serial, held).ok_or_else(|| {
+        LimboError::InvalidArgument(format!(
+            "escrow: column {col_idx} is not an integer (serial type {})",
+            span.serial
+        ))
+    })?;
+    Ok(RecordIntColumn::Int {
+        value,
+        width: span.width,
+    })
+}
+
 /// The SQLite record `record` with its integer column `col_idx` holding `f` of the value it
 /// holds now: an escrow delta replayed ([`super::redo::Op::EscrowAdd`]) or a slot's value
 /// written into its row. The record format is SQLite's
@@ -599,40 +899,19 @@ pub fn patch_record_int_column(
     col_idx: u16,
     f: impl FnOnce(i64) -> Result<i64, LimboError>,
 ) -> Result<Vec<u8>, LimboError> {
-    let (header_len, size_len) = read_varint(record, 0)?;
-    let header_end = usize::try_from(header_len)
-        .ok()
-        .filter(|&end| end >= size_len && end <= record.len())
-        .ok_or_else(|| record_corrupt("header size outside the record"))?;
-    // Every serial type is read, so a record whose body is not the length its header declares
-    // is refused whichever column is patched.
-    let mut target = None;
-    let mut next_type = size_len;
-    let mut next_body = header_end;
-    let mut column = Some(0u16);
-    while next_type < header_end {
-        let (serial, len) = read_varint(record, next_type)?;
-        let width = serial_width(serial)?;
-        let this = column.ok_or_else(|| record_corrupt("past 65,536 columns"))?;
-        if this == col_idx {
-            target = Some((next_type, len, serial, next_body, width));
-        }
-        next_type = next_type
-            .checked_add(len)
-            .ok_or(LimboError::IntegerOverflow)?;
-        next_body = next_body
-            .checked_add(width)
-            .ok_or(LimboError::IntegerOverflow)?;
-        column = this.checked_add(1);
-    }
-    if next_type != header_end {
-        return Err(record_corrupt("serial type past its header"));
-    }
-    if next_body != record.len() {
-        return Err(record_corrupt("body not the length its header declares"));
-    }
-    let (type_at, type_len, serial, body_at, width) =
-        target.ok_or_else(|| record_corrupt("column past its last"))?;
+    let LocatedColumn {
+        size_len,
+        header_end,
+        target,
+        ..
+    } = locate_record_column(record, col_idx)?;
+    let ColumnSpan {
+        type_at,
+        type_len,
+        serial,
+        body_at,
+        width,
+    } = target.ok_or_else(|| record_corrupt("column past its last"))?;
     let type_end = type_at
         .checked_add(type_len)
         .ok_or(LimboError::IntegerOverflow)?;

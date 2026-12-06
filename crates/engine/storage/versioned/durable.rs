@@ -31,6 +31,7 @@ use super::blink::{Comparator, Descender};
 use super::columns::Feed;
 use super::coro_sched::CoreCoroScheduler;
 use super::disk::{Disk, File};
+use super::escrow_bamboo::{self, EscrowSlotId, IntDomain, RecordIntColumn};
 use super::memory::{self, ReclaimGuard, Source};
 use super::overflow;
 use super::page::PAGE_SIZE;
@@ -38,9 +39,9 @@ use super::pool::{Pool, Room};
 use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{
-    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, FastCommitOpts,
-    FastRedoPayload, HeldTree, Locked, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot,
-    Ts, Txn, TxnScratch, VTree, Versioned,
+    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, ExistingEscrow,
+    FastCommitOpts, FastRedoPayload, HeldTree, Locked, RedoBuf, Savepoint, ScratchRecycle,
+    ShardedGate, Snapshot, Ts, Txn, TxnScratch, VTree, Versioned,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -2680,6 +2681,85 @@ impl Database {
             self.remove_chunks(d, txn, tree, key, 0, before.as_mut())?;
         }
         Ok(before)
+    }
+
+    /// Durably verifies and registers integer column `col_idx` of committed row `(tree, key)` for
+    /// commutative escrow deltas (`docs/design/engine.md §16.6`).
+    ///
+    /// Takes `self.gate.write()` exclusively over concurrent writers, commits, and checkpoints so
+    /// reading the row at `visible` and seeding the slot's registration floor are atomic:
+    /// - Already registered with the same `domain` -> returns `Ok(Some(existing_slot))` without
+    ///   clobbering its live committed value; a conflicting `domain` -> `Err(InvalidArgument)`.
+    /// - Absent (or deleted) row, or SQL `NULL` in `col_idx` -> returns `Ok(None)`.
+    /// - Chunked/overflow row, inline row without headroom for full-width integer growth,
+    ///   non-integer column (`REAL`/`TEXT`/`BLOB`), or out-of-range `col_idx` ->
+    ///   `Err(InvalidArgument)`.
+    /// - Stored integer outside `domain` -> `Err(IntegerOverflow)`.
+    /// - Open uncommitted writer on `(tree, key)` -> `Err(WriteWriteConflict)`.
+    /// - Malformed SQLite record bytes -> `Err(Corrupt)`.
+    pub fn register_escrow_column(
+        &self,
+        d: &mut Descender,
+        tree: u64,
+        key: &[u8],
+        col_idx: u16,
+        domain: IntDomain,
+    ) -> Result<Option<EscrowSlotId>> {
+        let tree = self.user_tree(tree)?;
+        let _alone = self.gate.write();
+        let others = match self.v.inspect_escrow_column(tree, key, col_idx, domain)? {
+            ExistingEscrow::Registered(existing) => return Ok(Some(existing)),
+            ExistingEscrow::Unregistered(others) => others,
+        };
+        let snap = self.snapshot()?;
+        let snap_start = snap.start;
+        let read_res = self.v.with_tree_at(tree, &snap, |t| {
+            t.read_committed_for_escrow(&self.v.pool, d, &self.v.clock, &snap, key)
+        });
+        self.close_snapshot(snap);
+        let Some(row) = read_res? else {
+            return Ok(None);
+        };
+        let inline_limit = overflow::inline_len(key).ok_or_else(|| {
+            LimboError::InvalidArgument(format!(
+                "versioned storage: key in tree {tree} leaves no inline room for escrow"
+            ))
+        })?;
+        if overflow::continues(key, &row) || row.len() >= inline_limit {
+            return Err(LimboError::InvalidArgument(format!(
+                "versioned storage: chunked or overflow row of tree {tree} cannot be registered for escrow"
+            )));
+        }
+        let RecordIntColumn::Int { value, width } =
+            escrow_bamboo::decode_record_int_column(&row, col_idx)?
+        else {
+            return Ok(None);
+        };
+        let (least, greatest) = domain.range();
+        if value < least || value > greatest {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let mut max_row_len = row
+            .len()
+            .checked_add(domain.max_serial_width().saturating_sub(width))
+            .ok_or(LimboError::IntegerOverflow)?;
+        for (other_col, other_domain) in others {
+            if let RecordIntColumn::Int {
+                width: other_width, ..
+            } = escrow_bamboo::decode_record_int_column(&row, other_col)?
+            {
+                max_row_len = max_row_len
+                    .checked_add(other_domain.max_serial_width().saturating_sub(other_width))
+                    .ok_or(LimboError::IntegerOverflow)?;
+            }
+        }
+        if max_row_len >= inline_limit {
+            return Err(LimboError::InvalidArgument(format!(
+                "versioned storage: row of tree {tree} leaves insufficient inline room for escrow column {col_idx}"
+            )));
+        }
+        self.v
+            .register_escrow_column_at(tree, key, col_idx, domain, Some(value), snap_start)
     }
 
     /// A redo lane for a fixed-lane writer to commit on: its own while there are as many lanes as
