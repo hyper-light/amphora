@@ -2774,6 +2774,7 @@ impl Executor {
     /// (`AbortCurrentTransaction`), and the block but for END.
     pub(super) fn refused(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
         self.fused = None;
+        self.copying = None;
         match self.block {
             Block::None | Block::Started | Block::Implicit => self.end(),
             Block::Explicit | Block::Failed => {

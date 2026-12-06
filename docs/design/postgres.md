@@ -1115,14 +1115,21 @@ SQLite wire on the same storage, which fences the same way, answered 212,299/s (
 **Failure.** A flush that fails (`durable_wait_error`, or the waker's registration refused) makes
 every held answer a refusal `58030` (`io_error`, as a commit whose redo write the device refuses is;
 `Session::refuse_held`): nothing held that acknowledges or answers on the strength of the commit
-(rows, CommandComplete, an earlier refusal) leaves, while what only says a message was read
-(ParseComplete, BindComplete, a description) does; each ReadyForQuery held is sent after a
+(rows, CommandComplete, CopyInResponse, an earlier refusal) leaves, while what only says a message
+was read (ParseComplete, BindComplete, a description) does up to the first answer dropped in its
+cycle: the refusal answers that message and nothing after it up to the Sync, as 19 ignores every
+message after an ErrorResponse until Sync (`[Bind, Execute, Bind, Execute, Sync]` is answered
+BindComplete, ErrorResponse, ReadyForQuery). Each ReadyForQuery held is sent after a
 refusal, reporting `E` where it reported a
 transaction block, and the last reports the block the session is in once the refusal has ended its
 statement as any refusal does (`Statements::refuse`: an implicit block ended, an explicit one
 failed), so ReadyForQuery and the executor agree; answers after the last ReadyForQuery, of extended
 messages whose Sync is still to come (a Flush sent them), are refused once and the messages up to
-that Sync skipped, so a client waiting on its Flush reads the ErrorResponse. That Sync is answered
+that Sync skipped, so a client waiting on its Flush reads the ErrorResponse; when none of those
+answers rested on the commit (a Parse and Flush), the refusal alone answers the first message, so
+no message is answered twice. A COPY FROM STDIN whose CopyInResponse was held ends with the
+refusal: a Query's then answers ReadyForQuery, an Execute's skips to its Sync, and the session
+leaves COPY either way (`protocol.sgml`, "COPY Operations"). That Sync is answered
 ReadyForQuery alone, as 19 answers the Sync that ends `ignore_till_sync` (REL_19_0 `postgres.c:440-443`,
 `:4839`, `:5054-5065`): a step begun while the session skips to Sync (a skipped message, the input
 running out, the Sync that ends the skip) runs nothing, and unless it commits it waits on no commit
@@ -1143,7 +1150,11 @@ after a reopen), `a_commit_the_disk_refuses_is_refused_58030_and_never_acknowled
 storage refusing every write: each held answer refused `58030`, no CommandComplete, none of the
 refused rows there after a reopen) and `an_extended_commit_the_disk_refuses_leaks_no_answer`
 (Bind/Execute/Sync refused after its BindComplete, with no CommandComplete; a SELECT held behind
-it and sent by Flush refused with no row and skipped to its Sync; no `T` after a refusal). `listener.rs`
+it and sent by Flush refused with no row and skipped to its Sync; no `T` after a refusal),
+`pipelines_held_behind_a_commit_the_disk_refuses_answer_each_message_once` (two Executes before one
+Sync, with and without Describes; a Parse and Flush; a pipelined Query's COPY FROM STDIN, the
+session answering the next Query) and `session.rs`
+`a_refusal_of_held_answers_answers_each_message_once`. `listener.rs`
 `a_commit_at_sync_holds_back_the_answers_of_its_whole_cycle`, and `tests/daemon_lifecycle.rs`
 `an_acknowledged_pg_commit_survives_an_abrupt_kill_of_the_daemon` (`amphora start --pg`: a Query's
 and a Bind/Execute/Sync's acknowledged UPDATEs there after `SIGKILL`).
@@ -1186,18 +1197,22 @@ every point read the engine serves (see Scope): Amdahl's bound for the two toget
 1/(1 - 0.834) = 6.0x, modelled, not measured: no benchmark has run on this change.
 
 **Scope.** A named portal, an Execute of at most some rows, a Describe of the statement, a fused
-INSERT batch held, or a failed transaction run a message at a time. Inside one Sync's transaction the
-engine's point lookup declines from the second statement on (`Switch::read_rowid_point_fast` falls
-back under the explicit transaction `start_command` begins once a pipeline has run an Execute), so a
-libpq pipeline of 64 units and one Sync runs the first unit's lookup without the VDBE and steps the
-rest, still keeping no row and taking no charge; units each ended by a Sync run every lookup without
-it. A cached program's Bind still lowers the statement's text (`lower`) to find it.
+INSERT batch held, or a failed transaction run a message at a time. The engine serves the point
+lookup inside a transaction as well as outside one (`Switch::read_rowid_point_in_txn` beside
+`Switch::read_rowid_point_fast`, `crates/engine/storage/versioned/switch.rs`), so every unit's lookup
+runs without the VDBE: units each ended by a Sync, a libpq pipeline of 64 units and one Sync, and
+units inside an explicit `BEGIN`..`COMMIT`. The one program a pipeline under one Sync runs is the
+`BEGIN` of the implicit transaction `start_command` begins once it has run an Execute: measured on
+`609c0bc95`, 6 VDBE instructions for 64 units and one Sync and none for 64 units inside
+`BEGIN`..`COMMIT` (REV-W2-4C-R2-GEMINI Case 5). A cached program's Bind still lowers the statement's
+text (`lower`) to find it.
 
 **Evidence.** `tests/postgres_wire_1000x.rs`:
 `paired_point_selects_answer_from_the_row_with_no_charge_and_no_program` (64 Bind/Execute/Sync
 units, text and binary: all paired, at most one budget reading, no VDBE instruction, every byte equal
 to each message alone, the edge rows' hand-worked bytes),
-`paired_units_with_a_describe_of_the_portal_answer_as_each_message_alone` (libpq's shape, one Sync),
+`paired_units_with_a_describe_of_the_portal_answer_as_each_message_alone` (libpq's shape, one Sync:
+64 units run no more VDBE instructions than 2),
 `what_is_not_a_paired_unit_answers_as_each_message_alone` (the shapes run alone, a block's portal a
 later Describe and Execute name, a failed block's `25P02`), and
 `a_paired_read_is_fenced_as_a_read_alone_and_follows_the_schema` (sessions at deferred sync: the

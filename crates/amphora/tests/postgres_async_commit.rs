@@ -1112,6 +1112,148 @@ fn an_extended_commit_the_disk_refuses_leaks_no_answer() {
     assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
 }
 
+/// AC-T1.1.1, T-PG.10.1 (REV-W2-4C-R2-GEMINI P1 #1, P1 #2, P2). Do: on a disk that refuses every
+/// write, pipeline two Bind/Execute units before one Sync; the same with a Describe of each
+/// portal; a Bind/Execute/Sync then a Parse and Flush, then a Sync; two Queries, an UPDATE and a
+/// COPY FROM STDIN, then a Query. Expect: each cycle's first Execute refused `58030` and nothing
+/// after it answered up to the Sync; the Parse answered by the refusal alone and the Sync by
+/// ReadyForQuery alone; the COPY refused and ended by ReadyForQuery, and the next Query answered
+/// with no protocol violation.
+#[cfg(unix)]
+#[test]
+fn pipelines_held_behind_a_commit_the_disk_refuses_answer_each_message_once() {
+    const NAME: &str = "pipelines_held_behind_a_commit_the_disk_refuses_answer_each_message_once";
+    if let Some(dir) = std::env::var_os(REFUSING_DISK) {
+        pipelines_refused_by_the_disk(std::path::Path::new(&dir));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ran = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; exec \"$0\" \"$@\"")
+        .arg(std::env::current_exe().unwrap())
+        .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+        .env(REFUSING_DISK, dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
+/// The scenario of [`pipelines_held_behind_a_commit_the_disk_refuses_answer_each_message_once`],
+/// in the process whose file size limit it lowers.
+#[cfg(unix)]
+fn pipelines_refused_by_the_disk(dir: &std::path::Path) {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let db_path = dir.join("pipelines.db").to_str().unwrap().to_owned();
+    let server = ServerHandle::start(db_path, u64::MAX, 8, None);
+    let mut client = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    client.log_in();
+    client.query("CREATE TABLE items(id int NOT NULL, v int)");
+    client.query("INSERT INTO items(id, v) VALUES (1, 10)");
+    client.query("INSERT INTO items(id, v) VALUES (2, 20)");
+    let mut parse = frontend(b'P', b"u1\0UPDATE items SET v = 11 WHERE id = 1\0\0\0");
+    parse.extend(frontend(
+        b'P',
+        b"u2\0UPDATE items SET v = 22 WHERE id = 2\0\0\0",
+    ));
+    parse.extend(frontend(b'S', b""));
+    client.send(&parse);
+    assert_eq!(client.read_until_ready()[0].0, b'1');
+    let bind = |name: &[u8]| {
+        let mut body = vec![0];
+        body.extend_from_slice(name);
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        frontend(b'B', &body)
+    };
+    let describe = || frontend(b'D', b"P\0");
+    let execute = || frontend(b'E', &[0, 0, 0, 0, 0]);
+    let sync = || frontend(b'S', b"");
+    let tags = |ans: &[(u8, Vec<u8>)]| ans.iter().map(|(tag, _)| *tag).collect::<Vec<u8>>();
+    let refused = |ans: &(u8, Vec<u8>)| ans.0 == b'E' && sqlstate(&ans.1) == "58030";
+    let open = getrlimit(Resource::Fsize);
+    setrlimit(
+        Resource::Fsize,
+        Rlimit {
+            current: Some(0),
+            maximum: open.maximum,
+        },
+    )
+    .unwrap();
+
+    client.send(&[bind(b"u1"), execute(), bind(b"u2"), execute(), sync()].concat());
+    let ans = client.read_until_ready();
+    assert_eq!(tags(&ans), vec![b'2', b'E', b'Z'], "{ans:?}");
+    assert!(refused(&ans[1]), "{ans:?}");
+
+    client.send(
+        &[
+            bind(b"u1"),
+            describe(),
+            execute(),
+            bind(b"u2"),
+            describe(),
+            execute(),
+            sync(),
+        ]
+        .concat(),
+    );
+    let ans = client.read_until_ready();
+    assert_eq!(tags(&ans), vec![b'2', b'n', b'E', b'Z'], "{ans:?}");
+    assert!(refused(&ans[2]), "{ans:?}");
+
+    client.send(
+        &[
+            bind(b"u1"),
+            execute(),
+            sync(),
+            frontend(b'P', b"p2\0SELECT 1\0\0\0"),
+            frontend(b'H', b""),
+        ]
+        .concat(),
+    );
+    let ans = client.read_until_ready();
+    assert_eq!(tags(&ans), vec![b'2', b'E', b'Z'], "{ans:?}");
+    let parsed = client.recv().expect("the Parse sent by Flush is answered");
+    assert!(
+        refused(&parsed),
+        "the refusal alone answers the Parse: {parsed:?}"
+    );
+    client.send(&sync());
+    let ans = client.read_until_ready();
+    assert_eq!(tags(&ans), vec![b'Z'], "the Sync ending the skip: {ans:?}");
+
+    client.send(
+        &[
+            frontend(b'Q', b"UPDATE items SET v = 77 WHERE id = 1\0"),
+            frontend(b'Q', b"COPY items FROM STDIN\0"),
+        ]
+        .concat(),
+    );
+    let ans = client.read_until_ready();
+    assert_eq!(tags(&ans), vec![b'E', b'Z'], "{ans:?}");
+    assert!(refused(&ans[0]), "{ans:?}");
+    let ans = client.read_until_ready();
+    assert_eq!(
+        tags(&ans),
+        vec![b'E', b'Z'],
+        "the COPY refused and ended: {ans:?}"
+    );
+    assert!(refused(&ans[0]), "{ans:?}");
+    let ans = client.query("SELECT 1");
+    assert_eq!(ans.last().map(|(tag, _)| *tag), Some(b'Z'), "{ans:?}");
+    assert!(
+        ans.iter()
+            .all(|(tag, body)| *tag != b'E' || sqlstate(body) != "08P01"),
+        "the session left COPY: {ans:?}"
+    );
+    setrlimit(Resource::Fsize, open).unwrap();
+    drop(client);
+    server.stop();
+}
+
 /// The scenario of [`an_extended_commit_the_disk_refuses_leaks_no_answer`], in the process whose
 /// file size limit it lowers.
 #[cfg(unix)]

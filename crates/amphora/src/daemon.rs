@@ -981,13 +981,16 @@ impl ObservedStatements {
         flow
     }
 
-    /// Gives back the in-flight place once the session is idle and no commit it made still waits
-    /// on the group-commit flush: a drain that ends while an answer is fenced would end before
-    /// the commit that answer acknowledges is durable (docs/design/postgres.md section 12).
+    /// Gives back the in-flight place once the session is idle and no commit it made, read or
+    /// was refused by still waits on the group-commit flush: a drain that ends while an answer is
+    /// fenced would end before the commit that answer rests on is durable, another session's
+    /// commit a read here saw included (docs/design/postgres.md section 12).
     fn release_if_settled(&mut self) {
+        let mark = self.inner.mark();
         if self.started.is_none()
             && self.inner.status() == TxStatus::Idle
-            && self.inner.mark() <= self.inner.durable()
+            && mark <= self.inner.durable()
+            && self.inner.fence(mark).is_none()
         {
             self.active_guard = None;
         }

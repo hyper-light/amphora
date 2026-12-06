@@ -1486,13 +1486,18 @@ impl Session {
     /// The answers `out` holds back on a commit whose flush failed, answered instead as refused
     /// by `error`, as a commit the engine refuses is (docs/design/postgres.md section 12): what
     /// acknowledges or answers on the strength of that commit (a row, CommandComplete,
-    /// EmptyQueryResponse, PortalSuspended, an earlier refusal) never leaves; what only says a
-    /// message was read (ParseComplete, BindComplete, a description) leaves in its place. Each
+    /// EmptyQueryResponse, PortalSuspended, CopyInResponse, an earlier refusal) never leaves; what
+    /// only says a message was read (ParseComplete, BindComplete, a description) leaves in its
+    /// place up to the first answer dropped, the refusal answering that message and every later
+    /// one up to the Sync ignored, as after any ErrorResponse (REL_19_0 `postgres.c:4839`). Each
     /// ReadyForQuery held follows the refusal and reports `E` where it reported a transaction
     /// block; the last reports the block the session is now in, the refusal ending its statement
     /// as any refusal does ([`Statements::refuse`]). Answers after it, of extended messages whose
     /// Sync is still to come, are refused so, and the messages up to that Sync are skipped, so a
-    /// client that sent Flush reads the ErrorResponse.
+    /// client that sent Flush reads the ErrorResponse; when none of them answered on the commit,
+    /// the refusal answers the first of them alone. A COPY FROM STDIN whose CopyInResponse is
+    /// dropped ends: a Query's with ReadyForQuery, an Execute's skipping to the Sync
+    /// (`protocol.sgml`, "COPY Operations").
     pub fn refuse_held(&mut self, out: &mut Vec<u8>, error: &PgError) -> Result<(), PgError> {
         let held = std::mem::take(out);
         let mut frames = Vec::new();
@@ -1513,14 +1518,21 @@ impl Session {
         let unsynced = last_ready.map_or(!frames.is_empty(), |last| {
             last.saturating_add(1) < frames.len()
         });
+        let mut cycle_start = out.len();
+        let mut dropped = false;
         for (index, message) in frames.iter().enumerate() {
             match message.first() {
                 Some(b'Z') => {}
                 Some(b'1' | b'2' | b'3' | b't' | b'T' | b'n' | b'S' | b'N') => {
-                    out.extend_from_slice(message);
+                    if !dropped {
+                        out.extend_from_slice(message);
+                    }
                     continue;
                 }
-                _ => continue,
+                _ => {
+                    dropped = true;
+                    continue;
+                }
             }
             let held_status = message.last().copied().unwrap_or(b'I');
             let status = if Some(index) == last_ready && !unsynced && held_status == b'T' {
@@ -1534,11 +1546,38 @@ impl Session {
                 }
             };
             ready_for_query(out, status)?;
+            dropped = false;
+            cycle_start = out.len();
         }
         if unsynced || last_ready.is_none() {
+            if !dropped {
+                out.truncate(cycle_start);
+            }
             self.refuse_statement(error, out)?;
-            if unsynced && let Phase::Ready { skip_to_sync, .. } = &mut self.phase {
-                *skip_to_sync = true;
+            let copy_query = match &mut self.phase {
+                Phase::Ready {
+                    skip_to_sync,
+                    activity,
+                    ..
+                } => match activity {
+                    Activity::CopyIn { extended } => {
+                        let query = !*extended;
+                        *activity = Activity::Idle;
+                        *skip_to_sync = !query;
+                        query
+                    }
+                    Activity::Idle | Activity::Waiting(_) | Activity::Committing(_) => {
+                        *skip_to_sync |= unsynced;
+                        false
+                    }
+                },
+                Phase::Opening { .. }
+                | Phase::SaslInitial { .. }
+                | Phase::SaslFinal { .. }
+                | Phase::Closed => false,
+            };
+            if copy_query {
+                ready_for_query(out, self.tx_status())?;
             }
         }
         Ok(())
@@ -1846,6 +1885,95 @@ mod tests {
         let mut out = frame(b'C', b"COMMIT\0");
         session.refuse_held(&mut out, &error).unwrap();
         assert_eq!(out, refusal);
+    }
+
+    /// AC-T1.1.1, T-PG.10.1 (REV-W2-4C-R2-GEMINI P1 #1, P1 #2, P2). Do: on a flush that fails,
+    /// refuse answers held for two Executes before one Sync, with and without a Describe of each
+    /// portal; for a Parse, or a Parse, Bind and Describe, sent with Flush after a Sync; and for a
+    /// Query's and an Execute's COPY FROM STDIN. Expect: each message answered at most once, the
+    /// refusal answering the first Execute and nothing after it up to the Sync; a tail that
+    /// answered nothing on the commit answered by the refusal alone, skipping to the Sync; a
+    /// Query's COPY ended by ReadyForQuery with no skip, an Execute's skipping to the Sync, the
+    /// session copying neither.
+    #[test]
+    fn a_refusal_of_held_answers_answers_each_message_once() {
+        let error = PgError::error(SqlState::new("58030"), "could not make a commit durable");
+        let mut refusal = Vec::new();
+        wire::error_response(&mut refusal, &error).unwrap();
+        let refused = |held: &[Vec<u8>], activity: Activity| {
+            let mut session = ready_session(StubStatements::default());
+            if let Phase::Ready { activity: now, .. } = &mut session.phase {
+                *now = activity;
+            }
+            let mut out = held.concat();
+            session.refuse_held(&mut out, &error).unwrap();
+            let Phase::Ready {
+                skip_to_sync,
+                activity,
+                ..
+            } = session.phase
+            else {
+                panic!("the session stays ready");
+            };
+            (out, skip_to_sync, activity)
+        };
+        let done = || frame(b'C', b"UPDATE 1\0");
+        let ready = || frame(b'Z', b"I");
+
+        let two_executes = [frame(b'2', b""), done(), frame(b'2', b""), done(), ready()];
+        let want = [frame(b'2', b""), refusal.clone(), ready()].concat();
+        assert_eq!(
+            refused(&two_executes, Activity::Idle),
+            (want, false, Activity::Idle)
+        );
+
+        let described = [
+            frame(b'2', b""),
+            frame(b'n', b""),
+            done(),
+            frame(b'2', b""),
+            frame(b'n', b""),
+            done(),
+            ready(),
+        ];
+        let want = [frame(b'2', b""), frame(b'n', b""), refusal.clone(), ready()].concat();
+        assert_eq!(
+            refused(&described, Activity::Idle),
+            (want, false, Activity::Idle)
+        );
+
+        let want = [frame(b'2', b""), refusal.clone(), ready(), refusal.clone()].concat();
+        let parse_flush = [frame(b'2', b""), done(), ready(), frame(b'1', b"")];
+        assert_eq!(
+            refused(&parse_flush, Activity::Idle),
+            (want.clone(), true, Activity::Idle)
+        );
+        let parse_bind_describe = [
+            frame(b'2', b""),
+            done(),
+            ready(),
+            frame(b'1', b""),
+            frame(b'2', b""),
+            frame(b'n', b""),
+        ];
+        assert_eq!(
+            refused(&parse_bind_describe, Activity::Idle),
+            (want, true, Activity::Idle)
+        );
+
+        let copy_in = || frame(b'G', &[0, 0, 0]);
+        let query_copy = [done(), ready(), copy_in()];
+        let want = [refusal.clone(), ready(), refusal.clone(), ready()].concat();
+        assert_eq!(
+            refused(&query_copy, Activity::CopyIn { extended: false }),
+            (want, false, Activity::Idle)
+        );
+        let execute_copy = [frame(b'2', b""), copy_in()];
+        let want = [frame(b'2', b""), refusal.clone()].concat();
+        assert_eq!(
+            refused(&execute_copy, Activity::CopyIn { extended: true }),
+            (want, true, Activity::Idle)
+        );
     }
 
     fn ready_session(statements: StubStatements) -> Session {

@@ -1444,9 +1444,11 @@ fn paired_point_selects_answer_from_the_row_with_no_charge_and_no_program() {
 }
 
 /// T-PG.10.1 (libpq's `PQsendQueryGuts` sends Bind, Describe of the portal, Execute; in pipeline
-/// mode one Sync ends 64 of them). Do: pipeline 64 Bind/Describe/Execute units then one Sync.
-/// Expect: all paired, the budget read at most once, every byte (RowDescription included) the
-/// same as each message alone gives.
+/// mode one Sync ends 64 of them). Do: pipeline 64 Bind/Describe/Execute units then one Sync, and
+/// 2 units then one Sync. Expect: all paired, the budget read at most once, every byte
+/// (RowDescription included) the same as each message alone gives, and the 64 units running no
+/// more VDBE instructions than the 2: the Sync's transaction runs a program, no point read does
+/// (REV-W2-4C-R2-GEMINI P3).
 #[test]
 fn paired_units_with_a_describe_of_the_portal_answer_as_each_message_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -1476,10 +1478,27 @@ fn paired_units_with_a_describe_of_the_portal_answer_as_each_message_alone() {
         .collect::<Vec<_>>()
         .concat();
     input.extend(sync_message());
+    let insns_before = conn.metrics.read().aggregate.insn_executed;
+    assert_eq!(
+        drive(
+            &mut paired,
+            &[unit("3"), unit("4"), sync_message()].concat(),
+            true,
+            &mut Vec::new()
+        ),
+        2
+    );
+    let two_units = conn.metrics.read().aggregate.insn_executed - insns_before;
     let read_before = readings.load(std::sync::atomic::Ordering::Relaxed);
+    let insns_before = conn.metrics.read().aggregate.insn_executed;
     let (mut out, mut expected) = (Vec::new(), Vec::new());
     assert_eq!(drive(&mut paired, &input, true, &mut out), 64);
     assert!(readings.load(std::sync::atomic::Ordering::Relaxed) - read_before <= 1);
+    assert_eq!(
+        conn.metrics.read().aggregate.insn_executed - insns_before,
+        two_units,
+        "no point read of the 64 runs a program"
+    );
     drive(&mut alone, &input, false, &mut expected);
     assert_eq!(out, expected);
     assert_eq!(tags(&out).iter().filter(|tag| **tag == b'T').count(), 64);
