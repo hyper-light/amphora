@@ -23563,6 +23563,77 @@ pub fn op_star_probes(
     Ok(InsnFunctionStepResult::Step)
 }
 
+/// Amphora (QT.5, PL.5, W3-5): [`Insn::FilterInit`]. Initializes output cascade filters for an
+/// RPT+ transfer stage; if any upstream filter in `data.check_empty` is already empty
+/// (`Store::NoKeys`), seals all outputs as empty and jumps directly to `data.pc_if_empty`.
+pub fn op_filter_init(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(FilterInit { data }, insn);
+    let upstream_empty = data.check_empty.iter().any(|cursor_id| {
+        state
+            .bloom_filters
+            .get(cursor_id)
+            .is_some_and(crate::vdbe::bloom_filter::BloomFilter::is_no_keys)
+    });
+    if upstream_empty {
+        for out in data.outputs.iter() {
+            state.bloom_filters.insert(
+                out.cursor_id,
+                crate::vdbe::bloom_filter::BloomFilter::empty_sized(out.sizing),
+            );
+        }
+        state.pc = data.pc_if_empty.as_offset_int();
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    for out in data.outputs.iter() {
+        state.bloom_filters.insert(
+            out.cursor_id,
+            crate::vdbe::bloom_filter::BloomFilter::sized(out.sizing),
+        );
+    }
+    state.pc = state.pc.checked_add(1).or_overflow()?;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Amphora (QT.5, PL.5, W3-5): [`Insn::FilterSeal`]. Seals a transfer stage's output cascade
+/// filters immediately after its scan completes and updates `star_filter_bytes` to the peak
+/// simultaneous bytes held across all active `tracked_cursors`.
+pub fn op_filter_seal(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(FilterSeal { data }, insn);
+    let mut held = data
+        .tracked_cursors
+        .iter()
+        .filter_map(|cursor_id| state.bloom_filters.get(cursor_id))
+        .fold(0usize, |acc, filter| acc.saturating_add(filter.bytes()));
+    let lists = held;
+    let mut most = held;
+    for cursor_id in data.seal_cursors.iter() {
+        if let Some(filter) = state.bloom_filters.get_mut(cursor_id) {
+            let growing = lists
+                .saturating_sub(filter.bytes())
+                .saturating_add(filter.peak());
+            most = most.max(growing);
+            let others = held.saturating_sub(filter.bytes());
+            let sealing = filter.seal();
+            most = most.max(others.saturating_add(sealing));
+            held = others.saturating_add(filter.bytes());
+        }
+    }
+    let most = u64::try_from(most).unwrap_or(u64::MAX);
+    state.metrics.star_filter_bytes = state.metrics.star_filter_bytes.max(most);
+    state.pc = state.pc.checked_add(1).or_overflow()?;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub fn op_filter_add(
     _program: &Program,
     state: &mut ProgramState,
