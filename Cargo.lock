@@ -264,6 +264,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "amphora-erasure"
+version = "0.1.0"
+
+[[package]]
 name = "amphora-ffi"
 version = "0.1.0"
 dependencies = [

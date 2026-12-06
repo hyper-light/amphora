@@ -555,7 +555,7 @@ impl UdpSocket {
     /// simulated socket, whose waits go through [`UdpSocket::readable`].
     pub fn readiness_handle(&self) -> i32 {
         match self.target() {
-            Target::Os(raw) => raw,
+            Target::Os(raw) | Target::Socket(raw) => raw,
             Target::Sim(_) => -1,
         }
     }
@@ -563,7 +563,7 @@ impl UdpSocket {
     /// What a readiness wait on this socket watches.
     fn target(&self) -> Target {
         match &self.inner {
-            Inner::Real { socket } => Target::Os(socket.raw_id()),
+            Inner::Real { socket } => Target::Socket(socket.raw_id()),
             Inner::Sim { index, .. } => Target::Sim(*index),
             Inner::Moved => Target::Os(-1),
         }

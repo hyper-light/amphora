@@ -50,8 +50,11 @@ pub struct Ready {
 /// its desk (docs/runtime.md §11).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target {
-    /// A descriptor or socket the driver watches.
+    /// A descriptor the driver watches, of a kind the driver may have to ask the OS about (a FIFO, a
+    /// pipe, a bridge queue's doorbell).
     Os(i32),
+    /// A socket this crate opened, which the driver watches as one ([`crate::interests::SOCKET_TAG`]).
+    Socket(i32),
     /// A simulated socket's index on the shard's desk.
     Sim(u16),
 }
@@ -60,7 +63,7 @@ impl Target {
     /// The OS handle the shard's driver arms, if any.
     fn raw(self) -> Option<i32> {
         match self {
-            Self::Os(raw) => Some(raw),
+            Self::Os(raw) | Self::Socket(raw) => Some(raw),
             Self::Sim(_) => None,
         }
     }
@@ -94,6 +97,7 @@ impl Future for Ready {
         let writable = matches!(self.interest, Interest::Writable);
         let registered = registry::with_current(|ctx| match self.target {
             Target::Os(raw) => ctx.register_interest(raw, writable, word),
+            Target::Socket(raw) => ctx.register_socket_interest(raw, writable, word),
             Target::Sim(index) => ctx.take_wait(None, writable, word).and_then(|ticket| {
                 crate::sim::sim_register(index, writable, word, ticket)
                     .map(|()| ticket)
@@ -217,7 +221,20 @@ impl ReadyGroup {
         };
         let group = self.open_here(word)?;
         let registered = registry::with_current(|ctx| match target {
-            Target::Os(raw) => ctx.group_member(group, Some(raw), writable, word, key),
+            Target::Os(raw) => ctx.group_member(
+                group,
+                Some((raw, crate::interests::tag_of(raw))),
+                writable,
+                word,
+                key,
+            ),
+            Target::Socket(raw) => ctx.group_member(
+                group,
+                Some((raw, crate::interests::socket_tag_of(raw))),
+                writable,
+                word,
+                key,
+            ),
             Target::Sim(index) => {
                 ctx.group_member(group, None, writable, word, key)
                     .and_then(|ticket| {
@@ -295,6 +312,16 @@ pub async fn readable(raw: i32) -> Result<(), RtError> {
 /// Awaits `raw`'s writability once (a real socket whose send buffer filled, or a connect in progress).
 pub async fn writable(raw: i32) -> Result<(), RtError> {
     ready(Target::Os(raw), true).await
+}
+
+/// Awaits the readability of a socket this crate opened once, watched as a socket ([`Target::Socket`]).
+pub(crate) async fn socket_readable(raw: i32) -> Result<(), RtError> {
+    ready(Target::Socket(raw), false).await
+}
+
+/// Awaits the writability of a socket this crate opened once, watched as a socket ([`Target::Socket`]).
+pub(crate) async fn socket_writable(raw: i32) -> Result<(), RtError> {
+    ready(Target::Socket(raw), true).await
 }
 
 /// One readiness edge of `target`.

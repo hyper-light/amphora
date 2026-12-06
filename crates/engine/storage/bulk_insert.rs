@@ -2771,6 +2771,77 @@ fn scratch_retain_limit_bytes() -> usize {
     crate::storage::versioned::memory::os_page_size().unwrap_or(0)
 }
 
+/// Scratch bytes one chunk of a leaf-batched table insert holds: one versioned leaf page, the
+/// most one descent of the leaf batch fills (`Tree::insert_sorted_fresh_leaf_batch`).
+const LEAF_BATCH_BYTES: usize = crate::storage::versioned::page::PAGE_SIZE;
+
+/// Scratch bytes a chunk holds per row beside its record: its key and span, and its pair.
+const LEAF_BATCH_ROW_BYTES: usize = std::mem::size_of::<([u8; 8], usize, usize)>()
+    .saturating_add(std::mem::size_of::<(&[u8], &[u8])>());
+
+/// The most rows one chunk holds: each costs at least [`LEAF_BATCH_ROW_BYTES`] of
+/// [`LEAF_BATCH_BYTES`].
+const LEAF_BATCH_ROWS: usize = match LEAF_BATCH_BYTES.checked_div(LEAF_BATCH_ROW_BYTES) {
+    Some(rows) => rows,
+    None => 0,
+};
+
+/// The versioned table cursor of a bulk insert's table.
+fn versioned_table_cursor<'a>(
+    state: &'a mut ProgramState,
+    data: &BulkInsertData,
+) -> Result<&'a mut VersionedCursor> {
+    let cursor = state
+        .cursors
+        .get_mut(data.table_cursor_id)
+        .and_then(|c| c.as_mut())
+        .ok_or_else(|| LimboError::InternalError("bulk insert table cursor missing".into()))?;
+    let btree = cursor.as_btree_mut() as &mut dyn Any;
+    btree
+        .downcast_mut::<VersionedCursor>()
+        .ok_or_else(|| LimboError::InternalError("bulk insert table cursor not versioned".into()))
+}
+
+/// Inserts one chunk of sorted fresh rows, `spans` keying record ranges of `bytes`.
+fn insert_leaf_chunk(
+    cursor: &mut VersionedCursor,
+    bytes: &[u8],
+    spans: &[([u8; 8], usize, usize)],
+    max_rowid: Option<i64>,
+) -> Result<crate::storage::versioned::version::BatchInsertOutcome> {
+    let mut pairs: [(&[u8], &[u8]); LEAF_BATCH_ROWS] = [(&[], &[]); LEAF_BATCH_ROWS];
+    let rows = pairs.get_mut(..spans.len()).ok_or_else(|| {
+        LimboError::InternalError("bulk insert chunk holds more rows than a leaf page".into())
+    })?;
+    for ((key, start, end), pair) in spans.iter().zip(rows.iter_mut()) {
+        let value = bytes.get(*start..*end).ok_or_else(|| {
+            LimboError::InternalError("bulk insert batch record slice out of range".into())
+        })?;
+        *pair = (key.as_slice(), value);
+    }
+    cursor.insert_sorted_fresh_rowid_batch(rows, max_rowid)
+}
+
+/// A chunk's conflict, if any, as `(position, rows inserted)` in the whole batch's `table_order`,
+/// the chunk beginning at `chunk_first` after every earlier row went in.
+fn chunk_conflict(
+    chunk_first: usize,
+    outcome: crate::storage::versioned::version::BatchInsertOutcome,
+) -> Result<Option<(usize, usize)>> {
+    match outcome {
+        crate::storage::versioned::version::BatchInsertOutcome::AllInserted => Ok(None),
+        crate::storage::versioned::version::BatchInsertOutcome::ConflictAt { pos, inserted } => {
+            let at = chunk_first
+                .checked_add(pos)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let went_in = chunk_first
+                .checked_add(inserted)
+                .ok_or(LimboError::IntegerOverflow)?;
+            Ok(Some((at, went_in)))
+        }
+    }
+}
+
 #[inline]
 fn clear_vec_bounded<T>(v: &mut Vec<T>, limit_bytes: usize) {
     v.clear();
@@ -5106,6 +5177,165 @@ impl OpBulkInsertState {
         }
     }
 
+    /// Inserts the batch's table rows, in `table_order`, through the versioned cursor's
+    /// leaf-batched sorted insert a chunk at a time: a chunk's scratch (records, keys, spans and
+    /// pairs) stays within [`LEAF_BATCH_BYTES`], reserved once, and a row wider than that goes in
+    /// alone straight from its record, so the scratch never grows with the batch or its rows.
+    /// An interrupt is honoured before each chunk.
+    fn run_apply_table_leaf_batches(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+    ) -> Result<IOResult<()>> {
+        let mut max_rowid = i64::MIN;
+        for &row_idx in &self.table_order {
+            let rid = *self.rowids.get(row_idx).ok_or_else(|| {
+                LimboError::InternalError("bulk insert rowid out of bounds".into())
+            })?;
+            max_rowid = max_rowid.max(rid);
+        }
+        let mut observe = Some(max_rowid);
+        self.batch_rec_bytes.clear();
+        self.batch_rec_spans.clear();
+        self.batch_rec_bytes
+            .try_reserve_exact(LEAF_BATCH_BYTES)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        self.batch_rec_spans
+            .try_reserve_exact(LEAF_BATCH_ROWS.min(self.table_order.len()))
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut held = 0usize;
+        let mut chunk_first = 0usize;
+        let mut conflict: Option<(usize, usize)> = None;
+        for order_pos in 0..self.table_order.len() {
+            let row_idx = *self.table_order.get(order_pos).ok_or_else(|| {
+                LimboError::InternalError("bulk insert table_order out of bounds".into())
+            })?;
+            let rid = *self.rowids.get(row_idx).ok_or_else(|| {
+                LimboError::InternalError("bulk insert rowid out of bounds".into())
+            })?;
+            self.build_table_record(row_idx)?;
+            let Register::Record(ref record) = self.record_reg else {
+                return Err(LimboError::InternalError(
+                    "bulk insert expected serialized table record".into(),
+                ));
+            };
+            let payload = record.get_payload();
+            let row_bytes = payload.len().saturating_add(LEAF_BATCH_ROW_BYTES);
+            if !self.batch_rec_spans.is_empty() && held.saturating_add(row_bytes) > LEAF_BATCH_BYTES
+            {
+                Self::check_interrupted(program)?;
+                let cursor = versioned_table_cursor(state, data)?;
+                let outcome = insert_leaf_chunk(
+                    cursor,
+                    &self.batch_rec_bytes,
+                    &self.batch_rec_spans,
+                    observe.take(),
+                )?;
+                if let Some(at) = chunk_conflict(chunk_first, outcome)? {
+                    conflict = Some(at);
+                    break;
+                }
+                chunk_first = order_pos;
+                held = 0;
+                self.batch_rec_bytes.clear();
+                self.batch_rec_spans.clear();
+            }
+            if row_bytes > LEAF_BATCH_BYTES {
+                Self::check_interrupted(program)?;
+                let cursor = versioned_table_cursor(state, data)?;
+                let key = crate::storage::versioned::cursor::rowid_key(rid);
+                let outcome = cursor.insert_sorted_fresh_rowid_batch(
+                    &[(key.as_slice(), payload)],
+                    observe.take(),
+                )?;
+                if let Some(at) = chunk_conflict(order_pos, outcome)? {
+                    conflict = Some(at);
+                    break;
+                }
+                chunk_first = order_pos
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                continue;
+            }
+            let start = self.batch_rec_bytes.len();
+            let end = start
+                .checked_add(payload.len())
+                .ok_or(LimboError::IntegerOverflow)?;
+            if end > self.batch_rec_bytes.capacity()
+                || self.batch_rec_spans.len() >= self.batch_rec_spans.capacity()
+            {
+                return Err(LimboError::InternalError(
+                    "bulk insert chunk outgrew its reserved leaf page".into(),
+                ));
+            }
+            held = held.saturating_add(row_bytes);
+            self.batch_rec_bytes.extend_from_slice(payload);
+            self.batch_rec_spans.push((
+                crate::storage::versioned::cursor::rowid_key(rid),
+                start,
+                end,
+            ));
+        }
+        if conflict.is_none() && !self.batch_rec_spans.is_empty() {
+            Self::check_interrupted(program)?;
+            let cursor = versioned_table_cursor(state, data)?;
+            let outcome = insert_leaf_chunk(
+                cursor,
+                &self.batch_rec_bytes,
+                &self.batch_rec_spans,
+                observe.take(),
+            )?;
+            conflict = chunk_conflict(chunk_first, outcome)?;
+        }
+        self.batch_rec_bytes.clear();
+        self.batch_rec_spans.clear();
+        let Some((conflict_pos, inserted)) = conflict else {
+            let n = u64::try_from(self.table_order.len()).unwrap_or(u64::MAX);
+            state.metrics.btree_seeks = state.metrics.btree_seeks.wrapping_add(n);
+            state.metrics.btree_table_seeks = state.metrics.btree_table_seeks.wrapping_add(n);
+            state.record_rows_written(n);
+            if data.indices.is_empty() {
+                self.phase = BulkExecPhase::CheckFks {
+                    fk_pos: 0,
+                    row_idx: 0,
+                    deferred_delta: 0,
+                };
+            } else {
+                self.phase = BulkExecPhase::ApplyIndex {
+                    idx_pos: 0,
+                    entry_pos: 0,
+                    step: WriteStep::Seek,
+                };
+            }
+            return Ok(IOResult::Done(()));
+        };
+        let seeks = u64::try_from(inserted.saturating_add(1)).unwrap_or(u64::MAX);
+        state.metrics.btree_seeks = state.metrics.btree_seeks.wrapping_add(seeks);
+        state.metrics.btree_table_seeks = state.metrics.btree_table_seeks.wrapping_add(seeks);
+        if inserted > 0 {
+            state.record_rows_written(u64::try_from(inserted).unwrap_or(u64::MAX));
+        }
+        let conflict_row_idx = *self.table_order.get(conflict_pos).ok_or_else(|| {
+            LimboError::InternalError("bulk insert table_order conflict pos out of bounds".into())
+        })?;
+        EarliestViolation::record(
+            &mut self.earliest,
+            conflict_row_idx,
+            ViolationPhase::Unique(0),
+            LimboError::Constraint(format!(
+                "UNIQUE constraint failed: {}.{}",
+                data.table_name,
+                data.rowid_input.pk_error_col()
+            )),
+        );
+        let next_pos = conflict_pos
+            .checked_add(1)
+            .ok_or_else(|| LimboError::InternalError("bulk insert table pos overflow".into()))?;
+        self.phase = BulkExecPhase::ProbeConflict(ConflictProbeStage::Table { pos: next_pos });
+        Ok(IOResult::Done(()))
+    }
+
     fn run_apply_table(
         &mut self,
         program: &Program,
@@ -5146,119 +5376,7 @@ impl OpBulkInsertState {
                     btree.is::<VersionedCursor>()
                 });
             if is_versioned {
-                self.batch_rec_bytes.clear();
-                self.batch_rec_spans.clear();
-                self.batch_rec_spans.reserve(self.table_order.len());
-                let mut max_rowid = i64::MIN;
-                for order_pos in 0..self.table_order.len() {
-                    let order_row_idx = *self.table_order.get(order_pos).ok_or_else(|| {
-                        LimboError::InternalError("bulk insert table_order out of bounds".into())
-                    })?;
-                    let rid = *self.rowids.get(order_row_idx).ok_or_else(|| {
-                        LimboError::InternalError("bulk insert rowid out of bounds".into())
-                    })?;
-                    if rid > max_rowid {
-                        max_rowid = rid;
-                    }
-                    self.build_table_record(order_row_idx)?;
-                    let Register::Record(ref record) = self.record_reg else {
-                        return Err(LimboError::InternalError(
-                            "bulk insert expected serialized table record".into(),
-                        ));
-                    };
-                    let start = self.batch_rec_bytes.len();
-                    self.batch_rec_bytes.extend_from_slice(record.get_payload());
-                    let end = self.batch_rec_bytes.len();
-                    self.batch_rec_spans.push((
-                        crate::storage::versioned::cursor::rowid_key(rid),
-                        start,
-                        end,
-                    ));
-                }
-                let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(self.batch_rec_spans.len());
-                for (key_arr, start, end) in &self.batch_rec_spans {
-                    let val = self.batch_rec_bytes.get(*start..*end).ok_or_else(|| {
-                        LimboError::InternalError(
-                            "bulk insert batch record slice out of range".into(),
-                        )
-                    })?;
-                    pairs.push((key_arr.as_slice(), val));
-                }
-                let cursor_slot = state
-                    .cursors
-                    .get_mut(data.table_cursor_id)
-                    .and_then(|c| c.as_mut());
-                let Some(cursor) = cursor_slot else {
-                    return Err(LimboError::InternalError(
-                        "bulk insert table cursor missing".into(),
-                    ));
-                };
-                let btree = cursor.as_btree_mut() as &mut dyn Any;
-                if let Some(versioned) = btree.downcast_mut::<VersionedCursor>() {
-                    let outcome = versioned.insert_sorted_fresh_rowid_batch(&pairs, max_rowid)?;
-                    match outcome {
-                        crate::storage::versioned::version::BatchInsertOutcome::AllInserted => {
-                            let n = u64::try_from(self.table_order.len()).unwrap_or(u64::MAX);
-                            state.metrics.btree_seeks = state.metrics.btree_seeks.wrapping_add(n);
-                            state.metrics.btree_table_seeks =
-                                state.metrics.btree_table_seeks.wrapping_add(n);
-                            state.record_rows_written(n);
-                            if data.indices.is_empty() {
-                                self.phase = BulkExecPhase::CheckFks {
-                                    fk_pos: 0,
-                                    row_idx: 0,
-                                    deferred_delta: 0,
-                                };
-                            } else {
-                                self.phase = BulkExecPhase::ApplyIndex {
-                                    idx_pos: 0,
-                                    entry_pos: 0,
-                                    step: WriteStep::Seek,
-                                };
-                            }
-                            return Ok(IOResult::Done(()));
-                        }
-                        crate::storage::versioned::version::BatchInsertOutcome::ConflictAt {
-                            pos: conflict_pos,
-                            inserted,
-                        } => {
-                            let seeks =
-                                u64::try_from(inserted.saturating_add(1)).unwrap_or(u64::MAX);
-                            state.metrics.btree_seeks =
-                                state.metrics.btree_seeks.wrapping_add(seeks);
-                            state.metrics.btree_table_seeks =
-                                state.metrics.btree_table_seeks.wrapping_add(seeks);
-                            if inserted > 0 {
-                                state.record_rows_written(
-                                    u64::try_from(inserted).unwrap_or(u64::MAX),
-                                );
-                            }
-                            let conflict_row_idx =
-                                *self.table_order.get(conflict_pos).ok_or_else(|| {
-                                    LimboError::InternalError(
-                                        "bulk insert table_order conflict pos out of bounds".into(),
-                                    )
-                                })?;
-                            EarliestViolation::record(
-                                &mut self.earliest,
-                                conflict_row_idx,
-                                ViolationPhase::Unique(0),
-                                LimboError::Constraint(format!(
-                                    "UNIQUE constraint failed: {}.{}",
-                                    data.table_name,
-                                    data.rowid_input.pk_error_col()
-                                )),
-                            );
-                            let next_pos = conflict_pos.checked_add(1).ok_or_else(|| {
-                                LimboError::InternalError("bulk insert table pos overflow".into())
-                            })?;
-                            self.phase = BulkExecPhase::ProbeConflict(ConflictProbeStage::Table {
-                                pos: next_pos,
-                            });
-                            return Ok(IOResult::Done(()));
-                        }
-                    }
-                }
+                return self.run_apply_table_leaf_batches(program, state, data);
             }
         }
 

@@ -14,12 +14,14 @@
 //! its wait's ticket, so the race's loser withdraws its own node and the join's still fires. A task's word
 //! used to be the node's identity, and the loser's withdrawal stranded the survivor.
 //!
-//! **Bounded, and allocation-free after the build**: at most `bound` waiters (the shard's
-//! `interests_per_shard`, which also bounds the desk's wait slots, so the table is never the first to
-//! refuse), in an arena of that many nodes with a free list, indexed by an open-addressed table of
-//! handles this module owns: a power of two at least twice `bound`, linear probing, and deletion by
-//! backward shift, so no tombstone accumulates and nothing is reallocated after the build (a std map may
-//! resize when its tombstones use up its growth room, which the earlier claim missed).
+//! **Bounded, and grown only to its bound**: at most `bound` waiters (the shard's `interests_per_shard`,
+//! which also bounds the desk's wait slots, so the table is never the first to refuse), in an arena of that
+//! many nodes with a free list reserved at the build, indexed by an open-addressed table of handles this
+//! module owns: linear probing, and deletion by backward shift, so no tombstone accumulates (a std map may
+//! resize when its tombstones use up its growth room). The handle table starts at a base page of entries
+//! and doubles when one more handle would load it past a half, up to a power of two at least twice `bound`;
+//! a doubling the allocator refuses is the registration's typed refusal (`Mem`), and past the largest size
+//! nothing is reallocated.
 
 use crate::error::RtError;
 use crate::shard::Ticket;
@@ -29,9 +31,25 @@ use crate::shard::Ticket;
 /// bit is never set.
 pub const HANDLE_TAG: u64 = 1 << 63;
 
+/// Format: the bit that marks a handle's tag as a socket's, a handle this crate opened as one. A driver
+/// watches it as a socket without asking the OS what it is (kqueue's FIFO check, `KqueueDriver::arm`); the
+/// handle's completions carry the tag back, so the loop arms it again as the same kind. Below the handle
+/// tag's bit and above every descriptor's 32 bits.
+pub const SOCKET_TAG: u64 = 1 << 62;
+
 /// The tag a handle's readiness completions carry.
 pub fn tag_of(raw: i32) -> u64 {
     HANDLE_TAG | u64::from(u32::from_ne_bytes(raw.to_ne_bytes()))
+}
+
+/// The tag of a handle this crate opened as a socket: [`tag_of`] with [`SOCKET_TAG`].
+pub fn socket_tag_of(raw: i32) -> u64 {
+    tag_of(raw) | SOCKET_TAG
+}
+
+/// Whether a handle's tag says it is a socket.
+pub fn is_socket_tag(tag: u64) -> bool {
+    tag & (HANDLE_TAG | SOCKET_TAG) == HANDLE_TAG | SOCKET_TAG
 }
 
 /// The handle a completion's tag names, if it is one.
@@ -84,6 +102,90 @@ impl Readiness {
     /// The set a completion's `result` names.
     pub fn from_bits(bits: i32) -> Readiness {
         Readiness(u8::try_from(bits & 0b11).unwrap_or(0))
+    }
+}
+
+/// What a handle's completion reports: the directions that fired, and the directions whose registration
+/// the OS refused ([`crate::driver::Driver::arm`]). A driver reports a handle at most once a wait, its news
+/// merged ([`HandleNews::merge`]), so the loop never arms again a direction that fires later in the same
+/// batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandleNews {
+    /// The directions that fired.
+    pub fired: Readiness,
+    /// The directions whose registration the OS refused, if any.
+    pub refused: Option<Refusal>,
+}
+
+/// Directions whose registration the OS refused, and the code it refused them with (an `errno`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The directions refused: both for a descriptor the OS does not hold open (`EBADF`), else the
+    /// direction whose filter it refused.
+    pub directions: Readiness,
+    /// The OS error code, positive.
+    pub code: i32,
+}
+
+/// Format: a refusal's `result` is negative, its magnitude the code above the refused directions' two bits
+/// above the fired directions' two.
+const REFUSED_SHIFT: u32 = 2;
+/// Format: see [`REFUSED_SHIFT`].
+const CODE_SHIFT: u32 = 4;
+
+impl HandleNews {
+    /// The news a completion's `result` carries: a non-negative `result` is the directions that fired.
+    pub fn of(result: i32) -> HandleNews {
+        if result >= 0 {
+            return HandleNews {
+                fired: Readiness::from_bits(result),
+                refused: None,
+            };
+        }
+        let packed = result.checked_neg().unwrap_or(i32::MAX);
+        HandleNews {
+            fired: Readiness::from_bits(packed),
+            refused: Some(Refusal {
+                directions: Readiness::from_bits(packed.checked_shr(REFUSED_SHIFT).unwrap_or(0)),
+                code: packed.checked_shr(CODE_SHIFT).unwrap_or(0),
+            }),
+        }
+    }
+
+    /// The `result` a completion carries this news in ([`HandleNews::of`]); a code past what it can carry
+    /// (no `errno` is) is carried as the largest it can.
+    pub fn result(self) -> i32 {
+        let Some(refusal) = self.refused else {
+            return self.fired.bits();
+        };
+        let code = refusal
+            .code
+            .clamp(1, i32::MAX.checked_shr(CODE_SHIFT).unwrap_or(1));
+        let packed = code.checked_shl(CODE_SHIFT).unwrap_or(0)
+            | refusal
+                .directions
+                .bits()
+                .checked_shl(REFUSED_SHIFT)
+                .unwrap_or(0)
+            | self.fired.bits();
+        packed.checked_neg().unwrap_or(i32::MIN)
+    }
+
+    /// Both news at once: the directions either fired, and the directions either refused, under the first
+    /// refusal's code.
+    #[must_use]
+    pub fn merge(self, other: HandleNews) -> HandleNews {
+        let refused = match (self.refused, other.refused) {
+            (Some(first), Some(second)) => Some(Refusal {
+                directions: first.directions.union(second.directions),
+                code: first.code,
+            }),
+            (first, second) => first.or(second),
+        };
+        HandleNews {
+            fired: self.fired.union(other.fired),
+            refused,
+        }
     }
 }
 
@@ -156,10 +258,27 @@ const VACANT: Entry = Entry {
 pub(crate) struct Interests {
     nodes: Vec<Node>,
     free: Vec<u32>,
+    /// The handle table, open-addressed at a load of a half or less: a base page of slots at the build,
+    /// doubled as handles come, to at most `max_slots`.
     handles: Box<[Entry]>,
+    /// The slots the table grows to for `bound` handles.
+    max_slots: usize,
     /// Handles in the table now.
     used: usize,
     bound: usize,
+}
+
+/// A handle table of `slots` vacant slots, or the allocator's refusal.
+fn vacant_table(slots: usize) -> Result<Box<[Entry]>, RtError> {
+    let mut handles = Vec::new();
+    handles.try_reserve_exact(slots).map_err(|_| {
+        RtError::Mem(crate::mem::MemError::RegionRefused {
+            len: slots.saturating_mul(std::mem::size_of::<Entry>()),
+            code: None,
+        })
+    })?;
+    handles.resize(slots, VACANT);
+    Ok(handles.into_boxed_slice())
 }
 
 /// The table's home slot for `raw` among `slots` (a power of two): Fibonacci hashing of the handle's
@@ -172,8 +291,9 @@ fn home(raw: i32, slots: usize) -> usize {
 }
 
 impl Interests {
-    /// A table for at most `bound` waiters, reserved now. `Capacity` when the reservation fails.
-    pub(crate) fn new(bound: usize) -> Result<Interests, RtError> {
+    /// A table for at most `bound` waiters, its nodes reserved now and its handle table a base page of
+    /// `page_bytes`, grown as handles come. `Capacity` when the reservation fails.
+    pub(crate) fn new(bound: usize, page_bytes: usize) -> Result<Interests, RtError> {
         let refused = || RtError::Capacity {
             what: "readiness waiters",
             bound,
@@ -183,21 +303,54 @@ impl Interests {
         let mut free = Vec::new();
         free.try_reserve_exact(bound).map_err(|_| refused())?;
         // At most `bound` handles at a load of a half or less: probes stay short and one is always vacant.
-        let slots = bound
+        let max_slots = bound
             .max(1)
             .checked_mul(2)
             .and_then(usize::checked_next_power_of_two)
             .ok_or_else(refused)?;
-        let mut handles = Vec::new();
-        handles.try_reserve_exact(slots).map_err(|_| refused())?;
-        handles.resize(slots, VACANT);
+        let page_slots = page_bytes
+            .checked_div(std::mem::size_of::<Entry>())
+            .unwrap_or(1)
+            .max(2);
+        let slots = 1usize
+            .checked_shl(page_slots.ilog2())
+            .unwrap_or(max_slots)
+            .min(max_slots);
         Ok(Interests {
             nodes,
             free,
-            handles: handles.into_boxed_slice(),
+            handles: vacant_table(slots).map_err(|_| refused())?,
+            max_slots,
             used: 0,
             bound,
         })
+    }
+
+    /// Doubles the handle table when one more handle would load it past a half: every handle moved to its
+    /// place in the larger table. `Mem` when the allocator refuses the larger table.
+    fn grow_for_one_more(&mut self) -> Result<(), RtError> {
+        let slots = self.handles.len();
+        if self.used.saturating_add(1).saturating_mul(2) <= slots || slots >= self.max_slots {
+            return Ok(());
+        }
+        let grown = slots.saturating_mul(2).min(self.max_slots);
+        let mut table = vacant_table(grown)?;
+        let mask = grown.saturating_sub(1);
+        for entry in self.handles.iter().filter(|entry| entry.used) {
+            let mut at = home(entry.raw, grown);
+            for _ in 0..grown {
+                let Some(slot) = table.get_mut(at) else {
+                    break;
+                };
+                if !slot.used {
+                    *slot = *entry;
+                    break;
+                }
+                at = at.wrapping_add(1) & mask;
+            }
+        }
+        self.handles = table;
+        Ok(())
     }
 
     /// Whether no task waits on any handle: then nothing is armed in the driver for this table, and the
@@ -261,6 +414,7 @@ impl Interests {
         if self.used >= self.bound {
             return Err(refused);
         }
+        self.grow_for_one_more()?;
         let slots = self.handles.len();
         let mask = slots.checked_sub(1).ok_or(refused.clone())?;
         let mut at = home(raw, slots);
@@ -440,9 +594,125 @@ mod tests {
         Ticket::for_test(slot)
     }
 
+    /// Do: carry a refusal of both directions beside a fired write, its code at and past the format's
+    /// edges. Expect: the hand-packed `result`, negative; a code at or below zero carried as 1 and one past
+    /// `i32::MAX >> 4` as that, the directions intact (REV-1000X-HYPER-RT-R2 P5).
+    #[test]
+    fn a_refusals_code_past_the_format_is_carried_as_its_nearest_edge() {
+        let both = Readiness::READ.union(Readiness::WRITE);
+        let top = 0x07FF_FFFF;
+        for (code, carried, result) in [
+            (0, 1, -(1 << 4 | 0b11 << 2 | 0b10)),
+            (-9, 1, -(1 << 4 | 0b11 << 2 | 0b10)),
+            (i32::MIN, 1, -(1 << 4 | 0b11 << 2 | 0b10)),
+            (top, top, -0x7FFF_FFFE),
+            (top + 1, top, -0x7FFF_FFFE),
+            (i32::MAX, top, -0x7FFF_FFFE),
+        ] {
+            let news = HandleNews {
+                fired: Readiness::WRITE,
+                refused: Some(Refusal {
+                    directions: both,
+                    code,
+                }),
+            };
+            assert_eq!(news.result(), result, "code {code}");
+            assert_eq!(
+                HandleNews::of(result),
+                HandleNews {
+                    fired: Readiness::WRITE,
+                    refused: Some(Refusal {
+                        directions: both,
+                        code: carried,
+                    }),
+                },
+                "code {code}"
+            );
+        }
+    }
+
+    /// Do: read the most negative `result`, whose negation overflows. Expect: a refusal of both directions
+    /// under the largest code, both fired: never news of readiness alone (REV-1000X-HYPER-RT-R2 P5).
+    #[test]
+    fn the_most_negative_result_reads_as_a_refusal() {
+        let both = Readiness::READ.union(Readiness::WRITE);
+        assert_eq!(
+            HandleNews::of(i32::MIN),
+            HandleNews {
+                fired: both,
+                refused: Some(Refusal {
+                    directions: both,
+                    code: 0x07FF_FFFF,
+                }),
+            }
+        );
+    }
+
+    /// Do: merge two refusals of one handle each way round, and a refusal with readiness alone. Expect: the
+    /// directions of both, under the first refusal's code (REV-1000X-HYPER-RT-R2 P5).
+    #[test]
+    fn a_merge_keeps_the_first_refusals_code_and_every_direction() {
+        let both = Readiness::READ.union(Readiness::WRITE);
+        let read_badf = HandleNews {
+            fired: Readiness::READ,
+            refused: Some(Refusal {
+                directions: Readiness::READ,
+                code: 9,
+            }),
+        };
+        let write_inval = HandleNews {
+            fired: Readiness::NONE,
+            refused: Some(Refusal {
+                directions: Readiness::WRITE,
+                code: 22,
+            }),
+        };
+        for (first, second, code) in [(read_badf, write_inval, 9), (write_inval, read_badf, 22)] {
+            assert_eq!(
+                first.merge(second),
+                HandleNews {
+                    fired: Readiness::READ,
+                    refused: Some(Refusal {
+                        directions: both,
+                        code,
+                    }),
+                }
+            );
+        }
+        let written = HandleNews {
+            fired: Readiness::WRITE,
+            refused: None,
+        };
+        let merged = HandleNews {
+            fired: both,
+            refused: read_badf.refused,
+        };
+        assert_eq!(written.merge(read_badf), merged);
+        assert_eq!(read_badf.merge(written), merged);
+    }
+
+    /// Do: tag negative descriptors, as a socket and not, and read the tags back. Expect: the hand-packed
+    /// tags, each naming its descriptor, a socket's alone a socket's, and a word without the handle bit
+    /// naming none (REV-1000X-HYPER-RT-R2 P5).
+    #[test]
+    fn negative_descriptors_tag_and_read_back_whole() {
+        assert_eq!(tag_of(-1), 0x8000_0000_FFFF_FFFF);
+        assert_eq!(socket_tag_of(-1), 0xC000_0000_FFFF_FFFF);
+        assert_eq!(tag_of(i32::MIN), 0x8000_0000_8000_0000);
+        for raw in [-1, i32::MIN] {
+            assert_eq!(handle_of(tag_of(raw)), Some(raw));
+            assert_eq!(handle_of(socket_tag_of(raw)), Some(raw));
+            assert!(is_socket_tag(socket_tag_of(raw)));
+            assert!(!is_socket_tag(tag_of(raw)));
+        }
+        assert_eq!(handle_of(0x5EAD), None);
+        assert_eq!(handle_of(SOCKET_TAG | 0x5EAD), None);
+        assert!(!is_socket_tag(SOCKET_TAG | 0x5EAD));
+    }
+
     #[test]
     fn a_reader_and_a_writer_of_one_handle_each_get_their_wake() {
-        let mut table = Interests::new(8).unwrap();
+        let mut table = Interests::new(8, 4096).unwrap();
         assert_eq!(table.add(5, false, 100, t(0)).unwrap(), Readiness::READ);
         assert_eq!(
             table.add(5, true, 200, t(1)).unwrap(),
@@ -462,7 +732,7 @@ mod tests {
     /// nodes; withdrawing one leaves the other to fire.
     #[test]
     fn one_tasks_two_waits_on_a_handle_are_two_nodes() {
-        let mut table = Interests::new(8).unwrap();
+        let mut table = Interests::new(8, 4096).unwrap();
         table.add(3, false, 1, t(0)).unwrap();
         table.add(3, false, 1, t(1)).unwrap();
         assert_eq!(table.len(), 2);
@@ -480,7 +750,7 @@ mod tests {
 
     #[test]
     fn a_dropped_wait_leaves_and_the_bound_holds() {
-        let mut table = Interests::new(2).unwrap();
+        let mut table = Interests::new(2, 4096).unwrap();
         table.add(1, false, 10, t(0)).unwrap();
         table.add(2, true, 20, t(1)).unwrap();
         assert!(matches!(
@@ -498,12 +768,54 @@ mod tests {
         assert!(woken.is_empty(), "the dropped wait is not woken");
     }
 
+    /// T-T1-RT-SLAB-15: do add a wait on each of 5,000 handles, one at a time, to a table bounded at 5,000
+    /// on 4, 16 and 64 KiB pages, then fire each. Expect the handle table to start at a page of entries or
+    /// less, double as it loads past a half and end at twice the bound rounded up to a power of two, every
+    /// handle found after the growth, the 5,001st wait refused `Capacity`, and each fire to wake its own wait.
+    #[test]
+    fn the_handle_table_doubles_from_a_page_to_its_bound_keeping_every_handle() {
+        const BOUND: usize = 5_000;
+        for page in [4096, 16384, 65536] {
+            let mut table = Interests::new(BOUND, page).unwrap();
+            let mut sizes = vec![table.handles.len()];
+            assert!(sizes[0] * std::mem::size_of::<Entry>() <= page);
+            for raw in 0..BOUND {
+                let word = u64::try_from(raw).unwrap();
+                let raw = i32::try_from(raw).unwrap();
+                table
+                    .add(raw, false, word, t(u32::try_from(raw).unwrap()))
+                    .unwrap();
+                if sizes.last() != Some(&table.handles.len()) {
+                    sizes.push(table.handles.len());
+                }
+            }
+            assert!(
+                sizes.windows(2).all(|pair| pair[1] == 2 * pair[0]),
+                "doubling, page {page}: {sizes:?}"
+            );
+            assert_eq!(sizes.last(), Some(&(2 * BOUND).next_power_of_two()));
+            let past = i32::try_from(BOUND).unwrap();
+            assert!(matches!(
+                table.add(past, false, 0, t(0)),
+                Err(RtError::Capacity { .. })
+            ));
+            for raw in 0..BOUND {
+                let word = u64::try_from(raw).unwrap();
+                let raw = i32::try_from(raw).unwrap();
+                assert!(table.find(raw).is_some(), "handle {raw}, page {page}");
+                let mut woken = Vec::new();
+                table.fire(raw, Readiness::READ, |word, _| woken.push(word));
+                assert_eq!(woken, vec![word], "page {page}");
+            }
+        }
+    }
+
     /// The handle table against a model: handles added and removed in a churning order (deletion by
     /// backward shift must keep every remaining handle findable), with no growth past the bound.
     #[test]
     fn the_handle_table_agrees_with_a_model_under_churn() {
         const BOUND: usize = 64;
-        let mut table = Interests::new(BOUND).unwrap();
+        let mut table = Interests::new(BOUND, 64).unwrap();
         let mut model = std::collections::BTreeMap::new();
         let mut state: u64 = 0x2545_F491_4F6C_DD1D;
         for round in 0..20_000u32 {

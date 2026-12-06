@@ -47,6 +47,7 @@ pub mod identity;
 #[cfg(feature = "server")]
 pub mod lifecycle;
 pub mod memory;
+pub mod meta;
 pub mod meter;
 #[cfg(feature = "server")]
 pub mod metrics_http;
@@ -55,6 +56,7 @@ pub mod postgres;
 pub mod regions;
 pub mod replication;
 pub mod reshard;
+pub mod schema_f1;
 pub mod search;
 #[cfg(feature = "server")]
 pub mod serve;

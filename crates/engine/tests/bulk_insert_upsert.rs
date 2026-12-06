@@ -6986,3 +6986,257 @@ fn w4b3_r11_temp_target_function_and_pg_quoted_statement_cte() {
         }
     }
 }
+
+/// Peak and final thread-live heap bytes, relative to the start, while `work` runs.
+fn count_thread_peak_and_end_live_bytes<T>(work: impl FnOnce() -> T) -> (T, i64, i64) {
+    ALLOC_COUNT.with(|n| n.set(0));
+    ALLOC_BYTES.with(|b| b.set(0));
+    DEALLOC_BYTES.with(|b| b.set(0));
+    LIVE_BYTES.with(|l| l.set(0));
+    PEAK_LIVE_BYTES.with(|p| p.set(0));
+    ALLOC_COUNTING.with(|on| on.set(true));
+    let out = work();
+    ALLOC_COUNTING.with(|on| on.set(false));
+    (
+        out,
+        PEAK_LIVE_BYTES.with(Cell::get),
+        LIVE_BYTES.with(Cell::get),
+    )
+}
+
+/// `AC-T1.1.1`, `AC-MB.1.2` (wide-row `COPY` within its memory budget): a sorted fresh batch of
+/// `rows` rows, each with a `pad`-byte text that fits a leaf cell, put by `bulk_insert_rows` on the
+/// versioned storage inside an open transaction. Returns the statement's transient heap: its
+/// peak less what it kept.
+fn versioned_leaf_batch_transient_bytes(rows: i64, pad: usize) -> i64 {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open(io, ":memory:", OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    conn.execute("CREATE TABLE wide (id INTEGER PRIMARY KEY, pad TEXT NOT NULL)")
+        .unwrap();
+    let text = "p".repeat(pad);
+    let batch: Vec<Vec<Value>> = (1..=rows)
+        .map(|id| vec![Value::from_i64(id), Value::build_text(text.clone())])
+        .collect();
+    conn.execute("BEGIN").unwrap();
+    let (out, peak, kept) = count_thread_peak_and_end_live_bytes(|| {
+        conn.bulk_insert_rows(
+            "wide",
+            None,
+            &batch,
+            amphora_engine::BulkInsertOpts::default(),
+        )
+        .unwrap()
+    });
+    conn.execute("COMMIT").unwrap();
+    assert!(out.used_fast_path, "the batch must run the bulk fast path");
+    assert_eq!(out.rows_inserted, u64::try_from(rows).unwrap());
+    let count = conn
+        .prepare("SELECT count(*), sum(length(pad)) FROM wide")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        count,
+        vec![vec![
+            Value::from_i64(rows),
+            Value::from_i64(rows * i64::try_from(pad).unwrap()),
+        ]]
+    );
+    peak - kept
+}
+
+/// `AC-T1.1.1`, `AC-MB.1.2`: the leaf-batched sorted insert on the versioned storage holds its
+/// records a leaf page at a time, never a second copy of the whole batch's payloads: doubling the
+/// batch grows the statement's transient heap by less than two payload copies per added row (the
+/// one staged copy of each row's values `bulk_insert_rows` clones, plus their slots).
+#[test]
+fn versioned_leaf_batch_transient_heap_grows_by_one_payload_copy_per_row() {
+    const PAD: usize = 600;
+    const ROWS: i64 = 512;
+    let once = versioned_leaf_batch_transient_bytes(ROWS, PAD);
+    let twice = versioned_leaf_batch_transient_bytes(2 * ROWS, PAD);
+    let per_row = (twice - once) / ROWS;
+    println!(
+        "leaf batch transient: {ROWS} rows {once} B, {} rows {twice} B, {per_row} B/row",
+        2 * ROWS
+    );
+    assert!(
+        per_row < 2 * i64::try_from(PAD).unwrap(),
+        "transient heap grew {per_row} B per {PAD} B row ({once} B -> {twice} B)"
+    );
+}
+
+/// A versioned-storage SQLite database with an empty `wide (id INTEGER PRIMARY KEY, pad TEXT)`.
+fn versioned_wide_table() -> Arc<Connection> {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open(io, ":memory:", OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    conn.execute("CREATE TABLE wide (id INTEGER PRIMARY KEY, pad TEXT NOT NULL)")
+        .unwrap();
+    conn
+}
+
+fn wide_rows(conn: &Arc<Connection>) -> Vec<Vec<Value>> {
+    conn.prepare("SELECT id, length(pad) FROM wide ORDER BY id")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+}
+
+/// `rows` rows `(id, pad)` with ids `first..first + rows` and a `pad`-byte text each.
+fn padded_rows(first: i64, rows: i64, pad: usize) -> Vec<Vec<Value>> {
+    let text = "p".repeat(pad);
+    (first..first + rows)
+        .map(|id| vec![Value::from_i64(id), Value::build_text(text.clone())])
+        .collect()
+}
+
+/// The transient heap (peak less kept) of a sorted fresh batch of 31 narrow rows and, in the
+/// middle of them, one row of a `wide`-byte text, put by `bulk_insert_rows` on the versioned
+/// storage inside an open transaction.
+fn versioned_wide_row_transient_bytes(wide: usize) -> i64 {
+    const NARROW: usize = 64;
+    let conn = versioned_wide_table();
+    let mut batch = padded_rows(1, 32, NARROW);
+    batch[15][1] = Value::build_text("w".repeat(wide));
+    conn.execute("BEGIN").unwrap();
+    let (out, peak, kept) = count_thread_peak_and_end_live_bytes(|| {
+        conn.bulk_insert_rows(
+            "wide",
+            None,
+            &batch,
+            amphora_engine::BulkInsertOpts::default(),
+        )
+        .unwrap()
+    });
+    conn.execute("COMMIT").unwrap();
+    assert!(out.used_fast_path, "the batch must run the bulk fast path");
+    assert_eq!(out.rows_inserted, 32);
+    let mut expected: Vec<Vec<Value>> = (1..=32)
+        .map(|id| vec![Value::from_i64(id), Value::from_i64(NARROW as i64)])
+        .collect();
+    expected[15][1] = Value::from_i64(i64::try_from(wide).unwrap());
+    assert_eq!(wide_rows(&conn), expected);
+    peak - kept
+}
+
+/// `AC-T1.1.1`, `AC-MB.1.2`: a row wider than a leaf page goes into the versioned tree straight from
+/// its record, never copied into the leaf batch's chunk scratch, which stays one leaf page: widening
+/// the one wide row of a batch by `EXTRA` bytes grows the statement's transient heap by its staged
+/// copy of the row's values and its record (two copies), not by a third.
+#[test]
+fn versioned_leaf_batch_wide_row_goes_in_from_its_record() {
+    const WIDE: usize = 8 * 4096;
+    const EXTRA: usize = 8 * 4096;
+    let base = versioned_wide_row_transient_bytes(WIDE);
+    let widened = versioned_wide_row_transient_bytes(WIDE + EXTRA);
+    let copies = (widened - base) as f64 / EXTRA as f64;
+    println!(
+        "wide row transient: {WIDE} B {base} B, {} B {widened} B, {copies:.2} copies",
+        WIDE + EXTRA
+    );
+    assert!(
+        copies < 2.5,
+        "a wide row's {EXTRA} added bytes cost {copies:.2} copies ({base} B -> {widened} B)"
+    );
+}
+
+/// `AC-T1.1.1` (bulk insert atomicity): a fresh batch whose leaf-page chunks went in before a chunk
+/// past the first meets a row already in the table refuses the statement with the `UNIQUE`
+/// conflict and leaves none of its rows, in autocommit and inside a savepoint, whose transaction's
+/// earlier rows stay.
+#[test]
+fn versioned_leaf_batch_conflict_past_the_first_chunk_leaves_no_row() {
+    const PAD: usize = 200;
+    let conn = versioned_wide_table();
+    conn.execute("INSERT INTO wide VALUES (150, 'held')")
+        .unwrap();
+    let batch = padded_rows(1, 300, PAD);
+    let err = conn
+        .bulk_insert_rows(
+            "wide",
+            None,
+            &batch,
+            amphora_engine::BulkInsertOpts::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, LimboError::Constraint(_)), "{err:?}");
+    assert_eq!(
+        wide_rows(&conn),
+        vec![vec![Value::from_i64(150), Value::from_i64(4)]]
+    );
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO wide VALUES (1000, 'kept')")
+        .unwrap();
+    conn.execute("SAVEPOINT s").unwrap();
+    let err = conn
+        .bulk_insert_rows(
+            "wide",
+            None,
+            &batch,
+            amphora_engine::BulkInsertOpts::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, LimboError::Constraint(_)), "{err:?}");
+    let held = vec![
+        vec![Value::from_i64(150), Value::from_i64(4)],
+        vec![Value::from_i64(1000), Value::from_i64(4)],
+    ];
+    assert_eq!(wide_rows(&conn), held);
+    conn.execute("ROLLBACK TO s").unwrap();
+    conn.execute("RELEASE s").unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(wide_rows(&conn), held);
+
+    let out = conn
+        .bulk_insert_rows(
+            "wide",
+            None,
+            &padded_rows(2000, 300, PAD),
+            amphora_engine::BulkInsertOpts::default(),
+        )
+        .unwrap();
+    assert!(out.used_fast_path, "the batch must run the bulk fast path");
+    assert_eq!(out.rows_inserted, 300);
+}
+
+/// `AC-T1.1.1` (interrupt): an interrupt pending on the connection while a multi-chunk fresh batch
+/// runs refuses it with `Interrupt` and leaves none of its rows; the connection then inserts again.
+#[test]
+fn versioned_leaf_batch_interrupted_leaves_no_row() {
+    let conn = versioned_wide_table();
+    conn.execute("INSERT INTO wide VALUES (5000, 'held')")
+        .unwrap();
+    let mut active = conn.prepare("SELECT id FROM wide").unwrap();
+    assert!(matches!(active.step().unwrap(), StepResult::Row));
+    conn.interrupt();
+    let err = conn
+        .bulk_insert_rows(
+            "wide",
+            None,
+            &padded_rows(1, 300, 200),
+            amphora_engine::BulkInsertOpts::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, LimboError::Interrupt), "{err:?}");
+    drop(active);
+    assert_eq!(
+        wide_rows(&conn),
+        vec![vec![Value::from_i64(5000), Value::from_i64(4)]]
+    );
+    let out = conn
+        .bulk_insert_rows(
+            "wide",
+            None,
+            &padded_rows(1, 300, 200),
+            amphora_engine::BulkInsertOpts::default(),
+        )
+        .unwrap();
+    assert_eq!(out.rows_inserted, 300);
+}

@@ -16,7 +16,7 @@ pub use crate::localsys::{PeerIdentity, UserId};
 use crate::error::RtError;
 use crate::localsys;
 use crate::netsys::Io;
-use crate::readiness::{readable, writable};
+use crate::readiness::{socket_readable as readable, socket_writable as writable};
 use crate::tcp::{Shutdown, TcpStream};
 use crate::tcpsys::{self, Stream};
 

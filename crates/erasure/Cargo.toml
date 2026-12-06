@@ -1,0 +1,12 @@
+[package]
+name = "amphora-erasure"
+description = "Amphora's erasure codes over GF(2^8): LRC(12,2,2), LRC(4,2,1) and Clay(14,10)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -2289,3 +2289,204 @@ fn postgres_real_vs_inexact_int_precision_parity_tier1_and_default() {
         }
     }
 }
+
+/// Steps `sql` on `conn` until it has yielded `want` rows (or ended), then drops it: a consumer
+/// that stops early, as a portal's row count or `FOR UPDATE ... SKIP LOCKED` does.
+fn first_rows(conn: &Arc<Connection>, sql: &str, want: usize) -> Vec<Vec<ExactValue>> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let mut rows = Vec::new();
+    while rows.len() < want {
+        match stmt.step().unwrap() {
+            StepResult::Row => rows.push(
+                stmt.row()
+                    .unwrap()
+                    .get_values()
+                    .map(ExactValue::from)
+                    .collect(),
+            ),
+            StepResult::IO => stmt._io().step().unwrap(),
+            StepResult::Done => break,
+            StepResult::Yield => {}
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    }
+    rows
+}
+
+/// Kernel batches the database's JIT ran, on either tier.
+fn jit_batches(db: &Arc<Database>) -> u64 {
+    let stats = db.jit_stats();
+    stats.tier0_execs + stats.tier1_execs
+}
+
+/// A versioned-storage SQLite database of `rows` unclaimed `jobs` (`worker = 0`) and one `flag`
+/// row, and the single-threaded connection that made them.
+fn versioned_jobs_db(rows: i64) -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open(io, ":memory:", OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
+    let admin = versioned_conn(&db);
+    exec_all(
+        &admin,
+        "CREATE TABLE jobs (id INTEGER PRIMARY KEY, worker INTEGER NOT NULL)",
+    );
+    exec_all(
+        &admin,
+        "CREATE TABLE flag (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+    );
+    exec_all(&admin, "INSERT INTO flag VALUES (1, 0)");
+    exec_all(&admin, "BEGIN");
+    let mut ins = admin.prepare("INSERT INTO jobs VALUES (?1, 0)").unwrap();
+    for id in 1..=rows {
+        ins.reset().unwrap();
+        ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(id))
+            .unwrap();
+        assert_eq!(run_stmt_stream(&mut ins).error, None);
+    }
+    drop(ins);
+    exec_all(&admin, "COMMIT");
+    (db, admin)
+}
+
+fn versioned_conn(db: &Arc<Database>) -> Arc<Connection> {
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    conn.set_parallel_mode(ParallelMode::Off);
+    conn
+}
+
+/// CC-2.INT-PARSER / Item 2.2 (`AC-T1.1.1`), the SSI minimal-scan witness: a projection over a
+/// cursor that keeps its reads for its transaction's validation runs on the interpreter, which
+/// yields each row with its cursor on that row, so a SERIALIZABLE transaction whose consumer stops
+/// after one row keeps no read of the rows after it (neither the next row nor one a JIT batch would
+/// have read ahead to), and a concurrent SERIALIZABLE writer of such a row that read what the first
+/// then writes forms no write-skew cycle with it: both commit (PostgreSQL SSI, Ports & Grittner,
+/// VLDB 2012). The control, a consumer that does visit the written row, is refused, so the witness
+/// is not vacuous. A SERIALIZABLE aggregate over the same table still runs in JIT batches.
+#[test]
+fn serializable_projection_stopped_after_a_row_keeps_no_read_past_it() {
+    use amphora_engine::storage::versioned::switch::Level;
+    const ROWS: i64 = 4096;
+    let (db, admin) = versioned_jobs_db(ROWS);
+
+    // `taken` rows claimed by a SERIALIZABLE claimer; a SERIALIZABLE writer reads `flag`, sets
+    // `worker = 9` on row `written` and commits; the claimer then writes `flag` and commits.
+    let claim = |taken: usize, written: i64, flag_v: i64| {
+        let claimer = versioned_conn(&db);
+        let writer = versioned_conn(&db);
+        claimer.set_isolation(Level::Serializable);
+        writer.set_isolation(Level::Serializable);
+        exec_all(&claimer, "BEGIN");
+        exec_all(&writer, "BEGIN");
+        let before = jit_batches(&db);
+        let claimed = first_rows(&claimer, "SELECT id FROM jobs WHERE worker = 0", taken);
+        assert_eq!(
+            jit_batches(&db),
+            before,
+            "the claimer's projection keeps its reads, so the interpreter runs it"
+        );
+        assert_eq!(
+            query_stream(&writer, "SELECT v FROM flag WHERE id = 1").rows,
+            vec![vec![ExactValue::Int(flag_v)]]
+        );
+        exec_all(
+            &writer,
+            &format!("UPDATE jobs SET worker = 9 WHERE id = {written}"),
+        );
+        exec_all(&writer, "COMMIT");
+        exec_all(
+            &claimer,
+            &format!("UPDATE flag SET v = {} WHERE id = 1", flag_v + 1),
+        );
+        (claimed, claimer.execute("COMMIT"))
+    };
+
+    let (claimed, committed) = claim(1, 2, 0);
+    assert_eq!(claimed, vec![vec![ExactValue::Int(1)]]);
+    assert!(
+        committed.is_ok(),
+        "a claimer that stopped at row 1 read no later row: {committed:?}"
+    );
+
+    let (claimed, committed) = claim(1, 250, 1);
+    assert_eq!(claimed, vec![vec![ExactValue::Int(1)]]);
+    assert!(
+        committed.is_ok(),
+        "a claimer that stopped at row 1 read nothing ahead, not row 250: {committed:?}"
+    );
+
+    let (claimed, committed) = claim(2, 3, 2);
+    assert_eq!(
+        claimed,
+        vec![vec![ExactValue::Int(1)], vec![ExactValue::Int(3)]]
+    );
+    assert!(
+        matches!(committed, Err(LimboError::SerializationFailure)),
+        "a claimer that visited row 3 must be refused: {committed:?}"
+    );
+
+    assert_eq!(
+        query_stream(&admin, "SELECT id FROM jobs WHERE worker = 9").rows,
+        vec![
+            vec![ExactValue::Int(2)],
+            vec![ExactValue::Int(3)],
+            vec![ExactValue::Int(250)]
+        ]
+    );
+
+    let serializable = versioned_conn(&db);
+    serializable.set_isolation(Level::Serializable);
+    exec_all(&serializable, "BEGIN");
+    let before = jit_batches(&db);
+    assert_eq!(
+        query_stream(&serializable, "SELECT COUNT(*) FROM jobs WHERE worker = 0").rows,
+        vec![vec![ExactValue::Int(ROWS - 3)]]
+    );
+    let aggregated = jit_batches(&db) - before;
+    exec_all(&serializable, "COMMIT");
+    assert!(
+        aggregated > 0 && aggregated < ROWS as u64,
+        "a SERIALIZABLE full-scan aggregate runs in JIT batches: {aggregated}"
+    );
+}
+
+/// CC-2.INT-PARSER / Item 2.2 (`AC-T1.1.1`): a projection whose cursor keeps no reads for its
+/// transaction's validation (a clean autocommit read's snapshot, READ COMMITTED's and REPEATABLE
+/// READ's snapshot-validated transactions) yields every row from whole L1 batches, never one batch
+/// per row (`WHERE worker = 0` holds for every row; a bare column list does not enter the JIT). One batch per row runs `ROWS` batches; an L1 batch holds at least 16 rows of a plan of
+/// up to 28 nine-byte slots in the smallest cache `Executor::l1_batch_rows` sizes by (a 4 KiB
+/// page), so whole batches run fewer than `ROWS / 16`.
+#[test]
+fn projection_whose_cursor_keeps_no_reads_runs_whole_l1_batches() {
+    use amphora_engine::storage::versioned::switch::Level;
+    const ROWS: i64 = 4096;
+    let (db, admin) = versioned_jobs_db(ROWS);
+    let every_id: Vec<Vec<ExactValue>> = (1..=ROWS).map(|id| vec![ExactValue::Int(id)]).collect();
+    let whole_batches = |what: &str, batches: u64| {
+        assert!(
+            batches > 0 && batches < (ROWS / 16) as u64,
+            "{what}: a full-table projection of {ROWS} rows ran {batches} JIT batches"
+        );
+    };
+
+    let before = jit_batches(&db);
+    assert_eq!(
+        query_stream(&admin, "SELECT id FROM jobs WHERE worker = 0").rows,
+        every_id
+    );
+    whole_batches("autocommit", jit_batches(&db) - before);
+
+    for level in [Level::ReadCommitted, Level::RepeatableRead] {
+        let conn = versioned_conn(&db);
+        conn.set_isolation(level);
+        exec_all(&conn, "BEGIN");
+        let before = jit_batches(&db);
+        assert_eq!(
+            query_stream(&conn, "SELECT id FROM jobs WHERE worker = 0").rows,
+            every_id
+        );
+        let batches = jit_batches(&db) - before;
+        exec_all(&conn, "COMMIT");
+        whole_batches(&format!("{level:?}"), batches);
+    }
+}

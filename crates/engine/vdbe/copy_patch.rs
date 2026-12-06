@@ -2779,7 +2779,7 @@ pub(crate) mod vdbe_loop {
     use crate::error::LimboError;
     use crate::function::{AccumulatorFunc, AggFunc, Func};
     use crate::numeric::Numeric;
-    use crate::storage::btree::CursorStep;
+    use crate::storage::btree::{CursorStep, CursorTrait};
     use crate::storage::pager::Pager;
     use crate::sync::Arc;
     use crate::translate::collate::CollationSeq;
@@ -4950,13 +4950,11 @@ pub(crate) mod vdbe_loop {
         }
         let rewind_pc =
             usize::try_from(state.pc).map_err(|_| Box::new(LimboError::IntegerOverflow))?;
-        let is_eligible_cursor = matches!(
-            state.cursors.get(cursor_id),
-            Some(Some(Cursor::BTree(..) | Cursor::Dyn(..)))
-        );
-        if !is_eligible_cursor {
-            return Ok(None);
-        }
+        let tracks_reads = match state.cursors.get(cursor_id) {
+            Some(Some(Cursor::BTree(cursor, _))) => cursor.tracks_reads(),
+            Some(Some(Cursor::Dyn(cursor, _))) => cursor.tracks_reads(),
+            _ => return Ok(None),
+        };
 
         // Analyze once per prepared program; cached on `ProgramState` across `reset()`.
         let entry = state.jit_loops.entry(rewind_pc).or_insert_with(|| {
@@ -4974,6 +4972,17 @@ pub(crate) mod vdbe_loop {
 
         let (loop_plan, filter_interp_ns, filter_kernel, eval_interp_ns, eval_kernel) = match entry
         {
+            // A projection yields each row to a consumer that may stop there (a portal's row
+            // count, `FOR UPDATE ... SKIP LOCKED`, a dropped statement). Every row a cursor that
+            // tracks its reads moves onto joins its transaction's reads validated at commit (SSI,
+            // `storage/versioned/cursor.rs`), so a batch read past the yielded row would keep
+            // reads the interpreter never makes: the interpreter runs such a projection. An
+            // aggregate reads every row before it yields.
+            VdbeJitLoopState::Eligible { loop_plan, .. }
+                if tracks_reads && matches!(loop_plan.kind, LoopKind::Project { .. }) =>
+            {
+                return Ok(None)
+            }
             VdbeJitLoopState::Eligible {
                 loop_plan,
                 filter_interp_ns,
