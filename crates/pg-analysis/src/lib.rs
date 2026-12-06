@@ -37,7 +37,7 @@ pub use lower::{Field, Lowered, fields, lower};
 pub use stmt::{Query, Target, analyze};
 pub use utility::{Utility, utility};
 
-use amphora_pg_catalog::{SearchPath, data::type_oid, type_by_oid};
+use amphora_pg_catalog::{Kind, SearchPath, data::type_oid, type_by_oid};
 
 /// SQLSTATEs (src/backend/utils/errcodes.txt).
 pub mod sqlstate {
@@ -85,6 +85,7 @@ pub mod sqlstate {
     pub const AMBIGUOUS_ALIAS: &str = "42P09";
     pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
     pub const INTERNAL_ERROR: &str = "XX000";
+    pub const IO_ERROR: &str = "58030";
 }
 
 /// 19's refusal: its SQLSTATE and message, and the byte of the statement it points at (-1 for none).
@@ -163,6 +164,12 @@ pub trait Relations {
     fn namespace(&self, name: &str) -> Option<u32>;
     /// `get_relname_relid`: the relation of that name in that schema.
     fn relation(&self, namespace: u32, name: &str) -> Option<u32>;
+    /// [`Relations::relation`] where reading the schema can fail: a storage or I/O failure is its
+    /// own refusal ([`sqlstate::IO_ERROR`] or whatever the store says), never a missing relation's
+    /// 42P01. Analysis looks relations up through this.
+    fn try_relation(&self, namespace: u32, name: &str) -> Result<Option<u32>, Error> {
+        Ok(self.relation(namespace, name))
+    }
     /// A relation's schema and name.
     fn name(&self, oid: u32) -> Option<(u32, String)>;
     /// `get_namespace_name`: a schema's name.
@@ -188,6 +195,26 @@ pub struct Session<'a> {
     /// When the statement's transaction began, as microseconds from 2000-01-01 UTC
     /// (`GetCurrentTransactionStartTimestamp`, CURRENT_TIMESTAMP's value): none where no transaction runs.
     pub now: Option<i64>,
+}
+
+impl Session<'_> {
+    /// `RangeVarGetRelid` without its lock: the relation `schema.name` names, or the first on the
+    /// search path that `name` names; none where there is no such schema or relation.
+    pub(crate) fn relation(&self, schema: Option<&str>, name: &str) -> Result<Option<u32>, Error> {
+        let relations = self.relations;
+        let Some(schema) = schema else {
+            for namespace in self.path.namespaces(Kind::Relation) {
+                if let Some(oid) = relations.try_relation(namespace, name)? {
+                    return Ok(Some(oid));
+                }
+            }
+            return Ok(None);
+        };
+        match relations.namespace(schema) {
+            Some(namespace) => relations.try_relation(namespace, name),
+            None => Ok(None),
+        }
+    }
 }
 
 /// `format_type_be` (src/backend/utils/adt/format_type.c): a type's name as messages show it.
@@ -222,5 +249,157 @@ pub fn format_type(oid: u32) -> String {
         name(oid)
     } else {
         format!("{}[]", name(element))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use amphora_pg_catalog::SearchPath;
+    use amphora_pg_catalog::data::type_oid;
+    use amphora_pg_parser::gram;
+
+    use crate::{Column, Error, Relations, Session, analyze, sqlstate, utility};
+
+    /// public.accounts (aid int4, abalance int4), read from a store whose reads fail where
+    /// `failing` says.
+    struct Store {
+        failing: bool,
+    }
+
+    const PUBLIC: u32 = 2200;
+    const ACCOUNTS: u32 = 16384;
+
+    impl Relations for Store {
+        fn namespace(&self, name: &str) -> Option<u32> {
+            if name == "public" { Some(PUBLIC) } else { None }
+        }
+
+        fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
+            if namespace == PUBLIC && name == "accounts" {
+                Some(ACCOUNTS)
+            } else {
+                None
+            }
+        }
+
+        fn try_relation(&self, namespace: u32, name: &str) -> Result<Option<u32>, Error> {
+            if self.failing {
+                return Err(Error::new(
+                    sqlstate::IO_ERROR,
+                    "could not read block 0 in file \"pg_class\"".to_owned(),
+                ));
+            }
+            Ok(self.relation(namespace, name))
+        }
+
+        fn name(&self, oid: u32) -> Option<(u32, String)> {
+            (oid == ACCOUNTS).then(|| (PUBLIC, "accounts".to_owned()))
+        }
+
+        fn namespace_name(&self, oid: u32) -> Option<String> {
+            (oid == PUBLIC).then(|| "public".to_owned())
+        }
+
+        fn columns(&self, oid: u32) -> Vec<Column> {
+            if oid != ACCOUNTS {
+                return Vec::new();
+            }
+            ["aid", "abalance"]
+                .map(|name| Column {
+                    name: name.to_owned(),
+                    type_oid: type_oid::INT4,
+                    typmod: -1,
+                    not_null: name == "aid",
+                })
+                .to_vec()
+        }
+    }
+
+    /// What analysis (or, for a utility statement, its lowering) answers the statement with.
+    fn answer(store: &Store, sql: &str) -> Result<(), &'static str> {
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |name| store.namespace(name));
+        let session = Session {
+            path: &path,
+            relations: store,
+            time_zone: &zone,
+            now: Some(7),
+        };
+        let (tree, statements) = gram::parse(sql.as_bytes()).unwrap();
+        if utility(&tree, statements[0], &session)
+            .map_err(|e| e.sqlstate)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        analyze(&tree, statements[0], &session, &[])
+            .map(|_| ())
+            .map_err(|e| e.sqlstate)
+    }
+
+    /// CLAUDE.md section 3, T-PG.8.2: a store that fails to read the schema is refused with its
+    /// own SQLSTATE (58030), never as a missing relation (42P01), qualified or found on the
+    /// search path, read by SELECT, UPDATE, CREATE TABLE's existence check and TRUNCATE.
+    #[test]
+    fn t_pg_8_2_a_failed_relation_lookup_is_its_own_error_never_42p01() {
+        let store = Store { failing: true };
+        for sql in [
+            "SELECT aid FROM accounts",
+            "SELECT aid FROM public.accounts",
+            "SELECT aid FROM missing",
+            "UPDATE accounts SET abalance = 1 WHERE aid = 1",
+            "CREATE TABLE accounts2 (aid int4)",
+            "TRUNCATE accounts",
+        ] {
+            assert_eq!(answer(&store, sql), Err(sqlstate::IO_ERROR), "{sql}");
+        }
+    }
+
+    /// T-PG.8.2: with the store well, a relation that isn't there is 42P01, a column that isn't
+    /// there 42703, and one that is resolves.
+    #[test]
+    fn t_pg_8_2_a_missing_relation_is_42p01_and_a_missing_column_42703() {
+        let store = Store { failing: false };
+        assert_eq!(answer(&store, "SELECT aid FROM accounts"), Ok(()));
+        assert_eq!(answer(&store, "SELECT aid FROM public.accounts"), Ok(()));
+        assert_eq!(
+            answer(&store, "SELECT aid FROM missing"),
+            Err(sqlstate::UNDEFINED_TABLE)
+        );
+        assert_eq!(
+            answer(&store, "SELECT aid FROM public.missing"),
+            Err(sqlstate::UNDEFINED_TABLE)
+        );
+        assert_eq!(
+            answer(&store, "SELECT aid FROM nowhere.accounts"),
+            Err(sqlstate::UNDEFINED_TABLE)
+        );
+        assert_eq!(
+            answer(&store, "SELECT nope FROM accounts"),
+            Err(sqlstate::UNDEFINED_COLUMN)
+        );
+        assert_eq!(
+            answer(&store, "UPDATE missing SET abalance = 1"),
+            Err(sqlstate::UNDEFINED_TABLE)
+        );
+    }
+
+    /// The grammar's DeleteStmt reaches analysis, which has no DELETE yet: each form is refused
+    /// 0A000, never run as another statement.
+    #[test]
+    fn delete_is_refused_0a000_until_analysis_has_it() {
+        let store = Store { failing: false };
+        for sql in [
+            "DELETE FROM accounts",
+            "DELETE FROM accounts WHERE aid = 1",
+            "DELETE FROM accounts a USING accounts AS b WHERE a.aid = b.aid",
+            "DELETE FROM accounts RETURNING aid",
+        ] {
+            assert_eq!(
+                answer(&store, sql),
+                Err(sqlstate::FEATURE_NOT_SUPPORTED),
+                "{sql}"
+            );
+        }
     }
 }

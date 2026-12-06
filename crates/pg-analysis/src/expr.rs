@@ -713,12 +713,10 @@ impl Analysis<'_> {
         name: &str,
         location: i32,
     ) -> Result<Option<usize>, Error> {
-        let relations = self.session.relations;
         let oid = match schema {
             None => None,
             Some(schema) => {
-                let namespace = relations.namespace(schema);
-                let Some(oid) = namespace.and_then(|ns| relations.relation(ns, name)) else {
+                let Some(oid) = self.session.relation(Some(schema), name)? else {
                     return Ok(None);
                 };
                 Some(oid)
@@ -757,15 +755,9 @@ impl Analysis<'_> {
 
     /// `errorMissingRTE` (parse_relation.c:3723).
     fn no_table(&self, schema: Option<&str>, name: &str) -> Error {
-        let relations = self.session.relations;
-        let oid = match schema {
-            Some(schema) => relations
-                .namespace(schema)
-                .and_then(|ns| relations.relation(ns, name)),
-            None => self
-                .session
-                .path
-                .resolve(Kind::Relation, |ns| relations.relation(ns, name)),
+        let oid = match self.session.relation(schema, name) {
+            Ok(oid) => oid,
+            Err(failed) => return failed,
         };
         // searchRangeTableForRel (:360): the tables read so far, whether names can mean them here or not.
         let there = self

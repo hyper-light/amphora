@@ -596,14 +596,9 @@ fn regclass(s: &str, session: &Session<'_>) -> Result<Value, Error> {
             format!("relation \"{}\" does not exist", names.join(".")),
         )
     };
-    let relations = session.relations;
     let found = match names.as_slice() {
-        [name] => session
-            .path
-            .resolve(Kind::Relation, |ns| relations.relation(ns, name)),
-        [schema, name] => relations
-            .namespace(schema)
-            .and_then(|ns| relations.relation(ns, name)),
+        [name] => session.relation(None, name)?,
+        [schema, name] => session.relation(Some(schema), name)?,
         [_, _, _] => return Err(Error::unsupported("a relation in another database")),
         // makeRangeVarFromNameList (src/backend/catalog/namespace.c).
         _ => {
