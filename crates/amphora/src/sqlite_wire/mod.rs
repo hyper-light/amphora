@@ -12,6 +12,7 @@
 
 mod db;
 mod frames;
+pub(crate) mod server;
 mod session;
 
 pub use db::SqliteVersionedDb;

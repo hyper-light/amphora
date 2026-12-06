@@ -1045,6 +1045,29 @@ impl Statement {
     /// with it, as a reset ends a stepped run's; one it declines keeps it for the step.
     pub fn try_stream_point_fast(
         &mut self,
+        visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
+    ) -> Result<Option<bool>> {
+        self.stream_point_fast(None, visit)
+    }
+
+    /// [`Statement::try_stream_point_fast`] on `burst`'s pinned snapshot
+    /// ([`crate::Connection::begin_read_burst`]), with no pin of its own: `Ok(None)` too when
+    /// `burst` is another connection's or the statement was compiled for another schema than the
+    /// one `burst` pinned. The answers it streams are the burst's to send only once
+    /// [`crate::storage::versioned::switch::ReadBurstGuard::finish`] succeeds and its
+    /// [`crate::storage::versioned::switch::ReadBurstGuard::durable_dependency`] is
+    /// durable.
+    pub fn try_stream_point_fast_in_burst(
+        &mut self,
+        burst: &crate::storage::versioned::switch::ReadBurstGuard<'_>,
+        visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
+    ) -> Result<Option<bool>> {
+        self.stream_point_fast(Some(burst), visit)
+    }
+
+    fn stream_point_fast(
+        &mut self,
+        burst: Option<&crate::storage::versioned::switch::ReadBurstGuard<'_>>,
         mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
     ) -> Result<Option<bool>> {
         use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
@@ -1075,17 +1098,24 @@ impl Statement {
         // A read retried over a concurrent change hands its bytes again: `visit` sees only the
         // last, once the read is done.
         let row = &mut self.fast_point_row;
-        let read = switch.read_rowid_point_fast(
-            plan.root_page,
-            plan.schema_cookie,
-            rowid,
-            cache,
-            |record_bytes| {
-                row.clear();
-                row.extend_from_slice(record_bytes);
-                Ok(())
-            },
-        );
+        let keep = |record_bytes: &[u8]| {
+            row.clear();
+            row.extend_from_slice(record_bytes);
+            Ok(())
+        };
+        let read = match burst {
+            Some(burst) => switch.read_rowid_point_in_burst(
+                burst,
+                plan.root_page,
+                plan.schema_cookie,
+                rowid,
+                cache,
+                keep,
+            ),
+            None => {
+                switch.read_rowid_point_fast(plan.root_page, plan.schema_cookie, rowid, cache, keep)
+            }
+        };
         // An interrupt taken while this statement was the connection's running root ends the
         // run: going idle below would clear it, and a fallback's step would never see it.
         if self.program.connection.is_interrupted() {

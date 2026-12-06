@@ -3501,6 +3501,19 @@ impl Connection {
         self.versioned.as_deref()
     }
 
+    /// Pins one engine-chosen read snapshot for a burst of autocommit rowid point reads
+    /// ([`crate::Statement::try_stream_point_fast_in_burst`]); `Ok(None)` when the main database
+    /// isn't on versioned storage or no burst can begin now
+    /// ([`crate::storage::versioned::switch::Switch::begin_read_burst`]).
+    pub fn begin_read_burst(
+        &self,
+    ) -> Result<Option<crate::storage::versioned::switch::ReadBurstGuard<'_>>> {
+        match self.main_versioned() {
+            Some(switch) => switch.begin_read_burst(),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn versioned_for(
         &self,
         db: usize,

@@ -243,13 +243,23 @@ impl Storage {
     /// current generation equals `expected`.
     #[inline]
     pub(crate) fn schema_cookie_matches(&self, expected: u32) -> bool {
+        self.cached_schema_cookie() == Some(expected)
+    }
+
+    /// The verified cached schema cookie for the current generation, or `None` while a pager
+    /// header write is in flight or before a reader has cached the generation's cookie.
+    #[inline]
+    pub(crate) fn cached_schema_cookie(&self) -> Option<u32> {
         let g = self.schema_cookie_gen.load(Ordering::Acquire);
         if (g & 1) != 0 {
-            return false;
+            return None;
         }
         let c = self.schema_cookie_cached.load(Ordering::Acquire);
         let want_tag = (g >> 1).wrapping_add(1);
-        (c >> 32) == want_tag && (c & 0xffff_ffff) == u64::from(expected)
+        if (c >> 32) != want_tag {
+            return None;
+        }
+        u32::try_from(c & 0xffff_ffff).ok()
     }
 
     /// Publishes a slow-path pager schema cookie read iff `schema_cookie_gen` remained at the even
@@ -357,6 +367,19 @@ impl Storage {
     /// propagating any flush failure.
     pub fn wait_durable(&self, ts: Ts) -> Result<()> {
         self.db.wait_durable(ts)
+    }
+
+    /// Registers `waker` to be woken once `durable_published() >= target_ts` or a flush fails,
+    /// waking the built-in group-commit flusher if it sleeps: `Ok(true)` when `target_ts` is
+    /// already durable (nothing registered), `Ok(false)` when registered, `Err` on a failed flush.
+    pub fn register_durable_waker(&self, target_ts: Ts, waker: &std::task::Waker) -> Result<bool> {
+        self.db.register_durable_waker(target_ts, waker)
+    }
+
+    /// The built-in group-commit flusher's monotonic flush-completion epoch (0 before it starts).
+    #[must_use]
+    pub fn durable_flush_epoch(&self) -> u64 {
+        self.db.durable_flush_epoch()
     }
 
     /// The built-in group-commit flusher's counters ([`Database::durable_flusher_stats`]).
@@ -652,6 +675,74 @@ impl Drop for FastRowidCache {
         if let Some((workers, slot)) = self.leased_slot.take() {
             workers.release_read_snapshot_slot(slot);
         }
+    }
+}
+
+/// A read-only snapshot slot leased from a clock's worker table, released when dropped.
+struct SlotLease {
+    workers: Arc<WorkerTable>,
+    slot: usize,
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        self.workers.release_read_snapshot_slot(self.slot);
+    }
+}
+
+/// One read snapshot pinned for a burst of autocommit rowid point reads on one connection
+/// ([`Switch::begin_read_burst`]); unpinned when dropped. Under SSI, [`ReadBurstGuard::finish`]
+/// says whether every read the burst served still stands.
+pub struct ReadBurstGuard<'a> {
+    switch: &'a Switch,
+    lease: SlotLease,
+    snap: Snapshot,
+    schema_cookie_at_pin: u32,
+    ssi_seq_before: Option<u64>,
+    durable_dependency: Option<Ts>,
+}
+
+impl ReadBurstGuard<'_> {
+    /// The commit timestamp the pinned snapshot reads at.
+    #[must_use]
+    pub fn snap_ts(&self) -> Ts {
+        self.snap.start
+    }
+
+    /// The schema cookie the snapshot was pinned under: a statement compiled for another reads
+    /// statement by statement.
+    #[must_use]
+    pub fn schema_cookie_at_pin(&self) -> u32 {
+        self.schema_cookie_at_pin
+    }
+
+    /// The commit that must be durable before any answer read on this burst is sent, or `None`
+    /// when the snapshot shows nothing undurable that its sync mode waits on (T-T1.3.1).
+    #[must_use]
+    pub fn durable_dependency(&self) -> Option<Ts> {
+        self.durable_dependency
+    }
+
+    /// Ends the burst: under SSI, [`LimboError::SerializationFailure`] when a read-write
+    /// antidependency reached a read the burst served after it began, so its answers must not be
+    /// sent.
+    pub fn finish(self) -> Result<()> {
+        match self.ssi_seq_before {
+            Some(before) if self.switch.db.v.clock.out_first_seq() != before => {
+                Err(LimboError::SerializationFailure)
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ReadBurstGuard<'_> {
+    fn drop(&mut self) {
+        self.switch
+            .db
+            .v
+            .clock
+            .unpin_leased_read_snapshot(self.lease.slot);
     }
 }
 
@@ -1977,7 +2068,7 @@ impl Switch {
         schema_cookie: u32,
         rowid: i64,
         cache: &mut FastRowidCache,
-        mut decode: impl FnMut(&[u8]) -> Result<()>,
+        decode: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
         let mode = self.sync_mode();
         let durable_read = match mode {
@@ -2054,13 +2145,41 @@ impl Switch {
             return Ok(FastRowidOutcome::Fallback);
         }
 
+        let outcome = self.read_point_on(tree, rowid, &snap, cache, decode)?;
+        drop(guard);
+        if outcome == FastRowidOutcome::Fallback {
+            return Ok(outcome);
+        }
+        if let Some(before) = seq_before {
+            if self.db.v.clock.out_first_seq() != before {
+                return Err(LimboError::SerializationFailure);
+            }
+        }
+        if mode == SyncMode::Off {
+            self.db.record_unflushed_external(snap.start);
+        }
+        Ok(outcome)
+    }
+
+    /// The row at `rowid` in `tree` as `snap` shows it, through the statement's held tree and
+    /// descender: [`FastRowidOutcome::Fallback`] when the tree is missing at `snap` or the row
+    /// overflows its cell.
+    #[inline]
+    fn read_point_on(
+        &self,
+        tree: u64,
+        rowid: i64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+        mut decode: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<FastRowidOutcome> {
         let held = cache.tree_id == tree
             && cache
                 .vtree
                 .as_ref()
                 .is_some_and(|held| held.current(&self.db.v, Some(snap.start)).is_some());
         if !held {
-            let Ok(vt) = self.db.v.tree_arc(tree, &snap) else {
+            let Ok(vt) = self.db.v.tree_arc(tree, snap) else {
                 return Ok(FastRowidOutcome::Fallback);
             };
             cache.tree_id = tree;
@@ -2081,7 +2200,7 @@ impl Switch {
                 pool: &self.db.v.pool,
                 descender: &mut cache.descender,
                 clock: &self.db.v.clock,
-                snap: &snap,
+                snap,
                 scratch: &mut cache.scratch,
             },
             &key8,
@@ -2093,21 +2212,98 @@ impl Switch {
                 Ok(true)
             },
         )?;
-        drop(guard);
-
-        if let Some(before) = seq_before {
-            if self.db.v.clock.out_first_seq() != before {
-                return Err(LimboError::SerializationFailure);
-            }
-        }
-
-        let outcome = match read_res {
+        Ok(match read_res {
             Some(true) => FastRowidOutcome::Found,
-            Some(false) => return Ok(FastRowidOutcome::Fallback),
+            Some(false) => FastRowidOutcome::Fallback,
             None => FastRowidOutcome::NotFound,
+        })
+    }
+
+    /// Pins one read snapshot for a burst of autocommit rowid point reads on this connection
+    /// ([`Switch::read_rowid_point_in_burst`]), the engine choosing it as the standard path's read
+    /// would: at `FULL`, the durable snapshot unless [`Switch::needs_latest_snapshot`] says it
+    /// would miss what this connection or the database must show (its own owed commits, another
+    /// connection's at `OFF`, a reparse, catalog or header change), then every commit published
+    /// now, whose durability the burst's answers wait on ([`ReadBurstGuard::durable_dependency`]);
+    /// in the other modes, every commit published now. `Ok(None)` when the connection is in a
+    /// transaction, a schema change is under way or the snapshot can't be pinned or isn't safe
+    /// under SSI: the caller reads statement by statement.
+    pub fn begin_read_burst(&self) -> Result<Option<ReadBurstGuard<'_>>> {
+        let (idle_clean, is_ssi) = self.state.fast_flags();
+        if !idle_clean {
+            return Ok(None);
+        }
+        let Some(schema_cookie_at_pin) = self.storage.cached_schema_cookie() else {
+            return Ok(None);
         };
-        if mode == SyncMode::Off {
-            self.db.record_unflushed_external(snap.start);
+        let ssi_seq_before = is_ssi.then(|| self.db.v.clock.out_first_seq());
+        let workers = Arc::clone(self.db.v.clock.snap_workers());
+        let Ok(slot) = self.db.v.clock.acquire_leased_read_slot(None) else {
+            return Ok(None);
+        };
+        let lease = SlotLease { workers, slot };
+        let mode = self.sync_mode();
+        let clock = &self.db.v.clock;
+        let mut pinned = match mode {
+            SyncMode::Full if !self.needs_latest_snapshot(self.db.durable_published(), false) => {
+                clock.pin_leased_durable_read_snapshot(slot)?
+            }
+            SyncMode::Full | SyncMode::Off | SyncMode::Deferred => {
+                clock.pin_leased_latest_read_snapshot(slot)?
+            }
+        };
+        if mode == SyncMode::Full
+            && pinned
+                .as_ref()
+                .is_some_and(|snap| self.needs_latest_snapshot(snap.start, false))
+        {
+            clock.unpin_leased_read_snapshot(slot);
+            pinned = clock.pin_leased_latest_read_snapshot(slot)?;
+        }
+        let Some(snap) = pinned else {
+            return Ok(None);
+        };
+        let burst = ReadBurstGuard {
+            switch: self,
+            lease,
+            snap,
+            schema_cookie_at_pin,
+            ssi_seq_before,
+            durable_dependency: self.owed_by_snapshot(snap.start),
+        };
+        let safe = self.storage.cached_schema_cookie() == Some(schema_cookie_at_pin)
+            && (!is_ssi
+                || (clock.max_out_first_commit_ts() <= snap.start
+                    && clock.has_no_older_open_txn(snap.start)));
+        Ok(safe.then_some(burst))
+    }
+
+    /// [`Switch::read_rowid_point_fast`] on `burst`'s pinned snapshot, no pin of its own:
+    /// [`FastRowidOutcome::Fallback`] when `burst` is another connection's, the statement was
+    /// compiled for another schema than the one pinned, or the connection has begun a transaction
+    /// since the burst began.
+    #[inline]
+    pub(crate) fn read_rowid_point_in_burst(
+        &self,
+        burst: &ReadBurstGuard<'_>,
+        root_page: i64,
+        schema_cookie: u32,
+        rowid: i64,
+        cache: &mut FastRowidCache,
+        decode: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<FastRowidOutcome> {
+        if !std::ptr::eq(burst.switch, self)
+            || schema_cookie != burst.schema_cookie_at_pin
+            || !self.state.fast_flags().0
+        {
+            return Ok(FastRowidOutcome::Fallback);
+        }
+        let Ok(tree) = tree_of(root_page) else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
+        let outcome = self.read_point_on(tree, rowid, &burst.snap, cache, decode)?;
+        if self.sync_mode() == SyncMode::Off && outcome != FastRowidOutcome::Fallback {
+            self.db.record_unflushed_external(burst.snap.start);
         }
         Ok(outcome)
     }
@@ -4611,5 +4807,177 @@ mod tests {
                 "warm={warm}: the refused read keeps no live transaction as the spare"
             );
         }
+    }
+
+    /// What `stmt` streams in `burst`: `None` when it doesn't serve the read, else whether the row
+    /// was found and its values as `Debug` text.
+    fn stream_in_burst(
+        stmt: &mut crate::Statement,
+        burst: &super::ReadBurstGuard<'_>,
+    ) -> Option<(bool, Vec<String>)> {
+        let mut row = Vec::new();
+        let found = stmt
+            .try_stream_point_fast_in_burst(burst, |_, value| {
+                row.push(format!("{:?}", value.to_owned().unwrap()));
+                Ok(())
+            })
+            .unwrap()?;
+        stmt.reset().unwrap();
+        Some((found, row))
+    }
+
+    /// T-T1.3.1: begin a read burst, commit a change on another connection, then read three keys
+    /// in the burst. Expect every read served from the one snapshot pinned at the burst's start
+    /// (the change unseen, a missing key a miss), the burst to finish clean, and a read after it
+    /// to see the change.
+    #[test]
+    fn a_read_burst_serves_many_point_reads_from_one_pinned_snapshot() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let other = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a'), (3, 'c')")
+            .unwrap();
+        let mut one = conn.prepare("SELECT y FROM t WHERE x = 1").unwrap();
+        let mut three = conn.prepare("SELECT y FROM t WHERE x = 3").unwrap();
+        let mut nine = conn.prepare("SELECT y FROM t WHERE x = 9").unwrap();
+        assert_eq!(one.run_collect_rows().unwrap().len(), 1);
+        one.reset().unwrap();
+
+        let burst = conn
+            .begin_read_burst()
+            .unwrap()
+            .expect("a clean autocommit connection begins a burst");
+        other.execute("UPDATE t SET y = 'z' WHERE x = 1").unwrap();
+        let text = |s: &str| format!("{:?}", crate::Value::build_text(s.to_owned()));
+        assert_eq!(
+            stream_in_burst(&mut one, &burst),
+            Some((true, vec![text("a")]))
+        );
+        assert_eq!(
+            stream_in_burst(&mut three, &burst),
+            Some((true, vec![text("c")]))
+        );
+        assert_eq!(
+            stream_in_burst(&mut nine, &burst),
+            Some((false, Vec::new()))
+        );
+        assert_eq!(
+            stream_in_burst(&mut one, &burst),
+            Some((true, vec![text("a")]))
+        );
+        burst.finish().unwrap();
+
+        assert_eq!(
+            one.run_collect_rows().unwrap(),
+            vec![vec![crate::Value::build_text("z")]]
+        );
+    }
+
+    /// T-T1.3.1: begin a read burst, change the schema, then prepare a statement. Expect the
+    /// statement compiled for the new schema refused by the burst pinned under the old one, while
+    /// one compiled before the change still reads in it.
+    #[test]
+    fn a_statement_compiled_after_a_schema_change_falls_back_from_the_burst() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
+        let mut before = conn.prepare("SELECT y FROM t WHERE x = 2").unwrap();
+        assert_eq!(before.run_collect_rows().unwrap().len(), 1);
+        before.reset().unwrap();
+
+        let burst = conn.begin_read_burst().unwrap().expect("a burst begins");
+        let pinned = burst.schema_cookie_at_pin();
+        conn.execute("CREATE TABLE u (k INTEGER PRIMARY KEY)")
+            .unwrap();
+        let mut after = conn.prepare("SELECT y FROM t WHERE x = 2").unwrap();
+        assert_eq!(stream_in_burst(&mut after, &burst), None);
+        assert_eq!(
+            stream_in_burst(&mut before, &burst),
+            Some((true, vec![format!("{:?}", crate::Value::build_text("b"))]))
+        );
+        burst.finish().unwrap();
+
+        assert_eq!(after.run_collect_rows().unwrap().len(), 1);
+        after.reset().unwrap();
+        let next = conn.begin_read_burst().unwrap().expect("a burst begins");
+        assert_ne!(next.schema_cookie_at_pin(), pinned);
+        assert_eq!(
+            stream_in_burst(&mut after, &next),
+            Some((true, vec![format!("{:?}", crate::Value::build_text("b"))]))
+        );
+    }
+
+    /// T-T1.3.1, AC-NS.2.1: commit a row at `synchronous = OFF` on one connection, then begin a
+    /// read burst at `FULL` on another. Expect the burst to read the row (never the durable
+    /// snapshot that lacks it) and, while the row isn't durable, to name a commit at or past it
+    /// that its answers wait on.
+    #[test]
+    fn an_off_write_makes_a_full_burst_read_the_latest_snapshot() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)").unwrap();
+        w.execute("INSERT INTO t VALUES (1)").unwrap();
+        let mut two = r.prepare("SELECT x FROM t WHERE x = 2").unwrap();
+        assert!(two.run_collect_rows().unwrap().is_empty());
+        two.reset().unwrap();
+        let st = w.versioned_storage().unwrap();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("INSERT INTO t VALUES (2)").unwrap();
+        let written = st.newest();
+
+        let burst = r.begin_read_burst().unwrap().expect("a burst begins");
+        assert!(
+            burst.snap_ts() >= written,
+            "the burst pinned a snapshot without the OFF write"
+        );
+        assert_eq!(
+            stream_in_burst(&mut two, &burst),
+            Some((true, vec![format!("{:?}", crate::Value::from_i64(2))]))
+        );
+        assert!(
+            st.durable_published() >= written
+                || burst.durable_dependency().is_some_and(|ts| ts >= written),
+            "an undurable OFF write was read with nothing for the answer to wait on"
+        );
+        burst.finish().unwrap();
+    }
+
+    /// T-T1.3.1: register a waker for a commit already durable. Expect `Ok(true)` (nothing
+    /// registered, the caller goes on at once), for the durable watermark and for timestamp 0.
+    #[test]
+    fn a_durable_waker_for_a_durable_commit_answers_at_once() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        let st = conn.versioned_storage().unwrap();
+        st.sync_through(st.newest()).unwrap();
+        let durable = st.durable_published();
+        assert!(durable >= st.newest());
+        let waker = std::task::Waker::noop();
+        assert!(st.register_durable_waker(durable, waker).unwrap());
+        assert!(st.register_durable_waker(0, waker).unwrap());
     }
 }
