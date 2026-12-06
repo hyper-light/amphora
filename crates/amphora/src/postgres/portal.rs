@@ -219,9 +219,10 @@ impl Prepared {
 
 /// What a compiled program is charged with until the engine reports a statement's footprint
 /// itself: the statement, the buffers of its program's instructions, cursor slots and result
-/// columns, the value each register the program uses holds, and its text. A program the engine
-/// shares between statements is charged to each.
-fn compiled_bytes(statement: &Statement) -> usize {
+/// columns, the value each register the program uses holds, and its text twice: the statement's
+/// own and the lowered text it was compiled from, which [`Compiled`] keeps beside it. A program
+/// the engine shares between statements is charged to each.
+fn compiled_bytes(statement: &Statement, lowered: &Lowered) -> usize {
     let program = statement.get_program().prepared();
     [
         std::mem::size_of::<Statement>(),
@@ -232,6 +233,7 @@ fn compiled_bytes(statement: &Statement) -> usize {
             .max_registers
             .saturating_mul(std::mem::size_of::<Stored>()),
         statement.get_sql().len(),
+        lowered.sql.capacity(),
     ]
     .into_iter()
     .fold(0, usize::saturating_add)
@@ -337,6 +339,19 @@ impl Portal {
     /// Whether it waits to be run, or to go on (`PORTAL_READY`).
     pub(super) fn is_ready(&self) -> bool {
         !matches!(self.run, Run::Done)
+    }
+
+    /// The program kept on the prepared statement it runs, taken out: none where it runs none.
+    pub(super) fn take_kept(&self) -> Option<Compiled> {
+        match &self.run {
+            Run::Change(_, _, prepared) | Run::Utility(prepared) => prepared.take_kept(),
+            Run::Empty
+            | Run::Rows { .. }
+            | Run::Show(_)
+            | Run::FusedInsert { .. }
+            | Run::Refused(_)
+            | Run::Done => None,
+        }
     }
 
     /// Its transaction failed (`AtAbort_Portals`): its rows go, its columns stay.
@@ -1237,7 +1252,7 @@ impl Executor {
                 self.compiles.set(self.compiles.get().saturating_add(1));
                 let conn = self.conn()?;
                 let statement = conn.prepare(&lowered.sql).map_err(engine)?;
-                let held = self.charge(compiled_bytes(&statement))?;
+                let held = self.charge(compiled_bytes(&statement, lowered))?;
                 // The schema the program was compiled against: `prepare` takes up one another
                 // connection committed since `now`.
                 (statement, held, conn.schema_generation())
@@ -1288,6 +1303,10 @@ impl Executor {
                         let (rows, refused) = collect(&mut statement);
                         if refused.is_none() {
                             keep.give_back(statement, lowered.sql);
+                        } else {
+                            // The program goes before the charge it is counted in.
+                            drop(statement);
+                            drop(keep);
                         }
                         held = rows
                             .iter()

@@ -1860,14 +1860,16 @@ impl Executor {
         let own = self.block == Block::None
             && (utility.sql.len() > 1 || (self.committer.is_some() && !utility.sql.is_empty()));
         let tables = self.tables_of(utility)?;
-        if own {
-            self.conn()?.execute("BEGIN").map_err(engine)?;
-        }
+        // Checked before BEGIN: `maybe_update_schema` takes up other sessions' DDL only outside
+        // a transaction, and a refusal then opens none to roll back.
         let mut ran = if tables.is_empty() {
             Ok(())
         } else {
             self.refuse_outside_keys(utility, &tables)
         };
+        if own && ran.is_ok() {
+            self.conn()?.execute("BEGIN").map_err(engine)?;
+        }
         // Every key referencing a table of the list is then the list's own, so the rows go as 19's
         // TRUNCATE and DROP TABLE take them: no key of theirs is checked or acted on
         // (`ExecuteTruncate` fires no RI trigger), whatever the list's order or its keys' graph.
@@ -4172,12 +4174,14 @@ impl Drop for Executor {
             match committing.state {
                 CommitState::InFlight(mut pending) => {
                     // The programs kept on `conn` go with the commit, let go by the worker
-                    // once it has ended, never beside it on this thread.
+                    // once it has ended, never beside it on this thread: those of its prepared
+                    // statements, and of those only an open portal still holds.
                     pending.held = self
                         .unnamed
                         .iter()
                         .chain(self.named.values())
                         .filter_map(|prepared| prepared.take_kept())
+                        .chain(self.portals.values().filter_map(Portal::take_kept))
                         .collect();
                     drop(pending);
                     self.block = Block::None;
@@ -5128,6 +5132,124 @@ mod tests {
                 .unwrap(),
             vec![vec![Value::from_i64(30)]]
         );
+    }
+
+    /// T-PG.10.1, AC-MB.1.2: a program kept on a prepared statement only an open portal still
+    /// holds goes with the commit a dropped session leaves in flight, as its statements' own do.
+    /// Do: keep an UPDATE's program, bind the statement into portal p2, and let go of the
+    /// statement, by a Close (A) or by an unnamed Parse of the COMMIT in place of it (B); drop the
+    /// session with the worker holding the commit. Expect: the kept program still charged. Do: let
+    /// the commit end. Expect: nothing charged.
+    #[test]
+    fn a_session_dropped_mid_commit_lets_go_of_what_its_portals_hold_once_the_commit_ends() {
+        use super::super::session::Statements;
+        use crate::memory::Use;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        fn send(executor: &mut Executor, tag: u8, body: &[u8], out: &mut Vec<u8>) -> Flow {
+            executor
+                .extended(Message::read(tag, body).unwrap(), out)
+                .unwrap()
+        }
+        fn bind(portal: &str, statement: &str, value: Option<&[u8]>) -> Vec<u8> {
+            let mut body = [portal.as_bytes(), b"\0", statement.as_bytes(), b"\0\0\0"].concat();
+            match value {
+                Some(value) => {
+                    body.extend_from_slice(b"\0\x01");
+                    body.extend_from_slice(&i32::try_from(value.len()).unwrap().to_be_bytes());
+                    body.extend_from_slice(value);
+                }
+                None => body.extend_from_slice(b"\0\0"),
+            }
+            body.extend_from_slice(b"\0\0");
+            body
+        }
+        let variant = |overwritten: bool| {
+            let (_dir, conn) = test_conn();
+            conn.execute("CREATE TABLE t (k int4 primary key, v int4)")
+                .unwrap();
+            conn.execute("INSERT INTO t (k, v) VALUES (1, 10)").unwrap();
+            let hold = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let entered_tx = Mutex::new(entered_tx);
+            let release_rx = Mutex::new(release_rx);
+            let holding = Arc::clone(&hold);
+            let committer = Committer::with_runner(1, move |c| {
+                if holding.swap(false, SeqCst) {
+                    let _ = entered_tx.lock().unwrap().send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(30));
+                }
+                c.execute("COMMIT")
+            });
+            let budget = Budget::new(Box::new(Limit(Arc::new(AtomicU64::new(1 << 30)))));
+            let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+            let mut executor =
+                Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock))
+                    .charged_to(Arc::clone(&budget))
+                    .with_committer(committer.clone());
+            let mut out = Vec::new();
+            let update = b"UPDATE t SET v = $1 WHERE k = 1\0\0\x01\0\0\0\x17";
+            let flow = if overwritten {
+                executor.simple_query("BEGIN", &mut out).unwrap();
+                send(
+                    &mut executor,
+                    b'P',
+                    &[b"\0", &update[..]].concat(),
+                    &mut out,
+                );
+                send(&mut executor, b'B', &bind("", "", Some(b"20")), &mut out);
+                send(&mut executor, b'E', b"\0\0\0\0\0", &mut out);
+                send(&mut executor, b'B', &bind("p2", "", Some(b"30")), &mut out);
+                send(&mut executor, b'P', b"\0COMMIT\0\0\0", &mut out);
+                send(&mut executor, b'B', &bind("", "", None), &mut out);
+                hold.store(true, SeqCst);
+                send(&mut executor, b'E', b"\0\0\0\0\0", &mut out)
+            } else {
+                send(
+                    &mut executor,
+                    b'P',
+                    &[b"u\0", &update[..]].concat(),
+                    &mut out,
+                );
+                send(&mut executor, b'B', &bind("", "u", Some(b"20")), &mut out);
+                send(&mut executor, b'E', b"\0\0\0\0\0", &mut out);
+                assert_eq!(executor.sync(&mut out).unwrap(), Flow::Committing);
+                let (woken_tx, woken_rx) = mpsc::channel();
+                let waker: std::task::Waker = Arc::new(NotifyWaker(woken_tx)).into();
+                let mut cx = Context::from_waker(&waker);
+                while executor.poll_commit(&mut cx).is_pending() {
+                    woken_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
+                executor.finish_commit(&mut out).unwrap();
+                send(&mut executor, b'B', &bind("p1", "u", Some(b"30")), &mut out);
+                send(&mut executor, b'E', b"p1\0\0\0\0\0", &mut out);
+                send(&mut executor, b'B', &bind("p2", "u", Some(b"40")), &mut out);
+                send(&mut executor, b'C', b"Su\0", &mut out);
+                hold.store(true, SeqCst);
+                executor.sync(&mut out).unwrap()
+            };
+            assert_eq!(flow, Flow::Committing);
+            assert_eq!(sqlstates(&out), Vec::<String>::new());
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            drop(executor);
+            assert!(
+                budget.held(Use::Sessions) > 0,
+                "the program only portal p2 holds goes with the commit the worker still runs \
+                 (overwritten: {overwritten})"
+            );
+            release_tx.send(()).unwrap();
+            drop(committer);
+            assert_eq!(
+                budget.held(Use::Sessions),
+                0,
+                "let go once the commit ended (overwritten: {overwritten})"
+            );
+        };
+        variant(false);
+        variant(true);
     }
 
     struct NotifyWaker(mpsc::Sender<()>);
