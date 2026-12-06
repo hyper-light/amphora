@@ -8763,6 +8763,46 @@ mod seal_settlement_tests {
         assert!(db.durable() >= pts);
     }
 
+    /// §16.6, AC-NS.2.1: a cursor's put (`put_on_vtree`, SQL INSERT/UPDATE) and insert-if-absent
+    /// (`put_if_absent_on_vtree`) of a row whose column 1 is escrowed. Expect each refused
+    /// `InvalidArgument`, and the row to read back as committed.
+    #[test]
+    fn a_cursor_write_of_an_escrowed_row_is_refused() {
+        let disk = Arc::new(Simulated::new(11, 1).unwrap());
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let values = [
+            crate::types::Value::from_i64(1),
+            crate::types::Value::from_i64(100),
+        ];
+        let row = crate::types::ImmutableRecord::from_values(values.iter(), values.len())
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"K", &row).unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        db.v.enable_escrow(1).unwrap();
+        db.register_escrow_column(&mut d, 0, b"K", 1, IntDomain::Int8)
+            .unwrap()
+            .unwrap();
+        let tree = db.user_tree(0).unwrap();
+        let mut txn = db.begin().unwrap();
+        let held = db.v.tree_arc(tree, &txn.snapshot()).unwrap();
+        assert!(matches!(
+            db.put_on_vtree(&held, &mut d, &mut txn, b"K", b"other", None),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            db.put_if_absent_on_vtree(&held, &mut d, &mut txn, b"K", b"other", 0),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        db.abort(txn, &mut d).unwrap();
+        let snap = db.snapshot().unwrap();
+        assert_eq!(db.get(&mut d, &snap, 0, b"K").unwrap(), Some(row));
+        db.close_snapshot(snap);
+    }
+
     /// AC-NS.2.1: a transaction dropped without commit or abort after an inline insert leaves no
     /// trace a checkpoint trips on after its status slab has long retired, and the reopened
     /// database holds none of its rows.
