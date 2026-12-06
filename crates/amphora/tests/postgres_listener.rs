@@ -497,7 +497,11 @@ fn t_pg_9_3_a_foreign_key_added_by_alter_table_is_enforced_over_the_wire() {
             "{answer:?}"
         );
         let answer = client.query("TRUNCATE parent").await;
-        assert!(refused_with(&answer).is_some(), "{answer:?}");
+        assert_eq!(
+            refused_with(&answer).as_deref(),
+            Some("23503"),
+            "{answer:?}"
+        );
         let answer = client.query("SELECT count(*) FROM parent").await;
         assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x012".to_vec()));
         let answer = client
@@ -511,6 +515,62 @@ fn t_pg_9_3_a_foreign_key_added_by_alter_table_is_enforced_over_the_wire() {
         assert_eq!(answer[0], (b'C', b"UPDATE 1\0".to_vec()), "{answer:?}");
         let answer = client.query("SELECT pid FROM items").await;
         assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x014".to_vec()));
+    });
+}
+
+/// T-PG.14.3, `AC-NS.2.1` (REV-PG-W1B-R3 P1): a READ COMMITTED transaction beside another
+/// session's DDL is checked against the schema its statements ran with, not one an earlier
+/// transaction of the session read. Do: s1 writes and reads `t`; s2 creates `u`; s1 runs `BEGIN`,
+/// an INSERT and `COMMIT`. Do: s1 runs `BEGIN` and reads `t`; s2 creates `v`; s1 runs an INSERT and
+/// `COMMIT`. Expect: no statement refused, both COMMITs answered `COMMIT`, and s1 reads all three
+/// rows. (`SAVEPOINT` has no ported action over the wire yet, `0A000`.)
+#[test]
+fn t_pg_14_3_a_transaction_beside_another_sessions_ddl_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    run(listener(&dir, u64::MAX, 4), |addr| async move {
+        let mut first = Client::connect(addr).await;
+        first.log_in().await;
+        let mut second = Client::connect(addr).await;
+        second.log_in().await;
+        for sql in [
+            "CREATE TABLE t (id int4)",
+            "INSERT INTO t (id) VALUES (0)",
+            "SELECT 1 FROM t",
+        ] {
+            let answer = first.query(sql).await;
+            assert_eq!(refused_with(&answer), None, "{sql}: {answer:?}");
+        }
+        for (before, ddl, after) in [
+            (
+                &[][..],
+                "CREATE TABLE u (id int4)",
+                &["BEGIN", "INSERT INTO t (id) VALUES (1)"][..],
+            ),
+            (
+                &["BEGIN", "SELECT 1 FROM t"][..],
+                "CREATE TABLE v (id int4)",
+                &["INSERT INTO t (id) VALUES (2)"][..],
+            ),
+        ] {
+            for sql in before {
+                let answer = first.query(sql).await;
+                assert_eq!(refused_with(&answer), None, "{sql}: {answer:?}");
+            }
+            let answer = second.query(ddl).await;
+            assert_eq!(refused_with(&answer), None, "{ddl}: {answer:?}");
+            for sql in after {
+                let answer = first.query(sql).await;
+                assert_eq!(refused_with(&answer), None, "{sql}: {answer:?}");
+            }
+            let answer = first.query("COMMIT").await;
+            assert_eq!(
+                answer[0],
+                (b'C', b"COMMIT\0".to_vec()),
+                "after {ddl}: {answer:?}"
+            );
+        }
+        let answer = first.query("SELECT count(*) FROM t").await;
+        assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x013".to_vec()));
     });
 }
 
