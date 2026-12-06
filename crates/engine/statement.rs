@@ -658,6 +658,28 @@ impl Statement {
         self.tail_offset
     }
 
+    /// The bytes this statement holds, for a statement cache to charge its memory budget: itself,
+    /// its compiled plan and the generic plan kept beside a custom one
+    /// ([`vdbe::PreparedProgram::heap_bytes`]), its run's registers and cursor slots, and the
+    /// buffers its point-lookup fast path keeps, each at its allocated capacity. A compiled plan
+    /// shared with another statement is counted in full by each.
+    pub fn memory_footprint_bytes(&self) -> usize {
+        [
+            size_of::<Self>(),
+            self.program.prepared.heap_bytes(),
+            self.generic
+                .as_ref()
+                .map_or(0, |generic| generic.prepared.heap_bytes()),
+            self.state.heap_bytes(),
+            self.fast_point_row.capacity(),
+            self.fast_rowid_cache.as_ref().map_or(0, |_| {
+                size_of::<crate::storage::versioned::switch::FastRowidCache>()
+            }),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
     pub fn get_trigger(&self) -> Option<Arc<Trigger>> {
         self.program.trigger.clone()
     }

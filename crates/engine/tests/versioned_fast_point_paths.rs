@@ -1014,3 +1014,54 @@ fn streamed_lookups_hand_added_column_defaults_and_columns_out_of_record_order()
         format!("{:?}", Value::from_text("def"))
     );
 }
+
+/// AC-MB.1.2: prepare statements of growing size and read the bytes each holds for its cache's
+/// charge. Do: prepare a point
+/// lookup carrying a text literal of 1 byte and of `n` bytes, and select lists of 1 and of `k`
+/// columns. Expect: a nonzero footprint at least the statement's own SQL text, growing by at
+/// least twice the literal's added bytes (the SQL text and the constant the plan loads each hold
+/// them) and by more than the added columns' result registers, and grown by a run that reads a
+/// row holding a text and a blob into its registers or point-lookup buffers.
+#[test]
+fn statement_footprints_count_what_the_statement_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open(&dir);
+    let with_literal = |n: usize| {
+        let sql = format!("SELECT id, '{}' FROM t WHERE id = ?", "x".repeat(n));
+        let stmt = conn.prepare(&sql).unwrap();
+        (stmt.memory_footprint_bytes(), sql.len())
+    };
+    let (small, small_sql) = with_literal(1);
+    assert!(small >= small_sql, "{small} below its SQL text {small_sql}");
+    let n = 64 * 1024;
+    let (big, _) = with_literal(n);
+    assert!(
+        big - small >= 2 * (n - 1),
+        "a literal {} bytes longer grew the footprint {} bytes",
+        n - 1,
+        big - small
+    );
+
+    let columns = |k: usize| {
+        let list = vec!["i"; k].join(", ");
+        conn.prepare(format!("SELECT {list} FROM t WHERE id = ?"))
+            .unwrap()
+            .memory_footprint_bytes()
+    };
+    let (one, many) = (columns(1), columns(256));
+    assert!(
+        many > one + 255 * std::mem::size_of::<Value>(),
+        "255 more columns grew the footprint from {one} to {many}"
+    );
+
+    let mut stmt = conn.prepare(POINT).unwrap();
+    let before = stmt.memory_footprint_bytes();
+    bind_id(&mut stmt, 4);
+    let rows = run_bound(&mut stmt).0;
+    assert_eq!(rows.len(), 1);
+    let after = stmt.memory_footprint_bytes();
+    assert!(
+        after > before,
+        "a run holding row 4 left {before} at {after}"
+    );
+}

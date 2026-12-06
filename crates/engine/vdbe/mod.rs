@@ -1477,6 +1477,26 @@ unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
+    /// The bytes this run's state holds on the heap beside itself: its registers and the text,
+    /// blob and record buffers they own, and its cursor slots, each at its allocated capacity.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let held = self.registers.iter().fold(0usize, |n, register| {
+            n.saturating_add(match register {
+                Register::Value(value) => value_heap_bytes(value),
+                Register::Record(record) => record.get_payload().len(),
+                Register::Aggregate(_) => 0,
+            })
+        });
+        [
+            array_bytes::<Register>(self.registers.len()),
+            held,
+            array_bytes::<Option<Cursor>>(self.cursors.capacity()),
+            array_bytes::<i64>(self.cursor_seqs.capacity()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
     pub fn new(max_registers: usize, max_cursors: usize) -> Self {
         let cursors: Vec<Option<Cursor>> = (0..max_cursors).map(|_| None).collect();
         let cursor_seqs = vec![0i64; max_cursors];
@@ -2871,6 +2891,54 @@ impl PreparedProgram {
     #[inline]
     pub const fn is_readonly(&self) -> bool {
         self.readonly
+    }
+
+    /// The bytes this compiled program holds on the heap: itself, its instruction array and the
+    /// literal text and blob constants its instructions load, its cursor, result-column and plan
+    /// lists, and its SQL text, each at its allocated capacity. A statement charging its cache's
+    /// memory budget counts it ([`crate::Statement::memory_footprint_bytes`]).
+    pub fn heap_bytes(&self) -> usize {
+        let constants = self.insns.iter().fold(0usize, |n, (insn, _)| {
+            n.saturating_add(match insn {
+                Insn::String8 { value, .. } => value.capacity(),
+                Insn::Blob { value, .. } => value.capacity(),
+                _ => 0,
+            })
+        });
+        [
+            size_of::<Self>(),
+            array_bytes::<(Insn, usize)>(self.insns.capacity()),
+            constants,
+            array_bytes::<(Option<CursorKey>, CursorType)>(self.cursor_ref.capacity()),
+            array_bytes::<ResultSetColumn>(self.result_columns.capacity()),
+            array_bytes::<crate::row_changes::PlannedTable>(self.planned_tables.capacity()),
+            array_bytes::<crate::filter_shares::PlannedFilter>(self.planned_filters.capacity()),
+            array_bytes::<crate::subquery_rows::PlannedSubquery>(
+                self.planned_subqueries.capacity(),
+            ),
+            array_bytes::<row_counts::RowCountSite>(self.row_count_sites.capacity()),
+            array_bytes::<crate::skipping::SkipHint>(self.skip_hints.capacity()),
+            self.sql.capacity(),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+}
+
+/// The bytes an array of `n` `T`s takes; saturating, as no allocation reaches `usize::MAX`.
+pub(crate) fn array_bytes<T>(n: usize) -> usize {
+    n.saturating_mul(size_of::<T>())
+}
+
+/// The heap bytes `value` owns: an owned text's or a blob's buffer at its capacity.
+fn value_heap_bytes(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => match &text.value {
+            std::borrow::Cow::Owned(s) => s.capacity(),
+            std::borrow::Cow::Borrowed(_) => 0,
+        },
+        Value::Blob(blob) => blob.capacity(),
+        Value::Null | Value::Numeric(_) => 0,
     }
 }
 
