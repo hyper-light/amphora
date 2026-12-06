@@ -6317,9 +6317,9 @@ impl Tree {
         }
         drop(root_r);
 
+        type LevelNode = (u64, Option<Vec<u8>>, Option<Vec<u8>>);
         let height = root_level.checked_add(1).ok_or_else(too_tall)?;
-        let mut cur_level: Vec<(u64, Option<Vec<u8>>, Option<Vec<u8>>)> =
-            vec![(root_page, None, None)];
+        let mut cur_level: Vec<LevelNode> = vec![(root_page, None, None)];
         let mut leaf_pages = 0u64;
         let mut inner_pages = 0u64;
         let mut key_count = 0u64;
@@ -6334,7 +6334,7 @@ impl Tree {
             } else {
                 Kind::Inner
             };
-            let mut next_level: Vec<(u64, Option<Vec<u8>>, Option<Vec<u8>>)> = Vec::new();
+            let mut next_level: Vec<LevelNode> = Vec::new();
             let mut seen_pages: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
 
             for (idx, (page_no, low_fence, high_fence)) in cur_level.iter().enumerate() {

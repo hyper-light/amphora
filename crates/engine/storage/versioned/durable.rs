@@ -1853,7 +1853,7 @@ impl FreshTreeSession<'_> {
             return Err(err);
         }
         if !chunks.is_empty() {
-            let write_res: Result<()> = (|| {
+            let write_res: Result<()> = {
                 let _changing = self.db.gate.read();
                 self.db.v.with_tree(self.db.overflow, |store| {
                     for (idx, chunk) in chunks.into_iter().enumerate() {
@@ -1864,7 +1864,7 @@ impl FreshTreeSession<'_> {
                     }
                     Ok(())
                 })
-            })();
+            };
             if let Err(err) = write_res {
                 self.rollback_session(d, txn);
                 return Err(err);
