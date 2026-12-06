@@ -4747,4 +4747,24 @@ mod tests {
         );
         assert_eq!(refused("ANALYZE t ()"), ("42601", 12));
     }
+
+    /// T-PG.6.3: INSERT's and UPDATE's RETURNING lists are ReturningClauses like DELETE's, `*`
+    /// among them; UPDATE's SET list concatenates its clauses (set_clause_list).
+    #[test]
+    fn t_pg_6_3_insert_and_update_returning_parse_to_19s_returning_clause() {
+        let returning = |sql: &str| clause(sql, ":returningClause ", " :withClause");
+        assert_eq!(
+            returning("INSERT INTO t (a) VALUES (1) RETURNING a"),
+            "{RETURNINGCLAUSE :options <> :exprs ({RESTARGET :name <> :indirection <> :val {COLUMNREF :fields (\"a\") :location 39} :location 39})}"
+        );
+        let sql = "UPDATE t SET a = 1, b = 2 RETURNING *";
+        assert_eq!(
+            returning(sql),
+            "{RETURNINGCLAUSE :options <> :exprs ({RESTARGET :name <> :indirection <> :val {COLUMNREF :fields ({A_STAR}) :location 36} :location 36})}"
+        );
+        assert_eq!(
+            clause(sql, ":targetList ", " :whereClause"),
+            "({RESTARGET :name a :indirection <> :val {A_CONST :val 1 :location 17} :location 13} {RESTARGET :name b :indirection <> :val {A_CONST :val 2 :location 24} :location 20})"
+        );
+    }
 }
