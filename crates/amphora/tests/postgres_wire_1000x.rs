@@ -795,3 +795,33 @@ fn drop_of_a_table_an_unlisted_table_references_is_refused_2bp01() {
         Vec::<String>::new()
     );
 }
+
+/// T-PG.10.1 (REV-W2-4A P3 #2: a statement's columns are compared as a row type, `equalRowTypes`,
+/// src/backend/access/common/tupdesc.c, whichever table they are read from). Do: Parse `SELECT v
+/// FROM t WHERE k = $1`, Bind and Execute it; drop `t` and make it again with the same columns and
+/// another value; Bind it again. Expect: `10`, then the new table's `20`.
+#[test]
+fn a_table_made_again_with_the_same_columns_serves_the_next_bind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("remade.db"));
+    let mut session = executor(&conn);
+    conn.execute("CREATE TABLE t (k integer primary key, v integer)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    assert_eq!(
+        parse_typed(&mut session, "s", "SELECT v FROM t WHERE k = $1", &[23]),
+        None
+    );
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    conn.execute("DROP TABLE t").unwrap();
+    conn.execute("CREATE TABLE t (k integer primary key, v integer)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 20)").unwrap();
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["20".to_owned()])
+    );
+}

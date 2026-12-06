@@ -147,6 +147,8 @@ pub(super) struct Prepared {
 struct Analyzed {
     generation: u64,
     query: Rc<Query>,
+    /// Its result's columns as that schema has them, which a portal's RowDescription sends.
+    fields: Option<Vec<Field>>,
 }
 
 /// An engine program, ready to run, and what it was compiled from: the lowered text and the
@@ -404,6 +406,24 @@ fn analyzed_bytes(tree: &Tree, fields: Option<&[Field]>) -> usize {
         .saturating_add(fields.map_or(0, field_bytes))
 }
 
+/// Whether two results' columns are one row type (`equalRowTypes`, src/backend/access/common/
+/// tupdesc.c): the same names, types and typmods in the same order, whichever table and column of
+/// it each is read from, so a table made again with the same columns serves a kept statement.
+fn same_row_type(given: Option<&[Field]>, now: Option<&[Field]>) -> bool {
+    match (given, now) {
+        (None, None) => true,
+        (Some(given), Some(now)) => {
+            given.len() == now.len()
+                && given.iter().zip(now).all(|(given, now)| {
+                    given.name == now.name
+                        && given.type_oid == now.type_oid
+                        && given.typmod == now.typmod
+                })
+        }
+        (None, Some(_)) | (Some(_), None) => false,
+    }
+}
+
 /// A result's columns' bytes as they are held.
 fn field_bytes(fields: &[Field]) -> usize {
     fields
@@ -636,6 +656,7 @@ impl Executor {
                     analyzed = (stood && types == query.params.as_slice()).then(|| Analyzed {
                         generation,
                         query: Rc::new(query),
+                        fields: columns.clone(),
                     });
                 }
                 (
@@ -980,12 +1001,12 @@ impl Executor {
         prepared: &Prepared,
         id: NodeId,
         session: &amphora_pg_analysis::Session<'_>,
-    ) -> Result<Rc<Query>, PgError> {
+    ) -> Result<(Rc<Query>, Option<Vec<Field>>), PgError> {
         let generation = self.schema_generation_now()?;
         if let Ok(kept) = prepared.analyzed.try_borrow()
             && let Some(kept) = kept.as_ref().filter(|kept| kept.generation == generation)
         {
-            return Ok(Rc::clone(&kept.query));
+            return Ok((Rc::clone(&kept.query), kept.fields.clone()));
         }
         let sql = prepared.sql.as_str();
         self.analyses.set(self.analyses.get().saturating_add(1));
@@ -995,7 +1016,7 @@ impl Executor {
             Command::Select => Some(fields(&query).map_err(|e| refusal(e, sql))?),
             Command::Insert | Command::Update => None,
         };
-        if columns != prepared.fields {
+        if !same_row_type(columns.as_deref(), prepared.fields.as_deref()) {
             return Err(PgError::error(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "cached plan must not change result type",
@@ -1008,9 +1029,10 @@ impl Executor {
             *kept = Some(Analyzed {
                 generation,
                 query: Rc::clone(&query),
+                fields: columns.clone(),
             });
         }
-        Ok(query)
+        Ok((query, columns))
     }
 
     /// `lowered`'s engine statement, its parameters bound (`GetCachedPlan`): `home`'s kept program
@@ -1052,6 +1074,7 @@ impl Executor {
         params: &[Option<Value>],
     ) -> Result<Portal, PgError> {
         let mut held = 0usize;
+        let mut analyzed = None;
         let run = match (prepared.what, prepared.statement) {
             (What::Empty, _) | (_, None) => Run::Empty,
             (What::Show, Some(id)) => match raw(&prepared.tree, id)? {
@@ -1062,7 +1085,8 @@ impl Executor {
             (What::Optimizable, Some(id)) => {
                 let sql = prepared.sql.as_str();
                 let session = self.analysis(Some(self.began));
-                let query = self.analysis_of(prepared, id, &session)?;
+                let (query, fields) = self.analysis_of(prepared, id, &session)?;
+                analyzed = Some(fields);
                 self.may_run(&query)?;
                 if query.locking.is_some() {
                     return Err(PgError::error(
@@ -1096,15 +1120,16 @@ impl Executor {
                 }
             }
         };
+        let fields = analyzed.unwrap_or_else(|| prepared.fields.clone());
         // The portal under its name, its columns, and what it runs or sends.
         let held = [
             std::mem::size_of::<Portal>(),
             name.len(),
-            prepared.fields.as_deref().map_or(0, field_bytes),
+            fields.as_deref().map_or(0, field_bytes),
             held,
         ];
         Ok(Portal {
-            fields: prepared.fields.clone(),
+            fields,
             formats: Formats::default(),
             run,
             _held: self

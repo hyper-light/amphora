@@ -340,7 +340,9 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   (`parse_analyze_varparams`). It keeps its analysis (`CachedPlanSource`'s query tree), made at Parse or its first
   Bind, while the schema generation it was made at stands (`RevalidateCachedQuery`): a Bind first takes up any schema
   another session committed, and an analysis is kept only when the schema stood until it ended. A Bind after a change
-  analyzes again and is refused `0A000` ("cached plan must not change result type") when its columns changed. It also
+  analyzes again and is refused `0A000` ("cached plan must not change result type") when its columns' names, types or
+  typmods changed (`equalRowTypes`); a table made again with the same columns serves it, its portals describing the
+  new table's columns. It also
   keeps the engine program its last finished run compiled (`CachedPlan`), by the lowered text and the generation the
   program was compiled at, charged to the session's budget from its compile (`53200` without room) and let go with the
   statement, on a schema change, or at the session's end.
