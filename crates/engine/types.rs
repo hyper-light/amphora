@@ -1702,6 +1702,11 @@ mod immutable_record {
         pub fn alloc() -> Self {
             Self(crate::alloc::vec![])
         }
+
+        #[inline]
+        pub(crate) fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
     }
 
     impl ImmutableRecord {
@@ -2550,6 +2555,10 @@ pub struct IndexInfo {
     pub num_cols: usize,
     /// Indicates whether index rows should be unique.
     pub is_unique: bool,
+    /// Whether this index qualifies for `KeyOrder::UniqueIntBe8` on versioned storage (a unique,
+    /// single-column ascending non-partial non-expression index on a non-NULL BINARY integer
+    /// column of a rowid table).
+    pub unique_int_be8: bool,
 }
 
 impl Default for IndexInfo {
@@ -2559,6 +2568,7 @@ impl Default for IndexInfo {
             has_rowid: true,
             num_cols: 1,
             is_unique: false,
+            unique_int_be8: false,
         }
     }
 }
@@ -2622,7 +2632,13 @@ impl IndexInfo {
             has_rowid,
             num_cols,
             is_unique,
+            unique_int_be8: false,
         })
+    }
+
+    pub fn with_unique_int_be8(mut self, unique_int_be8: bool) -> Self {
+        self.unique_int_be8 = unique_int_be8;
+        self
     }
 
     pub fn new_from_index(index: &Index) -> Result<Self, TryReserveError> {

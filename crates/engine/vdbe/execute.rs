@@ -1438,13 +1438,13 @@ pub fn op_open_read(
                 return Ok(InsnFunctionStepResult::Step);
             }
             if let Some(cursor) = versioned_cursor(
-                &program.connection,
+                program,
+                *db,
                 switch,
                 cursor_type,
                 *root_page,
                 &pager,
                 for_write,
-                opening,
             )? {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;
@@ -1459,13 +1459,13 @@ pub fn op_open_read(
             return Ok(InsnFunctionStepResult::Step);
         }
         if let Some(cursor) = versioned_cursor(
-            &program.connection,
+            program,
+            *db,
             &switch,
             cursor_type,
             *root_page,
             &pager,
             for_write,
-            opening,
         )? {
             replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
             state.pc += 1;
@@ -16628,31 +16628,88 @@ fn try_reuse_versioned_cursor(
 /// Amphora (G7 step 2, `AC-NS.2.1`): with the connection's switch on, the cursor on the versioned
 /// storage's tree at `root_page` for a table or an index; `None` for a cursor of another kind.
 fn versioned_cursor(
-    conn: &Arc<Connection>,
+    program: &Program,
+    db: usize,
     switch: &crate::storage::versioned::switch::Switch,
     cursor_type: &CursorType,
     root_page: i64,
     pager: &Arc<Pager>,
     for_write: bool,
-    opening: crate::storage::versioned::switch::Opening,
 ) -> Result<Option<Cursor>> {
-    let index = match cursor_type {
-        CursorType::BTreeTable(table) if table.has_rowid => None,
-        // A WITHOUT ROWID table is keyed by its primary key's record, as the pager's cursor keys it.
-        CursorType::BTreeTable(table) => BTreeCursor::new_without_rowid_table(
-            pager.clone(),
+    let conn = &program.connection;
+    let cursor = match cursor_type {
+        CursorType::BTreeTable(table) if table.has_rowid => switch.cursor_with_access(
             root_page,
-            table.as_ref(),
-            table.columns().len(),
-        )
-        .index_info
-        .clone(),
-        CursorType::BTreeIndex(index) => Some(Arc::new(IndexInfo::new_from_index(index)?)),
+            None,
+            pager.clone(),
+            for_write,
+            program.opening(),
+        )?,
+        // A WITHOUT ROWID table is keyed by its primary key's record, as the pager's cursor keys it.
+        CursorType::BTreeTable(table) => switch.cursor_with_access_lazy(
+            root_page,
+            Some(|| {
+                Ok(BTreeCursor::new_without_rowid_table(
+                    pager.clone(),
+                    root_page,
+                    table.as_ref(),
+                    table.columns().len(),
+                )
+                .index_info
+                .clone())
+            }),
+            pager.clone(),
+            for_write,
+            program.opening(),
+        )?,
+        CursorType::BTreeIndex(index) => switch.cursor_with_access_lazy(
+            root_page,
+            Some(|| {
+                // During `ALTER COLUMN`, `emit_refill_index` opens the freshly created root page
+                // before `Insn::AlterColumn` mutates the connection's in-memory schema; consult
+                // the rewritten `BTreeTable` on the program's refill table cursor so the new tree
+                // records the post-ALTER `KeyOrder`.
+                let norm_tbl = normalize_ident(&index.table_name);
+                let is_alter_for_table = program.insns.iter().any(|(insn, _)| {
+                    matches!(
+                        insn,
+                        Insn::AlterColumn {
+                            db: alter_db,
+                            table: alter_table,
+                            ..
+                        } if *alter_db == db && normalize_ident(alter_table) == norm_tbl
+                    )
+                });
+                let unique_int_be8 = if is_alter_for_table {
+                    program
+                        .cursor_ref
+                        .iter()
+                        .rev()
+                        .find_map(|(_, ct)| match ct {
+                            CursorType::BTreeTable(table)
+                                if normalize_ident(&table.name) == norm_tbl =>
+                            {
+                                Some(table.index_is_unique_int_be8(index))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            conn.with_schema(db, |schema| schema.index_is_unique_int_be8(index))
+                        })
+                } else {
+                    conn.with_schema(db, |schema| schema.index_is_unique_int_be8(index))
+                };
+                Ok(Some(Arc::new(
+                    IndexInfo::new_from_index(index)?.with_unique_int_be8(unique_int_be8),
+                )))
+            }),
+            pager.clone(),
+            for_write,
+            program.opening(),
+        )?,
         _ => return Ok(None),
-    };
-    let cursor = switch
-        .cursor_with_access(root_page, index, pager.clone(), for_write, opening)?
-        .watched_by(conn);
+    }
+    .watched_by(conn);
     Ok(Some(Cursor::new_btree_dyn(Box::new(cursor))))
 }
 
@@ -16760,15 +16817,9 @@ pub fn op_open_write(
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
                 }
-                if let Some(cursor) = versioned_cursor(
-                    &program.connection,
-                    switch,
-                    cursor_type,
-                    root_page,
-                    &pager,
-                    true,
-                    opening,
-                )? {
+                if let Some(cursor) =
+                    versioned_cursor(program, *db, switch, cursor_type, root_page, &pager, true)?
+                {
                     replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
@@ -16780,15 +16831,9 @@ pub fn op_open_write(
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
             }
-            if let Some(cursor) = versioned_cursor(
-                &program.connection,
-                &switch,
-                cursor_type,
-                root_page,
-                &pager,
-                true,
-                opening,
-            )? {
+            if let Some(cursor) =
+                versioned_cursor(program, *db, &switch, cursor_type, root_page, &pager, true)?
+            {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
@@ -20825,6 +20870,34 @@ pub fn op_alter_column(
         Vec::new()
     };
 
+    // Collect any index root pages replaced by fresh-tree rebuilds earlier in this ALTER COLUMN
+    // program (e.g., `UniqueIntBe8` eligibility flips) so the in-memory schema mirrors the
+    // updated `sqlite_schema.rootpage`.
+    let mut rebuilt_index_roots: Vec<(String, i64)> = Vec::new();
+    for (open_insn, _) in &program.insns {
+        if let Insn::OpenWrite {
+            cursor_id,
+            root_page: RegisterOrLiteral::Register(root_reg),
+            db: open_db,
+        } = open_insn
+        {
+            if *open_db != *db {
+                continue;
+            }
+            if let Some((_, CursorType::BTreeIndex(rebuilt_idx))) =
+                program.cursor_ref.get(*cursor_id)
+            {
+                if normalize_ident(&rebuilt_idx.table_name) == normalized_table_name {
+                    if let Some(Value::Numeric(Numeric::Integer(new_root))) =
+                        state.registers.get(*root_reg).map(Register::get_value)
+                    {
+                        rebuilt_index_roots.push((normalize_ident(&rebuilt_idx.name), *new_root));
+                    }
+                }
+            }
+        }
+    }
+
     conn.with_database_schema_mut(*db, |schema| -> Result<()> {
         let table_arc = schema
             .tables
@@ -20869,6 +20942,14 @@ pub fn op_alter_column(
         if let Some(idxs) = schema.indexes.get_mut(&normalized_table_name) {
             for idx in idxs {
                 let idx = Arc::make_mut(idx);
+                let idx_norm = normalize_ident(&idx.name);
+                if let Some((_, new_root)) = rebuilt_index_roots
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == &idx_norm)
+                {
+                    idx.root_page = *new_root;
+                }
                 for ic in &mut idx.columns {
                     if let Some(expr) = &mut ic.expr {
                         rename_identifiers(expr.as_mut(), &old_column_name, &new_name);

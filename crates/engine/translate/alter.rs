@@ -22,7 +22,9 @@ use crate::{
         ForeignKey, FromDefinitionFlags, Index, PrimaryKeyLayout, ResolvedFkRef, Schema, Table,
         EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
     },
+    storage::pager::CreateBTreeFlags,
     translate::{
+        collate::CollationSeq,
         emitter::{
             emit_check_constraints, emit_columns_and_dependencies, gencol::compute_virtual_columns,
             Resolver,
@@ -2399,18 +2401,17 @@ pub fn translate_alter_table(
             };
 
             let indexes_to_rewrite = if let Some(altered_table) = &altered_table {
-                if !rewrites_physical_layout && !virtual_generated_values_may_change {
-                    Vec::new()
-                } else {
-                    let indexes = indexes_affected_by_column_rewrite(
-                        &original_btree,
-                        altered_table,
-                        &table_indexes,
-                        column_index,
-                    )?;
-                    validate_indexes_can_be_rewritten(&indexes, from, connection, database_id)?;
-                    indexes
-                }
+                let rewrite_referenced =
+                    rewrites_physical_layout || virtual_generated_values_may_change;
+                let indexes = indexes_affected_by_column_rewrite(
+                    &original_btree,
+                    altered_table,
+                    &table_indexes,
+                    column_index,
+                    rewrite_referenced,
+                )?;
+                validate_indexes_can_be_rewritten(&indexes, from, connection, database_id)?;
+                indexes
             } else {
                 Vec::new()
             };
@@ -2770,6 +2771,7 @@ pub fn translate_alter_table(
                 emit_rewrite_table_indexes(
                     program,
                     resolver,
+                    connection,
                     database_id,
                     &altered_table,
                     &indexes_to_rewrite,
@@ -2800,51 +2802,79 @@ pub fn translate_alter_table(
     Ok(())
 }
 
-// Return the indexes whose persisted entries may become stale after ALTER COLUMN,
-// rewritten to match the post-ALTER table metadata. We consider both the old and
-// new generated-column dependency graphs so direct indexes, expression indexes,
-// partial-index WHERE clauses, and indexes on dependent generated columns are
-// rebuilt when their computed keys can change.
-// Example: `x NUMERIC -> y TEXT` requires rebuilding `INDEX ON t(x)` with TEXT
-// keys; `g AS ('old:' || a) -> g AS ('new:' || a)` requires rebuilding
-// `INDEX ON t(g)` even though `g` is virtual and table rows are not rewritten.
+struct IndexRewrite {
+    index: Arc<Index>,
+    /// True when the index's [`BTreeTable::index_is_unique_int_be8`] eligibility changed across
+    /// the ALTER, so it must be rebuilt into a fresh B-tree root rather than refilling its old
+    /// root whose persisted tree `KeyOrder` is fixed to that tree ID.
+    fresh_tree: bool,
+}
+
+// Return the indexes whose persisted entries or key-order encoding must be rebuilt after
+// ALTER COLUMN, rewritten to match the post-ALTER table metadata. We consider both the old and
+// new generated-column dependency graphs when row values may change, and always include any
+// index whose `UniqueIntBe8` eligibility flips (`true -> false` or `false -> true`).
 fn indexes_affected_by_column_rewrite(
     original_table: &BTreeTable,
     rewritten_table: &BTreeTable,
     indexes: &[Arc<Index>],
     column_index: usize,
-) -> Result<Vec<Arc<Index>>> {
-    let mut affected_columns = original_table.columns_affected_by_update([column_index])?;
-    affected_columns.union_with(&rewritten_table.columns_affected_by_update([column_index])?)?;
-    let affected_names = affected_column_names(original_table, rewritten_table, &affected_columns);
-    let old_column_name = original_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN target must be named");
-    let new_column_name = rewritten_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN replacement must be named");
+    rewrite_referenced: bool,
+) -> Result<Vec<IndexRewrite>> {
+    let reference_scope = if rewrite_referenced {
+        let mut affected_columns = original_table.columns_affected_by_update([column_index])?;
+        affected_columns
+            .union_with(&rewritten_table.columns_affected_by_update([column_index])?)?;
+        let affected_names =
+            affected_column_names(original_table, rewritten_table, &affected_columns);
+        Some((affected_columns, affected_names))
+    } else {
+        None
+    };
+    let old_column_name = original_table
+        .columns()
+        .get(column_index)
+        .and_then(|c| c.name.as_deref())
+        .ok_or_else(|| {
+            LimboError::InternalError("ALTER COLUMN target must be named".to_string())
+        })?;
+    let new_column_name = rewritten_table
+        .columns()
+        .get(column_index)
+        .and_then(|c| c.name.as_deref())
+        .ok_or_else(|| {
+            LimboError::InternalError("ALTER COLUMN replacement must be named".to_string())
+        })?;
 
-    Ok(indexes
-        .iter()
-        .filter(|index| {
-            index_references_rewritten_column(
-                index.as_ref(),
-                original_table,
-                &affected_columns,
-                &affected_names,
-            )
-        })
-        .map(|index| {
-            rewrite_index_for_column_rewrite(
-                index.as_ref(),
-                rewritten_table,
-                old_column_name,
-                new_column_name,
-            )
-        })
-        .collect())
+    let mut rewrites = Vec::new();
+    for orig_index in indexes {
+        let rewritten_index = rewrite_index_for_column_rewrite(
+            orig_index.as_ref(),
+            rewritten_table,
+            old_column_name,
+            new_column_name,
+        );
+        let eligibility_changed = original_table.index_is_unique_int_be8(orig_index)
+            != rewritten_table.index_is_unique_int_be8(&rewritten_index);
+        let referenced =
+            reference_scope
+                .as_ref()
+                .is_some_and(|(affected_columns, affected_names)| {
+                    index_references_rewritten_column(
+                        orig_index.as_ref(),
+                        original_table,
+                        affected_columns,
+                        affected_names,
+                    )
+                });
+        if referenced || eligibility_changed {
+            rewrites.push(IndexRewrite {
+                index: rewritten_index,
+                fresh_tree: eligibility_changed,
+            });
+        }
+    }
+    Ok(rewrites)
 }
 
 fn affected_column_names(
@@ -2945,7 +2975,7 @@ fn rewrite_index_for_column_rewrite(
 }
 
 fn validate_indexes_can_be_rewritten(
-    indexes: &[Arc<Index>],
+    indexes: &[IndexRewrite],
     column_name: &str,
     connection: &Arc<crate::Connection>,
     database_id: usize,
@@ -2956,7 +2986,8 @@ fn validate_indexes_can_be_rewritten(
         )));
     }
 
-    for index in indexes {
+    for rewrite in indexes {
+        let index = &rewrite.index;
         if !index.has_rowid {
             return Err(LimboError::ParseError(format!(
                 "cannot ALTER COLUMN \"{column_name}\": rebuilding affected indexes is not supported for WITHOUT ROWID tables"
@@ -3220,25 +3251,160 @@ fn index_affected_by_column_collation_change(
         .is_some_and(|expr| expr_references_any_affected_column(expr, table, affected_names))
 }
 
+fn emit_update_sqlite_schema_index_rootpage(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    database_id: usize,
+    index_name: &str,
+    new_root_reg: usize,
+) -> Result<()> {
+    let overflow = || LimboError::InternalError("ALTER TABLE register overflow".to_string());
+    let sqlite_schema = resolver
+        .with_schema(database_id, |s| s.get_btree_table(SQLITE_TABLEID))
+        .ok_or_else(|| {
+            LimboError::ParseError("sqlite_schema table not found in schema".to_string())
+        })?;
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(sqlite_schema.clone()));
+    program.emit_insn(Insn::OpenWrite {
+        cursor_id,
+        root_page: RegisterOrLiteral::Literal(sqlite_schema.root_page),
+        db: database_id,
+    });
+    let index_type_reg = program.emit_string8_new_reg("index".to_string());
+    program.mark_last_insn_constant();
+    let index_name_reg = program.emit_string8_new_reg(index_name.to_string());
+    program.mark_last_insn_constant();
+    let uses_mvcc = database_uses_mvcc(connection, database_id);
+
+    program.cursor_loop(cursor_id, |program, rowid| -> Result<()> {
+        let type_reg = program.alloc_register();
+        let name_reg = program.alloc_register();
+        program.emit_column_or_rowid(cursor_id, 0, type_reg);
+        program.emit_column_or_rowid(cursor_id, 1, name_reg);
+
+        let continue_label = program.allocate_label();
+        program.emit_insn(Insn::Ne {
+            lhs: type_reg,
+            rhs: index_type_reg,
+            target_pc: continue_label,
+            flags: CmpInsFlags::default().jump_if_null(),
+            collation: None,
+        });
+        program.emit_insn(Insn::Ne {
+            lhs: name_reg,
+            rhs: index_name_reg,
+            target_pc: continue_label,
+            flags: CmpInsFlags::default().jump_if_null(),
+            collation: Some(CollationSeq::NoCase),
+        });
+
+        let rec_start = program.alloc_registers(5);
+        let rec_1 = rec_start.checked_add(1).ok_or_else(overflow)?;
+        let rec_2 = rec_start.checked_add(2).ok_or_else(overflow)?;
+        let rec_3 = rec_start.checked_add(3).ok_or_else(overflow)?;
+        let rec_4 = rec_start.checked_add(4).ok_or_else(overflow)?;
+        program.emit_column_or_rowid(cursor_id, 0, rec_start);
+        program.emit_column_or_rowid(cursor_id, 1, rec_1);
+        program.emit_column_or_rowid(cursor_id, 2, rec_2);
+        program.emit_insn(Insn::Copy {
+            src_reg: new_root_reg,
+            dst_reg: rec_3,
+            extra_amount: 0,
+        });
+        program.emit_column_or_rowid(cursor_id, 4, rec_4);
+
+        let record_reg = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(rec_start),
+            count: 5,
+            dest_reg: to_u32(record_reg),
+            index_name: None,
+            affinity_str: None,
+        });
+
+        if uses_mvcc {
+            program.emit_insn(Insn::Delete {
+                cursor_id,
+                table_name: SQLITE_TABLEID.to_string(),
+                is_part_of_update: true,
+            });
+        }
+
+        program.emit_insn(Insn::Insert {
+            cursor: cursor_id,
+            key_reg: rowid,
+            record_reg,
+            flag: crate::vdbe::insn::InsertFlags(0),
+            table_name: SQLITE_TABLEID.to_string(),
+        });
+
+        program.preassign_label_to_next_insn(continue_label);
+        Ok(())
+    })?;
+    program.emit_insn(Insn::Close { cursor_id });
+    Ok(())
+}
+
 fn emit_rewrite_table_indexes(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
     database_id: usize,
     rewritten_table: &Arc<BTreeTable>,
-    indexes: &[Arc<Index>],
+    indexes: &[IndexRewrite],
 ) -> Result<()> {
-    for index in indexes {
+    for rewrite in indexes {
+        let index = &rewrite.index;
         let index_cursor_id = program.alloc_cursor_index(None, index)?;
-        emit_refill_index(
-            program,
-            resolver,
-            database_id,
-            rewritten_table,
-            index,
-            index_cursor_id,
-            RegisterOrLiteral::Literal(index.root_page),
-            Some(index.root_page),
-        )?;
+        if rewrite.fresh_tree {
+            // A tree's persisted `KeyOrder` is fixed to its tree ID on versioned storage: when
+            // `UniqueIntBe8` eligibility flips, allocate a fresh root page, refill into it under
+            // the altered table schema, point `sqlite_schema.rootpage` to it, and drop the old
+            // tree (`AC-NS.2.1`).
+            let new_root_reg = program.alloc_register();
+            program.emit_insn(Insn::CreateBtree {
+                db: database_id,
+                root: new_root_reg,
+                flags: CreateBTreeFlags::new_index(),
+            });
+            emit_refill_index(
+                program,
+                resolver,
+                database_id,
+                rewritten_table,
+                index,
+                index_cursor_id,
+                RegisterOrLiteral::Register(new_root_reg),
+                None,
+            )?;
+            emit_update_sqlite_schema_index_rootpage(
+                program,
+                resolver,
+                connection,
+                database_id,
+                &index.name,
+                new_root_reg,
+            )?;
+            let former_root_reg = program.alloc_register();
+            program.emit_insn(Insn::Destroy {
+                db: database_id,
+                root: index.root_page,
+                former_root_reg,
+                is_temp: usize::from(database_id == crate::TEMP_DB_ID),
+            });
+        } else {
+            emit_refill_index(
+                program,
+                resolver,
+                database_id,
+                rewritten_table,
+                index,
+                index_cursor_id,
+                RegisterOrLiteral::Literal(index.root_page),
+                Some(index.root_page),
+            )?;
+        }
     }
     Ok(())
 }
