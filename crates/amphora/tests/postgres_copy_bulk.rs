@@ -2556,15 +2556,16 @@ fn copy_bulk_mid_wave_errors_exact_context_sqlstate_autocommit_and_explicit_begi
     );
     assert_eq!(budget.held(Use::Sessions), 0);
 
-    // 1. Mid-wave 23505 (UNIQUE) on fast-path pk_t: autocommit (wave 1 succeeds on fast path,
-    //    wave 2 collides with wave 1 on line 4).
+    // 1. Mid-wave 23505 (UNIQUE) on fast-path pk_t in autocommit: waves span CopyData messages
+    //    (RES-SCALE10 L2), so both messages' 5 rows are one wave. Its bulk insert refuses line 4's
+    //    duplicate atomically, so no fast-path run completes; the row-by-row replay names line 4.
     let before = conn.bulk_insert_fast_path_runs();
     let mut s = query_msg("COPY pk_t FROM STDIN WITH (FORMAT csv)");
     s.extend(copy_data_msg(b"1,u1,10\n2,u2,20\n"));
     s.extend(copy_data_msg(b"3,u3,30\n1,u4,40\n4,u5,50\n"));
     s.extend(copy_done_msg());
     let msgs = drive(&mut session, &s);
-    assert!(conn.bulk_insert_fast_path_runs() > before);
+    assert_eq!(conn.bulk_insert_fast_path_runs(), before);
     let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
     assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23505"));
     assert_eq!(
@@ -2607,6 +2608,41 @@ fn copy_bulk_mid_wave_errors_exact_context_sqlstate_autocommit_and_explicit_begi
     let abort_err = aborted.iter().find(|(t, _)| *t == b'E').unwrap();
     assert_eq!(error_field(&abort_err.1, b'C').as_deref(), Some("25P02"));
     drive(&mut session, &query_msg("ROLLBACK"));
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM pk_t")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 1c. Cross-wave 23505 in autocommit: 8,192 distinct rows stage past the 64 KiB budget, so
+    //     wave 1 flushes on the fast path before the last of them; line 8,193 repeats wave 1's
+    //     first key from a later wave. The autocommit rolls back every flushed wave.
+    let before_1c = conn.bulk_insert_fast_path_runs();
+    let mut payload = Vec::new();
+    for id in 1..=8192_u32 {
+        payload.extend_from_slice(format!("{id},u{id},{id}\n").as_bytes());
+    }
+    payload.extend_from_slice(b"1,dup1,1\n");
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY pk_t FROM STDIN WITH (FORMAT csv)",
+        &payload,
+        4096,
+    );
+    assert!(
+        conn.bulk_insert_fast_path_runs() > before_1c,
+        "wave 1 must complete a fast-path run before the colliding wave"
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23505"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY pk_t, line 8193")
+    );
+    assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
     assert_eq!(budget.held(Use::Sessions), 0);
     assert_eq!(
         data_rows(&drive(
