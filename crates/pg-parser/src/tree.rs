@@ -171,6 +171,45 @@ pub enum Node {
         recursive: bool,
         location: i32,
     },
+    /// parsenodes.h's WindowDef: `frame_options` holds the FRAMEOPTION_* bits.
+    WindowDef {
+        name: Option<String>,
+        refname: Option<String>,
+        partition_clause: Vec<NodeId>,
+        order_clause: Vec<NodeId>,
+        frame_options: i32,
+        start_offset: Option<NodeId>,
+        end_offset: Option<NodeId>,
+        location: i32,
+    },
+    IndexStmt(Box<IndexStmt>),
+    /// parsenodes.h's IndexElem; SortByDir and SortByNulls number their defaults 0.
+    IndexElem {
+        name: Option<String>,
+        expr: Option<NodeId>,
+        indexcolname: Option<String>,
+        collation: Vec<NodeId>,
+        opclass: Vec<NodeId>,
+        opclassopts: Vec<NodeId>,
+        ordering: i32,
+        nulls_ordering: i32,
+        location: i32,
+    },
+    /// parsenodes.h's OnConflictClause: OnConflictAction numbers ONCONFLICT_NOTHING 1 and
+    /// ONCONFLICT_UPDATE 2; `lockStrength` is LCS_NONE, 0, for both.
+    OnConflictClause {
+        action: i32,
+        infer: Option<NodeId>,
+        target_list: Vec<NodeId>,
+        where_clause: Option<NodeId>,
+        location: i32,
+    },
+    InferClause {
+        index_elems: Vec<NodeId>,
+        where_clause: Option<NodeId>,
+        conname: Option<String>,
+        location: i32,
+    },
     /// parsenodes.h's CommonTableExpr as gram.y makes it without SEARCH or CYCLE: CTEMaterialize
     /// numbers Default 0, Always 1 and Never 2; the fields past `location` are analysis's.
     CommonTableExpr {
@@ -493,6 +532,25 @@ pub struct SelectStmt {
     pub all: bool,
     pub larg: Option<NodeId>,
     pub rarg: Option<NodeId>,
+}
+
+/// parsenodes.h's IndexStmt as gram.y's CREATE INDEX makes it, fields in struct order; the OIDs,
+/// relfilenumber and subtransaction ids are 0 and the constraint flags false until utility code
+/// fills them, so only what the grammar sets is here.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IndexStmt {
+    pub idxname: Option<String>,
+    pub relation: Option<NodeId>,
+    pub access_method: Option<String>,
+    pub table_space: Option<String>,
+    pub index_params: Vec<NodeId>,
+    pub index_including_params: Vec<NodeId>,
+    pub options: Vec<NodeId>,
+    pub where_clause: Option<NodeId>,
+    pub unique: bool,
+    pub nulls_not_distinct: bool,
+    pub concurrent: bool,
+    pub if_not_exists: bool,
 }
 
 /// parsenodes.h's CreateStmt, fields in struct order; `default()` is makeNode's zeroed node.
@@ -961,6 +1019,137 @@ impl Tree {
                     List(ctes),
                     Text(" :recursive "),
                     Text(truth(*recursive)),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::WindowDef {
+                name,
+                refname,
+                partition_clause,
+                order_clause,
+                frame_options,
+                start_offset,
+                end_offset,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{WINDOWDEF :name "),
+                    Token(name.as_deref()),
+                    Text(" :refname "),
+                    Token(refname.as_deref()),
+                    Text(" :partitionClause "),
+                    List(partition_clause),
+                    Text(" :orderClause "),
+                    List(order_clause),
+                    Text(" :frameOptions "),
+                    Int(i64::from(*frame_options)),
+                    Text(" :startOffset "),
+                    N(*start_offset),
+                    Text(" :endOffset "),
+                    N(*end_offset),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::IndexStmt(n) => p.extend([
+                Text("{INDEXSTMT :idxname "),
+                Token(n.idxname.as_deref()),
+                Text(" :relation "),
+                N(n.relation),
+                Text(" :accessMethod "),
+                Token(n.access_method.as_deref()),
+                Text(" :tableSpace "),
+                Token(n.table_space.as_deref()),
+                Text(" :indexParams "),
+                List(&n.index_params),
+                Text(" :indexIncludingParams "),
+                List(&n.index_including_params),
+                Text(" :options "),
+                List(&n.options),
+                Text(" :whereClause "),
+                N(n.where_clause),
+                Text(
+                    " :excludeOpNames <> :idxcomment <> :indexOid 0 :oldNumber 0 :oldCreateSubid 0 \
+                     :oldFirstRelfilelocatorSubid 0 :unique ",
+                ),
+                Text(truth(n.unique)),
+                Text(" :nulls_not_distinct "),
+                Text(truth(n.nulls_not_distinct)),
+                Text(
+                    " :primary false :isconstraint false :iswithoutoverlaps false :deferrable false \
+                     :initdeferred false :transformed false :concurrent ",
+                ),
+                Text(truth(n.concurrent)),
+                Text(" :if_not_exists "),
+                Text(truth(n.if_not_exists)),
+                Text(" :reset_default_tblspc false}"),
+            ]),
+            Node::IndexElem {
+                name,
+                expr,
+                indexcolname,
+                collation,
+                opclass,
+                opclassopts,
+                ordering,
+                nulls_ordering,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{INDEXELEM :name "),
+                    Token(name.as_deref()),
+                    Text(" :expr "),
+                    N(*expr),
+                    Text(" :indexcolname "),
+                    Token(indexcolname.as_deref()),
+                    Text(" :collation "),
+                    List(collation),
+                    Text(" :opclass "),
+                    List(opclass),
+                    Text(" :opclassopts "),
+                    List(opclassopts),
+                    Text(" :ordering "),
+                    Int(i64::from(*ordering)),
+                    Text(" :nulls_ordering "),
+                    Int(i64::from(*nulls_ordering)),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::OnConflictClause {
+                action,
+                infer,
+                target_list,
+                where_clause,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{ONCONFLICTCLAUSE :action "),
+                    Int(i64::from(*action)),
+                    Text(" :infer "),
+                    N(*infer),
+                    Text(" :lockStrength 0 :targetList "),
+                    List(target_list),
+                    Text(" :whereClause "),
+                    N(*where_clause),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::InferClause {
+                index_elems,
+                where_clause,
+                conname,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{INFERCLAUSE :indexElems "),
+                    List(index_elems),
+                    Text(" :whereClause "),
+                    N(*where_clause),
+                    Text(" :conname "),
+                    Token(conname.as_deref()),
                 ]);
                 location(p, " :location ", *at);
                 p.push(Text("}"));

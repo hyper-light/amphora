@@ -14,8 +14,9 @@ use crate::gram_tables::{
 };
 use crate::lex::{self, Lexer, ScanError, cursor};
 use crate::tree::{
-    AExprKind, BoolOp, ColumnDef, Constraint, CreateStmt, FuncCall, LockStrength, LockWait, Node,
-    NodeId, ReturningOptionKind, SelectStmt, TransactionStmtKind, Tree, TreeFault, Val,
+    AExprKind, BoolOp, ColumnDef, Constraint, CreateStmt, FuncCall, IndexStmt, LockStrength,
+    LockWait, Node, NodeId, ReturningOptionKind, SelectStmt, TransactionStmtKind, Tree, TreeFault,
+    Val,
 };
 
 /// yacc.c's YYMAXDEPTH, 10000 when the grammar doesn't define it (gram.y doesn't): a parse whose
@@ -1451,6 +1452,103 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         2369 | 2371 => (0x2ef6_8e2d_5a42_4abc, null),
         // case_arg: a_expr
         2370 => (0x9113_5026_c13a_e4a7, top),
+        // window_clause: WINDOW window_definition_list
+        2262 => (0x8af9_73ea_c57a_9113, top),
+        // window_definition_list: window_definition
+        2264 => (0xeac8_19b0_b535_df8b, list1),
+        // window_definition_list: window_definition_list ',' window_definition
+        2265 => (0x6150_09d9_c819_2a9a, append),
+        // window_definition: ColId AS window_specification
+        2266 => (0x7f2f_fbae_ad60_8dad, window_definition),
+        // over_clause: OVER window_specification
+        2267 => (0x32d9_9a8e_3f40_0ddb, top),
+        // over_clause: OVER ColId
+        2268 => (0x25a4_36e1_b37d_1b14, named_window),
+        // window_specification: '(' opt_existing_window_name opt_partition_clause
+        //     opt_sort_clause opt_frame_clause ')'
+        2270 => (0x99f2_4dc4_0ce9_d941, window_specification),
+        // opt_existing_window_name: ColId
+        2271 => (0x6b50_4466_9c79_ccdb, top),
+        // opt_existing_window_name: /*EMPTY*/
+        2272 => (0x9a64_6afd_218c_483b, null),
+        // opt_partition_clause: PARTITION BY expr_list
+        2273 => (0xe048_9286_251e_1d53, |r| Ok(Value::List(r.list(3)?))),
+        // opt_partition_clause: /*EMPTY*/
+        2274 => (0x1e2a_fd0a_a524_9ce8, nil),
+        // opt_frame_clause: /*EMPTY*/
+        2278 => (0x35c1_7439_536a_f242, |_| {
+            Ok(Value::Int(FRAMEOPTION_DEFAULTS))
+        }),
+        // IndexStmt: CREATE opt_unique INDEX opt_concurrently opt_single_name ON relation_expr
+        //     access_method_clause '(' index_params ')' opt_include opt_unique_null_treatment
+        //     opt_reloptions OptTableSpace where_clause
+        1121 => (0x6cd7_1692_8d6b_b8a6, |r| index_stmt(r, false)),
+        // IndexStmt: CREATE opt_unique INDEX opt_concurrently IF_P NOT EXISTS name ON
+        //     relation_expr access_method_clause '(' index_params ')' opt_include
+        //     opt_unique_null_treatment opt_reloptions OptTableSpace where_clause
+        1122 => (0x437a_4fc8_8973_cd09, |r| index_stmt(r, true)),
+        // opt_unique: UNIQUE
+        1123 => (0xbecc_7a2e_167f_61d9, |_| Ok(Value::Bool(true))),
+        // opt_unique: /*EMPTY*/
+        1124 => (0xf9a7_c703_e0b2_bd02, |_| Ok(Value::Bool(false))),
+        // opt_concurrently: CONCURRENTLY
+        142 => (0x4c9c_028a_ecc7_96f9, |_| Ok(Value::Bool(true))),
+        // opt_concurrently: /*EMPTY*/
+        143 => (0x7f8f_6cf2_5081_4e42, |_| Ok(Value::Bool(false))),
+        // opt_single_name: ColId
+        138 => (0x2c4d_653c_2123_81fb, top),
+        // opt_single_name: /* EMPTY */
+        139 => (0x5c96_7c8f_b6f3_f67b, null),
+        // access_method_clause: USING name
+        1125 => (0x6314_522d_4765_c4bb, top),
+        // access_method_clause: /*EMPTY*/ (DEFAULT_INDEX_TYPE, catalog/index.h)
+        1126 => (0x202f_d559_f4ab_9579, |_| Ok(word("btree"))),
+        // index_params: index_elem
+        1127 => (0x4be8_6064_10a8_ae08, list1),
+        // index_params: index_params ',' index_elem
+        1128 => (0xc8c7_c20f_1a7c_4bb7, append),
+        // index_elem_options: opt_collate opt_qualified_name opt_asc_desc opt_nulls_order
+        1129 => (0xc089_d9b9_0004_b4f7, index_elem_options),
+        // index_elem: ColId index_elem_options
+        1131 => (0xf0ab_bf0d_3d6b_0d6f, index_column),
+        // index_elem: func_expr_windowless index_elem_options
+        1132 => (0x3685_cdc1_959f_df18, |r| index_expression(r, 1, 2)),
+        // index_elem: '(' a_expr ')' index_elem_options
+        1133 => (0xabe1_3773_138f_3433, |r| index_expression(r, 2, 4)),
+        // opt_include: /* EMPTY */
+        1135 => (0x1e2a_fd0a_a524_9ce8, nil),
+        // opt_unique_null_treatment: /*EMPTY*/
+        528 => (0x8a0b_e732_1a4e_5659, |_| Ok(Value::Bool(true))),
+        // opt_reloptions: WITH reloptions
+        391 => (0x8af9_73ea_c57a_9113, top),
+        // opt_reloptions: /* EMPTY */
+        392 => (0x1e2a_fd0a_a524_9ce8, nil),
+        // AnalyzeStmt: analyze_keyword opt_utility_option_list opt_vacuum_relation_list
+        1592 => (0x27a7_bfe3_9bd7_5470, analyze_stmt),
+        // opt_utility_option_list: /* EMPTY */
+        150 => (0x0d9c_7917_10b9_f554, nil),
+        // vacuum_relation_list: vacuum_relation_list ',' vacuum_relation
+        1608 => (0xf064_b863_0b2b_a661, append),
+        // opt_vacuum_relation_list: /*EMPTY*/
+        1610 => (0x1e2a_fd0a_a524_9ce8, nil),
+        // opt_on_conflict: ON CONFLICT opt_conf_expr DO UPDATE SET set_clause_list where_clause
+        1656 => (0x6908_bc90_437f_daba, |r| on_conflict(r, ONCONFLICT_UPDATE)),
+        // opt_on_conflict: ON CONFLICT opt_conf_expr DO NOTHING
+        1657 => (0x5264_107a_79b3_6406, |r| {
+            on_conflict(r, ONCONFLICT_NOTHING)
+        }),
+        // opt_conf_expr: '(' index_params ')' where_clause
+        1659 => (0x5923_030b_9217_2304, infer_index),
+        // opt_conf_expr: ON CONSTRAINT name
+        1660 => (0xf26a_e4af_e956_37d2, infer_constraint),
+        // opt_conf_expr: /*EMPTY*/
+        1661 => (0x2eb9_2f73_077f_a48f, null),
+        // set_clause_list: set_clause_list ',' set_clause
+        1692 => (0xd3fc_0cf0_12ea_3646, |r| {
+            let mut list = r.list(1)?;
+            list.extend(r.list(3)?);
+            Ok(Value::List(list))
+        }),
         _ => return None,
     })
 }
@@ -2156,6 +2254,197 @@ fn insert_select_options(
         n.with_clause = with;
     }
     Ok(Value::Node(Some(stmt)))
+}
+
+/// parsenodes.h's FRAMEOPTION_DEFAULTS: FRAMEOPTION_RANGE | FRAMEOPTION_START_UNBOUNDED_PRECEDING
+/// | FRAMEOPTION_END_CURRENT_ROW.
+const FRAMEOPTION_DEFAULTS: i32 = 0x0002 | 0x0020 | 0x0400;
+
+/// nodes.h's OnConflictAction.
+const ONCONFLICT_NOTHING: i32 = 1;
+const ONCONFLICT_UPDATE: i32 = 2;
+
+/// `window_specification: '(' opt_existing_window_name opt_partition_clause opt_sort_clause
+/// opt_frame_clause ')'`: a WindowDef at '('. Only the default frame is ported, so the frame is
+/// FRAMEOPTION_DEFAULTS with no offsets.
+fn window_specification(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let refname = r.opt_string(2)?;
+    let partition_clause = r.list(3)?;
+    let order_clause = r.list(4)?;
+    let frame_options = r.int(5)?;
+    let location = r.at(1)?;
+    r.make(Node::WindowDef {
+        name: None,
+        refname,
+        partition_clause,
+        order_clause,
+        frame_options,
+        start_offset: None,
+        end_offset: None,
+        location,
+    })
+}
+
+/// `over_clause: OVER ColId`: a WindowDef naming a WINDOW clause's window, at the name.
+fn named_window(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let name = r.string(2)?;
+    let location = r.at(2)?;
+    r.make(Node::WindowDef {
+        name: Some(name),
+        refname: None,
+        partition_clause: Vec::new(),
+        order_clause: Vec::new(),
+        frame_options: FRAMEOPTION_DEFAULTS,
+        start_offset: None,
+        end_offset: None,
+        location,
+    })
+}
+
+/// `window_definition: ColId AS window_specification`: the specification, named.
+fn window_definition(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let to = r.string(1)?;
+    let id = r.node(3)?.ok_or_else(fault)?;
+    let Node::WindowDef { name, .. } = r.tree.get_mut(id)? else {
+        return Err(fault());
+    };
+    *name = Some(to);
+    Ok(Value::Node(Some(id)))
+}
+
+/// `CREATE opt_unique INDEX opt_concurrently [IF_P NOT EXISTS name | opt_single_name] ON
+/// relation_expr ...`: the IF NOT EXISTS form's symbols sit three further on.
+fn index_stmt(r: &mut Reduce<'_>, if_not_exists: bool) -> Result<Value, Refusal> {
+    let shift = if if_not_exists { 3 } else { 0 };
+    let at = |n: usize| n.checked_add(shift).ok_or_else(fault);
+    let unique = r.boolean(2)?;
+    let concurrent = r.boolean(4)?;
+    let idxname = r.opt_string(at(5)?)?;
+    let relation = r.node(at(7)?)?;
+    let access_method = r.opt_string(at(8)?)?;
+    let index_params = r.list(at(10)?)?;
+    let index_including_params = r.list(at(12)?)?;
+    let nulls_distinct = r.boolean(at(13)?)?;
+    let options = r.list(at(14)?)?;
+    let table_space = r.opt_string(at(15)?)?;
+    let where_clause = r.node(at(16)?)?;
+    r.make(Node::IndexStmt(Box::new(IndexStmt {
+        idxname,
+        relation,
+        access_method,
+        table_space,
+        index_params,
+        index_including_params,
+        options,
+        where_clause,
+        unique,
+        nulls_not_distinct: !nulls_distinct,
+        concurrent,
+        if_not_exists,
+    })))
+}
+
+/// `index_elem_options: opt_collate opt_qualified_name opt_asc_desc opt_nulls_order`: an
+/// IndexElem with no name, expression or location yet.
+fn index_elem_options(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let collation = r.list(1)?;
+    let opclass = r.list(2)?;
+    let ordering = r.int(3)?;
+    let nulls_ordering = r.int(4)?;
+    r.make(Node::IndexElem {
+        name: None,
+        expr: None,
+        indexcolname: None,
+        collation,
+        opclass,
+        opclassopts: Vec::new(),
+        ordering,
+        nulls_ordering,
+        location: 0,
+    })
+}
+
+/// `index_elem: ColId index_elem_options`: the options' IndexElem, named, at the name.
+fn index_column(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let column = r.string(1)?;
+    let at = r.at(1)?;
+    let id = r.node(2)?.ok_or_else(fault)?;
+    let Node::IndexElem { name, location, .. } = r.tree.get_mut(id)? else {
+        return Err(fault());
+    };
+    *name = Some(column);
+    *location = at;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `index_elem: func_expr_windowless index_elem_options` and `'(' a_expr ')'
+/// index_elem_options`: the options' IndexElem over the expression at `expr`, at @1.
+fn index_expression(r: &mut Reduce<'_>, expr: usize, options: usize) -> Result<Value, Refusal> {
+    let value = r.node(expr)?;
+    let at = r.at(1)?;
+    let id = r.node(options)?.ok_or_else(fault)?;
+    let Node::IndexElem { expr, location, .. } = r.tree.get_mut(id)? else {
+        return Err(fault());
+    };
+    *expr = value;
+    *location = at;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `AnalyzeStmt: analyze_keyword opt_utility_option_list opt_vacuum_relation_list`: a
+/// VacuumStmt that isn't VACUUM.
+fn analyze_stmt(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let options = r.list(2)?;
+    let rels = r.list(3)?;
+    r.make(Node::VacuumStmt {
+        options,
+        rels,
+        is_vacuumcmd: false,
+    })
+}
+
+/// `ON CONFLICT opt_conf_expr DO NOTHING` and `... DO UPDATE SET set_clause_list where_clause`,
+/// at ON.
+fn on_conflict(r: &mut Reduce<'_>, action: i32) -> Result<Value, Refusal> {
+    let infer = r.node(3)?;
+    let (target_list, where_clause) = if action == ONCONFLICT_UPDATE {
+        (r.list(7)?, r.node(8)?)
+    } else {
+        (Vec::new(), None)
+    };
+    let location = r.at(1)?;
+    r.make(Node::OnConflictClause {
+        action,
+        infer,
+        target_list,
+        where_clause,
+        location,
+    })
+}
+
+/// `opt_conf_expr: '(' index_params ')' where_clause`: an InferClause at '('.
+fn infer_index(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let index_elems = r.list(2)?;
+    let where_clause = r.node(4)?;
+    let location = r.at(1)?;
+    r.make(Node::InferClause {
+        index_elems,
+        where_clause,
+        conname: None,
+        location,
+    })
+}
+
+/// `opt_conf_expr: ON CONSTRAINT name`: an InferClause naming the constraint, at ON.
+fn infer_constraint(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let conname = r.string(3)?;
+    let location = r.at(1)?;
+    r.make(Node::InferClause {
+        index_elems: Vec::new(),
+        where_clause: None,
+        conname: Some(conname),
+        location,
+    })
 }
 
 /// parsenodes.h's SetOperation past SETOP_NONE, and SetQuantifier's SET_QUANTIFIER_ALL.
@@ -3767,7 +4056,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 503);
+        assert_eq!(n, 545);
     }
 
     /// T-PG.6.3: DELETE parses to 19's DeleteStmt (parsenodes.h field order, outfuncs' text, byte
@@ -4356,5 +4645,104 @@ mod tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    /// T-PG.6.3: OVER's window is a WindowDef (FRAMEOPTION_DEFAULTS 1058 without a frame) at its
+    /// '(' or its name; WINDOW's definitions are named WindowDefs; `OVER (w)` refers to one.
+    #[test]
+    fn t_pg_6_3_windows_parse_to_19s_window_def() {
+        assert_eq!(
+            targets("SELECT count(*) OVER (PARTITION BY a ORDER BY b) FROM t"),
+            "({RESTARGET :name <> :indirection <> :val {FUNCCALL :funcname (\"count\") :args <> :agg_order <> :agg_filter <> :over {WINDOWDEF :name <> :refname <> :partitionClause ({COLUMNREF :fields (\"a\") :location 35}) :orderClause ({SORTBY :node {COLUMNREF :fields (\"b\") :location 46} :sortby_dir 0 :sortby_nulls 0 :useOp <> :location -1}) :frameOptions 1058 :startOffset <> :endOffset <> :location 21} :ignore_nulls 0 :agg_within_group false :agg_star true :agg_distinct false :func_variadic false :funcformat 0 :location 7} :location 7})"
+        );
+        let sql = "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a)";
+        assert_eq!(
+            clause(sql, ":over ", " :ignore_nulls"),
+            "{WINDOWDEF :name w :refname <> :partitionClause <> :orderClause <> :frameOptions 1058 :startOffset <> :endOffset <> :location 19}"
+        );
+        assert_eq!(
+            clause(sql, ":windowClause ", " :valuesLists"),
+            "({WINDOWDEF :name w :refname <> :partitionClause <> :orderClause ({SORTBY :node {COLUMNREF :fields (\"a\") :location 50} :sortby_dir 0 :sortby_nulls 0 :useOp <> :location -1}) :frameOptions 1058 :startOffset <> :endOffset <> :location 40})"
+        );
+        assert_eq!(
+            clause(
+                "SELECT rank() OVER (w) FROM t WINDOW w AS (PARTITION BY a)",
+                ":over ",
+                " :ignore_nulls"
+            ),
+            "{WINDOWDEF :name <> :refname w :partitionClause <> :orderClause <> :frameOptions 1058 :startOffset <> :endOffset <> :location 19}"
+        );
+    }
+
+    /// T-PG.6.3: CREATE INDEX is 19's IndexStmt (btree when no USING, nulls_not_distinct false,
+    /// SORTBY_DESC 2), its IndexElems at their column or '(', IF NOT EXISTS and UNIQUE as written.
+    #[test]
+    fn t_pg_6_3_create_index_parses_to_19s_index_stmt() {
+        assert_eq!(
+            text("CREATE UNIQUE INDEX IF NOT EXISTS i ON t USING btree (a, b DESC)"),
+            "({RAWSTMT :stmt {INDEXSTMT :idxname i :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 39} :accessMethod btree :tableSpace <> :indexParams ({INDEXELEM :name a :expr <> :indexcolname <> :collation <> :opclass <> :opclassopts <> :ordering 0 :nulls_ordering 0 :location 54} {INDEXELEM :name b :expr <> :indexcolname <> :collation <> :opclass <> :opclassopts <> :ordering 2 :nulls_ordering 0 :location 57}) :indexIncludingParams <> :options <> :whereClause <> :excludeOpNames <> :idxcomment <> :indexOid 0 :oldNumber 0 :oldCreateSubid 0 :oldFirstRelfilelocatorSubid 0 :unique true :nulls_not_distinct false :primary false :isconstraint false :iswithoutoverlaps false :deferrable false :initdeferred false :transformed false :concurrent false :if_not_exists true :reset_default_tblspc false} :stmt_location 0 :stmt_len 0})"
+        );
+        let sql = "CREATE INDEX ON t ((a + 1)) WHERE b";
+        assert_eq!(clause(sql, ":idxname ", " :relation"), "<>");
+        assert_eq!(clause(sql, ":accessMethod ", " :tableSpace"), "btree");
+        assert_eq!(
+            clause(sql, ":indexParams ", " :indexIncludingParams"),
+            "({INDEXELEM :name <> :expr {A_EXPR :name (\"+\") :lexpr {COLUMNREF :fields (\"a\") :location 20} :rexpr {A_CONST :val 1 :location 24} :rexpr_list_start 0 :rexpr_list_end 0 :location 22} :indexcolname <> :collation <> :opclass <> :opclassopts <> :ordering 0 :nulls_ordering 0 :location 19})"
+        );
+        assert_eq!(
+            clause(sql, ":whereClause ", " :excludeOpNames"),
+            "{COLUMNREF :fields (\"b\") :location 34}"
+        );
+    }
+
+    /// T-PG.6.3: ANALYZE is a VacuumStmt with is_vacuumcmd false: no options, its relations and
+    /// their column lists as written.
+    #[test]
+    fn t_pg_6_3_analyze_parses_to_19s_vacuum_stmt() {
+        assert_eq!(
+            text("ANALYZE t (a, b)"),
+            "({RAWSTMT :stmt {VACUUMSTMT :options <> :rels ({VACUUMRELATION :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 8} :oid 0 :va_cols (\"a\" \"b\")}) :is_vacuumcmd false} :stmt_location 0 :stmt_len 0})"
+        );
+        assert_eq!(
+            text("ANALYZE"),
+            "({RAWSTMT :stmt {VACUUMSTMT :options <> :rels <> :is_vacuumcmd false} :stmt_location 0 :stmt_len 0})"
+        );
+        assert_eq!(
+            text("analyse a, b"),
+            "({RAWSTMT :stmt {VACUUMSTMT :options <> :rels ({VACUUMRELATION :relation {RANGEVAR :catalogname <> :schemaname <> :relname a :inh true :relpersistence p :alias <> :location 8} :oid 0 :va_cols <>} {VACUUMRELATION :relation {RANGEVAR :catalogname <> :schemaname <> :relname b :inh true :relpersistence p :alias <> :location 11} :oid 0 :va_cols <>}) :is_vacuumcmd false} :stmt_location 0 :stmt_len 0})"
+        );
+    }
+
+    /// T-PG.6.3: ON CONFLICT is an OnConflictClause at ON (ONCONFLICT_NOTHING 1,
+    /// ONCONFLICT_UPDATE 2), its target an InferClause of index elements or a constraint name.
+    #[test]
+    fn t_pg_6_3_on_conflict_parses_to_19s_on_conflict_clause() {
+        let conflict = |sql: &str| clause(sql, ":onConflictClause ", " :returningClause");
+        assert_eq!(
+            conflict("INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO NOTHING"),
+            "{ONCONFLICTCLAUSE :action 1 :infer {INFERCLAUSE :indexElems ({INDEXELEM :name a :expr <> :indexcolname <> :collation <> :opclass <> :opclassopts <> :ordering 0 :nulls_ordering 0 :location 42}) :whereClause <> :conname <> :location 41} :lockStrength 0 :targetList <> :whereClause <> :location 29}"
+        );
+        assert_eq!(
+            conflict(
+                "INSERT INTO t (a) VALUES (1) ON CONFLICT ON CONSTRAINT k DO UPDATE SET a = 2, b = excluded.b WHERE a > 0"
+            ),
+            "{ONCONFLICTCLAUSE :action 2 :infer {INFERCLAUSE :indexElems <> :whereClause <> :conname k :location 41} :lockStrength 0 :targetList ({RESTARGET :name a :indirection <> :val {A_CONST :val 2 :location 75} :location 71} {RESTARGET :name b :indirection <> :val {COLUMNREF :fields (\"excluded\" \"b\") :location 82} :location 78}) :whereClause {A_EXPR :name (\">\") :lexpr {COLUMNREF :fields (\"a\") :location 99} :rexpr {A_CONST :val 0 :location 103} :rexpr_list_start 0 :rexpr_list_end 0 :location 101} :location 29}"
+        );
+        assert_eq!(
+            conflict("INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING"),
+            "{ONCONFLICTCLAUSE :action 1 :infer <> :lockStrength 0 :targetList <> :whereClause <> :location 29}"
+        );
+    }
+
+    /// T-PG.5.1: malformed windows, indexes and conflict clauses are refused where 19 refuses them.
+    #[test]
+    fn t_pg_5_1_malformed_windows_indexes_and_conflicts_are_refused_where_19_refuses_them() {
+        assert_eq!(refused("CREATE INDEX ON t ()"), ("42601", 20));
+        assert_eq!(refused("SELECT count(*) OVER FROM t"), ("42601", 22));
+        assert_eq!(
+            refused("INSERT INTO t (a) VALUES (1) ON CONFLICT DO"),
+            ("42601", 44)
+        );
+        assert_eq!(refused("ANALYZE t ()"), ("42601", 12));
     }
 }
