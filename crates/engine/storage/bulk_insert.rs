@@ -8502,10 +8502,10 @@ impl OpBulkInsertState {
                         }
                     }
                 }
+                self.build_table_record(row_idx)?;
                 // A versioned insert positions the table by its key itself, its one seek
                 // (as `run_apply_table_leaf_batches` counts).
                 Self::record_table_seek(state);
-                self.build_table_record(row_idx)?;
                 if let Some(c) = self.conflict.as_mut() {
                     c.phase = ConflictExecPhase::K0ApplyTableZeroConflict {
                         row_idx,
@@ -11115,6 +11115,9 @@ impl OpBulkInsertState {
                             let insert_res = vcursor.insert_index_direct(rec.as_record_ref());
                             self.record_reg.put_record_into_null_register(rec);
                             insert_res?;
+                            // The direct insert positions the index by its key itself, its one
+                            // seek (as `seek_index_insert_unpacked` counts).
+                            Self::record_index_seek(state);
                             state.record_rows_written(1);
                             let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
                                 LimboError::InternalError(
@@ -11179,6 +11182,9 @@ impl OpBulkInsertState {
                             let insert_res = vcursor.insert_index_direct(rec.as_record_ref());
                             self.record_reg.put_record_into_null_register(rec);
                             insert_res?;
+                            // The direct insert positions the index by its key itself, its one
+                            // seek (as `seek_index_insert_unpacked` counts).
+                            Self::record_index_seek(state);
                             state.record_rows_written(1);
                             let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
                                 LimboError::InternalError(
