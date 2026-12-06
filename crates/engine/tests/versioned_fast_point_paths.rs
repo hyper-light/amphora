@@ -3137,9 +3137,11 @@ fn batch_point_lookup_enforces_query_timeout_per_wave() {
     conn.set_query_timeout(Duration::ZERO);
 }
 
-/// W3-2-FIX (W3-WIRE-10M seam): sparse parameter queries (`WHERE id = ?2` / `$2`) MUST decline
+/// W3-2-FIX (W3-WIRE-10M seam): sparse parameter queries (`WHERE id = ?2`) MUST decline
 /// both `try_stream_point_batch_fast` and `try_stream_point_batch_fast_in_burst` (`Ok(None)`),
-/// and single-frame execution binding only parameter 1 must return 0 rows (never fabricate rows).
+/// single-key `DirectPlan::PointSelect` (`try_stream_point_fast`) must honor `?2` identically to
+/// VDBE, and binding only parameter 1 must return 0 rows (never fabricate rows) across both
+/// SQLite (`Rowid`) and PostgreSQL (`UniqueIntBe8`, where `pg-analysis` lowers `$n` to `?n`).
 #[test]
 fn sparse_parameter_index_declines_point_batch_fast_and_in_burst() {
     for is_pg in [false, true] {
@@ -3164,32 +3166,54 @@ fn sparse_parameter_index_declines_point_batch_fast_and_in_burst() {
         conn.execute("INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')")
             .unwrap();
 
-        let sql = if is_pg {
-            "SELECT v FROM t WHERE id = $2"
-        } else {
-            "SELECT v FROM t WHERE id = ?2"
-        };
-        let mut stmt = conn.prepare(sql).unwrap();
+        let mut stmt = conn.prepare("SELECT v FROM t WHERE id = ?2").unwrap();
+        assert_eq!(
+            stmt.parameters_count(),
+            2,
+            "is_pg={is_pg}: sparse ?2 must report parameters_count() == 2"
+        );
 
         // Warm schema cookie via one VDBE lookup with param 2 bound.
         stmt.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(1))
             .unwrap();
         let rows = stmt.run_collect_rows().unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows.len(),
+            1,
+            "is_pg={is_pg}: binding param 2 on WHERE id = ?2 must return 1 row"
+        );
         stmt.reset().unwrap();
+
+        // Warm single-key DirectPlan::PointSelect must read param 2 accurately.
+        let mut streamed_val = None;
+        let streamed = stmt
+            .try_stream_point_fast(|col_idx, val| {
+                assert_eq!(col_idx, 0);
+                if let ValueRef::Text(t) = val {
+                    streamed_val = Some(t.as_str().to_string());
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            streamed,
+            Some(true),
+            "is_pg={is_pg}: warm single-key PointSelect must serve ?2"
+        );
+        assert_eq!(streamed_val.as_deref(), Some("one"));
 
         assert_eq!(
             stmt.try_stream_point_batch_fast(&[1, 2, 3], |_, _, _| Ok(()))
                 .unwrap(),
             None,
-            "is_pg={is_pg}: sparse ?2/$2 must decline try_stream_point_batch_fast"
+            "is_pg={is_pg}: sparse ?2 must decline try_stream_point_batch_fast"
         );
         let burst = conn.begin_read_burst().unwrap().unwrap();
         assert_eq!(
             stmt.try_stream_point_batch_fast_in_burst(&burst, &[1, 2, 3], |_, _, _| Ok(()))
                 .unwrap(),
             None,
-            "is_pg={is_pg}: sparse ?2/$2 must decline try_stream_point_batch_fast_in_burst"
+            "is_pg={is_pg}: sparse ?2 must decline try_stream_point_batch_fast_in_burst"
         );
         assert!(burst.finish().unwrap().is_none());
 
@@ -3197,10 +3221,15 @@ fn sparse_parameter_index_declines_point_batch_fast_and_in_burst() {
         stmt.clear_bindings();
         stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(1))
             .unwrap();
+        assert_eq!(
+            stmt.try_stream_point_fast(|_, _| Ok(())).unwrap(),
+            None,
+            "is_pg={is_pg}: unbound ?2 must decline try_stream_point_fast"
+        );
         let empty = stmt.run_collect_rows().unwrap();
         assert!(
             empty.is_empty(),
-            "is_pg={is_pg}: binding only param 1 on WHERE id = ?2/$2 must return 0 rows, got {empty:?}"
+            "is_pg={is_pg}: binding only param 1 on WHERE id = ?2 must return 0 rows, got {empty:?}"
         );
     }
 }
@@ -3263,7 +3292,7 @@ fn point_batch_fast_in_burst_lock_free_under_undurable_concurrent_writer() {
             .filter_map(|(idx, &k)| (1..=128).contains(&k).then_some((idx, k * 10)))
             .collect();
 
-        // Warm batch path once before measuring allocations.
+        // Warm batch path once, then verify ZERO heap allocations on warm unversioned burst.
         {
             let warm_burst = reader.begin_read_burst().unwrap().unwrap();
             let served = stmt
@@ -3271,6 +3300,21 @@ fn point_batch_fast_in_burst_lock_free_under_undurable_concurrent_writer() {
                 .unwrap();
             assert_eq!(served, Some(expected.len()));
             assert!(warm_burst.finish().unwrap().is_none());
+
+            let unversioned_burst = reader.begin_read_burst().unwrap().unwrap();
+            let unversioned_allocs = allocations_in(|| {
+                let served = stmt
+                    .try_stream_point_batch_fast_in_burst(&unversioned_burst, &keys, |_, _, _| {
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(served, Some(expected.len()));
+            });
+            assert!(unversioned_burst.finish().unwrap().is_none());
+            assert_eq!(
+                unversioned_allocs, 0,
+                "is_pg={is_pg}: warm unversioned burst batch must perform ZERO heap allocations"
+            );
         }
 
         // Start an undurable deferred commit on `writer` modifying id=1 WITHOUT syncing!
@@ -3284,8 +3328,38 @@ fn point_batch_fast_in_burst_lock_free_under_undurable_concurrent_writer() {
         let storage = reader.versioned_storage().unwrap();
         let flushes_before = storage.log_counters().flushes;
 
-        // Run 64-key batch on `reader`'s durable burst -> must see pre-undurable durable snapshot
-        // (`id=1 -> 10`, NOT `999999`), execute 0 redo flushes, and return `finish() == Ok(None)`.
+        // First burst after `writer` turned row id=1 versioned warms `cache.scratch` and
+        // `fast_point_row` once for MVCC fallback while still performing ZERO redo flushes.
+        {
+            let mvcc_warm_burst = reader.begin_read_burst().unwrap().unwrap();
+            let mut got_warm: Vec<(usize, i64)> = Vec::with_capacity(expected.len());
+            let served = stmt
+                .try_stream_point_batch_fast_in_burst(
+                    &mvcc_warm_burst,
+                    &keys,
+                    |k_idx, col_idx, val| {
+                        assert_eq!(col_idx, 0);
+                        let ValueRef::Numeric(Numeric::Integer(v)) = val else {
+                            panic!("expected integer value");
+                        };
+                        got_warm.push((k_idx, v));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(served, Some(expected.len()));
+            assert_eq!(got_warm, expected);
+            assert!(mvcc_warm_burst.finish().unwrap().is_none());
+            assert_eq!(
+                storage.log_counters().flushes,
+                flushes_before,
+                "is_pg={is_pg}: first versioned burst batch must perform ZERO redo flushes"
+            );
+        }
+
+        // Steady-state 64-key burst while `writer`'s undurable versioned row is STILL active:
+        // must see pre-undurable durable snapshot (`id=1 -> 10`, NOT `999999`), execute 0 redo
+        // flushes, perform ZERO heap allocations, and return `finish() == Ok(None)`.
         let mut got: Vec<(usize, i64)> = Vec::with_capacity(expected.len());
         let burst = reader.begin_read_burst().unwrap().unwrap();
         let allocs = allocations_in(|| {
@@ -3316,7 +3390,7 @@ fn point_batch_fast_in_burst_lock_free_under_undurable_concurrent_writer() {
         );
         assert_eq!(
             allocs, 0,
-            "is_pg={is_pg}: warm burst batch must perform ZERO heap allocations"
+            "is_pg={is_pg}: warm versioned burst batch must perform ZERO heap allocations"
         );
 
         // Negative guard: another connection's burst MUST decline (even on empty `&[]`).

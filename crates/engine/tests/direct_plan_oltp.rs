@@ -161,12 +161,11 @@ fn error_tag(err: &LimboError) -> String {
     }
 }
 
-/// Seeds the schema cookie cache on `conn` via one VDBE read so subsequent `DirectPlan` runs
-/// execute with 0 VDBE instructions immediately.
-fn warm_cookie(conn: &Arc<Connection>, table: &str) {
-    let mut s = conn
-        .prepare(format!("SELECT COUNT(*) FROM {table}"))
-        .unwrap();
+/// Seeds the database schema cookie cache on `conn` via one VDBE read of `sqlite_schema`
+/// (never scanning user `COLUMNAR` tables) so subsequent `DirectPlan` runs execute with 0 VDBE
+/// instructions immediately.
+fn warm_cookie(conn: &Arc<Connection>, _table: &str) {
+    let mut s = conn.prepare("SELECT COUNT(*) FROM sqlite_schema").unwrap();
     let _ = s.run_collect_rows().unwrap();
 }
 
@@ -1382,15 +1381,37 @@ fn escrow_quiescing_allows_all_general_writes_ddl_xfer_repromotion_and_commit_co
             assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 131);
             assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 2"), 201);
 
-            // Re-promote (131 + 4 + 5 = 140), then PG SELECT ... FOR UPDATE.
-            if dialect == Dialect::Postgres {
-                promote_row_to_escrow(&db, dialect, "acct", 1, 4, 5);
-                conn.execute("BEGIN").unwrap();
-                assert_eq!(
-                    query_i64(&conn, "SELECT bal FROM acct WHERE id = 1 FOR UPDATE"),
-                    140
-                );
-                conn.execute("COMMIT").unwrap();
+            // Re-promote (131 + 4 + 5 = 140), then row-locking path (`Insn::LockRow`, the engine
+            // lowering of PG `SELECT ... FOR UPDATE` under `READ COMMITTED`, plus SQLite
+            // `BEGIN IMMEDIATE` write-lock transaction).
+            promote_row_to_escrow(&db, dialect, "acct", 1, 4, 5);
+            match dialect {
+                Dialect::Postgres => {
+                    let locker = connect(&db);
+                    locker.set_isolation(Level::ReadCommitted);
+                    let lock_sql = "UPDATE acct SET bal = bal WHERE id = 1 RETURNING bal";
+                    let explain = query_all_debug(&locker, &format!("EXPLAIN {lock_sql}"));
+                    assert!(
+                        explain
+                            .iter()
+                            .any(|row| row.iter().any(|cell| cell.contains("LockRow"))),
+                        "PG READ COMMITTED lowered FOR UPDATE must emit Insn::LockRow"
+                    );
+                    locker.execute("BEGIN").unwrap();
+                    assert_eq!(query_i64(&locker, lock_sql), 140);
+                    locker.execute("COMMIT").unwrap();
+                }
+                Dialect::Sqlite => {
+                    conn.execute("BEGIN IMMEDIATE").unwrap();
+                    assert_eq!(
+                        query_i64(
+                            &conn,
+                            "UPDATE acct SET bal = bal WHERE id = 1 RETURNING bal"
+                        ),
+                        140
+                    );
+                    conn.execute("COMMIT").unwrap();
+                }
             }
 
             // Re-promote (+2 + 3), then CREATE INDEX + delta update + DROP INDEX.
@@ -1406,16 +1427,19 @@ fn escrow_quiescing_allows_all_general_writes_ddl_xfer_repromotion_and_commit_co
             );
             conn.execute("DROP INDEX acct_note_idx").unwrap();
 
-            // Re-promote (+1 + 2), then ALTER TABLE ADD/DROP COLUMN.
-            let expected_before_alter = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
-            promote_row_to_escrow(&db, dialect, "acct", 1, 1, 2);
-            conn.execute("ALTER TABLE acct ADD COLUMN tag TEXT DEFAULT 'v1'")
-                .unwrap();
-            conn.execute("ALTER TABLE acct DROP COLUMN tag").unwrap();
-            assert_eq!(
-                query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"),
-                expected_before_alter + 3
-            );
+            // Re-promote (+1 + 2), then ALTER TABLE ADD/DROP COLUMN (SQLite; PostgresDialect
+            // intentionally declines ALTER TABLE ADD/DROP COLUMN to preserve pg_class OIDs).
+            if dialect == Dialect::Sqlite {
+                let expected_before_alter = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+                promote_row_to_escrow(&db, dialect, "acct", 1, 1, 2);
+                conn.execute("ALTER TABLE acct ADD COLUMN tag TEXT DEFAULT 'v1'")
+                    .unwrap();
+                conn.execute("ALTER TABLE acct DROP COLUMN tag").unwrap();
+                assert_eq!(
+                    query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"),
+                    expected_before_alter + 3
+                );
+            }
 
             // Re-promote (+1 + 2), then Direct PointDelete, re-insert, re-promote, full DELETE,
             // re-insert, re-promote, DROP TABLE + re-CREATE TABLE + INSERT!
@@ -1611,13 +1635,23 @@ fn escrow_first_then_columnar_on_unrelated_and_same_table_succeeds() {
         warm_cookie(&conn, "both");
 
         // 1. Promote `acct` row 1 AND `both` row 1 to escrow BEFORE any COLUMNAR copy exists.
+        let storage = conn.versioned_storage().unwrap();
+        assert_eq!(
+            storage.copy_counts().kept,
+            0,
+            "no COLUMNAR copy may exist before escrow promotion"
+        );
         promote_row_to_escrow(&db, Dialect::Sqlite, "acct", 1, 1, 1);
         assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 102);
         promote_row_to_escrow(&db, Dialect::Sqlite, "both", 1, 2, 3);
         assert_eq!(query_i64(&conn, "SELECT bal FROM both WHERE id = 1"), 55);
+        assert_eq!(
+            storage.copy_counts().kept,
+            0,
+            "promoting `both` must happen while no COLUMNAR copy is installed"
+        );
 
         // 2. Build COLUMNAR copy on unrelated `items` while `acct` has active escrow.
-        let storage = conn.versioned_storage().unwrap();
         for _ in 0..8 {
             assert_eq!(query_i64(&conn, "SELECT SUM(qty) FROM items"), 30);
             if storage.copy_counts().kept > 0 {
@@ -1683,7 +1717,7 @@ fn escrow_first_then_columnar_on_unrelated_and_same_table_succeeds() {
 
 /// W3-2-FIX (`P3`): direct SQLite literal `-9223372036854775808` stores `INTEGER` (`i64::MIN`)
 /// across `INSERT VALUES`, `UPDATE SET`, `DEFAULT`, and `WHERE`, while `-(9223372036854775808)`,
-/// `--9223372036854775808`, and `---9223372036854775808` match the VDBE oracle bit-for-bit.
+/// `- -9223372036854775808`, and `- - -9223372036854775808` match the VDBE oracle bit-for-bit.
 #[test]
 fn sqlite_i64_min_direct_literal_matches_vdbe_oracle() {
     let dir_d = tempfile::tempdir().unwrap();
@@ -1711,8 +1745,8 @@ fn sqlite_i64_min_direct_literal_matches_vdbe_oracle() {
 
     for sql in [
         "INSERT INTO t(id, a) VALUES (2, -(9223372036854775808))",
-        "INSERT INTO t(id, a) VALUES (3, --9223372036854775808)",
-        "INSERT INTO t(id, a) VALUES (4, ---9223372036854775808)",
+        "INSERT INTO t(id, a) VALUES (3, - -9223372036854775808)",
+        "INSERT INTO t(id, a) VALUES (4, - - -9223372036854775808)",
         "INSERT INTO t(id, a) VALUES (5, +-9223372036854775808)",
         "INSERT INTO t(id, a) VALUES (-9223372036854775808, 42)",
     ] {

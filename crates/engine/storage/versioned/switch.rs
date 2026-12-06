@@ -5409,6 +5409,11 @@ impl Switch {
         schema_cookie: u32,
         in_txn: bool,
     ) -> Result<Option<PreparedDirectWrite>> {
+        // Mirror `vdbe/execute.rs` autocommit write fast path: capture `published()` BEFORE
+        // validating the cached schema cookie so a prior DDL on this connection does not leave a
+        // stale `header_at` (spurious `SchemaConflict`), while any concurrent catalog change after
+        // this point is still caught at commit (`Switch::pager_read_begins`, `AC-NS.2.1`).
+        let autocommit_header_at = (!in_txn).then(|| self.db.v.clock.published());
         if !self.storage.schema_cookie_matches(schema_cookie) {
             return Ok(None);
         }
@@ -5443,6 +5448,9 @@ impl Switch {
                     || !state.undone.is_empty()
                 {
                     return Ok(None);
+                }
+                if let Some(at) = autocommit_header_at {
+                    self.header_at.store(at, Ordering::Release);
                 }
                 let is_rc = state.level.is_some_and(Level::statement_snapshots);
                 (
