@@ -9,6 +9,24 @@
 //! written in generation `pos / capacity`. Frames are whole alignment units and never straddle
 //! the ring's end: a frame that would is preceded by a wrap sentinel filling the rest of the lap.
 //!
+//! Superblock (little-endian), the first 64 bytes of its slot. Slot 0 is written when the ring
+//! is created, before any frame; each later tail goes to slot `seq % 2`. Slot 0 sits at offset 0
+//! whatever the alignment, so a file written with another geometry is told apart before anything
+//! changes it.
+//!
+//! | bytes    | field                                                   |
+//! |----------|---------------------------------------------------------|
+//! | `0..4`   | magic `AMRS`                                            |
+//! | `4..6`   | format version                                          |
+//! | `6..8`   | reserved, zero                                          |
+//! | `8..16`  | sequence                                                |
+//! | `16..24` | tail position, a whole number of alignment units        |
+//! | `24..32` | the chain hash the frame at the tail carries            |
+//! | `32..40` | capacity                                                |
+//! | `40..48` | alignment unit                                          |
+//! | `48..56` | ring salt                                               |
+//! | `56..64` | XXH3-64 of bytes `0..56`                                |
+//!
 //! Frame (little-endian), `frame_len` bytes:
 //!
 //! | bytes      | field                                                        |
@@ -21,33 +39,42 @@
 //! | `24..32`   | `max_ts`                                                     |
 //! | `32..36`   | `payload_len`                                                |
 //! | `36..40`   | `frame_len`                                                  |
-//! | `40..44`   | CRC-32C of the payload                                       |
-//! | `44..48`   | CRC-32C of bytes `0..44`                                     |
-//! | `48..`     | payload, then zeros                                          |
-//! | last 12    | generation again, then CRC-32C of the header and that copy   |
+//! | `40..48`   | `prev_hash`: the chain hash of the frame before this one     |
+//! | `48..56`   | hash of the payload                                          |
+//! | `56..64`   | hash of bytes `0..56`                                        |
+//! | `64..`     | payload, then zeros                                          |
+//! | last 16    | generation again, then the frame's chain hash                |
 //!
-//! The header and the trailer sit in the frame's first and last sectors, so a write torn at any
-//! sector boundary fails one of the three checksums or the generation match.
+//! Every frame hash is XXH3-64 seeded with the ring's salt, 64 random bits drawn when the ring is
+//! created. The chain hash is that of the header hash and the generation, so it commits to the
+//! whole frame and, through `prev_hash`, to every frame back to the tail. The header and the
+//! trailer sit in the frame's first and last sectors, so a write torn at any sector boundary
+//! fails a hash or the generation match.
 //!
 //! Recovery reads the superblock's tail (the oldest position not yet reclaimed, written durably
 //! before any byte behind it is overwritten) and walks forward frame by frame, each expected at
-//! the generation its position implies. The walk stops at the first frame that fails a check or
-//! carries another generation: a torn write, a corrupt frame, or an earlier lap's leftovers.
+//! the generation its position implies and carrying the chain hash of the one before it. The walk
+//! stops at the first frame that fails: a torn write, a corrupt frame, an earlier lap's
+//! leftovers, a frame a rewrite of its predecessor orphaned, or bytes a payload carried that look
+//! like a frame (they cannot carry hashes seeded with a salt the writer never saw).
 
 use super::disk::{os_page_align, Disk, File};
 use super::page::PAGE_SIZE;
 use crate::error::LimboError;
 use std::collections::VecDeque;
+use twox_hash::XxHash3_64;
 
 const FRAME_MAGIC: [u8; 4] = *b"AMRF";
 const SUPER_MAGIC: [u8; 4] = *b"AMRS";
-const FORMAT_VERSION: u16 = 1;
+const FORMAT_VERSION: u16 = 2;
 const FLAG_WRAP: u16 = 1;
 /// Bytes of a frame's header.
-pub const FRAME_HEADER_BYTES: usize = 48;
+pub const FRAME_HEADER_BYTES: usize = 64;
 /// Bytes of a frame's trailer.
-pub const FRAME_TRAILER_BYTES: usize = 12;
-const SUPER_BYTES: usize = 44;
+pub const FRAME_TRAILER_BYTES: usize = 16;
+const HEADER_HASHED_BYTES: usize = 56;
+const SUPER_BYTES: usize = 64;
+const SUPER_HASHED_BYTES: usize = 56;
 const SUPER_SLOTS: u64 = 2;
 
 /// Why the ring refused.
@@ -71,11 +98,16 @@ pub enum RingError {
     /// An alignment that is not a power of two at least the engine's page, or a capacity that
     /// holds no frame.
     InvalidGeometry { align: u64, capacity: u64 },
-    /// The file's superblock was written for another geometry.
+    /// The file's superblock was written for another geometry. Nothing was written.
     GeometryMismatch {
         expected: RingGeometry,
         found: RingGeometry,
     },
+    /// The file holds a ring, or something else, but neither superblock slot is intact, so which
+    /// frames are live is unknown. Nothing was written.
+    Corrupt,
+    /// The file's superblock was written by format version `found`. Nothing was written.
+    UnsupportedVersion { found: u16 },
     /// An earlier write or flush failed, so the file's bytes past the last durable frame are
     /// unknown; reopen to recover.
     Failed,
@@ -115,6 +147,10 @@ impl std::fmt::Display for RingError {
                 f,
                 "redo ring written with {found:?}, opened with {expected:?}"
             ),
+            Self::Corrupt => write!(f, "redo ring superblock corrupt in both slots"),
+            Self::UnsupportedVersion { found } => {
+                write!(f, "redo ring written by format version {found}")
+            }
             Self::Failed => write!(f, "redo ring failed earlier; reopen to recover"),
             Self::Overflow => write!(f, "redo ring position overflow"),
             Self::Disk(e) => write!(f, "redo ring disk failure: {e}"),
@@ -130,6 +166,10 @@ impl From<LimboError> for RingError {
     }
 }
 
+fn out_of_memory<E>(_: E) -> RingError {
+    RingError::Disk(LimboError::OutOfMemory)
+}
+
 /// The ring's shape: alignment unit and capacity, both fixed for the file's life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingGeometry {
@@ -139,7 +179,8 @@ pub struct RingGeometry {
 
 impl RingGeometry {
     /// `align` must be a power of two at least the engine's page; `capacity_bytes` (the caller's
-    /// budget for this ring) rounds up to a whole number of alignment units.
+    /// budget for this ring) rounds up to a whole number of alignment units, and the file holding
+    /// it must have a length within `u64`.
     pub fn new(align: usize, capacity_bytes: u64) -> Result<Self, RingError> {
         let align_u64 = u64::try_from(align).map_err(|_| RingError::Overflow)?;
         let floor = u64::try_from(PAGE_SIZE).map_err(|_| RingError::Overflow)?;
@@ -150,11 +191,12 @@ impl RingGeometry {
         if !align_u64.is_power_of_two() || align_u64 < floor || capacity_bytes == 0 {
             return Err(invalid);
         }
-        let capacity = align_up(capacity_bytes, align_u64)?;
-        Ok(Self {
+        let geometry = Self {
             align: align_u64,
-            capacity,
-        })
+            capacity: align_up(capacity_bytes, align_u64)?,
+        };
+        geometry.file_len()?;
+        Ok(geometry)
     }
 
     /// The host's virtual-memory page as the alignment unit: a multiple of every sector size
@@ -206,6 +248,12 @@ impl RingGeometry {
         Ok((offset, generation))
     }
 
+    /// Bytes from `pos` to the end of its lap.
+    fn room_in_lap(self, pos: u64) -> Result<u64, RingError> {
+        let (offset, _) = self.locate(pos)?;
+        self.capacity.checked_sub(offset).ok_or(RingError::Overflow)
+    }
+
     /// The file offset of log position `pos`.
     fn file_offset(self, pos: u64) -> Result<u64, RingError> {
         let (offset, _) = self.locate(pos)?;
@@ -221,6 +269,8 @@ struct Span {
     start: u64,
     end: u64,
     content: SpanContent,
+    /// The chain hash of the frame at `start`: the `prev_hash` the frame after it carries.
+    hash: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,7 +301,6 @@ pub struct RingScan {
     /// The intact frames from the tail on, in log order.
     pub frames: Vec<RecoveredFrame>,
     spans: VecDeque<Span>,
-    super_seq: u64,
 }
 
 /// Where an append landed.
@@ -261,7 +310,9 @@ pub struct Appended {
     pub generation: u64,
     pub file_offset: u64,
     pub frame_len: u64,
-    /// Whether the append wrote a wrap sentinel and started a new generation first.
+    /// Whether the append started a new generation first, with one more durable write before
+    /// the frame: a wrap sentinel, or for a ring with nothing live, the superblock moving its tail
+    /// to the next lap's start.
     pub wrapped: bool,
 }
 
@@ -272,134 +323,112 @@ enum Health {
     Failed,
 }
 
+/// One superblock slot's contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Superblock {
+    seq: u64,
+    tail_pos: u64,
+    tail_prev_hash: u64,
+    geometry: RingGeometry,
+    ring_salt: u64,
+}
+
+/// What one superblock slot holds.
+enum Slot {
+    /// All zero: never written.
+    Blank,
+    /// Not an intact superblock of this format.
+    Torn,
+    /// A superblock of another format version.
+    OtherVersion(u16),
+    Intact(Superblock),
+}
+
 /// The ring's writer: one per redo file, owned by that file's flusher.
 #[derive(Debug)]
 pub struct RedoRing {
     file: File,
     geometry: RingGeometry,
-    /// Next append position.
-    head_pos: u64,
-    /// Live spans, oldest first; the first span's start is the durable tail.
+    ring_salt: u64,
+    /// The oldest position not reclaimed: the durable superblock's tail.
+    tail_pos: u64,
+    /// The chain hash the frame at `tail_pos` carries.
+    tail_prev_hash: u64,
+    /// Live spans from `tail_pos` on, oldest first, each ending where the next starts; the last
+    /// ends at the head.
     spans: VecDeque<Span>,
-    /// The tail when no span is live.
-    empty_tail: u64,
     super_seq: u64,
     scratch: Vec<u8>,
     health: Health,
 }
 
 impl RedoRing {
-    /// Opens the ring in `file`: materializes the whole file once, then recovers every intact
-    /// frame from the durable tail on. The caller replays the frames whose `max_ts` exceeds its
-    /// checkpoint and calls [`RedoRing::reclaim_through`] with that checkpoint.
+    /// Opens the ring in `file`. It reads both superblock slots first and refuses a file holding
+    /// another geometry, another format version or no intact superblock before changing a byte;
+    /// then it materializes the whole file once, writes a new ring's first superblock, and
+    /// recovers every intact frame from the durable tail on. The caller replays the frames whose
+    /// `max_ts` exceeds its checkpoint and calls [`RedoRing::reclaim_through`] with that
+    /// checkpoint.
     pub fn open<D: Disk + ?Sized>(
         disk: &D,
         file: File,
         geometry: RingGeometry,
     ) -> Result<(Self, Vec<RecoveredFrame>), RingError> {
-        disk.preallocate_materialized(file, geometry.file_len()?)?;
-        let scan = Self::scan(disk, file, geometry)?;
-        let max_spans = geometry
-            .capacity
-            .checked_div(geometry.align)
-            .ok_or(RingError::Overflow)?;
-        let mut spans = VecDeque::new();
-        spans
-            .try_reserve_exact(usize::try_from(max_spans).map_err(|_| RingError::Overflow)?)
-            .map_err(|_| RingError::Disk(LimboError::OutOfMemory))?;
-        spans.extend(scan.spans);
+        let found = probe_superblock(disk, file, geometry)?;
+        let file_len = geometry.file_len()?;
+        if found.is_some() && disk.len(file)? < file_len {
+            return Err(RingError::Corrupt);
+        }
+        disk.preallocate_materialized(file, file_len)?;
+        let mut scratch = Vec::new();
+        let superblock = match found {
+            Some(superblock) => superblock,
+            None => {
+                let ring_salt = rand::random::<u64>();
+                let superblock = Superblock {
+                    seq: 0,
+                    tail_pos: 0,
+                    tail_prev_hash: ring_salt,
+                    geometry,
+                    ring_salt,
+                };
+                let at = encode_superblock(&mut scratch, &superblock)?;
+                disk.write_sync_in_place(file, at, &scratch)?;
+                superblock
+            }
+        };
+        let scan = recover(disk, file, &superblock)?;
         let ring = Self {
             file,
             geometry,
-            head_pos: scan.head_pos,
-            spans,
-            empty_tail: scan.tail_pos,
-            super_seq: scan.super_seq,
-            scratch: Vec::new(),
+            ring_salt: superblock.ring_salt,
+            tail_pos: superblock.tail_pos,
+            tail_prev_hash: superblock.tail_prev_hash,
+            spans: scan.spans,
+            super_seq: superblock.seq,
+            scratch,
             health: Health::Writable,
         };
         Ok((ring, scan.frames))
     }
 
     /// Reads the ring without changing it: the durable tail, then each intact frame in log order
-    /// until the first torn, corrupt or earlier-generation one.
+    /// until the first torn, corrupt, earlier-generation or unchained one. A file never holding
+    /// a ring scans empty.
     pub fn scan<D: Disk + ?Sized>(
         disk: &D,
         file: File,
         geometry: RingGeometry,
     ) -> Result<RingScan, RingError> {
-        let (super_seq, tail_pos) = read_superblock(disk, file, geometry)?;
-        let mut frames = Vec::new();
-        let mut spans = VecDeque::new();
-        let end = tail_pos
-            .checked_add(geometry.capacity)
-            .ok_or(RingError::Overflow)?;
-        let mut pos = tail_pos;
-        let mut buf = Vec::new();
-        while pos < end {
-            let Some(frame) = read_frame(disk, file, geometry, pos, &mut buf)? else {
-                break;
-            };
-            let next = pos
-                .checked_add(frame.frame_len)
-                .ok_or(RingError::Overflow)?;
-            if next > end {
-                break;
-            }
-            match frame.kind {
-                FrameKind::Wrap => {
-                    let (offset, _) = geometry.locate(pos)?;
-                    let lap_end = pos
-                        .checked_add(
-                            geometry
-                                .capacity
-                                .checked_sub(offset)
-                                .ok_or(RingError::Overflow)?,
-                        )
-                        .ok_or(RingError::Overflow)?;
-                    if lap_end > end {
-                        break;
-                    }
-                    spans.push_back(Span {
-                        start: pos,
-                        end: lap_end,
-                        content: SpanContent::Wrap,
-                    });
-                    pos = lap_end;
-                }
-                FrameKind::Records { min_ts, max_ts } => {
-                    let payload = buf
-                        .get(FRAME_HEADER_BYTES..)
-                        .and_then(|rest| rest.get(..frame.payload_len))
-                        .ok_or(RingError::Overflow)?;
-                    let mut owned = Vec::new();
-                    owned
-                        .try_reserve_exact(payload.len())
-                        .map_err(|_| RingError::Disk(LimboError::OutOfMemory))?;
-                    owned.extend_from_slice(payload);
-                    frames.push(RecoveredFrame {
-                        pos,
-                        generation: frame.generation,
-                        min_ts,
-                        max_ts,
-                        payload: owned,
-                    });
-                    spans.push_back(Span {
-                        start: pos,
-                        end: next,
-                        content: SpanContent::Frame { max_ts },
-                    });
-                    pos = next;
-                }
-            }
+        match probe_superblock(disk, file, geometry)? {
+            Some(superblock) => recover(disk, file, &superblock),
+            None => Ok(RingScan {
+                tail_pos: 0,
+                head_pos: 0,
+                frames: Vec::new(),
+                spans: VecDeque::new(),
+            }),
         }
-        Ok(RingScan {
-            tail_pos,
-            head_pos: pos,
-            frames,
-            spans,
-            super_seq,
-        })
     }
 
     #[must_use]
@@ -407,27 +436,33 @@ impl RedoRing {
         self.geometry
     }
 
+    /// The next append position.
     #[must_use]
-    pub const fn head_pos(&self) -> u64 {
-        self.head_pos
+    pub fn head_pos(&self) -> u64 {
+        self.spans.back().map_or(self.tail_pos, |s| s.end)
     }
 
     /// The oldest position not reclaimed.
     #[must_use]
-    pub fn tail_pos(&self) -> u64 {
-        self.spans.front().map_or(self.empty_tail, |s| s.start)
+    pub const fn tail_pos(&self) -> u64 {
+        self.tail_pos
+    }
+
+    /// The chain hash the next frame carries.
+    fn head_prev_hash(&self) -> u64 {
+        self.spans.back().map_or(self.tail_prev_hash, |s| s.hash)
     }
 
     /// The generation the next append writes in (before any wrap it needs).
     pub fn generation(&self) -> Result<u64, RingError> {
-        Ok(self.geometry.locate(self.head_pos)?.1)
+        Ok(self.geometry.locate(self.head_pos())?.1)
     }
 
     /// Bytes an append may use without overwriting a live frame.
     pub fn free_bytes(&self) -> Result<u64, RingError> {
         let used = self
-            .head_pos
-            .checked_sub(self.tail_pos())
+            .head_pos()
+            .checked_sub(self.tail_pos)
             .ok_or(RingError::Overflow)?;
         self.geometry
             .capacity
@@ -437,7 +472,9 @@ impl RedoRing {
 
     /// Appends one frame of records `min_ts..=max_ts` and makes it durable before returning.
     /// Refuses with [`RingError::RingFull`], writing nothing, when the frame (and the wrap
-    /// sentinel it needs) would overwrite any frame a checkpoint has not covered.
+    /// sentinel it needs) would overwrite any frame a checkpoint has not covered. With nothing
+    /// live and too little of the lap left, it moves the tail to the next lap's start instead of
+    /// padding to it, so an empty ring always takes any frame that fits its capacity.
     pub fn append<D: Disk + ?Sized>(
         &mut self,
         disk: &D,
@@ -452,6 +489,7 @@ impl RedoRing {
             return Err(RingError::InvalidTimestamps { min_ts, max_ts });
         }
         let geometry = self.geometry;
+        let payload_len = u32::try_from(payload.len()).map_err(|_| RingError::Overflow)?;
         let frame_len = geometry.frame_len(payload.len())?;
         if frame_len > geometry.capacity {
             return Err(RingError::FrameTooLarge {
@@ -459,63 +497,88 @@ impl RedoRing {
                 capacity_bytes: geometry.capacity,
             });
         }
-        let (head_off, _) = geometry.locate(self.head_pos)?;
-        let room_in_lap = geometry
-            .capacity
-            .checked_sub(head_off)
-            .ok_or(RingError::Overflow)?;
-        let wrap_pad = if frame_len > room_in_lap {
+        let frame_len_u32 = u32::try_from(frame_len).map_err(|_| RingError::Overflow)?;
+        let frame_usize = usize::try_from(frame_len).map_err(|_| RingError::Overflow)?;
+        let sentinel_len = u32::try_from(geometry.align).map_err(|_| RingError::Overflow)?;
+        let sentinel_usize = usize::try_from(geometry.align).map_err(|_| RingError::Overflow)?;
+
+        let mut head = self.head_pos();
+        let room_in_lap = geometry.room_in_lap(head)?;
+        let needs_wrap = frame_len > room_in_lap;
+        let restart_lap = needs_wrap && self.spans.is_empty();
+        let wrap_pad = if needs_wrap && !restart_lap {
             room_in_lap
         } else {
             0
         };
         let needed = wrap_pad.checked_add(frame_len).ok_or(RingError::Overflow)?;
-        let free = self.free_bytes()?;
-        if needed > free {
-            return Err(RingError::RingFull {
-                oldest_uncheckpointed_ts: self.oldest_live_ts(),
-                needed_bytes: needed,
-                free_bytes: free,
-            });
+        if !restart_lap {
+            let free = self.free_bytes()?;
+            if needed > free {
+                return Err(RingError::RingFull {
+                    oldest_uncheckpointed_ts: self.oldest_live_ts(),
+                    needed_bytes: needed,
+                    free_bytes: free,
+                });
+            }
         }
-        let wrapped = wrap_pad > 0;
-        if wrapped {
-            let lap_end = self
-                .head_pos
-                .checked_add(wrap_pad)
-                .ok_or(RingError::Overflow)?;
-            let (_, generation) = geometry.locate(self.head_pos)?;
-            let sentinel_len = usize::try_from(geometry.align).map_err(|_| RingError::Overflow)?;
-            encode_frame(
+        let first = if restart_lap {
+            head.checked_add(room_in_lap).ok_or(RingError::Overflow)?
+        } else {
+            head
+        };
+        first.checked_add(needed).ok_or(RingError::Overflow)?;
+        self.scratch.clear();
+        self.scratch
+            .try_reserve(frame_usize.max(sentinel_usize))
+            .map_err(out_of_memory)?;
+        self.spans.try_reserve(2).map_err(out_of_memory)?;
+
+        if restart_lap {
+            self.store_tail(disk, first, self.tail_prev_hash)?;
+            head = first;
+        }
+        if wrap_pad > 0 {
+            let lap_end = head.checked_add(wrap_pad).ok_or(RingError::Overflow)?;
+            let (_, generation) = geometry.locate(head)?;
+            let prev_hash = self.head_prev_hash();
+            let hash = encode_frame(
                 &mut self.scratch,
-                sentinel_len,
+                self.ring_salt,
                 FrameFields {
                     flags: FLAG_WRAP,
                     generation,
                     min_ts: 0,
                     max_ts: 0,
+                    payload_len: 0,
+                    frame_len: sentinel_len,
+                    prev_hash,
                 },
                 &[],
             )?;
-            self.write_durably(disk, self.head_pos, sentinel_len)?;
+            self.write_durably(disk, head, sentinel_usize)?;
             self.spans.push_back(Span {
-                start: self.head_pos,
+                start: head,
                 end: lap_end,
                 content: SpanContent::Wrap,
+                hash,
             });
-            self.head_pos = lap_end;
+            head = lap_end;
         }
-        let pos = self.head_pos;
+        let pos = head;
         let (_, generation) = geometry.locate(pos)?;
-        let frame_usize = usize::try_from(frame_len).map_err(|_| RingError::Overflow)?;
-        encode_frame(
+        let prev_hash = self.head_prev_hash();
+        let hash = encode_frame(
             &mut self.scratch,
-            frame_usize,
+            self.ring_salt,
             FrameFields {
                 flags: 0,
                 generation,
                 min_ts,
                 max_ts,
+                payload_len,
+                frame_len: frame_len_u32,
+                prev_hash,
             },
             payload,
         )?;
@@ -525,21 +588,23 @@ impl RedoRing {
             start: pos,
             end,
             content: SpanContent::Frame { max_ts },
+            hash,
         });
-        self.head_pos = end;
+        contract(&mut self.scratch, frame_usize);
         Ok(Appended {
             pos,
             generation,
             file_offset: geometry.file_offset(pos)?,
             frame_len,
-            wrapped,
+            wrapped: restart_lap || wrap_pad > 0,
         })
     }
 
     /// Frees, oldest first, every frame whose `max_ts` is at most `checkpoint_durable_ts` (and
     /// every wrap sentinel that becomes oldest), stopping at the first frame the checkpoint does
-    /// not cover. The new tail is made durable in the superblock before any freed byte can be
-    /// overwritten. Returns the bytes freed.
+    /// not cover. A ring left with nothing live moves its tail to the next lap's start, so the
+    /// next frame never needs a wrap. The new tail is made durable in the superblock before any
+    /// freed byte can be overwritten. Returns the bytes freed.
     pub fn reclaim_through<D: Disk + ?Sized>(
         &mut self,
         disk: &D,
@@ -549,7 +614,8 @@ impl RedoRing {
             return Err(RingError::Failed);
         }
         let mut freed_spans = 0usize;
-        let mut new_tail = self.tail_pos();
+        let mut new_tail = self.tail_pos;
+        let mut new_prev_hash = self.tail_prev_hash;
         for span in &self.spans {
             let covered = match span.content {
                 SpanContent::Wrap => true,
@@ -560,18 +626,22 @@ impl RedoRing {
             }
             freed_spans = freed_spans.checked_add(1).ok_or(RingError::Overflow)?;
             new_tail = span.end;
+            new_prev_hash = span.hash;
         }
         if freed_spans == 0 {
             return Ok(0);
         }
+        if freed_spans == self.spans.len() {
+            let room = self.geometry.room_in_lap(new_tail)?;
+            if room < self.geometry.capacity {
+                new_tail = new_tail.checked_add(room).ok_or(RingError::Overflow)?;
+            }
+        }
         let freed = new_tail
-            .checked_sub(self.tail_pos())
+            .checked_sub(self.tail_pos)
             .ok_or(RingError::Overflow)?;
-        let seq = self.super_seq.checked_add(1).ok_or(RingError::Overflow)?;
-        self.write_superblock(disk, seq, new_tail)?;
-        self.super_seq = seq;
+        self.store_tail(disk, new_tail, new_prev_hash)?;
         self.spans.drain(..freed_spans).for_each(drop);
-        self.empty_tail = new_tail;
         Ok(freed)
     }
 
@@ -586,29 +656,28 @@ impl RedoRing {
             .unwrap_or(0)
     }
 
-    fn write_superblock<D: Disk + ?Sized>(
+    /// Makes `tail_pos` the durable tail in the next superblock slot.
+    fn store_tail<D: Disk + ?Sized>(
         &mut self,
         disk: &D,
-        seq: u64,
         tail_pos: u64,
+        tail_prev_hash: u64,
     ) -> Result<(), RingError> {
-        let align = usize::try_from(self.geometry.align).map_err(|_| RingError::Overflow)?;
-        self.scratch.clear();
-        self.scratch
-            .try_reserve(align)
-            .map_err(|_| RingError::Disk(LimboError::OutOfMemory))?;
-        self.scratch.resize(align, 0);
-        let head = self
-            .scratch
-            .get_mut(..SUPER_BYTES)
-            .ok_or(RingError::Overflow)?;
-        encode_superblock(head, seq, tail_pos, self.geometry)?;
-        let slot = seq.checked_rem(SUPER_SLOTS).ok_or(RingError::Overflow)?;
-        let at = slot
-            .checked_mul(self.geometry.align)
-            .ok_or(RingError::Overflow)?;
+        let seq = self.super_seq.checked_add(1).ok_or(RingError::Overflow)?;
+        let superblock = Superblock {
+            seq,
+            tail_pos,
+            tail_prev_hash,
+            geometry: self.geometry,
+            ring_salt: self.ring_salt,
+        };
+        let at = encode_superblock(&mut self.scratch, &superblock)?;
         let result = disk.write_sync_in_place(self.file, at, &self.scratch);
-        self.settle(result)
+        self.settle(result)?;
+        self.super_seq = seq;
+        self.tail_pos = tail_pos;
+        self.tail_prev_hash = tail_prev_hash;
+        Ok(())
     }
 
     fn write_durably<D: Disk + ?Sized>(
@@ -631,27 +700,229 @@ impl RedoRing {
     }
 }
 
+/// Halves `scratch`'s capacity once a write used under a quarter of it: table contraction
+/// (Cormen et al., *Introduction to Algorithms*, 3rd ed., §17.4.2), amortized O(1) per write, so
+/// one burst frame does not hold its buffer for the ring's life.
+fn contract(scratch: &mut Vec<u8>, used: usize) {
+    let capacity = scratch.capacity();
+    if capacity
+        .checked_div(4)
+        .is_some_and(|quarter| used < quarter)
+    {
+        scratch.shrink_to(capacity.checked_div(2).unwrap_or(capacity));
+    }
+}
+
+/// The newest intact superblock, `None` when both slots and the ring's first frame are blank (a
+/// ring never created), or why the file cannot hold this ring. Reads only.
+fn probe_superblock<D: Disk + ?Sized>(
+    disk: &D,
+    file: File,
+    geometry: RingGeometry,
+) -> Result<Option<Superblock>, RingError> {
+    let mut newest: Option<Superblock> = None;
+    let mut other_version = None;
+    let mut torn = false;
+    for at in [0, geometry.align] {
+        let mut raw = [0u8; SUPER_BYTES];
+        disk.read_at(file, at, &mut raw)?;
+        match parse_superblock(&raw)? {
+            Slot::Blank => {}
+            Slot::Torn => torn = true,
+            Slot::OtherVersion(found) => other_version = Some(found),
+            Slot::Intact(found) => {
+                if found.geometry != geometry {
+                    return Err(RingError::GeometryMismatch {
+                        expected: geometry,
+                        found: found.geometry,
+                    });
+                }
+                if newest.is_none_or(|n| found.seq > n.seq) {
+                    newest = Some(found);
+                }
+            }
+        }
+    }
+    if let Some(found) = other_version {
+        return Err(RingError::UnsupportedVersion { found });
+    }
+    if newest.is_some() {
+        return Ok(newest);
+    }
+    if torn {
+        return Err(RingError::Corrupt);
+    }
+    let mut first = [0u8; FRAME_HEADER_BYTES];
+    disk.read_at(file, geometry.ring_start()?, &mut first)?;
+    if first.iter().any(|b| *b != 0) {
+        return Err(RingError::Corrupt);
+    }
+    Ok(None)
+}
+
+/// Classifies one slot's bytes; bytes past the file's end read as zero.
+fn parse_superblock(raw: &[u8; SUPER_BYTES]) -> Result<Slot, RingError> {
+    if raw.iter().all(|b| *b == 0) {
+        return Ok(Slot::Blank);
+    }
+    if raw.get(..4) != Some(&SUPER_MAGIC[..]) {
+        return Ok(Slot::Torn);
+    }
+    let version = read_u16(raw, 4)?;
+    if version != FORMAT_VERSION {
+        return Ok(Slot::OtherVersion(version));
+    }
+    let hashed = raw.get(..SUPER_HASHED_BYTES).ok_or(RingError::Overflow)?;
+    if XxHash3_64::oneshot(hashed) != read_u64(raw, SUPER_HASHED_BYTES)? || read_u16(raw, 6)? != 0 {
+        return Ok(Slot::Torn);
+    }
+    let tail_pos = read_u64(raw, 16)?;
+    let geometry = RingGeometry {
+        capacity: read_u64(raw, 32)?,
+        align: read_u64(raw, 40)?,
+    };
+    if !tail_pos
+        .checked_rem(geometry.align)
+        .is_some_and(|rem| rem == 0)
+    {
+        return Ok(Slot::Torn);
+    }
+    Ok(Slot::Intact(Superblock {
+        seq: read_u64(raw, 8)?,
+        tail_pos,
+        tail_prev_hash: read_u64(raw, 24)?,
+        geometry,
+        ring_salt: read_u64(raw, 48)?,
+    }))
+}
+
+/// Fills `out` with `superblock`'s slot and returns the slot's file offset.
+fn encode_superblock(out: &mut Vec<u8>, superblock: &Superblock) -> Result<u64, RingError> {
+    let align = usize::try_from(superblock.geometry.align).map_err(|_| RingError::Overflow)?;
+    out.clear();
+    out.try_reserve(align).map_err(out_of_memory)?;
+    out.resize(align, 0);
+    let head = out.get_mut(..SUPER_BYTES).ok_or(RingError::Overflow)?;
+    put(head, 0, &SUPER_MAGIC)?;
+    put(head, 4, &FORMAT_VERSION.to_le_bytes())?;
+    put(head, 8, &superblock.seq.to_le_bytes())?;
+    put(head, 16, &superblock.tail_pos.to_le_bytes())?;
+    put(head, 24, &superblock.tail_prev_hash.to_le_bytes())?;
+    put(head, 32, &superblock.geometry.capacity.to_le_bytes())?;
+    put(head, 40, &superblock.geometry.align.to_le_bytes())?;
+    put(head, 48, &superblock.ring_salt.to_le_bytes())?;
+    let hash = XxHash3_64::oneshot(head.get(..SUPER_HASHED_BYTES).ok_or(RingError::Overflow)?);
+    put(head, SUPER_HASHED_BYTES, &hash.to_le_bytes())?;
+    superblock
+        .seq
+        .checked_rem(SUPER_SLOTS)
+        .and_then(|slot| slot.checked_mul(superblock.geometry.align))
+        .ok_or(RingError::Overflow)
+}
+
+/// Every intact, chained frame from `superblock`'s tail on, and the spans they fill.
+fn recover<D: Disk + ?Sized>(
+    disk: &D,
+    file: File,
+    superblock: &Superblock,
+) -> Result<RingScan, RingError> {
+    let geometry = superblock.geometry;
+    let mut frames = Vec::new();
+    let mut spans = VecDeque::new();
+    let end = superblock
+        .tail_pos
+        .checked_add(geometry.capacity)
+        .ok_or(RingError::Overflow)?;
+    let mut pos = superblock.tail_pos;
+    let mut prev_hash = superblock.tail_prev_hash;
+    let mut buf = Vec::new();
+    while pos < end {
+        let Some(frame) = read_frame(
+            disk,
+            file,
+            geometry,
+            superblock.ring_salt,
+            pos,
+            prev_hash,
+            &mut buf,
+        )?
+        else {
+            break;
+        };
+        let (span_end, content) = match frame.kind {
+            FrameKind::Wrap => (
+                pos.checked_add(geometry.room_in_lap(pos)?)
+                    .ok_or(RingError::Overflow)?,
+                SpanContent::Wrap,
+            ),
+            FrameKind::Records { max_ts, .. } => (
+                pos.checked_add(frame.frame_len)
+                    .ok_or(RingError::Overflow)?,
+                SpanContent::Frame { max_ts },
+            ),
+        };
+        if span_end > end {
+            break;
+        }
+        spans.try_reserve(1).map_err(out_of_memory)?;
+        if let FrameKind::Records { min_ts, max_ts } = frame.kind {
+            let payload = buf
+                .get(FRAME_HEADER_BYTES..)
+                .and_then(|rest| rest.get(..frame.payload_len))
+                .ok_or(RingError::Overflow)?;
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(payload.len())
+                .map_err(out_of_memory)?;
+            owned.extend_from_slice(payload);
+            frames.try_reserve(1).map_err(out_of_memory)?;
+            frames.push(RecoveredFrame {
+                pos,
+                generation: frame.generation,
+                min_ts,
+                max_ts,
+                payload: owned,
+            });
+        }
+        spans.push_back(Span {
+            start: pos,
+            end: span_end,
+            content,
+            hash: frame.hash,
+        });
+        prev_hash = frame.hash;
+        pos = span_end;
+    }
+    Ok(RingScan {
+        tail_pos: superblock.tail_pos,
+        head_pos: pos,
+        frames,
+        spans,
+    })
+}
+
 #[derive(Clone, Copy)]
 struct FrameFields {
     flags: u16,
     generation: u64,
     min_ts: u64,
     max_ts: u64,
+    payload_len: u32,
+    frame_len: u32,
+    prev_hash: u64,
 }
 
-/// Fills `out` with one frame of `frame_len` bytes.
+/// Fills `out` with one frame of `fields.frame_len` bytes; returns its chain hash.
 fn encode_frame(
     out: &mut Vec<u8>,
-    frame_len: usize,
+    salt: u64,
     fields: FrameFields,
     payload: &[u8],
-) -> Result<(), RingError> {
+) -> Result<u64, RingError> {
+    let frame_len = usize::try_from(fields.frame_len).map_err(|_| RingError::Overflow)?;
     out.clear();
-    out.try_reserve(frame_len)
-        .map_err(|_| RingError::Disk(LimboError::OutOfMemory))?;
+    out.try_reserve(frame_len).map_err(out_of_memory)?;
     out.resize(frame_len, 0);
-    let payload_len = u32::try_from(payload.len()).map_err(|_| RingError::Overflow)?;
-    let frame_len_u32 = u32::try_from(frame_len).map_err(|_| RingError::Overflow)?;
     let mut header = [0u8; FRAME_HEADER_BYTES];
     put(&mut header, 0, &FRAME_MAGIC)?;
     put(&mut header, 4, &FORMAT_VERSION.to_le_bytes())?;
@@ -659,24 +930,39 @@ fn encode_frame(
     put(&mut header, 8, &fields.generation.to_le_bytes())?;
     put(&mut header, 16, &fields.min_ts.to_le_bytes())?;
     put(&mut header, 24, &fields.max_ts.to_le_bytes())?;
-    put(&mut header, 32, &payload_len.to_le_bytes())?;
-    put(&mut header, 36, &frame_len_u32.to_le_bytes())?;
-    put(&mut header, 40, &crc32c::crc32c(payload).to_le_bytes())?;
-    let header_crc = crc32c::crc32c(header.get(..44).ok_or(RingError::Overflow)?);
-    put(&mut header, 44, &header_crc.to_le_bytes())?;
+    put(&mut header, 32, &fields.payload_len.to_le_bytes())?;
+    put(&mut header, 36, &fields.frame_len.to_le_bytes())?;
+    put(&mut header, 40, &fields.prev_hash.to_le_bytes())?;
+    put(
+        &mut header,
+        48,
+        &XxHash3_64::oneshot_with_seed(salt, payload).to_le_bytes(),
+    )?;
+    let header_hash = XxHash3_64::oneshot_with_seed(
+        salt,
+        header
+            .get(..HEADER_HASHED_BYTES)
+            .ok_or(RingError::Overflow)?,
+    );
+    put(&mut header, HEADER_HASHED_BYTES, &header_hash.to_le_bytes())?;
     put(out, 0, &header)?;
     put(out, FRAME_HEADER_BYTES, payload)?;
     let trailer_at = frame_len
         .checked_sub(FRAME_TRAILER_BYTES)
         .ok_or(RingError::Overflow)?;
     put(out, trailer_at, &fields.generation.to_le_bytes())?;
-    let trailer_crc = trailer_crc(&header, fields.generation);
-    let crc_at = trailer_at.checked_add(8).ok_or(RingError::Overflow)?;
-    put(out, crc_at, &trailer_crc.to_le_bytes())
+    let hash = chain_hash(salt, header_hash, fields.generation)?;
+    let hash_at = trailer_at.checked_add(8).ok_or(RingError::Overflow)?;
+    put(out, hash_at, &hash.to_le_bytes())?;
+    Ok(hash)
 }
 
-fn trailer_crc(header: &[u8; FRAME_HEADER_BYTES], generation: u64) -> u32 {
-    crc32c::crc32c_append(crc32c::crc32c(header), &generation.to_le_bytes())
+/// A frame's chain hash: its header hash and its generation, seeded with the ring's salt.
+fn chain_hash(salt: u64, header_hash: u64, generation: u64) -> Result<u64, RingError> {
+    let mut both = [0u8; 16];
+    put(&mut both, 0, &header_hash.to_le_bytes())?;
+    put(&mut both, 8, &generation.to_le_bytes())?;
+    Ok(XxHash3_64::oneshot_with_seed(salt, &both))
 }
 
 #[derive(Clone, Copy)]
@@ -691,15 +977,18 @@ struct ReadFrame {
     generation: u64,
     payload_len: usize,
     frame_len: u64,
+    hash: u64,
 }
 
 /// Reads and checks the frame at `pos` into `buf`: `None` when it is torn, corrupt, of another
-/// generation, or not a frame at all.
+/// generation, not chained to `prev_hash`, or not a frame at all.
 fn read_frame<D: Disk + ?Sized>(
     disk: &D,
     file: File,
     geometry: RingGeometry,
+    salt: u64,
     pos: u64,
+    prev_hash: u64,
     buf: &mut Vec<u8>,
 ) -> Result<Option<ReadFrame>, RingError> {
     let (offset, generation) = geometry.locate(pos)?;
@@ -708,13 +997,22 @@ fn read_frame<D: Disk + ?Sized>(
     if disk.read_at(file, at, &mut header)? < FRAME_HEADER_BYTES {
         return Ok(None);
     }
-    let Some(parsed) = parse_header(&header, geometry, offset, generation)? else {
+    let Some(parsed) = parse_header(
+        &header,
+        geometry,
+        HeaderExpect {
+            salt,
+            offset,
+            generation,
+            prev_hash,
+        },
+    )?
+    else {
         return Ok(None);
     };
     let frame_usize = usize::try_from(parsed.frame_len).map_err(|_| RingError::Overflow)?;
     buf.clear();
-    buf.try_reserve(frame_usize)
-        .map_err(|_| RingError::Disk(LimboError::OutOfMemory))?;
+    buf.try_reserve(frame_usize).map_err(out_of_memory)?;
     buf.resize(frame_usize, 0);
     if disk.read_at(file, at, buf)? < frame_usize {
         return Ok(None);
@@ -728,16 +1026,17 @@ fn read_frame<D: Disk + ?Sized>(
     let payload = buf
         .get(FRAME_HEADER_BYTES..payload_end)
         .ok_or(RingError::Overflow)?;
-    if crc32c::crc32c(payload) != parsed.payload_crc {
+    if XxHash3_64::oneshot_with_seed(salt, payload) != parsed.payload_hash {
         return Ok(None);
     }
     let trailer_at = frame_usize
         .checked_sub(FRAME_TRAILER_BYTES)
         .ok_or(RingError::Overflow)?;
     let trailer_gen = read_u64(buf, trailer_at)?;
-    let trailer_crc_at = trailer_at.checked_add(8).ok_or(RingError::Overflow)?;
-    let stored_trailer_crc = read_u32(buf, trailer_crc_at)?;
-    if trailer_gen != generation || stored_trailer_crc != trailer_crc(&header, generation) {
+    let hash_at = trailer_at.checked_add(8).ok_or(RingError::Overflow)?;
+    let stored_hash = read_u64(buf, hash_at)?;
+    if trailer_gen != generation || stored_hash != chain_hash(salt, parsed.header_hash, generation)?
+    {
         return Ok(None);
     }
     Ok(Some(ReadFrame {
@@ -745,27 +1044,40 @@ fn read_frame<D: Disk + ?Sized>(
         generation,
         payload_len: parsed.payload_len,
         frame_len: parsed.frame_len,
+        hash: stored_hash,
     }))
+}
+
+/// What the frame at a position must carry.
+#[derive(Clone, Copy)]
+struct HeaderExpect {
+    salt: u64,
+    offset: u64,
+    generation: u64,
+    prev_hash: u64,
 }
 
 struct ParsedHeader {
     kind: FrameKind,
     payload_len: usize,
     frame_len: u64,
-    payload_crc: u32,
+    payload_hash: u64,
+    header_hash: u64,
 }
 
 fn parse_header(
     header: &[u8; FRAME_HEADER_BYTES],
     geometry: RingGeometry,
-    offset: u64,
-    generation: u64,
+    expect: HeaderExpect,
 ) -> Result<Option<ParsedHeader>, RingError> {
     if header.get(..4) != Some(&FRAME_MAGIC[..]) || read_u16(header, 4)? != FORMAT_VERSION {
         return Ok(None);
     }
-    let stored_header_crc = read_u32(header, 44)?;
-    if crc32c::crc32c(header.get(..44).ok_or(RingError::Overflow)?) != stored_header_crc {
+    let header_hash = read_u64(header, HEADER_HASHED_BYTES)?;
+    let hashed = header
+        .get(..HEADER_HASHED_BYTES)
+        .ok_or(RingError::Overflow)?;
+    if XxHash3_64::oneshot_with_seed(expect.salt, hashed) != header_hash {
         return Ok(None);
     }
     let flags = read_u16(header, 6)?;
@@ -774,14 +1086,16 @@ fn parse_header(
     let max_ts = read_u64(header, 24)?;
     let payload_len = usize::try_from(read_u32(header, 32)?).map_err(|_| RingError::Overflow)?;
     let frame_len = u64::from(read_u32(header, 36)?);
-    let payload_crc = read_u32(header, 40)?;
-    if stored_generation != generation || min_ts > max_ts {
+    let prev_hash = read_u64(header, 40)?;
+    let payload_hash = read_u64(header, 48)?;
+    if stored_generation != expect.generation || min_ts > max_ts || prev_hash != expect.prev_hash {
         return Ok(None);
     }
     if frame_len != geometry.frame_len(payload_len)? {
         return Ok(None);
     }
-    let fits = offset
+    let fits = expect
+        .offset
         .checked_add(frame_len)
         .is_some_and(|end| end <= geometry.capacity);
     if !fits {
@@ -789,72 +1103,18 @@ fn parse_header(
     }
     let kind = match flags {
         0 => FrameKind::Records { min_ts, max_ts },
-        FLAG_WRAP if payload_len == 0 && min_ts == 0 && max_ts == 0 => FrameKind::Wrap,
+        FLAG_WRAP if expect.offset != 0 && payload_len == 0 && min_ts == 0 && max_ts == 0 => {
+            FrameKind::Wrap
+        }
         _ => return Ok(None),
     };
     Ok(Some(ParsedHeader {
         kind,
         payload_len,
         frame_len,
-        payload_crc,
+        payload_hash,
+        header_hash,
     }))
-}
-
-fn encode_superblock(
-    out: &mut [u8],
-    seq: u64,
-    tail_pos: u64,
-    geometry: RingGeometry,
-) -> Result<(), RingError> {
-    put(out, 0, &SUPER_MAGIC)?;
-    put(out, 4, &FORMAT_VERSION.to_le_bytes())?;
-    put(out, 6, &0u16.to_le_bytes())?;
-    put(out, 8, &seq.to_le_bytes())?;
-    put(out, 16, &tail_pos.to_le_bytes())?;
-    put(out, 24, &geometry.capacity.to_le_bytes())?;
-    put(out, 32, &geometry.align.to_le_bytes())?;
-    let crc = crc32c::crc32c(out.get(..40).ok_or(RingError::Overflow)?);
-    put(out, 40, &crc.to_le_bytes())
-}
-
-/// The newest intact superblock's `(seq, tail_pos)`, or `(0, 0)` for a ring never reclaimed.
-fn read_superblock<D: Disk + ?Sized>(
-    disk: &D,
-    file: File,
-    geometry: RingGeometry,
-) -> Result<(u64, u64), RingError> {
-    let mut best: Option<(u64, u64)> = None;
-    for slot in 0..SUPER_SLOTS {
-        let at = slot
-            .checked_mul(geometry.align)
-            .ok_or(RingError::Overflow)?;
-        let mut raw = [0u8; SUPER_BYTES];
-        if disk.read_at(file, at, &mut raw)? < SUPER_BYTES {
-            continue;
-        }
-        if raw.get(..4) != Some(&SUPER_MAGIC[..])
-            || read_u16(&raw, 4)? != FORMAT_VERSION
-            || crc32c::crc32c(raw.get(..40).ok_or(RingError::Overflow)?) != read_u32(&raw, 40)?
-        {
-            continue;
-        }
-        let found = RingGeometry {
-            capacity: read_u64(&raw, 24)?,
-            align: read_u64(&raw, 32)?,
-        };
-        if found != geometry {
-            return Err(RingError::GeometryMismatch {
-                expected: geometry,
-                found,
-            });
-        }
-        let seq = read_u64(&raw, 8)?;
-        let tail_pos = read_u64(&raw, 16)?;
-        if best.is_none_or(|(best_seq, _)| seq > best_seq) {
-            best = Some((seq, tail_pos));
-        }
-    }
-    Ok(best.unwrap_or((0, 0)))
 }
 
 fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), RingError> {
@@ -902,7 +1162,7 @@ pub struct CohortTarget {
     /// unit and the ring's capacity.
     pub target_bytes: u64,
     /// The fixed cost `t₀`: merging two cohorts saves at most one fixed cost, so waiting longer
-    /// for company never pays.
+    /// for company never pays. Never above the mean measured flush.
     pub max_wait_ns: u64,
 }
 
@@ -959,10 +1219,16 @@ impl AdaptiveCohortSizer {
         self.var_bytes = keep * (self.var_bytes + weight * dx * dx);
     }
 
-    /// The fitted fixed cost and per-byte cost, once two distinct sizes have been seen.
+    /// The fitted fixed cost and per-byte cost, once the sizes seen vary by more than the
+    /// recurrence's own rounding. Whole-byte sizes that varied leave a variance of at least one
+    /// square byte between two of them; below that, or below `(mean · ε · window)²` — the
+    /// rounding `window` updates of relative error `ε` can leave in a mean of that size (Higham,
+    /// *Accuracy and Stability of Numerical Algorithms*, 2nd ed., §3.1, `γₙ ≈ n·u`) — the
+    /// variance is noise and the slope it gives means nothing.
     #[must_use]
     pub fn model(&self) -> Option<(f64, f64)> {
-        if self.var_bytes <= 0.0 || !self.var_bytes.is_finite() {
+        let noise = self.mean_bytes * f64::EPSILON * u64_to_f64(self.window);
+        if !self.var_bytes.is_finite() || self.var_bytes < 1.0 || self.var_bytes <= noise * noise {
             return None;
         }
         let per_byte = self.cov / self.var_bytes;
@@ -974,22 +1240,28 @@ impl AdaptiveCohortSizer {
         }
     }
 
-    /// The cohort the fit calls for; `None` until [`Self::model`] has one. A device with no
-    /// measurable per-byte cost takes the largest cohort, one with no fixed cost the smallest.
+    /// The cohort the fit calls for; `None` until [`Self::model`] has one. The fit is the least
+    /// squares one constrained to non-negative costs: a device with no measurable per-byte cost
+    /// is all fixed cost (the mean flush), so it takes the largest cohort and waits at most a
+    /// mean flush; one with no fixed cost takes the smallest and never waits.
     #[must_use]
     pub fn target(&self) -> Option<CohortTarget> {
         let (fixed, per_byte) = self.model()?;
-        let fixed_ns = f64_to_u64(fixed);
-        let target_bytes = if per_byte <= 0.0 {
-            self.max_bytes
+        Some(if per_byte <= 0.0 {
+            CohortTarget {
+                target_bytes: self.max_bytes,
+                max_wait_ns: f64_to_u64(self.mean_ns),
+            }
         } else if fixed <= 0.0 {
-            self.min_bytes
+            CohortTarget {
+                target_bytes: self.min_bytes,
+                max_wait_ns: 0,
+            }
         } else {
-            f64_to_u64(fixed / per_byte).clamp(self.min_bytes, self.max_bytes)
-        };
-        Some(CohortTarget {
-            target_bytes,
-            max_wait_ns: fixed_ns,
+            CohortTarget {
+                target_bytes: f64_to_u64(fixed / per_byte).clamp(self.min_bytes, self.max_bytes),
+                max_wait_ns: f64_to_u64(fixed),
+            }
         })
     }
 }
@@ -1001,9 +1273,13 @@ fn u64_to_f64(v: u64) -> f64 {
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
 }
 
-/// A finite `f64` to `u64`, truncated toward zero and saturating; below one or not finite is `0`.
-/// Decodes IEEE 754 binary64 directly: 52 fraction bits, an 11-bit exponent biased by 1023.
+/// An `f64` to `u64`, truncated toward zero and saturating: `+∞` and anything at or past `2⁶⁴`
+/// is `u64::MAX`; NaN, `-∞` and anything below one is `0`. Decodes IEEE 754 binary64 directly:
+/// 52 fraction bits, an 11-bit exponent biased by 1023.
 fn f64_to_u64(v: f64) -> u64 {
+    if v.is_infinite() && v.is_sign_positive() {
+        return u64::MAX;
+    }
     if !v.is_finite() || v < 1.0 {
         return 0;
     }

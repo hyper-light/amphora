@@ -2369,3 +2369,72 @@ fn vdl_guard_counts_unfinished_writes_past_materialized_len() {
         "a truncate below the write drops its bytes, and with them the guard"
     );
 }
+
+/// REV-W2-3B1 P2 #2, T-T1.3.1, AC-NS.2.1: with a clean 8 KiB materialized file, plan a write+sync
+/// of 8..12 KiB (past the materialized and durable length), let a sync planned beside it
+/// succeed after the write+sync fails; expect the next Windows-guarded sync to be
+/// `FullMetadata`, never `WholeFileData` (`FILE_FLUSH_MIN_METADATA` past Valid Data Length).
+#[test]
+fn a_failed_write_sync_past_the_materialized_length_forces_full_metadata() {
+    let state = FileSyncState::new_opened(0);
+    state.record_materialized_range(8192);
+    let t0 = state.plan_full_metadata_barrier(8192);
+    state.on_barrier_succeeded(BarrierKind::FullMetadata, t0);
+    let snap = state.snapshot();
+    assert!(!snap.metadata_dirty);
+    assert_eq!((snap.durable_len, snap.materialized_len), (8192, 8192));
+
+    let (planned, _, end) = state
+        .plan_write_sync_for_platform(8192, 4096, false, true)
+        .unwrap();
+    assert_eq!((planned, end), (BarrierKind::FullMetadata, 12_288));
+    let (beside, token) = state.plan_sync_for_platform(true);
+    assert_eq!(beside, BarrierKind::FullMetadata);
+    state.record_write_sync_failed(end);
+    state.on_barrier_succeeded(beside, token);
+
+    let (next, _) = state.plan_sync_for_platform(true);
+    assert_eq!(next, BarrierKind::FullMetadata);
+    assert!(state.has_prior_unflushed_writes());
+}
+
+/// REV-W2-3B1 P2 #2, T-T1.3.1: one thread begins writes all ending at the same offset while
+/// another plans and completes whole-file syncs; expect that whenever a write begun after a
+/// sync was planned has finished beginning by the time that sync's success is recorded, the
+/// file still has unflushed writes (the sync's success never clears a newer write of the same
+/// end).
+#[test]
+fn a_finished_sync_never_clears_a_same_end_write_begun_after_it_was_planned() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let state = FileSyncState::new_opened(0);
+    state.record_materialized_range(1 << 20);
+    let t0 = state.plan_full_metadata_barrier(1 << 20);
+    state.on_barrier_succeeded(BarrierKind::FullMetadata, t0);
+    let started = AtomicU64::new(0);
+    let done = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let mut checked = 0u64;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                started.fetch_add(1, Ordering::SeqCst);
+                state.begin_unflushed_write(0, 4096).unwrap();
+                done.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        for _ in 0..200_000 {
+            let (kind, token) = state.plan_sync_for_platform(false);
+            let began_before = started.load(Ordering::SeqCst);
+            state.on_barrier_succeeded(kind, token);
+            if done.load(Ordering::SeqCst) > began_before {
+                checked += 1;
+                assert!(
+                    state.has_prior_unflushed_writes(),
+                    "a sync planned before a write cleared it"
+                );
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+    });
+    assert!(checked > 0);
+}
